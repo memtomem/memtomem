@@ -1,0 +1,49 @@
+{
+  "schema": 1,
+  "episode": 4,
+  "source_sha256": "dbfabb1b4a366298f56650a58b101d1df6d657ccccf0e107d875fb664d114cca",
+  "title": "보름달의 약속",
+  "logline": "만석이 보름달 뜨는 밤 자정에 방파제 끝에서 열쇠 이야기를 하겠다고 약속한다.",
+  "summary": "만석은 서연이 열쇠를 찾은 것을 알고 있었다. 그는 보름달 뜨는 밤 자정에 방파제 끝에서 모든 이야기를 해 주겠다고 약속한다. 서연은 다음 보름까지 아흐레가 남았음을 확인하고, 열쇠 끝의 홈이 계단 구멍에 맞을 것이라 짐작한다.",
+  "story_time": "그날 밤부터 늦은 밤",
+  "pov": "seoyeon",
+  "cast": [
+    "seoyeon",
+    "mansuk",
+    "doyun"
+  ],
+  "facts": [
+    {
+      "text": "만석이 서연에게 보름달 뜨는 밤 자정에 방파제 끝에서 열쇠 이야기를 해 주겠다고 약속했다.",
+      "knowers": [
+        "seoyeon",
+        "mansuk"
+      ],
+      "mode": "fact"
+    },
+    {
+      "text": "다음 보름까지 아흐레가 남았다.",
+      "knowers": [
+        "seoyeon"
+      ],
+      "mode": "fact"
+    }
+  ],
+  "character_updates": {
+    "seoyeon": {
+      "location": "하솔항 헌책방"
+    },
+    "doyun": {
+      "condition": "왼쪽 손목에 붕대"
+    }
+  },
+  "threads": [
+    {
+      "id": "t-promise",
+      "op": "open",
+      "title": "보름달 밤의 약속",
+      "note": "자정, 방파제 끝"
+    }
+  ],
+  "ending": "늦은 밤, 헌책방. 붕대 감은 도윤이 찾아오고 서연은 열쇠를 숨긴 채 문을 연다."
+}

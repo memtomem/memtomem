@@ -1,0 +1,54 @@
+{
+  "schema": 1,
+  "episode": 1,
+  "source_sha256": "7ba4969a2b2cf09d0ef881adf6b68743119dcddaf67288f3ed61f6c5112724b9",
+  "title": "서랍 속의 열쇠",
+  "logline": "서연이 등대 1층 서랍에서 숫자 7이 새겨진 은색 열쇠를 찾는다.",
+  "summary": "어머니가 사라진 뒤 헌책방을 지켜 온 윤서연은 등대지기 강만석의 부탁으로 등대 1층 서랍을 정리한다. 해도 뭉치 밑에서 숫자 7이 새겨진 은색 열쇠가 나오지만 등대 안에는 7번 문이 없다. 만석은 그 모습을 보고도 말없이 돌아선다. 서연은 열쇠를 앞치마 주머니에 넣는다.",
+  "story_time": "가을, 물안개 낀 새벽부터 아침",
+  "pov": "seoyeon",
+  "cast": [
+    "seoyeon",
+    "mansuk"
+  ],
+  "facts": [
+    {
+      "text": "등대 1층 맨 아래 서랍의 해도 뭉치 밑에서 은색 열쇠가 나왔다. 열쇠 고리에는 숫자 7이 새겨져 있다.",
+      "knowers": [
+        "seoyeon",
+        "mansuk"
+      ],
+      "mode": "fact"
+    },
+    {
+      "text": "서연의 어머니 이정희는 열두 해 전에 사라졌다.",
+      "knowers": [
+        "seoyeon",
+        "mansuk"
+      ],
+      "mode": "fact"
+    }
+  ],
+  "character_updates": {
+    "seoyeon": {
+      "status": "alive",
+      "location": "하솔항 등대 1층",
+      "learned": [
+        "은색 열쇠가 등대 1층 서랍에 있었다"
+      ]
+    },
+    "mansuk": {
+      "status": "alive",
+      "location": "하솔항 등대"
+    }
+  },
+  "threads": [
+    {
+      "id": "t-key",
+      "op": "open",
+      "title": "은색 열쇠가 여는 문",
+      "note": "숫자 7, 등대 안에 맞는 문이 없음"
+    }
+  ],
+  "ending": "아침, 등대 1층. 서연이 은색 열쇠를 앞치마 주머니에 넣는다."
+}
