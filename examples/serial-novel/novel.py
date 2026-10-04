@@ -41,7 +41,7 @@ import uuid
 from typing import Any, Iterator
 
 KIT_VERSION = "0.1.0"
-RENDER_VERSION = "1"
+RENDER_VERSION = "2"
 RECORD_SCHEMA = 1
 
 ID_RE = re.compile(r"[a-z][a-z0-9_-]{0,31}")
@@ -863,38 +863,52 @@ def fold(novel: Novel) -> Fold:
 # ---------------------------------------------------------------------------
 
 
+def flat(text: Any) -> str:
+    """One line of text: free text in a record may hold line breaks, which split a rendered item."""
+    return " ".join(str(text).split())
+
+
+def fact_line(fact: dict[str, Any], state: FoldState) -> str:
+    who = ", ".join(state.label(k) for k in fact["knowers"])
+    return f"[{who}] {flat(fact['text'])} ({MODE_KO[fact['mode']]})"
+
+
+def update_line(cid: str, update: dict[str, Any], state: FoldState) -> str:
+    parts = []
+    if "status" in update:
+        parts.append(STATUS_KO[update["status"]])
+    if update.get("location"):
+        parts.append(f"위치 {flat(update['location'])}")
+    if update.get("condition"):
+        parts.append(flat(update["condition"]))
+    parts += [f"앎: {flat(item)}" for item in update.get("learned", [])]
+    return f"{state.label(cid)}: {' | '.join(parts)}"
+
+
+def thread_line(thread: dict[str, Any], state: FoldState) -> str:
+    title = flat(state.threads[thread["id"]].title)
+    note = f" — {flat(thread['note'])}" if thread.get("note") else ""
+    return f"{OP_KO[thread['op']]} `{thread['id']}` {title}{note}"
+
+
 def render_episode(novel: Novel, number: int, rec: dict[str, Any], state: FoldState) -> str:
-    lines = [f"# {number}화 기록 · {rec['title']}", "", "## 요약", rec["summary"].strip(), ""]
-    lines.append(f"한 줄: {rec['logline'].strip()}")
+    lines = [f"# {number}화 기록 · {flat(rec['title'])}", "", "## 요약", rec["summary"].strip(), ""]
+    lines.append(f"한 줄: {flat(rec['logline'])}")
     if rec.get("story_time"):
-        lines.append(f"이야기 속 시점: {rec['story_time']}")
+        lines.append(f"이야기 속 시점: {flat(rec['story_time'])}")
     if rec.get("facts"):
         lines += ["", "## 사실"]
-        for fact in rec["facts"]:
-            who = ", ".join(state.label(k) for k in fact["knowers"])
-            lines.append(f"- [{who}] {fact['text']} ({MODE_KO[fact['mode']]})")
+        lines += [f"- {fact_line(fact, state)}" for fact in rec["facts"]]
     updates = rec.get("character_updates", {})
     if updates or rec.get("cast"):
         lines += ["", "## 인물"]
         names = [state.label(c) for c in rec.get("cast", [])]
         if names:
             lines.append(f"- 등장: {', '.join(names)}")
-        for cid, update in updates.items():
-            parts = []
-            if "status" in update:
-                parts.append(STATUS_KO[update["status"]])
-            if update.get("location"):
-                parts.append(f"위치 {update['location']}")
-            if update.get("condition"):
-                parts.append(update["condition"])
-            parts += [f"앎: {item}" for item in update.get("learned", [])]
-            lines.append(f"- {state.label(cid)}: {' | '.join(parts)}")
+        lines += [f"- {update_line(cid, update, state)}" for cid, update in updates.items()]
     if rec.get("threads"):
         lines += ["", "## 떡밥"]
-        for thread in rec["threads"]:
-            title = state.threads[thread["id"]].title
-            note = f" — {thread['note']}" if thread.get("note") else ""
-            lines.append(f"- {OP_KO[thread['op']]} `{thread['id']}` {title}{note}")
+        lines += [f"- {thread_line(thread, state)}" for thread in rec["threads"]]
     lines += ["", "## 끝", rec["ending"].strip(), ""]
     return "\n".join(lines)
 
@@ -1330,16 +1344,105 @@ def recall_from_files(result: Fold, queries: list[str], candidates: list[int]) -
     return sorted(scores, key=lambda n: (-scores[n], n))
 
 
-def recalled_facts(rec: dict[str, Any], queries: list[str], limit: int = 4) -> list[str]:
-    """The *limit* facts of a recalled episode that best match the queries, in record order.
+SENTENCE_TERMINATORS = ".!?…"
+# Below this share a recalled episode has room for its heading and little else, so fewer
+# episodes are shown instead (the default 1,200-character budget still shows three).
+MIN_RECALL_SHARE = 300
 
-    An episode is recalled because something in it matched; taking its first facts dropped the
-    match whenever it sat further down a long record.
+
+def closes(char: str) -> bool:
+    """A closing quote or bracket, by Unicode category rather than a hand-kept list."""
+    return char in "\"'" or unicodedata.category(char) in ("Pe", "Pf")
+
+
+def sentences(text: str) -> list[str]:
+    """Split prose after a run of . ! ? or …, then any closing quotes or brackets, then a space.
+
+    A decimal point is not followed by a space, and a last sentence without a final period is
+    kept; line breaks count as spaces.
     """
-    facts = [fact["text"] for fact in rec.get("facts", [])]
+    prose = flat(text)
+    out: list[str] = []
+    start = i = 0
+    while i < len(prose):
+        if prose[i] not in SENTENCE_TERMINATORS:
+            i += 1
+            continue
+        while i < len(prose) and prose[i] in SENTENCE_TERMINATORS:
+            i += 1
+        while i < len(prose) and closes(prose[i]):
+            i += 1
+        if i < len(prose) and prose[i] == " ":
+            out.append(prose[start:i])
+            start = i + 1
+    out.append(prose[start:])
+    return [s.strip() for s in out if s.strip()]
+
+
+def excerpt_candidates(rec: dict[str, Any], state: FoldState) -> list[str]:
+    """Quotable items of a record, in the order ``render_episode`` shows them.
+
+    Built from the record with the renderer's own item formatters, not by re-reading rendered
+    text: re-split into physical lines, a fact holding a line break lost its knowers and mode.
+    The title is left to the recall heading; the summary and the ending are split into sentences
+    labelled with their section.
+    """
+    lines = [f"요약: {s}" for s in sentences(rec["summary"])]
+    lines.append(f"한 줄: {flat(rec['logline'])}")
+    if rec.get("story_time"):
+        lines.append(f"이야기 속 시점: {flat(rec['story_time'])}")
+    lines += [fact_line(fact, state) for fact in rec.get("facts", [])]
+    names = [state.label(c) for c in rec.get("cast", [])]
+    if names:
+        lines.append(f"등장: {', '.join(names)}")
+    updates = rec.get("character_updates", {})
+    lines += [update_line(cid, update, state) for cid, update in updates.items()]
+    lines += [thread_line(thread, state) for thread in rec.get("threads", [])]
+    lines += [f"끝: {s}" for s in sentences(rec["ending"])]
+    return lines
+
+
+def recall_excerpt(
+    state: FoldState,
+    number: int,
+    queries: list[str],
+    limit: int = 4,
+    room: int | None = None,
+) -> list[str]:
+    """Up to *limit* items of an episode's record that match the queries, in document order.
+
+    Quoting record items keeps what the record says about a fact (who knows it, and whether it
+    is a fact, a belief or a claim) and reaches a match in the summary or the ending. Priority:
+    each query's best item, in query order (``next.md``, open threads, the latest tail) — ranked
+    on the summed score alone, a short query such as a thread title filled every slot — then the
+    rest by summed score, ties in document order. *room* (characters, rendered as ``- item``
+    lines) is spent in that priority before document order is restored. Items are never cut: a
+    cut dropped the knowers or the mode, or kept a prefix that missed the match, so an item that
+    does not fit is skipped.
+    """
+    candidates = excerpt_candidates(state.records[number], state)
+    grams = [bigrams(line) for line in candidates]
     query_grams = [bigrams(q) for q in queries]
-    best = sorted(range(len(facts)), key=lambda i: (-overlap(facts[i], query_grams), i))[:limit]
-    return [facts[i] for i in sorted(best)]
+    order: list[int] = []
+    for query in query_grams:
+        shared = [len(g & query) for g in grams]
+        if shared and max(shared) > 0 and shared.index(max(shared)) not in order:
+            order.append(shared.index(max(shared)))
+    order += sorted(
+        (i for i in range(len(candidates)) if i not in order),
+        key=lambda i: (-overlap(candidates[i], query_grams), i),
+    )
+    kept: list[int] = []
+    for i in order:
+        if len(kept) == limit:
+            break
+        if room is not None:
+            cost = len(candidates[i]) + 3  # "- " and the line break
+            if cost > room:
+                continue
+            room -= cost
+        kept.append(i)
+    return [candidates[i] for i in sorted(kept)]
 
 
 def recall(novel: Novel, result: Fold, index_status: str) -> tuple[list[int], str]:
@@ -1542,20 +1645,25 @@ def build_draft_sections(
 
     ranked, path_note = recall(novel, result, index_status)
     queries = recall_queries(novel, result)
+    # An equal share for each shown episode, spent in query priority: clipping the joined rows
+    # from the top let one episode's long items push out the first query's match and every
+    # episode after it. A small budget shows fewer episodes rather than headings alone.
+    recall_budget = int(budget["recall"])
+    shown = ranked[: max(1, recall_budget // MIN_RECALL_SHARE)]
+    share = recall_budget // max(len(shown), 1)
     recall_rows: list[str] = []
-    for n in ranked:
-        rec = records[n]
-        recall_rows.append(f"### {n}화 · {rec['title']} — {rec['logline']}")
-        recall_rows += [f"- {text}" for text in recalled_facts(rec, queries)]
-    kept, dropped = clip_lines(recall_rows, budget["recall"])
-    sections.append(
-        Section(
-            "recall",
-            "관련 과거 기록",
-            "\n".join(kept) or "(없음)",
-            note=f"회수: {path_note}" + (f", {dropped}줄 탈락" if dropped else ""),
-        )
-    )
+    for n in shown:
+        heading = f"### {n}화 · {flat(records[n]['title'])}"
+        recall_rows.append(heading)
+        excerpt = recall_excerpt(state, n, queries, room=share - len(heading) - 1)
+        recall_rows += [f"- {line}" for line in excerpt]
+    kept, dropped = clip_lines(recall_rows, recall_budget)
+    note = f"회수: {path_note}"
+    if len(shown) < len(ranked):
+        note += f", 예산 때문에 화 {len(ranked) - len(shown)}개 생략"
+    if dropped:
+        note += f", {dropped}줄 탈락"
+    sections.append(Section("recall", "관련 과거 기록", "\n".join(kept) or "(없음)", note=note))
     return sections
 
 
@@ -2189,7 +2297,7 @@ def cmd_install_hermes(novel: Novel, home: Path, uninstall: bool, force: bool) -
         args='--registry "$(dirname "$0")/novel-registry.json" status --all --attention',
     )
     skill_path = home / "skills" / "novel-desk" / "SKILL.md"
-    skill_text = SKILL.format(cmd=f"{sys.executable} {kit}")
+    skill_text = SKILL.format(cmd=f"{shlex.quote(sys.executable)} {shlex.quote(str(kit))}")
     lines: list[str] = []
     with registry_lock(registry):
         novels = load_registry(registry)
@@ -2423,8 +2531,8 @@ def cmd_search(novel: Novel, query: str, top_k: int) -> str:
     rows = [f"=== 파일 순위 검색 결과{' (' + note + ')' if note else ''} ==="]
     for number in ranked:
         rec = result.state.records[number]
-        rows.append(f"### {number}화 · {rec['title']} — {rec['logline']}")
-        rows += [f"- {fact['text']}" for fact in rec.get("facts", [])]
+        rows.append(f"### {number}화 · {flat(rec['title'])}")
+        rows += [f"- {line}" for line in recall_excerpt(result.state, number, [query])]
     return "\n".join(rows)
 
 

@@ -1518,7 +1518,182 @@ def test_recall_keeps_the_fact_that_matched_not_just_the_first_four(kit, novel_d
     out = ok(kit, "--novel", novel_dir, "next")
     assert out.startswith("MODE: DRAFT")
     recall = out.split("=== 관련 과거 기록 ===", 1)[1].split("\n=== ", 1)[0]
-    assert "### 1화" in recall and target in recall
+    state = kit.fold(kit.Novel(novel_dir)).state
+    line = kit.fact_line({"text": target, "knowers": ["seoyeon"], "mode": "fact"}, state)
+    assert "### 1화" in recall and f"- {line}" in recall
+
+
+# ---------------------------------------------------------------------------
+# Fresh-eyes review regressions
+# ---------------------------------------------------------------------------
+
+
+def test_excerpt_candidates_follow_the_record_with_the_renderers_formatters(kit, novel_dir, no_mm):
+    state = kit.fold(kit.Novel(novel_dir)).state
+    rec = {
+        "summary": "첫 문장이다. 둘째 문장이다",
+        "logline": "한 줄 요약",
+        "story_time": "밤",
+        "facts": [{"text": "사실 하나", "knowers": ["seoyeon"], "mode": "claim"}],
+        "cast": ["seoyeon"],
+        "character_updates": {"seoyeon": {"location": "등대"}},
+        "threads": [{"id": "t-key", "op": "advance", "note": "메모"}],
+        "ending": "끝 문장이다.",
+    }
+    who = state.label("seoyeon")
+    assert kit.excerpt_candidates(rec, state) == [
+        "요약: 첫 문장이다.",
+        "요약: 둘째 문장이다",
+        "한 줄: 한 줄 요약",
+        "이야기 속 시점: 밤",
+        f"[{who}] 사실 하나 (주장)",
+        f"등장: {who}",
+        f"{who}: 위치 등대",
+        f"진전 `t-key` {state.threads['t-key'].title} — 메모",
+        "끝: 끝 문장이다.",
+    ]
+    novel = kit.Novel(novel_dir)
+    for number, record in state.records.items():
+        rendered = kit.render_episode(novel, number, record, state).splitlines()
+        assert all(f"- {kit.fact_line(f, state)}" in rendered for f in record["facts"])
+
+
+def test_file_search_quotes_who_knows_what_kind_and_the_summary_sentence(kit, novel_dir, no_mm):
+    # A belief used to read as a plain fact, and a match in the summary showed nothing.
+    state = kit.fold(kit.Novel(novel_dir)).state
+    belief = next(f for f in state.records[5]["facts"] if f["mode"] == "belief")
+    out = ok(kit, "--novel", novel_dir, "search", "필체 가계부")
+    assert f"- {kit.fact_line(belief, state)}" in out and "(믿음)" in out
+    sentence = next(s for s in kit.sentences(state.records[2]["summary"]) if "얼음찜질" in s)
+    out = ok(kit, "--novel", novel_dir, "search", "얼음찜질", "--top-k", "1")
+    assert out.count("### ") == 1 and "### 2화" in out and f"- 요약: {sentence}" in out
+
+
+def test_desk_commands_survive_a_hermes_home_with_spaces(kit, tmp_path, no_mm):
+    novel = copy_sample(tmp_path / "misty")
+    home = tmp_path / "Hermes Home"
+    ok(kit, "--novel", novel, "install-hermes", "--hermes-home", home)
+    skill = (home / "skills" / "novel-desk" / "SKILL.md").read_text(encoding="utf-8")
+    argv = shlex.split(re.search(r"`([^`]+ list)`", skill).group(1))
+    assert argv[1:] == [str(home / "scripts" / "novel-kit" / "novel.py"), "list"]
+    env = {k: v for k, v in os.environ.items() if k != "NOVEL_REGISTRY"}
+    env["HERMES_HOME"] = str(home)
+    done = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0 and "misty" in done.stdout, done.stderr
+
+
+# ---------------------------------------------------------------------------
+# Round 8 regressions: excerpt candidates come from the record, budget goes by priority
+# ---------------------------------------------------------------------------
+
+
+def test_sentences_split_after_quotes_and_ellipses_but_not_decimals(kit):
+    assert kit.sentences("서연은 “문을 닫아라.” 도윤은 열쇠를 숨겼다.") == [
+        "서연은 “문을 닫아라.”",
+        "도윤은 열쇠를 숨겼다.",
+    ]
+    assert kit.sentences("서연은 멈췄다… 도윤은 열쇠를 숨겼다.") == [
+        "서연은 멈췄다…",
+        "도윤은 열쇠를 숨겼다.",
+    ]
+    assert kit.sentences("물이 3.5미터 차올랐다.\n끝나지 않은 문장") == [
+        "물이 3.5미터 차올랐다.",
+        "끝나지 않은 문장",
+    ]
+    # Round 9: closers are recognised by Unicode category, not a hand-kept list.
+    assert kit.sentences("He waited [quietly.] Then he left.") == [
+        "He waited [quietly.]",
+        "Then he left.",
+    ]
+    assert kit.sentences("그는 기다렸다【조용히.】 그녀가 열쇠를 숨겼다.") == [
+        "그는 기다렸다【조용히.】",
+        "그녀가 열쇠를 숨겼다.",
+    ]
+
+
+def test_a_multiline_fact_stays_one_attributed_item_everywhere(kit, novel_dir, no_mm):
+    # Round 8: re-splitting rendered text into physical lines dropped [독자] and (믿음).
+    path = novel_dir / "memory" / "records" / "ep-0001.json"
+    rec = json.loads(path.read_text(encoding="utf-8"))
+    text = "서연은 발신인이 누구인지 모른다.\n붉은 부엉이 암호는 만석이 보낸 것이다.\n도윤의 추측일 뿐이다."
+    rec["facts"].append({"text": text, "knowers": ["reader"], "mode": "belief"})
+    path.write_text(json.dumps(rec, ensure_ascii=False, indent=2), encoding="utf-8")
+    line = (
+        "[독자] 서연은 발신인이 누구인지 모른다. 붉은 부엉이 암호는 만석이 보낸 것이다. "
+        "도윤의 추측일 뿐이다. (믿음)"
+    )
+    assert f"- {line}" in ok(kit, "--novel", novel_dir, "search", "붉은 부엉이 암호")
+    (novel_dir / "next.md").write_text("붉은 부엉이 암호\n", encoding="utf-8")
+    out = ok(kit, "--novel", novel_dir, "next")
+    assert out.startswith("MODE: DRAFT")
+    assert f"- {line}" in out.split("=== 관련 과거 기록 ===", 1)[1].split("\n=== ", 1)[0]
+    cache = (novel_dir / "memory" / "episodes" / "ep-0001.md").read_text(encoding="utf-8")
+    assert f"- {line}" in cache.splitlines()
+
+
+def test_a_long_summary_cannot_push_out_the_first_querys_match_or_later_episodes(
+    kit, novel_dir, no_mm
+):
+    # Round 8: rows clipped from the top in document order let a long summary evict the item
+    # the first query picked, and every recalled episode after it.
+    path = novel_dir / "memory" / "records" / "ep-0001.json"
+    rec = json.loads(path.read_text(encoding="utf-8"))
+    rec["summary"] = (
+        "깊은 안개가 " + "등대와 선착장과 방파제를 차례로 덮고 " * 27 + "서연은 기다린다."
+    )
+    assert len(rec["summary"]) <= 600
+
+    def long_fact(head):
+        return {
+            "text": (head + " " + "젖은 밧줄과 녹슨 경첩 소리가 이어진다 " * 10)[:196],
+            "knowers": ["seoyeon"],
+            "mode": "fact",
+        }
+
+    rec["facts"] = [long_fact("푸른 나비"), long_fact("흰 갈매기"), long_fact("청동 물고기")]
+    # An open thread titled after the summary makes a query pick that long summary, so episode 1
+    # would take most of the budget without its share.
+    rec["threads"].append({"id": "t-fog", "op": "open", "title": "깊은 안개", "note": ""})
+    path.write_text(json.dumps(rec, ensure_ascii=False, indent=2), encoding="utf-8")
+    novel = kit.Novel(novel_dir)
+    state = kit.fold(novel).state
+    who = state.label("seoyeon")
+    heading = f"### 1화 · {rec['title']}"
+    excerpt = kit.recall_excerpt(
+        state,
+        1,
+        ["청동 물고기", "깊은 안개", "푸른 나비", "흰 갈매기"],
+        room=1200 // 3 - len(heading) - 1,
+    )
+    assert any(line.startswith(f"[{who}] 청동 물고기") for line in excerpt)
+    (novel_dir / "next.md").write_text("청동 물고기\n", encoding="utf-8")
+    out = ok(kit, "--novel", novel_dir, "next")
+    recall = out.split("=== 관련 과거 기록 ===", 1)[1].split("\n=== ", 1)[0]
+    assert f"- [{who}] 청동 물고기" in recall
+    assert [n for n in (1, 2, 3) if f"### {n}화" in recall] == [1, 2, 3]
+    assert len(recall.strip()) <= 1200
+    # Each episode's block stays within its share, so one episode cannot crowd out another.
+    blocks = [b for b in re.split(r"(?m)^(?=### )", recall.strip()) if b.strip()]
+    assert len(blocks) == 3 and all(len(b.strip()) <= 1200 // 3 for b in blocks)
+    # Round 9: cutting an item to fit dropped its mode or kept a prefix that missed the match.
+    # Every quoted item is a whole candidate of its episode.
+    whole = {n: set(kit.excerpt_candidates(state.records[n], state)) for n in (1, 2, 3)}
+    episode = 0
+    for row in recall.strip().splitlines():
+        if row.startswith("### "):
+            episode = int(row[4:].split("화", 1)[0])
+        else:
+            assert row[2:] in whole[episode], row
+
+
+def test_a_small_recall_budget_shows_fewer_episodes_with_room_for_items(kit, novel_dir, no_mm):
+    # Round 9: headings over their share were still appended, and clipping evicted later ones.
+    with open(novel_dir / "novel.toml", "a", encoding="utf-8") as handle:
+        handle.write("\n[pack.budget]\nrecall = 300\n")
+    out = ok(kit, "--novel", novel_dir, "next")
+    recall = out.split("=== 관련 과거 기록 ===", 1)[1].split("\n=== ", 1)[0].strip()
+    assert recall.count("### ") == 1 and "\n- " in recall and len(recall) <= 300
+    assert "예산 때문에 화 2개 생략" in out
 
 
 # ---------------------------------------------------------------------------
