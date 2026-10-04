@@ -1472,6 +1472,56 @@ def test_install_never_changes_a_linked_file_it_leaves_in_place(kit, tmp_path, n
 
 
 # ---------------------------------------------------------------------------
+# Post-commit review regressions
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.requires_symlinks
+def test_init_refuses_a_linked_managed_folder_before_writing_anything(kit, tmp_path, no_mm):
+    root = tmp_path / "harbor"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    root.mkdir()
+    (root / "memory").symlink_to(outside, target_is_directory=True)
+    code, _, err = run(kit, "init", root, "--slug", "harbor")
+    assert code == 1 and "심볼릭 링크" in err
+    assert list(outside.iterdir()) == [] and not (root / "novel.toml").exists()
+
+
+def test_install_refuses_a_registry_path_that_is_a_folder_before_writing(kit, tmp_path, no_mm):
+    novel = copy_sample(tmp_path / "misty")
+    home = tmp_path / "hermes-home"
+    (home / "scripts" / "novel-registry.json").mkdir(parents=True)
+    code, _, err = run(kit, "--novel", novel, "install-hermes", "--hermes-home", home)
+    assert code == 1 and "novel-registry.json" in err and "하나도 바꾸지 않았습니다" in err
+    assert not (home / "scripts" / "novel-kit").exists()
+    assert not (home / "scripts" / "novel-next-misty.sh").exists()
+
+
+def test_recall_keeps_the_fact_that_matched_not_just_the_first_four(kit, novel_dir, no_mm):
+    # An old episode recalled for its seventh fact used to show only its first four facts.
+    path = novel_dir / "memory" / "records" / "ep-0001.json"
+    rec = json.loads(path.read_text(encoding="utf-8"))
+    rec["facts"] += [
+        {
+            "text": f"등대 창고 선반 {i}번 칸에는 젖은 밧줄 뭉치가 놓여 있다.",
+            "knowers": ["seoyeon"],
+            "mode": "fact",
+        }
+        for i in range(1, 5)
+    ]
+    target = "지하 저장고 문에는 청동 물고기 모양의 손잡이가 달려 있다."
+    rec["facts"].append({"text": target, "knowers": ["seoyeon"], "mode": "fact"})
+    path.write_text(json.dumps(rec, ensure_ascii=False, indent=2), encoding="utf-8")
+    next_md = "서연이 지하 저장고 문의 청동 물고기 손잡이를 다시 떠올린다.\n"
+    (novel_dir / "next.md").write_text(next_md, encoding="utf-8")
+    out = ok(kit, "--novel", novel_dir, "next")
+    assert out.startswith("MODE: DRAFT")
+    recall = out.split("=== 관련 과거 기록 ===", 1)[1].split("\n=== ", 1)[0]
+    assert "### 1화" in recall and target in recall
+
+
+# ---------------------------------------------------------------------------
 # Public-artefact hygiene
 # ---------------------------------------------------------------------------
 

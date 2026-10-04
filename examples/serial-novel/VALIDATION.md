@@ -10,7 +10,7 @@
 uv run pytest packages/memtomem/tests/test_serial_novel_kit.py
 ```
 
-100개 통과(약 100초). memtomem 이 필요한 시험은 실제 `mm` 하위 프로세스를 소켓을 막은 채 `minimal` 프로필(BM25,
+103개 통과(약 100초). memtomem 이 필요한 시험은 실제 `mm` 하위 프로세스를 소켓을 막은 채 `minimal` 프로필(BM25,
 내려받기 없음)로 실행하고, 작품 전용 저장소만 씁니다. Windows 에서는 키트가 `fcntl` 을 쓰므로 건너뜁니다.
 
 | 확인 | 결과 |
@@ -24,7 +24,7 @@ uv run pytest packages/memtomem/tests/test_serial_novel_kit.py
 | 여러 작품 | 색인·잠금 분리, 한 작품 보류가 다른 작품을 막지 않음, 상태 보고는 작품별로 묶음 |
 | 팩 상한 | 최종 출력 길이로 판정, 기록 500개 압력 시험에서 상한 안 |
 
-변이 검사(한 번 실행): 핵심 동작 25곳을 일부러 망가뜨렸을 때 모두 해당 시험이 실패했습니다. README 의 명령
+변이 검사(한 번 실행): 핵심 동작 28곳을 일부러 망가뜨렸을 때 모두 해당 시험이 실패했습니다. README 의 명령
 인자·cron 플래그·링크, `manifest.json` 생성 코드, 공개물 위생을 하나씩 망가뜨린 9곳에서도 문서 검사 시험이
 실패했습니다.
 

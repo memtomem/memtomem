@@ -111,7 +111,7 @@ python3 novel.py --novel ~/novels/harbor install-hermes
 `$HERMES_HOME`(기본 `~/.hermes`)에 키트 사본 `scripts/novel-kit/novel.py`, 작품별
 `scripts/novel-next-harbor.sh`, 공용 `scripts/novel-status.sh`, 대화 스킬 `skills/novel-desk/` 를 설치하고
 작품을 `scripts/novel-registry.json` 에 등록합니다. 설치할 파일이
-이미 있고 내용이 다르면 아무것도 바꾸지 않고 멈춥니다(`--force` 로 교체). 끝에 출력되는 cron 명령으로
+이미 있고 내용이 다르면 설치할 파일은 하나도 바꾸지 않고 멈춥니다(`--force` 로 교체). 끝에 출력되는 cron 명령으로
 job 을 만듭니다.
 
 ```bash

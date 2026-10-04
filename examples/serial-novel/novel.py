@@ -1228,9 +1228,13 @@ def check_layout(novel: Novel) -> None:
     maintenance into manuscript loss) and a symlinked manuscript is chmod-ed in place of the real
     file. The kit never writes into an existing trash entry, so those archives are not scanned.
     """
-    root = novel.root
+    check_managed_trees(novel.root)
+
+
+def check_managed_trees(root: Path) -> None:
+    """The body of :func:`check_layout`; ``init`` calls it before a novel folder is complete."""
     for rel in MANAGED_TREES:
-        found = find_symlink(root / rel, skip=novel.trash_dir)
+        found = find_symlink(root / rel, skip=root / "drafts" / ".trash")
         if found is not None:
             raise InvariantError(f"심볼릭 링크는 쓰지 않습니다: {found.relative_to(root)}")
         if (root / rel).exists() and not (root / rel).is_dir():
@@ -1306,6 +1310,11 @@ def recall_queries(novel: Novel, result: Fold) -> list[str]:
     return [q for q in queries if q.strip()]
 
 
+def overlap(text: str, query_grams: list[set[str]]) -> float:
+    grams = bigrams(text)
+    return sum(len(grams & q) / (len(q) or 1) for q in query_grams)
+
+
 def recall_from_files(result: Fold, queries: list[str], candidates: list[int]) -> list[int]:
     scores: dict[int, float] = {}
     query_grams = [bigrams(q) for q in queries]
@@ -1315,11 +1324,22 @@ def recall_from_files(result: Fold, queries: list[str], candidates: list[int]) -
             [rec["title"], rec["logline"], rec["summary"], rec["ending"]]
             + [f["text"] for f in rec.get("facts", [])]
         )
-        grams = bigrams(blob)
-        score = sum(len(grams & q) / (len(q) or 1) for q in query_grams)
+        score = overlap(blob, query_grams)
         if score > 0:
             scores[number] = score
     return sorted(scores, key=lambda n: (-scores[n], n))
+
+
+def recalled_facts(rec: dict[str, Any], queries: list[str], limit: int = 4) -> list[str]:
+    """The *limit* facts of a recalled episode that best match the queries, in record order.
+
+    An episode is recalled because something in it matched; taking its first facts dropped the
+    match whenever it sat further down a long record.
+    """
+    facts = [fact["text"] for fact in rec.get("facts", [])]
+    query_grams = [bigrams(q) for q in queries]
+    best = sorted(range(len(facts)), key=lambda i: (-overlap(facts[i], query_grams), i))[:limit]
+    return [facts[i] for i in sorted(best)]
 
 
 def recall(novel: Novel, result: Fold, index_status: str) -> tuple[list[int], str]:
@@ -1521,11 +1541,12 @@ def build_draft_sections(
     )
 
     ranked, path_note = recall(novel, result, index_status)
+    queries = recall_queries(novel, result)
     recall_rows: list[str] = []
     for n in ranked:
         rec = records[n]
         recall_rows.append(f"### {n}화 · {rec['title']} — {rec['logline']}")
-        recall_rows += [f"- {fact['text']}" for fact in rec.get("facts", [])[:4]]
+        recall_rows += [f"- {text}" for text in recalled_facts(rec, queries)]
     kept, dropped = clip_lines(recall_rows, budget["recall"])
     sections.append(
         Section(
@@ -2145,8 +2166,9 @@ def registry_lock(path: Path) -> Iterator[None]:
 def cmd_install_hermes(novel: Novel, home: Path, uninstall: bool, force: bool) -> str:
     """Install or remove one novel's Hermes wiring; never replace a changed file without --force.
 
-    Everything that will be written is checked first, so a refused install changes nothing. An
-    I/O failure after the checks keeps the steps already done, and the same command finishes.
+    Everything that will be written is checked first, so a refused install replaces no installed
+    file (only the registry lock file may appear). An I/O failure after the checks keeps the steps
+    already done, and the same command finishes.
     """
     scripts = home / "scripts"
     registry = scripts / "novel-registry.json"
@@ -2200,7 +2222,8 @@ def cmd_install_hermes(novel: Novel, home: Path, uninstall: bool, force: bool) -
             (skill_path, skill_text.encode("utf-8"), 0o644),
         ]
         blocked = []
-        for path, _, _ in plan:
+        # The registry is written last, so a bad shape there must be caught here, not after.
+        for path in [*(path for path, _, _ in plan), registry]:
             for ancestor in [*reversed(path.relative_to(home).parents), path]:
                 candidate = home / ancestor
                 if candidate == path:
@@ -2212,7 +2235,7 @@ def cmd_install_hermes(novel: Novel, home: Path, uninstall: bool, force: bool) -
             raise KitError(
                 "설치 경로가 파일·폴더 모양과 맞지 않습니다: "
                 + ", ".join(sorted(set(blocked)))
-                + " — 아무것도 바꾸지 않았습니다."
+                + " — 설치할 파일은 하나도 바꾸지 않았습니다."
             )
         changed = [
             path
@@ -2222,7 +2245,7 @@ def cmd_install_hermes(novel: Novel, home: Path, uninstall: bool, force: bool) -
         if changed and not force:
             names = ", ".join(str(path) for path in changed)
             raise KitError(
-                f"이미 있고 내용이 다른 파일: {names} — 아무것도 바꾸지 않았습니다. "
+                f"이미 있고 내용이 다른 파일: {names} — 설치할 파일은 하나도 바꾸지 않았습니다. "
                 "교체하려면 --force (공용 키트를 바꾸면 등록된 모든 작품에 적용됩니다)."
             )
         # No rollback: every step is an atomic replace (content and mode land together) and a rerun
@@ -2325,6 +2348,8 @@ def cmd_init(path: Path, slug: str, title: str, width: int) -> str:
         raise KitError(f"slug 형식 오류({ID_RE.pattern}): {slug!r}")
     root = path.expanduser().resolve()
     root.mkdir(parents=True, exist_ok=True)
+    # Before any write: a linked ``memory`` or ``.kit`` would receive the folders and the kit copy.
+    check_managed_trees(root)
     created = []
     toml_path = root / "novel.toml"
     if not toml_path.exists():
@@ -2346,11 +2371,7 @@ def cmd_init(path: Path, slug: str, title: str, width: int) -> str:
             created.append(name)
     for directory in ("canon", "drafts", "memory/records"):
         (root / directory).mkdir(parents=True, exist_ok=True)
-    kit_copy = root / ".kit" / "novel.py"
-    for path in (kit_copy.parent, kit_copy):
-        if path.is_symlink():
-            raise KitError(f"심볼릭 링크는 쓰지 않습니다: {path}")
-    atomic_write_bytes(kit_copy, Path(__file__).resolve().read_bytes())
+    atomic_write_bytes(root / ".kit" / "novel.py", Path(__file__).resolve().read_bytes())
     Novel(root)
     return f"작품 폴더를 만들었습니다: {root}\n새로 쓴 파일: {', '.join(created) or '없음'}"
 
