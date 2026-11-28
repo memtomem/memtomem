@@ -40,7 +40,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   `mem_add` key cannot replay a decision. New category `decisions`: the `core` (9) and
   `standard` (39) tool sets are unchanged and `full` is 95. No workflow calls the action
   yet and nothing reads the records back; both are later work.
-- **`update` gains an opt-in `backfill` mode that reaches commits older than the latest ten
+- **`update` (renamed `harvest`, see Changed below) gains an opt-in `backfill` mode that reaches commits older than the latest ten
   (#3579).** Every mode read only the latest ten commits, so when more than ten landed
   between two runs, `incremental` never saw the excess. `backfill` (shorthand `b`, only as
   the whole first word, so `topic backfill plan` stays a `topic` run) lists the latest 100
@@ -59,6 +59,23 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   0.7.2 or later with `MEMTOMEM_EXTRA_TOOLS=mem_update_coverage`, as the other two
   recording modes do. Plugins: `claude` 0.5.46, `codex` 0.3.44, `opencode` 0.3.42,
   `kimi` 0.2.32, `antigravity` 0.2.23.
+
+### Changed
+
+- **Breaking for anyone who types the old name: the `update` workflow is now `harvest`.**
+  `/memtomem:update` collided with `mm context update` and `claude update`, two commands that
+  do something else entirely. Invoke `/memtomem:harvest` (Claude Code), `$memtomem-harvest`
+  (Codex), `/memtomem-harvest` (OpenCode, Cursor) or `memtomem-harvest` (Kimi Code,
+  Antigravity); no alias keeps the old name. Modes, arguments and behavior are unchanged.
+  What the workflow writes is unchanged too: items still carry the `memory-update` and
+  `memory-update-item` tags and `update-item:` idempotency keys, and the coverage tool keeps
+  its name `mem_update_coverage`, so duplicate checks, `brief`, and review coverage continue
+  across the rename. Kimi Code copies skills by hand: delete
+  `~/.kimi-code/skills/memtomem-update/` after copying the new set. A project-level copy of
+  `memtomem-update` made for Cursor or Antigravity also stays until you delete it. Plugins:
+  `claude` 0.5.47, `codex` 0.3.45, `opencode` 0.3.42, `kimi` 0.2.33, `antigravity` 0.2.24,
+  `cursor` 0.1.1, `hermes` 0.1.30 (README only). The Git-installed hosts get a new version
+  because `main` already served their previous numbers with the old name.
 
 ### Fixed
 

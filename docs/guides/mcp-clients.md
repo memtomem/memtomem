@@ -23,7 +23,7 @@
 > transports and their flags live on `memtomem-server`.
 
 Normal registrations contain the server command and, for a client that runs
-memtomem's `update` workflow (Claude Code, Codex, OpenCode, Kimi Code,
+memtomem's `harvest` workflow (Claude Code, Codex, OpenCode, Kimi Code,
 Antigravity CLI), `MEMTOMEM_EXTRA_TOOLS=mem_update_coverage`. That variable is not a
 setting: it exposes the one tool the workflow needs outside `topic` mode, and
 the server reads it at launch, before any configuration, so `config.json`
@@ -343,7 +343,7 @@ A manual `[mcp_servers.memtomem]` section also takes precedence over the
 plugin from Option A: with both present, only the manual entry's server runs
 (name-keyed; measured on codex-cli 0.145.0), so it also needs the plugin's
 `env = { MEMTOMEM_EXTRA_TOOLS = "mem_update_coverage" }` for the plugin's
-`memtomem-update` skill to run outside `topic` mode. Registering the manual entry
+`memtomem-harvest` skill to run outside `topic` mode. Registering the manual entry
 under a different name instead would run both servers — see the
 [Codex integration guide](integrations/codex.md) for details.
 
@@ -498,7 +498,7 @@ agy plugin install https://github.com/memtomem/memtomem/tree/main/packages/memto
 ```
 
 agy starts a plugin's server in the plugin directory, so the plugin's server
-starts at user scope (absolute paths for indexing). Its handoff, brief, update,
+starts at user scope (absolute paths for indexing). Its handoff, brief, harvest,
 search, recall and remember workflows first bind that server to your repository
 with `mem_project_bind`, which needs the repository's tier registered
 (`mm mem init --scope project_local`). Without a registered tier, or outside a
@@ -618,7 +618,7 @@ uses, so the output is identical. Useful as a sanity check between
 | **Schedule** | `mem_schedule_register`, `mem_schedule_list`, `mem_schedule_run_now`, `mem_schedule_delete` (cron-driven compaction, decay, dead-link cleanup, dedup; also reachable as `mem_do` actions) |
 | **Health** | `mem_watchdog`, `mem_cleanup_orphans` |
 | **Import** | `mem_import_notion`, `mem_import_obsidian` |
-| **Maintenance** | `mem_dedup_scan`, `mem_dedup_merge`, `mem_dedup_remove`, `mem_decay_scan`, `mem_decay_expire`, `mem_update_coverage` (which commits the `update` workflow has reviewed for this project; exposed individually to plugin hosts through `MEMTOMEM_EXTRA_TOOLS`) |
+| **Maintenance** | `mem_dedup_scan`, `mem_dedup_merge`, `mem_dedup_remove`, `mem_decay_scan`, `mem_decay_expire`, `mem_update_coverage` (which commits the `harvest` workflow has reviewed for this project; exposed individually to plugin hosts through `MEMTOMEM_EXTRA_TOOLS`) |
 | **Data** | `mem_export`, `mem_import` |
 | **Config** | `mem_stats`, `mem_status`, `mem_config`\*, `mem_embedding_reset`\*, `mem_reset`\* |
 | **Evaluation** | `mem_eval` |
@@ -714,7 +714,7 @@ the `env` block. This is an advanced, explicit override: these values win over
 `config.d/` and `config.json`. For ordinary setup, leave settings out of the
 block and manage them with `mm init`, `mm config`, or the Web UI.
 `MEMTOMEM_EXTRA_TOOLS`, which the registrations above carry for clients that
-run the `update` workflow, is a launch option rather than a setting, so it
+run the `harvest` workflow, is a launch option rather than a setting, so it
 stays.
 
 The `env` block is also where unprefixed variables such as
@@ -729,7 +729,7 @@ the `MEMTOMEM_*` keys of a `.env` file
 
 ### Common Configuration Options
 
-When this entry is for a client that runs memtomem's `update` workflow and
+When this entry is for a client that runs memtomem's `harvest` workflow and
 reads this JSON shape (a Claude Code project `.mcp.json`, Kimi Code,
 Antigravity CLI), also keep `"MEMTOMEM_EXTRA_TOOLS": "mem_update_coverage"`
 in its `env` block. Codex and OpenCode use their own formats, shown in
@@ -761,7 +761,7 @@ The recommended Ollama embedding model is `nomic-embed-text` (768d). To use a di
 ollama pull bge-m3
 ```
 
-When this entry is for a client that runs memtomem's `update` workflow and
+When this entry is for a client that runs memtomem's `harvest` workflow and
 reads this JSON shape (a Claude Code project `.mcp.json`, Kimi Code,
 Antigravity CLI), also keep `"MEMTOMEM_EXTRA_TOOLS": "mem_update_coverage"`
 in its `env` block. Codex and OpenCode use their own formats, shown in

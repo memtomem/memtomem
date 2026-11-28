@@ -285,7 +285,7 @@ def _mcp_requirement(core: dict) -> str:
 def _launch_env(core: dict) -> dict[str, str]:
     return {
         "MEMTOMEM_TOOL_MODE": core["tool_mode"],
-        # The update workflow's coverage tool, by name: the skill's allowlist can then
+        # The harvest workflow's coverage tool, by name: the skill's allowlist can then
         # carry that one tool instead of mem_do, which reaches every registered action.
         "MEMTOMEM_EXTRA_TOOLS": ",".join(core["extra_tools"]),
         # ONNX Runtime 1.29+ uploads telemetry from official Linux and macOS builds unless

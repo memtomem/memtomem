@@ -3,7 +3,7 @@
 Project memory for Codex CLI, backed by the exact-pinned memtomem MCP server:
 `$memtomem-handoff` saves a checkpoint when a session ends and loads it back
 with `resume`, `$memtomem-brief` compiles the project context and the open
-handoff IDs when the next session starts, and `$memtomem-update` turns finished
+handoff IDs when the next session starts, and `$memtomem-harvest` turns finished
 work and recent commits into durable memories (see
 [Project workflows](../../docs/guides/project-workflows.md)). The plugin also
 ships skills for search, date-based recall, status, explicit saves, explicit
@@ -45,7 +45,7 @@ can check both registrations and preview either choice. `keep-manual` leaves a
 canonical `[mcp_servers.memtomem]` entry and the plugin cache unchanged. A
 manual entry that keeps serving needs
 `env = { MEMTOMEM_EXTRA_TOOLS = "mem_update_coverage" }` (the bundled server
-sets it): without it `memtomem-update` stops before writing whenever a coverage
+sets it): without it `memtomem-harvest` stops before writing whenever a coverage
 call is due, while `topic` mode still works.
 
 For project-specific memories, keep the terminal in that project and create

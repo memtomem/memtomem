@@ -217,7 +217,7 @@ async def e5_store(tmp_path, monkeypatch, _e5_tokenizer_file):
         await close_components(comp)
 
 
-# An update item as the workflow writes one: a line per point, paths and
+# A harvest item as the workflow writes one: a line per point, paths and
 # symbols verbatim, then the citation the duplicate check asks for.
 _ITEM_LINES = (
     "zqitem `mem_add` reported `Chunks indexed: 2` for an item appended to a file with two "
@@ -251,7 +251,7 @@ class TestUnderTheE5Profile:
     """The count against the pinned ``multilingual-e5-small`` tokenizer.
 
     The other classes bound chunks with a byte-level tokenizer or not at all.
-    These use the budget the ``update`` and ``handoff`` workflows write under:
+    These use the budget the ``harvest`` and ``handoff`` workflows write under:
     384 tokens, counted by the real tokenizer.
     """
 
