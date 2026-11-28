@@ -389,8 +389,12 @@ row's `rowid`, and the statement would remove that one. The statement
 matches the storage class and the bytes both, so a text id and a BLOB id
 with the same bytes are told apart; two rows that hold the same unreadable
 id in the same class are removed together. For a NULL id the `SELECT`
-prints `null` and an empty `hex`, so `<HEX>` is empty and every row with a
-NULL id is removed at once. Run the `SELECT` again to confirm.
+prints `null` and an empty `hex`, so `<HEX>` is empty and the statement
+removes every row whose id is NULL, not one of them. None of those rows can
+run or be addressed, but each loses its `params` and run history: before
+the `DELETE`, add a replacement with `mm schedule add` for each one still
+wanted, using the `params` that `mm schedule list --json` shows for it. Run
+the `SELECT` again to confirm.
 
 A stored value that cannot be read affects its own schedule only; the others
 keep running and listing. That includes bytes that are not text in the
