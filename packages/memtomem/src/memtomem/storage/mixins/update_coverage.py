@@ -1,4 +1,4 @@
-"""Update review coverage mixin — the commits an ``update`` run has reviewed (#2918).
+"""Update review coverage mixin — the commits a ``harvest`` run has reviewed (#2918).
 
 One row per ``(project_root, sha)``. The ``harvest`` workflow reads the latest
 commits with ``git log`` and asks which of them an earlier run already

@@ -567,7 +567,7 @@ async def test_watchdog_report_ignores_the_binding(tmp_path: Path, plugin_cwd) -
 # What the Antigravity workflows' bind step relies on (#2920)
 # ---------------------------------------------------------------------------
 #
-# handoff, brief and update ship to Antigravity with a bind step that calls this
+# handoff, brief and harvest ship to Antigravity with a bind step that calls this
 # tool through ``mem_do`` and continues only when the result's first line is one
 # of two quoted forms naming exactly the live Git root.
 

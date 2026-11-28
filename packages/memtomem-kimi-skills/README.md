@@ -20,7 +20,7 @@ which current Kimi Code does not read.)
 
 Then either copy the generated `skills/` children to `~/.kimi-code/skills/`
 (delete `~/.kimi-code/skills/memtomem-update/` if an earlier copy left it there:
-the skill is `memtomem-harvest` from `0.2.32` on), or start Kimi against the bundle
+the skill is `memtomem-harvest` from `0.2.33` on), or start Kimi against the bundle
 directly:
 
 ```bash

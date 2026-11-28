@@ -49,7 +49,9 @@ start until it is.
 
 To update, reinstall: `agy plugin uninstall memtomem`, then run the install command
 again. `agy plugin uninstall memtomem` also removes the plugin; your memories stay in
-`~/.memtomem`.
+`~/.memtomem`. From `0.2.24` the third project workflow is `memtomem-harvest` (it was
+`memtomem-update`); reinstalling replaces the plugin's copy, but a `memtomem-update` skill
+you copied elsewhere stays until you delete it.
 
 **If you already registered memtomem by hand** (for example with
 `agy mcp add -e MEMTOMEM_EXTRA_TOOLS=mem_update_coverage memtomem memtomem-server`, which writes `~/.gemini/config/mcp_config.json`),

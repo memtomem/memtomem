@@ -68,13 +68,13 @@ For regular use, copy the individual children of `skills/` into
 `~/.kimi-code/skills/`. Start a new Kimi session after changing MCP or skill
 configuration.
 
-The `memtomem-update` skill was renamed `memtomem-harvest` (Kimi skills `0.2.32`).
+The `memtomem-update` skill was renamed `memtomem-harvest` (Kimi skills `0.2.33`).
 A copy installed before that stays in place and keeps answering to the old name, so
 delete `~/.kimi-code/skills/memtomem-update/` when you copy the new skills in.
 
 The bundle contains nine workflows. Search, recall, and status are read-only
 and may be selected implicitly; remember, index, setup, handoff, brief, and
-update require an explicit request. To verify the connection, ask Kimi:
+harvest require an explicit request. To verify the connection, ask Kimi:
 
 ```text
 Use the memtomem-status skill to inspect the current memory index.

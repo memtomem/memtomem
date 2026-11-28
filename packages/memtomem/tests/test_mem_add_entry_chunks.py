@@ -251,7 +251,7 @@ class TestUnderTheE5Profile:
     """The count against the pinned ``multilingual-e5-small`` tokenizer.
 
     The other classes bound chunks with a byte-level tokenizer or not at all.
-    These use the budget the ``update`` and ``handoff`` workflows write under:
+    These use the budget the ``harvest`` and ``handoff`` workflows write under:
     384 tokens, counted by the real tokenizer.
     """
 

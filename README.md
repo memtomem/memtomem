@@ -267,7 +267,7 @@ Hosted at **[memtomem.com](https://memtomem.com)** and available as Markdown in 
 | [Getting Started](docs/guides/getting-started.md) | Install, configure, save and find your first memory |
 | [Plugin quickstart](docs/guides/plugin-quickstart.md) | Save and find a memory from Claude Code or Codex CLI in 10–15 minutes |
 | [한국어 바이브코딩 빠른 시작](docs/guides/vibe-coding-getting-started-ko.md) | Claude Code·Codex CLI에서 10~15분 안에 기억 저장·검색 |
-| [Project workflows](docs/guides/project-workflows.md) | handoff, brief, and update: modes, checks, and names per host |
+| [Project workflows](docs/guides/project-workflows.md) | handoff, brief, and harvest: modes, checks, and names per host |
 | [MCP Client Setup](docs/guides/mcp-clients.md) | Editor-specific configuration |
 | [Use cases](docs/guides/use-cases.md) | Nine runnable scenarios for multi-tool developers, personal knowledge bases, and teams |
 | [All guides](docs/guides/README.md) | Reference, configuration, embeddings, operations, and more, in a suggested reading order |

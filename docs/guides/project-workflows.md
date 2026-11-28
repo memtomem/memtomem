@@ -9,7 +9,7 @@ background, and each stops and tells you why when it cannot do its job.
 | A session ends, or you switch tools | **handoff** `save` | Records one compact checkpoint of the work: objective, completed work, changed files, Git head, validation, blockers, next action | Yes, one record |
 | A session starts | **brief** | Compiles a read-only briefing from project memories, recent `harvest` items, active handoff IDs, and user preferences, then checks every cited path against the live worktree | No |
 | You pick up a handoff | **handoff** `resume` | Loads one handoff record, verifies it, and compares it with the live repository and the remote | No |
-| Work is done, or commits have landed | **update** | Reviews the session and the latest commits, skips what memory already holds, and saves durable decisions, bug fixes, and preferences | Yes, zero or more items |
+| Work is done, or commits have landed | **harvest** | Reviews the session and the latest commits, skips what memory already holds, and saves durable decisions, bug fixes, and preferences | Yes, zero or more items |
 
 `brief` finds handoffs but does not load them: it lists their IDs from tags and
 tells you to run `handoff resume <id>`. That split keeps the briefing read-only
@@ -21,8 +21,8 @@ The three workflows are rendered from one source
 (`packages/memtomem-plugin-assets/workflows/`) into each host's plugin, so the
 behaviour is the same everywhere and only the invocation differs.
 
-| Host | handoff | brief | update | Shipped |
-|------|---------|-------|--------|---------|
+| Host | handoff | brief | harvest | Shipped |
+|------|---------|-------|---------|---------|
 | Claude Code plugin | `/memtomem:handoff` | `/memtomem:brief` | `/memtomem:harvest` | yes |
 | Codex CLI plugin | `$memtomem-handoff` | `$memtomem-brief` | `$memtomem-harvest` | yes |
 | OpenCode plugin | `/memtomem-handoff` | `/memtomem-brief` | `/memtomem-harvest` | yes (commands, not skills) |
@@ -34,12 +34,13 @@ behaviour is the same everywhere and only the invocation differs.
 
 This guide describes the workflows as shipped with memtomem `0.7.14` and these
 plugin versions:
-`claude` 0.5.46 · `codex` 0.3.44 · `opencode` 0.3.42 · `kimi` 0.2.32 · `antigravity` 0.2.23 · `cursor` 0.1.1.
+`claude` 0.5.47 · `codex` 0.3.45 · `opencode` 0.3.42 · `kimi` 0.2.33 · `antigravity` 0.2.24 · `cursor` 0.1.1.
 In these versions the third workflow is named `harvest`; earlier releases ship it as
 `update` (`/memtomem:update`, `memtomem-update`). That workflow, then named `update`, runs its
 `incremental` mode by default from `claude` 0.5.26, `codex` 0.3.23, `opencode` 0.3.23,
 `kimi` 0.2.21 and `antigravity` 0.2.2 on; older plugin releases ask for a mode instead (see
-the CHANGELOG).
+the CHANGELOG). `harvest` keeps that default: in the versions listed above it runs
+`incremental` mode when no mode is given.
 
 ## Prerequisite: a project memory tier
 
@@ -152,7 +153,7 @@ updates and active handoff IDs**, **Open items**, **Live worktree check**, and
 candidates for the next `harvest` run to correct; `brief` itself changes
 nothing.
 
-## update
+## harvest
 
 `harvest` reviews the current session's outcomes and recent commits, then saves
 only durable learnings. It has four modes:

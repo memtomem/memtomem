@@ -459,7 +459,7 @@ def test_every_input_taking_surface_carries_the_non_interactive_fallback() -> No
     )
 
     optional = [label for label, workflow, _ in surfaces if workflow.get("input_optional")]
-    # brief's and update's Claude, Codex, Kimi, Antigravity, Cursor, and OpenCode command
+    # brief's and harvest's Claude, Codex, Kimi, Antigravity, Cursor, and OpenCode command
     # surfaces; Hermes and OpenClaw carry no project-only workflow.
     assert len(optional) == 12, optional
     assert {workflow["id"] for _, workflow, _ in surfaces if workflow.get("input_optional")} == {
@@ -482,7 +482,7 @@ def test_every_input_taking_surface_carries_the_non_interactive_fallback() -> No
             assert "in an interactive or a non-interactive context" in flat, label
             assert f"A request that does specify the {input_kind} proceeds normally" in flat, label
             # The generated ask-or-refuse clause is absent. The body may still refuse
-            # for its own reasons (update stops on a `topic` without a focus).
+            # for its own reasons (harvest stops on a `topic` without a focus).
             assert f"If the request does not clearly specify the {input_kind}" not in flat, label
             assert f"naming the missing {input_kind}" not in flat, label
             if workflow["id"] == "brief":
@@ -1430,8 +1430,8 @@ _BACKFILL_READ = (
 )
 
 
-def test_every_shipped_handoff_and_update_accepts_each_host_runtime_label() -> None:
-    """Each host that ships handoff or update can name itself and be named as a target.
+def test_every_shipped_handoff_and_harvest_accepts_each_host_runtime_label() -> None:
+    """Each host that ships handoff or harvest can name itself and be named as a target.
 
     A host missing from the label list cannot record itself as ``from_runtime`` and
     refuses ``save to <host>``: the Cursor bundle first shipped that way. Checked on every
@@ -1502,25 +1502,25 @@ def test_workflows_read_the_entry_chunks_line_as_mem_add_prints_it(
         assert f"`{prefix.rstrip()}`" in _project_body(workflow), workflow
 
 
-def test_update_workflow_pins_bounded_window_and_idempotency_contract() -> None:
+def test_harvest_workflow_pins_bounded_window_and_idempotency_contract() -> None:
     contract = _contract()
-    update = next(row for row in contract["workflows"] if row["id"] == "harvest")
-    assert update["effect"] == "write"
-    assert update["implicit"] is False
-    assert update["scopes"] == ["project", "bound"]
-    assert update["tools"] == ["mem_status", "mem_search", "mem_add", "mem_update_coverage"]
-    assert update["argument_hint"] == "[full|topic|backfill|f|t|b] [focus]"
-    assert update["input_kind"] == "harvest mode (full, topic, or backfill)"
-    assert update["input_optional"] is True
-    assert update["input_optional_mode"] == "incremental"
-    assert update["claude_host_tools"] == [
+    harvest = next(row for row in contract["workflows"] if row["id"] == "harvest")
+    assert harvest["effect"] == "write"
+    assert harvest["implicit"] is False
+    assert harvest["scopes"] == ["project", "bound"]
+    assert harvest["tools"] == ["mem_status", "mem_search", "mem_add", "mem_update_coverage"]
+    assert harvest["argument_hint"] == "[full|topic|backfill|f|t|b] [focus]"
+    assert harvest["input_kind"] == "harvest mode (full, topic, or backfill)"
+    assert harvest["input_optional"] is True
+    assert harvest["input_optional_mode"] == "incremental"
+    assert harvest["claude_host_tools"] == [
         "Bash(git rev-parse:*)",
         "Bash(git status:*)",
         f"Bash({_UPDATE_GIT_LOG})",
         f"Bash({_BACKFILL_COUNT})",
         f"Bash({_BACKFILL_INVENTORY})",
     ]
-    assert update["claude_host_tool_ranges"] == [
+    assert harvest["claude_host_tool_ranges"] == [
         {"template": f"Bash({_BACKFILL_READ})", "stop": 100}
     ]
 
@@ -1816,7 +1816,7 @@ def test_update_workflow_pins_bounded_window_and_idempotency_contract() -> None:
     assert not (kimi_root / "agents").exists()
 
 
-def test_update_git_log_prints_sha_and_message_despite_output_config(tmp_path: Path) -> None:
+def test_harvest_git_log_prints_sha_and_message_despite_output_config(tmp_path: Path) -> None:
     """Run the contract's exact command in a repo configured to change git log's output.
 
     The workflow cites what this prints, so it must be the full SHA and the
@@ -1833,8 +1833,8 @@ def test_update_git_log_prints_sha_and_message_despite_output_config(tmp_path: P
 
     if shutil.which("git") is None:
         pytest.skip("git is not installed")
-    update = next(row for row in _contract()["workflows"] if row["id"] == "harvest")
-    grant = next(t for t in update["claude_host_tools"] if "log" in t)
+    harvest = next(row for row in _contract()["workflows"] if row["id"] == "harvest")
+    grant = next(t for t in harvest["claude_host_tools"] if "log" in t)
     assert grant.startswith("Bash(") and grant.endswith(")")
     argv = shlex.split(grant[len("Bash(") : -1])
 
@@ -1900,8 +1900,8 @@ def _backfill_argv(grant: str) -> list[str]:
 
 def _backfill_grants() -> tuple[str, str, list[str]]:
     """The count, inventory and per-position read grants the Claude skill ships."""
-    update = next(row for row in _contract()["workflows"] if row["id"] == "harvest")
-    grants = _renderer().claude_host_grants(update)  # type: ignore[attr-defined]
+    harvest = next(row for row in _contract()["workflows"] if row["id"] == "harvest")
+    grants = _renderer().claude_host_grants(harvest)  # type: ignore[attr-defined]
     count = next(g for g in grants if "rev-list --count" in g)
     inventory = next(g for g in grants if "-n 100 --format=%H --" in g)
     reads = [g for g in grants if " -n 1 --skip=" in g]
@@ -2070,7 +2070,7 @@ def test_handoff_resume_points_to_brief_without_searching() -> None:
     assert "Do not run it and do not search from this workflow" in resume
 
 
-def test_brief_and_update_user_preference_reads_select_every_namespace() -> None:
+def test_brief_and_harvest_user_preference_reads_select_every_namespace() -> None:
     """Drive the namespace the workflows pass on user-scope reads through the real search core.
 
     Omitting ``namespace`` inherits an active session namespace, and ``"default"`` hides
@@ -2082,7 +2082,7 @@ def test_brief_and_update_user_preference_reads_select_every_namespace() -> None
     from memtomem.search.pipeline import RetrievalStats
     from memtomem.services.search_service import run_search
 
-    # brief's preference search and update's dedup search; update's user-scope write is excluded.
+    # brief's preference search and harvest's dedup search; harvest's user-scope write is excluded.
     read_pattern = re.compile(
         r'`namespace="([^"]+)"` and `scope="user"`'
         r'|`query=<task>`, `scope="user"`, `namespace="([^"]+)"`'
@@ -2133,13 +2133,13 @@ _HOST_NATIVE_PAIR = "claude:<root-id>,claude-memory:<root-id>"
 
 
 def test_host_native_reads_select_this_repository_through_the_real_filter() -> None:
-    """Drive brief's discovery glob and update's exact dedup pair through the namespace SQL.
+    """Drive brief's discovery glob and harvest's exact dedup pair through the namespace SQL.
 
     A host such as Claude Code names its per-project memory folder after the absolute
     project path with every non-alphanumeric character turned into ``-``; ``mm init``'s
     preset indexes it as ``claude:<folder>`` and ``mm ingest claude-memory`` as
     ``claude-memory:<folder>``. brief may over-match by directory name (it says so);
-    update's duplicate evidence must be exactly this repository's two namespaces.
+    harvest's duplicate evidence must be exactly this repository's two namespaces.
     """
     import sqlite3
 
@@ -2152,12 +2152,12 @@ def test_host_native_reads_select_this_repository_through_the_real_filter() -> N
         path = _ROOT / f"packages/memtomem-plugin-assets/workflows/{workflow}.md"
         return " ".join(path.read_text(encoding="utf-8").split())
 
-    brief, update = _flat("brief"), _flat("harvest")
+    brief, harvest = _flat("brief"), _flat("harvest")
     assert re.findall(r'namespace="(claude[^"]*)"', brief) == [_HOST_NATIVE_GLOB]
-    assert re.findall(r'namespace="(claude[^"]*)"', update) == [_HOST_NATIVE_PAIR]
+    assert re.findall(r'namespace="(claude[^"]*)"', harvest) == [_HOST_NATIVE_PAIR]
     encoding_rule = "replacing every character outside `[A-Za-z0-9]` with `-`, one for one"
     assert encoding_rule in brief
-    assert encoding_rule in update
+    assert encoding_rule in harvest
     assert "it can also return notes from a same-named repository elsewhere" in brief
 
     def _encode(text: str) -> str:
@@ -2168,13 +2168,13 @@ def test_host_native_reads_select_this_repository_through_the_real_filter() -> N
     host_slug = _encode(root.rsplit("/", 1)[1])
     assert root_id == "-Users-u-Work-agent-harness-my-repo"
     # The encoding is lossy, so even an exact-namespace match cannot prove the note is this
-    # repository's: brief never presents one as confirmed, and update never skips on one.
+    # repository's: brief never presents one as confirmed, and harvest never skips on one.
     assert _encode("/work/alpha_beta") == _encode("/work/alpha-beta")
-    assert "the encoding is lossy" in update
-    assert "A match there never skips the item" in update
+    assert "the encoding is lossy" in harvest
+    assert "A match there never skips the item" in harvest
     assert "no host-native result is confirmed as this repository's" in brief
     for disproved in ("count as this repository's", "evidently about this repository"):
-        assert disproved not in update
+        assert disproved not in harvest
     assert "as this repository's, and any other as possibly another" not in brief
     # Both indexers keep the folder name as is, so the encoded id is the namespace suffix.
     assert ("~/.claude/projects/*/memory/**", "claude:{ancestor:1}") in _PROVIDER_RULE_TEMPLATES[
@@ -2605,7 +2605,7 @@ def _table_rows(text: str, first_cell_prefix: str) -> list[list[str]]:
 
 
 def _mode_rows(text: str) -> list[tuple[str, ...]]:
-    # The update mode table: three cells, the first a backticked mode name.
+    # The harvest mode table: three cells, the first a backticked mode name.
     return [tuple(row) for row in _table_rows(text, "`") if len(row) == 3]
 
 
@@ -2646,14 +2646,14 @@ def test_project_workflows_guide_matches_the_workflow_contract() -> None:
             assert f"/memtomem:{row['id']}" in text, (name, row["id"])
         assert row["codex_name"] in guide, row["codex_name"]
 
-    # update's mode table: same rows, same values, same single default.
+    # harvest's mode table: same rows, same values, same single default.
     source_rows = _mode_rows(_UPDATE_WORKFLOW.read_text(encoding="utf-8"))
     assert len(source_rows) == 4, source_rows
     assert [row for row in source_rows if "(the default)" in row[0]] == [source_rows[0]]
     assert "`incremental`" in source_rows[0][0]
     assert _mode_rows(guide) == source_rows
 
-    # update's item size limit: the guide states the cap and the CJK weight the workflow sets.
+    # harvest's item size limit: the guide states the cap and the CJK weight the workflow sets.
     limits = re.search(
         r"at most ([\d,]+) characters, counting each Korean, Japanese, or Chinese character "
         r"as (\w+) ",

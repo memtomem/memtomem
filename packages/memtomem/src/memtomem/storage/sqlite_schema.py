@@ -1050,7 +1050,7 @@ def create_tables(
     )
 
     # --- Update review coverage (#2918) ---
-    # The commits an ``harvest`` workflow run has reviewed, per project root. A
+    # The commits a ``harvest`` workflow run has reviewed, per project root. A
     # set keyed by SHA, not a cursor; ``UpdateCoverageMixin`` prunes rows older
     # than its retention window lazily. No FK anywhere: the SHAs are caller
     # provenance and ``project_root`` is the same path string ``chunks`` carries.

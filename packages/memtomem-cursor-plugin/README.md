@@ -55,7 +55,10 @@ rm -rf ~/.cursor/plugins/local/memtomem
 cp -R memtomem/packages/memtomem-cursor-plugin ~/.cursor/plugins/local/memtomem
 ```
 
-Then reload the window. To remove the plugin, delete `~/.cursor/plugins/local/memtomem`;
+Then reload the window. From `0.1.1` the third project workflow is `/memtomem-harvest`
+(it was `/memtomem-update`); reinstalling replaces the bundle's copy, but a
+`memtomem-update` skill you copied into a project's own skills directory stays until you
+delete it. To remove the plugin, delete `~/.cursor/plugins/local/memtomem`;
 your memories stay in `~/.memtomem`.
 
 **If you already registered memtomem by hand** in `~/.cursor/mcp.json` or a project's
