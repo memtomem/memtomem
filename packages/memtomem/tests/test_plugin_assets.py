@@ -1414,7 +1414,7 @@ def test_brief_workflow_pins_read_only_project_local_contract() -> None:
     assert not (kimi_root / "agents").exists()
 
 
-_UPDATE_GIT_LOG = (
+_HARVEST_GIT_LOG = (
     "git --no-pager --no-replace-objects log --no-ext-diff --no-show-signature "
     "--encoding=UTF-8 -n 10 --format=%H%n%B --"
 )
@@ -1516,7 +1516,7 @@ def test_harvest_workflow_pins_bounded_window_and_idempotency_contract() -> None
     assert harvest["claude_host_tools"] == [
         "Bash(git rev-parse:*)",
         "Bash(git status:*)",
-        f"Bash({_UPDATE_GIT_LOG})",
+        f"Bash({_HARVEST_GIT_LOG})",
         f"Bash({_BACKFILL_COUNT})",
         f"Bash({_BACKFILL_INVENTORY})",
     ]
@@ -1596,7 +1596,7 @@ def test_harvest_workflow_pins_bounded_window_and_idempotency_contract() -> None
         "mm mem init --scope project_local",
         'scope="project_local"',
         'namespace="shared:<project-slug>"',
-        _UPDATE_GIT_LOG,
+        _HARVEST_GIT_LOG,
         "This window is bounded and is not a cursor",
         "in every mode but `backfill`, commits older than the latest 10 are not reviewed",
         # backfill walk (#3579): exact commands, K only from the inventory.
@@ -2224,7 +2224,7 @@ _CLAUDE_BASH_GRANTS: dict[str, list[str]] = {
     "brief": _GIT_INSPECT_GRANTS,
     "harvest": [
         *_GIT_INSPECT_GRANTS,
-        f"Bash({_UPDATE_GIT_LOG})",
+        f"Bash({_HARVEST_GIT_LOG})",
         f"Bash({_BACKFILL_COUNT})",
         f"Bash({_BACKFILL_INVENTORY})",
         *(f"Bash({_BACKFILL_READ.replace('<K>', str(k))})" for k in range(100)),
@@ -2548,7 +2548,7 @@ def test_project_workflows_guide_names_every_handoff_operation() -> None:
 
 _ROOT_README = _ROOT / "README.md"
 _PYPI_README = _ROOT / "packages/memtomem/README.md"
-_UPDATE_WORKFLOW = _ROOT / "packages/memtomem-plugin-assets/workflows/harvest.md"
+_HARVEST_WORKFLOW = _ROOT / "packages/memtomem-plugin-assets/workflows/harvest.md"
 
 # How the guide's "Where they run" table and the README's "Works with" table name each host,
 # keyed by the plugin root the renderer writes that host's skills into. OpenCode ships the
@@ -2647,7 +2647,7 @@ def test_project_workflows_guide_matches_the_workflow_contract() -> None:
         assert row["codex_name"] in guide, row["codex_name"]
 
     # harvest's mode table: same rows, same values, same single default.
-    source_rows = _mode_rows(_UPDATE_WORKFLOW.read_text(encoding="utf-8"))
+    source_rows = _mode_rows(_HARVEST_WORKFLOW.read_text(encoding="utf-8"))
     assert len(source_rows) == 4, source_rows
     assert [row for row in source_rows if "(the default)" in row[0]] == [source_rows[0]]
     assert "`incremental`" in source_rows[0][0]
@@ -2657,7 +2657,7 @@ def test_project_workflows_guide_matches_the_workflow_contract() -> None:
     limits = re.search(
         r"at most ([\d,]+) characters, counting each Korean, Japanese, or Chinese character "
         r"as (\w+) ",
-        " ".join(_UPDATE_WORKFLOW.read_text(encoding="utf-8").split()),
+        " ".join(_HARVEST_WORKFLOW.read_text(encoding="utf-8").split()),
     )
     assert limits is not None
     flat_guide = " ".join(guide.split())

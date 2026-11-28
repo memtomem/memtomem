@@ -58,7 +58,7 @@
   <path class="arrow" d="M 160 372 V 418" marker-end="url(#head)"/>
   <text class="label" x="172" y="400">work · commits</text>
 
-  <!-- Update -->
+  <!-- Harvest -->
   <rect class="box" x="20" y="420" width="280" height="64" rx="8"/>
   <text class="title" x="160" y="446" text-anchor="middle">Back in Claude Code</text>
   <text class="cmd" x="160" y="468" text-anchor="middle">/memtomem:harvest</text>

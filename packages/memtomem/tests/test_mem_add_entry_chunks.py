@@ -217,7 +217,7 @@ async def e5_store(tmp_path, monkeypatch, _e5_tokenizer_file):
         await close_components(comp)
 
 
-# An update item as the workflow writes one: a line per point, paths and
+# A harvest item as the workflow writes one: a line per point, paths and
 # symbols verbatim, then the citation the duplicate check asks for.
 _ITEM_LINES = (
     "zqitem `mem_add` reported `Chunks indexed: 2` for an item appended to a file with two "

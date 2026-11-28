@@ -31,7 +31,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   `mem_add` key cannot replay a decision. New category `decisions`: the `core` (9) and
   `standard` (39) tool sets are unchanged and `full` is 95. No workflow calls the action
   yet and nothing reads the records back; both are later work.
-- **`harvest` (named `update` until the rename below) gains an opt-in `backfill` mode that reaches commits older than the latest ten
+- **`update` (renamed `harvest`, see Changed below) gains an opt-in `backfill` mode that reaches commits older than the latest ten
   (#3579).** Every mode read only the latest ten commits, so when more than ten landed
   between two runs, `incremental` never saw the excess. `backfill` (shorthand `b`, only as
   the whole first word, so `topic backfill plan` stays a `topic` run) lists the latest 100
