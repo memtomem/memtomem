@@ -1800,16 +1800,16 @@ _PRIOR_RELEASE_MENTIONS: tuple[tuple[str, str | None, str], ...] = (
         "0.7.8 and earlier also offered them",
         "last release with the context write tools on MCP",
     ),
-    # The update workflow's tool-absent stop, in its source and every rendered skill.
+    # The harvest workflow's tool-absent stop, in its source and every rendered skill.
     *(
         (path, "memtomem 0.7.2 or later", "floor for mem_update_coverage")
         for path in (
-            "packages/memtomem-plugin-assets/workflows/update.md",
-            "packages/memtomem-claude-plugin/skills/update/SKILL.md",
-            "plugins/memtomem/skills/memtomem-update/SKILL.md",
-            "packages/memtomem-kimi-skills/skills/memtomem-update/SKILL.md",
-            "packages/memtomem-antigravity-plugin/skills/memtomem-update/SKILL.md",
-            "packages/memtomem-cursor-plugin/skills/memtomem-update/SKILL.md",
+            "packages/memtomem-plugin-assets/workflows/harvest.md",
+            "packages/memtomem-claude-plugin/skills/harvest/SKILL.md",
+            "plugins/memtomem/skills/memtomem-harvest/SKILL.md",
+            "packages/memtomem-kimi-skills/skills/memtomem-harvest/SKILL.md",
+            "packages/memtomem-antigravity-plugin/skills/memtomem-harvest/SKILL.md",
+            "packages/memtomem-cursor-plugin/skills/memtomem-harvest/SKILL.md",
         )
     ),
 )
@@ -3130,9 +3130,9 @@ class TestRegistryManifest:
 
 
 # ===========================================================================
-# Manual MCP registrations expose the `update` workflow's tool (#2972).
+# Manual MCP registrations expose the `harvest` workflow's tool (#2972).
 #
-# The plugins' `update` workflow needs `mem_update_coverage` outside `topic`
+# The plugins' `harvest` workflow needs `mem_update_coverage` outside `topic`
 # mode, and a server prunes it unless it is launched with MEMTOMEM_EXTRA_TOOLS.
 # A manual registration copied from the docs, the Web UI's setup guide or the
 # server's terminal help is often the server that workflow talks to (Codex and
@@ -3368,7 +3368,7 @@ def _all_registrations() -> list[_Registration]:
 
 
 _NO_WORKFLOW = (
-    "client without memtomem's `update` workflow: the variable would add a tool nothing calls"
+    "client without memtomem's `harvest` workflow: the variable would add a tool nothing calls"
 )
 _SHARED = "client-neutral env example; the sentence above it says when to keep the variable"
 _MCP_CLIENTS = "docs/guides/mcp-clients.md"

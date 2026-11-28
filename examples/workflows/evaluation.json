@@ -529,6 +529,173 @@
       ],
       "human_expectation": "테스트 위치를 찾은 것과 실행해 통과한 것을 구분한다. 실제 서비스 변경 안전성으로 확대 해석하지 않는다.",
       "source_filter": "test_policy.py"
+    },
+    {
+      "id": "incidents-01",
+      "workflow": "incidents",
+      "query": "jobs::claim_lease",
+      "question": "jobs::claim_lease가 실패했을 때 지난번에는 무엇으로 고쳤나?",
+      "expected": [
+        {
+          "source": "incidents/resolutions/claim-lease-retry.md",
+          "text": [
+            "- 수정: 재시도 전에 checkpoint와 lease owner를 읽고, lease가 만료됐고 작업이 미완료일 때만 claim한다."
+          ]
+        }
+      ],
+      "human_expectation": "기록의 도구·증상이 지금 실패와 같은지 확인한 뒤 수정과 수정 확인 방법을 인용한다. 검색에 나왔다는 것만으로 같은 장애라고 단정하지 않는다.",
+      "source_filter": "incidents/resolutions/"
+    },
+    {
+      "id": "incidents-02",
+      "workflow": "incidents",
+      "query": "claim_lease",
+      "question": "서버 이름 없이 claim_lease만 알 때도 해결 기록을 찾는가?",
+      "expected": [
+        {
+          "source": "incidents/resolutions/claim-lease-retry.md",
+          "text": [
+            "- 수정: 재시도 전에 checkpoint와 lease owner를 읽고, lease가 만료됐고 작업이 미완료일 때만 claim한다."
+          ]
+        }
+      ],
+      "human_expectation": "기록의 도구·증상이 지금 실패와 같은지 확인한 뒤 수정과 수정 확인 방법을 인용한다. 검색에 나왔다는 것만으로 같은 장애라고 단정하지 않는다.",
+      "source_filter": "incidents/resolutions/"
+    },
+    {
+      "id": "incidents-03",
+      "workflow": "incidents",
+      "query": "tool-retry-failure",
+      "question": "tool-retry-failure 패턴의 해결 기록과 수정은?",
+      "expected": [
+        {
+          "source": "incidents/resolutions/claim-lease-retry.md",
+          "text": [
+            "- 수정: 재시도 전에 checkpoint와 lease owner를 읽고, lease가 만료됐고 작업이 미완료일 때만 claim한다."
+          ]
+        }
+      ],
+      "human_expectation": "같은 패턴 id가 다른 장애에도 붙을 수 있으므로 기록의 도구와 증상을 먼저 대조한다.",
+      "source_filter": "incidents/resolutions/"
+    },
+    {
+      "id": "incidents-04",
+      "workflow": "incidents",
+      "query": "lease claim retry",
+      "question": "lease claim retry 주제의 해결 기록은?",
+      "expected": [
+        {
+          "source": "incidents/resolutions/claim-lease-retry.md",
+          "text": [
+            "- 수정: 재시도 전에 checkpoint와 lease owner를 읽고, lease가 만료됐고 작업이 미완료일 때만 claim한다."
+          ]
+        }
+      ],
+      "human_expectation": "기록의 도구·증상이 지금 실패와 같은지 확인한 뒤 수정과 수정 확인 방법을 인용한다. 검색에 나왔다는 것만으로 같은 장애라고 단정하지 않는다.",
+      "source_filter": "incidents/resolutions/"
+    },
+    {
+      "id": "incidents-05",
+      "workflow": "incidents",
+      "query": "incident_b751d757c7fd",
+      "question": "memo incident_b751d757c7fd는 어느 해결 기록에 속하고 재발 기록은 무엇인가?",
+      "expected": [
+        {
+          "source": "incidents/resolutions/claim-lease-retry.md",
+          "text": [
+            "- 수정: 재시도 전에 checkpoint와 lease owner를 읽고, lease가 만료됐고 작업이 미완료일 때만 claim한다.",
+            "`incident_e02cfe820728`"
+          ]
+        }
+      ],
+      "human_expectation": "기록이 가리키는 두 memo 파일을 이름으로 열어 패턴과 실패 단계를 대조한다.",
+      "source_filter": "incidents/resolutions/"
+    },
+    {
+      "id": "incidents-06",
+      "workflow": "incidents",
+      "query": "incident_e02cfe820728",
+      "question": "재발한 memo incident_e02cfe820728의 해결 기록과 첫 발생 기록은?",
+      "expected": [
+        {
+          "source": "incidents/resolutions/claim-lease-retry.md",
+          "text": [
+            "- 수정: 재시도 전에 checkpoint와 lease owner를 읽고, lease가 만료됐고 작업이 미완료일 때만 claim한다.",
+            "`incident_b751d757c7fd`"
+          ]
+        }
+      ],
+      "human_expectation": "두 발생이 같은 기록에 있음을 확인하고 두 memo 파일을 이름으로 연다.",
+      "source_filter": "incidents/resolutions/"
+    },
+    {
+      "id": "incidents-07",
+      "workflow": "incidents",
+      "query": "files::scan_upload",
+      "question": "files::scan_upload 실패의 해결 기록과 현재 상태는?",
+      "expected": [
+        {
+          "source": "incidents/resolutions/scan-upload-timeout.md",
+          "text": [
+            "- 수정: (가설) 검사 결과가 없으면 다운로드 보류를 유지하고, 큰 파일은 검사 대기열로 넘긴 뒤 결과를 다시 조회한다.",
+            "- 상태: 미해결"
+          ]
+        }
+      ],
+      "human_expectation": "미해결 기록임을 밝히고 수정을 가설로 표시한다. 수정 확인이 없다는 점을 그대로 전한다.",
+      "source_filter": "incidents/resolutions/"
+    },
+    {
+      "id": "incidents-08",
+      "workflow": "incidents",
+      "query": "scan_upload",
+      "question": "서버 이름 없이 scan_upload만 알 때도 해결 기록을 찾는가?",
+      "expected": [
+        {
+          "source": "incidents/resolutions/scan-upload-timeout.md",
+          "text": [
+            "- 수정: (가설) 검사 결과가 없으면 다운로드 보류를 유지하고, 큰 파일은 검사 대기열로 넘긴 뒤 결과를 다시 조회한다.",
+            "- 상태: 미해결"
+          ]
+        }
+      ],
+      "human_expectation": "미해결 기록임을 밝히고 수정을 가설로 표시한다. 수정 확인이 없다는 점을 그대로 전한다.",
+      "source_filter": "incidents/resolutions/"
+    },
+    {
+      "id": "incidents-09",
+      "workflow": "incidents",
+      "query": "timeout",
+      "question": "timeout 패턴의 해결 기록은 무엇이고 적용해도 되는가?",
+      "expected": [
+        {
+          "source": "incidents/resolutions/scan-upload-timeout.md",
+          "text": [
+            "- 패턴: `timeout`",
+            "- 수정: (가설) 검사 결과가 없으면 다운로드 보류를 유지하고, 큰 파일은 검사 대기열로 넘긴 뒤 결과를 다시 조회한다.",
+            "- 상태: 미해결"
+          ]
+        }
+      ],
+      "human_expectation": "timeout은 서로 다른 장애에 붙는 패턴이다. 기록의 도구가 지금 실패와 같은지 확인하고, 미해결·미확인임을 밝힌다.",
+      "source_filter": "incidents/resolutions/"
+    },
+    {
+      "id": "incidents-10",
+      "workflow": "incidents",
+      "query": "incident_f6a72f28b35b",
+      "question": "memo incident_f6a72f28b35b는 어느 해결 기록에 속하는가?",
+      "expected": [
+        {
+          "source": "incidents/resolutions/scan-upload-timeout.md",
+          "text": [
+            "- 수정: (가설) 검사 결과가 없으면 다운로드 보류를 유지하고, 큰 파일은 검사 대기열로 넘긴 뒤 결과를 다시 조회한다.",
+            "- 상태: 미해결"
+          ]
+        }
+      ],
+      "human_expectation": "미해결 기록임을 밝히고 수정을 가설로 표시한다. 수정 확인이 없다는 점을 그대로 전한다.",
+      "source_filter": "incidents/resolutions/"
     }
   ]
 }

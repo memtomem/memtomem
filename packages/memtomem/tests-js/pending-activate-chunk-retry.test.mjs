@@ -5,7 +5,7 @@
  * / pagination fetch had nothing left to retry.
  */
 
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { bootApp } from './setup/jsdom-app.mjs';
 
 function chunk(id) {
@@ -54,7 +54,7 @@ describe('browseSource pending chunk activation retry', () => {
         const parsed = new URL(url, 'http://localhost');
         const limit = Number(parsed.searchParams.get('limit'));
         requests.push({ source: parsed.searchParams.get('source'), limit });
-        const chunks = responsesByLimit[limit] || [];
+        const chunks = await (responsesByLimit[limit] || []);
         return {
           ok: true,
           status: 200,
@@ -110,6 +110,84 @@ describe('browseSource pending chunk activation retry', () => {
     expect(window.STATE.pendingActivateChunkId).toBe('target-501');
     expect(window.STATE.pendingActivateChunkSourcePath).toBe('/notes/large.md');
     expect(toasts).toEqual([]);
+  });
+
+  it.each([
+    ['another chunk', 'next'],
+    ['the same chunk', 'first'],
+  ])('keeps a newer Timeline jump to %s while its source tree is loading (#3293)', async (_, nextId) => {
+    const sourcePath = '/notes/timeline.md';
+    stubChunksByLimit({ 500: [chunk('first'), chunk('next')] });
+    window.STATE.allSources = [{ path: sourcePath, chunk_count: 2, namespaces: [] }];
+    // Deliver the source tree separately from the Timeline jump and chunk fetch.
+    window.loadSources = () => {};
+    const frames = [];
+    window.requestAnimationFrame = (callback) => frames.push(callback);
+    const runFrames = () => frames.splice(0).forEach(callback => callback(0));
+    const card = (id) => document.querySelector(`.chunk-card[data-chunk-id="${id}"]`);
+
+    window._navigateToSource(sourcePath, 'first');
+    window.renderSourceTree(window.STATE.allSources);
+    await vi.waitFor(() => expect(card('first')).not.toBeNull());
+    const earlierCard = card('first');
+    expect(frames.length).toBeGreaterThan(0);
+
+    window._navigateToSource(sourcePath, nextId);
+    runFrames();
+    expect(window.STATE.pendingActivateChunkId).toBe(nextId);
+    expect(earlierCard.classList.contains('tl-target-flash')).toBe(false);
+
+    window.renderSourceTree(window.STATE.allSources);
+    await vi.waitFor(() => expect(card(nextId)).not.toBeNull());
+    runFrames();
+    expect(card(nextId).classList.contains('tl-target-flash')).toBe(true);
+    expect(window.STATE.pendingActivateChunkId).toBe('');
+  });
+
+  it.each([200, 500])('ignores an older Sources response (%i) during a newer jump (#3293)', async (oldStatus) => {
+    const earlierSource = '/notes/a.md';
+    const latestSource = '/notes/b.md';
+    const sources = [earlierSource, latestSource].map(path => ({
+      path, chunk_count: 1, namespaces: [],
+    }));
+    let finishLatestChunks;
+    const latestChunks = new Promise(resolve => { finishLatestChunks = resolve; });
+    stubChunksByLimit({ 100: [chunk('first')], 500: latestChunks });
+
+    const treeResponses = [];
+    const upstream = window.fetch;
+    window.fetch = (input, opts) => {
+      if (input === '/api/sources?limit=10000') {
+        return new Promise(resolve => treeResponses.push(resolve));
+      }
+      return upstream(input, opts);
+    };
+    const treeLoads = [];
+    const loadSources = window.loadSources;
+    window.loadSources = () => {
+      const load = loadSources();
+      treeLoads.push(load);
+      return load;
+    };
+    const treeResponse = status => ({
+      ok: status === 200, status, json: async () => ({ sources, detail: 'Old request failed' }),
+    });
+
+    window._navigateToSource(earlierSource, 'first');
+    window._navigateToSource(latestSource, 'latest');
+    treeResponses[1](treeResponse(200));
+    await treeLoads[1];
+    expect(requests).toEqual([{ source: latestSource, limit: 500 }]);
+
+    treeResponses[0](treeResponse(oldStatus));
+    await treeLoads[0];
+    expect(requests).toEqual([{ source: latestSource, limit: 500 }]);
+    expect(document.querySelector('.source-item.active')?.title).toBe(latestSource);
+
+    finishLatestChunks([chunk('latest')]);
+    await vi.waitFor(() => {
+      expect(document.querySelector('.chunk-card.tl-target-flash')?.dataset.chunkId).toBe('latest');
+    });
   });
 
   it('manual source item click clears a stale pending chunk target', () => {
