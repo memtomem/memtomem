@@ -121,13 +121,13 @@ def test_workflow_contract_is_safe_and_matches_runtime_assets() -> None:
     hermes = _skill_files(_HERMES_SKILLS)
     hermes_names = {path.parent.name for path in hermes}
     assert hermes_names == {row["codex_name"] for row in _user_scope_workflows(workflows)}
-    for project_only_skill in ("memtomem-handoff", "memtomem-brief", "memtomem-update"):
+    for project_only_skill in ("memtomem-handoff", "memtomem-brief", "memtomem-harvest"):
         assert project_only_skill not in hermes_names
 
 
 # Workflows Antigravity ships in their bound render: the project-only ones, which Hermes
 # skips, and search, recall and remember, which Hermes ships in its user render.
-_PROJECT_ONLY_SKILLS = {"memtomem-handoff", "memtomem-brief", "memtomem-update"}
+_PROJECT_ONLY_SKILLS = {"memtomem-handoff", "memtomem-brief", "memtomem-harvest"}
 _BOUND_READ_SKILLS = {"memtomem-search", "memtomem-recall"}
 _BOUND_SKILLS = _PROJECT_ONLY_SKILLS | _BOUND_READ_SKILLS | {"memtomem-remember"}
 
@@ -138,7 +138,7 @@ def test_openclaw_skills_are_the_hermes_user_scope_render() -> None:
 
     Byte-identical rather than separately asserted: every user-scope rule and leak check
     pinned for the Hermes skills then holds here too, and no project-only workflow
-    (handoff, brief, update) reaches OpenClaw.
+    (handoff, brief, harvest) reaches OpenClaw.
     """
     hermes = {path.parent.name: path.read_bytes() for path in _skill_files(_HERMES_SKILLS)}
     openclaw = {path.parent.name: path.read_bytes() for path in _skill_files(_OPENCLAW_SKILLS)}
@@ -464,7 +464,7 @@ def test_every_input_taking_surface_carries_the_non_interactive_fallback() -> No
     assert len(optional) == 12, optional
     assert {workflow["id"] for _, workflow, _ in surfaces if workflow.get("input_optional")} == {
         "brief",
-        "update",
+        "harvest",
     }
 
     for label, workflow, content in surfaces:
@@ -613,7 +613,7 @@ _BIND_BAN = "Do not call any other `mem_do` action"
 _BOUND_BLOCK = re.compile(r"<!-- scope:bound -->\n(.*?)<!-- /scope -->\n", re.S)
 # The project-only workflows stop on every failed bind; search, recall and remember fall
 # back to user scope where the repository has no project memory.
-_STRICT_BIND_WORKFLOWS = ("handoff", "brief", "update")
+_STRICT_BIND_WORKFLOWS = ("handoff", "brief", "harvest")
 _BOUND_WORKFLOWS = (*_STRICT_BIND_WORKFLOWS, "search", "recall", "remember")
 _NO_TIER = "the result's first line starts with `Error: no registered project tier covers`"
 
@@ -632,7 +632,7 @@ def _flat(text: str) -> str:
 
 
 def test_the_three_project_workflows_carry_the_same_bind_step() -> None:
-    assert _bound_block("handoff") == _bound_block("brief") == _bound_block("update")
+    assert _bound_block("handoff") == _bound_block("brief") == _bound_block("harvest")
 
 
 def test_search_and_recall_carry_the_same_bind_step() -> None:
@@ -799,7 +799,7 @@ def test_remember_reports_the_entry_chunks_value() -> None:
         for path, text in by_path.items()
         if path.endswith("/SKILL.md") and path.split("/")[-2] in {"remember", "memtomem-remember"}
     }
-    # The two hosts that ship `remember` without `update` or `handoff`.
+    # The two hosts that ship `remember` without `harvest` or `handoff`.
     for package in ("packages/memtomem-hermes-plugin/", "packages/memtomem-openclaw-bundle/"):
         assert any(path.startswith(package) for path in deliveries), package
     commands = _opencode_commands(by_path["packages/opencode-memtomem/src/generated.ts"])
@@ -901,7 +901,7 @@ _HANDOFF_SIZE_TARGET = (
     # did (a truncation experiment: it measures token density at that size).
     "Then the size target: aim for at most 850 characters for the complete record, fence "
     "lines included, counting each Korean, Japanese, or Chinese character as two.",
-    # The weight names its scripts, as `update`'s does.
+    # The weight names its scripts, as `harvest`'s does.
     "The characters that count as two are Hangul, hiragana, katakana, and Han characters "
     "and CJK or fullwidth punctuation",
     "every other character, including whitespace, counts as one",
@@ -1438,7 +1438,7 @@ def test_every_shipped_handoff_and_update_accepts_each_host_runtime_label() -> N
     rendered surface, OpenCode's command templates included, not just the sources.
     """
     rendered = _renderer().expected_files()  # type: ignore[attr-defined]
-    names = {"handoff", "update", "memtomem-handoff", "memtomem-update"}
+    names = {"handoff", "harvest", "memtomem-handoff", "memtomem-harvest"}
     surfaces = {
         str(path.relative_to(_ROOT)): content
         for path, content in rendered.items()
@@ -1470,7 +1470,7 @@ def test_every_shipped_handoff_and_update_accepts_each_host_runtime_label() -> N
 def test_workflows_read_the_entry_chunks_line_as_mem_add_prints_it(
     attribution: str, current_files: int, shape: str
 ) -> None:
-    """``update`` and ``handoff`` key on the shape of ``mem_add``'s ``- Entry chunks:`` value.
+    """``harvest`` and ``handoff`` key on the shape of ``mem_add``'s ``- Entry chunks:`` value.
 
     Their text quotes the line's prefix, tells a value that starts with an integer
     from one that starts with ``unknown``, and a bare value from one with a note in
@@ -1498,19 +1498,19 @@ def test_workflows_read_the_entry_chunks_line_as_mem_add_prints_it(
     prefix = "- Entry chunks: "
     assert line.startswith(prefix), line
     assert re.fullmatch(shape, line.removeprefix(prefix)), line
-    for workflow in ("update", "handoff", "remember"):
+    for workflow in ("harvest", "handoff", "remember"):
         assert f"`{prefix.rstrip()}`" in _project_body(workflow), workflow
 
 
 def test_update_workflow_pins_bounded_window_and_idempotency_contract() -> None:
     contract = _contract()
-    update = next(row for row in contract["workflows"] if row["id"] == "update")
+    update = next(row for row in contract["workflows"] if row["id"] == "harvest")
     assert update["effect"] == "write"
     assert update["implicit"] is False
     assert update["scopes"] == ["project", "bound"]
     assert update["tools"] == ["mem_status", "mem_search", "mem_add", "mem_update_coverage"]
     assert update["argument_hint"] == "[full|topic|backfill|f|t|b] [focus]"
-    assert update["input_kind"] == "update mode (full, topic, or backfill)"
+    assert update["input_kind"] == "harvest mode (full, topic, or backfill)"
     assert update["input_optional"] is True
     assert update["input_optional_mode"] == "incremental"
     assert update["claude_host_tools"] == [
@@ -1524,7 +1524,7 @@ def test_update_workflow_pins_bounded_window_and_idempotency_contract() -> None:
         {"template": f"Bash({_BACKFILL_READ})", "stop": 100}
     ]
 
-    body = _project_body("update")
+    body = _project_body("harvest")
     flat = " ".join(body.split())
     required = (
         "`f` means `full` and `t` means `topic`",
@@ -1805,8 +1805,8 @@ def test_update_workflow_pins_bounded_window_and_idempotency_contract() -> None:
 
     # The Claude skill's exact grants are pinned by
     # test_every_claude_skill_ships_exactly_its_reviewed_tools.
-    codex_root = _ROOT / "plugins/memtomem/skills/memtomem-update"
-    kimi_root = _ROOT / "packages/memtomem-kimi-skills/skills/memtomem-update"
+    codex_root = _ROOT / "plugins/memtomem/skills/memtomem-harvest"
+    kimi_root = _ROOT / "packages/memtomem-kimi-skills/skills/memtomem-harvest"
     for root in (codex_root, kimi_root):
         text = (root / "SKILL.md").read_text(encoding="utf-8")
         assert "Bash(" not in text
@@ -1833,7 +1833,7 @@ def test_update_git_log_prints_sha_and_message_despite_output_config(tmp_path: P
 
     if shutil.which("git") is None:
         pytest.skip("git is not installed")
-    update = next(row for row in _contract()["workflows"] if row["id"] == "update")
+    update = next(row for row in _contract()["workflows"] if row["id"] == "harvest")
     grant = next(t for t in update["claude_host_tools"] if "log" in t)
     assert grant.startswith("Bash(") and grant.endswith(")")
     argv = shlex.split(grant[len("Bash(") : -1])
@@ -1900,7 +1900,7 @@ def _backfill_argv(grant: str) -> list[str]:
 
 def _backfill_grants() -> tuple[str, str, list[str]]:
     """The count, inventory and per-position read grants the Claude skill ships."""
-    update = next(row for row in _contract()["workflows"] if row["id"] == "update")
+    update = next(row for row in _contract()["workflows"] if row["id"] == "harvest")
     grants = _renderer().claude_host_grants(update)  # type: ignore[attr-defined]
     count = next(g for g in grants if "rev-list --count" in g)
     inventory = next(g for g in grants if "-n 100 --format=%H --" in g)
@@ -2088,7 +2088,7 @@ def test_brief_and_update_user_preference_reads_select_every_namespace() -> None
         r'|`query=<task>`, `scope="user"`, `namespace="([^"]+)"`'
     )
     passed = set()
-    for workflow in ("brief", "update"):
+    for workflow in ("brief", "harvest"):
         body = (_ROOT / f"packages/memtomem-plugin-assets/workflows/{workflow}.md").read_text(
             encoding="utf-8"
         )
@@ -2152,7 +2152,7 @@ def test_host_native_reads_select_this_repository_through_the_real_filter() -> N
         path = _ROOT / f"packages/memtomem-plugin-assets/workflows/{workflow}.md"
         return " ".join(path.read_text(encoding="utf-8").split())
 
-    brief, update = _flat("brief"), _flat("update")
+    brief, update = _flat("brief"), _flat("harvest")
     assert re.findall(r'namespace="(claude[^"]*)"', brief) == [_HOST_NATIVE_GLOB]
     assert re.findall(r'namespace="(claude[^"]*)"', update) == [_HOST_NATIVE_PAIR]
     encoding_rule = "replacing every character outside `[A-Za-z0-9]` with `-`, one for one"
@@ -2222,7 +2222,7 @@ _GIT_INSPECT_GRANTS = ["Bash(git rev-parse:*)", "Bash(git status:*)"]
 _CLAUDE_BASH_GRANTS: dict[str, list[str]] = {
     "handoff": _GIT_INSPECT_GRANTS,
     "brief": _GIT_INSPECT_GRANTS,
-    "update": [
+    "harvest": [
         *_GIT_INSPECT_GRANTS,
         f"Bash({_UPDATE_GIT_LOG})",
         f"Bash({_BACKFILL_COUNT})",
@@ -2548,7 +2548,7 @@ def test_project_workflows_guide_names_every_handoff_operation() -> None:
 
 _ROOT_README = _ROOT / "README.md"
 _PYPI_README = _ROOT / "packages/memtomem/README.md"
-_UPDATE_WORKFLOW = _ROOT / "packages/memtomem-plugin-assets/workflows/update.md"
+_UPDATE_WORKFLOW = _ROOT / "packages/memtomem-plugin-assets/workflows/harvest.md"
 
 # How the guide's "Where they run" table and the README's "Works with" table name each host,
 # keyed by the plugin root the renderer writes that host's skills into. OpenCode ships the
@@ -2635,7 +2635,7 @@ def test_project_workflows_guide_matches_the_workflow_contract() -> None:
     contract = _contract()
     workflows = contract["workflows"]
     project_only = [row for row in workflows if row not in _user_scope_workflows(workflows)]
-    assert {row["id"] for row in project_only} == {"handoff", "brief", "update"}
+    assert {row["id"] for row in project_only} == {"handoff", "brief", "harvest"}
     by_id = {row["id"]: row for row in project_only}
 
     guide = _PROJECT_WORKFLOWS_GUIDE.read_text(encoding="utf-8")
@@ -2734,7 +2734,7 @@ def test_project_workflows_guide_matches_the_workflow_contract() -> None:
 
     # Host table: one row per surface, shipped hosts carry the invocation, the rest say so.
     host_rows = {row[0]: row for row in _table_rows(guide, "") if len(row) == 5}
-    for workflow_id, column in (("handoff", 1), ("brief", 2), ("update", 3)):
+    for workflow_id, column in (("handoff", 1), ("brief", 2), ("harvest", 3)):
         shipped = _shipped_surfaces(by_id[workflow_id])
         assert set(shipped) == {
             "Claude Code plugin",
@@ -2770,7 +2770,7 @@ def test_project_workflows_guide_matches_the_workflow_contract() -> None:
     expected_marked = {readme_labels[label] for label in _shipped_surfaces(by_id["brief"])}
     marked = set()
     for row in _table_rows(readme, "[**"):
-        if len(row) == 3 and row[2] == "handoff · brief · update":
+        if len(row) == 3 and row[2] == "handoff · brief · harvest":
             marked.add(row[0].split("**")[1])
     assert marked == expected_marked, (marked, expected_marked)
 
@@ -2839,7 +2839,7 @@ def test_session_loop_diagram_and_transcript_name_the_same_invocations() -> None
     The picture is an SVG rather than mermaid because mermaid shows as source on GitHub
     Mobile and on PyPI. Only the invocation set is compared, not label wording, element
     order, or element count: a picture that moves `brief` to Claude Code, drops `resume`,
-    or swaps `brief` for `update` fails, while reordering elements, adding a host-less
+    or swaps `brief` for `harvest` fails, while reordering elements, adding a host-less
     label, or rewording one does not.
     """
     drawn = _invocations(_svg_label_text((_ROOT / _SESSION_LOOP_SVG).read_text(encoding="utf-8")))

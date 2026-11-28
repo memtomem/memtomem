@@ -485,7 +485,7 @@ def _print_direct_stdio_help() -> None:
     """Explain why bare stdio server launches exit immediately."""
     from memtomem._claude_plugin_contract import LAUNCH_ENV
 
-    # The plugins' `update` workflow needs this tool outside `topic` mode, and a
+    # The plugins' `harvest` workflow needs this tool outside `topic` mode, and a
     # registration copied from here may be the server that workflow talks to.
     extra_tools = LAUNCH_ENV["MEMTOMEM_EXTRA_TOOLS"]
     print(

@@ -1,6 +1,6 @@
 """Update review coverage mixin — the commits an ``update`` run has reviewed (#2918).
 
-One row per ``(project_root, sha)``. The ``update`` workflow reads the latest
+One row per ``(project_root, sha)``. The ``harvest`` workflow reads the latest
 commits with ``git log`` and asks which of them an earlier run already
 reviewed; after its last memory write it records the ones it read in full.
 A set of SHAs, not a cursor: nothing is paged by time, a first run marks only

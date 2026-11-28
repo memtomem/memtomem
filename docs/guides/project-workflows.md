@@ -1,4 +1,4 @@
-# Project workflows: handoff, brief, update
+# Project workflows: handoff, brief, harvest
 
 Three plugin workflows carry a project's memory from one coding session to the
 next. They are explicit: each runs only when you invoke it, none runs in the
@@ -7,7 +7,7 @@ background, and each stops and tells you why when it cannot do its job.
 | When | Workflow | What it does | Writes memories? |
 |------|----------|--------------|------------------|
 | A session ends, or you switch tools | **handoff** `save` | Records one compact checkpoint of the work: objective, completed work, changed files, Git head, validation, blockers, next action | Yes, one record |
-| A session starts | **brief** | Compiles a read-only briefing from project memories, recent `update` items, active handoff IDs, and user preferences, then checks every cited path against the live worktree | No |
+| A session starts | **brief** | Compiles a read-only briefing from project memories, recent `harvest` items, active handoff IDs, and user preferences, then checks every cited path against the live worktree | No |
 | You pick up a handoff | **handoff** `resume` | Loads one handoff record, verifies it, and compares it with the live repository and the remote | No |
 | Work is done, or commits have landed | **update** | Reviews the session and the latest commits, skips what memory already holds, and saves durable decisions, bug fixes, and preferences | Yes, zero or more items |
 
@@ -23,21 +23,23 @@ behaviour is the same everywhere and only the invocation differs.
 
 | Host | handoff | brief | update | Shipped |
 |------|---------|-------|--------|---------|
-| Claude Code plugin | `/memtomem:handoff` | `/memtomem:brief` | `/memtomem:update` | yes |
-| Codex CLI plugin | `$memtomem-handoff` | `$memtomem-brief` | `$memtomem-update` | yes |
-| OpenCode plugin | `/memtomem-handoff` | `/memtomem-brief` | `/memtomem-update` | yes (commands, not skills) |
-| Kimi Code skills | `memtomem-handoff` | `memtomem-brief` | `memtomem-update` | yes |
-| Antigravity CLI plugin | `memtomem-handoff` | `memtomem-brief` | `memtomem-update` | yes (binds the server to the repository first) |
-| Cursor plugin | `/memtomem-handoff` | `/memtomem-brief` | `/memtomem-update` | yes (binds the server to the repository first) |
+| Claude Code plugin | `/memtomem:handoff` | `/memtomem:brief` | `/memtomem:harvest` | yes |
+| Codex CLI plugin | `$memtomem-handoff` | `$memtomem-brief` | `$memtomem-harvest` | yes |
+| OpenCode plugin | `/memtomem-handoff` | `/memtomem-brief` | `/memtomem-harvest` | yes (commands, not skills) |
+| Kimi Code skills | `memtomem-handoff` | `memtomem-brief` | `memtomem-harvest` | yes |
+| Antigravity CLI plugin | `memtomem-handoff` | `memtomem-brief` | `memtomem-harvest` | yes (binds the server to the repository first) |
+| Cursor plugin | `/memtomem-handoff` | `/memtomem-brief` | `/memtomem-harvest` | yes (binds the server to the repository first) |
 | Hermes Agent plugin | — | — | — | not shipped: these need a project root, and Hermes starts the server outside one |
 | Gemini CLI | — | — | — | not shipped: this repository ships no workflows for it |
 
 This guide describes the workflows as shipped with memtomem `0.7.14` and these
 plugin versions:
-`claude` 0.5.46 · `codex` 0.3.44 · `opencode` 0.3.42 · `kimi` 0.2.32 · `antigravity` 0.2.23 · `cursor` 0.1.0.
-`update` runs its `incremental` mode by default from `claude` 0.5.26,
-`codex` 0.3.23, `opencode` 0.3.23, `kimi` 0.2.21 and `antigravity` 0.2.2 on;
-older plugin releases ask for a mode instead (see the CHANGELOG).
+`claude` 0.5.46 · `codex` 0.3.44 · `opencode` 0.3.42 · `kimi` 0.2.32 · `antigravity` 0.2.23 · `cursor` 0.1.1.
+In these versions the third workflow is named `harvest`; earlier releases ship it as
+`update` (`/memtomem:update`, `memtomem-update`). That workflow, then named `update`, runs its
+`incremental` mode by default from `claude` 0.5.26, `codex` 0.3.23, `opencode` 0.3.23,
+`kimi` 0.2.21 and `antigravity` 0.2.2 on; older plugin releases ask for a mode instead (see
+the CHANGELOG).
 
 ## Prerequisite: a project memory tier
 
@@ -128,8 +130,8 @@ check. `list` takes no argument.
 `brief` is read-only. It runs in one of two modes:
 
 - **Topic mode** when you name a task or topic. It searches the project's
-  `update` items and the host's own notes for this repository with that topic,
-  recalls the five newest `update` items, lists active handoff IDs, and searches
+  `harvest` items and the host's own notes for this repository with that topic,
+  recalls the five newest `harvest` items, lists active handoff IDs, and searches
   user-scope preferences across every namespace. The project search carries the
   `memory-update-item` tag, so handoff bodies stay out of it, and so does any
   other memory saved in that namespace without the tag.
@@ -147,12 +149,12 @@ The briefing has five sections in topic mode: **Rules and user preferences**,
 **Live worktree check**, and **Stale claims**. Minimal mode has four: **Recent
 updates and active handoff IDs**, **Open items**, **Live worktree check**, and
 **Stale claims**. The stale claims are every `❌ gone` item, listed as
-candidates for the next `update` run to correct; `brief` itself changes
+candidates for the next `harvest` run to correct; `brief` itself changes
 nothing.
 
 ## update
 
-`update` reviews the current session's outcomes and recent commits, then saves
+`harvest` reviews the current session's outcomes and recent commits, then saves
 only durable learnings. It has four modes:
 
 | mode | commits reviewed | records them as reviewed |
@@ -189,7 +191,7 @@ Saved items are of three kinds: `decision` (architectural choices and their
 rationale), `bugfix` (non-obvious root causes and how they were resolved), and
 `preference` (explicit user workflow rules). A decision or bug fix taken from a
 commit has to state the reason the commit message gives; a commit that does not
-say why is skipped. Before each write, `update` searches existing memories and
+say why is skipped. Before each write, `harvest` searches existing memories and
 skips a candidate that memory already holds. Each item, its citations
 included, is at most 1,000 characters, with each Korean, Japanese, or Chinese
 character counted as two, so that a store indexing with an exact token ceiling (384
@@ -201,7 +203,7 @@ kind, `from-<runtime>`, and `git-head-<sha>`. Items land in the project tier;
 only a personal preference you explicitly asked to keep across projects goes to
 user scope.
 
-**Review coverage.** In `incremental` and `full` mode, `update` calls the
+**Review coverage.** In `incremental` and `full` mode, `harvest` calls the
 `mem_update_coverage` MCP tool before writing anything, to learn which of the
 read commits an earlier run already reviewed, and again after the last `mem_add`
 has returned, to record this run, even when it saved nothing. If any write
@@ -217,7 +219,7 @@ through `MEMTOMEM_EXTRA_TOOLS=mem_update_coverage`. The plugins' bundled server
 configurations set that variable, and so does every registration `mm init --mcp`
 writes; a server entry written by hand, or by an earlier `mm init`, has to add
 it to its `env`. When a coverage call is due and the tool is missing,
-`update` stops before writing and names both possible causes: an older server,
+`harvest` stops before writing and names both possible causes: an older server,
 or the variable not set. `topic` mode never touches coverage, so it keeps
 working either way.
 
@@ -228,7 +230,7 @@ skipped duplicates, and the yield as `commit-derived: <N>` and
 for that item. An integer is how many chunks the item's lines fall in, and it
 is followed by a note in parentheses when the first of those chunks also holds
 earlier text. Items whose value is 2 or more are listed separately. The integer
-does not say which text landed in which chunk, and `update` never rewrites an
+does not say which text landed in which chunk, and `harvest` never rewrites an
 item because of it. When the value starts with `unknown`, or the server does
 not print the line, the report says the count was not reported and keeps the
 value when there is one. An incremental
@@ -243,4 +245,4 @@ run that finds no unreviewed commit and no durable session learning reports
 - [사용자 주도 멀티 코딩 에이전트 Handoff 운영 가이드](integrations/user-controlled-handoff-ko.md):
   the Korean operating guide for user-controlled handoffs.
 - [MCP Client Setup](mcp-clients.md): registering the server by hand,
-  including the `MEMTOMEM_EXTRA_TOOLS` entry that `update` needs.
+  including the `MEMTOMEM_EXTRA_TOOLS` entry that `harvest` needs.

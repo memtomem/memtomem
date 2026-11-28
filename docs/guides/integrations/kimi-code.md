@@ -28,7 +28,7 @@ Python 3.12`. Then install a Python 3.12 first, or install memtomem with the
 Python you have (`uv tool install --python 3.13 'memtomem[all]'`, with your
 version in place of `3.13`) and set
 `"command": "memtomem-server"` with no `args`. The `env` block exposes
-`mem_update_coverage`, which the `memtomem-update` skill needs for its
+`mem_update_coverage`, which the `memtomem-harvest` skill needs for its
 default incremental mode and for `full` and `backfill`; without that setting the skill
 stops before writing whenever a coverage call is due, while `topic` still
 works. `mm init` writes the same `MEMTOMEM_EXTRA_TOOLS` line in memtomem
@@ -67,6 +67,10 @@ kimi --skills-dir /path/to/memtomem/packages/memtomem-kimi-skills/skills
 For regular use, copy the individual children of `skills/` into
 `~/.kimi-code/skills/`. Start a new Kimi session after changing MCP or skill
 configuration.
+
+The `memtomem-update` skill was renamed `memtomem-harvest` (Kimi skills `0.2.32`).
+A copy installed before that stays in place and keeps answering to the old name, so
+delete `~/.kimi-code/skills/memtomem-update/` when you copy the new skills in.
 
 The bundle contains nine workflows. Search, recall, and status are read-only
 and may be selected implicitly; remember, index, setup, handoff, brief, and

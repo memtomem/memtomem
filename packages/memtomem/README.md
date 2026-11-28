@@ -45,7 +45,7 @@ Start a new Claude Code or Codex CLI session from that same Git root and run `/m
 Three plugin workflows carry a project's memory from one session to the next, and from one coding agent to another.
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/memtomem/memtomem/main/docs/assets/session-loop.svg" width="480" alt="Session 1 in Claude Code runs /memtomem:handoff save, writing one checkpoint record into the project's .memtomem/memories.local Markdown files. Session 2 in Codex CLI runs $memtomem-brief to list handoff IDs and updates, then $memtomem-handoff resume to load the checkpoint. After work and commits, back in Claude Code, /memtomem:update writes decisions, fixes, and preferences back into the same files.">
+  <img src="https://raw.githubusercontent.com/memtomem/memtomem/main/docs/assets/session-loop.svg" width="480" alt="Session 1 in Claude Code runs /memtomem:handoff save, writing one checkpoint record into the project's .memtomem/memories.local Markdown files. Session 2 in Codex CLI runs $memtomem-brief to list handoff IDs and updates, then $memtomem-handoff resume to load the checkpoint. After work and commits, back in Claude Code, /memtomem:harvest writes decisions, fixes, and preferences back into the same files.">
 </p>
 
 Illustrative output — agent wording and results vary.
@@ -63,11 +63,11 @@ Recent updates and active handoff IDs
 git_head matches the live HEAD · worktree clean · in sync with `origin` `refs/heads/main`
 
 # After a few commits, back in Claude Code
-> /memtomem:update
+> /memtomem:harvest
 mode: incremental · saved 2 items · commit-derived: 1 · session-derived: 1
 ```
 
-`handoff save` writes one Markdown record into the project's own `.memtomem/memories.local`; `brief` only reads; `update` saves decisions, bug fixes, and preferences as separate items. All three run only when you invoke them. The [Project workflows](https://github.com/memtomem/memtomem/blob/main/docs/guides/project-workflows.md) guide has each one's modes, checks, and names per host.
+`handoff save` writes one Markdown record into the project's own `.memtomem/memories.local`; `brief` only reads; `harvest` saves decisions, bug fixes, and preferences as separate items. All three run only when you invoke them. The [Project workflows](https://github.com/memtomem/memtomem/blob/main/docs/guides/project-workflows.md) guide has each one's modes, checks, and names per host.
 
 ## Private by design
 

@@ -7,7 +7,7 @@ Markdown-first long-term memory shared across your coding agents. This plugin st
 local memtomem MCP server in Cursor and adds the memory workflow skills, including the
 session loop: `/memtomem-handoff` saves a checkpoint when a session ends and loads it back
 with `resume`, `/memtomem-brief` compiles the project context and the open handoff IDs
-when the next session starts, and `/memtomem-update` turns finished work and recent
+when the next session starts, and `/memtomem-harvest` turns finished work and recent
 commits into durable memories (see
 [Project workflows](../../docs/guides/project-workflows.md)). Notes saved here are
 searchable from Claude Code, Codex CLI, Antigravity and any other client that uses the
@@ -88,7 +88,7 @@ through `mem_do`), then use its `project_local` tier:
   repository's project memory;
 - `/memtomem-remember` saves a project fact to this repository's `project_local` tier and a
   cross-project preference to user scope;
-- `/memtomem-handoff`, `/memtomem-brief` and `/memtomem-update` need the repository's
+- `/memtomem-handoff`, `/memtomem-brief` and `/memtomem-harvest` need the repository's
   registered tier and stop without one.
 
 Binding needs:
