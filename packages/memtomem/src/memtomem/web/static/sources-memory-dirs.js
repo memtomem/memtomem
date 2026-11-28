@@ -1164,8 +1164,8 @@ async function mdAdd(path, opts = {}) {
 
 /**
  * ``showConfirm`` options for removing a memory dir, shared by the Sources
- * tree (``handleRemove``) and the Memory Dirs panel (``mdRemove``), which
- * both build them through ``memoryDirRemoveConfirmFresh``.
+ * tree (``mdRemove``) and the legacy Memory Dirs panel (``handleRemove``),
+ * which both build them through ``memoryDirRemoveConfirmFresh``.
  *
  * Chunk cleanup is an opt-in checkbox, default unchecked, offered only when
  * the status says the remove would delete something: the checkbox shows the
