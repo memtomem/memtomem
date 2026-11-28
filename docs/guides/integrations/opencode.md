@@ -15,8 +15,17 @@ Native Windows has not yet been verified.
 
 ## Install
 
-The npm release for this core version is `opencode-memtomem@0.3.42`, bundling
-core `0.7.14`. Add it through OpenCode's singular `plugin` configuration key
+This page pins `opencode-memtomem@0.3.42`, the npm release built for this
+core version (bundling core `0.7.14`). It becomes installable only after the
+release workflow that its versioned `opencode-v*` tag starts has published it, and that
+happens after the version bump merges, so a page read from `main` in between
+can name a version npm does not serve yet. Before copying the configuration
+below, run `npm view opencode-memtomem@0.3.42 version`: it prints the requested
+version once npm serves it and fails while it does not; add the pin only once
+it prints. An earlier published release follows its own release's docs, not
+this page.
+
+Add the pinned plugin through OpenCode's singular `plugin` configuration key
 (there is no `opencode plugin add` command):
 
 ```json
