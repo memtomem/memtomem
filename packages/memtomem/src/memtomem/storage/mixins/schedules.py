@@ -169,7 +169,7 @@ class ScheduleMixin:
         db = self._get_db()
         codec = _text_codec(db)
         row = db.execute(
-            f"{_SELECT_ROW} WHERE schedules.id=?",
+            f"SELECT {_ROW_COLUMNS} FROM schedules WHERE schedules.id=?",  # nosec B608
             (sched_id,),
         ).fetchone()
         return _row_to_dict(_decode_row(row, codec)) if row else None
@@ -177,7 +177,9 @@ class ScheduleMixin:
     async def schedule_list_all(self) -> list[dict]:
         db = self._get_db()
         codec = _text_codec(db)
-        rows = db.execute(f"{_SELECT_ROW} ORDER BY schedules.created_at").fetchall()
+        rows = db.execute(
+            f"SELECT {_ROW_COLUMNS} FROM schedules ORDER BY schedules.created_at"  # nosec B608
+        ).fetchall()
         return [_row_to_dict(_decode_row(r, codec)) for r in rows]
 
     async def schedule_list_due(self, now: datetime | None = None) -> list[dict]:
@@ -198,7 +200,9 @@ class ScheduleMixin:
 
         db = self._get_db()
         codec = _text_codec(db)
-        rows = db.execute(f"{_SELECT_ROW} WHERE schedules.enabled=1").fetchall()
+        rows = db.execute(
+            f"SELECT {_ROW_COLUMNS} FROM schedules WHERE schedules.enabled=1"  # nosec B608
+        ).fetchall()
 
         # One row never stops the others: every failure below skips its own
         # row with a warning. The dispatcher's ``except`` around this call
@@ -482,10 +486,10 @@ def _fetched(column: str) -> str:
     )
 
 
-# Built from the fixed ``_COLUMNS`` names only; no caller value reaches the SQL text.
-_SELECT_ROW: Final = (
-    "SELECT " + ", ".join(_fetched(c) for c in _COLUMNS) + " FROM schedules"  # nosec B608
-)
+# The projection every schedule read fetches, built from the fixed ``_COLUMNS``
+# names only. Each read spells its own ``SELECT`` so the statement starts with
+# its verb (``test_mixin_commit_guard`` reads an f-string's leading literal).
+_ROW_COLUMNS: Final = ", ".join(_fetched(c) for c in _COLUMNS)
 
 _CODECS: Final = {"UTF-8": "utf-8", "UTF-16le": "utf-16-le", "UTF-16be": "utf-16-be"}
 
