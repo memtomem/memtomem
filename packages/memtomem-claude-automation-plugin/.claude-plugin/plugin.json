@@ -1,6 +1,6 @@
 {
   "name": "memtomem-automation",
-  "version": "0.3.28",
+  "version": "0.3.29",
   "description": "Opt-in prompt retrieval and write-time indexing automation for memtomem",
   "author": {
     "name": "memtomem",
