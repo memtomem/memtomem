@@ -32,7 +32,7 @@ run id를 해시로 바꿔 내보냅니다. 도구 이름은 해결 기록에만
 2. 색인하지 않고 공유하지 않는 작업 폴더에 memo를 **새 파일로** 내보냅니다.
 
    ```bash
-   uvx --from agent-tracegraph tracegraph export-incident-memo run.json -o scratch/new-memo.md
+   uvx --from agent-tracegraph==0.10.0 tracegraph export-incident-memo run.json -o scratch/new-memo.md
    ```
 
    내보내기는 같은 경로의 기존 파일을 덮어씁니다. 기존 memo의 경로를 `-o`에 직접 쓰지 마세요.

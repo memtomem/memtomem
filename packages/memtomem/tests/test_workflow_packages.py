@@ -303,6 +303,9 @@ def test_retrieve_preserves_user_memory_hits_outside_corpus(demo, tmp_path):
 _MEMO_NAME = re.compile(r"(?m)^name: (incident_[0-9a-f]{12})$")
 _OCCURRENCE = re.compile(r"`(incident_[0-9a-f]{12})`")
 _CODE = re.compile(r"`([^`]+)`")
+# The labels a note may use for a field: the template's and the samples' spellings.
+_OCCURRENCE_LABELS = {"발생 기록(memo)", "발생 기록"}
+_FAILING_TOOL_LABELS = {"실패한 도구 또는 단계", "실패한 도구"}
 
 
 def _incident_notes():
@@ -311,16 +314,18 @@ def _incident_notes():
     return [(note.name, note.read_text(encoding="utf-8")) for note in notes]
 
 
-def _field(note, text, label):
-    rows = [row for row in text.splitlines() if row.startswith(f"- {label}")]
-    assert len(rows) == 1, (note, label, rows)
-    _, separator, value = rows[0].partition(": ")
-    assert separator and value.strip(), (note, label)
-    return value.strip()
+def _field(note, text, labels):
+    rows = []
+    for row in text.splitlines():
+        label, separator, value = row.removeprefix("- ").partition(":")
+        if row.startswith("- ") and separator and label in labels:
+            rows.append(value.strip())
+    assert len(rows) == 1 and rows[0], (note, sorted(labels), rows)
+    return rows[0]
 
 
 def _occurrences(note, text):
-    items = [item.strip() for item in _field(note, text, "발생 기록").split(",")]
+    items = [item.strip() for item in _field(note, text, _OCCURRENCE_LABELS).split(",")]
     matches = [_OCCURRENCE.fullmatch(item) for item in items]
     assert all(matches), (note, items)
     return [match.group(1) for match in matches]
@@ -341,7 +346,7 @@ def test_incident_memo_does_not_carry_the_names_its_note_gives():
     # The package README says the memo carries no tool name; a regenerated sample
     # that started to carry one would make that false.
     for name, text in _incident_notes():
-        tool = _CODE.fullmatch(_field(name, text, "실패한 도구"))
+        tool = _CODE.fullmatch(_field(name, text, _FAILING_TOOL_LABELS))
         assert tool, name
         tool = tool.group(1)
         for occurrence in _occurrences(name, text):
