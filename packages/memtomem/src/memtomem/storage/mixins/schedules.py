@@ -526,7 +526,8 @@ class _DecodedRow:
         self.values = values
         self.unreadable = frozenset(unreadable)
         self.id_class = id_class
-        self.label = id_shown if id_class is not None else values["id"]
+        # A readable id is a ``str``; an unaddressable one is named by ``id_shown``.
+        self.label: str = str(id_shown if id_class is not None else values["id"])
 
     @property
     def id_error(self) -> str | None:
@@ -592,6 +593,7 @@ def _row_to_dict(row: _DecodedRow) -> dict:
         v["last_run_result"],
         stamp_readable="last_run_at" not in row.unreadable,
     )
+    cron_error: str | None
     if row.id_error is not None:
         cron_error = row.id_error
     else:
