@@ -4,7 +4,7 @@ Markdown-first long-term memory shared across your coding agents. This package s
 local memtomem MCP server and adds six memory workflow skills: search, recall, status,
 remember, index, and setup. Notes saved here are searchable from Claude Code, Codex CLI,
 Kimi Code and any other client that uses the same `~/.memtomem` store. The project
-workflows of the other plugins (`handoff`, `brief`, `update`) need a project root, which
+workflows of the other plugins (`handoff`, `brief`, `harvest`) need a project root, which
 Hermes does not start the server in; see
 [Project workflows](../../docs/guides/project-workflows.md) for where they ship.
 

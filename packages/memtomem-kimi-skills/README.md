@@ -4,7 +4,7 @@ This is a portable Kimi Code skill bundle, not a plugin. It carries the same
 workflow contracts shipped for Claude Code and Codex CLI, including the
 session loop — `memtomem-handoff` saves a checkpoint when a session ends and
 loads it back with `resume`, `memtomem-brief` compiles the project context and
-the open handoff IDs when the next session starts, and `memtomem-update`
+the open handoff IDs when the next session starts, and `memtomem-harvest`
 turns finished work and recent commits into durable memories (see
 [Project workflows](../../docs/guides/project-workflows.md)). Kimi loads the
 skills from its Agent Skills directory while MCP registration remains a
@@ -18,8 +18,10 @@ the [Kimi Code integration guide](../../docs/guides/integrations/kimi-code.md).
 works; releases up to `0.3.14` wrote the legacy `~/.kimi/mcp.json` layout,
 which current Kimi Code does not read.)
 
-Then either copy the generated `skills/` children to `~/.kimi-code/skills/`, or
-start Kimi against the bundle directly:
+Then either copy the generated `skills/` children to `~/.kimi-code/skills/`
+(delete `~/.kimi-code/skills/memtomem-update/` if an earlier copy left it there:
+the skill is `memtomem-harvest` from `0.2.33` on), or start Kimi against the bundle
+directly:
 
 ```bash
 kimi --skills-dir /path/to/memtomem/packages/memtomem-kimi-skills/skills

@@ -8,7 +8,7 @@ Markdown-first long-term memory shared across your coding agents. This plugin st
 local memtomem MCP server in the Antigravity CLI (`agy`) and adds the memory workflow
 skills, including the session loop: `memtomem-handoff` saves a checkpoint when a session
 ends and loads it back with `resume`, `memtomem-brief` compiles the project context and
-the open handoff IDs when the next session starts, and `memtomem-update` turns finished
+the open handoff IDs when the next session starts, and `memtomem-harvest` turns finished
 work and recent commits into durable memories (see
 [Project workflows](../../docs/guides/project-workflows.md)). Notes saved here are
 searchable from Claude Code, Codex CLI, Kimi Code and any other client that uses the
@@ -49,7 +49,9 @@ start until it is.
 
 To update, reinstall: `agy plugin uninstall memtomem`, then run the install command
 again. `agy plugin uninstall memtomem` also removes the plugin; your memories stay in
-`~/.memtomem`.
+`~/.memtomem`. From `0.2.24` the third project workflow is `memtomem-harvest` (it was
+`memtomem-update`); reinstalling replaces the plugin's copy, but a `memtomem-update` skill
+you copied elsewhere stays until you delete it.
 
 **If you already registered memtomem by hand** (for example with
 `agy mcp add -e MEMTOMEM_EXTRA_TOOLS=mem_update_coverage memtomem memtomem-server`, which writes `~/.gemini/config/mcp_config.json`),
@@ -85,7 +87,7 @@ through `mem_do`), then use its `project_local` tier:
   project memory;
 - `memtomem-remember` saves a project fact to this repository's `project_local` tier and a
   cross-project preference to user scope;
-- `memtomem-handoff`, `memtomem-brief` and `memtomem-update` need the repository's registered
+- `memtomem-handoff`, `memtomem-brief` and `memtomem-harvest` need the repository's registered
   tier and stop without one.
 
 Binding needs:
