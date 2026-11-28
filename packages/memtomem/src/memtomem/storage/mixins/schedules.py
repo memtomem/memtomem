@@ -539,7 +539,7 @@ def _decode_value(column: str, raw: Any, storage_class: str, codec: str) -> tupl
         if storage_class == "text":
             return data.decode(codec), True
         if column in _JSON_COLUMNS:
-            return data.decode("utf-8").removeprefix("﻿"), True
+            return data.decode("utf-8").removeprefix("\ufeff"), True
     except UnicodeDecodeError as exc:
         if column in _JSON_COLUMNS:
             return _Unreadable(f"{type(exc).__name__}: {exc}"), False

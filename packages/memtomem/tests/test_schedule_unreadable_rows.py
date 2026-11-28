@@ -700,9 +700,9 @@ def test_a_blob_of_utf8_json_is_still_read_in_every_json_column(rows, bom):
 def test_text_that_starts_with_a_bom_stays_unreadable(rows):
     sid = rows.add()
     rows.set(sid, "last_run_at", STAMP)
-    rows.set(sid, "params_json", '﻿{"k": 1}')
-    rows.set(sid, "job_state", '﻿{"after": 1}')
-    rows.set(sid, "last_run_result", "﻿" + _result_envelope(STAMP, {"k": 1}))
+    rows.set(sid, "params_json", '\ufeff{"k": 1}')
+    rows.set(sid, "job_state", '\ufeff{"after": 1}')
+    rows.set(sid, "last_run_result", "\ufeff" + _result_envelope(STAMP, {"k": 1}))
 
     got = rows.get(sid)
 
