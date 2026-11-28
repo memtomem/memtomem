@@ -4,7 +4,7 @@
 제목 하나와 아래 목록만 둡니다. 문서 머리말(front matter)은 넣지 않습니다.
 
 - 발생 기록(memo): `incident_…` 이름을 하나 이상. 재발하면 이름을 추가
-- 패턴: memo의 Detected Patterns에 적힌 패턴 id 그대로
+- 패턴: memo의 Detected Patterns에 적힌 패턴 id 그대로. memo에 Detected Patterns 절이 없으면 `감지된 패턴 없음`
 - 실패한 도구 또는 단계: 팀이 부르는 이름. 이름 자체를 공유하면 안 되면 별칭
 - 증상:
 - 원인:

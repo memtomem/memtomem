@@ -539,8 +539,7 @@
         {
           "source": "incidents/resolutions/claim-lease-retry.md",
           "text": [
-            "- 수정: 재시도 전에 checkpoint와 lease owner를 읽고",
-            "미완료일 때만 claim한다."
+            "- 수정: 재시도 전에 checkpoint와 lease owner를 읽고, lease가 만료됐고 작업이 미완료일 때만 claim한다."
           ]
         }
       ],
@@ -556,8 +555,7 @@
         {
           "source": "incidents/resolutions/claim-lease-retry.md",
           "text": [
-            "- 수정: 재시도 전에 checkpoint와 lease owner를 읽고",
-            "미완료일 때만 claim한다."
+            "- 수정: 재시도 전에 checkpoint와 lease owner를 읽고, lease가 만료됐고 작업이 미완료일 때만 claim한다."
           ]
         }
       ],
@@ -573,8 +571,7 @@
         {
           "source": "incidents/resolutions/claim-lease-retry.md",
           "text": [
-            "- 수정: 재시도 전에 checkpoint와 lease owner를 읽고",
-            "미완료일 때만 claim한다."
+            "- 수정: 재시도 전에 checkpoint와 lease owner를 읽고, lease가 만료됐고 작업이 미완료일 때만 claim한다."
           ]
         }
       ],
@@ -590,8 +587,7 @@
         {
           "source": "incidents/resolutions/claim-lease-retry.md",
           "text": [
-            "- 수정: 재시도 전에 checkpoint와 lease owner를 읽고",
-            "미완료일 때만 claim한다."
+            "- 수정: 재시도 전에 checkpoint와 lease owner를 읽고, lease가 만료됐고 작업이 미완료일 때만 claim한다."
           ]
         }
       ],
@@ -607,8 +603,7 @@
         {
           "source": "incidents/resolutions/claim-lease-retry.md",
           "text": [
-            "- 수정: 재시도 전에 checkpoint와 lease owner를 읽고",
-            "미완료일 때만 claim한다.",
+            "- 수정: 재시도 전에 checkpoint와 lease owner를 읽고, lease가 만료됐고 작업이 미완료일 때만 claim한다.",
             "`incident_e02cfe820728`"
           ]
         }
@@ -625,8 +620,7 @@
         {
           "source": "incidents/resolutions/claim-lease-retry.md",
           "text": [
-            "- 수정: 재시도 전에 checkpoint와 lease owner를 읽고",
-            "미완료일 때만 claim한다.",
+            "- 수정: 재시도 전에 checkpoint와 lease owner를 읽고, lease가 만료됐고 작업이 미완료일 때만 claim한다.",
             "`incident_b751d757c7fd`"
           ]
         }
@@ -643,7 +637,7 @@
         {
           "source": "incidents/resolutions/scan-upload-timeout.md",
           "text": [
-            "- 수정: (가설) 검사 결과가 없으면 다운로드 보류를 유지하고",
+            "- 수정: (가설) 검사 결과가 없으면 다운로드 보류를 유지하고, 큰 파일은 검사 대기열로 넘긴 뒤 결과를 다시 조회한다.",
             "- 상태: 미해결"
           ]
         }
@@ -660,7 +654,7 @@
         {
           "source": "incidents/resolutions/scan-upload-timeout.md",
           "text": [
-            "- 수정: (가설) 검사 결과가 없으면 다운로드 보류를 유지하고",
+            "- 수정: (가설) 검사 결과가 없으면 다운로드 보류를 유지하고, 큰 파일은 검사 대기열로 넘긴 뒤 결과를 다시 조회한다.",
             "- 상태: 미해결"
           ]
         }
@@ -678,7 +672,7 @@
           "source": "incidents/resolutions/scan-upload-timeout.md",
           "text": [
             "- 패턴: `timeout`",
-            "- 수정: (가설) 검사 결과가 없으면 다운로드 보류를 유지하고",
+            "- 수정: (가설) 검사 결과가 없으면 다운로드 보류를 유지하고, 큰 파일은 검사 대기열로 넘긴 뒤 결과를 다시 조회한다.",
             "- 상태: 미해결"
           ]
         }
@@ -695,7 +689,7 @@
         {
           "source": "incidents/resolutions/scan-upload-timeout.md",
           "text": [
-            "- 수정: (가설) 검사 결과가 없으면 다운로드 보류를 유지하고",
+            "- 수정: (가설) 검사 결과가 없으면 다운로드 보류를 유지하고, 큰 파일은 검사 대기열로 넘긴 뒤 결과를 다시 조회한다.",
             "- 상태: 미해결"
           ]
         }
