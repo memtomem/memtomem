@@ -325,8 +325,9 @@ dispatcher finds the next slot: from `last_run_at`, or `created_at` before the
 first run. It does not depend on how the last run ended. It has five kinds of
 value:
 - `null`: the expression can be scheduled.
-- `unreadable id: stored as <type> <bytes>`: the row's `id` is not text that
-  can be read (see below), so the listing shows it as `null`, no command can
+- `unreadable id: stored as <type> <bytes>` or `unreadable id: stored as NULL`:
+  the row's `id` is not text that can be read (see below), or is NULL, which
+  the table admits. Either way the listing shows it as `null`, no command can
   run, enable or delete it, and the dispatcher skips it on every tick.
   `mm schedule list` prints `<unreadable>` in the id position and marks the
   row `automatic runs blocked: stored id unreadable`. This kind takes
@@ -374,7 +375,7 @@ the job ignores keys it does not define. Then remove the old schedule with
 `mm schedule delete <id>`. The new schedule starts with no run history, and a
 `dedup_scan` walk starts again from the first pool.
 
-To remove a row whose `id` cannot be read, add a replacement with
+To remove a row whose `id` cannot be read or is NULL, add a replacement with
 `mm schedule add` first if the schedule is still wanted, then use a SQLite
 client on the database. Find the row with
 `SELECT typeof(id), hex(id), hex(cron_expr), hex(job_kind) FROM schedules;`
@@ -387,8 +388,9 @@ remove it by `rowid`: a schedule added in between can be given a deleted
 row's `rowid`, and the statement would remove that one. The statement
 matches the storage class and the bytes both, so a text id and a BLOB id
 with the same bytes are told apart; two rows that hold the same unreadable
-id in the same class are removed together. Run the `SELECT` again to
-confirm.
+id in the same class are removed together. For a NULL id the `SELECT`
+prints `null` and an empty `hex`, so `<HEX>` is empty and every row with a
+NULL id is removed at once. Run the `SELECT` again to confirm.
 
 A stored value that cannot be read affects its own schedule only; the others
 keep running and listing. That includes bytes that are not text in the

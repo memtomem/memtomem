@@ -943,3 +943,57 @@ async def test_a_utf16_database_reads_utf8_json_blobs(utf16_storage, bom):
     assert (got["params"], got["params_error"]) == ({"k": "é"}, None)
     assert got["state"] == {"after": "é"}
     assert got["last_run_result"] == {"k": "é"}
+
+
+# ── A NULL id ─────────────────────────────────────────────────────────
+# ``id TEXT PRIMARY KEY`` admits NULL, and ``WHERE id=?`` matches no NULL, so
+# such a row is as unaddressable as one whose id cannot be decoded.
+
+
+def test_a_null_id_is_unaddressable_and_never_claimed(rows, run_through, claims, caplog):
+    bad = rows.add("importance_decay", {"max_age_days": 30})
+    healthy = rows.add("importance_decay", {"max_age_days": 7})
+    for sid in (bad, healthy):
+        rows.set(sid, "created_at", "2026-01-01T00:00:00+00:00")
+    rows.set(bad, "id", None)
+
+    (listed,) = [r for r in _listed_by_position(rows) if r["id"] != healthy]
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        due = [r["id"] for r in asyncio.run(rows.storage.schedule_list_due(LATER))]
+        warnings = [r.getMessage() for r in caplog.records]
+    _tick(run_through.app)
+
+    assert listed["id"] is None
+    assert listed["cron_error"] == "unreadable id: stored as NULL"
+    assert due == [healthy]
+    assert warnings == ["schedule NULL has an unreadable id (stored as null); skipping"]
+    assert claims == [healthy]
+    assert run_through.calls == [{"max_age_days": 7.0, "source_filter": None}]
+
+
+def test_the_plain_listing_and_the_guides_cleanup_handle_a_null_id(rows, components, monkeypatch):
+    @asynccontextmanager
+    async def fake_components():
+        yield components
+
+    monkeypatch.setattr("memtomem.cli._bootstrap.cli_components", fake_components)
+    null_row = rows.add()
+    empty_text = rows.add()
+    healthy = rows.add()
+    rows.set(null_row, "id", None)
+    rows.set(empty_text, "id", "")
+
+    plain = CliRunner().invoke(cli, ["schedule", "list"])
+
+    assert plain.exit_code == 0, plain.output
+    (row,) = [ln for ln in plain.output.splitlines() if "<unreadable>" in ln]
+    assert row.endswith("(automatic runs blocked: stored id unreadable)"), row
+    assert "1 schedule(s) have an id that cannot be read" in plain.output
+
+    select, delete = _cleanup_statements()
+    db = rows.storage._get_db()
+    (found,) = [r for r in db.execute(select).fetchall() if r[0] == "null"]
+    db.execute(delete.replace("<type>", found[0]).replace("<HEX>", found[1]))
+    db.commit()
+    left = sorted(r[0] for r in db.execute("SELECT id FROM schedules").fetchall())
+    assert left == sorted(["", healthy])

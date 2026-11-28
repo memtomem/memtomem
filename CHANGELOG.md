@@ -62,7 +62,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   readable: such a `cron_expr` or `last_run_at` blocks automatic runs, as does such a
   `created_at` before the first run, and such a `job_kind` makes the run an error. In the JSON
   columns it is unreadable JSON, so `params` are `null` with a `params_error` and no run uses
-  them. A row whose `id` cannot be read lists with `id: null`
+  them. A row whose `id` cannot be read, or is NULL, lists with `id: null`
   and `cron_error: unreadable id: …`, is never run, and the automation guide gives the SQLite
   statements to remove it. JSON BLOBs are read as UTF-8 only; one in UTF-16 is no longer
   guessed into `{}` and run with the job's defaults.

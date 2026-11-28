@@ -207,13 +207,13 @@ class ScheduleMixin:
         due: list[dict] = []
         for r in rows:
             decoded = _decode_row(r, codec)
-            if decoded.unreadable_id is not None:
+            if decoded.id_class is not None:
                 # No ``str`` matches the stored id, so the claim could not
                 # address the row. Decided here, before any claim is tried.
                 logger.warning(
                     "schedule %s has an unreadable id (stored as %s); skipping",
                     decoded.label,
-                    decoded.unreadable_id.split(" ", 1)[0],
+                    decoded.id_class,
                 )
                 continue
             sched = _row_to_dict(decoded)
@@ -508,15 +508,34 @@ class _DecodedRow:
     string ``mm schedule list --json`` already printed for a BLOB. That string
     is for display: nothing compares it with a stored value. An unreadable
     ``id`` is ``None`` instead, since its ``repr`` could be another row's id.
+
+    ``id_class`` is set when no ``str`` can address the row (``WHERE id=?``
+    and the claim match none): its ``id`` is NULL, which the schema's ``TEXT
+    PRIMARY KEY`` admits, or not text that can be read. It is the storage
+    class, and ``id_shown`` what the row is called in warnings and
+    ``cron_error``.
     """
 
-    def __init__(self, values: dict[str, Any], unreadable: set[str], unreadable_id: str | None):
+    def __init__(
+        self,
+        values: dict[str, Any],
+        unreadable: set[str],
+        id_class: str | None,
+        id_shown: str | None,
+    ):
         self.values = values
         self.unreadable = frozenset(unreadable)
-        self.unreadable_id = unreadable_id
-        # The row's name in warnings: its id, or the shown bytes of one that
-        # cannot be read.
-        self.label = unreadable_id.split(" ", 1)[1] if unreadable_id else values["id"]
+        self.id_class = id_class
+        self.label = id_shown if id_class is not None else values["id"]
+
+    @property
+    def id_error(self) -> str | None:
+        """The ``cron_error`` of a row no command can address, else ``None``."""
+        if self.id_class is None:
+            return None
+        if self.id_class == "null":
+            return "unreadable id: stored as NULL"
+        return f"unreadable id: stored as {self.id_class} {self.label}"
 
 
 def _decode_value(column: str, raw: Any, storage_class: str, codec: str) -> tuple[Any, bool]:
@@ -549,17 +568,19 @@ def _decode_value(column: str, raw: Any, storage_class: str, codec: str) -> tupl
 def _decode_row(row: tuple, codec: str) -> _DecodedRow:
     values: dict[str, Any] = {}
     unreadable: set[str] = set()
-    unreadable_id = None
+    id_class = id_shown = None
     for index, column in enumerate(_COLUMNS):
         raw, storage_class = row[2 * index], row[2 * index + 1]
         value, readable = _decode_value(column, raw, storage_class, codec)
         if not readable:
             unreadable.add(column)
             if column == "id":
-                unreadable_id = f"{storage_class} {value}"
+                id_class, id_shown = storage_class, value
                 value = None
+        elif column == "id" and value is None:
+            id_class, id_shown = "null", "NULL"
         values[column] = value
-    return _DecodedRow(values, unreadable, unreadable_id)
+    return _DecodedRow(values, unreadable, id_class, id_shown)
 
 
 def _row_to_dict(row: _DecodedRow) -> dict:
@@ -571,8 +592,8 @@ def _row_to_dict(row: _DecodedRow) -> dict:
         v["last_run_result"],
         stamp_readable="last_run_at" not in row.unreadable,
     )
-    if row.unreadable_id is not None:
-        cron_error = f"unreadable id: stored as {row.unreadable_id}"
+    if row.id_error is not None:
+        cron_error = row.id_error
     else:
         cron_error = _cron_error(v["cron_expr"], v["created_at"], v["last_run_at"])
     return {
