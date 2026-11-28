@@ -12,7 +12,9 @@ import sys
 
 ROOT = Path(__file__).resolve().parent
 SLATEHARBOR = ROOT.parent / "onboarding" / "slateharbor"
-WORKFLOWS = ("handoff", "decisions", "onboarding")
+WORKFLOWS = ("handoff", "decisions", "onboarding", "incidents")
+# Folders under project/ written for these packages; the manifest pins both.
+AUTHORED = ("product", "incidents")
 DEMO_QUERIES = {
     "handoff": [
         ("worker lease recovery", "handoff-current.md"),
@@ -24,22 +26,28 @@ DEMO_QUERIES = {
         ("billing webhook retry", "policy.py"),
         ("billing webhook retry", "production.json"),
     ],
+    "incidents": [
+        ("jobs::claim_lease", "incidents/resolutions/"),
+        ("tool-retry-failure", "incidents/resolutions/"),
+    ],
 }
 
 
 def product_snapshot(project):
-    """Hash precisely the authored product corpus, including its file inventory."""
-    product = project / "product"
-    if not product.is_dir() or product.is_symlink():
-        raise ValueError("제품 샘플 폴더가 없습니다. 전체 저장소의 원본을 복구하세요.")
-    paths = sorted(product.rglob("*"))
-    if any(path.is_symlink() for path in paths):
-        raise ValueError("제품 샘플에 심볼릭 링크가 있습니다. 원본을 복구하세요.")
-    return {
-        path.relative_to(project).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
-        for path in paths
-        if path.is_file()
-    }
+    """Hash precisely the authored corpus, product and incidents, including its file inventory."""
+    files = {}
+    for name in AUTHORED:
+        folder = project / name
+        if not folder.is_dir() or folder.is_symlink():
+            raise ValueError(f"{name} 샘플 폴더가 없습니다. 전체 저장소의 원본을 복구하세요.")
+        paths = sorted(folder.rglob("*"))
+        if any(path.is_symlink() for path in paths):
+            raise ValueError(f"{name} 샘플에 심볼릭 링크가 있습니다. 원본을 복구하세요.")
+        for path in paths:
+            if path.is_file():
+                digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                files[path.relative_to(project).as_posix()] = digest
+    return files
 
 
 def verify_product_sources(root=None):
@@ -47,7 +55,7 @@ def verify_product_sources(root=None):
     expected = json.loads((root / "manifest.json").read_text(encoding="utf-8"))["files"]
     if not expected or product_snapshot(root / "project") != expected:
         raise ValueError(
-            "제품 샘플이 변경되었습니다. 원본을 복구하거나 검토 후 manifest를 갱신하세요."
+            "제품·장애 샘플이 변경되었습니다. 원본을 복구하거나 검토 후 manifest를 갱신하세요."
         )
     return expected
 
@@ -55,7 +63,7 @@ def verify_product_sources(root=None):
 def make_lab():
     """Reuse the existing offline sandbox and add only authored source documents."""
     lab_path = SLATEHARBOR / "lab.py"
-    if not lab_path.is_file() or not (ROOT / "project" / "product").is_dir():
+    if not lab_path.is_file() or not all((ROOT / "project" / name).is_dir() for name in AUTHORED):
         raise FileNotFoundError(
             "전체 저장소가 필요합니다: examples/onboarding와 workflows를 확인하세요."
         )
@@ -68,14 +76,15 @@ def make_lab():
     module.BOOTSTRAP = f"import sys\nsys.path.insert(0, {str(core_source)!r})\n" + module.BOOTSTRAP
     lab = module.Lab(SLATEHARBOR)
     try:
-        destination = lab.project / "product"
-        if destination.exists():
-            raise ValueError(
-                "Slateharbor의 product 폴더와 충돌합니다. 샘플 경로 구성을 갱신하세요."
-            )
-        shutil.copytree(ROOT / "project" / "product", destination)
+        for name in AUTHORED:
+            destination = lab.project / name
+            if destination.exists():
+                raise ValueError(
+                    f"Slateharbor의 {name} 폴더와 충돌합니다. 샘플 경로 구성을 갱신하세요."
+                )
+            shutil.copytree(ROOT / "project" / name, destination)
         if product_snapshot(lab.project) != expected:
-            raise ValueError("복사 중 제품 샘플이 변경되었습니다. 다시 실행하세요.")
+            raise ValueError("복사 중 샘플이 변경되었습니다. 다시 실행하세요.")
     except BaseException:
         lab.close()
         raise
@@ -152,8 +161,8 @@ def check_reindexed_source(lab, source, expected, obsolete):
 
 
 def validate_cases(cases):
-    if not len(cases) == len({case["id"] for case in cases}) == 30:
-        raise AssertionError("Expected 30 unique evaluation IDs")
+    if not len(cases) == len({case["id"] for case in cases}) == 40:
+        raise AssertionError("Expected 40 unique evaluation IDs")
     for workflow in WORKFLOWS:
         if sum(case["workflow"] == workflow for case in cases) != 10:
             raise AssertionError(f"Expected 10 cases for {workflow}")

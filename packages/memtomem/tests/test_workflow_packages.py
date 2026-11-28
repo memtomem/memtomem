@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 from contextlib import closing, nullcontext
 from pathlib import Path
 import shutil
@@ -15,6 +16,9 @@ import test_docs_guards as docs_guards
 
 ROOT = Path(__file__).resolve().parents[3]
 WORKFLOWS = ROOT / "examples" / "workflows"
+INCIDENTS = WORKFLOWS / "project" / "incidents"
+# Sources the workflow packages author themselves; every other expected source is Slateharbor's.
+AUTHORED_PREFIXES = ("product/", "incidents/")
 
 
 @pytest.fixture
@@ -40,7 +44,7 @@ def test_every_demo_query_has_a_nonempty_evaluation_case(demo):
             ), (workflow, query, source_filter)
 
 
-@pytest.mark.parametrize("workflow", ["all", "handoff", "decisions", "onboarding"])
+@pytest.mark.parametrize("workflow", ["all", "handoff", "decisions", "onboarding", "incidents"])
 def test_main_demo_routes_and_prints_the_selected_workflow(demo, monkeypatch, capsys, workflow):
     calls = []
     lab = SimpleNamespace(index=lambda: calls.append("index"))
@@ -69,7 +73,7 @@ def test_manifest_default_uses_current_root(demo, monkeypatch, tmp_path):
     files = demo.product_snapshot(tmp_path / "project")
     (tmp_path / "manifest.json").write_text(json.dumps({"files": files}), encoding="utf-8")
     monkeypatch.setattr(demo, "ROOT", tmp_path)
-    assert len(demo.verify_product_sources()) == 9
+    assert len(demo.verify_product_sources()) == 14
 
 
 def test_checker_requires_expected_source_and_full_body(demo):
@@ -157,12 +161,12 @@ def test_documented_manifest_command_reproduces_and_extends_inventory(
     archive.mkdir()
     (archive / "old.md").write_text("old policy\n", encoding="utf-8")
     exec(compile(snippet, "README-manifest-command", "exec"), {})
-    assert len(demo.verify_product_sources(target)) == 10
+    assert len(demo.verify_product_sources(target)) == 15
 
 
 def test_documented_distinct_search_count():
     cases = json.loads((WORKFLOWS / "evaluation.json").read_text(encoding="utf-8"))["cases"]
-    assert len({(case["query"], case.get("source_filter")) for case in cases}) == 25
+    assert len({(case["query"], case.get("source_filter")) for case in cases}) == 35
 
 
 @pytest.mark.parametrize("state", ["updated", "stale-beyond-top-five", "missing"])
@@ -187,8 +191,8 @@ def test_reindex_checks_the_whole_exact_source(demo, tmp_path, state):
 
 def test_evaluation_sources_exist_without_indexing_answers():
     cases = json.loads((WORKFLOWS / "evaluation.json").read_text(encoding="utf-8"))["cases"]
-    assert len({case["id"] for case in cases}) == len(cases) == 30
-    for workflow in ("handoff", "decisions", "onboarding"):
+    assert len({case["id"] for case in cases}) == len(cases) == 40
+    for workflow in ("handoff", "decisions", "onboarding", "incidents"):
         assert sum(case["workflow"] == workflow for case in cases) == 10
     for case in cases:
         assert case["human_expectation"] and case["question"]
@@ -196,7 +200,7 @@ def test_evaluation_sources_exist_without_indexing_answers():
             source = expected["source"]
             base = (
                 WORKFLOWS
-                if source.startswith("product/")
+                if source.startswith(AUTHORED_PREFIXES)
                 else ROOT / "examples/onboarding/slateharbor"
             )
             path = base / "project" / source
@@ -223,7 +227,7 @@ def test_missing_evidence_is_rejected_for_every_expected_source(demo):
             source = expected["source"]
             base = (
                 WORKFLOWS
-                if source.startswith("product/")
+                if source.startswith(AUTHORED_PREFIXES)
                 else ROOT / "examples/onboarding/slateharbor"
             )
             body = (base / "project" / source).read_text(encoding="utf-8")
@@ -261,7 +265,7 @@ def test_product_manifest_rejects_drift_before_allocating_lab(
 ):
     shutil.copytree(WORKFLOWS / "project", tmp_path / "project")
     shutil.copyfile(WORKFLOWS / "manifest.json", tmp_path / "manifest.json")
-    assert len(demo.verify_product_sources(tmp_path)) == 8
+    assert len(demo.verify_product_sources(tmp_path)) == 13
     target = tmp_path / "project/product/trial-002.md"
     if mutation == "edit":
         target.write_text(target.read_text(encoding="utf-8") + "\nchanged\n", encoding="utf-8")
@@ -294,3 +298,43 @@ def test_retrieve_preserves_user_memory_hits_outside_corpus(demo, tmp_path):
         {"source": "policy.md", "chunk_id": "one", "content": "project evidence"},
         {"source": str(saved), "chunk_id": "two", "content": "saved memory"},
     ]
+
+
+_MEMO_NAME = re.compile(r"(?m)^name: (incident_[0-9a-f]{12})$")
+_OCCURRENCE = re.compile(r"`(incident_[0-9a-f]{12})`")
+_FAILING_TOOL = re.compile(r"(?m)^- 실패한 도구[^:\n]*: `([^`]+)`")
+
+
+def _incident_notes():
+    notes = sorted((INCIDENTS / "resolutions").glob("*.md"))
+    assert notes
+    return [(note.name, note.read_text(encoding="utf-8")) for note in notes]
+
+
+def _occurrences(note_text):
+    line = next(row for row in note_text.splitlines() if row.startswith("- 발생 기록"))
+    return _OCCURRENCE.findall(line)
+
+
+def test_incident_occurrences_lead_to_memo_files_named_after_their_name():
+    memos = sorted((INCIDENTS / "memos").glob("*.md"))
+    assert memos
+    for memo in memos:
+        declared = _MEMO_NAME.search(memo.read_text(encoding="utf-8"))
+        assert declared and declared.group(1) == memo.stem, memo.name
+    for name, text in _incident_notes():
+        occurrences = _occurrences(text)
+        assert occurrences, name
+        for occurrence in occurrences:
+            assert (INCIDENTS / "memos" / f"{occurrence}.md").is_file(), (name, occurrence)
+
+
+def test_incident_memo_does_not_carry_the_names_its_note_gives():
+    # The package README says a memo cannot be found by a tool name; a regenerated
+    # sample that started to carry one would make that false.
+    for name, text in _incident_notes():
+        tool = _FAILING_TOOL.search(text).group(1)
+        for occurrence in _occurrences(text):
+            memo = (INCIDENTS / "memos" / f"{occurrence}.md").read_text(encoding="utf-8")
+            for spelling in (tool, tool.rsplit("::", 1)[-1]):
+                assert spelling not in memo, (name, occurrence, spelling)
