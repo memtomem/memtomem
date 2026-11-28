@@ -101,7 +101,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   in 5,000 sources, that read took 11.9 ms, against 492 ms for `summary_only=true`'s reads
   before this change (median of 15, one macOS run). The
   Home Sources tile counts the list it sits above, so an empty list shows 0. `mem_stats`,
-  `mem_ns_list`, `mem_activity` and the MCP resources still count every stored row.
+  `mem_ns_list`, `mem_activity` and the MCP resources still counted every stored row; see
+  #3718 below.
+
+- **Namespace counts leave out held and pending sources, and `mem_stats` says it counts
+  stored rows (#3718).** `mem_ns_list` named a namespace whose only source was held, with
+  chunks a search naming it does not return. `mem_ns_list`, `memtomem://namespaces`,
+  `GET /api/namespaces`, the CLI's empty-result hint, `mm shell` stats and `mm agent list`
+  now count chunks under the Sources tree's held/pending rule. `mem_ns_list`, the resource
+  and the hint leave out a namespace with none listed. `GET /api/namespaces` (the Settings
+  cards) and `mm agent list` keep it at 0, so it can still be managed there. Rename,
+  delete and the 404 of `GET /api/namespaces/{ns}` still find a namespace by its stored
+  rows. `mem_stats` keeps the stored counts and labels them `Stored chunks` /
+  `Stored sources`, and `mem_activity` ends with a line saying what its columns count.
 
 - **Auto-tag with `overwrite` off keeps tags committed while it was extracting (#3194).**
   The pass judged "already tagged" from the chunk it read before tag extraction (possibly an

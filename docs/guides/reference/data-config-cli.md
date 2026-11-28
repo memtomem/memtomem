@@ -294,7 +294,7 @@ discovery works the same way for `source_type="claude"`.
 
 ```
 mem_stats()
-→ Total chunks: 444, Sources: 104, Storage: sqlite
+→ Stored chunks: 444 (held and pending sources included), Stored sources: 104, Storage: sqlite
 
 mem_status()
 → Storage: sqlite, DB path: ~/.memtomem/memtomem.db

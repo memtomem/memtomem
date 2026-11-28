@@ -36,7 +36,7 @@ from memtomem.storage.base import (
 )
 from memtomem.storage.sqlite_helpers import escape_like, now_iso, placeholders, quote_ident
 from memtomem.storage.sqlite_scope import scope_context_sql
-from memtomem.storage.sqlite_visibility import VISIBLE_SOURCE_CHUNKS
+from memtomem.storage.sqlite_visibility import VISIBLE_SOURCE_CHUNKS, visible_path_sql
 
 if TYPE_CHECKING:
     from memtomem.models import ScopeFilter
@@ -73,6 +73,32 @@ _NS_NAME_RE = re.compile(r"^[\w\-.:@ ]{1,255}$", re.UNICODE)
 # Characters outside the namespace allowlist — substituted to ``_`` by
 # :func:`sanitize_namespace_segment`.
 _SEGMENT_SAFE_RE = re.compile(r"[^\w\-.:@ ]")
+
+
+# Chunks per namespace under the Sources tree's path-level rule
+# (``visible_path_sql``: held or pending, or a policy summary of such a source),
+# as ``lc(namespace, n)``. ``d`` is the distinct sources, materialised before the
+# rule is applied, so the rule runs once per source rather than once per
+# ``(source, namespace)`` group. ``visible_path_sql`` names its own tables ``h``,
+# ``p`` and ``o``; no alias here reuses them (an outer one would capture its
+# correlated column). A namespace with no listed chunk has no ``lc`` row.
+# ``_LISTED_ONE_NS_CTE`` narrows ``g`` to one bound namespace, so a
+# single-namespace read checks only that namespace's sources; the rule's
+# policy-summary probe still reads ``chunks`` across every namespace.
+def _listed_ns_counts_cte(where: str = "") -> str:
+    return (
+        "g AS MATERIALIZED (SELECT source_file, namespace, COUNT(*) AS n "  # nosec B608
+        f"FROM chunks {where}GROUP BY source_file, namespace), "
+        "d AS MATERIALIZED (SELECT DISTINCT source_file FROM g), "
+        "s AS MATERIALIZED (SELECT d.source_file FROM d "
+        f"WHERE {visible_path_sql('d.source_file')}), "
+        "lc AS (SELECT g.namespace, SUM(g.n) AS n FROM g "
+        "JOIN s ON s.source_file = g.source_file GROUP BY g.namespace)"
+    )
+
+
+_LISTED_NS_COUNTS_CTE = _listed_ns_counts_cte()
+_LISTED_ONE_NS_CTE = _listed_ns_counts_cte("WHERE namespace = ? ")
 
 
 @dataclass(frozen=True, slots=True)
@@ -179,6 +205,41 @@ class NamespaceOps:
                 "SELECT namespace, COUNT(*) FROM chunks GROUP BY namespace ORDER BY namespace"
             ).fetchall()
         return [(row[0], row[1]) for row in rows]
+
+    async def list_listed_namespaces(self) -> list[tuple[str, int]]:
+        """Namespaces with chunks the Sources tree lists, and how many.
+
+        :meth:`list_namespaces` counts every stored row; this leaves out the
+        sources the path-level hold rule hides (#3718), and a namespace whose
+        chunks are all hidden. It is for surfaces that *show* counts. Whether a
+        namespace exists — rename, delete, a 404 — is still the stored list's
+        answer. Ranked search hides by row, so an ordinary chunk on a hidden
+        summary path can still be returned by a search while not being listed.
+        """
+        async with self._lease_txn_read_db() as db:
+            # Wrapped in ``SELECT * FROM (...)`` so it reads as a read: a
+            # leading ``WITH`` could also open a write.
+            rows = db.execute(
+                f"SELECT * FROM (WITH {_LISTED_NS_COUNTS_CTE} "  # nosec B608
+                "SELECT namespace, n FROM lc ORDER BY namespace)"
+            ).fetchall()
+        return [(row[0], int(row[1])) for row in rows]
+
+    async def count_namespace_stored_and_listed(self, namespace: str) -> tuple[int, int]:
+        """``(stored, listed)`` chunk counts of one namespace, from one statement.
+
+        For a surface that decides existence from the stored count and shows
+        the listed one: two reads could see a rename land between them. Only
+        this namespace's sources are checked against the rule.
+        """
+        async with self._lease_txn_read_db() as db:
+            row = db.execute(
+                f"SELECT * FROM (WITH {_LISTED_ONE_NS_CTE} "  # nosec B608
+                "SELECT (SELECT COUNT(*) FROM chunks WHERE namespace = ?), "
+                "COALESCE((SELECT SUM(n) FROM lc), 0))",
+                (namespace, namespace),
+            ).fetchone()
+        return int(row[0]), int(row[1])
 
     async def count_chunks_by_namespace(self, namespace: str) -> int:
         """Count chunks in one namespace.
@@ -1022,7 +1083,7 @@ class NamespaceOps:
             )
             raise StorageError(f"set_namespace_meta failed, operation rolled back: {exc}") from exc
 
-    async def list_namespace_meta(self) -> list[dict]:
+    async def list_namespace_meta(self, *, listed: bool = False) -> list[dict]:
         # Source from BOTH ``namespace_metadata`` (registered namespaces,
         # possibly with zero chunks) and ``chunks`` (namespaces that hold
         # data but have no metadata row), unioned. Iterating only one side
@@ -1031,26 +1092,28 @@ class NamespaceOps:
         # by ``mm agent list`` should show the agent), and conversely a
         # legacy chunk in a namespace without a metadata row should not
         # disappear from the listing.
+        #
+        # ``listed=True`` keeps that same membership and counts only the chunks
+        # the Sources tree lists (#3718): a namespace whose chunks are all held
+        # stays, at 0, because the surfaces that read this (the Settings cards,
+        # ``mm agent list``) are where it is renamed or deleted.
         db = await self._writer_after_wait()
-        rows = db.execute("""
-            SELECT
-                ns.namespace,
-                COALESCE(c.chunk_count, 0) AS chunk_count,
-                COALESCE(m.description, '') AS description,
-                COALESCE(m.color, '') AS color
-            FROM (
-                SELECT namespace FROM namespace_metadata
-                UNION
-                SELECT namespace FROM chunks
-            ) ns
-            LEFT JOIN (
-                SELECT namespace, COUNT(*) AS chunk_count
-                FROM chunks
-                GROUP BY namespace
-            ) c ON c.namespace = ns.namespace
-            LEFT JOIN namespace_metadata m ON m.namespace = ns.namespace
-            ORDER BY ns.namespace
-        """).fetchall()
+        if listed:
+            counts = "lc"
+            prefix = f"SELECT * FROM (WITH {_LISTED_NS_COUNTS_CTE} "  # nosec B608
+            suffix = ")"
+        else:
+            counts = "(SELECT namespace, COUNT(*) AS n FROM chunks GROUP BY namespace)"
+            prefix = suffix = ""
+        rows = db.execute(
+            f"{prefix}SELECT "  # nosec B608
+            "ns.namespace, COALESCE(c.n, 0) AS chunk_count, "
+            "COALESCE(m.description, '') AS description, COALESCE(m.color, '') AS color "
+            "FROM (SELECT namespace FROM namespace_metadata UNION SELECT namespace FROM chunks) ns "
+            f"LEFT JOIN {counts} c ON c.namespace = ns.namespace "
+            "LEFT JOIN namespace_metadata m ON m.namespace = ns.namespace "
+            f"ORDER BY ns.namespace{suffix}"
+        ).fetchall()
         return [
             {
                 "namespace": row[0],

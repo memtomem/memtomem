@@ -168,7 +168,7 @@ class TestCliNoRerankFlag:
         # the empty-index answer, which prints the pre-existing hint.
         comp = SimpleNamespace(
             search_pipeline=pipeline,
-            storage=SimpleNamespace(list_namespaces=AsyncMock(return_value=[])),
+            storage=SimpleNamespace(list_listed_namespaces=AsyncMock(return_value=[])),
         )
 
         @asynccontextmanager
@@ -193,7 +193,7 @@ class TestCliNoRerankFlag:
         # the empty-index answer, which prints the pre-existing hint.
         comp = SimpleNamespace(
             search_pipeline=pipeline,
-            storage=SimpleNamespace(list_namespaces=AsyncMock(return_value=[])),
+            storage=SimpleNamespace(list_listed_namespaces=AsyncMock(return_value=[])),
         )
 
         @asynccontextmanager
@@ -218,7 +218,7 @@ class TestCliNoRerankFlag:
         # the empty-index answer, which prints the pre-existing hint.
         comp = SimpleNamespace(
             search_pipeline=pipeline,
-            storage=SimpleNamespace(list_namespaces=AsyncMock(return_value=[])),
+            storage=SimpleNamespace(list_listed_namespaces=AsyncMock(return_value=[])),
         )
 
         @asynccontextmanager

@@ -392,7 +392,7 @@ async def _cmd_stats(comp) -> None:
     tag_counts = await comp.storage.get_tag_counts(project_context_root=project_context_root)
     click.echo(f"  Tags:      {len(tag_counts)}")
 
-    namespaces = await comp.storage.list_namespaces()
+    namespaces = await comp.storage.list_listed_namespaces()
     click.echo(f"  Namespaces: {len(namespaces)}")
 
 

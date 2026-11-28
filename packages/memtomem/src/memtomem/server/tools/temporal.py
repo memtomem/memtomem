@@ -157,6 +157,12 @@ async def mem_timeline(
     return out
 
 
+_ACTIVITY_NOTE = (
+    "\nCreated and updated count stored chunk rows, held and pending sources included; "
+    "accessed counts recorded accesses."
+)
+
+
 @mcp.tool()
 @tool_handler
 @register("analytics")
@@ -251,4 +257,8 @@ async def mem_activity(
         for d in summary
     ]
 
-    return format_activity(days, since_str, until_str)
+    out = format_activity(days, since_str, until_str)
+    if not days:
+        return out
+    # The counts are of stored rows, not of what the Sources tree lists (#3718).
+    return out + _ACTIVITY_NOTE

@@ -255,6 +255,11 @@ def app(_isolated_config_paths: Path):
         ]
     )
     storage.list_namespaces = AsyncMock(return_value=[("default", 30), ("work", 12)])
+    storage.list_listed_namespaces = AsyncMock(return_value=[("default", 30), ("work", 12)])
+    _ns_counts = {"default": 30, "work": 12}
+    storage.count_namespace_stored_and_listed = AsyncMock(
+        side_effect=lambda ns: (_ns_counts.get(ns, 0), _ns_counts.get(ns, 0))
+    )
     storage.get_namespace_meta = AsyncMock(
         return_value={"description": "General", "color": "#3b82f6"}
     )
@@ -2661,6 +2666,8 @@ class TestNamespaceProdTier:
             ]
         )
         storage.list_namespaces = AsyncMock(return_value=[("default", 1)])
+        storage.list_listed_namespaces = AsyncMock(return_value=[("default", 1)])
+        storage.count_namespace_stored_and_listed = AsyncMock(return_value=(1, 1))
         storage.set_namespace_meta = AsyncMock()
         storage.get_namespace_meta = AsyncMock(
             return_value={"description": "Updated", "color": "#abcdef"}
