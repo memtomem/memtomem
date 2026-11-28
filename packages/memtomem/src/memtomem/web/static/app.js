@@ -2447,8 +2447,9 @@ window.addEventListener('hashchange', () => {
 async function loadStats() {
   try {
     // Totals only: the per-source scan is for loadDashboard(), the one reader
-    // of the home_* fields, and this runs on every tab switch.
-    const data = await api('GET', '/api/stats?summary_only=true');
+    // of the home_* fields, and this runs on every tab switch. totals_only also
+    // skips the chunk-size histogram, which reads every chunk's content.
+    const data = await api('GET', '/api/stats?totals_only=true');
     const chunksEl = qs('stat-chunks');
     const sourcesEl = qs('stat-sources');
     chunksEl.removeAttribute('data-i18n');
@@ -2666,9 +2667,9 @@ async function loadDashboard() {
 
     // Kept on STATE so a Home → recent-source click can resolve the target
     // vendor sub-tab before activating the Sources tab. Only navigation reads
-    // it: ``home_sources`` is uncapped but, unlike ``/api/sources``, still
-    // lists held and pending sources, and this load can land after the
-    // Sources tab's own, so it must not replace that tab's list (#2571).
+    // it: ``home_sources`` applies the Sources tree's visibility rule (#3109)
+    // but is uncapped and unpaged, and this load can land after the Sources
+    // tab's own, so it must not replace that tab's list (#2571).
     STATE.homeSources = allSources;
     const _memStatusByPath = {};
     for (const entry of (memDirsResp && memDirsResp.dirs) || []) {
@@ -2678,7 +2679,12 @@ async function loadDashboard() {
 
     // A. Stats cards
     qs('home-chunks').textContent = Number(stats.total_chunks || 0).toLocaleString();
-    qs('home-sources').textContent = Number(allSources.length || stats.total_sources || 0).toLocaleString();
+    // The tile counts the list it sits above. ``total_sources`` still counts
+    // ``project_local`` sources the list leaves out, so an empty list is 0.
+    const sourceCount = Array.isArray(stats.home_sources)
+      ? stats.home_sources.length
+      : Number(stats.total_sources || 0);
+    qs('home-sources').textContent = sourceCount.toLocaleString();
     qs('home-namespaces').textContent = namespaces.length;
     const totalSize = Number(
       typeof stats.home_total_source_size === 'number'
@@ -3494,7 +3500,7 @@ async function doSearch() {
     list.innerHTML = emptyState('⚠', 'Search failed', escapeHtml(err.message));
     // #results-empty is now hidden, so the sibling welcome card must hide too.
     _syncWelcomeVisibility();
-    clearDetail();
+    if (!_hasUnsavedDetailDraft()) clearDetail();
   } finally {
     btnLoading(btn, false);
   }
@@ -3797,10 +3803,9 @@ function _syncResultTags(chunkId, newTags) {
   if (body) _attachResultTagRow(chunkId, [...newTags], body);
 }
 
-// ``keepDetail``: re-render after rows were removed, not for a new result set.
-// The detail panel (and any draft in it) is left as it is, no row is selected
-// in its place, and the remaining bulk selection survives.
+// ``keepDetail`` also preserves bulk selection when refreshing after a save.
 function renderResults(results, retrievalStats, { keepDetail = false } = {}) {
+  const preserveDetail = keepDetail || _hasUnsavedDetailDraft();
   const keptSelection = keepDetail ? new Set(STATE.selectedIds) : null;
   STATE.lastResults = results;
   STATE.resultScoreViews = _buildScoreViews(results);
@@ -3829,7 +3834,7 @@ function renderResults(results, retrievalStats, { keepDetail = false } = {}) {
       ? emptyState('🔍', 'Enter a query to search', '<kbd>/</kbd> focus · <kbd>j</kbd>/<kbd>k</kbd> navigate · <kbd>p</kbd> pin · <kbd>c</kbd> copy')
       : emptyState('○', 'No results found', 'Try different keywords or filters');
     _syncWelcomeVisibility();
-    if (!keepDetail) clearDetail();
+    if (!preserveDetail) clearDetail();
     return;
   }
   hide(empty);
@@ -3940,18 +3945,20 @@ function renderResults(results, retrievalStats, { keepDetail = false } = {}) {
       groupEl.appendChild(groupItems);
       list.appendChild(groupEl);
     });
-    if (firstItem && !keepDetail) { firstItem.classList.add('selected'); showDetail(firstResult); }
+    if (firstItem && !preserveDetail) { firstItem.classList.add('selected'); showDetail(firstResult); }
   } else {
     filtered.forEach((r, i) => {
       const item = _buildResultItem(r);
       list.appendChild(item);
-      if (i === 0 && !keepDetail) { item.classList.add('selected'); showDetail(r); }
+      if (i === 0 && !preserveDetail) { item.classList.add('selected'); showDetail(r); }
     });
   }
-  if (keepDetail) {
+  if (preserveDetail) {
     list.querySelectorAll('.result-item').forEach(item => {
       item.classList.toggle('selected', String(item.dataset.id) === String(STATE.selectedChunkId));
     });
+  }
+  if (keepDetail) {
     const boxes = list.querySelectorAll('.result-checkbox');
     boxes.forEach(cb => {
       const result = filtered.find(x => String(x.chunk.id) === String(cb.dataset.id));
@@ -4166,6 +4173,10 @@ let _sourceEditGen = 0;
 // selection, so a second save started while the first runs would leave the
 // first one's cleanup deciding the second one's controls.
 let _detailSaveInFlight = false;
+
+function _hasUnsavedDetailDraft() {
+  return STATE.sourceEdit?.loaded === true && qs('d-editor').value !== STATE.selectedOriginal;
+}
 
 function _endSourceEdit() {
   _sourceEditGen += 1;
