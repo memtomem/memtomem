@@ -9,9 +9,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 - **A fourth workflow package: incident resolution records (`examples/workflows/incidents`).**
   The memo that `tracegraph export-incident-memo` writes for a failed agent run carries no tool
-  name, step name or error message, so it cannot be found by the name a person remembers. The
-  package pairs it with a short hand-written resolution note that names the failing tool, the
-  fix and how the fix was checked, and lists the memo of each occurrence.
+  name, step name or error message, and no fix. The package pairs it with a short hand-written
+  resolution note that names the failing tool, the fix and how the fix was checked, and lists
+  the memo of each occurrence, so a search by the tool's name reaches the note and the note
+  leads to the memos.
   `demo.py --workflow incidents` searches the notes, and `demo.py --validate` now runs 40
   cases, 10 per package. The three sample memos were exported once with agent-tracegraph
   0.10.0; CI does not install tracegraph, and no case searches the memos themselves.

@@ -677,6 +677,7 @@
         {
           "source": "incidents/resolutions/scan-upload-timeout.md",
           "text": [
+            "- 패턴: `timeout`",
             "- 수정: (가설) 검사 결과가 없으면 다운로드 보류를 유지하고",
             "- 상태: 미해결"
           ]

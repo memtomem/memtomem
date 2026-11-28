@@ -302,7 +302,7 @@ def test_retrieve_preserves_user_memory_hits_outside_corpus(demo, tmp_path):
 
 _MEMO_NAME = re.compile(r"(?m)^name: (incident_[0-9a-f]{12})$")
 _OCCURRENCE = re.compile(r"`(incident_[0-9a-f]{12})`")
-_FAILING_TOOL = re.compile(r"(?m)^- 실패한 도구[^:\n]*: `([^`]+)`")
+_CODE = re.compile(r"`([^`]+)`")
 
 
 def _incident_notes():
@@ -311,9 +311,19 @@ def _incident_notes():
     return [(note.name, note.read_text(encoding="utf-8")) for note in notes]
 
 
-def _occurrences(note_text):
-    line = next(row for row in note_text.splitlines() if row.startswith("- 발생 기록"))
-    return _OCCURRENCE.findall(line)
+def _field(note, text, label):
+    rows = [row for row in text.splitlines() if row.startswith(f"- {label}")]
+    assert len(rows) == 1, (note, label, rows)
+    _, separator, value = rows[0].partition(": ")
+    assert separator and value.strip(), (note, label)
+    return value.strip()
+
+
+def _occurrences(note, text):
+    items = [item.strip() for item in _field(note, text, "발생 기록").split(",")]
+    matches = [_OCCURRENCE.fullmatch(item) for item in items]
+    assert all(matches), (note, items)
+    return [match.group(1) for match in matches]
 
 
 def test_incident_occurrences_lead_to_memo_files_named_after_their_name():
@@ -323,18 +333,18 @@ def test_incident_occurrences_lead_to_memo_files_named_after_their_name():
         declared = _MEMO_NAME.search(memo.read_text(encoding="utf-8"))
         assert declared and declared.group(1) == memo.stem, memo.name
     for name, text in _incident_notes():
-        occurrences = _occurrences(text)
-        assert occurrences, name
-        for occurrence in occurrences:
+        for occurrence in _occurrences(name, text):
             assert (INCIDENTS / "memos" / f"{occurrence}.md").is_file(), (name, occurrence)
 
 
 def test_incident_memo_does_not_carry_the_names_its_note_gives():
-    # The package README says a memo cannot be found by a tool name; a regenerated
-    # sample that started to carry one would make that false.
+    # The package README says the memo carries no tool name; a regenerated sample
+    # that started to carry one would make that false.
     for name, text in _incident_notes():
-        tool = _FAILING_TOOL.search(text).group(1)
-        for occurrence in _occurrences(text):
+        tool = _CODE.fullmatch(_field(name, text, "실패한 도구"))
+        assert tool, name
+        tool = tool.group(1)
+        for occurrence in _occurrences(name, text):
             memo = (INCIDENTS / "memos" / f"{occurrence}.md").read_text(encoding="utf-8")
             for spelling in (tool, tool.rsplit("::", 1)[-1]):
                 assert spelling not in memo, (name, occurrence, spelling)
