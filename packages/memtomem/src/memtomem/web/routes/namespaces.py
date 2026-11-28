@@ -184,9 +184,9 @@ async def rename_namespace(
         raise HTTPException(status_code=404, detail=f"Namespace '{namespace}' not found")
     # Report the target's resulting total, not the moved-row count: on a merge
     # the two differ, and the list / info endpoints would immediately
-    # contradict a moved count. Counted directly rather than through
-    # ``list_namespaces``, which aggregates every chunk row to read one bucket.
-    count = await storage.count_chunks_by_namespace(body.new_name)
+    # contradict a moved count. Listed, as those endpoints count (#3718), and
+    # read for that one namespace only.
+    _stored, count = await storage.count_namespace_stored_and_listed(body.new_name)
     meta = await storage.get_namespace_meta(body.new_name)
     return NamespaceRenameResponse(
         namespace=body.new_name,

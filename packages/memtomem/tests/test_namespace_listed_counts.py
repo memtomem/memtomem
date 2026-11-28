@@ -281,6 +281,39 @@ async def test_api_namespace_meta_receipt_counts_listed_chunks(store):
     assert mixed.json()["chunk_count"] == 1
 
 
+async def test_api_rename_receipt_counts_listed_chunks(store):
+    """The receipt's ``chunk_count`` means what the list and detail mean."""
+    async with _client(store) as client:
+        held = await client.post("/api/namespaces/onlyheld/rename", json={"new_name": "moved"})
+        mixed = await client.post("/api/namespaces/mixed/rename", json={"new_name": "mixed2"})
+        detail = await client.get("/api/namespaces/moved")
+
+    assert held.status_code == 200, held.text
+    assert (held.json()["chunk_count"], held.json()["chunks_moved"]) == (0, 1)
+    assert detail.json()["chunk_count"] == held.json()["chunk_count"]
+    assert mixed.status_code == 200, mixed.text
+    # ``mixed`` moves 2 stored chunks and lists 1.
+    assert (mixed.json()["chunk_count"], mixed.json()["chunks_moved"]) == (1, 2)
+
+
+def test_settings_strings_say_the_count_is_listed_and_delete_takes_held_chunks():
+    """The Settings card shows the listed count; Delete removes every stored chunk."""
+    locales = Path(__file__).parents[1] / "src" / "memtomem" / "web" / "static" / "locales"
+    en = json.loads((locales / "en.json").read_text(encoding="utf-8"))
+    ko = json.loads((locales / "ko.json").read_text(encoding="utf-8"))
+
+    assert en["settings.ns.group_chunks"] == "{count} listed chunks"
+    assert ko["settings.ns.group_chunks"] == "목록 청크 {count}개"
+    assert en["confirm.ns_delete_msg"] == (
+        "Delete all chunks in namespace '{name}'? This includes chunks of held or pending "
+        "sources, which the listed count leaves out. This cannot be undone."
+    )
+    assert ko["confirm.ns_delete_msg"] == (
+        "네임스페이스 '{name}'의 모든 청크를 삭제하시겠습니까? 목록 개수에서 빠진 보류·대기 중인 "
+        "소스의 청크도 함께 삭제됩니다. 이 작업은 취소할 수 없습니다."
+    )
+
+
 # ---- CLI -------------------------------------------------------------------
 
 
@@ -323,8 +356,10 @@ async def test_shell_stats_counts_namespaces_with_listed_chunks(store, capsys):
 
     await _cmd_stats(store)
 
-    out = capsys.readouterr().out
-    assert "  Namespaces: 2" in out
+    lines = capsys.readouterr().out.splitlines()
+    assert "  Stored chunks:     8" in lines
+    assert "  Stored sources:    5" in lines
+    assert "  Listed namespaces: 2" in lines
 
 
 async def test_agent_list_keeps_a_held_only_shared_namespace_at_zero(
