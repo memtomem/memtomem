@@ -7,6 +7,11 @@
     "product/trial-001.md": "42d0ec539deb3f457b4627e6cc9fcad62003f12fb21c9f950d262e0cb37aa852",
     "product/trial-002.md": "c55571464c499e85b958ee91a4716b0084d44c7bfaca863d8a2d8204e8c8dec1",
     "product/trial-003.md": "4005e1615fd1d7d574b864fc8fa164404295f3a3a171e4d6ae8e04b1055210d6",
-    "product/trial-evidence.md": "2b95bf06c89f67eeffdba67fd500a020c0449c434f76fa9c05d7b8efee87e63d"
+    "product/trial-evidence.md": "2b95bf06c89f67eeffdba67fd500a020c0449c434f76fa9c05d7b8efee87e63d",
+    "incidents/memos/incident_b751d757c7fd.md": "b867b72a9f480ee112001446bcd36d5a4ac090c53e46d4728ce3897733da1e39",
+    "incidents/memos/incident_e02cfe820728.md": "13e9f6f18f0af4f2f3aa0e7e625e838664eed610379fc140c5be806af9bdea77",
+    "incidents/memos/incident_f6a72f28b35b.md": "85027ae86a6bb36003c8612d4806bea86f5961f743f9e9afca79451f313dfec4",
+    "incidents/resolutions/claim-lease-retry.md": "5152967bd1bd1f11a3c9c536d2ea3b5d149e0f01f63347a7b3d6ac2dd7e49424",
+    "incidents/resolutions/scan-upload-timeout.md": "f7a6f8ba0fe9a6c75dd8f855aaaac05b80162320a34b6bd8d5e067750b34768c"
   }
 }

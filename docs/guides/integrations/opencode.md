@@ -73,7 +73,7 @@ place of `3.13`) and use `"command": ["memtomem-server"]`.
 
 `MEMTOMEM_EXTRA_TOOLS` matters once you add the plugin too: an existing
 `mcp.memtomem` keeps serving (see the permission policy below), and the
-plugin's `/memtomem-update` needs `mem_update_coverage` outside `topic` mode.
+plugin's `/memtomem-harvest` needs `mem_update_coverage` outside `topic` mode.
 
 Restart OpenCode and call `memtomem_mem_status` to verify this path.
 
@@ -82,7 +82,7 @@ Restart OpenCode and call `memtomem_mem_status` to verify this path.
 | Surface | Included behavior |
 |---|---|
 | MCP | Exact-pinned `memtomem[onnx]==0.7.14`, core tool mode (plugin); `[all]` no-install runtime (manual MCP) |
-| Commands | `memtomem-search`, `recall`, `status`, `remember`, `index`, `setup`, `handoff`, `brief`, `update` |
+| Commands | `memtomem-search`, `recall`, `status`, `remember`, `index`, `setup`, `handoff`, `brief`, `harvest` |
 | Skills | Read-only `search`, `recall`, and `status` |
 
 OpenCode prefixes MCP tools with the server name, so prompts use names such as

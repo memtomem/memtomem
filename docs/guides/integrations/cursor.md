@@ -28,7 +28,7 @@ memtomem **does not replace** these, but complements Cursor with **hybrid semant
 
 The [memtomem Cursor plugin](https://github.com/memtomem/memtomem/blob/main/packages/memtomem-cursor-plugin/README.md) registers an
 exact-pinned memtomem server and adds the memory skills, including the session loop
-(`/memtomem-handoff`, `/memtomem-brief`, `/memtomem-update`). Its README covers the local
+(`/memtomem-handoff`, `/memtomem-brief`, `/memtomem-harvest`). Its README covers the local
 install and what the plugin can and cannot see: Cursor does not start the plugin's
 server in your workspace (on macOS it started in the home directory), so search, recall,
 remember and the three project workflows bind the server to your repository first. If you use the plugin, skip the

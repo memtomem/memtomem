@@ -115,6 +115,22 @@ async function browse(window, path, limit) {
   await settle(window);
 }
 
+it('keeps an open editor when the source tree reselects the same file (#3293)', async () => {
+  const { window, listings } = await boot();
+  const sources = [{ path: NOTE, chunk_count: 2, namespaces: [] }];
+  window.STATE.allSources = sources;
+  await browse(window, NOTE);
+  const editor = await openCard(window, A, 'draft across source tree refresh');
+
+  window.renderSourceTree(sources);
+  await settle(window);
+
+  expect(editor.isConnected).toBe(true);
+  expect(editor.value).toBe('draft across source tree refresh');
+  expect(doc(window).querySelector('.source-item.active')?.title).toBe(NOTE);
+  expect(listings).toHaveLength(1);
+});
+
 describe('a card save keeps other drafts (#3077)', () => {
   it('saving card A leaves the open editor and draft in card B', async () => {
     const { window, listings, patches } = await boot();

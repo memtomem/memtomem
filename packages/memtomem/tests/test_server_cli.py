@@ -86,7 +86,7 @@ def test_stdio_direct_terminal_prints_help_and_exits(
     assert "memtomem-server is an MCP stdio server." in out
     assert "No MCP client is connected; exiting." in out
     assert "--url http://127.0.0.1:8000/mcp" in out
-    # The registration it suggests carries the variable the `update` workflow
+    # The registration it suggests carries the variable the `harvest` workflow
     # needs (#2972). The value comes from contract.toml, not LAUNCH_ENV (the
     # constant the code reads), so a renderer or code drift fails here.
     extra_tools = _contract_extra_tools()

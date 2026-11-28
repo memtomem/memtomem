@@ -3,14 +3,14 @@
 Project memory for Claude Code, backed by the memtomem Markdown-first memory MCP
 server: `/memtomem:handoff` saves a checkpoint when a session ends and loads it back with
 `resume`, `/memtomem:brief` compiles the project context and the open handoff IDs when the
-next session starts, and `/memtomem:update` turns finished work and recent commits into
+next session starts, and `/memtomem:harvest` turns finished work and recent commits into
 durable memories. BM25 works without an embedding provider; dense
 retrieval is optional.
 
 One install bundles:
 
 - **Exact-pinned MCP server** — launched on demand with the reviewed core version
-- **Session loop** — `/memtomem:handoff`, `/memtomem:brief`, `/memtomem:update`
+- **Session loop** — `/memtomem:handoff`, `/memtomem:brief`, `/memtomem:harvest`
   (see [Project workflows](../../docs/guides/project-workflows.md))
 - **Read workflows** — `/memtomem:search`, `/memtomem:recall`, `/memtomem:status`
 - **Explicit workflows** — `/memtomem:remember`, `/memtomem:index`, `/memtomem:setup`

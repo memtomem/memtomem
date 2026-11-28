@@ -119,7 +119,7 @@ Return a concise, read-only bulleted briefing. In topic mode, use five sections:
 4. **Live worktree check** — current `HEAD`, worktree cleanliness, and any cited claims that
    diverge from the live repository.
 5. **Stale claims** — every `❌ gone` item with its `(source, chunk_id)`, as candidates for the
-   next run of the update workflow to correct. This workflow only lists them.
+   next run of the harvest workflow to correct. This workflow only lists them.
 
 In minimal mode, use four sections: **Recent updates and active handoff IDs**, **Open items**
 (the candidates from steps 2 and 5, each with its marker), **Live worktree check**, and

@@ -4626,7 +4626,7 @@ def _expected_registration_env() -> dict[str, str]:
 
 
 class TestRegistrationEnv:
-    """Every registration `mm init` writes exposes the `update` workflow's tool (#2970)."""
+    """Every registration `mm init` writes exposes the `harvest` workflow's tool (#2970)."""
 
     _SUMMARY = "MCP config holds the server command and MEMTOMEM_EXTRA_TOOLS (no settings)."
 
