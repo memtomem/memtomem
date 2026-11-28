@@ -482,7 +482,10 @@ def _fetched(column: str) -> str:
     )
 
 
-_SELECT_ROW: Final = "SELECT " + ", ".join(_fetched(c) for c in _COLUMNS) + " FROM schedules"
+# Built from the fixed ``_COLUMNS`` names only; no caller value reaches the SQL text.
+_SELECT_ROW: Final = (
+    "SELECT " + ", ".join(_fetched(c) for c in _COLUMNS) + " FROM schedules"  # nosec B608
+)
 
 _CODECS: Final = {"UTF-8": "utf-8", "UTF-16le": "utf-16-le", "UTF-16be": "utf-16-be"}
 
