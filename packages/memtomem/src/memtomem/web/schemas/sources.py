@@ -195,8 +195,10 @@ class HomeFileTypeCount(BaseModel):
 
 class StatsResponse(BaseModel):
     total_chunks: int = Field(
-        description="Chunks of the sources the Sources tree lists under its held/pending "
-        "rule. Every residency tier is counted."
+        description="Chunks counted under the Sources tree's default rules, applied in SQL "
+        "to the stored paths: held and pending sources, and project_local sources under a "
+        "registered project root, are left out. A stored path that no longer resolves to "
+        "itself can be counted differently from the Sources tree."
     )
     total_sources: int = Field(description="Sources counted the same way as total_chunks.")
     stored_chunks: int = Field(
