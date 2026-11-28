@@ -4989,7 +4989,11 @@ function _setActiveSourcesVendor(vendor) {
   });
 })();
 
+// A newer load or a successful source deletion supersedes an in-flight tree response.
+let _sourcesLoadGen = 0;
+
 async function loadSources() {
+  const gen = ++_sourcesLoadGen;
   // Single-panel Sources: vendor grouping (사용자 / Claude / Codex) is the
   // only classification axis. We pull every memory_dir's status and every
   // indexed source file regardless of backend ``kind`` so user-added dirs
@@ -5006,6 +5010,7 @@ async function loadSources() {
       api('GET', '/api/memory-dirs/status'),
       api('GET', '/api/sources?limit=10000'),
     ]);
+    if (gen !== _sourcesLoadGen) return;
     const statusByPath = {};
     for (const entry of (statusResp && statusResp.dirs) || []) {
       if (entry && typeof entry.path === 'string') statusByPath[entry.path] = entry;
@@ -5020,6 +5025,7 @@ async function loadSources() {
     _scheduleSourcesBodyFilter({ immediate: true });
     renderSourceTree(_getFilteredSorted());
   } catch (err) {
+    if (gen !== _sourcesLoadGen) return;
     list.innerHTML = `<div class="empty-state"><p>Error: ${escapeHtml(err.message)}</p></div>`;
     // Rows and ``STATE.sourcesOmitted`` stay from the last good load, so a
     // later redraw of those rows brings the note back with them. The note
@@ -6127,11 +6133,15 @@ function _renderMemorySourceTree(sources, list) {
   const renderedSources = Array.from(list.querySelectorAll('.source-item'));
   const mobileDrilldown = window.matchMedia?.('(max-width: 760px)').matches;
   if (renderedSources.length && !list.querySelector('.source-item.active') && !mobileDrilldown) {
-    const currentPath = qs('chunks-browser')?.querySelector('.chunks-browser-header .file-path')?.textContent || '';
+    const browser = qs('chunks-browser');
+    const currentPath = STATE.browsedSource;
     const target = renderedSources.find(el => el.title === currentPath) || renderedSources[0];
     if (target) {
       target.classList.add('active');
-      if (typeof browseSource === 'function') browseSource(target.title);
+      // Reselecting the same source keeps its pending listing and open editors.
+      const keepBrowse = target.title === currentPath
+        && browser?.querySelector(':scope > .loading-panel, .chunk-card-edit-area');
+      if (!keepBrowse && typeof browseSource === 'function') browseSource(target.title);
     }
   }
 }
@@ -6407,12 +6417,12 @@ async function _deleteSourceFile(path) {
       resp = await api('DELETE', `/api/sources?${q}&confirm_project_shared=true`);
     }
     showToast(t('toast.source_deleted'), 'success');
+    _sourcesLoadGen += 1;
     STATE.allSources = (STATE.allSources || []).filter(s => s.path !== path);
     STATE.lastResults = (STATE.lastResults || []).filter(r => r.chunk?.source_file !== path);
     _markDataStale();
     loadStats();
-    const activePath = qs('chunks-browser')?.querySelector('.file-path')?.textContent || '';
-    if (activePath === path) hideBrowser();
+    if (STATE.browsedSource === path) hideBrowser();
     renderSourceTree(_getFilteredSorted());
   } catch (err) {
     showToast(t('toast.delete_failed', { error: err.message }), 'error');
@@ -6707,10 +6717,14 @@ async function browseSource(path, limit = 100, enterMobileDetail = false) {
     // retry. The accordion-expand listener attaches in the next rAF, so
     // we run inside one too — but we don't depend on the listener: we set
     // the ``expanded`` class directly when the card is collapsible.
-    const pendingChunkPath = STATE.pendingActivateChunkSourcePath || path;
-    if (STATE.pendingActivateChunkId && pendingChunkPath === path) {
-      const targetId = STATE.pendingActivateChunkId;
+    const targetId = STATE.pendingActivateChunkId;
+    const targetPath = STATE.pendingActivateChunkSourcePath;
+    if (targetId && (!targetPath || targetPath === path)) {
       requestAnimationFrame(() => {
+        // A newer jump can be waiting for the source tree before it starts browsing.
+        if (gen !== _browseGen || STATE.pendingActivatePath
+            || STATE.pendingActivateChunkId !== targetId
+            || STATE.pendingActivateChunkSourcePath !== targetPath) return;
         const card = content.querySelector(
           `.chunk-card[data-chunk-id="${CSS.escape(String(targetId))}"]`,
         );
