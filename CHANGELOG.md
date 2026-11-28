@@ -63,6 +63,20 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 - **Swap recovery warnings list competing marker files or both paths of a failed recovery
   rename (#3544).** The transfer response still tells callers to see the server log.
 
+- **The Web UI header totals and the Home chunk-size chart no longer count held or pending
+  sources (#3115).** After #3109 the Home lists left out a source the Sources tree hides,
+  but `total_chunks`, `total_sources` and `chunk_size_distribution` in `GET /api/stats`
+  still counted every stored row, so with a held source the header named more sources than
+  the Sources tree lists. They now count under the Sources tree's held/pending rule, every
+  residency tier included, from one SQL statement so the totals and the chart describe one
+  snapshot. A new `stored_chunks` field keeps the store-wide count, which the Settings →
+  Reset panel now shows, since a reset deletes held rows too. The header asks for a new
+  `totals_only=true`, which skips the chart and reads no chunk content. On 50,000 chunks
+  in 5,000 sources, that read took 11.9 ms, against 492 ms for `summary_only=true`'s reads
+  before this change (median of 15, one macOS run). The
+  Home Sources tile counts the list it sits above, so an empty list shows 0. `mem_stats`,
+  `mem_ns_list`, `mem_activity` and the MCP resources still count every stored row.
+
 - **Auto-tag with `overwrite` off keeps tags committed while it was extracting (#3194).**
   The pass judged "already tagged" from the chunk it read before tag extraction (possibly an
   LLM call), then replaced the tags whatever they were by then, so a manual tag edit, an
@@ -105,8 +119,20 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   whole file is compared before and after the edit under the chunker's fence rules: the
   edit is refused when it puts a previously unfenced, non-blank line after the edited span
   inside a fence, or makes a file that ended outside a fence end inside one. A file that
-  already ended inside a fence can still be edited and repaired. Deleting a chunk can still
-  open a fence the same way (#3669).
+  already ended inside a fence can still be edited and repaired. A chunk delete is judged
+  the same way since #3669.
+
+- **A chunk delete that would put the entries after it inside a code fence is refused
+  (#3669).** `mem_delete(chunk_id=...)` and the web `DELETE /api/chunks/{id}` removed the
+  span with no fence check. When the span held the closer of a fence an earlier line
+  opened (a file edited by hand after indexing, for example), that fence ran on over the
+  later entries, which dropped out of the index (no chunk, heading or tags of their own),
+  and the delete reported success. The removal is now judged as an edit is since #3633,
+  and refused before writing with its own message (web: 409). `mem_dedup_remove` goes
+  through the same writer and gets the same check. A source holding a separator such as
+  U+2028, which `str.splitlines` reads as a line break and the chunker does not (CRLF and
+  a lone CR are already read as LF), is refused as stale provenance, as the edit writers
+  refuse it. A file that already ended inside a fence can still be deleted from.
 
 - **The Web Hooks panel reports the settings files it could not check (#2644).** The CLI
   (`mm context settings-doctor`, the `sync`/`diff --include=settings` warnings) and the MCP
