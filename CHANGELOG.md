@@ -16,6 +16,18 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **`harvest` reports a refused or failed `mem_add` as that result, with no chunk count, and
+  records no coverage after one (#3444).** The write step read every result as a write: a
+  refusal or an error has no `- Entry chunks:` line, so the item was reported with a count the
+  server "did not report". The count is now read only when `mem_add` confirms the write. A
+  refusal or an error is reported unchanged for that item, with no file or chunk count added,
+  and so is a call that returned no result. Such an attempt is a failed write: it is listed
+  among failed writes, not among saved items or the over-limit and chunk lists (unless a retry
+  with the same key confirms the write), and it stops the coverage record, which is now made
+  only when every write was confirmed or there was none. Plugin versions: Claude
+  `0.5.49`, Codex `0.3.47`, OpenCode `0.3.43`, Kimi `0.2.35`, Antigravity `0.2.26`, Cursor
+  `0.1.3`.
+
 - **A Notion or Obsidian re-import applies the tags passed to it when the content did not
   change (#3186).** The importers tagged only when the call as a whole indexed at least one
   chunk. On a re-import that indexed none, tags first passed then were never applied, and

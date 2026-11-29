@@ -132,7 +132,9 @@ def schedule_list(as_json: bool) -> None:
         status = r.get("last_run_status") or "—"
         reason = (r.get("last_run_result") or {}).get("skipped_reason")
         if status == "skipped" and reason:
-            status = f"skipped: {reason}"
+            # A stored JSON escape can spell a lone surrogate, which cannot be encoded.
+            shown = str(reason).encode("utf-8", "backslashreplace").decode("utf-8")
+            status = f"skipped: {shown}"
         last = r.get("last_run_at") or "never"
         enabled = "on" if r["enabled"] else "off"
         cron_error = r.get("cron_error")
