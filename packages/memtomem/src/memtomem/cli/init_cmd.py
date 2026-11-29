@@ -2577,9 +2577,11 @@ def _required_extras_of_written_config(state: dict, config_path: Path) -> list[s
     the runtime will load, not the wizard state: a rerun's merge keeps a reranker
     the wizard did not set (#3511). The canonical builder applies
     the loader's coercion, defaults and section rollback; only its read of the
-    fields those rules name is done here. When *config_path* is not the file that
-    loader reads, or the load fails, the wizard state is used (as in
-    :func:`_emit_remote_inference_summary`)."""
+    fields those rules name is done here. The builder call and the check that
+    *config_path* is the loader's file are those of
+    :func:`_emit_remote_inference_summary`. When the file is not the loader's or
+    the load fails, this hint, unlike that summary, falls back to the wizard
+    state."""
     from memtomem.config import _override_path
     from memtomem.config_signature import build_fresh_config
 
