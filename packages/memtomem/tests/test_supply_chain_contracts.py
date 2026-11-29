@@ -632,6 +632,38 @@ def test_hermes_memory_plugin_matches_contract() -> None:
     _assert_hermes_install_commands(readme, "packages/memtomem-hermes-memory")
 
 
+def _rendered_text_before(text: str, marker: str) -> str | None:
+    """What a reader sees between the last heading above *marker* and *marker*.
+
+    Prose and code as markdown-it-py renders them, whitespace collapsed; HTML is left out, since
+    a comment does not render. ``None`` when *marker* has no heading above it."""
+    from markdown_it import MarkdownIt
+
+    seen: str | None = None
+    for token in MarkdownIt("commonmark").parse(text):
+        if token.type == "heading_open":
+            seen = ""
+            continue
+        if token.type == "inline":
+            piece = "".join(
+                child.content if child.type in ("text", "code_inline") else " "
+                for child in token.children or []
+                if child.type != "html_inline"
+            )
+        elif token.type in ("fence", "code_block"):
+            piece = token.content
+        else:
+            continue
+        if seen is None:
+            if marker in piece:
+                return None
+            continue
+        seen = f"{seen} {piece}"
+        if marker in seen:
+            return " ".join(seen[: seen.index(marker)].split())
+    return None
+
+
 def test_opencode_plugin_matches_contract() -> None:
     contract = _contract()
     package = _json("packages/opencode-memtomem/package.json")
@@ -666,6 +698,13 @@ def test_opencode_plugin_matches_contract() -> None:
         pins = re.findall(rf"{re.escape(package['name'])}@(\d+\.\d+\.\d+)", text)
         assert pins, path
         assert set(pins) == {plugin_version}, path
+        # #3729: npm serves the pin only once its `opencode-v` tag's workflow publishes it, after
+        # the bump merges. The note saying so, and the check, sit under the same heading as the
+        # first config a reader copies, before it.
+        before_config = _rendered_text_before(text, plugin_spec)
+        assert before_config is not None, f"{path}: no heading above {plugin_spec}"
+        assert "can name a version npm does not serve yet" in before_config, path
+        assert f"npm view {package['name']}@{plugin_version} version" in before_config, path
 
     compatibility = f"compatibility: OpenCode {contract['opencode']['version_range']}"
     for skill in (_ROOT / "packages/opencode-memtomem/skills").glob("*/SKILL.md"):
