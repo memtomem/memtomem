@@ -296,14 +296,18 @@ async def test_api_rename_receipt_counts_listed_chunks(store):
     assert (mixed.json()["chunk_count"], mixed.json()["chunks_moved"]) == (1, 2)
 
 
-def test_settings_strings_say_the_count_is_listed_and_delete_takes_held_chunks():
-    """The Settings card shows the listed count; Delete removes every stored chunk."""
+def test_settings_delete_confirmation_says_held_chunks_go_too():
+    """The Settings card shows the listed count; Delete removes every stored chunk.
+
+    ``settings.ns.group_chunks`` is not relabelled: the Sources browser's chunk
+    badge reuses that key after a chunk delete, so it stays a plain count.
+    """
     locales = Path(__file__).parents[1] / "src" / "memtomem" / "web" / "static" / "locales"
     en = json.loads((locales / "en.json").read_text(encoding="utf-8"))
     ko = json.loads((locales / "ko.json").read_text(encoding="utf-8"))
 
-    assert en["settings.ns.group_chunks"] == "{count} listed chunks"
-    assert ko["settings.ns.group_chunks"] == "목록 청크 {count}개"
+    assert en["settings.ns.group_chunks"] == "{count} chunks"
+    assert ko["settings.ns.group_chunks"] == "{count}개 청크"
     assert en["confirm.ns_delete_msg"] == (
         "Delete all chunks in namespace '{name}'? This includes chunks of held or pending "
         "sources, which the listed count leaves out. This cannot be undone."

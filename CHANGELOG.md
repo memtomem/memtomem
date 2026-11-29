@@ -111,7 +111,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   `mm agent list` now count chunks under the Sources tree's held/pending rule; `mm shell`
   stats counts namespaces that way and labels its chunk and source counts as stored.
   `mem_ns_list`, the resource and the hint leave out a namespace with none listed.
-  `GET /api/namespaces` (the Settings cards, now labelled "listed chunks") and
+  `GET /api/namespaces` (the Settings cards) and
   `mm agent list` keep it at 0, so it can still be managed there; the Settings delete
   confirmation says that held and pending chunks are deleted too. Rename, delete and the
   404 of `GET /api/namespaces/{ns}` still find a namespace by its stored rows. `mem_stats`
