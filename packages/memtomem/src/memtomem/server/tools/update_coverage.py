@@ -1,6 +1,6 @@
 """Tool: mem_update_coverage (#2918).
 
-The ``update`` workflow reviews the latest commits of a project and saves
+The ``harvest`` workflow reviews the latest commits of a project and saves
 durable learnings. Before this tool it kept no record of which commits an
 earlier run had reviewed, so every run re-inspected the same window. The
 workflow now hands the server the SHAs it read and asks which are new
@@ -62,7 +62,7 @@ async def mem_update_coverage(
     run_id: str | None = None,
     ctx: CtxType = None,
 ) -> str:
-    """Report or record which commits the update workflow has reviewed for this project.
+    """Report or record which commits the harvest workflow has reviewed for this project.
 
     Coverage is a per-project set of commit SHAs. With record=false the
     result lists, in the given order, the SHAs with no review record or a

@@ -2951,7 +2951,7 @@ def _write_config_and_summary(
     # (MEMTOMEM_INDEXING__MEMORY_DIRS is a list[Path] that pydantic-settings
     # parses as a JSON array). The env carries only what the server reads
     # before any config is loaded — MEMTOMEM_EXTRA_TOOLS, a plain
-    # comma-separated string read at import time — so the `update` workflow's
+    # comma-separated string read at import time — so the `harvest` workflow's
     # tool is exposed here as it is under the plugins' bundled launch.
     mcp_env = _mcp_registration_env()
     wrote_registration = False

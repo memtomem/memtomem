@@ -15,8 +15,17 @@ Native Windows has not yet been verified.
 
 ## Install
 
-The npm release for this core version is `opencode-memtomem@0.3.42`, bundling
-core `0.7.14`. Add it through OpenCode's singular `plugin` configuration key
+This page pins `opencode-memtomem@0.3.42`, the npm release built for this
+core version (bundling core `0.7.14`). It becomes installable only after the
+release workflow that its versioned `opencode-v*` tag starts has published it, and that
+happens after the version bump merges, so a page read from `main` in between
+can name a version npm does not serve yet. Before copying the configuration
+below, run `npm view opencode-memtomem@0.3.42 version`: it prints the requested
+version once npm serves it and fails while it does not; add the pin only once
+it prints. An earlier published release follows its own release's docs, not
+this page.
+
+Add the pinned plugin through OpenCode's singular `plugin` configuration key
 (there is no `opencode plugin add` command):
 
 ```json
@@ -73,7 +82,7 @@ place of `3.13`) and use `"command": ["memtomem-server"]`.
 
 `MEMTOMEM_EXTRA_TOOLS` matters once you add the plugin too: an existing
 `mcp.memtomem` keeps serving (see the permission policy below), and the
-plugin's `/memtomem-update` needs `mem_update_coverage` outside `topic` mode.
+plugin's `/memtomem-harvest` needs `mem_update_coverage` outside `topic` mode.
 
 Restart OpenCode and call `memtomem_mem_status` to verify this path.
 
@@ -82,7 +91,7 @@ Restart OpenCode and call `memtomem_mem_status` to verify this path.
 | Surface | Included behavior |
 |---|---|
 | MCP | Exact-pinned `memtomem[onnx]==0.7.14`, core tool mode (plugin); `[all]` no-install runtime (manual MCP) |
-| Commands | `memtomem-search`, `recall`, `status`, `remember`, `index`, `setup`, `handoff`, `brief`, `update` |
+| Commands | `memtomem-search`, `recall`, `status`, `remember`, `index`, `setup`, `handoff`, `brief`, `harvest` |
 | Skills | Read-only `search`, `recall`, and `status` |
 
 OpenCode prefixes MCP tools with the server name, so prompts use names such as

@@ -220,13 +220,25 @@ addressable through an explicit `namespace=` filter or
 
 ```
 mem_dedup_scan(threshold=0.92, limit=50)
-→ 3 candidate pairs:
-  1. [0.97] chunk-A ↔ chunk-B (exact match)
-  2. [0.94] chunk-C ↔ chunk-D
+→ Duplicate candidates: 2 pairs (threshold=0.92):
 
-mem_dedup_merge(keep_id="chunk-A-uuid", delete_ids=["chunk-B-uuid"])
-→ Deleted 1, kept chunk-A (tags merged)
+  [1] exact duplicate
+    A (<id-1a>): /path/to/notes/deploy.md:12 — "Deploys go out on Tuesdays after the smoke run passes."
+    B (<id-1b>): /path/to/notes/ops.md:40 — "Deploys go out on Tuesdays after the smoke run passes."
+  [2] score=0.9412
+    A (<id-2a>): /path/to/notes/oncall.md:3 — "Page the on-call engineer when the error rate stays above 2%."
+    B (<id-2b>): /path/to/notes/runbook.md:18 — "Page the on-call engineer if the error rate stays above 2 percent."
+  Scanned all 412 scannable chunks; near-duplicate search probed 412.
+
+mem_dedup_merge(keep_id="<id-1a>", delete_ids=["<id-1b>"])
+→ Merge preview (dry-run): 1 chunks would be deleted, keep_id=<id-1a>
+  (no changes -- re-run with dry_run=False to apply)
+
+mem_dedup_merge(keep_id="<id-1a>", delete_ids=["<id-1b>"], dry_run=False)
+→ Merge complete: 1 chunks deleted, keep_id=<id-1a>
 ```
+
+`<id-1a>` and the other ids stand for chunk ids. An applied merge also adds the deleted chunks' tags to the kept chunk, which its answer does not mention.
 
 > **What a scan covers**: `max_scan` (default 500) bounds the scan's pool: the first `max_scan` scannable chunks in chunk-id order, or, with `after`, the first `max_scan` whose id comes after that chunk id. Scannable chunks are the indexed chunks outside held and pending sources, and outside any file that holds a consolidation summary of a held or pending source, so their number can be smaller than the total `mem_status` reports. On a store with more scannable chunks than `max_scan`, the pool is a subset; without `after` it is the same one on every run while the scannable chunks and `max_scan` stay the same. The last line of the output says which case applies: `Scanned all 412 scannable chunks` or `Scanned 500 of 39458 scannable chunks (...)`.
 >
@@ -528,6 +540,8 @@ Each dir header line reads `{category} · [index={index_file} ·] indexed {db_co
 | `index_missing` | warn | The provider's index file (e.g. `MEMORY.md`) is absent or unreadable. | Create it, or ignore if the dir has no TOC convention. |
 | `dangling_wikilink` | info | A `[[name]]` on an index line naming no `name.md` inside the memory root, or one outside it (`[[name\|alias]]` resolves on `name`). Each item names its class, as `broken_link` does: `missing_target` — a *forward reference* (a memory worth writing later, which the [memory conventions](#dangling-wikilinks) allow) or a stale link to a deleted memo, which the doctor can't tell apart; `outside_root` — a name that escapes the root, and may well exist there. Never fails a run, and `--fix` never acts on it. | `missing_target`: write the memo, fix the name, or leave it as a deliberate forward reference. `outside_root`: correct the name by hand — nothing follows a wikilink, so an escape is a naming slip rather than the hazard it is for a pointer. |
 | `cold_candidate` | info | An indexed file never accessed since indexing (`access_count` 0, `last_accessed_at` unset). | Advisory — a future decay/curation candidate. |
+| `frontmatter_invalid` | warn | PyYAML cannot compose the leading `---` block of an indexable `.md` / `.markdown` file (invalid YAML, or nesting past its recursion limit), or the root is not a mapping. The block ends at a `---` line, which may end in spaces or tabs. Only the first line after the opener that starts with `---` followed by a space, a tab or the end of the line is considered: unless the hyphens are followed only by spaces or tabs, that line does not close the block (`--- x`, `--- # note`), and the file is not checked, even when a later line would close one. memtomem reads frontmatter line by line, so unquoted prose that breaks the YAML still indexes, while a YAML reader of the same file gets no `name` / `description`. Each item is the path, the line when the parser gives one, and the PyYAML or Python error class (or `not a mapping`); the line's text and the parser's message are never printed. Only syntax and the root shape are checked: an error that appears when values are built (an unknown `!tag`, an impossible date such as `2026-13-45`, a bad `<<:` merge) is not found. Invalid UTF-8 bytes are replaced before parsing, and a file that starts with a byte-order mark is not checked. An empty or comment-only block is not reported. | Quote a free-text value as a double-quoted YAML string; make the block `key: value` lines. |
+| `frontmatter_truncated` | info | The effective (last) top-level `name` / `description` is a plain scalar (no quotes, not a `\|` / `>` block) that a `#` comment directly follows, so a YAML reader may see less than was meant (`name: shipped PR #530` reads as `shipped PR`). A block that uses a YAML alias (`*x`) is not checked. Items are the path, line and key. | If the `#` is meant literally, quote the value as a double-quoted YAML string; leave an intended comment as it is. |
 | `db_unavailable` | info | No readable memtomem DB at the configured path — only disk/index checks ran. | `mm index` to build the DB. |
 | `unowned_chunks` | info | DB sources under no configured `memory_dir` (a dir was removed, or content was added elsewhere). | Re-add the dir to keep it indexed; for a project root that was deleted from disk, `mm gc orphan-projects`. |
 

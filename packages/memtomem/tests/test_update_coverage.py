@@ -1,4 +1,4 @@
-"""``mem_update_coverage`` — the commits an ``update`` run has reviewed (#2918).
+"""``mem_update_coverage`` — the commits a ``harvest`` run has reviewed (#2918).
 
 Coverage is a per-project set of SHAs, never a cursor. These tests run the
 tool against a real BM25-only store from inside a registered project, from a

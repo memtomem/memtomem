@@ -2447,8 +2447,9 @@ window.addEventListener('hashchange', () => {
 async function loadStats() {
   try {
     // Totals only: the per-source scan is for loadDashboard(), the one reader
-    // of the home_* fields, and this runs on every tab switch.
-    const data = await api('GET', '/api/stats?summary_only=true');
+    // of the home_* fields, and this runs on every tab switch. totals_only also
+    // skips the chunk-size histogram, which reads every chunk's content.
+    const data = await api('GET', '/api/stats?totals_only=true');
     const chunksEl = qs('stat-chunks');
     const sourcesEl = qs('stat-sources');
     chunksEl.removeAttribute('data-i18n');
@@ -2666,9 +2667,9 @@ async function loadDashboard() {
 
     // Kept on STATE so a Home → recent-source click can resolve the target
     // vendor sub-tab before activating the Sources tab. Only navigation reads
-    // it: ``home_sources`` is uncapped but, unlike ``/api/sources``, still
-    // lists held and pending sources, and this load can land after the
-    // Sources tab's own, so it must not replace that tab's list (#2571).
+    // it: ``home_sources`` applies the Sources tree's visibility rule (#3109)
+    // but is uncapped and unpaged, and this load can land after the Sources
+    // tab's own, so it must not replace that tab's list (#2571).
     STATE.homeSources = allSources;
     const _memStatusByPath = {};
     for (const entry of (memDirsResp && memDirsResp.dirs) || []) {
@@ -2678,7 +2679,12 @@ async function loadDashboard() {
 
     // A. Stats cards
     qs('home-chunks').textContent = Number(stats.total_chunks || 0).toLocaleString();
-    qs('home-sources').textContent = Number(allSources.length || stats.total_sources || 0).toLocaleString();
+    // The tile counts the list it sits above. ``total_sources`` still counts
+    // ``project_local`` sources the list leaves out, so an empty list is 0.
+    const sourceCount = Array.isArray(stats.home_sources)
+      ? stats.home_sources.length
+      : Number(stats.total_sources || 0);
+    qs('home-sources').textContent = sourceCount.toLocaleString();
     qs('home-namespaces').textContent = namespaces.length;
     const totalSize = Number(
       typeof stats.home_total_source_size === 'number'
@@ -3494,7 +3500,7 @@ async function doSearch() {
     list.innerHTML = emptyState('⚠', 'Search failed', escapeHtml(err.message));
     // #results-empty is now hidden, so the sibling welcome card must hide too.
     _syncWelcomeVisibility();
-    clearDetail();
+    if (!_hasUnsavedDetailDraft()) clearDetail();
   } finally {
     btnLoading(btn, false);
   }
@@ -3797,10 +3803,9 @@ function _syncResultTags(chunkId, newTags) {
   if (body) _attachResultTagRow(chunkId, [...newTags], body);
 }
 
-// ``keepDetail``: re-render after rows were removed, not for a new result set.
-// The detail panel (and any draft in it) is left as it is, no row is selected
-// in its place, and the remaining bulk selection survives.
+// ``keepDetail`` also preserves bulk selection when refreshing after a save.
 function renderResults(results, retrievalStats, { keepDetail = false } = {}) {
+  const preserveDetail = keepDetail || _hasUnsavedDetailDraft();
   const keptSelection = keepDetail ? new Set(STATE.selectedIds) : null;
   STATE.lastResults = results;
   STATE.resultScoreViews = _buildScoreViews(results);
@@ -3829,7 +3834,7 @@ function renderResults(results, retrievalStats, { keepDetail = false } = {}) {
       ? emptyState('🔍', 'Enter a query to search', '<kbd>/</kbd> focus · <kbd>j</kbd>/<kbd>k</kbd> navigate · <kbd>p</kbd> pin · <kbd>c</kbd> copy')
       : emptyState('○', 'No results found', 'Try different keywords or filters');
     _syncWelcomeVisibility();
-    if (!keepDetail) clearDetail();
+    if (!preserveDetail) clearDetail();
     return;
   }
   hide(empty);
@@ -3940,18 +3945,20 @@ function renderResults(results, retrievalStats, { keepDetail = false } = {}) {
       groupEl.appendChild(groupItems);
       list.appendChild(groupEl);
     });
-    if (firstItem && !keepDetail) { firstItem.classList.add('selected'); showDetail(firstResult); }
+    if (firstItem && !preserveDetail) { firstItem.classList.add('selected'); showDetail(firstResult); }
   } else {
     filtered.forEach((r, i) => {
       const item = _buildResultItem(r);
       list.appendChild(item);
-      if (i === 0 && !keepDetail) { item.classList.add('selected'); showDetail(r); }
+      if (i === 0 && !preserveDetail) { item.classList.add('selected'); showDetail(r); }
     });
   }
-  if (keepDetail) {
+  if (preserveDetail) {
     list.querySelectorAll('.result-item').forEach(item => {
       item.classList.toggle('selected', String(item.dataset.id) === String(STATE.selectedChunkId));
     });
+  }
+  if (keepDetail) {
     const boxes = list.querySelectorAll('.result-checkbox');
     boxes.forEach(cb => {
       const result = filtered.find(x => String(x.chunk.id) === String(cb.dataset.id));
@@ -4105,6 +4112,22 @@ function _isMarkdownSource(path) {
   return p.endsWith('.md') || p.endsWith('.markdown');
 }
 
+// Whether the server may certify this chunk's content as opening with
+// frontmatter: only a Markdown file's first chunk that opens with ``---``.
+function _mayOpenWithFrontmatter(chunk) {
+  return _isMarkdownSource(chunk.source_file) && chunk.start_line === 1
+    && (chunk.content || '').startsWith('---\n');
+}
+
+// Markdown of ``content``, with ``span`` (from ``_leadingFrontmatter``, or
+// null) as a metadata box above the rendered rest. Unsanitized: the caller
+// passes it through ``DOMPurify``.
+function _markdownHtml(content, span) {
+  if (span === null) return marked.parse(content);
+  return `<pre class="md-frontmatter"><code>${escapeHtml(span.replace(/\n$/, ''))}</code></pre>`
+    + marked.parse(content.slice(span.length));
+}
+
 // Indexed content alone cannot say whether it opens with the file's
 // frontmatter (a file opening ``# Topic`` / ``---`` / text / ``---`` stores the
 // same shape), so the server answers from the file. Source text needs no
@@ -4112,8 +4135,7 @@ function _isMarkdownSource(path) {
 let _frontmatterGen = 0;
 
 async function _requestFrontmatter(chunk) {
-  if (!_isMarkdownSource(chunk.source_file) || chunk.start_line !== 1) return;
-  if (!(chunk.content || '').startsWith('---\n')) return;
+  if (!_mayOpenWithFrontmatter(chunk)) return;
   const gen = _frontmatterGen;
   let resp;
   try {
@@ -4151,6 +4173,10 @@ let _sourceEditGen = 0;
 // selection, so a second save started while the first runs would leave the
 // first one's cleanup deciding the second one's controls.
 let _detailSaveInFlight = false;
+
+function _hasUnsavedDetailDraft() {
+  return STATE.sourceEdit?.loaded === true && qs('d-editor').value !== STATE.selectedOriginal;
+}
 
 function _endSourceEdit() {
   _sourceEditGen += 1;
@@ -4344,12 +4370,8 @@ function _setDetailMode(mode) {
     const isMarkdown = (lang === 'markdown' || _isMarkdownSource(STATE.detailViewSource));
     if (isMarkdown && typeof marked !== 'undefined') {
       codeView.className = 'detail-code-view md-preview';
-      const span = _detailFrontmatterSpan(content);
-      const html = span === null
-        ? marked.parse(content)
-        : `<pre class="md-frontmatter"><code>${escapeHtml(span.replace(/\n$/, ''))}</code></pre>`
-          + marked.parse(content.slice(span.length));
-      codeView.innerHTML = DOMPurify.sanitize(html);
+      codeView.innerHTML = DOMPurify.sanitize(
+        _markdownHtml(content, _detailFrontmatterSpan(content)));
     } else if (lang && lang !== 'markdown' && window.Prism && Prism.languages[lang]) {
       codeView.className = 'detail-code-view';
       codeView.innerHTML = `<pre><code class="language-${lang}">${Prism.highlight(content, Prism.languages[lang], lang)}</code></pre>`;
@@ -4973,7 +4995,11 @@ function _setActiveSourcesVendor(vendor) {
   });
 })();
 
+// A newer load or a successful source deletion supersedes an in-flight tree response.
+let _sourcesLoadGen = 0;
+
 async function loadSources() {
+  const gen = ++_sourcesLoadGen;
   // Single-panel Sources: vendor grouping (사용자 / Claude / Codex) is the
   // only classification axis. We pull every memory_dir's status and every
   // indexed source file regardless of backend ``kind`` so user-added dirs
@@ -4990,6 +5016,7 @@ async function loadSources() {
       api('GET', '/api/memory-dirs/status'),
       api('GET', '/api/sources?limit=10000'),
     ]);
+    if (gen !== _sourcesLoadGen) return;
     const statusByPath = {};
     for (const entry of (statusResp && statusResp.dirs) || []) {
       if (entry && typeof entry.path === 'string') statusByPath[entry.path] = entry;
@@ -5004,6 +5031,7 @@ async function loadSources() {
     _scheduleSourcesBodyFilter({ immediate: true });
     renderSourceTree(_getFilteredSorted());
   } catch (err) {
+    if (gen !== _sourcesLoadGen) return;
     list.innerHTML = `<div class="empty-state"><p>Error: ${escapeHtml(err.message)}</p></div>`;
     // Rows and ``STATE.sourcesOmitted`` stay from the last good load, so a
     // later redraw of those rows brings the note back with them. The note
@@ -6111,11 +6139,15 @@ function _renderMemorySourceTree(sources, list) {
   const renderedSources = Array.from(list.querySelectorAll('.source-item'));
   const mobileDrilldown = window.matchMedia?.('(max-width: 760px)').matches;
   if (renderedSources.length && !list.querySelector('.source-item.active') && !mobileDrilldown) {
-    const currentPath = qs('chunks-browser')?.querySelector('.chunks-browser-header .file-path')?.textContent || '';
+    const browser = qs('chunks-browser');
+    const currentPath = STATE.browsedSource;
     const target = renderedSources.find(el => el.title === currentPath) || renderedSources[0];
     if (target) {
       target.classList.add('active');
-      if (typeof browseSource === 'function') browseSource(target.title);
+      // Reselecting the same source keeps its pending listing and open editors.
+      const keepBrowse = target.title === currentPath
+        && browser?.querySelector(':scope > .loading-panel, .chunk-card-edit-area');
+      if (!keepBrowse && typeof browseSource === 'function') browseSource(target.title);
     }
   }
 }
@@ -6391,12 +6423,12 @@ async function _deleteSourceFile(path) {
       resp = await api('DELETE', `/api/sources?${q}&confirm_project_shared=true`);
     }
     showToast(t('toast.source_deleted'), 'success');
+    _sourcesLoadGen += 1;
     STATE.allSources = (STATE.allSources || []).filter(s => s.path !== path);
     STATE.lastResults = (STATE.lastResults || []).filter(r => r.chunk?.source_file !== path);
     _markDataStale();
     loadStats();
-    const activePath = qs('chunks-browser')?.querySelector('.file-path')?.textContent || '';
-    if (activePath === path) hideBrowser();
+    if (STATE.browsedSource === path) hideBrowser();
     renderSourceTree(_getFilteredSorted());
   } catch (err) {
     showToast(t('toast.delete_failed', { error: err.message }), 'error');
@@ -6691,10 +6723,14 @@ async function browseSource(path, limit = 100, enterMobileDetail = false) {
     // retry. The accordion-expand listener attaches in the next rAF, so
     // we run inside one too — but we don't depend on the listener: we set
     // the ``expanded`` class directly when the card is collapsible.
-    const pendingChunkPath = STATE.pendingActivateChunkSourcePath || path;
-    if (STATE.pendingActivateChunkId && pendingChunkPath === path) {
-      const targetId = STATE.pendingActivateChunkId;
+    const targetId = STATE.pendingActivateChunkId;
+    const targetPath = STATE.pendingActivateChunkSourcePath;
+    if (targetId && (!targetPath || targetPath === path)) {
       requestAnimationFrame(() => {
+        // A newer jump can be waiting for the source tree before it starts browsing.
+        if (gen !== _browseGen || STATE.pendingActivatePath
+            || STATE.pendingActivateChunkId !== targetId
+            || STATE.pendingActivateChunkSourcePath !== targetPath) return;
         const card = content.querySelector(
           `.chunk-card[data-chunk-id="${CSS.escape(String(targetId))}"]`,
         );

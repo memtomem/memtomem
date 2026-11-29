@@ -7,6 +7,24 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Added
 
+- **A fourth workflow package: incident resolution records (`examples/workflows/incidents`).**
+  The memo that `tracegraph export-incident-memo` writes for a failed agent run carries no tool
+  name, step name or error message, and no fix. The package pairs it with a short hand-written
+  resolution note that names the failing tool, the fix and how the fix was checked, and lists
+  the memo of each occurrence, so a search by the tool's name reaches the note and the note
+  leads to the memos.
+  `demo.py --workflow incidents` searches the notes, and `demo.py --validate` now runs 40
+  cases, 10 per package. The three sample memos were exported once with agent-tracegraph
+  0.10.0; CI does not install tracegraph, and no case searches the memos themselves.
+- **`mm memory doctor` reports memory files whose frontmatter PyYAML cannot read as a mapping
+  (#2719).**
+  memtomem reads frontmatter line by line, so a `description:` that starts with a backtick or
+  holds `: ` still indexes while a YAML reader of the same file gets no `name` or
+  `description`. The new `frontmatter_invalid` warning lists the path, the line when the parser
+  gives one, and the error class, never the line text. `frontmatter_truncated` (info) lists a
+  `name` or `description` written as a plain scalar that a `#` comment directly follows, in
+  blocks that use no YAML alias. Syntax and the root shape are checked; values are not built, so
+  an unknown tag or an impossible date is not reported.
 - **`mem_decision_record` records a decision point with the agent's recommendation and the
   user's choice kept apart (#3620).** memtomem recorded where a memory came from but not
   whose judgement it holds. The new action, reached as
@@ -22,7 +40,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   `mem_add` key cannot replay a decision. New category `decisions`: the `core` (9) and
   `standard` (39) tool sets are unchanged and `full` is 95. No workflow calls the action
   yet and nothing reads the records back; both are later work.
-- **`update` gains an opt-in `backfill` mode that reaches commits older than the latest ten
+- **`update` (renamed `harvest`, see Changed below) gains an opt-in `backfill` mode that reaches commits older than the latest ten
   (#3579).** Every mode read only the latest ten commits, so when more than ten landed
   between two runs, `incremental` never saw the excess. `backfill` (shorthand `b`, only as
   the whole first word, so `topic backfill plan` stays a `topic` run) lists the latest 100
@@ -42,6 +60,23 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   recording modes do. Plugins: `claude` 0.5.46, `codex` 0.3.44, `opencode` 0.3.42,
   `kimi` 0.2.32, `antigravity` 0.2.23.
 
+### Changed
+
+- **Breaking for anyone who types the old name: the `update` workflow is now `harvest`.**
+  `/memtomem:update` collided with `mm context update` and `claude update`, two commands that
+  do something else entirely. Invoke `/memtomem:harvest` (Claude Code), `$memtomem-harvest`
+  (Codex), `/memtomem-harvest` (OpenCode, Cursor) or `memtomem-harvest` (Kimi Code,
+  Antigravity); no alias keeps the old name. Modes, arguments and behavior are unchanged.
+  What the workflow writes is unchanged too: items still carry the `memory-update` and
+  `memory-update-item` tags and `update-item:` idempotency keys, and the coverage tool keeps
+  its name `mem_update_coverage`, so duplicate checks, `brief`, and review coverage continue
+  across the rename. Kimi Code copies skills by hand: delete
+  `~/.kimi-code/skills/memtomem-update/` after copying the new set. A project-level copy of
+  `memtomem-update` made for Cursor or Antigravity also stays until you delete it. Plugins:
+  `claude` 0.5.47, `codex` 0.3.45, `opencode` 0.3.42, `kimi` 0.2.33, `antigravity` 0.2.24,
+  `cursor` 0.1.1, `hermes` 0.1.30 (README only). The Git-installed hosts get a new version
+  because `main` already served their previous numbers with the old name.
+
 ### Fixed
 
 - **A Notion or Obsidian re-import applies the tags passed to it when the content did not
@@ -56,6 +91,30 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   incomplete. When a tag write fails, the importer still drops the search cache and, if the
   index pass changed storage, still tries to flag the session. A symlink put at a file's
   name after it was indexed is not followed, so the link's target does not get the tags.
+
+- **The related-chunks preview shows a note's YAML frontmatter as metadata (#3093).** The
+  web UI's detail view got this in #3030; the preview under **Related** still drew the
+  opening `---` as a rule and the `key: value` lines above the closing `---` as a heading.
+  It now asks the same `GET /api/chunks/{id}/frontmatter` question and shows a certified
+  block above the rendered note. It also renders `.markdown` sources as Markdown, which it
+  had shown as plain text.
+
+- **Swap recovery warnings list competing marker files or both paths of a failed recovery
+  rename (#3544).** The transfer response still tells callers to see the server log.
+
+- **The Web UI header totals and the Home chunk-size chart no longer count held or pending
+  sources (#3115).** After #3109 the Home lists left out a source the Sources tree hides,
+  but `total_chunks`, `total_sources` and `chunk_size_distribution` in `GET /api/stats`
+  still counted every stored row, so with a held source the header named more sources than
+  the Sources tree lists. They now count under the Sources tree's held/pending rule, every
+  residency tier included, from one SQL statement so the totals and the chart describe one
+  snapshot. A new `stored_chunks` field keeps the store-wide count, which the Settings →
+  Reset panel now shows, since a reset deletes held rows too. The header asks for a new
+  `totals_only=true`, which skips the chart and reads no chunk content. On 50,000 chunks
+  in 5,000 sources, that read took 11.9 ms, against 492 ms for `summary_only=true`'s reads
+  before this change (median of 15, one macOS run). The
+  Home Sources tile counts the list it sits above, so an empty list shows 0. `mem_stats`,
+  `mem_ns_list`, `mem_activity` and the MCP resources still count every stored row.
 
 - **Auto-tag with `overwrite` off keeps tags committed while it was extracting (#3194).**
   The pass judged "already tagged" from the chunk it read before tag extraction (possibly an
@@ -75,13 +134,20 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   own `##` heading was then left without its tags. The count now
   uses the same line rule as chunk line numbers, as `mm add` has since #2726.
 
+- **The five files of the pinned MiniLM snapshot are checked against sha256 pins (#3689).**
+  The fp32 `all-MiniLM-L6-v2` load downloads `model.onnx`, `config.json`,
+  `tokenizer.json`, `tokenizer_config.json` and `special_tokens_map.json` at a pinned
+  revision and checked none of them, so a cached copy that no longer matched that revision
+  was loaded as is. Each is now hashed the way the E5 snapshot's files are, and a mismatch
+  stops the load with `Pinned model artifact checksum mismatch`.
+
 - **The E5 embedding model's `config.json`, `tokenizer_config.json` and
   `special_tokens_map.json` are checked against sha256 pins (#2465).** The pinned E5
   snapshot verified only `onnx/model.onnx` and `tokenizer.json`; the three other files
   FastEmbed reads from it were pinned by revision alone, so a cached copy that no longer
   matched the pinned revision was loaded as is. Each is now hashed the way the model and
   tokenizer are, and a mismatch stops the load with the same
-  `Pinned E5 artifact checksum mismatch` error. As for those two, a check that passed is
+  `Pinned model artifact checksum mismatch` error. As for those two, a check that passed is
   reused within one process while the file's size and modification time stay the same.
 
 - **A chunk edit that would put the entries after it inside a code fence is refused (#3633).**
@@ -92,8 +158,20 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   whole file is compared before and after the edit under the chunker's fence rules: the
   edit is refused when it puts a previously unfenced, non-blank line after the edited span
   inside a fence, or makes a file that ended outside a fence end inside one. A file that
-  already ended inside a fence can still be edited and repaired. Deleting a chunk can still
-  open a fence the same way (#3669).
+  already ended inside a fence can still be edited and repaired. A chunk delete is judged
+  the same way since #3669.
+
+- **A chunk delete that would put the entries after it inside a code fence is refused
+  (#3669).** `mem_delete(chunk_id=...)` and the web `DELETE /api/chunks/{id}` removed the
+  span with no fence check. When the span held the closer of a fence an earlier line
+  opened (a file edited by hand after indexing, for example), that fence ran on over the
+  later entries, which dropped out of the index (no chunk, heading or tags of their own),
+  and the delete reported success. The removal is now judged as an edit is since #3633,
+  and refused before writing with its own message (web: 409). `mem_dedup_remove` goes
+  through the same writer and gets the same check. A source holding a separator such as
+  U+2028, which `str.splitlines` reads as a line break and the chunker does not (CRLF and
+  a lone CR are already read as LF), is refused as stale provenance, as the edit writers
+  refuse it. A file that already ended inside a fence can still be deleted from.
 
 - **The Web Hooks panel reports the settings files it could not check (#2644).** The CLI
   (`mm context settings-doctor`, the `sync`/`diff --include=settings` warnings) and the MCP

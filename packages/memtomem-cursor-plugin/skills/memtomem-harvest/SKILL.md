@@ -1,15 +1,15 @@
 ---
-name: memtomem-update
+name: memtomem-harvest
 description: Review session outcomes and the latest Git commits, check existing memories for duplicates, and explicitly save durable project decisions, fixes, or preferences.
 disable-model-invocation: true
 ---
 
-# Update project memories
+# Harvest project memories
 
-Derive the update mode (full, topic, or backfill) from the current user request.
-If the request does not specify the update mode (full, topic, or backfill), do not ask and do not stop: run the
+Derive the harvest mode (full, topic, or backfill) from the current user request.
+If the request does not specify the harvest mode (full, topic, or backfill), do not ask and do not stop: run the
 incremental mode described below, in an interactive or a non-interactive context.
-A request that does specify the update mode (full, topic, or backfill) proceeds normally.
+A request that does specify the harvest mode (full, topic, or backfill) proceeds normally.
 This workflow is explicit and sequential. It reviews observed work from the current session and
 recent Git commits, checks existing memories for duplicates, and saves only durable learnings.
 
@@ -43,7 +43,7 @@ Infer the current runtime when possible; use `any` if unknown.
 
 ## Common checks
 
-1. Update records work and decisions that actually happened, so it is only valid where session
+1. Harvest records work and decisions that actually happened, so it is only valid where session
    outcomes or commit context are observed. Context inherited from a caller or supplied in the
    request counts. Where neither session work nor commit evidence is available, do not fabricate
    memories — stop and report `insufficient_input: work context`.

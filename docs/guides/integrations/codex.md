@@ -39,7 +39,7 @@ skills, and MCP server are reloaded.
 > that keeps serving also needs
 > `env = { MEMTOMEM_EXTRA_TOOLS = "mem_update_coverage" }`
 > (memtomem 0.7.2 or later): the plugin's bundled server sets it, and without it
-> `memtomem-update` stops before writing in its default incremental mode and
+> `memtomem-harvest` stops before writing in its default incremental mode and
 > in `full` and `backfill`.
 
 ## Included skills
@@ -54,7 +54,7 @@ skills, and MCP server are reloaded.
 | `memtomem-setup` | Status → explicit path → index → search | Explicit only |
 | `memtomem-handoff` | Save or resume a compact project-local handoff | Explicit only |
 | `memtomem-brief` | Assemble a read-only project memory briefing | Explicit only |
-| `memtomem-update` | Review recent commits and session context to save project-local lessons | Explicit only |
+| `memtomem-harvest` | Review recent commits and session context to save project-local lessons | Explicit only |
 
 The plugin exposes memtomem's nine core MCP tools. The shipped skills do not
 use the broad `mem_do` gateway.

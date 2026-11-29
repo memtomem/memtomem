@@ -190,7 +190,7 @@ claude mcp add memtomem -s local -e MEMTOMEM_EXTRA_TOOLS=mem_update_coverage -- 
 ```
 
 `-e` must come before the `--`: everything after it is the server's command.
-The variable exposes `mem_update_coverage`, which the plugin's `update`
+The variable exposes `mem_update_coverage`, which the plugin's `harvest`
 workflow needs outside `topic` mode when it talks to this server (see
 [Project workflows](../project-workflows.md)).
 

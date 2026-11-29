@@ -244,7 +244,7 @@ def test_preinstall_prediction_flags_an_entry_without_the_telemetry_switch(sandb
 
 def test_preinstall_prediction_flags_an_entry_without_the_extra_tools(sandbox):
     # A manual entry copied from an earlier plugin launch wins over the plugin and
-    # hides the update workflow's coverage tool, so it is a difference worth naming.
+    # hides the harvest workflow's coverage tool, so it is a difference worth naming.
     entry = pinned()
     del entry["env"]["MEMTOMEM_EXTRA_TOOLS"]
     manual(sandbox, entry=entry)
