@@ -3308,6 +3308,114 @@ class TestProjectInstallE2E:
         assert lines[sync - 1] == self._extras_line(tmp_path, names)
 
     @pytest.mark.parametrize(
+        ("prior_rerank", "names"),
+        [
+            pytest.param({"enabled": True}, '"onnx"', id="provider-omitted"),
+            pytest.param(
+                {
+                    "enabled": True,
+                    "provider": "fastembed",
+                    "model": "Xenova/ms-marco-MiniLM-L-6-v2",
+                },
+                '"onnx"',
+                id="fastembed",
+            ),
+            pytest.param({"enabled": True, "provider": "cohere"}, None, id="cohere"),
+            pytest.param({"enabled": False, "provider": "fastembed"}, None, id="disabled"),
+            # The loader's view, not the JSON literal: coerced, case-folded, rolled back.
+            pytest.param({"enabled": "yes"}, '"onnx"', id="coerced-enabled"),
+            pytest.param({"enabled": True, "provider": "FastEmbed"}, '"onnx"', id="mixed-case"),
+            pytest.param({"enabled": True, "model": ""}, '"onnx"', id="empty-model"),
+            pytest.param(
+                {"enabled": True, "min_pool": 30, "max_pool": 20}, None, id="rejected-section"
+            ),
+        ],
+    )
+    def test_project_missing_venv_extras_include_a_kept_reranker(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        prior_rerank: dict,
+        names: str | None,
+    ) -> None:
+        """A rerun with the minimal preset keeps the reranker of the existing
+        ``config.json`` (the merge preserves sections the wizard does not set), so
+        the pre-sync line reads the extras from the file as written (#3511)."""
+        from click import unstyle
+
+        from memtomem.cli import init_cmd
+
+        set_home(monkeypatch, tmp_path)
+        config_path = tmp_path / ".memtomem" / "config.json"
+        config_path.parent.mkdir(parents=True)
+        config_path.write_text(json.dumps({"rerank": prior_rerank}), encoding="utf-8")
+        state = self._project_state(tmp_path, with_venv=False)
+        init_cmd._apply_preset(state, "minimal")
+        assert state["provider"] != "onnx" and not state["rerank_enabled"]
+
+        init_cmd._write_config_and_summary(state, tmp_path)
+
+        written = json.loads(config_path.read_text(encoding="utf-8"))
+        assert written["rerank"] == prior_rerank
+        lines = unstyle(capsys.readouterr().out).splitlines()
+        sync = lines.index(self._sync_line(tmp_path))
+        if names is None:
+            assert not any("memtomem extras" in ln for ln in lines)
+        else:
+            assert lines[sync - 1] == self._extras_line(tmp_path, names)
+
+    def test_project_missing_venv_extras_read_the_loaded_embedding_provider(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """The provider the runtime loads wins over the one written, and is compared
+        case-folded as the embedder factory compares it."""
+        from click import unstyle
+
+        from memtomem.cli import init_cmd
+
+        set_home(monkeypatch, tmp_path)
+        monkeypatch.setenv("MEMTOMEM_EMBEDDING__PROVIDER", "ONNX")
+        state = self._project_state(tmp_path, with_venv=False)
+        init_cmd._apply_preset(state, "minimal")
+        assert state["provider"] != "onnx" and not state["rerank_enabled"]
+
+        init_cmd._write_config_and_summary(state, tmp_path)
+
+        lines = unstyle(capsys.readouterr().out).splitlines()
+        sync = lines.index(self._sync_line(tmp_path))
+        assert lines[sync - 1] == self._extras_line(tmp_path, '"onnx"')
+
+    def test_project_missing_venv_extras_fall_back_to_the_wizard_state(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """A config load that fails after the write leaves the hint on the wizard's
+        selections rather than failing ``mm init``."""
+        from click import unstyle
+
+        from memtomem import config_signature
+        from memtomem.cli import init_cmd
+
+        def broken(**_: object) -> None:
+            raise ValueError("load failed")
+
+        set_home(monkeypatch, tmp_path)
+        monkeypatch.setattr(config_signature, "build_fresh_config", broken)
+        state = self._project_state(tmp_path, with_venv=False)
+
+        init_cmd._write_config_and_summary(state, tmp_path)
+
+        lines = unstyle(capsys.readouterr().out).splitlines()
+        sync = lines.index(self._sync_line(tmp_path))
+        assert lines[sync - 1] == self._extras_line(tmp_path, '"onnx"')
+
+    @pytest.mark.parametrize(
         ("kind", "provider"),
         [("project", "none"), ("source", "onnx")],
         ids=["project-no-extras", "source-checkout"],

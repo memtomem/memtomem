@@ -2571,6 +2571,41 @@ def _extras_needed(state: dict) -> list[str]:
 _REQUIRED_EXTRAS_FOR_NON_INTERACTIVE: frozenset[str] = frozenset({"onnx", "korean"})
 
 
+def _required_extras_of_written_config(state: dict, config_path: Path) -> list[str]:
+    """The extras of :data:`_REQUIRED_EXTRAS_FOR_NON_INTERACTIVE` that the config
+    just written needs, by :func:`_extras_needed`'s rules applied to the config
+    the runtime will load, not the wizard state: a rerun's merge keeps a reranker
+    the wizard did not set (#3511). The canonical builder applies
+    the loader's coercion, defaults and section rollback; only its read of the
+    fields those rules name is done here. When *config_path* is not the file that
+    loader reads, or the load fails, the wizard state is used (as in
+    :func:`_emit_remote_inference_summary`)."""
+    from memtomem.config import _override_path
+    from memtomem.config_signature import build_fresh_config
+
+    try:
+        if config_path.resolve() != _override_path().resolve():
+            raise ValueError("config written outside the loader's path")
+        config = build_fresh_config(
+            migrate=False, strict_overrides=False, quiet=True, validate_profile=False
+        )
+    except (OSError, ValueError):
+        effective = state
+    else:
+        rerank = config.rerank
+        # ``_extras_needed`` reads a wizard reranker, always fastembed and always
+        # with a model; the runtime imports fastembed for any model id, even "".
+        fastembed_rerank = rerank.enabled and rerank.provider.lower() == "fastembed"
+        effective = {
+            # Case-folded as the embedder factory reads it.
+            "provider": config.embedding.provider.lower(),
+            "rerank_enabled": fastembed_rerank,
+            "rerank_model": fastembed_rerank,
+            "tokenizer": config.search.tokenizer,
+        }
+    return [x for x in _extras_needed(effective) if x in _REQUIRED_EXTRAS_FOR_NON_INTERACTIVE]
+
+
 def _emit_cwd_runtime_mismatch_banner(state: dict) -> None:
     """Info banner for ``source/project cwd + non-workspace runtime``.
 
@@ -3092,7 +3127,7 @@ def _write_config_and_summary(
             # A sync installs only what the requirement names (#3511). Nothing is
             # probed here and the requirement may already be `memtomem[all]`, so
             # the edit is conditional.
-            needed = [x for x in _extras_needed(state) if x in _REQUIRED_EXTRAS_FOR_NON_INTERACTIVE]
+            needed = _required_extras_of_written_config(state, config_path)
             if needed:
                 names = ", ".join(f'"{name}"' for name in needed)
                 pyproject = scrub_text(str(profile.cwd_install_dir / "pyproject.toml"))
