@@ -166,7 +166,9 @@ async def mem_schedule_delete(id: str, ctx: CtxType = None) -> str:
 
     Paired with ``schedule_register`` so a bad cron entry can be removed
     without editing SQLite directly. ``disable``/``enable`` are deferred
-    to Phase C.
+    to Phase C. A row listed with ``id: null`` and a ``cron_error`` starting
+    ``unreadable id`` cannot be addressed by any tool; the automation guide
+    gives its SQLite cleanup.
 
     Args:
         id: Schedule id to delete.
