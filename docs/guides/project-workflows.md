@@ -34,7 +34,7 @@ behaviour is the same everywhere and only the invocation differs.
 
 This guide describes the workflows as this checkout's contract pins them:
 memtomem `0.7.15` and these plugin versions:
-`claude` 0.5.48 · `codex` 0.3.46 · `opencode` 0.3.42 · `kimi` 0.2.34 · `antigravity` 0.2.25 · `cursor` 0.1.2.
+`claude` 0.5.49 · `codex` 0.3.47 · `opencode` 0.3.43 · `kimi` 0.2.35 · `antigravity` 0.2.26 · `cursor` 0.1.3.
 A version listed here can be ahead of what npm (the OpenCode plugin) and the
 Claude plugin directory serve: each of those gets a version only once that
 plugin's own tagged release has published it, which happens after the version
@@ -202,17 +202,20 @@ included, is at most 1,000 characters, with each Korean, Japanese, or Chinese
 character counted as two, so that a store indexing with an exact token ceiling (384
 tokens under `multilingual-e5-small`) usually keeps it in one chunk. Only the prose is
 shortened to fit, never a required citation or a verbatim path, symbol, command
-or quote; an item that still does not fit is written and reported as over the
-limit with its weighted count. Each item carries the tags `memory-update`, `memory-update-item`, the
+or quote; an item that still does not fit is written anyway and, once `mem_add`
+confirms the write, reported as over the limit with its weighted count. Each item carries the tags `memory-update`, `memory-update-item`, the
 kind, `from-<runtime>`, and `git-head-<sha>`. Items land in the project tier;
 only a personal preference you explicitly asked to keep across projects goes to
 user scope.
 
 **Review coverage.** In `incremental` and `full` mode, `harvest` calls the
 `mem_update_coverage` MCP tool before writing anything, to learn which of the
-read commits an earlier run already reviewed, and again after the last `mem_add`
-has returned, to record this run, even when it saved nothing. If any write
-failed, nothing is recorded and the next run reviews those commits again. When
+read commits an earlier run already reviewed, and again once the last `mem_add`
+has ended, to record this run, even when it saved nothing. In every mode that
+records, the record is made only when each `mem_add` call confirmed its write,
+or when the run made none: a refusal, an error, or a call that returned no
+result is a failed write, nothing is recorded, even when a retry of that call
+then succeeds, and the next run reviews those commits again. When
 no commit message was read in full, neither call is made and the run reviews
 session outcomes only. In `backfill` mode the checks come first and use the
 listed SHAs, before any message is read, one call per slice it walks; the record
@@ -236,9 +239,14 @@ for that item. An integer is how many chunks the item's lines fall in, and it
 is followed by a note in parentheses when the first of those chunks also holds
 earlier text. Items whose value is 2 or more are listed separately. The integer
 does not say which text landed in which chunk, and `harvest` never rewrites an
-item because of it. When the value starts with `unknown`, or the server does
-not print the line, the report says the count was not reported and keeps the
-value when there is one. An incremental
+item because of it. For a write `mem_add` confirms, when the value starts with
+`unknown`, or the server does not print the line, the report says the count was
+not reported and keeps the value when there is one. A write that `mem_add`
+refuses or answers with an error, and a call that returns no result, is a failed
+write: the report gives that result unchanged, or says no result came back, adds
+no file or chunk count, and does not list it among the saved items unless a
+retry with the same key confirms the write; where the run would record
+coverage, it records nothing. An incremental
 run that finds no unreviewed commit and no durable session learning reports
 `nothing new`.
 
