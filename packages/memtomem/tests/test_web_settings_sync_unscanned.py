@@ -377,7 +377,8 @@ def test_read_settings_reports_real_undecodable_text_as_invalid_json(
         sys.set_int_max_str_digits(saved)
 
 
-_NESTING_MARKER = "[[]]"
+# A JSON object, so a comparison that bypasses the stub parses it and the case fails.
+_NESTING_MARKER = '{"nesting": []}'
 
 
 def _decoders_give_up_on_the_marker(monkeypatch) -> None:
