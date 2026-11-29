@@ -32,9 +32,9 @@ behaviour is the same everywhere and only the invocation differs.
 | Hermes Agent plugin | — | — | — | not shipped: these need a project root, and Hermes starts the server outside one |
 | Gemini CLI | — | — | — | not shipped: this repository ships no workflows for it |
 
-This guide describes the workflows as shipped with memtomem `0.7.14` and these
+This guide describes the workflows as shipped with memtomem `0.7.15` and these
 plugin versions:
-`claude` 0.5.47 · `codex` 0.3.45 · `opencode` 0.3.42 · `kimi` 0.2.33 · `antigravity` 0.2.24 · `cursor` 0.1.1.
+`claude` 0.5.48 · `codex` 0.3.46 · `opencode` 0.3.42 · `kimi` 0.2.34 · `antigravity` 0.2.25 · `cursor` 0.1.2.
 In these versions the third workflow is named `harvest`; earlier releases ship it as
 `update` (`/memtomem:update`, `memtomem-update`). That workflow, then named `update`, runs its
 `incremental` mode by default from `claude` 0.5.26, `codex` 0.3.23, `opencode` 0.3.23,
