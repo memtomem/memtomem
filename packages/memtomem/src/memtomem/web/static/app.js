@@ -4308,7 +4308,13 @@ qs('d-delete-btn').addEventListener('click', async () => {
     // re-indexed (#2923); it replaces the plain success toast.
     if (resp && resp.warning) showToast(resp.warning, 'warning');
     else showToast(t('toast.chunk_deleted'), 'success');
-    clearDetail();
+    // Another chunk may have been opened, and put into edit, while the
+    // DELETE was pending; only the panel still showing this one closes.
+    // Prev/next reads a listing that can still hold the deleted chunk, so it
+    // is dropped (as a save does) and a kept panel's position recomputed.
+    _sourceChunksCache = { file: null, chunks: [] };
+    if (String(STATE.selectedChunkId) === String(chunkId)) clearDetail();
+    else _updateSourceNav();
     _markDataStale();
     _refreshBrowserAfterDetailWrite(sourcePath, chunkId);
     doSearch();
@@ -9366,6 +9372,8 @@ async function _updateSourceNav() {
     prevBtn.disabled = true; nextBtn.disabled = true; posEl.textContent = ''; return;
   }
   const chunks = await _loadSourceChunks(sf);
+  // Another file opened while the listing loaded: this answer is not its.
+  if (qs('d-file')?.textContent !== sf) return;
   const idx = _getSourceIdx(chunks);
   prevBtn.disabled = idx <= 0;
   nextBtn.disabled = idx < 0 || idx >= chunks.length - 1;
