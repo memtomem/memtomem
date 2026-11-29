@@ -224,6 +224,9 @@ def test_a_save_reads_again_a_pin_whose_read_was_in_flight(page: Page, mm_web_ur
     assert held, "Home load should have read the pin"
 
     _save_a_from_detail(page)
+    # The PATCH response can arrive before the save handler runs; the saved
+    # result leaving the list comes after that handler asked for the checks.
+    expect(page.locator(f'.result-item[data-id="{A}"]')).to_have_count(0)
     held[0].fulfill(json=_chunk(B, "B before the save"))
 
     _wait_stale(page, B, True)
@@ -301,7 +304,12 @@ def test_a_delayed_404_does_not_override_a_newer_200(page: Page, mm_web_url: str
 
     with page.expect_response(f"**/api/chunks/{A}"):
         opener.click()
-    _wait_stale(page, A, False)
+    # The seed has no ``stale`` key; wait for the click's own answer to land.
+    page.wait_for_function(
+        "(id) => { const p = JSON.parse(localStorage.getItem('m2m-pins'))[id];"
+        " return p.stale === false && p.snippet === 'A body'; }",
+        arg=A,
+    )
     held[0].fulfill(status=404, json={"detail": "Chunk not found"})
     # The held read has answered once no check is in flight.
     page.wait_for_function("() => _pinCheckInFlight.size === 0")
@@ -342,6 +350,74 @@ def test_re_pinning_during_a_read_reads_the_new_pin(page: Page, mm_web_url: str)
     held[0].fulfill(json=_chunk(A, "A before it was retired"))
 
     _wait_stale(page, A, True)
+
+
+def test_a_home_visit_during_a_read_reads_the_pin_again(page: Page, mm_web_url: str) -> None:
+    # The read a new pin starts is still out when the chunk is removed and
+    # Home is opened. Its 200 predates the removal, so Home's visit must get
+    # a read of its own after it.
+    store = _Store(page)
+    held: list[Route] = []
+    answer_a = store._handler(A, SOURCE_PATH)
+
+    def hold_first(route: Route, request: Request) -> None:
+        if request.method == "GET" and not held:
+            held.append(route)
+            return
+        answer_a(route, request)
+
+    page.route(f"**/api/chunks/{A}", hold_first)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
+    page.get_by_role("tab", name="Search", exact=True).click()
+    page.locator("#search-input").fill("note")
+    expect(page.locator(f'.result-item.selected[data-id="{A}"]')).to_be_visible()
+    with page.expect_request(f"**/api/chunks/{A}"):
+        page.locator("#d-pin-btn").click()
+    assert held, "creating the pin should have read it"
+
+    store.retired = {A}
+    page.get_by_role("tab", name="Home", exact=True).click()
+    expect(page.locator(f'#home-pinned-list .home-pinned-open[data-id="{A}"]')).to_be_visible()
+    held[0].fulfill(json=_chunk(A, "A before it was removed"))
+
+    _wait_stale(page, A, True)
+
+
+def test_a_click_does_not_open_a_pin_a_later_read_found_gone(page: Page, mm_web_url: str) -> None:
+    # A click's 200 is still out when a later check (as after a save) finds the
+    # chunk gone. The click must follow the later answer, not navigate.
+    _seed_pins(page, {A: {"source": SOURCE_PATH, "snippet": "A pinned"}})
+    store = _Store(page)
+    held: list[Route] = []
+    armed = {"click": False}
+    answer_a = store._handler(A, SOURCE_PATH)
+
+    def hold_the_click(route: Route, request: Request) -> None:
+        if armed["click"] and not held:
+            held.append(route)
+            return
+        answer_a(route, request)
+
+    page.route(f"**/api/chunks/{A}", hold_the_click)
+    goto_after_i18n_init(page, f"{mm_web_url}/#home", lang="en")
+    page.wait_for_function("() => _pinReadSeq > 0")
+    _wait_checks_done(page)
+    opener = page.locator(f'#home-pinned-list .home-pinned-open[data-id="{A}"]')
+    armed["click"] = True
+    with page.expect_request(f"**/api/chunks/{A}"):
+        opener.click()
+    assert held, "the click should have read the pin"
+
+    store.retired = {A}
+    page.evaluate("(id) => checkPins([id])", A)
+    _wait_stale(page, A, True)
+    held[0].fulfill(json=_chunk(A, "A before it was removed"))
+
+    expect(page.locator("#toast-container .toast-error")).to_contain_text(
+        "Pinned chunk no longer exists"
+    )
+    assert not page.locator("#tabbtn-sources.active").count()
+    assert _pins(page)[A]["stale"] is True
 
 
 def test_a_new_pin_is_read_when_created(page: Page, mm_web_url: str) -> None:

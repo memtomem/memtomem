@@ -2637,7 +2637,7 @@ async function loadDashboard() {
   _setHomeDashboardLoading();
   // Independent of the dashboard fetches: a pin's stale badge follows what a
   // read of its id answers now, not what the last click found (#3079).
-  checkPins(Object.keys(_getPinStore()));
+  checkAllPins();
   // Not awaited and independent of the dashboard fetches below: the remote
   // inference notice must follow config changed outside this page even when
   // the rest of the dashboard fails to load. Defined in settings-config.js,
@@ -4251,7 +4251,7 @@ qs('d-save-btn').addEventListener('click', async () => {
     // First after the confirmed write: the re-index can have retired this id
     // or a pinned sibling's, and nothing after this line should be able to
     // skip the check (#3079).
-    checkAllPinsAfterWrite();
+    checkAllPins();
     // History push must follow a confirmed write — pushing before the
     // request would pollute the undo stack with a no-op entry when the
     // user cancels the redaction-blocked confirm dialog. History keeps the
@@ -6977,7 +6977,7 @@ function _startChunkEdit(card, chunk, sourcePath) {
         return;
       }
       // As in the detail save: the re-index can have retired pinned ids.
-      checkAllPinsAfterWrite();
+      checkAllPins();
       // ``saveChunkBody`` already showed a held re-index's warning (#2923).
       if (!resp.warning) showToast(t('toast.chunk_updated'), 'success');
       _markDataStale();
@@ -8806,8 +8806,10 @@ function _pinPreviewFromChunk(chunk) {
   };
 }
 
+// Returns false when a later-started read already decided the pin, so the
+// caller's answer is out of date.
 function _applyPinRead(key, readSeq, patch) {
-  if ((_pinWrittenSeq.get(key) || 0) > readSeq) return;
+  if ((_pinWrittenSeq.get(key) || 0) > readSeq) return false;
   _pinWrittenSeq.set(key, readSeq);
   // What an earlier read found but could not store goes along, or a later
   // successful write would show the older stored preview again.
@@ -8820,30 +8822,35 @@ function _applyPinRead(key, readSeq, patch) {
     _pinUnsaved.set(key, merged);
   }
   _patchPinnedRow(key);
+  return true;
+}
+
+function _pinShownStale(key) {
+  const p = { ...(_getPinStore()[key] || {}), ...(_pinUnsaved.get(key) || {}) };
+  return Boolean(p.stale);
 }
 
 // One queue for every trigger, so overlapping Home loads and saves cannot
-// multiply the requests: an id is queued at most once, and one already in
-// flight is not asked again unless a write landed after its read started.
+// multiply the requests: an id is queued at most once. An id asked for while
+// its read is in flight gets one more read after it, however many times it
+// was asked: that read started before whatever prompted the ask (a save, a
+// new pin, a Home visit), so its answer can predate it.
 const _PIN_CHECK_CONCURRENCY = 4;
 const _pinCheckPending = new Set();
 const _pinCheckInFlight = new Set();
 const _pinCheckAgain = new Set();
 
-function checkPins(ids, { afterWrite = false } = {}) {
+function checkPins(ids) {
   for (const raw of ids) {
     const key = String(raw);
-    if (_pinCheckInFlight.has(key)) {
-      if (afterWrite) _pinCheckAgain.add(key);
-    } else {
-      _pinCheckPending.add(key);
-    }
+    if (_pinCheckInFlight.has(key)) _pinCheckAgain.add(key);
+    else _pinCheckPending.add(key);
   }
   _drainPinChecks();
 }
 
-function checkAllPinsAfterWrite() {
-  checkPins(Object.keys(_getPinStore()), { afterWrite: true });
+function checkAllPins() {
+  checkPins(Object.keys(_getPinStore()));
 }
 
 function _drainPinChecks() {
@@ -8885,17 +8892,27 @@ async function openPinnedChunk(id) {
   const readSeq = ++_pinReadSeq;
   try {
     const chunk = await api('GET', `/api/chunks/${encodeURIComponent(key)}`);
-    _applyPinRead(key, readSeq, _pinPreviewFromChunk(chunk));
+    const current = _applyPinRead(key, readSeq, _pinPreviewFromChunk(chunk));
     if (seq !== _pinOpenSeq) return;
+    // A read started after this click (e.g. after a save) found the chunk
+    // gone: do not open what that read says no longer exists.
+    if (!current && _pinShownStale(key)) {
+      showToast(t('toast.pinned_chunk_missing'), 'error');
+      return;
+    }
     if (!chunk.source_file) {
       showToast(t('toast.chunk_target_missing'), 'info');
       return;
     }
     _navigateToSource(chunk.source_file, key);
   } catch (err) {
-    if (err && err.status === 404) _applyPinRead(key, readSeq, { stale: true });
+    const missing = Boolean(err && err.status === 404);
+    const current = missing && _applyPinRead(key, readSeq, { stale: true });
     if (seq !== _pinOpenSeq) return;
-    if (err && err.status === 404) {
+    if (missing) {
+      // A later-started read found the chunk readable: this 404 is out of
+      // date, and the row already shows the newer answer.
+      if (!current && !_pinShownStale(key)) return;
       showToast(t('toast.pinned_chunk_missing'), 'error');
       return;
     }
@@ -9008,10 +9025,8 @@ qs('d-pin-btn').addEventListener('click', () => {
       source: qs('d-file').textContent || '',
       snippet: qs('d-editor').value.slice(0, 100),
     });
-    // The result shown can be older than the last save's re-index. A read
-    // already in flight for this id started before the pin existed, and its
-    // answer is ignored, so ask again after it.
-    checkPins([id], { afterWrite: true });
+    // The result shown can be older than the last save's re-index.
+    checkPins([id]);
     showToast(t('toast.pinned'), 'info');
   }
   updatePinBtn(id);
