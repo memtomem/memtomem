@@ -377,6 +377,79 @@ def test_read_settings_reports_real_undecodable_text_as_invalid_json(
         sys.set_int_max_str_digits(saved)
 
 
+_NESTING_MARKER = "[[]]"
+
+
+def _decoders_give_up_on_the_marker(monkeypatch) -> None:
+    """Make both settings readers raise ``RecursionError`` for the marker text only.
+
+    The other compared file must still parse. Injected for the reason
+    :func:`_decoder_raises` gives: real nesting does not raise on every runner."""
+    from types import SimpleNamespace
+
+    from memtomem.context import settings, settings_doctor
+
+    def loads(text: str) -> object:
+        if text == _NESTING_MARKER:
+            raise RecursionError("maximum recursion depth exceeded")
+        return json.loads(text)
+
+    stub = SimpleNamespace(loads=loads, dumps=json.dumps, JSONDecodeError=json.JSONDecodeError)
+    monkeypatch.setattr(settings, "json", stub)
+    monkeypatch.setattr(settings_doctor, "json", stub)
+
+
+@pytest.mark.parametrize("failure", ["recursion", "digits"])
+@pytest.mark.parametrize(
+    ("bad_rel", "tier"),
+    [
+        pytest.param(CANONICAL_SETTINGS_FILE, None, id="canonical"),
+        pytest.param(".claude/settings.json", "project_shared", id="target"),
+    ],
+)
+async def test_get_reports_a_compared_file_the_decoder_gives_up_on(
+    client,
+    project_root: Path,
+    tmp_path: Path,
+    monkeypatch,
+    bad_rel: str,
+    tier: str | None,
+    failure: str,
+) -> None:
+    """The canonical file and the selected target are decoded by the comparison
+    itself: either decoder limit there is the malformed-file ``error``, and the
+    unscanned rows still come with it (#3679)."""
+    for rel in (CANONICAL_SETTINGS_FILE, ".claude/settings.json"):
+        _write(project_root / rel, json.dumps({"hooks": {}}))
+    if failure == "recursion":
+        _write(project_root / bad_rel, _NESTING_MARKER)
+        _decoders_give_up_on_the_marker(monkeypatch)
+    else:
+        _write(project_root / bad_rel, '{"n": ' + "9" * 5_000 + "}")
+
+    # The digit-limit case needs a limit; PYTHONINTMAXSTRDIGITS=0 removes it.
+    saved = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(4300)
+    try:
+        response = await client.get("/api/settings-sync?target_scope=project_shared")
+    finally:
+        sys.set_int_max_str_digits(saved)
+
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["status"] == "error", data
+    assert data["error"] == f"{Path(bad_rel)} is not valid JSON", data
+    assert data["unscanned_settings"] == [
+        {
+            "source": "canonical" if tier is None else "tier",
+            "tier": tier,
+            "path": Path(bad_rel).as_posix(),
+            "reason": "invalid JSON",
+        }
+    ]
+    assert not [s for s in _strings(data) if str(tmp_path) in s], data
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX search permission")
 @pytest.mark.skipif(
     hasattr(os, "geteuid") and os.geteuid() == 0, reason="root ignores search permission"
