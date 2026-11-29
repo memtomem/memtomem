@@ -27,7 +27,7 @@ from memtomem.cli import cli
 def _mock_components():
     storage = SimpleNamespace(
         recall_chunks=AsyncMock(return_value=[]),
-        list_namespaces=AsyncMock(return_value=[("default", 7)]),
+        list_listed_namespaces=AsyncMock(return_value=[("default", 7)]),
     )
     config = SimpleNamespace(
         search=SimpleNamespace(system_namespace_prefixes=()),

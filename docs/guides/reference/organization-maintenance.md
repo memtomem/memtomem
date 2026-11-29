@@ -20,13 +20,19 @@ Namespaces organize memories into scoped groups.
 ```
 mem_ns_set(namespace="work")          # set session default
 mem_ns_get()                          # check current namespace
-mem_ns_list()                         # list all namespaces with counts
+mem_ns_list()                         # namespaces with chunks the Sources tree lists
 → Namespaces (3 total):
 
     default: 200 chunks
     personal: 94 chunks
     work: 150 chunks
 ```
+
+`mem_ns_list` counts chunks the way the Sources tree lists them: chunks of a held
+or pending source are left out, and a namespace with none listed is not shown.
+`mem_ns_rename` and `mem_ns_delete` still find it by its stored chunks, and
+Settings → Namespaces keeps it with a count of 0 (as `mm agent list` does for agent
+namespaces and `shared`).
 
 After `mem_ns_set`, search and add default to that namespace. `mem_index` is
 narrower: it stamps the current namespace on sources the index has never seen,
@@ -92,7 +98,8 @@ Both names must be valid namespaces (`:`-separated segments of
 exactly as written can be renamed even when it is not valid. Some writers never
 checked names (`mm index --namespace`, namespace rules, raw MCP `mem_add`), so
 a store can hold one such as a literal `!system`, which search and recall now
-read as "every non-system namespace". Find it with `mem_ns_list`, then move it:
+read as "every non-system namespace". Find it with `mem_ns_list` (or under Settings →
+Namespaces, which also lists a namespace whose chunks are all held), then move it:
 
 ```
 mem_ns_rename(old="!system", new="legacy-system")
