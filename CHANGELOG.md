@@ -31,6 +31,20 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   the Sources tree resolves it first, so a key that now resolves elsewhere, a case-only
   difference on Windows, or a Unicode-form difference on macOS can count differently there.
 
+- **Namespace counts leave out held and pending sources, and `mem_stats` says it counts
+  stored rows (#3718).** `mem_ns_list` named a namespace whose only source was held, with
+  chunks a search naming it does not return. `mem_ns_list`, `memtomem://namespaces`,
+  `GET /api/namespaces` and its rename and update receipts, the CLI's empty-result hint and
+  `mm agent list` now count chunks under the Sources tree's held/pending rule; `mm shell`
+  stats counts namespaces that way and labels its chunk and source counts as stored.
+  `mem_ns_list`, the resource and the hint leave out a namespace with none listed.
+  `GET /api/namespaces` (the Settings cards) and `mm agent list` keep it at 0, so it can
+  still be managed there; the Settings delete confirmation says that held and pending
+  chunks are deleted too. Rename, delete and the 404 of `GET /api/namespaces/{ns}` still
+  find a namespace by its stored rows. `mem_stats` keeps the stored counts and labels them
+  `Stored chunks` / `Stored sources`, and `mem_activity` ends with a line saying what its
+  columns count.
+
 ## [0.7.15] — 2026-11-29
 
 A patch of fixes and one rename. The project-memory workflow `update` is now `harvest` on every
