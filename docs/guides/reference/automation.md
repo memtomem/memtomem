@@ -322,9 +322,16 @@ record.
 
 `cron_error` is checked each time the schedule is read, the same way the
 dispatcher finds the next slot: from `last_run_at`, or `created_at` before the
-first run. It does not depend on how the last run ended. It has four kinds of
+first run. It does not depend on how the last run ended. It has five kinds of
 value:
 - `null`: the expression can be scheduled.
+- `unreadable id: stored as <type> <bytes>` or `unreadable id: stored as NULL`:
+  the row's `id` is not text that can be read (see below), or is NULL, which
+  the table admits. Either way the listing shows it as `null`, no command can
+  run, enable or delete it, and the dispatcher skips it on every tick.
+  `mm schedule list` prints `<unreadable>` in the id position and marks the
+  row `automatic runs blocked: stored id unreadable`. This kind takes
+  precedence over the others.
 - A croniter parse error, such as `CroniterBadCronError: …` or its subclass
   `CroniterNotAlphaError: …`: croniter cannot read the expression, so the
   dispatcher skips the schedule on every tick and it never runs on its own.
@@ -360,7 +367,7 @@ value:
   passes the hash id croniter requires for it.) A row added that way, or
   added before the check, can still show `cron check failed` in the listing.
 
-To replace a blocked schedule, add the corrected one first, written with ASCII
+To replace a blocked schedule whose `id` can be read, add the corrected one first, written with ASCII
 digits and spaces and for a date that exists, with the same `--job` and the
 `params` that `mm schedule list --json` shows for the old row, passed as JSON
 to `--params`. If `mm schedule add` refuses a key as unsupported, leave it out:
@@ -368,10 +375,46 @@ the job ignores keys it does not define. Then remove the old schedule with
 `mm schedule delete <id>`. The new schedule starts with no run history, and a
 `dedup_scan` walk starts again from the first pool.
 
+To remove a row whose `id` cannot be read or is NULL, add a replacement with
+`mm schedule add` first if the schedule is still wanted, then use a SQLite
+client on the database. Find the row with
+`SELECT typeof(id), hex(id), hex(cron_expr), hex(job_kind) FROM schedules;`
+(nothing is read as text, so bytes that are not text cannot stop it; the
+row's `cron_error` gives the type and bytes to look for) and remove it with
+`DELETE FROM schedules WHERE typeof(id)='<type>' AND hex(id)='<HEX>';`, with
+`<type>` and `<HEX>` copied exactly as that `SELECT` printed them (on a
+database stored in UTF-16, `hex` prints the text's UTF-16 bytes). Do not
+remove it by `rowid`: a schedule added in between can be given a deleted
+row's `rowid`, and the statement would remove that one. The statement
+matches the storage class and the bytes both, so a text id and a BLOB id
+with the same bytes are told apart; two rows that hold the same unreadable
+id in the same class are removed together. For a NULL id the `SELECT`
+prints `null` and an empty `hex`, so `<HEX>` is empty and the statement
+removes every row whose id is NULL, not one of them. None of those rows can
+run or be addressed, but each loses its `params` and run history: before
+the `DELETE`, add a replacement with `mm schedule add` for each one still
+wanted, using the `params` that `mm schedule list --json` shows for it. Run
+the `SELECT` again to confirm.
+
 A stored value that cannot be read affects its own schedule only; the others
-keep running and listing. That holds for text that is valid UTF-8, which is
-what every memtomem writer stores; bytes that are not, written to the database
-by other means, still fail the whole listing. `state` and `last_run_result`
+keep running and listing. That includes bytes that are not text in the
+database's encoding, which no memtomem writer stores but other means can
+write, and a BLOB in a column that holds text. In `cron_expr`, `job_kind`,
+`created_at`, `last_run_at`, `last_run_status` and `last_run_error`, such a
+value is shown as the Python form of its bytes, such as `b'\x80'`, and never
+counts as readable: a `cron_expr` or `last_run_at` shown that way blocks
+automatic runs, and so does a `created_at` while it is the base the next slot
+is counted from (before the first run; `cron_error` says which), a `job_kind`
+shown that way makes each run record `error`, and a `last_run_at` shown that
+way has no current `last_run_result`. `mm schedule run-now <id>` replaces an
+unreadable `last_run_at`. An unreadable `id` is shown as `null` (see
+`cron_error` above). `enabled` is read as before: a stored value lists as on unless it
+is `0` or empty, and the dispatcher picks up only a row whose value equals `1`. In
+`params_json`, `job_state` and `last_run_result`, an unreadable value is
+handled like any other value that is not JSON (below): `params` become `null`
+with a `params_error`, and `state` and `last_run_result` read as `null`. A
+BLOB of UTF-8 JSON there is still read, with or without a byte order mark;
+one in another encoding is not. `state` and `last_run_result`
 that are not a JSON object, or that nest deeper than 100 levels, read as
 `null` with a warning in the server log. `params` read that way become `null` and
 `params_error` gives the reason. They are never replaced by the job's
