@@ -1971,9 +1971,10 @@ def _inline_extra_installed(state: dict, module: str) -> bool | None:
 def _workspace_needs_sync(state: dict) -> bool:
     """True iff source/project install detected and uv names an environment
     that has no interpreter yet — a fresh clone / fresh worktree. The summary
-    shows a single ``.venv not found`` sync line in this case instead of a
-    noisy missing-extras warning that would have probed the wrong interpreter.
-    False when uv could not name the environment: nothing says it is absent."""
+    shows a ``.venv not found`` sync line in this case (after the extras the
+    config needs, for a project) instead of a missing-extras warning that would
+    have probed the wrong interpreter. False when uv could not name the
+    environment: nothing says it is absent."""
     profile = state["_profile"]
     if profile.cwd_install_type == "pypi" or profile.workspace_env_error is not None:
         return False
@@ -2565,7 +2566,8 @@ def _extras_needed(state: dict) -> list[str]:
 # missing client never blocks a valid config (see ``_extras_needed``).
 # Update this set alongside new provider/tokenizer entries in
 # ``_extras_needed`` if they gain a runtime fallback that silently
-# flips the user-visible config.
+# flips the user-visible config. The summary of a project with no ``.venv``
+# reads it too, for the extras the config requires.
 _REQUIRED_EXTRAS_FOR_NON_INTERACTIVE: frozenset[str] = frozenset({"onnx", "korean"})
 
 
@@ -3057,7 +3059,8 @@ def _write_config_and_summary(
     #
     # Source/project install + workspace .venv absent (fresh worktree) →
     # the missing-extras probe has no authoritative interpreter to query;
-    # show a single ``.venv not found`` sync line instead. Otherwise probe the
+    # show a ``.venv not found`` sync line instead, which a project precedes
+    # with the extras its config needs (#3511). Otherwise probe the
     # workspace venv (if present) or in-process and emit the regular
     # warning. Issue #360 Phase 1.
     #
@@ -3086,6 +3089,19 @@ def _write_config_and_summary(
         else:
             shown = scrub_text(str(profile.cwd_install_dir))
             sync_line = f"Project .venv not found — {_PROJECT_SYNC} in {shown} first."
+            # A sync installs only what the requirement names (#3511). Nothing is
+            # probed here and the requirement may already be `memtomem[all]`, so
+            # the edit is conditional.
+            needed = [x for x in _extras_needed(state) if x in _REQUIRED_EXTRAS_FOR_NON_INTERACTIVE]
+            if needed:
+                names = ", ".join(f'"{name}"' for name in needed)
+                pyproject = scrub_text(str(profile.cwd_install_dir / "pyproject.toml"))
+                click.secho(
+                    f"  This config needs memtomem extras: {names}. Before syncing, add to the "
+                    f"memtomem requirement in {pyproject} any it does not already include "
+                    '("all" covers them).',
+                    fg="yellow",
+                )
         click.secho(f"  {sync_line}", fg="yellow")
     else:
         missing, unchecked = _check_extras(state)
