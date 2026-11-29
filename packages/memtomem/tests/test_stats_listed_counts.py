@@ -9,6 +9,7 @@ count beside it for the Reset panel. These run against a real ``SqliteBackend``.
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from pathlib import Path
 from uuid import uuid4
 
@@ -177,3 +178,104 @@ async def test_api_stats_totals_only_is_the_header_request(store):
     assert data["stored_chunks"] == _STORED_CHUNKS
     assert data["chunk_size_distribution"] == []
     assert data["home_sources"] == []
+
+
+# ---- the ``project_local`` tier (#3719) -------------------------------------
+
+
+@pytest.fixture
+async def tiered(bm25_only_components, tmp_path_factory, monkeypatch):
+    """Sources in each residency tier, with ``proj``'s two tiers registered.
+
+    Listed: ``visible.md`` (user), ``c.md`` (``project_shared``) and ``b.md``,
+    which sits in a ``memories.local`` directory that is not registered, so
+    ``classify_scope`` calls it ``user``. Hidden: ``a.md`` (registered
+    ``project_local``, two chunks) and ``d.md`` (``project_local`` and held).
+    """
+    comp, mem_dir = bm25_only_components
+    isolate_config_paths(monkeypatch, tmp_path_factory.mktemp("config-home"))
+    base = mem_dir.resolve().parent
+    local = base / "proj" / ".memtomem" / "memories.local"
+    shared = base / "proj" / ".memtomem" / "memories"
+    stray = base / "other" / ".memtomem" / "memories.local"
+    for d in (local, shared, stray):
+        d.mkdir(parents=True)
+    comp.config.indexing.project_memory_dirs = [local, shared]
+    await comp.storage.upsert_chunks(
+        [
+            _chunk(mem_dir.resolve() / "visible.md", "0-32"),
+            _chunk(local / "a.md", "0-32"),
+            _chunk(local / "a.md", "32-64"),
+            _chunk(stray / "b.md", "0-32"),
+            _chunk(shared / "c.md", "64-128"),
+            _chunk(local / "d.md", "0-32"),
+        ]
+    )
+    assert await comp.storage.hold_source(local / "d.md", "test_hold")
+    return comp
+
+
+_TIERED_LISTED = {"0-32": 2, "64-128": 1}
+
+
+@pytest.mark.parametrize(
+    "params",
+    [{}, {"summary_only": "true"}, {"totals_only": "true"}],
+    ids=["full", "summary_only", "totals_only"],
+)
+async def test_api_stats_leaves_registered_project_local_sources_out(tiered, params):
+    data = await _stats(tiered, **params)
+
+    assert (data["total_chunks"], data["total_sources"]) == (3, 3)
+    assert data["stored_chunks"] == 6
+    if "totals_only" not in params:
+        assert _histogram(data["chunk_size_distribution"]) == _TIERED_LISTED
+
+
+async def test_api_stats_totals_match_the_home_list(tiered):
+    """The header counts the sources the Home list (and the Sources tree) shows."""
+    data = await _stats(tiered)
+
+    assert data["total_sources"] == len(data["home_sources"]) == 3
+    assert {Path(s["path"]).name for s in data["home_sources"]} == {"visible.md", "b.md", "c.md"}
+
+
+class _RecordingStorage:
+    """The route's storage, recording every attribute the route reads off it."""
+
+    def __init__(self, storage) -> None:
+        self._storage = storage
+        self.reads: list[str] = []
+
+    def __getattr__(self, name: str):
+        self.reads.append(name)
+        return getattr(self._storage, name)
+
+
+async def test_totals_only_reads_the_counts_in_one_statement(tiered, monkeypatch):
+    """The header's request calls one storage method, which runs one statement."""
+    storage = tiered.storage
+    statements: list[str] = []
+    lease = storage._lease_txn_read_db
+
+    @asynccontextmanager
+    async def _traced():
+        async with lease() as db:
+            db.set_trace_callback(statements.append)
+            try:
+                yield db
+            finally:
+                db.set_trace_callback(None)
+
+    monkeypatch.setattr(storage, "_lease_txn_read_db", _traced)
+    recording = _RecordingStorage(storage)
+    app = _web_app(tiered)
+    app.state.storage = recording
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as client:
+        resp = await client.get("/api/stats", params={"totals_only": "true"})
+
+    assert resp.status_code == 200, resp.text
+    assert (resp.json()["total_chunks"], resp.json()["total_sources"]) == (3, 3)
+    assert recording.reads == ["get_listed_stats"]
+    # The trace starts once the lease is held, after its own checks.
+    assert len(statements) == 1, statements

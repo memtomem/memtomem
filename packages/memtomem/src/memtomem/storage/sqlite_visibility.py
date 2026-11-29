@@ -23,6 +23,9 @@ that widening, not from ``scope_context_sql``'s fragment.
 
 from __future__ import annotations
 
+import json
+import os
+from collections.abc import Collection
 from pathlib import Path
 from typing import Sequence
 
@@ -35,7 +38,7 @@ from memtomem.models import (
 from memtomem.storage.base import StorageBackend
 from memtomem.storage.source_holds import REDACTION_BLOCKED_HOLD
 
-from .sqlite_helpers import escape_like
+from .sqlite_helpers import escape_like, fold_path_form
 from .sqlite_scope import _scopes_glob_clause, _scopes_in_clause
 
 
@@ -121,6 +124,54 @@ def visible_path_sql(path: str) -> str:
 
 
 VISIBLE_SOURCE_PATH = visible_path_sql("chunks.source_file")
+
+
+_LOCAL_MARKER = "/.memtomem/memories.local"
+
+
+# SQL twin of ``classify_scope(path, resolved_roots=roots)[0] == "project_local"``
+# for a stored key, so a count can apply the Sources tree's tier rule in the
+# statement that aggregates (#3719). ``SourceVisibility.check`` stays the
+# authority for what is *listed*; ``test_project_local_path_sql`` runs both
+# over one matrix. ``path`` is a fixed SQL expression from this package.
+#
+# The pattern half mirrors ``_PROJECT_SCOPE_PATTERNS``' first entry after
+# ``classify_scope``'s ``\`` → ``/`` and ``rstrip("/")``: the leftmost marker
+# followed by ``/`` or the end (``instr`` over the string with ``/`` appended),
+# else ``re``'s ``$`` before a final newline; a match at index 0 does not count.
+# The registration half binds the roots as one JSON array (the registry has no
+# size cap) and compares the stored key itself, case-sensitively, where
+# ``classify_scope`` resolves it first. Parity assumes canonical stored keys
+# (``norm_path`` writes them). The two differ for a key that now resolves
+# elsewhere, for a non-canonical key (``//``: ``Path`` collapses it, the text
+# keeps it), on Windows for a case-only difference, and on macOS where the key
+# and the roots are Unicode-folded here but not there.
+def project_local_path_sql(path: str, roots: Collection[Path]) -> tuple[str, list]:
+    if not roots:
+        return "0", []
+    norm = f"rtrim(replace({path}, '\\', '/'), '/')"
+    slash = f"instr({norm} || '/', '{_LOCAL_MARKER}/')"
+    newline = (
+        f"CASE WHEN substr({norm}, -{len(_LOCAL_MARKER) + 1}) = '{_LOCAL_MARKER}' || char(10) "
+        f"THEN length({norm}) - {len(_LOCAL_MARKER)} ELSE 0 END"
+    )
+    prefixes = []
+    for root in roots:
+        key = fold_path_form(str(root))
+        prefixes.append(key if key.endswith(os.sep) else key + os.sep)
+    # ``key || sep`` starts with ``root || sep`` both when the key is the root
+    # and when it lies under it.
+    # ``CASE`` rather than ``AND``, because SQLite does not promise an
+    # evaluation order: a key without ``memories.local`` anywhere (no
+    # separator in it, so either spelling) costs one ``instr``, and only a key
+    # holding the full marker reaches the registration scan over the roots.
+    fragment = (
+        f"(CASE WHEN instr({path}, 'memories.local') = 0 THEN 0 "  # nosec B608
+        f"WHEN (CASE WHEN {slash} > 0 THEN {slash} ELSE {newline} END) > 1 "
+        f"THEN EXISTS (SELECT 1 FROM json_each(?) r "
+        f"WHERE substr({path} || ?, 1, length(r.value)) = r.value) ELSE 0 END)"
+    )
+    return fragment, [json.dumps(sorted(prefixes)), os.sep]
 
 
 async def hidden_source_paths(storage: StorageBackend) -> set[Path]:
