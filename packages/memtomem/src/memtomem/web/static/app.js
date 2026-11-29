@@ -2679,8 +2679,9 @@ async function loadDashboard() {
 
     // A. Stats cards
     qs('home-chunks').textContent = Number(stats.total_chunks || 0).toLocaleString();
-    // The tile counts the list it sits above. ``total_sources`` still counts
-    // ``project_local`` sources the list leaves out, so an empty list is 0.
+    // The tile counts the list it sits above, so an empty list is 0.
+    // ``total_sources`` applies the same rules in SQL (#3719); the list stays
+    // the authority where the two can differ.
     const sourceCount = Array.isArray(stats.home_sources)
       ? stats.home_sources.length
       : Number(stats.total_sources || 0);
