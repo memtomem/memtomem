@@ -957,6 +957,23 @@ _HANDOFF_SAVE_CONDITION = re.compile(
     r"\d\. When `(?:memtomem_)?mem_add` confirms the write, report the exact `handoff_id`"
 )
 
+# harvest's write step (#3444): the chunk count is read only from a confirmed write, and a
+# refusal or error is reported as itself. No literal prefix is named, for the reasons the
+# handoff sentence gives; "what reached the file" covers the error that says the entry was
+# appended but not indexed, so the report never claims it was not written. The tool name
+# in the condition is matched, not quoted, because OpenCode names it `memtomem_mem_add`.
+_HARVEST_SAVE_REPORT = (
+    "When the result is a refusal or an error instead, report it unchanged for that item and "
+    "add no file or chunk count of your own: the result says what reached the file, if "
+    "anything, and an entry can be appended to a file without being indexed.",
+    "That item is a failed write, and so is one whose call was denied or interrupted, so that "
+    "no result came back.",
+)
+_HARVEST_SAVE_CONDITION = re.compile(
+    r"When `(?:memtomem_)?mem_add` confirms the write, read the item's chunk count from the "
+    r"result's `- Entry chunks:` line"
+)
+
 
 def test_handoff_workflow_pins_sequential_project_local_contract() -> None:
     contract = _contract()
@@ -1214,23 +1231,44 @@ def test_handoff_workflow_pins_sequential_project_local_contract() -> None:
     assert not (kimi_root / "agents").exists()
 
 
-def _handoff_deliveries() -> dict[str, str]:
-    """Every shipped `handoff` text, by delivery: five SKILL.md files and OpenCode's command."""
+def _workflow_deliveries(workflow_id: str) -> dict[str, str]:
+    """Every shipped text of one workflow, by delivery: five SKILL.md files and OpenCode's
+    command."""
     rendered = _renderer().expected_files()  # type: ignore[attr-defined]
     by_path = {path.relative_to(_ROOT).as_posix(): text for path, text in rendered.items()}
-    # By the skill directory's exact name: a checkout path can contain "handoff" too.
+    # By the skill directory's exact name: a checkout path can contain the id too.
+    names = {workflow_id, f"memtomem-{workflow_id}"}
     deliveries = {
         path: text
         for path, text in by_path.items()
-        if path.endswith("/SKILL.md") and path.split("/")[-2] in {"handoff", "memtomem-handoff"}
+        if path.endswith("/SKILL.md") and path.split("/")[-2] in names
     }
     # The two hosts that ship the bound render.
     for package in ("packages/memtomem-antigravity-plugin/", "packages/memtomem-cursor-plugin/"):
         assert any(path.startswith(package) for path in deliveries), package
     commands = _opencode_commands(by_path["packages/opencode-memtomem/src/generated.ts"])
-    deliveries["opencode memtomem-handoff command"] = commands["memtomem-handoff"]["template"]
+    command = f"memtomem-{workflow_id}"
+    deliveries[f"opencode {command} command"] = commands[command]["template"]
     assert len(deliveries) == 6, sorted(deliveries)
     return deliveries
+
+
+def _handoff_deliveries() -> dict[str, str]:
+    """Every shipped `handoff` text, by delivery: five SKILL.md files and OpenCode's command."""
+    return _workflow_deliveries("handoff")
+
+
+def test_harvest_reports_a_refused_write_in_every_delivery() -> None:
+    """Every host's `harvest` reports a refused `mem_add` as the refusal (#3444)."""
+    for label, text in _workflow_deliveries("harvest").items():
+        flat = _flat(text)
+        for marker in _HARVEST_SAVE_REPORT:
+            assert marker in flat, (label, marker)
+        condition = _HARVEST_SAVE_CONDITION.search(flat)
+        assert condition is not None, label
+        # The refusal sentence sits after the chunk rule it limits, inside the same step.
+        assert flat.index(_HARVEST_SAVE_REPORT[0]) > condition.start(), label
+        assert flat.index(_HARVEST_SAVE_REPORT[0]) < flat.index("## Record review coverage"), label
 
 
 def test_handoff_save_reports_a_refusal_in_every_delivery() -> None:
@@ -1574,11 +1612,15 @@ def test_harvest_workflow_pins_bounded_window_and_idempotency_contract() -> None
         "If the result's first line starts with `Error:`, stop before writing anything",
         "In `incremental` mode, review only the commits listed there",
         "limited to the unreviewed ones in `incremental` mode",
-        # Recording follows the last write and is skipped after a failed one.
-        "after every `mem_add` call of this run has returned a result, call `mem_update_coverage` "
+        # Recording follows the last write and is skipped after a failed one. The condition
+        # is on the recording call itself: a call that was denied returns no result, so
+        # "after every call returned a result" never arrived and left the case open (#3444).
+        "once every `mem_add` call of this run has ended, and only when each of them confirmed "
+        "its write (a replay of a write counts) or the run made none, call `mem_update_coverage` "
         'with `shas=<read-shas>`, `record=true`, and `run_id="<update-id>"`, even when no item '
         "was saved",
-        "if any `mem_add` call in this run failed, do not record",
+        "if any `mem_add` call in this run was a failed write (step 5: a refusal, an error, or "
+        "no result), do not record",
         "`coverage: not recorded, a write failed`",
         "Report the mode (`incremental`, `full`, `topic`, or `backfill`)",
         "`recorded` and `already_recorded` from the recording call, or why nothing was recorded",
@@ -1701,8 +1743,9 @@ def test_harvest_workflow_pins_bounded_window_and_idempotency_contract() -> None
         "the limit is a practical target for that ceiling, not a guarantee",
         "To fit the limit, shorten only that other prose; never drop or shorten a required "
         "citation or a verbatim string",
-        "When they still do not fit, write the item anyway and report it as over the limit, "
-        "giving its weighted count",
+        # Over the limit is reported for a write that happened, not for one that was refused.
+        "When they still do not fit, write the item anyway; when `mem_add` confirms that write "
+        "(step 5), report it as over the limit, giving its weighted count",
         "An item whose weighted count is 1,000 or less is not over the limit",
         "items written over the length limit (each with its weighted count)",
         # The item's own count is the `- Entry chunks:` value (#3400), reported as printed.
@@ -1710,8 +1753,10 @@ def test_harvest_workflow_pins_bounded_window_and_idempotency_contract() -> None
         # a count of 2 with a note can be the previous section's chunk holding the item's
         # heading plus an intact body. Under the real E5 tokenizer an item of 399 tokens
         # reported 2, its citation alone in the second (test_mem_add_entry_chunks.py).
-        "Read the item's chunk count from the result's `- Entry chunks:` line and from no "
-        "other line: `- Chunks indexed:` counts the whole file, not this item",
+        "When `mem_add` confirms the write, read the item's chunk count from the result's "
+        "`- Entry chunks:` line and from no other line: `- Chunks indexed:` counts the whole "
+        "file, not this item",
+        *_HARVEST_SAVE_REPORT,
         "The value is everything after `- Entry chunks: ` on that line; report it unchanged, "
         "including any note in parentheses",
         "A value that starts with an integer: that is how many chunks the item's lines fall in",
@@ -1725,7 +1770,17 @@ def test_harvest_workflow_pins_bounded_window_and_idempotency_contract() -> None
         "The count is a report, never a reason to write again: do not shorten, edit, or re-add "
         "an item because of it",
         "saved items (with their written files and each item's `Entry chunks` value as read "
-        "from its result)",
+        "from its result), failed writes (each with its result unchanged, or that no result "
+        "came back)",
+        # The lists of written items (over the limit, two or more chunks, host-native match)
+        # hold confirmed writes only; a retry that confirms is a saved item, while its failed
+        # attempt still blocks the coverage record.
+        "Saved items, and every list above of items written, hold only writes `mem_add` "
+        "confirmed; a failed write appears among failed writes",
+        "When a retry of the same call (the same `idempotency_key`) then confirms the write, "
+        "report that result too",
+        "while its failed attempt stays among failed writes and still keeps coverage from being "
+        "recorded",
         "items whose `Entry chunks` value starts with an integer of 2 or more (each with the "
         "value unchanged)",
     )
@@ -2700,6 +2755,31 @@ def test_project_workflows_guide_matches_the_workflow_contract() -> None:
     )
     assert "the saved items with their files and each item's `Entry chunks` value" in flat_guide
     assert "Items whose value is 2 or more are listed separately" in flat_guide
+    # harvest's failed write (#3444): no count, not a saved item, and no coverage record;
+    # the "not reported" fallback is for a confirmed write only.
+    assert (
+        "For a write `mem_add` confirms, when the value starts with `unknown`, or the server "
+        "does not print the line, the report says the count was not reported" in flat_guide
+    )
+    assert (
+        "A write that `mem_add` refuses or answers with an error, and a call that returns no "
+        "result, is a failed write: the report gives that result unchanged, or says no result "
+        "came back, adds no file or chunk count, and does not list it among the saved items "
+        "unless a retry with the same key confirms the write; where the run would record "
+        "coverage, it records nothing." in flat_guide
+    )
+    assert (
+        "an item that still does not fit is written anyway and, once `mem_add` confirms the "
+        "write, reported as over the limit with its weighted count" in flat_guide
+    )
+    # The coverage paragraph states the recording condition the workflow sets, in every mode.
+    assert (
+        "In every mode that records, the record is made only when each `mem_add` call "
+        "confirmed its write, or when the run made none: a refusal, an error, or a call that "
+        "returned no result is a failed write, nothing is recorded, even when a retry of that "
+        "call then succeeds" in flat_guide
+    )
+    assert "again after the last `mem_add` has returned" not in flat_guide
     handoff_guide = " ".join(_CROSS_RUNTIME_HANDOFF_GUIDE.read_text(encoding="utf-8").split())
     assert "written file, and the `Entry chunks` value its `mem_add` result printed" in (
         handoff_guide
