@@ -799,7 +799,7 @@ def test_an_unresolvable_store_refuses_start(denv: DaemonEnv) -> None:
     denv.write_config(storage={"sqlite_path": str(loop / "store.db")})
     proc = denv.spawn("t")
     assert _exit_code(proc) == 2
-    assert "cannot be" in _log(proc)
+    assert "cannot be resolved" in _log(proc)
 
 
 def test_an_invalid_name_refuses_start(denv: DaemonEnv) -> None:

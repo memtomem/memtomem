@@ -640,6 +640,84 @@ class TestServerPidPath:
         )
 
 
+class TestStorePidDigestUnstatable:
+    """A store path that cannot be ``stat``-ed gets no digest on every version (#3421).
+
+    ``Path.resolve`` returns a symlink loop unresolved on Python 3.13 and
+    later instead of raising, so without the ``stat`` such a path was hashed.
+    A store file that does not exist yet still gets its digest.
+    """
+
+    _PIN_PATH = "/memtomem-3421-pin/store.db"
+
+    @staticmethod
+    def _assert_no_digest(path: Path) -> None:
+        assert store_pid_digest(path) is None
+        assert runtime_paths.scoped_server_pid_name(path) is None
+        assert server_pid_path(path).name == "server.pid"
+
+    @pytest.mark.requires_symlinks
+    def test_a_looped_ancestor_has_no_digest(self, tmp_path):
+        loop = tmp_path / "loop"
+        loop.symlink_to(loop, target_is_directory=True)
+
+        self._assert_no_digest(loop / "store.db")
+
+    @pytest.mark.requires_symlinks
+    def test_a_looped_leaf_has_no_digest(self, tmp_path):
+        leaf = tmp_path / "store.db"
+        leaf.symlink_to(leaf)
+
+        self._assert_no_digest(leaf)
+
+    @pytest.mark.skipif(
+        os.name == "nt", reason="Windows reports a file used as a directory as not found"
+    )
+    def test_a_regular_file_used_as_a_directory_has_no_digest(self, tmp_path):
+        parent = tmp_path / "file"
+        parent.write_text("", encoding="utf-8")
+
+        self._assert_no_digest(parent / "store.db")
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX search permission")
+    @pytest.mark.skipif(
+        hasattr(os, "geteuid") and os.geteuid() == 0, reason="root ignores search permission"
+    )
+    def test_an_ancestor_without_search_permission_has_no_digest(self, tmp_path):
+        locked = tmp_path / "locked"
+        locked.mkdir()
+        locked.chmod(0)
+        try:
+            self._assert_no_digest(locked / "store.db")
+        finally:
+            locked.chmod(0o700)
+
+    def test_an_absent_store_keeps_its_digest_once_created(self, tmp_path):
+        db = tmp_path / "store.db"
+        before = store_pid_digest(db)
+        assert before is not None
+
+        db.write_bytes(b"")
+
+        assert store_pid_digest(db) == before
+
+    @pytest.mark.requires_symlinks
+    def test_a_dangling_link_has_its_targets_digest(self, tmp_path):
+        target = tmp_path / "target.db"
+        link = tmp_path / "link.db"
+        link.symlink_to(target)
+        expected = store_pid_digest(target)
+        assert expected is not None
+
+        assert store_pid_digest(link) == expected
+
+    def test_an_absent_store_digest_does_not_move(self):
+        if Path(self._PIN_PATH).resolve() != Path(self._PIN_PATH):
+            pytest.skip(f"{self._PIN_PATH} does not resolve to itself on this host")
+
+        assert store_pid_digest(self._PIN_PATH) == "688be4b167dd92c5"
+
+
 @pytest.mark.skipif(
     os.name != "nt",
     reason="NTFS-specific: tempdir-only resolution, mode-bit gate disabled",

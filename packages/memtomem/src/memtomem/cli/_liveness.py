@@ -56,9 +56,8 @@ from memtomem._runtime_paths import (
     candidate_runtime_dirs,
     legacy_server_pid_path,
     runtime_dir,
+    scoped_server_pid_name,
     scrub_text,
-    server_pid_path,
-    store_pid_digest,
     validate_runtime_dir,
     web_pid_path,
 )
@@ -1026,8 +1025,8 @@ def running_daemons_hint() -> str | None:
 def check_server_liveness(db_path: Path | None = None) -> ServerState:
     """Probe the server pid files at per-store, transitional and legacy locations.
 
-    With *db_path*, only pid files that can gate work on **that store** are
-    probed (#1990): the store-scoped ``server-<digest>.pid`` first (so the
+    With *db_path* whose pid name can be derived, only pid files that can
+    gate work on **that store** are probed (#1990): the store-scoped ``server-<digest>.pid`` first (so the
     reported pid is this store's server), then the transitional bare
     ``server.pid`` (a server started by an older version can't be
     attributed to a store — refuse fail-closed), then the legacy
@@ -1047,9 +1046,9 @@ def check_server_liveness(db_path: Path | None = None) -> ServerState:
 
     First live holder wins; if nothing is held the state is dead.
     """
-    digest = store_pid_digest(db_path) if db_path is not None else None
-    if digest is not None:
-        scoped, scoped_detail = _runtime_pid_candidates(server_pid_path(db_path).name)
+    scoped_name = scoped_server_pid_name(db_path) if db_path is not None else None
+    if scoped_name is not None:
+        scoped, scoped_detail = _runtime_pid_candidates(scoped_name)
         bare, bare_detail = _runtime_pid_candidates("server.pid")
         if scoped is None or bare is None:
             return ServerState(
