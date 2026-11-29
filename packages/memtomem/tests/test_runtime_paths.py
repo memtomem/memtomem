@@ -651,8 +651,25 @@ class TestStorePidDigestUnstatable:
     _PIN_PATH = "/memtomem-3421-pin/store.db"
 
     @staticmethod
-    def _assert_no_digest(path: Path) -> None:
-        assert store_pid_digest(path) is None
+    def _stat_evidence(path: Path) -> str:
+        """What resolve and stat said about *path*, for the failure message."""
+        try:
+            resolved = Path(path).expanduser().resolve()
+        except Exception as exc:
+            return f"resolve raised {exc!r}"
+        try:
+            os.stat(resolved)
+        except OSError as exc:
+            detail = (
+                f"{type(exc).__name__} errno={exc.errno} winerror={getattr(exc, 'winerror', None)}"
+            )
+        else:
+            detail = "stat succeeded"
+        return f"resolved={resolved!r}; {detail}"
+
+    @classmethod
+    def _assert_no_digest(cls, path: Path) -> None:
+        assert store_pid_digest(path) is None, cls._stat_evidence(path)
         assert runtime_paths.scoped_server_pid_name(path) is None
         assert server_pid_path(path).name == "server.pid"
 
