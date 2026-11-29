@@ -5,6 +5,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Changed
+
+- **The Web UI's legacy Memory Dirs panel is removed (#3704).** Since the Sources tab became
+  one tree, nothing mounted `_buildMemoryDirsPanel`: `renderMemoryDirsPanel` built it only
+  when a `#memory-dirs-panel` element existed, and `index.html` has none. Its own copies of
+  the add, remove and reindex actions meant a fix to one of them had to be made, and tested,
+  twice. The builder, the wrapper and the panel's CSS are gone; the Sources tree and its
+  actions are unchanged.
+
 ## [0.7.15] — 2026-11-29
 
 A patch of fixes and one rename. The project-memory workflow `update` is now `harvest` on every
@@ -127,12 +136,6 @@ mode, and a fourth workflow package covers incident records (see Added).
   `claude` 0.5.47, `codex` 0.3.45, `opencode` 0.3.42, `kimi` 0.2.33, `antigravity` 0.2.24,
   `cursor` 0.1.1, `hermes` 0.1.30 (README only). The Git-installed hosts get a new version
   because `main` already served their previous numbers with the old name.
-- **The Web UI's legacy Memory Dirs panel is removed (#3704).** Since the Sources tab became
-  one tree, nothing mounted `_buildMemoryDirsPanel`: `renderMemoryDirsPanel` built it only
-  when a `#memory-dirs-panel` element existed, and `index.html` has none. Its own copies of
-  the add, remove and reindex actions meant a fix to one of them had to be made, and tested,
-  twice. The builder, the wrapper and the panel's CSS are gone; the Sources tree and its
-  actions are unchanged.
 
 ### Fixed
 
