@@ -12,8 +12,15 @@ no automatic indexing.
 
 ## Install
 
-The npm release for this core version is `opencode-memtomem@0.3.42`, bundling
-core `0.7.14`.
+This page pins `opencode-memtomem@0.3.42`, the npm release built for this
+core version (bundling core `0.7.15`). It becomes installable only after the
+release workflow that its versioned `opencode-v*` tag starts has published it, and that
+happens after the version bump merges, so a page read from `main` in between
+can name a version npm does not serve yet. Before copying the configuration
+below, run `npm view opencode-memtomem@0.3.42 version`: it prints the requested
+version once npm serves it and fails while it does not; add the pin only once
+it prints. An earlier published release follows its own release's docs, not
+this page.
 
 Do not use an `opencode plugin add` command; OpenCode loads npm plugins from
 the singular `plugin` array in `opencode.json`:
@@ -34,12 +41,12 @@ launch command — update or remove it to use the plugin's.
 
 Restart OpenCode, then run `/memtomem-status` or `/memtomem-search topic`.
 `uvx` must be available on `PATH`; the plugin starts the exact-pinned
-`memtomem[onnx]==0.7.14` runtime on demand. For development from this repository,
+`memtomem[onnx]==0.7.15` runtime on demand. For development from this repository,
 point the same `plugin` array at `packages/opencode-memtomem/dist/server.js`.
 
 If you only need the MCP tools — without the bundled commands and skills —
 configure the local MCP server directly instead, which pulls the
-`memtomem[all]==0.7.14` runtime from PyPI:
+`memtomem[all]==0.7.15` runtime from PyPI:
 
 ```json
 {
@@ -47,7 +54,7 @@ configure the local MCP server directly instead, which pulls the
   "mcp": {
     "memtomem": {
       "type": "local",
-      "command": ["uvx", "--python", "3.12", "--isolated", "--from", "memtomem[all]==0.7.14", "memtomem-server"],
+      "command": ["uvx", "--python", "3.12", "--isolated", "--from", "memtomem[all]==0.7.15", "memtomem-server"],
       "enabled": true,
       "timeout": 60000,
       "environment": {"MEMTOMEM_TOOL_MODE": "core", "MEMTOMEM_EXTRA_TOOLS": "mem_update_coverage"}
