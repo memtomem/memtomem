@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 
 import pytest
+from playwright.sync_api import expect
 
 from .conftest import install_default_stubs
 
@@ -115,6 +116,10 @@ def test_home_pinned_chunk_404_marks_stale_and_remove_does_not_navigate(
     assert request_count["chunk"] == 1
     with page.expect_response(f"**/api/chunks/{PIN_ID}"):
         opener.click()
+    # The click handles its own 404, not only the Home-load read before it.
+    expect(page.locator("#toast-container .toast-error")).to_contain_text(
+        "Pinned chunk no longer exists"
+    )
     assert page.locator(".home-pinned-stale-badge").text_content() == "Missing chunk"
 
     page.locator("#home-pinned-list .unpin-btn").click()

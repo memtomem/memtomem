@@ -8809,12 +8809,15 @@ function _pinPreviewFromChunk(chunk) {
 function _applyPinRead(key, readSeq, patch) {
   if ((_pinWrittenSeq.get(key) || 0) > readSeq) return;
   _pinWrittenSeq.set(key, readSeq);
+  // What an earlier read found but could not store goes along, or a later
+  // successful write would show the older stored preview again.
+  const merged = { ...(_pinUnsaved.get(key) || {}), ...patch };
   try {
-    _updatePinPreview(key, patch);
+    _updatePinPreview(key, merged);
     _pinUnsaved.delete(key);
   } catch (err) {
     console.warn('[pin] could not store a pin check', err);
-    _pinUnsaved.set(key, { ...(_pinUnsaved.get(key) || {}), ...patch });
+    _pinUnsaved.set(key, merged);
   }
   _patchPinnedRow(key);
 }
@@ -9005,8 +9008,10 @@ qs('d-pin-btn').addEventListener('click', () => {
       source: qs('d-file').textContent || '',
       snippet: qs('d-editor').value.slice(0, 100),
     });
-    // The result shown can be older than the last save's re-index.
-    checkPins([id]);
+    // The result shown can be older than the last save's re-index. A read
+    // already in flight for this id started before the pin existed, and its
+    // answer is ignored, so ask again after it.
+    checkPins([id], { afterWrite: true });
     showToast(t('toast.pinned'), 'info');
   }
   updatePinBtn(id);
