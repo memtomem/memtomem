@@ -1601,7 +1601,7 @@
   "confirm.emb_reset_msg": "경고: 모든 인덱싱된 벡터가 삭제됩니다. 새 설정: {provider}/{model} (dim {dimension}). 이후 재인덱싱이 필요합니다.",
   "confirm.emb_reset_btn": "초기화",
   "confirm.ns_delete_title": "네임스페이스 삭제",
-  "confirm.ns_delete_msg": "네임스페이스 '{name}'의 모든 청크를 삭제하시겠습니까? 이 작업은 취소할 수 없습니다.",
+  "confirm.ns_delete_msg": "네임스페이스 '{name}'의 모든 청크를 삭제하시겠습니까? 목록 개수에서 빠진 보류·대기 중인 소스의 청크도 함께 삭제됩니다. 이 작업은 취소할 수 없습니다.",
   "confirm.chunk_delete_title": "청크 삭제",
   "confirm.chunk_delete_msg": "\"{source}\" 파일의 {lines}가 영구적으로 제거되고 인덱스에서도 삭제됩니다. 이 작업은 취소할 수 없습니다.",
   "confirm.chunk_delete_simple_msg": "이 청크(라인 {start}\u2013{end})를 삭제하시겠습니까?",
