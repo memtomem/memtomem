@@ -673,6 +673,11 @@ class TestStorePidDigestUnstatable:
         assert runtime_paths.scoped_server_pid_name(path) is None
         assert server_pid_path(path).name == "server.pid"
 
+    @pytest.mark.skipif(
+        os.name == "nt",
+        reason="Windows stats a path under a looped directory link as not found "
+        "(FileNotFoundError, winerror 2), the same answer as an absent store",
+    )
     @pytest.mark.requires_symlinks
     def test_a_looped_ancestor_has_no_digest(self, tmp_path):
         loop = tmp_path / "loop"

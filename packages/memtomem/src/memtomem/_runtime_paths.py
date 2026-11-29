@@ -627,8 +627,9 @@ def store_pid_digest(db_path: Path | str) -> str | None:
     ``file:`` URIs), when resolving raises, and when ``stat``-ing the
     resolved path raises anything but ``FileNotFoundError``: a symlink loop
     still present after resolution, an ancestor without search permission,
-    and on POSIX a component too long or a regular file used as a directory
-    (Windows reports those two as ``FileNotFoundError``). The ``stat`` goes
+    and on POSIX a component too long or a regular file used as a directory.
+    Windows reports those two, and a path under a looped directory link, as
+    ``FileNotFoundError``, so they keep a digest there. The ``stat`` goes
     through :func:`memtomem._store_identity.resolve_store_path` because
     ``Path.resolve`` returns a loop unresolved on Python 3.13 and later. A
     store file that does not exist yet is not a failure. Callers
