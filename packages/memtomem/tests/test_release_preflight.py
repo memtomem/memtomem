@@ -1833,8 +1833,14 @@ def test_opencode_checks_its_actual_core_pin_once(tmp_path):
     assert calls == [("https://pypi.org/pypi/memtomem/0.3.6/json", 10)]
 
 
-@pytest.mark.parametrize("status,reason", [(404, "absent"), (503, "could not confirm")])
-def test_opencode_missing_or_unavailable_pypi_fails_with_recovery(tmp_path, status, reason):
+@pytest.mark.parametrize(
+    "status,reason,attempts,waited",
+    [(404, "absent", 1, 0), (503, "could not confirm", 3, 6)],
+)
+def test_opencode_missing_or_unavailable_pypi_fails_with_recovery(
+    tmp_path, status, reason, attempts, waited
+):
+    clock = _Clock()
     calls = []
 
     def fetch(*args):
@@ -1842,10 +1848,178 @@ def test_opencode_missing_or_unavailable_pypi_fails_with_recovery(tmp_path, stat
         return status, None
 
     with pytest.raises(rp.ReleaseCheckError) as error:
-        rp.validate_opencode_pypi(_opencode_repo(tmp_path), fetch_json=fetch)
+        rp.validate_opencode_pypi(_opencode_repo(tmp_path), fetch_json=fetch, sleep=clock.sleep)
     message = str(error.value)
     assert all(text in message for text in ["memtomem==0.3.6", reason, "approve", "rerun"])
+    assert len(calls) == attempts
+    assert clock.now == waited
+
+
+def _pending():
+    return rp._ProbePending("could not confirm https://pypi.org/example: offline")
+
+
+@pytest.mark.parametrize(
+    "first",
+    [
+        pytest.param(lambda: (429, None), id="429"),
+        pytest.param(lambda: (500, None), id="500"),
+        pytest.param(lambda: (503, None), id="503"),
+        pytest.param(_pending, id="transport"),
+    ],
+)
+def test_opencode_retries_a_transient_failure_then_passes(tmp_path, capsys, first):
+    clock = _Clock()
+    replies = iter([first(), (200, _pypi_metadata())])
+    calls = []
+
+    def fetch(*args):
+        calls.append(args)
+        reply = next(replies)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    assert (
+        rp.validate_opencode_pypi(_opencode_repo(tmp_path), fetch_json=fetch, sleep=clock.sleep)
+        == "0.3.6"
+    )
+    assert len(calls) == 2
+    assert clock.now == 2
+    assert "attempt 1 of 3" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "replies,last",
+    [
+        pytest.param(
+            [rp._ProbePending(f"could not confirm: failure {n}") for n in (1, 2, 3)],
+            "failure 3",
+            id="transport",
+        ),
+        pytest.param([(503, None), (500, None), (502, None)], "HTTP 502", id="status"),
+    ],
+)
+def test_opencode_persistent_failure_refuses_with_the_last_attempt(tmp_path, replies, last):
+    clock = _Clock()
+    pending = iter(replies)
+    calls = []
+
+    def fetch(*args):
+        calls.append(clock.now)
+        reply = next(pending)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    with pytest.raises(rp.ReleaseCheckError) as error:
+        rp.validate_opencode_pypi(_opencode_repo(tmp_path), fetch_json=fetch, sleep=clock.sleep)
+    message = str(error.value)
+    assert all(text in message for text in ["could not confirm", last, "approve", "rerun"])
+    assert calls == [0, 2, 6]
+    assert clock.now == 6
+
+
+def test_opencode_does_not_retry_invalid_json(tmp_path):
+    clock = _Clock()
+    calls = []
+
+    def fetch(url, timeout):
+        calls.append(url)
+        raise rp.ReleaseCheckError(f"invalid JSON from {url}: Expecting value")
+
+    with pytest.raises(rp.ReleaseCheckError, match="invalid JSON"):
+        rp.validate_opencode_pypi(_opencode_repo(tmp_path), fetch_json=fetch, sleep=clock.sleep)
     assert len(calls) == 1
+    assert clock.now == 0
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        pytest.param((404, None), id="absent"),
+        pytest.param((403, None), id="forbidden"),
+        pytest.param((200, {"info": "not an object"}), id="bad-metadata"),
+    ],
+)
+def test_opencode_does_not_retry_a_permanent_answer(tmp_path, reply):
+    clock = _Clock()
+    calls = []
+
+    def fetch(*args):
+        calls.append(args)
+        return reply
+
+    with pytest.raises(rp.ReleaseCheckError):
+        rp.validate_opencode_pypi(_opencode_repo(tmp_path), fetch_json=fetch, sleep=clock.sleep)
+    assert len(calls) == 1
+    assert clock.now == 0
+
+
+def test_opencode_retry_sees_real_transport_classification(tmp_path, monkeypatch):
+    clock = _Clock()
+    calls = []
+
+    def open_request(request, timeout):
+        calls.append(request.full_url)
+        if len(calls) == 1:
+            raise urllib.error.URLError("offline")
+        return _JSONResponse(json.dumps(_pypi_metadata()).encode())
+
+    monkeypatch.setattr(rp.urllib.request, "urlopen", open_request)
+    assert rp.validate_opencode_pypi(_opencode_repo(tmp_path), sleep=clock.sleep) == "0.3.6"
+    assert calls == ["https://pypi.org/pypi/memtomem/0.3.6/json"] * 2
+    assert clock.now == 2
+
+
+@pytest.mark.parametrize(
+    "lookup",
+    [
+        pytest.param(lambda: (429, None), id="429"),
+        pytest.param(lambda: (503, None), id="503"),
+        pytest.param(_pending, id="transport"),
+    ],
+)
+def test_registry_lookup_is_never_retried(tmp_path, lookup):
+    # The lookup passes on 404, so a retry could discard a response and pass on a later 404.
+    clock = _Clock()
+    calls = []
+
+    def fetch(url, timeout):
+        calls.append(url)
+        if url.startswith("https://pypi.org/"):
+            return 200, _pypi_metadata()
+        if len(calls) == 2:
+            reply = lookup()
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+        return 404, None
+
+    with pytest.raises(rp.ReleaseCheckError, match="cannot confirm registry|could not confirm"):
+        rp.validate_registry_publish(
+            "v0.3.6",
+            _repo(tmp_path),
+            fetch_json=fetch,
+            monotonic=clock.monotonic,
+            sleep=clock.sleep,
+        )
+    assert len(calls) == 2
+    assert clock.now == 0
+
+
+def test_registry_unused_version_names_the_route_read_as_absence(tmp_path, capsys):
+    replies = iter([(200, _pypi_metadata()), (404, None)])
+    assert (
+        rp.validate_registry_publish("v0.3.6", _repo(tmp_path), fetch_json=lambda *_: next(replies))
+        == "0.3.6"
+    )
+    output = capsys.readouterr()
+    assert (
+        "HTTP 404 for requested URL https://registry.modelcontextprotocol.io/v0.1/servers/"
+        "io.github.memtomem%2Fmemtomem/versions/0.3.6?include_deleted=true" in output.err
+    )
+    assert not output.out
 
 
 @pytest.mark.parametrize("change", ["version", "requirement", "duplicate", "missing", "contract"])
@@ -2025,6 +2199,8 @@ def test_readiness_cli_reports_http_failure_without_traceback(
         return _TruncatedResponse()
 
     monkeypatch.setattr(rp.urllib.request, "urlopen", open_request)
+    # The OpenCode probe retries a truncated body; keep the test from waiting.
+    monkeypatch.setattr(rp, "_TRANSIENT_DELAY_SECONDS", 0)
     args = [command, "--repo-root", str(_opencode_repo(tmp_path))]
     if command == "registry":
         args += ["--tag", "v0.3.6"]

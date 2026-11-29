@@ -2290,7 +2290,7 @@ from pathlib import Path
 with Path(os.environ["FAKE_MM_LOG"]).open("a", encoding="utf-8") as handle:
     handle.write(json.dumps(sys.argv[1:]) + "\\n")
 if sys.argv[1:] == ["--version"]:
-    print(os.environ.get("FAKE_MM_VERSION", "mm, version 0.7.14"))
+    print(os.environ.get("FAKE_MM_VERSION", "mm, version 0.7.15"))
 elif sys.argv[1:2] == ["search"]:
     if os.environ.get("FAKE_MM_SEARCH_FAIL"):
         print(sys.argv[2], file=sys.stderr)
@@ -2407,7 +2407,7 @@ def test_automation_reports_incompatible_dependency(fake_mm: tuple[dict[str, str
     result = _dispatch("SessionStart", {"hook_event_name": "SessionStart"}, env)
     assert result.returncode == 0
     output = json.loads(result.stdout)
-    assert "requires mm 0.7.14" in output["hookSpecificOutput"]["additionalContext"]
+    assert "requires mm 0.7.15" in output["hookSpecificOutput"]["additionalContext"]
     _dispatch(
         "UserPromptSubmit",
         {"hook_event_name": "UserPromptSubmit", "prompt": "A sufficiently long prompt"},
@@ -2758,10 +2758,27 @@ def test_project_workflows_guide_matches_the_workflow_contract() -> None:
     core = re.escape(contract["core"]["version"])
     assert re.search(rf"memtomem\s+`{core}`", guide)
     token_end = r"(?=[\s,;·]|\.(?!\S)|$)"
+    pin_patterns = [rf"memtomem\s+`{core}`"]
     for plugin in ("claude", "codex", "opencode", "kimi", "antigravity", "cursor"):
         version = contract["plugins"][f"{plugin}_version"]
         pattern = rf"`{plugin}`\s+{re.escape(version)}{token_end}"
         assert re.search(pattern, guide), (plugin, version)
+        pin_patterns.append(pattern)
+    # #3736: those are the versions this checkout pins, and the tag-published channels lag
+    # behind them, so the paragraph that lists them all says both rather than "shipped".
+    version_paragraphs = [
+        " ".join(paragraph.split())
+        for paragraph in re.split(r"\n\s*\n", guide)
+        if all(re.search(pattern, paragraph) for pattern in pin_patterns)
+    ]
+    assert len(version_paragraphs) == 1, version_paragraphs
+    assert "as this checkout's contract pins them" in version_paragraphs[0]
+    assert (
+        "A version listed here can be ahead of what npm (the OpenCode plugin) and the Claude "
+        "plugin directory serve: each of those gets a version only once that plugin's own "
+        "tagged release has published it, which happens after the version bump merges."
+    ) in version_paragraphs[0]
+    assert "as shipped with memtomem" not in flat_guide
 
     # README "Works with": the packages marked with the loop are the shipped hosts, no more.
     readme_labels = {
