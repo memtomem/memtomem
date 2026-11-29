@@ -1,15 +1,13 @@
-/* #2538: the memory-dir remove dialog, driven through both remove buttons.
+/* #2538: the memory-dir remove dialog, driven through the Sources tree's
+ * remove button.
  *
- * Both handlers build the dialog with ``memoryDirRemoveConfirmFresh``, which
- * refetches ``GET /api/memory-dirs/status`` and passes the fresh row to
- * ``memoryDirRemoveConfirmOptions`` (#2536, #2561):
+ * In the Sources tree (``app.js: _renderMemoryDirGroup``),
+ * ``.source-group-remove`` calls the top-level ``mdRemove``, which builds the
+ * dialog with ``memoryDirRemoveConfirmFresh``: it refetches
+ * ``GET /api/memory-dirs/status`` and passes the fresh row to
+ * ``memoryDirRemoveConfirmOptions`` (#2536, #2561).
  *
- *   - the Sources tree (``app.js: _renderMemoryDirGroup``): ``.source-group-remove``
- *     calls the top-level ``mdRemove``;
- *   - the legacy Memory Dirs panel (``_buildMemoryDirsPanel``):
- *     ``.memory-dirs-remove-btn`` calls its closure ``handleRemove``.
- *
- * Each entry point starts with a stale cached row (7 chunks, 7 deletable) and
+ * The entry point starts with a stale cached row (7 chunks, 7 deletable) and
  * the click's refetch serves the case's fresh row, so a handler that built its
  * options from the cache, or inline from ``chunk_count`` as before #2536, shows
  * a different dialog. The ``showConfirm`` stub resolves only when the test says
@@ -95,26 +93,6 @@ const ENTRY_POINTS = [
       window.document.body.appendChild(group);
       const btn = group.querySelector('.source-group-remove');
       expect(btn, 'remove button rendered for a user-tier root').not.toBeNull();
-      expect(btn.disabled).toBe(false);
-      return btn;
-    },
-  },
-  {
-    name: 'legacy panel (.memory-dirs-remove-btn → handleRemove)',
-    async mount(env) {
-      const { window } = env;
-      const panel = window._buildMemoryDirsPanel([DIR, OTHER_DIR]);
-      window.document.body.appendChild(panel);
-      const rowFor = () => [...panel.querySelectorAll('.memory-dirs-item')]
-        .find((li) => li.textContent.includes(DIR));
-      // The panel's own status fetch fills its private cache; its row then
-      // shows the cached 7 chunks.
-      await waitFor(() => {
-        const li = rowFor();
-        const meta = li && li.querySelector('.memory-dirs-item-meta');
-        return meta && /\b7\b/.test(meta.textContent);
-      }, 'the panel row to show the cached chunk count');
-      const btn = rowFor().querySelector('.memory-dirs-remove-btn');
       expect(btn.disabled).toBe(false);
       return btn;
     },

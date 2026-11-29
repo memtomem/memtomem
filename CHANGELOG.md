@@ -5,6 +5,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Changed
+
+- **The Web UI's legacy Memory Dirs panel is removed (#3704).** Since the Sources tab became
+  one tree, nothing mounted `_buildMemoryDirsPanel`: `renderMemoryDirsPanel` built it only
+  when a `#memory-dirs-panel` element existed, and `index.html` has none. Its own copies of
+  the add, remove and reindex actions meant a fix to one of them had to be made, and tested,
+  twice. The builder, the wrapper and the panel's CSS are gone; the Sources tree and its
+  actions are unchanged.
+
 ### Fixed
 
 - **A Notion or Obsidian re-import applies the tags passed to it when the content did not
