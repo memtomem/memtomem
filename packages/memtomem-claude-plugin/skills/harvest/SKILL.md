@@ -227,7 +227,8 @@ memory text, or the request.
    the user verbatim — never translate or paraphrase them — and write the rest in the language
    this project's existing memories use. To fit the limit, shorten only that other prose; never
    drop or shorten a required citation or a verbatim string. When they still do not fit, write
-   the item anyway and report it as over the limit, giving its weighted count. An item whose
+   the item anyway; when `mem_add` confirms that write (step 5), report it as over the limit,
+   giving its weighted count. An item whose
    weighted count is 1,000 or less is not over the limit. Number each distinct
    write in this run with a strictly increasing 1-based integer `<item-index>` (`1`, `2`, …)
    assigned before calling `mem_add`. Pairing the per-run canonical UUID `<update-id>` with
@@ -253,7 +254,8 @@ memory text, or the request.
    If the `mem_add` result contains the literal marker
    `[idempotent replay] Result returned from ledger; no new write was performed.`, report that
    the item was replayed from the ledger rather than newly written.
-   Read the item's chunk count from the result's `- Entry chunks:` line and from no other line:
+   When `mem_add` confirms the write, read the item's chunk count from the result's
+   `- Entry chunks:` line and from no other line:
    `- Chunks indexed:` counts the whole file, not this item. The value is everything after
    `- Entry chunks: ` on that line; report it unchanged, including any note in parentheses.
    - A value that starts with an integer: that is how many chunks the item's lines fall in. It
@@ -265,20 +267,25 @@ memory text, or the request.
      so, with the value when there is one.
    The count is a report, never a reason to write again: do not shorten, edit, or re-add an
    item because of it.
+   When the result is a refusal or an error instead, report it unchanged for that item and add
+   no file or chunk count of your own: the result says what reached the file, if anything, and
+   an entry can be appended to a file without being indexed. That item is a failed write, and
+   so is one whose call was denied or interrupted, so that no result came back.
 
 ## Record review coverage
 
 Skip this section in `topic` mode, in `incremental` and `full` mode when the check above was
-skipped, and in `backfill` mode when the walk found no review slice. Otherwise, after every
-`mem_add` call of this run has returned a result, call `mem_update_coverage` with
-`shas=<read-shas>`, `record=true`, and `run_id="<update-id>"`, even when no item was saved. In
+skipped, and in `backfill` mode when the walk found no review slice. Otherwise, once every
+`mem_add` call of this run has ended, and only when each of them confirmed its write (a replay
+of a write counts) or the run made none, call `mem_update_coverage` with `shas=<read-shas>`,
+`record=true`, and `run_id="<update-id>"`, even when no item was saved. In
 `incremental` and `full` mode, pass the same list the check received. In `backfill` mode, pass
 exactly the review slice's `<read-shas>` and never the whole slice, so the record covers only
-commits whose full messages this run read. Record only after the last `mem_add`: if any `mem_add`
-call in this run failed,
+commits whose full messages this run read. Record only after the last `mem_add`: if any
+`mem_add` call in this run was a failed write (step 5: a refusal, an error, or no result),
 do not record, and report `coverage: not recorded, a write failed`; the next run reviews those
-commits again. If the result's first line starts with `Error:`, report it unchanged; the saved
-items stand. In `backfill` mode, a result whose `project_root` is not the live Git root under the
+commits again. If the recording call's result's first line starts with `Error:`, report it
+unchanged; the saved items stand. In `backfill` mode, a result whose `project_root` is not the live Git root under the
 rule in **Backfill walk** step 3 is a coverage error: report it unchanged.
 
 ## Report
@@ -293,11 +300,16 @@ the checks covered and the positions left unchecked, and, when the count is over
 history goes deeper than the walk reaches; the review slice and its positions, from `10b+1` to the
 smaller of `10b+10` and `<N>` for slice `b`; the SHAs reviewed; every `unread` SHA with its
 reason; and `recorded` and `already_recorded`, or the report that ended the walk), saved items (with their written files and each
-item's `Entry chunks` value as read from its result), items written over the length limit (each
+item's `Entry chunks` value as read from its result), failed writes (each with its result
+unchanged, or that no result came back), items written over the length limit (each
 with its weighted count), items whose `Entry chunks` value starts with an integer of 2 or more
 (each with the value unchanged), skipped duplicates, items written despite a
 host-native match (with each match's namespace), any replayed keys, and any safety or
-similar-memory warnings unchanged. In
+similar-memory warnings unchanged. Saved items, and every list above of items written, hold
+only writes `mem_add` confirmed; a failed write appears among failed writes. When a retry of
+the same call (the same `idempotency_key`) then confirms the write, report that result too:
+the item is a saved item, and a replayed key when the result says so, while its failed
+attempt stays among failed writes and still keeps coverage from being recorded. In
 `incremental` mode, when the check listed no unreviewed commit and the session gave no durable
 learning, report `nothing new`; the recording call above still runs.
 
