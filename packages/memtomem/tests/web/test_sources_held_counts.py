@@ -5,9 +5,8 @@
 reports the hidden part (``held_source_file_count`` / ``held_chunk_count``),
 and the badges show totals minus held. The Sources tree explains the held
 part in the group's first line and in the badge tooltip, not in the header,
-which has no width to spare for the path. The Memory Dirs panel appends
-"N hidden" to its meta line. A server without the held fields renders as
-before. State (Discovered,
+which has no width to spare for the path. A server without the held fields
+renders as before. State (Discovered,
 pending, Index/Reindex) keeps reading the totals, so a root whose sources are
 all held is still an indexed root, not a Discovered one.
 """
@@ -19,7 +18,7 @@ from urllib.parse import urlparse
 
 import pytest
 
-from .conftest import goto_after_i18n_init, install_default_stubs
+from .conftest import goto_after_i18n_init
 
 pytestmark = pytest.mark.browser
 
@@ -90,29 +89,33 @@ def _source(path: str, memory_dir: str, chunks: int) -> dict[str, object]:
 _SOURCES = [_source(f"{_MIXED}/a.md", _MIXED, 2), _source(f"{_OLD}/o.md", _OLD, 3)]
 
 
-def _payload(url: str) -> dict[str, object]:
+def _payload(url: str, extra: list[dict[str, object]]) -> dict[str, object]:
     path = urlparse(url).path
     if path == "/api/system/ui-mode":
         return {"mode": "prod"}
     if path == "/api/system/model-readiness":
         return {"ready": True}
     if path == "/api/config":
-        return {"indexing": {"memory_dirs": [_MIXED, _ALL_HELD, _OLD]}}
+        return {"indexing": {"memory_dirs": [_MIXED, _ALL_HELD, _OLD, *(d["path"] for d in extra)]}}
     if path == "/api/memory-dirs/status":
-        return {"dirs": _STATUS}
+        return {"dirs": [*_STATUS, *extra]}
     if path == "/api/sources":
         return {"sources": _SOURCES, "total": len(_SOURCES), "offset": 0, "limit": 10000}
     return {}
 
 
-def _open_sources_tab(page, base_url: str) -> None:
+def _open_sources_tab(page, base_url: str, extra: list[dict[str, object]] | None = None) -> None:
     page.route(
         "**/api/**",
         lambda r: r.fulfill(
-            status=200, content_type="application/json", body=json.dumps(_payload(r.request.url))
+            status=200,
+            content_type="application/json",
+            body=json.dumps(_payload(r.request.url, extra or [])),
         ),
     )
-    page.goto(base_url, wait_until="domcontentloaded")
+    # The expected texts are translated sentences: wait for the locale, or a
+    # tree drawn before it carries raw keys.
+    goto_after_i18n_init(page, base_url, probe_key="sources.memory_dirs.status_held_title")
     page.locator('.tab-btn[data-tab="sources"]').click()
     page.wait_for_function(
         'dir => !!document.querySelector(`#sources-list details.source-group[data-dir="${dir}"]`)',
@@ -265,68 +268,42 @@ def test_reindex_progress_keeps_the_hidden_note(page, mm_web_url: str) -> None:
     assert result["after"]["note"] == sentence
 
 
-def test_memory_dirs_panel_counts_listed_sources(page, mm_web_url: str) -> None:
-    """The legacy Memory Dirs panel is not on a fresh page; mount it and
-    check its row meta and group badge."""
-    install_default_stubs(page)
-    missing = {
-        **_dir(f"{_BASE}/missing", source_file_count=1, chunk_count=2),
-        "exists": False,
-        "held_source_file_count": 1,
-        "held_chunk_count": 2,
-    }
-    page.route(
-        "**/api/memory-dirs/status",
-        lambda r: r.fulfill(
-            status=200,
-            content_type="application/json",
-            body=json.dumps({"dirs": [*_STATUS, missing]}),
-        ),
+def test_a_missing_root_with_held_sources_keeps_the_hidden_note(page, mm_web_url: str) -> None:
+    """A root gone from disk still names its hidden sources: the badge says
+    missing, and its tooltip and the group's note give the held sentence."""
+    missing = f"{_BASE}/missing"
+    _open_sources_tab(
+        page,
+        mm_web_url,
+        extra=[
+            {
+                **_dir(missing, source_file_count=1, chunk_count=2),
+                "exists": False,
+                "held_source_file_count": 1,
+                "held_chunk_count": 2,
+            }
+        ],
     )
-    goto_after_i18n_init(page, mm_web_url, probe_key="sources.memory_dirs.status_held")
-    page.evaluate(
-        """(dirs) => {
-          const host = document.createElement('div');
-          host.id = 'test-md-panel';
-          document.body.appendChild(host);
-          host.appendChild(_buildMemoryDirsPanel(dirs));
+    got = page.evaluate(
+        """dir => {
+          const g = document.querySelector(`#sources-list details.source-group[data-dir="${dir}"]`);
+          if (!g) return null;
+          const stats = g.querySelector(':scope > summary .source-group-stats');
+          const note = g.querySelector(':scope > .source-group-held-note');
+          return {
+            stats: stats ? stats.textContent : null,
+            missing: stats ? stats.classList.contains('missing') : null,
+            title: stats ? stats.title : null,
+            note: note ? note.textContent : null,
+          };
         }""",
-        [_MIXED, _ALL_HELD, _OLD, f"{_BASE}/missing"],
+        missing,
     )
-    page.wait_for_function(
-        """() => document.querySelectorAll('#test-md-panel .memory-dirs-item-meta').length === 4
-            && [...document.querySelectorAll('#test-md-panel .memory-dirs-item-meta')]
-                 .every(e => e.textContent.trim())""",
-        timeout=5_000,
-    )
-    metas = page.evaluate(
-        """() => [...document.querySelectorAll('#test-md-panel .memory-dirs-item')].map(i => [
-          i.querySelector('.memory-dirs-path, [title]')?.title || i.textContent,
-          i.querySelector('.memory-dirs-item-meta').textContent,
-        ])"""
-    )
-    by_dir = {}
-    for label, meta in metas:
-        for d in (_MIXED, _ALL_HELD, _OLD, f"{_BASE}/missing"):
-            if d in label:
-                by_dir[d] = meta
-    hidden2 = _t(page, "sources.memory_dirs.status_held", {"count": 2})
-    hidden1 = _t(page, "sources.memory_dirs.status_held", {"count": 1})
-    mixed_counts = _t(
-        page, "sources.memory_dirs.status_group", {"files": 1, "indexed": 1, "chunks": 2}
-    )
-    assert by_dir[_MIXED].endswith(f"{mixed_counts} · {hidden2}")
-    assert by_dir[_ALL_HELD].endswith(hidden2)
-    assert "held" not in by_dir[_OLD] and hidden1 not in by_dir[_OLD]
-    assert by_dir[f"{_BASE}/missing"] == (
-        _t(page, "sources.memory_dirs.status_missing", {}) + " · " + hidden1
-    )
-
-    badge = page.locator("#test-md-panel .memory-dirs-status-group").first.text_content()
-    # Sum over the four roots: listed 1+0+1+0 of 1+0+1+0 files on disk,
-    # listed chunks 2+0+3+0, hidden 2+2+0+1.
-    assert badge == (
-        _t(page, "sources.memory_dirs.status_group", {"files": 2, "indexed": 2, "chunks": 5})
-        + " · "
-        + _t(page, "sources.memory_dirs.status_held", {"count": 5})
-    )
+    assert got is not None
+    sentence = _t(page, "sources.memory_dirs.status_held_title", {"count": 1, "chunks": 2})
+    assert got == {
+        "stats": _t(page, "sources.memory_dirs.status_missing", {}),
+        "missing": True,
+        "title": sentence,
+        "note": sentence,
+    }

@@ -1,9 +1,9 @@
 """Browser tests: the Sources lists say when ``/api/sources`` cut them short (#2566).
 
 The route caps ``limit`` at 10,000 and reports every visible row in
-``total``. The tree and the Memory Dirs panel drill-in ask for 10,000, so
-past the cap they list fewer files than the per-root badges, which come from
-``/api/memory-dirs/status`` and are never cut. Both surfaces now say so.
+``total``. The tree asks for 10,000, so past the cap it lists fewer files
+than the per-root badges, which come from ``/api/memory-dirs/status`` and are
+never cut. The tree now says so.
 The stubs send a handful of rows with a larger ``total``.
 """
 
@@ -15,16 +15,12 @@ from urllib.parse import urlparse
 
 import pytest
 
-from .conftest import goto_after_i18n_init, install_default_stubs
+from .conftest import goto_after_i18n_init
 
 pytestmark = pytest.mark.browser
 
 _BASE = "/tmp/mm-2566"
 _USER = f"{_BASE}/user"
-_CUT = f"{_BASE}/cut"
-_PAST = f"{_BASE}/past"
-_EMPTY = f"{_BASE}/empty"
-_NO_STATUS = f"{_BASE}/no-status"
 
 
 def _dir(path: str, source_files: int, chunks: int) -> dict[str, object]:
@@ -424,198 +420,6 @@ def test_language_switch_after_a_late_home_load_keeps_the_note(page, mm_web_url:
     header = _header(page)
     assert header["note"] == _partial_note(page, 2, 5)
     assert header["noteVisible"] is True
-
-
-# ---------------------------------------------------------------------------
-# Memory Dirs panel drill-in
-# ---------------------------------------------------------------------------
-
-# ``_CUT``: 3 listed, 1 loaded. ``_PAST``: 2 listed, none loaded (all past the
-# cut). ``_EMPTY``: nothing to list. ``_NO_STATUS``: configured, no status.
-_PANEL_STATUS = [_dir(_CUT, 3, 3), _dir(_PAST, 2, 2), _dir(_EMPTY, 0, 0)]
-_PANEL_ROWS = [_source(f"{_CUT}/a.md", _CUT)]
-_PANEL_DIRS = [_CUT, _PAST, _EMPTY, _NO_STATUS]
-
-
-def _mount_panel(page, base_url: str, api: _Api) -> None:
-    install_default_stubs(page)
-    api.install(page)
-    goto_after_i18n_init(page, base_url, probe_key="sources.memory_dirs.files_partial")
-    page.evaluate(
-        """(dirs) => {
-          const host = document.createElement('div');
-          host.id = 'test-md-panel';
-          document.body.appendChild(host);
-          host.appendChild(_buildMemoryDirsPanel(dirs));
-        }""",
-        _PANEL_DIRS,
-    )
-    # Wait for the status fetch's re-render: rows drawn before it are
-    # replaced, and a drill-in opened on one would be detached with it.
-    page.wait_for_function(
-        """dirs => dirs.every(dir => {
-          const btn = document.querySelector(`#test-md-panel .memory-dirs-path[title="${dir}"]`);
-          const meta = btn && btn.closest('.memory-dirs-item').querySelector('.memory-dirs-item-meta');
-          return meta && meta.textContent.trim();
-        })""",
-        arg=[d["path"] for d in api.status],
-        timeout=5_000,
-    )
-
-
-def _drill(page, directory: str) -> dict[str, object]:
-    """Expand ``directory``'s row and return what the drill-in shows."""
-    page.evaluate(
-        """dir => document.querySelector(
-          `#test-md-panel .memory-dirs-path[title="${dir}"]`).click()""",
-        directory,
-    )
-    page.wait_for_function(
-        """dir => {
-          const item = document.querySelector(
-            `#test-md-panel .memory-dirs-path[title="${dir}"]`).closest('.memory-dirs-item');
-          const wrap = item.querySelector('.memory-dirs-files');
-          return wrap && !wrap.querySelector('.memory-dirs-files-loading');
-        }""",
-        arg=directory,
-        timeout=5_000,
-    )
-    return page.evaluate(
-        """dir => {
-          const item = document.querySelector(
-            `#test-md-panel .memory-dirs-path[title="${dir}"]`).closest('.memory-dirs-item');
-          const wrap = item.querySelector('.memory-dirs-files');
-          const one = (sel) => { const e = wrap.querySelector(sel); return e ? e.textContent : null; };
-          return {
-            partial: one('.memory-dirs-files-partial'),
-            partialFirst: wrap.firstElementChild?.classList.contains('memory-dirs-files-partial'),
-            empty: one('.memory-dirs-files-empty'),
-            files: [...wrap.querySelectorAll('.memory-dirs-file-name')].map(e => e.textContent),
-          };
-        }""",
-        directory,
-    )
-
-
-def _collapse(page, directory: str) -> None:
-    page.evaluate(
-        """dir => document.querySelector(
-          `#test-md-panel .memory-dirs-path[title="${dir}"]`).click()""",
-        directory,
-    )
-
-
-def test_drill_in_flags_only_dirs_the_cut_reached(page, mm_web_url: str) -> None:
-    api = _Api(_PANEL_STATUS, _sources_body(_PANEL_ROWS, omitted=4))
-    _mount_panel(page, mm_web_url, api)
-
-    cut = _drill(page, _CUT)
-    assert cut["files"] == ["a.md"]
-    assert cut["partial"] == _t(
-        page, "sources.memory_dirs.files_partial", {"shown": "1", "total": "3"}
-    )
-    assert cut["partialFirst"] is True
-    assert cut["empty"] is None
-
-    # Every file past the cut: the note replaces the "no indexed files" text.
-    past = _drill(page, _PAST)
-    assert past["files"] == []
-    assert past["partial"] == _t(
-        page, "sources.memory_dirs.files_partial", {"shown": "0", "total": "2"}
-    )
-    assert past["empty"] is None
-
-    # Nothing to list: a genuine empty state, no note.
-    empty = _drill(page, _EMPTY)
-    assert empty["partial"] is None
-    assert empty["empty"] == _t(page, "sources.memory_dirs.files_empty")
-
-    # No status entry: this dir's share is unknown, so the overall numbers.
-    no_status = _drill(page, _NO_STATUS)
-    assert no_status["partial"] == _partial_note(page, 1, 5)
-    assert no_status["empty"] is None
-
-
-def test_drill_in_has_no_note_for_a_complete_list(page, mm_web_url: str) -> None:
-    api = _Api(_PANEL_STATUS, _sources_body(_PANEL_ROWS, omitted=0))
-    _mount_panel(page, mm_web_url, api)
-
-    shown = {directory: _drill(page, directory) for directory in _PANEL_DIRS}
-    assert all(s["partial"] is None for s in shown.values()), shown
-    # A dir with no loaded rows reads as empty, as before.
-    assert shown[_PAST]["empty"] == _t(page, "sources.memory_dirs.files_empty")
-
-
-def test_drill_in_ignores_a_response_from_before_a_reindex(page, mm_web_url: str) -> None:
-    """A request already out when a reindex invalidates the cache must not
-    publish its older answer over the newer one."""
-    api = _Api(_PANEL_STATUS, _sources_body(_PANEL_ROWS, omitted=0))
-    _mount_panel(page, mm_web_url, api)
-
-    # 1. Drill in with the response held back. Keep a handle on this
-    # drill-in: the reindex re-render detaches it, but it still renders
-    # whatever its own request resolves to.
-    api.hold_sources = True
-    page.evaluate(
-        """dir => {
-          const btn = document.querySelector(`#test-md-panel .memory-dirs-path[title="${dir}"]`);
-          btn.click();
-          window.__staleWrap = btn.closest('.memory-dirs-item').querySelector('.memory-dirs-files');
-        }""",
-        _CUT,
-    )
-    for _ in range(50):
-        if api.held:
-            break
-        page.wait_for_timeout(20)
-    assert len(api.held) == 1
-    stale_route = api.held.pop()
-
-    # 2. Reindex invalidates the cache and re-renders the rows.
-    page.evaluate(
-        """dir => document.querySelector(
-          `#test-md-panel .memory-dirs-item:has(.memory-dirs-path[title="${dir}"]) .memory-dirs-reindex-btn`
-        ).click()""",
-        _CUT,
-    )
-    page.wait_for_function(
-        """dir => !document.querySelector(
-          `#test-md-panel .memory-dirs-path[title="${dir}"]`).closest('.memory-dirs-item')
-          .classList.contains('memory-dirs-item-expanded')""",
-        arg=_CUT,
-        timeout=5_000,
-    )
-
-    # 3. A new drill-in gets the newer answer.
-    api.hold_sources = False
-    newer = [_source(f"{_CUT}/b.md", _CUT)]
-    api.sources = _sources_body(newer, omitted=4)
-    assert _drill(page, _CUT)["files"] == ["b.md"]
-
-    # 4. The stale answer lands last.
-    stale_route.fulfill(
-        status=200,
-        content_type="application/json",
-        body=json.dumps(_sources_body(_PANEL_ROWS, omitted=0)),
-    )
-    page.wait_for_function(
-        "() => !window.__staleWrap.querySelector('.memory-dirs-files-loading')",
-        timeout=5_000,
-    )
-    # The drill-in that sent the stale request shows the newer answer too.
-    stale_files = page.evaluate(
-        """() => [...window.__staleWrap.querySelectorAll('.memory-dirs-file-name')]
-            .map(e => e.textContent)"""
-    )
-    assert stale_files == ["b.md"]
-
-    # The cache still holds the newer answer: rows and its note.
-    _collapse(page, _CUT)
-    again = _drill(page, _CUT)
-    assert again["files"] == ["b.md"]
-    assert again["partial"] == _t(
-        page, "sources.memory_dirs.files_partial", {"shown": "1", "total": "3"}
-    )
 
 
 # ---------------------------------------------------------------------------

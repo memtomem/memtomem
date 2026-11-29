@@ -194,7 +194,7 @@ const STATE = {
       }
     });
     // Activate tab from URL hash now that i18n has loaded — tabs that
-    // render JS-built UI (like the Sources tab's Memory Dirs panel) call
+    // render JS-built UI (like the Sources tab's tree) call
     // ``t()`` at build time, so they must run after the locale cache is
     // populated to avoid raw-key flashes.
     const hash = location.hash.slice(1);
@@ -2437,8 +2437,8 @@ window.addEventListener('hashchange', () => {
   }
 });
 // Note: initial hash-based activateTab dispatch moved into the i18n init
-// handler above so ``t()``-backed JS widgets (Sources tab's Memory Dirs
-// panel) render with translated strings instead of raw keys.
+// handler above so ``t()``-backed JS widgets (the Sources tab's tree)
+// render with translated strings instead of raw keys.
 
 // ---------------------------------------------------------------------------
 // Stats
@@ -6177,19 +6177,16 @@ function memoryDirVisibleCounts(st) {
   };
 }
 
-// ``{text, title}`` for the muted "N hidden" note, or ``null`` when the
-// root hides nothing. ``text`` is the short form the Memory Dirs panel
-// appends to its meta line; ``title`` is the full sentence, which the Sources
-// tree shows as a line inside the group. Both lead with the union, so a held
-// draft reads as one hidden source; the sentence then names each reason,
-// which can overlap. With no ``project_local`` part the sentence is the
+// ``{title}`` for the hidden-sources note, or ``null`` when the root hides
+// nothing. ``title`` is the full sentence, which the Sources tree shows as a
+// line inside the group and as the badge tooltip. It leads with the union, so
+// a held draft reads as one hidden source, then names each reason, which can
+// overlap. With no ``project_local`` part the sentence is the
 // #2561 one.
 function memoryDirHiddenNote(counts) {
   if (!counts || counts.hiddenSources <= 0) return null;
-  const text = t('sources.memory_dirs.status_held', { count: counts.hiddenSources });
   if (counts.localSources <= 0) {
     return {
-      text,
       title: t('sources.memory_dirs.status_held_title', {
         count: counts.hiddenSources,
         chunks: counts.hiddenChunks,
@@ -6207,7 +6204,7 @@ function memoryDirHiddenNote(counts) {
   if (counts.heldSources + counts.localSources > counts.hiddenSources) {
     parts.push(t('sources.memory_dirs.status_hidden_overlap'));
   }
-  return { text, title: parts.join(' ') };
+  return { title: parts.join(' ') };
 }
 
 function _renderMemoryDirGroup(dir, items, status, maxChunks, opts) {

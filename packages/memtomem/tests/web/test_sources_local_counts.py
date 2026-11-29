@@ -16,7 +16,6 @@ from urllib.parse import urlparse
 
 import pytest
 
-from .conftest import goto_after_i18n_init, install_default_stubs
 
 pytestmark = pytest.mark.browser
 
@@ -211,61 +210,4 @@ def test_badges_subtract_the_union_once_and_name_each_reason(page, mm_web_url: s
     )
     assert held_only["note"] == _t(
         page, "sources.memory_dirs.status_held_title", {"count": 1, "chunks": 2}
-    )
-
-
-def test_memory_dirs_panel_counts_the_union(page, mm_web_url: str) -> None:
-    install_default_stubs(page)
-    page.route(
-        "**/api/memory-dirs/status",
-        lambda r: r.fulfill(
-            status=200, content_type="application/json", body=json.dumps({"dirs": _STATUS})
-        ),
-    )
-    goto_after_i18n_init(page, mm_web_url, probe_key="sources.memory_dirs.status_hidden_local")
-    page.evaluate(
-        """(dirs) => {
-          const host = document.createElement('div');
-          host.id = 'test-md-panel';
-          document.body.appendChild(host);
-          host.appendChild(_buildMemoryDirsPanel(dirs));
-        }""",
-        [_MIXED, _ALL_LOCAL, _HELD_ONLY],
-    )
-    page.wait_for_function(
-        """() => document.querySelectorAll('#test-md-panel .memory-dirs-item-meta').length === 3
-            && [...document.querySelectorAll('#test-md-panel .memory-dirs-item-meta')]
-                 .every(e => e.textContent.trim())""",
-        timeout=5_000,
-    )
-    metas = page.evaluate(
-        """() => [...document.querySelectorAll('#test-md-panel .memory-dirs-item')].map(i => [
-          i.querySelector('.memory-dirs-path, [title]')?.title || i.textContent,
-          i.querySelector('.memory-dirs-item-meta').textContent,
-        ])"""
-    )
-    by_dir = {}
-    for label, meta in metas:
-        for d in (_MIXED, _ALL_LOCAL, _HELD_ONLY):
-            if d in label:
-                by_dir[d] = meta
-    hidden = lambda n: _t(page, "sources.memory_dirs.status_held", {"count": n})  # noqa: E731
-    group = lambda f, i, c: _t(  # noqa: E731
-        page, "sources.memory_dirs.status_group", {"files": f, "indexed": i, "chunks": c}
-    )
-    assert by_dir[_MIXED].endswith(f"{group(4, 1, 2)} · {hidden(3)}")
-    assert by_dir[_ALL_LOCAL].endswith(f"{group(2, 0, 0)} · {hidden(2)}")
-    assert by_dir[_HELD_ONLY].endswith(f"{group(1, 1, 1)} · {hidden(1)}")
-
-    badge = page.locator("#test-md-panel .memory-dirs-status-group").first
-    # Listed 1+0+1 of 4+2+1 files on disk, listed chunks 2+0+1, hidden 3+2+1.
-    assert badge.text_content() == f"{group(7, 2, 3)} · {hidden(6)}"
-    # The tooltip names each summed reason: held 2+0+1, local 2+2+0.
-    assert badge.get_attribute("title") == " ".join(
-        [
-            _t(page, "sources.memory_dirs.status_hidden_title", {"count": 6, "chunks": 20}),
-            _t(page, "sources.memory_dirs.status_hidden_held", {"count": 3}),
-            _t(page, "sources.memory_dirs.status_hidden_local", {"count": 4}),
-            _t(page, "sources.memory_dirs.status_hidden_overlap"),
-        ]
     )
