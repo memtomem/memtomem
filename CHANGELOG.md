@@ -5,6 +5,57 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+## [0.7.15] — 2026-11-29
+
+A patch of fixes and one rename. The project-memory workflow `update` is now `harvest` on every
+host, so it no longer shares a verb with `mm context update` or `claude update` (see Changed).
+Chunk edits, chunk deletes and appends refuse a change that would open a code fence over the
+entries after it; project-tier writes refuse a tier reached through a link, and the pinned
+context store's `list`, `compose` and `get` find no blocks in a project tier whose path loops
+instead of failing with its path; more web transfer responses stop
+naming host paths; and the Web UI keeps an unsaved search draft and the Sources view's open
+editors when it re-renders (see Fixed). `mem_decision_record` records a decision with the
+agent's recommendation and the user's choice kept apart, `mm memory doctor` reports
+frontmatter that a YAML reader cannot parse, the `harvest` workflow gains an opt-in `backfill`
+mode, and a fourth workflow package covers incident records (see Added).
+
+### Upgrading
+
+- **The plugins move their pin to 0.7.15 in the same release; a plugin from 0.7.14 that
+  starts the server and is not updated keeps launching 0.7.14.** This release delivers Claude
+  `0.5.48`, Codex `0.3.46`, `memtomem-automation` `0.3.29`, OpenCode `0.3.42`, Hermes
+  `0.1.31`, Antigravity `0.2.25`, Cursor `0.1.2`, OpenClaw `0.1.7` and Kimi `0.2.34`, a skills
+  bundle that starts no server (its Kimi Code MCP entry is covered below). The Hermes memory
+  provider stays `0.2.2`. The Hermes catalog entries install a pinned commit, so
+  `hermes plugins install` keeps installing what that commit carries until the catalog moves
+  its pin.
+- **Type `harvest` where you typed `update`.** The workflow is `/memtomem:harvest` (Claude
+  Code), `$memtomem-harvest` (Codex), `/memtomem-harvest` (OpenCode, Cursor) and
+  `memtomem-harvest` (Kimi Code, Antigravity); no alias keeps the old name. Kimi Code copies
+  skills by hand: delete `~/.kimi-code/skills/memtomem-update/` when you copy the new set. A
+  `memtomem-update` skill you copied into a project for Cursor or Antigravity also stays until
+  you delete it. What the workflow already saved keeps working (see Changed).
+- **Claude automation plugin users: upgrade the CLI too, with `mm upgrade`.**
+  `memtomem-automation` 0.3.29 runs prompt search, write-time indexing and
+  stop-time flushing only when the `mm` on your `PATH` reports exactly 0.7.15;
+  updating the plugins does not upgrade that CLI. For a `uv tool` install run
+  `mm upgrade --version 0.7.15`; otherwise upgrade memtomem in the environment that
+  supplies that `mm`. Confirm with `mm --version`, then start a new Claude Code session.
+- **Claude plugin users with a manual MCP registration: align it with the new pin.** The
+  plugin now launches `uvx --python 3.12 --from 'memtomem[onnx]==0.7.15' memtomem-server`. A
+  manual entry that launches anything else no longer matches the plugin's launch, so Claude
+  cannot deduplicate the two and may expose duplicate tools. Run `mm doctor --claude-mcp`
+  (with no `mm` on `PATH`, as a plugin-only install has none:
+  `uvx --python 3.12 --from "memtomem[all]==0.7.15" mm doctor --claude-mcp`) and follow the
+  Claude Code guide's "Already registered via `claude mcp add`?" note.
+- **Any other MCP entry that launches an exact release keeps serving that release: move its
+  pin to 0.7.15.** Updating a plugin or the `mm` CLI does not touch it. That covers an entry
+  copied from the guides, one `mm init --mcp` wrote while `mm` ran through `uvx`, a Kimi Code
+  `mcp.json` entry, a Codex `[mcp_servers.memtomem]` section and an OpenCode `mcp.memtomem`
+  entry. Change the release it pins (`==0.7.14`, or an older one) to `==0.7.15` in place,
+  keep the rest of its launch as it is, and restart the client. For an entry that pinned
+  0.7.13 or older, read 0.7.14's Upgrading notes as well.
+
 ### Added
 
 - **A fourth workflow package: incident resolution records (`examples/workflows/incidents`).**
@@ -98,6 +149,38 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   and `cron_error: unreadable id: …`, is never run, and the automation guide gives the SQLite
   statements to remove it. JSON BLOBs are read as UTF-8 only; one in UTF-16 is no longer
   guessed into `{}` and run with the job's defaults.
+- **The Web UI's search detail editor keeps an unsaved draft when the results re-render
+  (#3079).** Changing the sort, a filter chip, the score threshold or the view mode, or a late
+  or failed search, re-rendered the results and replaced the draft in the detail editor with the
+  first result or an empty panel. While the editor holds text that differs from the loaded
+  source, the panel now stays and only the selected row is re-marked. This is the first of
+  #3079's four items; the other three remain open.
+- **The Web UI's Sources view keeps open editors and in-flight listings when the same file is
+  selected again (#3727).** A response or animation frame from an earlier selection is ignored,
+  so a newer Timeline jump or a successful source deletion is what the view shows.
+- **The pinned context store finds no blocks in a project tier whose path loops instead of
+  failing with its absolute path (#3670, #3646).** A looping `.memtomem/memories.local` made
+  `list`, `compose` and `get` raise with the tier's absolute path, and a write that had passed
+  the tier's link check let the error escape as `Error: internal error (RuntimeError: …)`.
+  Those three reads now find no blocks in that tier, the search exclusion roots keep the tier's
+  root so blocks indexed before it looped are still filtered, and the write gets the existing
+  path-free linked-tier refusal. The user tier is unchanged. A registered project tier that
+  loops still raises in the project-root lookup on Python 3.12 (#2843).
+- **The E5 contract error says when the model was filled in for you (#2462).** An ONNX config
+  with no `model` gets `multilingual-e5-small`, so a leftover `dimension: 1024` failed with an
+  error naming a model the user never wrote. The dimension and `max_sequence_tokens` errors now
+  say the model was auto-selected and give both fixes: name the intended model with its
+  dimension, or remove the field. Errors for a named model are unchanged.
+- **`mm memory doctor` parses an index line full of unclosed `[[` in linear time (#3634).** A
+  24,013-character line of `[[` openers that never close took 4.9 s, because the wikilink regex
+  rescanned the rest of the line from every opener. One pass finds the same matches. That line
+  now takes 0.12 s.
+- **A transfer refusal's log line keeps its reason code when a name or the engine text looks
+  like a secret (#3614).** The whole warning line was secret-scanned, so a credential-shaped
+  file name anywhere in it replaced the kind, the name and the reason code. The kind and reason
+  code now always stay. The artifact name is scanned on its own: a hit replaces the name and
+  the engine text. Only when the name passes is the engine text scanned, and a hit there
+  replaces only that text.
 
 - **The related-chunks preview shows a note's YAML frontmatter as metadata (#3093).** The
   web UI's detail view got this in #3030; the preview under **Related** still drew the
@@ -383,6 +466,38 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   lacks one query word, such as an older decision a newer note replaced, can be missing.
   Search behaviour is unchanged. On the agent eval's registry-host sample, hybrid search with
   ONNX `multilingual-e5-small` returned both notes for all four queries tried.
+- **CLI help for `mm tags`, `mm pinned` and `mm quality` (#3049, #3050, #3258).** `mm tags`
+  and `mm pinned` help end with usage examples. The `mm tags` help says that `rename`, `merge` and `delete` only preview until
+  `--apply` is given and that `--yes` needs `--apply`, and the
+  `mm pinned` help says that `set` needs exactly one of `--content` or `--file` and that a block
+  saved with `-a` is used only when `list` or `compose` names the same agent. `mm quality`'s
+  `cases --status` and `--format` options gain help text; on `replay`, `compare`, `gate` and
+  `experiment` it adds that `--out` always writes JSON.
+- **The Deduplication example shows what `mem_dedup_scan` and `mem_dedup_merge` print
+  (#3717).** The example showed output that neither tool produces, and its merge call omitted
+  `dry_run=False`, so it deleted nothing. It now shows both the dry-run and the applied merge.
+- **The configuration guide states, per layer, what the Web UI does with a rejected section
+  (#3591).** A rejected `config.json` section keeps the running config, reports
+  `config_reload_error` and refuses PATCH with 409. A rejected `config.d` fragment section is
+  skipped: when the re-read otherwise succeeds, it is reported in `config_load_warnings`, saves
+  are not refused, and a valid sibling section in that fragment still applies. A fragment edit
+  also re-reads a `config.json` that may still be invalid, and a rejected section that requests
+  read-only protection is fatal in a fragment too. `GET /api/config` is no longer listed among
+  the tolerant loads.
+- **The offline lab and workflow examples say that their source lock files stay in the per-user
+  runtime directory (#3720).** The lab removes its temporary HOME, but `mm index` takes a lock
+  per indexed copy under `<runtime dir>/source-locks/` (`/tmp/memtomem-<euid>` on POSIX), and
+  that directory does not follow HOME. `demo.py --validate` reports
+  `runtime_lock_files_removed: false`.
+- **The search budget's docstrings no longer say `deadline_ms` bounds the wait for a queued query
+  embedding (#3201).** The budget bounds the wait for a read connection, caps the reranker's
+  timeout and is checked between stages. The 0.7.8 entry is corrected to match. No behavior
+  change.
+- **The OpenCode install pages say the pinned npm version may not be published yet (#3729).**
+  The pin moves with each version bump, but npm serves it only after the separate
+  `opencode-v*` release runs, so a page read from `main` in between named a version npm did not
+  serve. The OpenCode guide, the MCP clients guide and the plugin README now say so and give
+  `npm view opencode-memtomem@<version> version` to check before copying the configuration.
 
 ## [0.7.14] — 2026-11-24
 
