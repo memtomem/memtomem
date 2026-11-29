@@ -1769,3 +1769,23 @@ def test_a_stale_bridge_entry_is_swept_and_a_live_one_kept(
         assert sorted(p.name for p in registry.bridges_dir().iterdir()) == [live.path.name]
     finally:
         live.cleanup()
+
+
+@posix_only
+def test_a_store_text_that_cannot_be_encoded_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No pid file can be named from text that is not UTF-8, so the daemon refuses it (#3421)."""
+    from types import SimpleNamespace
+
+    import memtomem.config_signature as config_signature
+    from memtomem._store_identity import StoreNotShareable, resolve_shared_store
+
+    store = Path(str(tmp_path / "x\udcffy" / "store.db"))
+    fake = SimpleNamespace(storage=SimpleNamespace(sqlite_path=store))
+    monkeypatch.setattr(config_signature, "build_fresh_config", lambda **_kwargs: fake)
+
+    with pytest.raises(StoreNotShareable) as refused:
+        resolve_shared_store(store)
+
+    assert "cannot be resolved" in refused.value.summary

@@ -70,6 +70,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal, TypeVar
 
+from memtomem._store_identity import is_non_file_target, resolve_store_path
+
 
 _TEST_RUNTIME_DIR_ENV = "_MEMTOMEM_TEST_RUNTIME_DIR"
 
@@ -621,18 +623,24 @@ def store_pid_digest(db_path: Path | str) -> str | None:
     case folding on a case-sensitive macOS volume can collapse distinct
     files (a spurious same-store warning, never a skipped refusal).
 
-    Returns ``None`` when no per-store name can be derived — non-file
-    targets (``:memory:``, ``file:`` URIs) or a normalization failure
-    (symlink loop, unreadable ancestor). Callers must degrade to the
-    store-agnostic behavior: the server falls back to the transitional
-    bare ``server.pid``; liveness probes fall back to scanning every
-    ``server-*.pid`` (fail-closed).
+    Returns ``None`` for the targets excluded from pid naming (``:memory:``,
+    ``file:`` URIs), when resolving raises, and when ``stat``-ing the
+    resolved path raises anything but ``FileNotFoundError``: a symlink loop
+    still present after resolution, an ancestor without search permission,
+    and on POSIX a component too long or a regular file used as a directory.
+    Windows reports those two, and a path under a looped directory link, as
+    ``FileNotFoundError``, so they keep a digest there. The ``stat`` goes
+    through :func:`memtomem._store_identity.resolve_store_path` because
+    ``Path.resolve`` returns a loop unresolved on Python 3.13 and later. A
+    store file that does not exist yet is not a failure. Callers
+    must degrade to the store-agnostic behavior: the server falls back to
+    the transitional bare ``server.pid``; liveness probes fall back to
+    scanning every ``server-*.pid`` (fail-closed).
     """
-    raw = str(db_path)
-    if raw == ":memory:" or raw.startswith("file:"):
+    if is_non_file_target(db_path):
         return None
     try:
-        s = os.path.normcase(str(Path(raw).expanduser().resolve()))
+        s = os.path.normcase(str(resolve_store_path(db_path)))
     except (OSError, RuntimeError, ValueError):
         return None
     if sys.platform == "darwin":
@@ -653,11 +661,19 @@ def server_pid_path(db_path: Path | str | None = None) -> Path:
     Does not create the parent directory — callers that intend to open the
     path for write should go through :func:`ensure_runtime_dir` first.
     """
-    if db_path is not None:
-        digest = store_pid_digest(db_path)
-        if digest is not None:
-            return runtime_dir() / f"server-{digest}.pid"
-    return runtime_dir() / "server.pid"
+    name = scoped_server_pid_name(db_path) if db_path is not None else None
+    return runtime_dir() / (name or "server.pid")
+
+
+def scoped_server_pid_name(db_path: Path | str) -> str | None:
+    """``server-<digest16>.pid`` for *db_path*, or ``None`` with no digest.
+
+    One :func:`store_pid_digest` call and no :func:`runtime_dir` lookup, so a
+    liveness probe can choose its branch and name its file from one answer
+    and resolve the runtime directory inside its own fail-closed handling.
+    """
+    digest = store_pid_digest(db_path)
+    return None if digest is None else f"server-{digest}.pid"
 
 
 def web_pid_path() -> Path:
