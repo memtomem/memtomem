@@ -232,8 +232,8 @@ memory text, or the request.
    evidence that Codex has no such note.
 4. Write each saved item so that it can be acted on without the host file it came from: it
    never consists of a pointer alone. Host memory files are folded and renamed, and another
-   runtime may not have them. Keep each saved item concise: at most 1,000 characters, counting each Korean, Japanese, or
-   Chinese character as two and every citation steps 2 and 3 ask for, so an English item that
+   runtime may not have them. Keep each saved item concise: at most 1,000 characters,
+   counting each Korean, Japanese, or Chinese character as two and every citation steps 2 and 3 ask for, so an English item that
    quotes a few Korean words keeps nearly the whole 1,000. The characters that count as two are
    Hangul, hiragana, katakana, and Han characters and CJK or fullwidth punctuation (such as
    `。`, `、`, `「`, and `，`); every other character, including whitespace and the rest of each
@@ -326,15 +326,15 @@ similar-memory warnings unchanged. Saved items, and every list above of items wr
 only writes `mem_add` confirmed; a failed write appears among failed writes. When a retry of
 the same call (the same `idempotency_key`) then confirms the write, report that result too:
 the item is a saved item, and a replayed key when the result says so, while its failed
-attempt stays among failed writes and still keeps coverage from being recorded.
-Report the host memories step 3 searched, Claude Code's
-and Codex CLI's: for each item that reached step 3, how many chunks the Codex search returned
-for its query, saying that their relation to this repository was not checked and that a
-returned chunk need not be about the item, or, when that call failed, that it failed, with
-its error unchanged and no count; any failed Claude Code search, with its error unchanged;
-and, when no project item reached step 3, that neither search ran. Say that the Codex search is bounded and limited to indexed user-scope sources
-under a `.codex/memories` folder, and that Kimi Code's, OpenCode's, Antigravity CLI's, and
-Cursor's memories are not checked, so "no host-native match" says nothing about them. In
+attempt stays among failed writes and still keeps coverage from being recorded. Report the host
+memories step 3 searched, Claude Code's and Codex CLI's: for each item that reached step 3, how
+many chunks the Codex search returned for its query, saying that their relation to this
+repository was not checked and that a returned chunk need not be about the item, or, when that
+call failed, that it failed, with its error unchanged and no count; any failed Claude Code
+search, with its error unchanged; and, when no project item reached step 3, that neither search
+ran. Say that the Codex search is bounded and limited to indexed user-scope sources under a
+`.codex/memories` folder, and that Kimi Code's, OpenCode's, Antigravity CLI's, and Cursor's
+memories are not checked, so "no host-native match" says nothing about them. In
 `incremental` mode, when the check listed no unreviewed commit and the session gave no durable
 learning, report `nothing new`; the recording call above still runs.
 

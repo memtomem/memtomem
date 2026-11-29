@@ -202,9 +202,8 @@ skipped, it also searches two hosts' own memory: Claude Code's for this
 repository, whose matches it cites in the item without skipping it, and Codex
 CLI's, whose results it only counts in the report, because Codex keeps one tree
 for every repository and `harvest` does not check which repository a result is
-about. The
-Codex search is bounded and limited to indexed user-scope sources under a
-`.codex/memories` folder. Kimi Code, OpenCode, Antigravity CLI and Cursor
+about. The Codex search is bounded and limited to indexed user-scope sources
+under a `.codex/memories` folder. Kimi Code, OpenCode, Antigravity CLI and Cursor
 memories are not checked. Each item, its citations
 included, is at most 1,000 characters, with each Korean, Japanese, or Chinese
 character counted as two, so that a store indexing with an exact token ceiling (384

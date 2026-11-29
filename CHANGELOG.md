@@ -19,8 +19,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   results, and semantic search filters by source after its own candidate pass), and a returned
   chunk need not be about the item. The report gives, per item, how many chunks the Codex
   search returned (or its error, with no count) and any failed Claude Code search, and says
-  that Kimi Code, OpenCode, Antigravity CLI and Cursor memories are not checked. The workflow also states that a saved item must stand on
-  its own without the host file it came from. Plugin versions: Claude `0.5.49`, Codex
+  that Kimi Code, OpenCode, Antigravity CLI and Cursor memories are not checked. The workflow
+  also states that a saved item must stand on its own without the host file it came from.
+  Plugin versions: Claude `0.5.49`, Codex
   `0.3.47`, OpenCode `0.3.43`, Kimi `0.2.35`, Antigravity `0.2.26`, Cursor `0.1.3`.
 
 - **The Web UI's legacy Memory Dirs panel is removed (#3704).** Since the Sources tab became

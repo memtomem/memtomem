@@ -2347,7 +2347,8 @@ async def test_harvest_codex_lookup_selects_codex_memory_through_real_retrieval(
     from memtomem.services.search_service import run_search
 
     comp, _ = bm25_only_components
-    flat = _flat_body(_ROOT / "packages/memtomem-plugin-assets/workflows/harvest.md")
+    # The workflow source has no frontmatter, so it is flattened whole (`_flat_body` strips one).
+    flat = _flat(_HARVEST_WORKFLOW.read_text(encoding="utf-8"))
     calls = list(_HARVEST_CODEX_CALL.finditer(flat))
     assert len(calls) == 1, calls
     selector = calls[0].groupdict()
