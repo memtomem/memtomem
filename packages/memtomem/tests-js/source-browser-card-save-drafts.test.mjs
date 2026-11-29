@@ -564,9 +564,24 @@ describe('a detail-panel write refreshes the Sources browser on its file (#3079)
     expect(shownPath(window)).toBe(OTHER);
   });
 
-  it('a detail save leaves a card with the same id in another file enabled', async () => {
-    // A source migration keeps chunk ids, so a stale search result can name
-    // NOTE while the browser shows the file A now lives in.
+  it('a save the server places in another file refreshes that file', async () => {
+    // A source migration keeps chunk ids: the result still names NOTE, the
+    // PATCH response names OTHER, where A now lives and the browser is.
+    const { window, listings } = await boot({
+      listing: (path) => (path === OTHER ? [chunk(A, OTHER, 1), chunk(D, OTHER, 4)] : NOTE_CHUNKS()),
+      patch: async (id) => ok({ id, source_file: OTHER }),
+    });
+    await browse(window, OTHER);
+    await detailSave(window, A);
+    expect(browserListings(listings)).toEqual([
+      { path: OTHER, limit: 100 }, { path: OTHER, limit: 100 },
+    ]);
+  });
+
+  it('with no confirmed path, a card with the same id in another file stays enabled', async () => {
+    // The response carries no ``source_file`` (as a delete's does not), so
+    // only the result's NOTE is known: OTHER's card is neither marked nor
+    // refreshed, rather than marked and left disabled.
     const { window, listings } = await boot({
       listing: (path) => (path === OTHER ? [chunk(A, OTHER, 1), chunk(D, OTHER, 4)] : NOTE_CHUNKS()),
     });

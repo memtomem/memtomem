@@ -4256,7 +4256,9 @@ qs('d-save-btn').addEventListener('click', async () => {
     // reopened) while the save ran keeps its session and draft.
     _markDataStale();
     loadStats();
-    _refreshBrowserAfterDetailWrite(sourcePath, chunkId);
+    // The written row's path, not the search result's: a source migration
+    // can have moved the chunk since the result was listed.
+    _refreshBrowserAfterDetailWrite(resp.source_file || sourcePath, chunkId);
     _forgetSavedChunk(chunkId);
     if (STATE.sourceEdit === session) clearDetail();
     // The same chunk reopened while the save ran keeps its session; its
