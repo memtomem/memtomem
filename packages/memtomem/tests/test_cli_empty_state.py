@@ -21,7 +21,7 @@ def _mock_empty_search(namespaces: list[tuple[str, int]] | None = None) -> tuple
     config = SimpleNamespace(indexing=SimpleNamespace(project_memory_dirs=[]))
     comp = SimpleNamespace(
         search_pipeline=SimpleNamespace(search=pipeline_mock),
-        storage=SimpleNamespace(list_namespaces=AsyncMock(return_value=namespaces or [])),
+        storage=SimpleNamespace(list_listed_namespaces=AsyncMock(return_value=namespaces or [])),
         config=config,
     )
 
@@ -36,7 +36,7 @@ def _mock_empty_recall(namespaces: list[tuple[str, int]] | None = None) -> tuple
     """Mock cli_components returning empty recall results."""
     storage = SimpleNamespace(
         recall_chunks=AsyncMock(return_value=[]),
-        list_namespaces=AsyncMock(return_value=namespaces or []),
+        list_listed_namespaces=AsyncMock(return_value=namespaces or []),
     )
     config = SimpleNamespace(
         search=SimpleNamespace(system_namespace_prefixes=()),
@@ -108,7 +108,9 @@ def _raising_namespace_recall_store() -> tuple:
     async def _explode() -> list[tuple[str, int]]:
         raise RuntimeError("list_namespaces must not be called for this format")
 
-    storage = SimpleNamespace(recall_chunks=AsyncMock(return_value=[]), list_namespaces=_explode)
+    storage = SimpleNamespace(
+        recall_chunks=AsyncMock(return_value=[]), list_listed_namespaces=_explode
+    )
     config = SimpleNamespace(
         search=SimpleNamespace(system_namespace_prefixes=()),
         indexing=SimpleNamespace(project_memory_dirs=[]),
@@ -133,7 +135,7 @@ def _raising_namespace_store() -> tuple:
 
     comp = SimpleNamespace(
         search_pipeline=SimpleNamespace(search=pipeline_mock),
-        storage=SimpleNamespace(list_namespaces=_explode),
+        storage=SimpleNamespace(list_listed_namespaces=_explode),
         config=config,
     )
 
@@ -339,14 +341,14 @@ class TestEmptyResultNamesTheFilter:
         result = self._search(monkeypatch, [*argv, "hello"], namespaces=[("default", 7)])
 
         assert HINT not in result.stderr
-        assert "The index has 7 chunks across 1 namespace" in result.stderr
+        assert "The index lists 7 chunks across 1 namespace" in result.stderr
 
     @pytest.mark.parametrize("argv", [["-t", ","], ["-s", ""], ["--since", ""], ["-l", "0"]])
     def test_recall_never_blames_a_non_empty_index(self, monkeypatch, argv) -> None:
         result = self._recall(monkeypatch, argv, namespaces=[("default", 7)])
 
         assert HINT not in result.stderr
-        assert "The index has 7 chunks across 1 namespace" in result.stderr
+        assert "The index lists 7 chunks across 1 namespace" in result.stderr
 
     def test_no_filter_at_all_reports_the_inventory(self, monkeypatch) -> None:
         """Nothing was filtered and the index is not empty, so the honest
@@ -401,7 +403,7 @@ class TestTheCallerOwnsTheVocabulary:
 
     @staticmethod
     def _storage(namespaces: list[tuple[str, int]]):
-        return SimpleNamespace(list_namespaces=AsyncMock(return_value=namespaces))
+        return SimpleNamespace(list_listed_namespaces=AsyncMock(return_value=namespaces))
 
     @pytest.mark.asyncio
     async def test_the_namespace_label_is_the_caller_s(self) -> None:

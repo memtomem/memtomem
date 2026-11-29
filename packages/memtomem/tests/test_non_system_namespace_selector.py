@@ -290,7 +290,9 @@ class TestCli:
         pipeline = AsyncMock(return_value=([], RetrievalStats()))
         comp = SimpleNamespace(
             search_pipeline=SimpleNamespace(search=pipeline),
-            storage=SimpleNamespace(list_namespaces=AsyncMock(return_value=[("default", 1)])),
+            storage=SimpleNamespace(
+                list_listed_namespaces=AsyncMock(return_value=[("default", 1)])
+            ),
             config=SimpleNamespace(indexing=SimpleNamespace(project_memory_dirs=[])),
         )
 
@@ -316,7 +318,7 @@ class TestCli:
 
         storage = SimpleNamespace(
             recall_chunks=AsyncMock(return_value=[]),
-            list_namespaces=AsyncMock(return_value=[("default", 1)]),
+            list_listed_namespaces=AsyncMock(return_value=[("default", 1)]),
         )
         comp = SimpleNamespace(
             storage=storage,
