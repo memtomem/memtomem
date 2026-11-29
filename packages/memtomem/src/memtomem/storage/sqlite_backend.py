@@ -4126,9 +4126,11 @@ class SqliteBackend(
         assert self._ns is not None
         return await self._ns.list_listed_namespaces()
 
-    async def count_namespace_stored_and_listed(self, namespace: str) -> tuple[int, int]:
+    async def count_namespace_stored_and_listed(
+        self, namespace: str, *, writer: bool = False
+    ) -> tuple[int, int]:
         assert self._ns is not None
-        return await self._ns.count_namespace_stored_and_listed(namespace)
+        return await self._ns.count_namespace_stored_and_listed(namespace, writer=writer)
 
     async def count_chunks_by_namespace(self, namespace: str) -> int:
         assert self._ns is not None

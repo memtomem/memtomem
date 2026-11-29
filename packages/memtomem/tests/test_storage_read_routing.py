@@ -151,6 +151,14 @@ async def test_rename_receipt_count_reads_past_an_open_pool_statement(storage, m
         assert await storage.count_chunks_by_namespace("routed") == 3
 
 
+async def test_listed_rename_receipt_count_reads_past_an_open_pool_statement(storage, monkeypatch):
+    """The Web rename receipt's listed count is read right after the rename commits (#3718)."""
+    await storage.upsert_chunks([_chunk("one.md"), _chunk("two.md")])
+    with pool_reader_mid_statement(storage, monkeypatch):
+        await storage.upsert_chunks([_chunk("three.md")])
+        assert await storage.count_namespace_stored_and_listed("routed", writer=True) == (3, 3)
+
+
 async def test_consolidation_groups_read_past_an_open_pool_statement(storage, monkeypatch):
     """Policies run in sequence: consolidation groups right after expiry deleted rows."""
     expiring = _chunk("expiring.md")

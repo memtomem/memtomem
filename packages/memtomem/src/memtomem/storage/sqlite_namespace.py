@@ -225,20 +225,30 @@ class NamespaceOps:
             ).fetchall()
         return [(row[0], int(row[1])) for row in rows]
 
-    async def count_namespace_stored_and_listed(self, namespace: str) -> tuple[int, int]:
+    async def count_namespace_stored_and_listed(
+        self, namespace: str, *, writer: bool = False
+    ) -> tuple[int, int]:
         """``(stored, listed)`` chunk counts of one namespace, from one statement.
 
         For a surface that decides existence from the stored count and shows
         the listed one: two reads could see a rename land between them. Only
         this namespace's sources are checked against the rule.
+
+        ``writer=True`` reads the writer, for a receipt read straight after its
+        own write committed: a pool connection another thread still has a
+        statement open on keeps serving the snapshot from before it (the same
+        reason :meth:`count_chunks_by_namespace` reads the writer).
         """
-        async with self._lease_txn_read_db() as db:
-            row = db.execute(
-                f"SELECT * FROM (WITH {_LISTED_ONE_NS_CTE} "  # nosec B608
-                "SELECT (SELECT COUNT(*) FROM chunks WHERE namespace = ?), "
-                "COALESCE((SELECT SUM(n) FROM lc), 0))",
-                (namespace, namespace),
-            ).fetchone()
+        sql = (
+            f"SELECT * FROM (WITH {_LISTED_ONE_NS_CTE} "  # nosec B608
+            "SELECT (SELECT COUNT(*) FROM chunks WHERE namespace = ?), "
+            "COALESCE((SELECT SUM(n) FROM lc), 0))"
+        )
+        if writer:
+            row = self._get_db().execute(sql, (namespace, namespace)).fetchone()
+        else:
+            async with self._lease_txn_read_db() as db:
+                row = db.execute(sql, (namespace, namespace)).fetchone()
         return int(row[0]), int(row[1])
 
     async def count_chunks_by_namespace(self, namespace: str) -> int:

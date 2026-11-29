@@ -239,7 +239,7 @@ async def test_mem_activity_says_what_its_columns_count(store):
     assert "Totals: 8 created" in out
     assert out.splitlines()[-1] == (
         "Created and updated count stored chunk rows, held and pending sources "
-        "included; accessed counts recorded accesses."
+        "included; accessed counts recorded accesses, in every namespace."
     )
 
 
@@ -294,6 +294,19 @@ async def test_api_rename_receipt_counts_listed_chunks(store):
     assert mixed.status_code == 200, mixed.text
     # ``mixed`` moves 2 stored chunks and lists 1.
     assert (mixed.json()["chunk_count"], mixed.json()["chunks_moved"]) == (1, 2)
+
+
+async def test_api_rename_receipt_reads_past_an_open_pool_statement(store, monkeypatch):
+    """A pool reader still holding a pre-rename snapshot does not answer the receipt."""
+    from test_storage_read_routing import pool_reader_mid_statement
+
+    with pool_reader_mid_statement(store.storage, monkeypatch):
+        async with _client(store) as client:
+            resp = await client.post("/api/namespaces/default/rename", json={"new_name": "moved"})
+
+    assert resp.status_code == 200, resp.text
+    # ``default`` lists 2 of its 5 stored chunks; all 5 move.
+    assert (resp.json()["chunk_count"], resp.json()["chunks_moved"]) == (2, 5)
 
 
 def test_settings_delete_confirmation_says_held_chunks_go_too():

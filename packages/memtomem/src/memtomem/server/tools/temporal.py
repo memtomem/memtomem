@@ -159,7 +159,7 @@ async def mem_timeline(
 
 _ACTIVITY_NOTE = (
     "\nCreated and updated count stored chunk rows, held and pending sources included; "
-    "accessed counts recorded accesses."
+    "accessed counts recorded accesses, in every namespace."
 )
 
 

@@ -185,8 +185,9 @@ async def rename_namespace(
     # Report the target's resulting total, not the moved-row count: on a merge
     # the two differ, and the list / info endpoints would immediately
     # contradict a moved count. Listed, as those endpoints count (#3718), and
-    # read for that one namespace only.
-    _stored, count = await storage.count_namespace_stored_and_listed(body.new_name)
+    # read for that one namespace only, on the writer: the rename has just
+    # committed, and a pool reader can still hold the snapshot from before it.
+    _stored, count = await storage.count_namespace_stored_and_listed(body.new_name, writer=True)
     meta = await storage.get_namespace_meta(body.new_name)
     return NamespaceRenameResponse(
         namespace=body.new_name,
