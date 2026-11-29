@@ -4095,16 +4095,18 @@ function clearDetail() {
 
 // A Markdown note's YAML frontmatter is shown as metadata, not handed to
 // ``marked``, which reads ``---`` as a rule and ``key: value`` above the
-// closing ``---`` as a heading (#3030). The regex is
-// ``chunking/markdown.py:_FRONT_MATTER_RE`` verbatim, and a span counts only
-// where ``leading_frontmatter`` counts it: ending at a line boundary.
+// closing ``---`` as a heading (#3030). Match the same first closing
+// candidate as ``chunking/markdown.py:_FRONT_MATTER_RE`` and apply
+// ``leading_frontmatter``'s closing-line boundary check.
 const _FRONT_MATTER_RE = /^---\n([\s\S]*?)\n---\n?/;
 
 function _leadingFrontmatter(text) {
   const m = _FRONT_MATTER_RE.exec(text);
   if (!m) return null;
   const span = m[0];
-  return (span.endsWith('\n') || span.length === text.length) ? span : null;
+  if (span.endsWith('\n')) return span;
+  const rest = /^[ \t]*(?:\n|$)/.exec(text.slice(span.length));
+  return rest ? text.slice(0, span.length + rest[0].length) : null;
 }
 
 function _isMarkdownSource(path) {
