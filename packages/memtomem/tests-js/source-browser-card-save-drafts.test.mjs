@@ -182,7 +182,7 @@ describe('a card save keeps other drafts (#3077)', () => {
     expect(n.closest('.document-view')).toBe(null);
     expect(n.previousElementSibling.classList.contains('chunks-browser-header')).toBe(true);
     const english = n.textContent;
-    expect(english).toMatch(/^This file changed\./);
+    expect(english).toMatch(/^This list reloads /);
     await window.I18N.setLang('ko');
     // Not the English fallback ``t`` gives a key missing from ko.json.
     expect(n.textContent).not.toBe(english);
@@ -562,6 +562,19 @@ describe('a detail-panel write refreshes the Sources browser on its file (#3079)
     expect(browserListings(listings)).toEqual([{ path: OTHER, limit: 100 }]);
     expect(doc(window).querySelector('.chunk-card-saved')).toBe(null);
     expect(shownPath(window)).toBe(OTHER);
+  });
+
+  it('a detail save leaves a card with the same id in another file enabled', async () => {
+    // A source migration keeps chunk ids, so a stale search result can name
+    // NOTE while the browser shows the file A now lives in.
+    const { window, listings } = await boot({
+      listing: (path) => (path === OTHER ? [chunk(A, OTHER, 1), chunk(D, OTHER, 4)] : NOTE_CHUNKS()),
+    });
+    await browse(window, OTHER);
+    await detailSave(window, A);
+    expect(card(window, A).classList.contains('chunk-card-saved')).toBe(false);
+    expect(card(window, A).querySelector('.card-edit-btn').disabled).toBe(false);
+    expect(browserListings(listings)).toEqual([{ path: OTHER, limit: 100 }]);
   });
 
   it('a detail save completing first waits for a card save still in flight', async () => {

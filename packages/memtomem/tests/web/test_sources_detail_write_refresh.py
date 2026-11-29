@@ -151,7 +151,7 @@ def test_a_detail_save_waits_for_an_open_card_editor(page: Page, mm_web_url: str
     expect(editor).to_be_visible()
     expect(editor).to_have_value(B_DRAFT)
     expect(browser.locator(".chunks-refresh-held")).to_have_text(
-        "This file changed. The list reloads when all open edits are closed."
+        "This list reloads when all open edits are closed."
     )
     expect(browser.locator(f'.chunk-card[data-chunk-id="{A}"] .card-edit-btn')).to_be_disabled()
     assert len(listings) == before

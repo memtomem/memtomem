@@ -6785,9 +6785,11 @@ function _requestBrowserRefresh(path) {
 // may be showing, even while another tab is in front: its card for the chunk
 // keeps the old text under a retired id, and a listing still in flight read
 // the old rows. Mark that card and refresh the browser, held while an editor
-// is open there (#3079). A browser on another file holds no card with this id,
-// and ``_requestBrowserRefresh`` leaves it alone.
+// is open there (#3079). Only a browser on that file: a source migration keeps
+// chunk ids, so another file's browser can hold a card with this id, and
+// marking it without the refresh would leave it disabled.
 function _refreshBrowserAfterDetailWrite(sourcePath, chunkId) {
+  if (!sourcePath || sourcePath !== STATE.browsedSource) return;
   _markChunkSaved(chunkId);
   _requestBrowserRefresh(sourcePath);
 }
