@@ -182,7 +182,7 @@ describe('a card save keeps other drafts (#3077)', () => {
     expect(n.closest('.document-view')).toBe(null);
     expect(n.previousElementSibling.classList.contains('chunks-browser-header')).toBe(true);
     const english = n.textContent;
-    expect(english).toMatch(/^Saved\./);
+    expect(english).toMatch(/^This list reloads /);
     await window.I18N.setLang('ko');
     // Not the English fallback ``t`` gives a key missing from ko.json.
     expect(n.textContent).not.toBe(english);
@@ -472,5 +472,166 @@ describe('a save never refreshes a view it did not come from (#3077)', () => {
     await browse(window, NOTE, 500);  // Load All, answered with an error
     expect(doc(window).querySelector('#chunks-browser .empty-state')).not.toBe(null);
     expect(window.STATE.browserRefreshPending).toBe(null);
+  });
+});
+
+describe('a detail-panel write refreshes the Sources browser on its file (#3079)', () => {
+  // The detail panel lists the file itself, at limit 500, for its prev/next
+  // buttons; only the browser's own listings (limit 100 here) are counted.
+  const browserListings = (listings) => listings.filter((l) => l.limit !== 500);
+  const A2 = 'a1b2c3d4-0000-4000-8000-0000000000a2';
+  const result = (c) => ({ chunk: c, score: 0.5, rank: 1, source: 'bm25' });
+  const dSave = () => doc(window_).getElementById('d-save-btn');
+  let window_;
+
+  // Opens chunk ``id`` of NOTE in the detail panel's editor and clicks Save.
+  async function detailSave(window, id) {
+    window_ = window;
+    window.showDetail(result(chunk(id, NOTE, 1)));
+    window._setDetailMode('edit');
+    await settle(window);
+    doc(window).getElementById('d-editor').value = `${id.slice(-1)} edited in detail`;
+    dSave().click();
+    await settle(window);
+  }
+
+  async function detailDelete(window, id) {
+    window.showDetail(result(chunk(id, NOTE, 1)));
+    doc(window).getElementById('d-delete-btn').click();
+    await settle(window);
+  }
+
+  it.each([
+    ['save', detailSave],
+    ['delete', detailDelete],
+  ])('a detail %s with no editor open refetches the cards at once', async (_, write) => {
+    const { window, listings } = await boot();
+    await browse(window, NOTE);
+    await write(window, A);
+    expect(browserListings(listings)).toEqual([{ path: NOTE, limit: 100 }, { path: NOTE, limit: 100 }]);
+    expect(notice(window)).toBe(null);
+  });
+
+  it.each([
+    ['save', detailSave],
+    ['delete', detailDelete],
+  ])('a detail %s holds the refresh while a card editor is open', async (_, write) => {
+    const { window, listings } = await boot();
+    await browse(window, NOTE);
+    const editor = await openCard(window, B, 'B draft');
+
+    await write(window, A);
+    expect(browserListings(listings)).toHaveLength(1);
+    expect(editor.isConnected).toBe(true);
+    expect(editor.value).toBe('B draft');
+    expect(notice(window).textContent).toBe(window.t('chunks.refresh_held'));
+    expect(card(window, A).classList.contains('chunk-card-saved')).toBe(true);
+    expect(card(window, A).querySelector('.card-edit-btn').disabled).toBe(true);
+
+    cancelBtn(card(window, B)).click();
+    await settle(window);
+    expect(browserListings(listings)).toEqual([{ path: NOTE, limit: 100 }, { path: NOTE, limit: 100 }]);
+    expect(notice(window)).toBe(null);
+  });
+
+  it('a listing that read the rows before the save never lands', async () => {
+    const old = gate();
+    const { window } = await boot({
+      listing: (path, n) => {
+        if (n === 0) return NOTE_CHUNKS();
+        if (n === 1) return old.p.then(() => NOTE_CHUNKS());
+        return [chunk(A2, NOTE, 1), chunk(B, NOTE, 4)];
+      },
+    });
+    await browse(window, NOTE);
+    window.browseSource(NOTE);  // e.g. a tab return's reload, still in flight
+    await settle(window);
+
+    await detailSave(window, A);
+    expect(card(window, A2)).not.toBe(null);
+    old.release();
+    await settle(window);
+    expect(card(window, A2)).not.toBe(null);
+    expect(card(window, A)).toBe(null);
+  });
+
+  it('a detail save on another file leaves the browser alone', async () => {
+    const { window, listings } = await boot();
+    await browse(window, OTHER);
+    await detailSave(window, A);
+    expect(browserListings(listings)).toEqual([{ path: OTHER, limit: 100 }]);
+    expect(doc(window).querySelector('.chunk-card-saved')).toBe(null);
+    expect(shownPath(window)).toBe(OTHER);
+  });
+
+  it('a save the server places in another file refreshes that file', async () => {
+    // A source migration keeps chunk ids: the result still names NOTE, the
+    // PATCH response names OTHER, where A now lives and the browser is.
+    const { window, listings } = await boot({
+      listing: (path) => (path === OTHER ? [chunk(A, OTHER, 1), chunk(D, OTHER, 4)] : NOTE_CHUNKS()),
+      patch: async (id) => ok({ id, source_file: OTHER }),
+    });
+    await browse(window, OTHER);
+    await detailSave(window, A);
+    expect(browserListings(listings)).toEqual([
+      { path: OTHER, limit: 100 }, { path: OTHER, limit: 100 },
+    ]);
+  });
+
+  it('with no confirmed path, a card with the same id in another file stays enabled', async () => {
+    // The response carries no ``source_file`` (as a delete's does not), so
+    // only the result's NOTE is known: OTHER's card is neither marked nor
+    // refreshed, rather than marked and left disabled.
+    const { window, listings } = await boot({
+      listing: (path) => (path === OTHER ? [chunk(A, OTHER, 1), chunk(D, OTHER, 4)] : NOTE_CHUNKS()),
+    });
+    await browse(window, OTHER);
+    await detailSave(window, A);
+    expect(card(window, A).classList.contains('chunk-card-saved')).toBe(false);
+    expect(card(window, A).querySelector('.card-edit-btn').disabled).toBe(false);
+    expect(browserListings(listings)).toEqual([{ path: OTHER, limit: 100 }]);
+  });
+
+  it('a detail save completing first waits for a card save still in flight', async () => {
+    const gates = { [A]: gate(), [B]: gate() };
+    const { window, listings } = await boot({
+      patch: async (id) => { await gates[id].p; return null; },
+    });
+    await browse(window, NOTE);
+    await openCard(window, B, 'B edited');
+    saveBtn(card(window, B)).click();
+    await settle(window);
+    const pendingDetail = detailSave(window, A);
+
+    gates[A].release();
+    await pendingDetail;
+    expect(browserListings(listings)).toHaveLength(1);
+    expect(textarea(card(window, B)).value).toBe('B edited');
+
+    gates[B].release();
+    await settle(window);
+    expect(browserListings(listings)).toHaveLength(2);
+  });
+
+  it('a card save completing first refreshes, and the later detail save refreshes again', async () => {
+    // The card save's listing can predate the detail write, so the detail
+    // save's own refresh is the one that is known to include it.
+    const gates = { [A]: gate(), [B]: gate() };
+    const { window, listings } = await boot({
+      patch: async (id) => { await gates[id].p; return null; },
+    });
+    await browse(window, NOTE);
+    await openCard(window, B, 'B edited');
+    saveBtn(card(window, B)).click();
+    await settle(window);
+    const pendingDetail = detailSave(window, A);
+
+    gates[B].release();
+    await settle(window);
+    expect(browserListings(listings)).toHaveLength(2);
+
+    gates[A].release();
+    await pendingDetail;
+    expect(browserListings(listings)).toHaveLength(3);
   });
 });
