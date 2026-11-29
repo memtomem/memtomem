@@ -15,12 +15,18 @@ depends on each option's own parser (``--scope ''`` filters, ``--tag-filter
 so every case answered raised another, and the answers had to stay in step
 with parsers this module does not own.
 
-Reading ``list_namespaces()`` settles the only question that matters for the
-original complaint — is the index actually empty — and it settles it by
-observation. So:
+The hint is still the answer when nothing is *listed*: an empty index, or
+one whose every chunk is in a held or pending source, which ``mm status``
+reports as held and pending.
 
-* empty store → the index hint, which is right there;
-* a ``--namespace`` that matches nothing the store has → say exactly that,
+Reading ``list_listed_namespaces()`` settles the question that matters for the
+original complaint — does the index list anything — and it settles it by
+observation. It counts what the Sources tree lists, leaving out held and
+pending sources (#3718), so a namespace whose only chunks are held is not
+reported as holding something. So:
+
+* nothing listed → the index hint, which points at ``mm status``;
+* a ``--namespace`` that matches nothing listed → say exactly that,
   because ``NamespaceFilter.matches`` is the same question the query asked;
 * otherwise → report what the index holds and what the command included,
   and claim nothing about which option is responsible.
@@ -43,7 +49,7 @@ _MAX_LISTED = 8
 
 
 class _NamespaceLister(Protocol):
-    async def list_namespaces(self) -> list[tuple[str, int]]: ...
+    async def list_listed_namespaces(self) -> list[tuple[str, int]]: ...
 
 
 def _count_flag_suggestion(namespace: str, count_flag: str, namespace_label: str) -> str | None:
@@ -140,9 +146,10 @@ async def explain_empty_result(
 
     from memtomem.models import InvalidNamespaceFilterError, NamespaceFilter
 
-    known = await storage.list_namespaces()
+    known = await storage.list_listed_namespaces()
     if not known:
-        # Nothing indexed anywhere: the index really is the answer.
+        # Nothing listed anywhere: the index, and ``mm status`` (which counts
+        # held sources), is the answer.
         return INDEX_HINT
 
     if namespace is not None:
@@ -155,8 +162,8 @@ async def explain_empty_result(
         if parsed is not None and not any(parsed.matches(name) for name, _ in known):
             lines = [
                 f"No results found: {namespace_label} {namespace!r} matches none of the "
-                "namespaces this index has.",
-                f"Indexed namespaces: {_format_namespaces(known)}",
+                "namespaces with chunks listed under the Sources visibility rule.",
+                f"Listed namespaces: {_format_namespaces(known)}",
             ]
             suggestion = (
                 _count_flag_suggestion(namespace, count_flag, namespace_label)
@@ -169,7 +176,7 @@ async def explain_empty_result(
 
     total = sum(count for _, count in known)
     inventory = (
-        f"No results found. The index has {_plural(total, 'chunk')} across "
+        f"No results found. The index lists {_plural(total, 'chunk')} across "
         f"{_plural(len(known), 'namespace')}"
     )
     trailer = f" {scope_note}" if scope_note else ""

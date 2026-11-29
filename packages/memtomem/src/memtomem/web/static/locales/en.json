@@ -1601,7 +1601,7 @@
   "confirm.emb_reset_msg": "WARNING: All indexed vectors will be deleted. New config: {provider}/{model} (dim {dimension}). Re-indexing required afterwards.",
   "confirm.emb_reset_btn": "Reset",
   "confirm.ns_delete_title": "Delete Namespace",
-  "confirm.ns_delete_msg": "Delete all chunks in namespace '{name}'? This cannot be undone.",
+  "confirm.ns_delete_msg": "Delete all chunks in namespace '{name}'? This includes chunks of held or pending sources, which the listed count leaves out. This cannot be undone.",
   "confirm.chunk_delete_title": "Delete Chunk",
   "confirm.chunk_delete_msg": "This will permanently remove {lines} from the source file \"{source}\" and delete the chunk from the index. This cannot be undone.",
   "confirm.chunk_delete_simple_msg": "Delete this chunk (lines {start}\u2013{end})",

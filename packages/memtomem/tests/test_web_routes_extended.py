@@ -255,6 +255,11 @@ def app(_isolated_config_paths: Path):
         ]
     )
     storage.list_namespaces = AsyncMock(return_value=[("default", 30), ("work", 12)])
+    storage.list_listed_namespaces = AsyncMock(return_value=[("default", 30), ("work", 12)])
+    _ns_counts = {"default": 30, "work": 12}
+    storage.count_namespace_stored_and_listed = AsyncMock(
+        side_effect=lambda ns, **_kw: (_ns_counts.get(ns, 0), _ns_counts.get(ns, 0))
+    )
     storage.get_namespace_meta = AsyncMock(
         return_value={"description": "General", "color": "#3b82f6"}
     )
@@ -2465,7 +2470,7 @@ class TestNamespaceCRUD:
         app.state.storage.rename_namespace = AsyncMock(
             return_value=NamespaceRenameResult(chunks_moved=30, metadata_renamed=True, merged=False)
         )
-        app.state.storage.count_chunks_by_namespace = AsyncMock(return_value=30)
+        app.state.storage.count_namespace_stored_and_listed = AsyncMock(return_value=(30, 30))
         resp = await client.post(
             "/api/namespaces/default/rename",
             json={"new_name": "general"},
@@ -2498,7 +2503,7 @@ class TestNamespaceCRUD:
         app.state.storage.rename_namespace = AsyncMock(
             return_value=NamespaceRenameResult(chunks_moved=2, metadata_renamed=False, merged=True)
         )
-        app.state.storage.count_chunks_by_namespace = AsyncMock(return_value=7)
+        app.state.storage.count_namespace_stored_and_listed = AsyncMock(return_value=(7, 7))
         resp = await client.post(
             "/api/namespaces/default/rename",
             json={"new_name": "general", "merge": True},
@@ -2513,7 +2518,7 @@ class TestNamespaceCRUD:
                 chunks_moved=2, metadata_renamed=False, merged=True, duplicates_dropped=3
             )
         )
-        app.state.storage.count_chunks_by_namespace = AsyncMock(return_value=7)
+        app.state.storage.count_namespace_stored_and_listed = AsyncMock(return_value=(7, 7))
         resp = await client.post(
             "/api/namespaces/default/rename",
             json={"new_name": "general", "merge": True},
@@ -2525,7 +2530,7 @@ class TestNamespaceCRUD:
         app.state.storage.rename_namespace = AsyncMock(
             return_value=NamespaceRenameResult(chunks_moved=0, metadata_renamed=False, merged=False)
         )
-        app.state.storage.count_chunks_by_namespace = AsyncMock(return_value=12)
+        app.state.storage.count_namespace_stored_and_listed = AsyncMock(return_value=(12, 12))
         resp = await client.post(
             "/api/namespaces/ghost/rename",
             json={"new_name": "general"},
@@ -2619,7 +2624,7 @@ class TestNamespaceCRUD:
         app.state.storage.rename_namespace = AsyncMock(
             return_value=NamespaceRenameResult(chunks_moved=4, metadata_renamed=False, merged=False)
         )
-        app.state.storage.count_chunks_by_namespace = AsyncMock(return_value=4)
+        app.state.storage.count_namespace_stored_and_listed = AsyncMock(return_value=(4, 4))
         resp = await client.post("/api/namespaces/!system/rename", json={"new_name": "rescued"})
         assert resp.status_code == 200
         assert resp.json()["namespace"] == "rescued"
@@ -2661,6 +2666,8 @@ class TestNamespaceProdTier:
             ]
         )
         storage.list_namespaces = AsyncMock(return_value=[("default", 1)])
+        storage.list_listed_namespaces = AsyncMock(return_value=[("default", 1)])
+        storage.count_namespace_stored_and_listed = AsyncMock(return_value=(1, 1))
         storage.set_namespace_meta = AsyncMock()
         storage.get_namespace_meta = AsyncMock(
             return_value={"description": "Updated", "color": "#abcdef"}

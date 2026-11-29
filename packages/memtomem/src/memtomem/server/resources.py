@@ -113,9 +113,9 @@ async def sources_page_resource(
 
 @mcp.resource("memtomem://namespaces")
 async def namespaces_resource() -> str:
-    """List all namespaces and their chunk counts."""
+    """List namespaces and their chunks listed under the Sources visibility rule."""
     app = await _get_active_app_initialized()
-    ns_list = await app.storage.list_namespaces()
+    ns_list = await app.storage.list_listed_namespaces()
     result = [{"namespace": ns, "chunks": count} for ns, count in ns_list]
     return json.dumps(result, indent=2)
 

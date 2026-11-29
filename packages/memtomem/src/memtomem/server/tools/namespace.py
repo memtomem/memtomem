@@ -26,12 +26,17 @@ from memtomem.services import namespace_management
 async def mem_ns_list(
     ctx: CtxType = None,
 ) -> str:
-    """List all namespaces and their chunk counts."""
+    """List namespaces and how many chunks each has listed under the Sources visibility rule.
+
+    Chunks of held or pending sources are not counted, and a namespace with
+    none listed is left out; rename and delete still find it by its stored
+    chunks.
+    """
     app = await _get_app_initialized(ctx)
-    ns_list = await app.storage.list_namespaces()
+    ns_list = await app.storage.list_listed_namespaces()
 
     if not ns_list:
-        return "No namespaces found (index is empty)."
+        return "No namespaces have chunks listed under the Sources visibility rule."
 
     parts = [f"Namespaces ({len(ns_list)} total):\n"]
     for ns, count in ns_list:
