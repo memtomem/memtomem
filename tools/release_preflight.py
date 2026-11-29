@@ -62,8 +62,42 @@ _FetchJSON = Callable[[str, float], tuple[int, Any]]
 # Decode errors have separate policies. ``_request_json``, which serves the PyPI
 # metadata checks and the MCP registry version lookup, treats a JSON or Unicode
 # decoding error as terminal; CI polling aborts on the third consecutive API error
-# (two retries).
+# (two retries). The OpenCode PyPI probe retries this family and 429/5xx a bounded
+# number of times (``_retry_transient``); the MCP registry version lookup does not.
 _HTTP_TRANSPORT_ERRORS = (OSError, http.client.HTTPException)
+_TRANSIENT_ATTEMPTS = 3
+_TRANSIENT_DELAY_SECONDS = 2.0
+
+
+def _retry_transient(fetch_json: _FetchJSON, *, sleep: Callable[[float], None]) -> _FetchJSON:
+    """Retry a transport failure or a 429/5xx answer; pass every other outcome through.
+
+    Only for a probe whose sole passing answer is a complete, valid 200 from the call
+    that ends the retries: a failed attempt it discards could not have passed anyway.
+    """
+
+    def fetch(url: str, timeout: float) -> tuple[int, Any]:
+        attempts = _TRANSIENT_ATTEMPTS
+        for attempt in range(1, attempts + 1):
+            try:
+                status, payload = fetch_json(url, timeout)
+            except _ProbePending as exc:
+                if attempt == attempts:
+                    raise
+                reason = str(exc)
+            else:
+                if attempt == attempts or not (status == 429 or 500 <= status < 600):
+                    return status, payload
+                reason = f"HTTP {status} at {url}"
+            delay = _TRANSIENT_DELAY_SECONDS * attempt
+            print(
+                f"Retrying in {delay:g}s after attempt {attempt} of {attempts}: {reason}",
+                file=sys.stderr,
+            )
+            sleep(delay)
+        raise AssertionError("unreachable")
+
+    return fetch
 
 
 def _request_json(url: str, timeout: float) -> tuple[int, Any]:
@@ -162,7 +196,12 @@ def _contract_launch_args(repo_root: Path) -> tuple[str, list[str]]:
     return version, ["--python", python, "--from", requirement, "memtomem-server"]
 
 
-def validate_opencode_pypi(repo_root: Path, *, fetch_json: _FetchJSON | None = None) -> str:
+def validate_opencode_pypi(
+    repo_root: Path,
+    *,
+    fetch_json: _FetchJSON | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+) -> str:
     """Require the core version actually pinned by OpenCode to exist on PyPI."""
     version, requirement = _contract_core_requirement(repo_root)
     generated = (repo_root / "packages/opencode-memtomem/src/generated.ts").read_text(
@@ -187,7 +226,9 @@ def validate_opencode_pypi(repo_root: Path, *, fetch_json: _FetchJSON | None = N
     if generated.count("MCP_LAUNCH_ARGS") != 1 or rendered != [launch]:
         raise ReleaseCheckError(f"OpenCode generated MCP_LAUNCH_ARGS does not match {launch!r}")
     try:
-        _probe_pypi_release(version, fetch_json=fetch_json or _request_json)
+        _probe_pypi_release(
+            version, fetch_json=_retry_transient(fetch_json or _request_json, sleep=sleep)
+        )
     except ReleaseCheckError as exc:
         raise ReleaseCheckError(
             f"OpenCode cannot publish while memtomem=={version} is unverified: {exc}. "
@@ -310,6 +351,13 @@ def validate_registry_publish(
         f"https://registry.modelcontextprotocol.io/v0.1/servers/{name}/versions/{version}"
         "?include_deleted=true"
     )
+    # One attempt on purpose: this gate passes on 404, and a retry can discard a response
+    # urllib has already begun to read (a timeout while reading the headers raises from
+    # urlopen like a refused connection) and then pass on a later 404. A transient failure
+    # needs a job rerun.
+    # 404 is the documented absence answer of this exact-version route. No second probe
+    # backs it: a server-list lookup that also returned 404 could not tell a missing server
+    # from a broken route, so the log names the route that was read as absence instead.
     status, _ = fetch_json(url, 10)
     if status == 200:
         raise ReleaseCheckError(
@@ -320,6 +368,7 @@ def validate_registry_publish(
         raise ReleaseCheckError(
             f"cannot confirm registry version is unused: HTTP {status} at {url}"
         )
+    print(f"Treating HTTP 404 for requested URL {url} as version absence", file=sys.stderr)
     return version
 
 
