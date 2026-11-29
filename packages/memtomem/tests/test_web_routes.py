@@ -690,7 +690,9 @@ class TestStats:
         assert data["home_recent_sources"] == []
         assert data["home_file_type_distribution"] == []
         assert data["home_total_source_size"] == 0
-        app.state.storage.get_listed_stats.assert_awaited_once_with(distribution=True)
+        app.state.storage.get_listed_stats.assert_awaited_once_with(
+            distribution=True, project_local_roots=frozenset()
+        )
         app.state.storage.get_source_files_with_counts.assert_not_called()
 
     @pytest.mark.parametrize(
@@ -709,8 +711,31 @@ class TestStats:
         assert data["stored_chunks"] == 50
         assert data["chunk_size_distribution"] == []
         assert data["home_sources"] == []
-        app.state.storage.get_listed_stats.assert_awaited_once_with(distribution=False)
+        app.state.storage.get_listed_stats.assert_awaited_once_with(
+            distribution=False, project_local_roots=frozenset()
+        )
         app.state.storage.get_source_files_with_counts.assert_not_called()
+
+    async def test_stats_passes_the_resolved_project_roots_to_the_count(
+        self, app, client: AsyncClient, tmp_path
+    ):
+        """The tier rule's roots reach storage resolved, from the request's config (#3719)."""
+        local = tmp_path / "proj" / ".memtomem" / "memories.local"
+        local.mkdir(parents=True)
+        (tmp_path / "other").mkdir()
+        # Registered through ``..``, so passing the configured spelling straight
+        # through would not match the canonical target.
+        configured = tmp_path / "other" / ".." / "proj" / ".memtomem" / "memories.local"
+        app.state.config.indexing.project_memory_dirs = [configured]
+
+        resp = await client.get("/api/stats", params={"totals_only": "true"})
+
+        assert resp.status_code == 200
+        canonical = local.resolve()
+        assert str(canonical) != str(configured)
+        app.state.storage.get_listed_stats.assert_awaited_once_with(
+            distribution=False, project_local_roots=frozenset({canonical})
+        )
 
     async def test_stats_resolves_each_project_root_once_per_request(
         self, app, client: AsyncClient, tmp_path, monkeypatch
