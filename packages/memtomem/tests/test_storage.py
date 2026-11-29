@@ -157,6 +157,33 @@ class TestChunkCRUD:
         ) == ["a", "b"]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("stored", "tags"),
+        [
+            ('{"a": 1, "b": 2}', ("a", "b")),  # iterates as its keys
+            ('"ab"', ("a", "b")),  # iterates as its characters
+            ("{}", ()),
+            ('""', ()),
+            ('[{"a": 1}]', ("a",)),  # an array a set cannot hold
+        ],
+    )
+    async def test_update_chunk_metadata_rewrites_a_value_that_holds_no_tag_set(
+        self, storage, stored, tags
+    ):
+        chunk = _make_chunk("unusable tags payload")
+        chunk.metadata = dataclasses.replace(chunk.metadata, tags=tags)
+        await storage.upsert_chunks([chunk])
+        db = storage._get_db()
+        db.execute("UPDATE chunks SET tags=? WHERE id=?", (stored, str(chunk.id)))
+        db.commit()
+
+        assert await storage.update_chunk_metadata([chunk]) == 1
+        assert await storage.update_chunk_metadata([chunk]) == 0
+        assert json.loads(
+            db.execute("SELECT tags FROM chunks WHERE id=?", (str(chunk.id),)).fetchone()[0]
+        ) == list(tags)
+
+    @pytest.mark.asyncio
     async def test_update_chunk_metadata_refreshes_the_validity_window(self, storage):
         """The frontmatter validity window is metadata too (#2140)."""
         chunk = _make_chunk("validity refresh payload")
