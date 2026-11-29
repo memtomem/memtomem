@@ -66,12 +66,20 @@ class SourceVisibility:
         return frozenset(reasons), source_scope
 
 
-async def load_source_visibility(storage: StorageBackend, config) -> SourceVisibility:
-    """Read the held and pending set once and pin this request's config."""
+async def load_source_visibility(
+    storage: StorageBackend, config, *, resolved_roots: frozenset[Path] | None = None
+) -> SourceVisibility:
+    """Read the held and pending set once and pin this request's config.
+
+    ``resolved_roots`` passes the project roots a caller already resolved for
+    the same request, so they are resolved once.
+    """
     held = frozenset(str(path) for path in await hidden_source_paths(storage))
     project_memory_dirs = tuple(config.indexing.project_memory_dirs)
+    if resolved_roots is None:
+        resolved_roots = resolve_project_memory_dirs(project_memory_dirs)
     return SourceVisibility(
         held=held,
         project_memory_dirs=project_memory_dirs,
-        resolved_project_roots=resolve_project_memory_dirs(project_memory_dirs),
+        resolved_project_roots=resolved_roots,
     )
