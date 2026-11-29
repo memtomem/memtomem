@@ -726,6 +726,74 @@ class TestCheckServerLivenessStoreScope:
         assert state.alive is True
         assert state.pid_file is not None and state.pid_file.name == server_pid_path(db).name
 
+    def test_scoped_probe_derives_its_pid_name_once(
+        self, rt: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """The branch and the file name come from one digest (#3421).
+
+        Two derivations could disagree, for example when a link is replaced
+        between them: the probe would then take the scoped branch, look at
+        ``server.pid`` twice and report dead while this store's file is held.
+        """
+        import memtomem._runtime_paths as runtime_paths
+        import memtomem.cli._liveness as liveness
+        from memtomem._runtime_paths import server_pid_path
+
+        db = tmp_path / "store" / "memtomem.db"
+        expected = server_pid_path(db).name
+        real = runtime_paths.store_pid_digest
+        calls: list[object] = []
+
+        def first_then_none(db_path):
+            calls.append(db_path)
+            return real(db_path) if len(calls) == 1 else None
+
+        monkeypatch.setattr(runtime_paths, "store_pid_digest", first_then_none)
+        monkeypatch.setattr(liveness, "store_pid_digest", first_then_none, raising=False)
+        with self._hold(rt / expected):
+            state = liveness.check_server_liveness(db)
+
+        assert state.alive is True
+        assert state.pid_file is not None and state.pid_file.name == expected
+        assert len(calls) == 1
+
+    def test_scoped_probe_fails_closed_when_the_runtime_dir_is_unresolvable(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Naming the scoped file must not look up the runtime dir outside the
+        probe's fail-closed handling (#3421)."""
+        import memtomem._runtime_paths as runtime_paths
+        import memtomem.cli._liveness as liveness
+
+        def _boom():
+            raise OSError("no runtime dir")
+
+        monkeypatch.setattr(runtime_paths, "runtime_dir", _boom)
+        monkeypatch.setattr(liveness, "runtime_dir", _boom)
+
+        state = liveness.check_server_liveness(tmp_path / "store" / "memtomem.db")
+
+        assert state.alive is True
+        assert state.probe_error is not None
+
+    def test_a_store_without_a_digest_still_sees_scoped_holders(
+        self, rt: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A supplied path whose digest is ``None`` scans every ``server-*.pid``,
+        so a server that named its file before the path became unstat-able is
+        still seen."""
+        import memtomem._runtime_paths as runtime_paths
+        import memtomem.cli._liveness as liveness
+
+        monkeypatch.setattr(runtime_paths, "store_pid_digest", lambda db_path: None)
+        monkeypatch.setattr(liveness, "store_pid_digest", lambda db_path: None, raising=False)
+        held = rt / "server-aaaaaaaaaaaaaaaa.pid"
+        with self._hold(held):
+            state = liveness.check_server_liveness(tmp_path / "store" / "memtomem.db")
+
+        assert state.alive is True
+        assert state.pid_file is not None and state.pid_file.name == held.name
+
     def test_scoped_probe_ignores_foreign_store_holder(self, rt: Path, tmp_path: Path):
         from memtomem._runtime_paths import server_pid_path
         from memtomem.cli._liveness import check_server_liveness
