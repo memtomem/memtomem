@@ -7,6 +7,13 @@
     "block": "---\ntags: [alpha]\nowner: zqxvteam\n---"
   },
   {
+    "name": "padded_close",
+    "file": "---\ntags: [alpha]\nowner: zqxvteam\n--- \t\n\nBody text here.\n",
+    "content": "---\ntags: [alpha]\nowner: zqxvteam\n--- \t\n\nBody text here.",
+    "leading": true,
+    "block": "---\ntags: [alpha]\nowner: zqxvteam\n--- \t"
+  },
+  {
     "name": "topic_prose",
     "file": "# Topic\n---\nThis is prose\n---\nBody.\n",
     "content": "---\nThis is prose\n---\nBody.",
@@ -80,6 +87,13 @@
     "name": "close_trail",
     "file": "---\ntags: x\n--- x\nBody\n---\n",
     "content": "---\ntags: x\n--- x\nBody\n---",
+    "leading": false,
+    "block": null
+  },
+  {
+    "name": "close_nbsp",
+    "file": "---\ntags: x\n---\u00a0\nBody\n---\n",
+    "content": "---\ntags: x\n---\u00a0\nBody\n---",
     "leading": false,
     "block": null
   },
