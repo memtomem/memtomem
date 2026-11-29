@@ -39,20 +39,26 @@ DEMO_QUERIES = {
 }
 
 
+def tree_digests(root, label):
+    """Hash every file under root, refusing a link at root or below it before reading any."""
+    if root.is_symlink():
+        raise ValueError(f"{label} 샘플 폴더가 심볼릭 링크입니다. 원본을 복구하세요.")
+    if not root.is_dir():
+        raise ValueError(f"{label} 샘플 폴더가 없습니다. 전체 저장소의 원본을 복구하세요.")
+    paths = sorted(root.rglob("*"))
+    if any(path.is_symlink() for path in paths):
+        raise ValueError(f"{label} 샘플에 심볼릭 링크가 있습니다. 원본을 복구하세요.")
+    return {path: hashlib.sha256(path.read_bytes()).hexdigest() for path in paths if path.is_file()}
+
+
 def product_snapshot(project):
     """Hash precisely the authored corpus, product and incidents, including its file inventory."""
+    if project.is_symlink():
+        raise ValueError("project 샘플 폴더가 심볼릭 링크입니다. 원본을 복구하세요.")
     files = {}
     for name in AUTHORED:
-        folder = project / name
-        if not folder.is_dir() or folder.is_symlink():
-            raise ValueError(f"{name} 샘플 폴더가 없습니다. 전체 저장소의 원본을 복구하세요.")
-        paths = sorted(folder.rglob("*"))
-        if any(path.is_symlink() for path in paths):
-            raise ValueError(f"{name} 샘플에 심볼릭 링크가 있습니다. 원본을 복구하세요.")
-        for path in paths:
-            if path.is_file():
-                digest = hashlib.sha256(path.read_bytes()).hexdigest()
-                files[path.relative_to(project).as_posix()] = digest
+        for path, digest in tree_digests(project / name, name).items():
+            files[path.relative_to(project).as_posix()] = digest
     return files
 
 
@@ -144,13 +150,12 @@ def require_fragments(item):
 
 
 def source_snapshot():
-    roots = (ROOT / "project", SLATEHARBOR / "project")
-    return {
-        str(path): hashlib.sha256(path.read_bytes()).hexdigest()
-        for root in roots
-        for path in sorted(root.rglob("*"))
-        if path.is_file()
-    }
+    """Hash both sample trees; each refuses a symbolic link in it before reading its files."""
+    files = {}
+    for root in (ROOT / "project", SLATEHARBOR / "project"):
+        label = f"{root.parent.name}/{root.name}"
+        files.update({str(path): digest for path, digest in tree_digests(root, label).items()})
+    return files
 
 
 def check_reindexed_source(lab, source, expected, obsolete):
@@ -181,6 +186,8 @@ def validate():
     # Evaluation answers are deliberately outside both indexed source trees.
     cases = json.loads((ROOT / "evaluation.json").read_text(encoding="utf-8"))["cases"]
     validate_cases(cases)
+    # The manifest check comes first, so a changed authored corpus fails on it.
+    verify_product_sources(ROOT)
     before = source_snapshot()
     checked = []
     with make_lab() as lab:
