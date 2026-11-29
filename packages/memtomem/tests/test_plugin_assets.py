@@ -2758,10 +2758,27 @@ def test_project_workflows_guide_matches_the_workflow_contract() -> None:
     core = re.escape(contract["core"]["version"])
     assert re.search(rf"memtomem\s+`{core}`", guide)
     token_end = r"(?=[\s,;·]|\.(?!\S)|$)"
+    pin_patterns = [rf"memtomem\s+`{core}`"]
     for plugin in ("claude", "codex", "opencode", "kimi", "antigravity", "cursor"):
         version = contract["plugins"][f"{plugin}_version"]
         pattern = rf"`{plugin}`\s+{re.escape(version)}{token_end}"
         assert re.search(pattern, guide), (plugin, version)
+        pin_patterns.append(pattern)
+    # #3736: those are the versions this checkout pins, and the tag-published channels lag
+    # behind them, so the paragraph that lists them all says both rather than "shipped".
+    version_paragraphs = [
+        " ".join(paragraph.split())
+        for paragraph in re.split(r"\n\s*\n", guide)
+        if all(re.search(pattern, paragraph) for pattern in pin_patterns)
+    ]
+    assert len(version_paragraphs) == 1, version_paragraphs
+    assert "as this checkout's contract pins them" in version_paragraphs[0]
+    assert (
+        "A version listed here can be ahead of what npm (the OpenCode plugin) and the Claude "
+        "plugin directory serve: each of those gets a version only once that plugin's own "
+        "tagged release has published it, which happens after the version bump merges."
+    ) in version_paragraphs[0]
+    assert "as shipped with memtomem" not in flat_guide
 
     # README "Works with": the packages marked with the loop are the shipped hosts, no more.
     readme_labels = {

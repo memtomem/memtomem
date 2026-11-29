@@ -7,6 +7,17 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **The Web UI header totals and the Home chunk-size chart also leave out `project_local`
+  sources, as the Sources tree does (#3719).** The 0.7.15 counts (#3115) still included every
+  residency tier, so a registered project's `.memtomem/memories.local` drafts raised the
+  header and the Home **Chunks** tile while the Sources tree and the Home list hid them.
+  `GET /api/stats` now applies the tier rule in the same SQL statement, against the
+  registered project roots bound as one JSON array, and `totals_only` still reads in one
+  statement. With one registered root over 500 of 5,000 sources, that totals read went from
+  13.9 ms to 18.6 ms (median of 15, one macOS run). The SQL compares the stored key, where
+  the Sources tree resolves it first, so a key that now resolves elsewhere, a case-only
+  difference on Windows, or a Unicode-form difference on macOS can count differently there.
+
 - **Namespace counts leave out held and pending sources, and `mem_stats` says it counts
   stored rows (#3718).** `mem_ns_list` named a namespace whose only source was held, with
   chunks a search naming it does not return. `mem_ns_list`, `memtomem://namespaces`,
@@ -14,12 +25,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   `mm agent list` now count chunks under the Sources tree's held/pending rule; `mm shell`
   stats counts namespaces that way and labels its chunk and source counts as stored.
   `mem_ns_list`, the resource and the hint leave out a namespace with none listed.
-  `GET /api/namespaces` (the Settings cards) and
-  `mm agent list` keep it at 0, so it can still be managed there; the Settings delete
-  confirmation says that held and pending chunks are deleted too. Rename, delete and the
-  404 of `GET /api/namespaces/{ns}` still find a namespace by its stored rows. `mem_stats`
-  keeps the stored counts and labels them `Stored chunks` / `Stored sources`, and
-  `mem_activity` ends with a line saying what its columns count.
+  `GET /api/namespaces` (the Settings cards) and `mm agent list` keep it at 0, so it can
+  still be managed there; the Settings delete confirmation says that held and pending
+  chunks are deleted too. Rename, delete and the 404 of `GET /api/namespaces/{ns}` still
+  find a namespace by its stored rows. `mem_stats` keeps the stored counts and labels them
+  `Stored chunks` / `Stored sources`, and `mem_activity` ends with a line saying what its
+  columns count.
 
 ## [0.7.15] — 2026-11-29
 
