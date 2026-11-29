@@ -227,12 +227,14 @@ memory text, or the request.
    worktree, finds no match, and neither does a long root path whose folder name a host may
    shorten.
    Then call `mem_search` once more with `namespace="!system"`, `scope="user"`,
-   `source_filter="*/.codex/memories/*"`, `top_k=5`, and `output_format="structured"` to look
-   for the same learning in Codex CLI's memory. Codex keeps one tree for every repository, and
-   this workflow does not check which repository a result is about, so a Codex result is never
-   cited in the item, never skips it, and is not a host-native match. When the call returns a
-   `results` array, count its entries for the report; when it returns an error instead, keep
-   the error for the report and give no count.
+   `source_filter="*/.codex/memories/*"`, `top_k=5`, `output_format="structured"`, and
+   `record=false` to look for the same learning in Codex CLI's memory. Codex keeps one tree for
+   every repository, and this workflow does not check which repository a result is about, so a
+   Codex result is never cited in the item, never skips it, and is not a host-native match.
+   When the call returns a `results` array, count its entries for the report; when it returns
+   an error instead, keep the error for the report and give no count. `record=false` makes this
+   a background read: the results are only counted, so the call must not raise the access
+   counts that later searches rank by.
    This search is bounded: it returns at most five results, semantic search applies the source
    filter after its own bounded candidate pass, and a store that does not index Codex memory,
    or keeps it outside a `.codex/memories` folder, returns nothing. A count of zero is not

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import importlib.util
 import json
 import os
@@ -2209,13 +2210,15 @@ _HOST_NATIVE_PAIR = "claude:<root-id>,claude-memory:<root-id>"
 # sections, which section the value belongs to), so the rule was removed, not patched again.
 _HARVEST_CODEX_CALL = re.compile(
     r'Then call `(?:memtomem_)?mem_search` once more with `namespace="(?P<namespace>[^"]+)"`, '
-    r'`scope="(?P<scope>[^"]+)"`, `source_filter="(?P<source_filter>[^"]+)"`, `top_k=5`, and '
-    r'`output_format="structured"`'
+    r'`scope="(?P<scope>[^"]+)"`, `source_filter="(?P<source_filter>[^"]+)"`, `top_k=5`, '
+    r'`output_format="structured"`, and `record=(?P<record>[a-z]+)`'
 )
 _HARVEST_CODEX_SELECTOR = {
     "namespace": "!system",
     "scope": "user",
     "source_filter": "*/.codex/memories/*",
+    # A count-only lookup is a background read: it must not raise access counts (#2999).
+    "record": "false",
 }
 _HARVEST_CODEX_CHECK = (
     "to look for the same learning in Codex CLI's memory",
@@ -2332,6 +2335,7 @@ def test_host_native_reads_select_this_repository_through_the_real_filter() -> N
 
 async def test_harvest_codex_lookup_selects_codex_memory_through_real_retrieval(
     bm25_only_components,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Drive step 3's Codex selector, as the workflow writes it, through the search core.
 
@@ -2353,6 +2357,7 @@ async def test_harvest_codex_lookup_selects_codex_memory_through_real_retrieval(
     assert len(calls) == 1, calls
     selector = calls[0].groupdict()
     assert selector == _HARVEST_CODEX_SELECTOR
+    record = selector.pop("record") == "true"
 
     root = Path("/projects/repo")
     home = Path("/home/u")
@@ -2388,7 +2393,7 @@ async def test_harvest_codex_lookup_selects_codex_memory_through_real_retrieval(
         )
     await comp.storage.upsert_chunks(chunks)
 
-    async def _found(**overrides: str | None) -> set[str]:
+    async def _found(*, record: bool = record, **overrides: str | None) -> set[str]:
         kwargs: dict[str, str | None] = dict(selector)
         kwargs.update(overrides)
         results, _stats, _hints = await run_search(
@@ -2398,12 +2403,33 @@ async def test_harvest_codex_lookup_selects_codex_memory_through_real_retrieval(
             current_namespace="agent-runtime:worker-1",
             project_context_root=root,
             origin="mcp",
+            record=record,
             **kwargs,  # type: ignore[arg-type]
         )
         return {result.chunk.content.rsplit(" ", 1)[1] for result in results}
 
+    # The pipeline raises access counts from a task it does not await, so a read of the
+    # counts right after the search can see zero either way. The spy records each call as the
+    # task makes it, and the yields let any task the search created reach that call.
+    assert comp.search_pipeline._storage is comp.storage
+    increments: list[object] = []
+    real_increment = comp.storage.increment_access
+
+    async def _spy_increment(chunk_ids):  # type: ignore[no-untyped-def]
+        increments.append(list(chunk_ids))
+        await real_increment(chunk_ids)
+
+    monkeypatch.setattr(comp.storage, "increment_access", _spy_increment)
+
+    async def _accessed() -> int:
+        for _ in range(5):
+            await asyncio.sleep(0)
+        return len(increments)
+
     codex_user = {"codex-global", "codex-rollout", "codex-ingest", "codex-flat", "codex-windows"}
     assert await _found() == codex_user
+    # The lookup as the workflow writes it leaves every access count where it was.
+    assert await _accessed() == 0
     # Each part of the selector is load-bearing: a substring admits the lookalike folder,
     # `*` admits the archived copy, no scope admits the project tier, and no namespace
     # falls back to the ambient agent namespace, which holds none of these rows.
@@ -2411,6 +2437,10 @@ async def test_harvest_codex_lookup_selects_codex_memory_through_real_retrieval(
     assert "archived" in await _found(namespace="*")
     assert "project-tier" in await _found(scope=None)
     assert await _found(namespace=None) == set()
+    assert await _accessed() == 0
+    # Witness: the same lookup recorded does raise them, so the zero above is observed.
+    assert await _found(record=True) == codex_user
+    assert await _accessed() == 1
 
 
 # Every `Bash(...)` grant a Claude skill ships, written out by hand per workflow rather than
@@ -2932,7 +2962,8 @@ def test_project_workflows_guide_matches_the_workflow_contract() -> None:
         "tree for every repository and `harvest` does not check which repository a result is "
         "about. The "
         "Codex search is bounded and limited to indexed user-scope sources under a "
-        "`.codex/memories` folder." in flat_guide
+        "`.codex/memories` folder, and runs with `record=false`, so it raises no access "
+        "count." in flat_guide
     )
     assert "`cwd:`" not in flat_guide
     assert "Kimi Code, OpenCode, Antigravity CLI and Cursor memories are not checked." in flat_guide
