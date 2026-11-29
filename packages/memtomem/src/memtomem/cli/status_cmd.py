@@ -16,7 +16,13 @@ if TYPE_CHECKING:
 
 
 @click.command("status")
-@click.option("--format", "fmt", type=click.Choice(["table", "json"]), default="table")
+@click.option(
+    "--format",
+    "fmt",
+    type=click.Choice(["table", "json"]),
+    default="table",
+    help="Output format: table (the mem_status report), json (the same report as one JSON object).",
+)
 @click.option("--json", "as_json", is_flag=True, help="Shortcut for --format json.")
 def status(fmt: str, *, as_json: bool = False) -> None:
     """Show indexing statistics and current configuration summary.

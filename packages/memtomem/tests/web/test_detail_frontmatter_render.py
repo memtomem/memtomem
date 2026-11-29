@@ -26,6 +26,8 @@ from playwright.sync_api import expect
 
 from _subprocess_env import subprocess_env
 
+from .conftest import goto_after_i18n_init, install_default_stubs
+
 pytestmark = pytest.mark.browser
 
 FRONTMATTER_NOTE = (
@@ -179,3 +181,35 @@ def test_a_heading_led_dash_block_renders_as_before(frontmatter_dev_server: str,
 
     assert page.locator("#d-code-view pre.md-frontmatter").count() == 0
     assert page.locator("#d-code-view hr").count() == 1
+
+
+def test_padded_closer_renders_as_metadata(page, mm_web_url: str) -> None:
+    install_default_stubs(page)
+    block = "---\ntags: [alpha]\nowner: team\n--- \t"
+    chunk_id = "a1b2c3d4-0000-4000-8000-00000000000a"
+    chunk = {
+        "id": chunk_id,
+        "content": block + "\n\nBody text here.",
+        "source_file": "/notes/padded.md",
+        "chunk_type": "markdown_section",
+        "start_line": 1,
+        "end_line": 6,
+        "heading_hierarchy": [],
+        "tags": [],
+        "namespace": "default",
+    }
+    result = {"chunk": chunk, "rank": 1, "score": 0.5, "source": "bm25"}
+    page.route("**/api/search?**", lambda route: route.fulfill(json={"results": [result]}))
+    page.route(
+        f"**/api/chunks/{chunk_id}/frontmatter",
+        lambda route: route.fulfill(json={"leading": True}),
+    )
+    goto_after_i18n_init(page, mm_web_url)
+    page.locator("#search-input").fill("padded")
+
+    preview = page.locator("#d-code-view")
+    box = preview.locator("pre.md-frontmatter")
+    expect(box).to_be_visible()
+    assert box.text_content() == block
+    expect(preview.locator("p")).to_have_text("Body text here.")
+    expect(preview.locator("hr, h1, h2, h3, h4, h5, h6")).to_have_count(0)

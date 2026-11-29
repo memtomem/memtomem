@@ -15,6 +15,7 @@ import sqlite3
 import threading
 import time
 from collections import deque
+from collections.abc import Collection
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Iterator, Mapping, Sequence, TypeGuard, TypeVar
@@ -94,6 +95,7 @@ from memtomem.storage.sqlite_source_holds_ops import SourceHoldOps
 from memtomem.storage.sqlite_visibility import (
     NOT_WITHHELD_CHUNKS,
     VISIBLE_SOURCE_PATH,
+    project_local_path_sql,
     visible_path_sql,
 )
 from memtomem.storage.mixins import (
@@ -3551,13 +3553,23 @@ class SqliteBackend(
         counts = {row[0]: row[1] for row in rows}
         return [{"bucket": b, "count": counts.get(b, 0)} for b in _CHUNK_SIZE_BUCKETS]
 
-    async def get_listed_stats(self, *, distribution: bool = True) -> dict[str, Any]:
+    async def get_listed_stats(
+        self,
+        *,
+        distribution: bool = True,
+        project_local_roots: Collection[Path] = frozenset(),
+    ) -> dict[str, Any]:
         """Chunk and source counts as the Sources tree lists them, beside the stored ones.
 
-        ``listed_*`` leave out every source the path-level hold rule hides
+        ``listed_*`` leave out every source ``GET /api/sources`` drops by
+        default, judged on the stored path: one the path-level hold rule hides
         (``visible_path_sql``: held or pending, or a policy summary of such a
-        source), which is what ``GET /api/sources`` drops; every residency tier
-        is counted. ``stored_*`` count every row, as :meth:`get_stats` does.
+        source), and one in the
+        ``project_local`` tier under a registered root (``project_local_roots``,
+        resolved, as :func:`~memtomem.config.resolve_project_memory_dirs` gives
+        them; see ``project_local_path_sql`` for where the SQL and
+        ``classify_scope`` can differ). With no roots no source is
+        ``project_local``. ``stored_*`` count every row, as :meth:`get_stats` does.
         ``distribution`` is the listed chunks per size bucket, as
         :meth:`get_chunk_size_distribution` buckets them, or ``[]`` when not
         asked for (that skips reading every chunk's content).
@@ -3570,6 +3582,8 @@ class SqliteBackend(
         # outer alias of the same name would capture its correlated column
         # (an outer ``p`` made every source hidden once one check was pending).
         visible = visible_path_sql("src.source_file")
+        local, params = project_local_path_sql("src.source_file", project_local_roots)
+        listed = f"{visible} AND NOT {local}"
         async with self._lease_txn_read_db() as db:
             if distribution:
                 # Wrapped in ``SELECT * FROM (...)`` so it reads as a read: a
@@ -3579,20 +3593,22 @@ class SqliteBackend(
                     f"SELECT source_file, {_CHUNK_SIZE_BUCKET_SQL} AS bucket, COUNT(*) AS n "
                     "FROM chunks GROUP BY source_file, bucket), "
                     "s AS MATERIALIZED (SELECT src.source_file, "
-                    f"CASE WHEN {visible} THEN 1 ELSE 0 END AS ok FROM ("
+                    f"CASE WHEN {listed} THEN 1 ELSE 0 END AS ok FROM ("
                     "SELECT DISTINCT source_file FROM g) src) "
                     "SELECT g.bucket, SUM(g.n), SUM(g.n * s.ok) "
                     "FROM g JOIN s ON s.source_file = g.source_file GROUP BY g.bucket "
-                    "UNION ALL SELECT NULL, COUNT(*), SUM(ok) FROM s)"
+                    "UNION ALL SELECT NULL, COUNT(*), SUM(ok) FROM s)",
+                    params,
                 ).fetchall()
             else:
                 # ``s`` is materialised: a plain subquery is flattened, and the
                 # rule then runs once for each of ``SUM(ok)`` and ``SUM(n * ok)``.
                 rows = db.execute(
                     "SELECT * FROM (WITH s AS MATERIALIZED ("  # nosec B608
-                    f"SELECT src.n, CASE WHEN {visible} THEN 1 ELSE 0 END AS ok FROM ("
+                    f"SELECT src.n, CASE WHEN {listed} THEN 1 ELSE 0 END AS ok FROM ("
                     "SELECT source_file, COUNT(*) AS n FROM chunks GROUP BY source_file) src) "
-                    "SELECT COUNT(*), SUM(ok), SUM(n), SUM(n * ok) FROM s)"
+                    "SELECT COUNT(*), SUM(ok), SUM(n), SUM(n * ok) FROM s)",
+                    params,
                 ).fetchall()
         if not distribution:
             stored_sources, listed_sources, stored_chunks, listed_chunks = rows[0]

@@ -2679,8 +2679,9 @@ async function loadDashboard() {
 
     // A. Stats cards
     qs('home-chunks').textContent = Number(stats.total_chunks || 0).toLocaleString();
-    // The tile counts the list it sits above. ``total_sources`` still counts
-    // ``project_local`` sources the list leaves out, so an empty list is 0.
+    // The tile counts the list it sits above, so an empty list is 0.
+    // ``total_sources`` applies the same rules in SQL (#3719); the list stays
+    // the authority where the two can differ.
     const sourceCount = Array.isArray(stats.home_sources)
       ? stats.home_sources.length
       : Number(stats.total_sources || 0);
@@ -4095,16 +4096,18 @@ function clearDetail() {
 
 // A Markdown note's YAML frontmatter is shown as metadata, not handed to
 // ``marked``, which reads ``---`` as a rule and ``key: value`` above the
-// closing ``---`` as a heading (#3030). The regex is
-// ``chunking/markdown.py:_FRONT_MATTER_RE`` verbatim, and a span counts only
-// where ``leading_frontmatter`` counts it: ending at a line boundary.
+// closing ``---`` as a heading (#3030). Match the same first closing
+// candidate as ``chunking/markdown.py:_FRONT_MATTER_RE`` and apply
+// ``leading_frontmatter``'s closing-line boundary check.
 const _FRONT_MATTER_RE = /^---\n([\s\S]*?)\n---\n?/;
 
 function _leadingFrontmatter(text) {
   const m = _FRONT_MATTER_RE.exec(text);
   if (!m) return null;
   const span = m[0];
-  return (span.endsWith('\n') || span.length === text.length) ? span : null;
+  if (span.endsWith('\n')) return span;
+  const rest = /^[ \t]*(?:\n|$)/.exec(text.slice(span.length));
+  return rest ? text.slice(0, span.length + rest[0].length) : null;
 }
 
 function _isMarkdownSource(path) {

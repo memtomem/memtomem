@@ -88,6 +88,12 @@ function gated() {
 }
 
 describe('client and producer agree on every indexed fixture (#3030)', () => {
+  it('keeps spaces and tabs on the closing line at end of file (#3721)', async () => {
+    const { window } = await boot();
+    const source = '---\ntags: [alpha]\n--- \t';
+    expect(window._leadingFrontmatter(source)).toBe(source);
+  });
+
   it('finds the producer\'s block in each certified content, and in no file it rejects', async () => {
     const { window } = await boot();
     for (const entry of FIXTURE) {
@@ -113,7 +119,7 @@ describe('client and producer agree on every indexed fixture (#3030)', () => {
     for (const [i, entry] of leading.entries()) {
       window.showDetail(result(`id-${i}`, entry.content));
       await settle(window);
-      expect(box(window).textContent, entry.name).toBe(entry.block);
+      expect(box(window)?.textContent, entry.name).toBe(entry.block);
       expect(view(window).querySelector('hr'), entry.name).toBe(null);
       expect(view(window).querySelector('img'), entry.name).toBe(null);
     }

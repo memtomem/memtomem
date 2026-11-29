@@ -16,9 +16,12 @@ import pytest
 from memtomem.chunking.markdown import MarkdownChunker, leading_frontmatter
 
 
-def test_frontmatter_yaml_comment_does_not_split_or_enter_outline():
+@pytest.mark.parametrize("padding", ["", " ", "\t"], ids=["none", "space", "tab"])
+def test_frontmatter_yaml_comment_does_not_split_or_enter_outline(padding):
     chunker = MarkdownChunker()
-    content = "---\n# Metadata\ntags: [alpha]\n---\n\n# Cache policy\n\nRedis LRU eviction.\n"
+    content = (
+        f"---\n# Metadata\ntags: [alpha]\n---{padding}\n\n# Cache policy\n\nRedis LRU eviction.\n"
+    )
 
     chunks = chunker.chunk_file(Path("/test.md"), content)
 
@@ -45,6 +48,12 @@ def test_frontmatter_yaml_comment_does_not_split_or_enter_outline():
     assert "# Metadata" not in c0.metadata.file_context
     assert "# Metadata" not in c1.metadata.file_context
     assert c0.metadata.file_context == "test.md > # Cache policy"
+
+
+def test_leading_frontmatter_keeps_padding_at_end_of_file():
+    content = "---\ntags: [alpha]\n--- \t"
+
+    assert leading_frontmatter(content) == content
 
 
 def test_frontmatter_multiple_heading_comments_and_levels():
@@ -177,7 +186,8 @@ def test_horizontal_rule_later_in_document_not_treated_as_frontmatter():
 
 
 @pytest.mark.asyncio
-async def test_index_engine_index_file_regression(bm25_only_components):
+@pytest.mark.parametrize("padding", ["", " \t"], ids=["none", "space-and-tab"])
+async def test_index_engine_index_file_regression(bm25_only_components, padding):
     """End-to-end regression test: building chunks through IndexEngine.index_file (#3096)."""
     comp, mem_dir = bm25_only_components
 
@@ -187,7 +197,7 @@ async def test_index_engine_index_file_regression(bm25_only_components):
         "# Metadata\n"
         "tags: [alpha]\n"
         "owner: zqxvteam\n"
-        "---\n"
+        f"---{padding}\n"
         "\n"
         "# Cache policy\n"
         "\n"
