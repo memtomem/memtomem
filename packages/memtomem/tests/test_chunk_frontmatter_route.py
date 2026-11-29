@@ -83,11 +83,33 @@ async def test_answer_matches_the_file(bm25_only_components, name):
         assert leading_frontmatter(entry["file"]).rstrip("\n") == entry["block"]
 
 
-async def test_crlf_file_is_read_as_the_indexer_reads_it(bm25_only_components):
+@pytest.mark.parametrize("padding", ["", " \t"], ids=["none", "space-and-tab"])
+async def test_crlf_file_is_read_as_the_indexer_reads_it(bm25_only_components, padding):
     comp, directory = bm25_only_components
-    _, chunk = await _index(comp, directory, BASIC.replace("\n", "\r\n").encode("utf-8"))
+    source = BASIC.replace("\n---\n", f"\n---{padding}\n", 1)
+    _, chunk = await _index(comp, directory, source.replace("\n", "\r\n").encode("utf-8"))
 
     assert await _leading(comp, chunk.id) is True
+
+
+async def test_padded_closer_at_eof_is_trimmed_in_index(bm25_only_components):
+    comp, directory = bm25_only_components
+    block = "---\ntags: [alpha]\n---"
+    _, chunk = await _index(comp, directory, (block + " \t").encode("utf-8"))
+    assert chunk.content == block
+    assert await _leading(comp, chunk.id) is True
+
+
+async def test_padded_closer_at_eof_does_not_certify_an_indexed_mid_line_close(
+    bm25_only_components,
+):
+    comp, directory = bm25_only_components
+    block = "---\ntags: [alpha]\n---"
+    source, chunk = await _index(comp, directory, (block + " x\nBody.\n").encode("utf-8"))
+    assert chunk.content.startswith(block + " x\n")
+    source.write_text(block + " \t", encoding="utf-8")
+
+    assert await _leading(comp, chunk.id) is False
 
 
 async def test_a_later_file_edit_is_answered_from_the_file(bm25_only_components):
