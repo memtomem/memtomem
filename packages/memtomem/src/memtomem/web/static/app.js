@@ -4234,6 +4234,7 @@ qs('d-save-btn').addEventListener('click', async () => {
   const editor = qs('d-editor');
   const newContent = editor.value;
   const indexed = STATE.selectedIndexed;
+  const sourcePath = STATE.selectedResult?.chunk?.source_file || '';
   const btn = qs('d-save-btn');
   _detailSaveInFlight = true;
   btnLoading(btn, true);
@@ -4257,6 +4258,9 @@ qs('d-save-btn').addEventListener('click', async () => {
     // reopened) while the save ran keeps its session and draft.
     _markDataStale();
     loadStats();
+    // The written row's path, not the search result's: a source migration
+    // can have moved the chunk since the result was listed.
+    _refreshBrowserAfterDetailWrite(resp.source_file || sourcePath, chunkId);
     _forgetSavedChunk(chunkId);
     if (STATE.sourceEdit === session) clearDetail();
     // The same chunk reopened while the save ran keeps its session; its
@@ -4290,6 +4294,7 @@ qs('d-delete-btn').addEventListener('click', async () => {
   const chunkId = STATE.selectedChunkId;
   if (!chunkId) return;
   const r = STATE.selectedResult;
+  const sourcePath = r?.chunk?.source_file || '';
   const src = r ? r.chunk.source_file.split('/').pop() : '';
   const lines = r ? `lines ${r.chunk.start_line}–${r.chunk.end_line}` : '';
   const ok = await showConfirm({
@@ -4307,6 +4312,7 @@ qs('d-delete-btn').addEventListener('click', async () => {
     else showToast(t('toast.chunk_deleted'), 'success');
     clearDetail();
     _markDataStale();
+    _refreshBrowserAfterDetailWrite(sourcePath, chunkId);
     doSearch();
     loadStats();
   } catch (err) {
@@ -6777,6 +6783,19 @@ function _requestBrowserRefresh(path) {
   if (path !== STATE.browsedSource) return;
   STATE.browserRefreshPending = path;
   _flushBrowserRefresh();
+}
+
+// A save or delete from the detail panel changes the file the Sources browser
+// may be showing, even while another tab is in front: its card for the chunk
+// keeps the old text under a retired id, and a listing still in flight read
+// the old rows. Mark that card and refresh the browser, held while an editor
+// is open there (#3079). Only a browser on that file: a source migration keeps
+// chunk ids, so another file's browser can hold a card with this id, and
+// marking it without the refresh would leave it disabled.
+function _refreshBrowserAfterDetailWrite(sourcePath, chunkId) {
+  if (!sourcePath || sourcePath !== STATE.browsedSource) return;
+  _markChunkSaved(chunkId);
+  _requestBrowserRefresh(sourcePath);
 }
 
 function _flushBrowserRefresh() {
