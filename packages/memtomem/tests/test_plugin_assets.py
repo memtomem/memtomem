@@ -1271,6 +1271,19 @@ def test_harvest_reports_a_refused_write_in_every_delivery() -> None:
         assert flat.index(_HARVEST_SAVE_REPORT[0]) < flat.index("## Record review coverage"), label
 
 
+def test_harvest_checks_codex_memory_in_every_delivery() -> None:
+    """Every host's `harvest` carries the Codex lookup, counted and never cited (#2999)."""
+    for label, text in _workflow_deliveries("harvest").items():
+        flat = _flat(text)
+        calls = list(_HARVEST_CODEX_CALL.finditer(flat))
+        assert len(calls) == 1, label
+        assert calls[0].groupdict() == _HARVEST_CODEX_SELECTOR, label
+        for marker in _HARVEST_CODEX_CHECK:
+            assert marker in flat, (label, marker)
+        for removed in _HARVEST_CODEX_REMOVED:
+            assert removed not in flat, (label, removed)
+
+
 def test_handoff_save_reports_a_refusal_in_every_delivery() -> None:
     """Every host's `handoff` reports a refused `mem_add` as the refusal (#3443)."""
     for label, text in _handoff_deliveries().items():
@@ -1727,6 +1740,7 @@ def test_harvest_workflow_pins_bounded_window_and_idempotency_contract() -> None
         "A match there never skips the item",
         "Write the item and cite each match's namespace and `(source, chunk_id)` in it",
         "items written despite a host-native match (with each match's namespace)",
+        *_HARVEST_CODEX_CHECK,
         # Item size is set by the exact token ceiling, not by paragraph layout: a
         # multilingual-e5-small store (384 tokens) cut items of 1,000-1,200 characters at a
         # line boundary, so a trailing citation became its own chunk (#3002).
@@ -2186,6 +2200,54 @@ def test_brief_and_harvest_user_preference_reads_select_every_namespace() -> Non
 _HOST_NATIVE_GLOB = "claude*:*-<host-slug>"
 _HOST_NATIVE_PAIR = "claude:<root-id>,claude-memory:<root-id>"
 
+# harvest step 3's Codex call (#2999). Codex memory is one tree for every repository and
+# comes in three namespace shapes (`codex:<class>` from `mm init`, `codex-memory:<slug>` from
+# `mm ingest codex-memory`, and an older flat `codex`), so the call selects by source path and
+# leaves out system namespaces (an archived copy is not current). Its results are counted,
+# never cited: a rule tying a Codex result to this repository (by a path, then by an exact
+# `cwd:` value) drew new findings in four review rounds running (prefix, `..`, merged
+# sections, which section the value belongs to), so the rule was removed, not patched again.
+_HARVEST_CODEX_CALL = re.compile(
+    r'Then call `(?:memtomem_)?mem_search` once more with `namespace="(?P<namespace>[^"]+)"`, '
+    r'`scope="(?P<scope>[^"]+)"`, `source_filter="(?P<source_filter>[^"]+)"`, `top_k=5`, and '
+    r'`output_format="structured"`'
+)
+_HARVEST_CODEX_SELECTOR = {
+    "namespace": "!system",
+    "scope": "user",
+    "source_filter": "*/.codex/memories/*",
+}
+_HARVEST_CODEX_CHECK = (
+    "to look for the same learning in Codex CLI's memory",
+    "Codex keeps one tree for every repository, and this workflow does not check which "
+    "repository a result is about, so a Codex result is never cited in the item, never skips "
+    "it, and is not a host-native match",
+    # A failed call has no `results` array: its count is unknown, never zero.
+    "When the call returns a `results` array, count its entries for the report; when it "
+    "returns an error instead, keep the error for the report and give no count",
+    "This search is bounded",
+    "semantic search applies the source filter after its own bounded candidate pass",
+    "A count of zero is not evidence that Codex has no such note",
+    # The writing rules from the issue's direction.
+    "Write each saved item so that it can be acted on without the host file it came from: it "
+    "never consists of a pointer alone",
+    "Where an item came from is its provenance; it does not show that no other copy exists",
+    # The report names what was searched and what was not.
+    # The count is of returned chunks: dense retrieval has no relevance floor, so it is not a
+    # count of notes on the item's topic.
+    "Report the host memories step 3 searched, Claude Code's and Codex CLI's: for each item "
+    "that reached step 3, how many chunks the Codex search returned for its query, saying "
+    "that their relation to this repository was not checked and that a returned chunk need "
+    "not be about the item",
+    "or, when that call failed, that it failed, with its error unchanged and no count",
+    "any failed Claude Code search, with its error unchanged",
+    "when no project item reached step 3, that neither search ran",
+    "Kimi Code's, OpenCode's, Antigravity CLI's, and Cursor's memories are not checked, so "
+    '"no host-native match" says nothing about them',
+)
+# The removed rule must not come back in part: a Codex result is never a citation.
+_HARVEST_CODEX_REMOVED = ("`cwd:", "Cite each such match", "degraded", "Codex match")
+
 
 def test_host_native_reads_select_this_repository_through_the_real_filter() -> None:
     """Drive brief's discovery glob and harvest's exact dedup pair through the namespace SQL.
@@ -2266,6 +2328,88 @@ def test_host_native_reads_select_this_repository_through_the_real_filter() -> N
         "claude:-Users-other-my-repo",
     }
     assert _selected(_HOST_NATIVE_PAIR) == {f"claude:{root_id}", f"claude-memory:{root_id}"}
+
+
+async def test_harvest_codex_lookup_selects_codex_memory_through_real_retrieval(
+    bm25_only_components,
+) -> None:
+    """Drive step 3's Codex selector, as the workflow writes it, through the search core.
+
+    The rows cover every Codex namespace shape, a Windows-style path, and the near misses the
+    selector must leave out: a lookalike folder, Claude's memory, a project-tier copy, an
+    archived copy. An ambient agent namespace and a bound project root are set, as in a real
+    session, so the explicit namespace must override the one and the scope must keep the
+    project tier out.
+    """
+    from uuid import uuid4
+
+    from memtomem.models import Chunk, ChunkMetadata
+    from memtomem.services.search_service import run_search
+
+    comp, _ = bm25_only_components
+    flat = _flat_body(_ROOT / "packages/memtomem-plugin-assets/workflows/harvest.md")
+    calls = list(_HARVEST_CODEX_CALL.finditer(flat))
+    assert len(calls) == 1, calls
+    selector = calls[0].groupdict()
+    assert selector == _HARVEST_CODEX_SELECTOR
+
+    root = Path("/projects/repo")
+    home = Path("/home/u")
+    rows = {
+        "codex-global": ("codex:global", "user", home / ".codex/memories/raw_memories.md"),
+        "codex-rollout": (
+            "codex:rollout_summaries",
+            "user",
+            home / ".codex/memories/rollout_summaries/r1.md",
+        ),
+        "codex-ingest": ("codex-memory:global", "user", home / ".codex/memories/notes.md"),
+        "codex-flat": ("codex", "user", home / ".codex/memories/extensions/e.md"),
+        "codex-windows": ("codex:global", "user", Path(r"C:\Users\u\.codex\memories\w.md")),
+        "lookalike": ("codex:global", "user", home / ".codex/memories-backup/b.md"),
+        "claude": ("claude:-projects-repo", "user", home / ".claude/projects/x/memory/m.md"),
+        "project-tier": ("shared:repo", "project_local", root / ".codex/memories/p.md"),
+        "archived": ("archive:old", "user", home / ".codex/memories/old.md"),
+    }
+    chunks = []
+    for name, (namespace, scope, source) in rows.items():
+        chunks.append(
+            Chunk(
+                content=f"retry backoff decision {name}",
+                metadata=ChunkMetadata(
+                    source_file=source,
+                    namespace=namespace,
+                    scope=scope,
+                    project_root=root if scope == "project_local" else None,
+                ),
+                content_hash=f"hash-{uuid4().hex}",
+                embedding=[0.1] * 1024,
+            )
+        )
+    await comp.storage.upsert_chunks(chunks)
+
+    async def _found(**overrides: str | None) -> set[str]:
+        kwargs: dict[str, str | None] = dict(selector)
+        kwargs.update(overrides)
+        results, _stats, _hints = await run_search(
+            comp.search_pipeline,
+            query="retry backoff decision",
+            top_k=20,
+            current_namespace="agent-runtime:worker-1",
+            project_context_root=root,
+            origin="mcp",
+            **kwargs,  # type: ignore[arg-type]
+        )
+        return {result.chunk.content.rsplit(" ", 1)[1] for result in results}
+
+    codex_user = {"codex-global", "codex-rollout", "codex-ingest", "codex-flat", "codex-windows"}
+    assert await _found() == codex_user
+    # Each part of the selector is load-bearing: a substring admits the lookalike folder,
+    # `*` admits the archived copy, no scope admits the project tier, and no namespace
+    # falls back to the ambient agent namespace, which holds none of these rows.
+    assert "lookalike" in await _found(source_filter=".codex/memories")
+    assert "archived" in await _found(namespace="*")
+    assert "project-tier" in await _found(scope=None)
+    assert await _found(namespace=None) == set()
 
 
 # Every `Bash(...)` grant a Claude skill ships, written out by hand per workflow rather than
@@ -2780,6 +2924,17 @@ def test_project_workflows_guide_matches_the_workflow_contract() -> None:
         "call then succeeds" in flat_guide
     )
     assert "again after the last `mem_add` has returned" not in flat_guide
+    # harvest's host-memory check (#2999): Codex results are counted, not cited, as in the
+    # workflow, and the hosts left out are named.
+    assert (
+        "and Codex CLI's, whose results it only counts in the report, because Codex keeps one "
+        "tree for every repository and `harvest` does not check which repository a result is "
+        "about. The "
+        "Codex search is bounded and limited to indexed user-scope sources under a "
+        "`.codex/memories` folder." in flat_guide
+    )
+    assert "`cwd:`" not in flat_guide
+    assert "Kimi Code, OpenCode, Antigravity CLI and Cursor memories are not checked." in flat_guide
     handoff_guide = " ".join(_CROSS_RUNTIME_HANDOFF_GUIDE.read_text(encoding="utf-8").split())
     assert "written file, and the `Entry chunks` value its `mem_add` result printed" in (
         handoff_guide

@@ -213,6 +213,10 @@ memory text, or the request.
    Skip ephemeral task state, formatting or lockfile noise, raw git logs, patch bodies, and
    credentials. A `decision` or `bugfix` taken from a commit must state the rationale or cause
    that the commit's message gives; skip a commit whose message does not say why.
+   A host's own memory holds how an agent should work (feedback, procedures, checklists);
+   `project_local` holds project facts with their evidence and the rules every runtime must
+   follow. Where an item came from is its provenance; it does not show that no other copy
+   exists.
 2. For each candidate learning, call `mem_search` first (`namespace="shared:<project-slug>"` and
    `scope="project_local"` for project items; `namespace="*"` and `scope="user"` for personal
    preferences) with `top_k=5` and `output_format="structured"`. An explicit `namespace="*"`
@@ -232,7 +236,20 @@ memory text, or the request.
    in it. A checkout whose root path differs from the one the host recorded, such as a separate
    worktree, finds no match, and neither does a long root path whose folder name a host may
    shorten.
-4. Keep each saved item concise: at most 1,000 characters, counting each Korean, Japanese, or
+   Then call `mem_search` once more with `namespace="!system"`, `scope="user"`,
+   `source_filter="*/.codex/memories/*"`, `top_k=5`, and `output_format="structured"` to look
+   for the same learning in Codex CLI's memory. Codex keeps one tree for every repository, and
+   this workflow does not check which repository a result is about, so a Codex result is never
+   cited in the item, never skips it, and is not a host-native match. When the call returns a
+   `results` array, count its entries for the report; when it returns an error instead, keep
+   the error for the report and give no count.
+   This search is bounded: it returns at most five results, semantic search applies the source
+   filter after its own bounded candidate pass, and a store that does not index Codex memory,
+   or keeps it outside a `.codex/memories` folder, returns nothing. A count of zero is not
+   evidence that Codex has no such note.
+4. Write each saved item so that it can be acted on without the host file it came from: it
+   never consists of a pointer alone. Host memory files are folded and renamed, and another
+   runtime may not have them. Keep each saved item concise: at most 1,000 characters, counting each Korean, Japanese, or
    Chinese character as two and every citation steps 2 and 3 ask for, so an English item that
    quotes a few Korean words keeps nearly the whole 1,000. The characters that count as two are
    Hangul, hiragana, katakana, and Han characters and CJK or fullwidth punctuation (such as
@@ -326,7 +343,15 @@ similar-memory warnings unchanged. Saved items, and every list above of items wr
 only writes `mem_add` confirmed; a failed write appears among failed writes. When a retry of
 the same call (the same `idempotency_key`) then confirms the write, report that result too:
 the item is a saved item, and a replayed key when the result says so, while its failed
-attempt stays among failed writes and still keeps coverage from being recorded. In
+attempt stays among failed writes and still keeps coverage from being recorded.
+Report the host memories step 3 searched, Claude Code's
+and Codex CLI's: for each item that reached step 3, how many chunks the Codex search returned
+for its query, saying that their relation to this repository was not checked and that a
+returned chunk need not be about the item, or, when that call failed, that it failed, with
+its error unchanged and no count; any failed Claude Code search, with its error unchanged;
+and, when no project item reached step 3, that neither search ran. Say that the Codex search is bounded and limited to indexed user-scope sources
+under a `.codex/memories` folder, and that Kimi Code's, OpenCode's, Antigravity CLI's, and
+Cursor's memories are not checked, so "no host-native match" says nothing about them. In
 `incremental` mode, when the check listed no unreviewed commit and the session gave no durable
 learning, report `nothing new`; the recording call above still runs.
 

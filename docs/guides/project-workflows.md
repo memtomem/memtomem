@@ -197,7 +197,15 @@ rationale), `bugfix` (non-obvious root causes and how they were resolved), and
 `preference` (explicit user workflow rules). A decision or bug fix taken from a
 commit has to state the reason the commit message gives; a commit that does not
 say why is skipped. Before each write, `harvest` searches existing memories and
-skips a candidate that memory already holds. Each item, its citations
+skips a candidate that memory already holds. For each project item that is not
+skipped, it also searches two hosts' own memory: Claude Code's for this
+repository, whose matches it cites in the item without skipping it, and Codex
+CLI's, whose results it only counts in the report, because Codex keeps one tree
+for every repository and `harvest` does not check which repository a result is
+about. The
+Codex search is bounded and limited to indexed user-scope sources under a
+`.codex/memories` folder. Kimi Code, OpenCode, Antigravity CLI and Cursor
+memories are not checked. Each item, its citations
 included, is at most 1,000 characters, with each Korean, Japanese, or Chinese
 character counted as two, so that a store indexing with an exact token ceiling (384
 tokens under `multilingual-e5-small`) usually keeps it in one chunk. Only the prose is

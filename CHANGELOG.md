@@ -7,6 +7,22 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Changed
 
+- **`harvest` also searches Codex CLI's memory, and its report names the host memories it
+  searched (#2999).** Step 3 searched only Claude Code's memory for this repository, and
+  nothing said that Codex was left out. It now also searches indexed user-scope sources under
+  a `.codex/memories` folder, across the Codex namespace layouts memtomem writes (`codex:*`
+  from `mm init`, `codex-memory:*` from `mm ingest codex-memory`, an older flat `codex`),
+  excluding configured system namespaces such as `archive:*`; Codex memory indexed from
+  another folder is not searched. Codex keeps one tree for every repository, and `harvest`
+  does not check which repository a result is about, so Codex results are only counted in the
+  report: they are not cited in the item and never skip it. The search is bounded (five
+  results, and semantic search filters by source after its own candidate pass), and a returned
+  chunk need not be about the item. The report gives, per item, how many chunks the Codex
+  search returned (or its error, with no count) and any failed Claude Code search, and says
+  that Kimi Code, OpenCode, Antigravity CLI and Cursor memories are not checked. The workflow also states that a saved item must stand on
+  its own without the host file it came from. Plugin versions: Claude `0.5.49`, Codex
+  `0.3.47`, OpenCode `0.3.43`, Kimi `0.2.35`, Antigravity `0.2.26`, Cursor `0.1.3`.
+
 - **The Web UI's legacy Memory Dirs panel is removed (#3704).** Since the Sources tab became
   one tree, nothing mounted `_buildMemoryDirsPanel`: `renderMemoryDirsPanel` built it only
   when a `#memory-dirs-panel` element existed, and `index.html` has none. Its own copies of
