@@ -123,6 +123,7 @@ from memtomem.web.schemas.sources import (
     SourceOut,
     StatsResponse,
 )
+from memtomem.config import resolve_project_memory_dirs
 from memtomem.web.source_visibility import load_source_visibility
 
 __all__ = [
@@ -489,9 +490,14 @@ async def get_stats(
             return None
 
     # The totals and the histogram count what the Sources tree lists, under its
-    # held/pending rule, from one statement (#3115); ``stored_chunks`` is every
-    # row, for the Reset panel.
-    data = await storage.get_listed_stats(distribution=not totals_only)
+    # held/pending rule (#3115) and its ``project_local`` tier rule (#3719),
+    # from one statement; ``stored_chunks`` is every row, for the Reset panel.
+    # The roots are resolved once, for this read and the per-source pass below,
+    # as ``load_source_visibility`` resolves them for ``GET /api/sources``.
+    project_roots = resolve_project_memory_dirs(config.indexing.project_memory_dirs)
+    data = await storage.get_listed_stats(
+        distribution=not totals_only, project_local_roots=project_roots
+    )
     totals = {
         "total_chunks": data["listed_chunks"],
         "total_sources": data["listed_sources"],
@@ -516,7 +522,7 @@ async def get_stats(
     rows = await storage.get_source_files_with_counts()
     # The Sources tree's rule (held/pending and the ``project_local`` tier), so
     # the Home dashboard lists no source the Sources tab hides (#3109).
-    visibility = await load_source_visibility(storage, config)
+    visibility = await load_source_visibility(storage, config, resolved_roots=project_roots)
     for p, cnt, last_indexed_iso, ns_csv, avg_tok, min_tok, max_tok in rows:
         hidden_reasons, source_scope = visibility.check(p)
         if hidden_reasons:

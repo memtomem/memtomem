@@ -5,6 +5,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Fixed
+
+- **The Web UI header totals and the Home chunk-size chart also leave out `project_local`
+  sources, as the Sources tree does (#3719).** The 0.7.15 counts (#3115) still included every
+  residency tier, so a registered project's `.memtomem/memories.local` drafts raised the
+  header and the Home **Chunks** tile while the Sources tree and the Home list hid them.
+  `GET /api/stats` now applies the tier rule in the same SQL statement, against the
+  registered project roots bound as one JSON array, and `totals_only` still reads in one
+  statement. With one registered root over 500 of 5,000 sources, that totals read went from
+  13.9 ms to 18.6 ms (median of 15, one macOS run). The SQL compares the stored key, where
+  the Sources tree resolves it first, so a key that now resolves elsewhere, a case-only
+  difference on Windows, or a Unicode-form difference on macOS can count differently there.
+
 ## [0.7.15] — 2026-11-29
 
 A patch of fixes and one rename. The project-memory workflow `update` is now `harvest` on every
