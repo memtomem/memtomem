@@ -207,14 +207,38 @@ class DaemonEnv:
         raise AssertionError("daemon did not bind its socket")
 
     def connect(self, name: str = "t", cwd: Path | None = None) -> Client:
-        """An admitted connection; ``retry`` (a daemon still starting) is retried."""
+        """An admitted connection, retrying ``retry`` until the deadline.
+
+        A daemon answers ``retry`` while it starts and while it drains. Any other
+        answer, none, or a ``retry`` past the deadline fails here with the reply
+        in the message, rather than as a broken pipe on the first request.
+        """
         deadline = time.monotonic() + START_TIMEOUT_S
         while True:
             client = Client(self.socket_path(name), cwd or self.dir("client"), self.admission())
             if client.state != "retry" or time.monotonic() > deadline:
-                return client
+                break
             client.close()
             time.sleep(0.05)
+        if client.state == "accepted":
+            return client
+        client.close()
+        raise AssertionError(
+            f"daemon {name!r} did not admit the connection; preamble reply: {client.reply!r}\n"
+            f"{self._process_report()}"
+        )
+
+    def _process_report(self) -> str:
+        """Each spawned process's exit status and log tail, as far as they can be read."""
+        report = []
+        for proc in self.procs:
+            log = getattr(proc, "log", None)  # a standalone server has none set
+            try:
+                tail = log.read_text(errors="replace")[-2000:] if log else "(no log)"
+            except OSError as exc:
+                tail = f"(log unreadable: {exc})"
+            report.append(f"pid {proc.pid}, poll() = {proc.poll()}\n{tail}")
+        return "\n".join(report)
 
 
 def _wait(predicate, timeout: float = 15.0, interval: float = 0.05) -> bool:
@@ -611,6 +635,9 @@ def test_a_connection_after_a_terminal_failure_is_refused(denv: DaemonEnv) -> No
     late = Client(denv.socket_path("t"), denv.dir("client"), denv.admission())
     assert late.state == "refused"
     late.close()
+    # The helper the other tests use fails on that answer and names it.
+    with pytest.raises(AssertionError, match="'state': 'refused'"):
+        denv.connect()
     gate.touch()
     assert _exit_code(proc) == 1
 
