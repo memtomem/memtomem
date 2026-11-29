@@ -283,7 +283,15 @@ async def get_chunk_frontmatter(
     span = leading_frontmatter(text)
     if span is None:
         return ChunkFrontmatterOut(leading=False)
-    return ChunkFrontmatterOut(leading=content == span.rstrip("\n") or content.startswith(span))
+    block = span.rstrip("\n")
+    # Indexing can strip the closing line's padding when it trims the
+    # frontmatter chunk, including before merging it with the body.
+    return ChunkFrontmatterOut(
+        leading=any(
+            content == candidate or content.startswith(candidate + "\n")
+            for candidate in (block, block.rstrip(" \t"))
+        )
+    )
 
 
 @router.patch("/{chunk_id}", response_model=ChunkOut | ChunkEditNeedsConfirmation)

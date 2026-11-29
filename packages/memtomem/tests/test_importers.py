@@ -737,16 +737,18 @@ class TestImportProvenanceHeader:
     NOTE = "---\ntags: [alpha, beta]\n---\n\n## Notes\n\nSee [[api-redesign|the API project]].\n"
 
     @pytest.mark.asyncio
-    async def test_obsidian_note_keeps_its_frontmatter_tags(self, tmp_path):
+    @pytest.mark.parametrize("padding", ["", " \t"], ids=["none", "space-and-tab"])
+    async def test_obsidian_note_keeps_its_frontmatter_tags(self, tmp_path, padding):
         vault = tmp_path / "vault"
         vault.mkdir()
-        (vault / "note.md").write_text(self.NOTE, encoding="utf-8")
+        content = self.NOTE.replace("\n---\n", f"\n---{padding}\n", 1)
+        (vault / "note.md").write_text(content, encoding="utf-8")
 
         await import_obsidian(vault, tmp_path / "out")
 
         written = tmp_path / "out" / "note.md"
         assert written.read_text(encoding="utf-8") == (
-            "---\nimported_from: obsidian\noriginal_file: note.md\ntags: [alpha, beta]\n---\n\n"
+            f"---\nimported_from: obsidian\noriginal_file: note.md\ntags: [alpha, beta]\n---{padding}\n\n"
             "## Notes\n\nSee [the API project](api-redesign.md).\n"
         )
         chunks = _chunk(written)
@@ -785,16 +787,20 @@ class TestImportProvenanceHeader:
         assert {c.metadata.tags for c in _chunk(written)} == {("alpha",)}
 
     @pytest.mark.asyncio
-    async def test_notion_zip_crlf_frontmatter_is_merged(self, tmp_path):
+    @pytest.mark.parametrize("padding", ["", " \t"], ids=["none", "space-and-tab"])
+    async def test_notion_zip_crlf_frontmatter_is_merged(self, tmp_path, padding):
         zip_path = tmp_path / "export.zip"
         with zipfile.ZipFile(zip_path, "w") as zf:
-            zf.writestr("Page.md", "---\r\ntags: [alpha]\r\n---\r\n\r\n# Page\r\n\r\nbody\r\n")
+            zf.writestr(
+                "Page.md", f"---\r\ntags: [alpha]\r\n---{padding}\r\n\r\n# Page\r\n\r\nbody\r\n"
+            )
 
         await import_notion(zip_path, tmp_path / "out")
 
         written = tmp_path / "out" / "Page.md"
-        assert written.read_text(encoding="utf-8").startswith(
-            "---\nimported_from: notion\noriginal_file: Page.md\ntags: [alpha]\n---\n"
+        assert written.read_text(encoding="utf-8") == (
+            "---\nimported_from: notion\noriginal_file: Page.md\ntags: [alpha]\n"
+            f"---{padding}\n\n# Page\n\nbody"
         )
         assert {c.metadata.tags for c in _chunk(written)} == {("alpha",)}
 
