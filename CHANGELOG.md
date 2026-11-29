@@ -79,6 +79,20 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **One schedule row holding bytes that are not text stops no other schedule (#3466).**
+  `sqlite3` decodes text while fetching, so a stored value that was not valid UTF-8 failed
+  `mm schedule list`, `schedule_list` and the dispatcher's due check for the whole store, and
+  a BLOB in a text column failed `schedule_list`'s JSON. The schedule reads now fetch each
+  column's bytes and decode them in the database's own encoding. In the plain text columns a
+  value that does not decode, or a BLOB, is shown as its bytes (`b'\x80'`) and never counts as
+  readable: such a `cron_expr` or `last_run_at` blocks automatic runs, as does such a
+  `created_at` before the first run, and such a `job_kind` makes the run an error. In the JSON
+  columns it is unreadable JSON, so `params` are `null` with a `params_error` and no run uses
+  them. A row whose `id` cannot be read, or is NULL, lists with `id: null`
+  and `cron_error: unreadable id: …`, is never run, and the automation guide gives the SQLite
+  statements to remove it. JSON BLOBs are read as UTF-8 only; one in UTF-16 is no longer
+  guessed into `{}` and run with the job's defaults.
+
 - **The related-chunks preview shows a note's YAML frontmatter as metadata (#3093).** The
   web UI's detail view got this in #3030; the preview under **Related** still drew the
   opening `---` as a rule and the `key: value` lines above the closing `---` as a heading.
