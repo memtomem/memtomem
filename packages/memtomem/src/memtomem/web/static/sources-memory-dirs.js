@@ -6,8 +6,8 @@
  * reindex actions its buttons call, and the presentation constants the
  * tree reads.
  *
- * Depends on globals from app.js (api, showToast, showConfirm, t, qs,
- * STATE, btnLoading, loadStats). Loaded AFTER app.js.
+ * Depends on globals from app.js (api, showToast, showConfirm, t, STATE,
+ * btnLoading, loadStats). Loaded AFTER app.js.
  *
  * Classification is server-owned: each entry on
  * ``GET /api/memory-dirs/status`` carries ``category`` and ``provider``

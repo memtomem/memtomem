@@ -16,7 +16,6 @@ from urllib.parse import urlparse
 
 import pytest
 
-
 pytestmark = pytest.mark.browser
 
 _BASE = "/tmp/mm-2567"
