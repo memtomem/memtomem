@@ -283,6 +283,114 @@ def test_product_manifest_rejects_drift_before_allocating_lab(
         demo.make_lab()
 
 
+@pytest.mark.requires_symlinks
+@pytest.mark.parametrize("tree", ["workflows", "slateharbor"])
+@pytest.mark.parametrize("kind", ["file", "directory"])
+def test_source_snapshot_refuses_a_link_before_reading_through_it(
+    demo, tmp_path, monkeypatch, tree, kind
+):
+    workflows, slateharbor = tmp_path / "workflows", tmp_path / "slateharbor"
+    for root in (workflows, slateharbor):
+        (root / "project/product").mkdir(parents=True)
+        (root / "project/product/policy.md").write_text("sample", encoding="utf-8")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.md").write_text("outside the corpus", encoding="utf-8")
+    monkeypatch.setattr(demo, "ROOT", workflows)
+    monkeypatch.setattr(demo, "SLATEHARBOR", slateharbor)
+    assert len(demo.source_snapshot()) == 2
+
+    link = (workflows if tree == "workflows" else slateharbor) / "project/product/linked"
+    link.symlink_to(outside / "secret.md" if kind == "file" else outside)
+    read = []
+    real_read_bytes = Path.read_bytes
+
+    def recording_read_bytes(path):
+        read.append(path)
+        return real_read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", recording_read_bytes)
+    with pytest.raises(ValueError, match="심볼릭 링크"):
+        demo.source_snapshot()
+    assert not [path for path in read if path.resolve().is_relative_to(outside)]
+
+
+@pytest.mark.requires_symlinks
+def test_validate_refuses_a_linked_project_root_before_reading_through_it(
+    demo, tmp_path, monkeypatch
+):
+    # A matching manifest must not let the authored corpus be read through a linked root.
+    workflows, outside = tmp_path / "workflows", tmp_path / "outside"
+    workflows.mkdir()
+    shutil.copytree(WORKFLOWS / "project", outside)
+    shutil.copyfile(WORKFLOWS / "manifest.json", workflows / "manifest.json")
+    shutil.copyfile(WORKFLOWS / "evaluation.json", workflows / "evaluation.json")
+    (workflows / "project").symlink_to(outside)
+    monkeypatch.setattr(demo, "ROOT", workflows)
+    read = []
+    real_read_bytes = Path.read_bytes
+
+    def recording_read_bytes(path):
+        read.append(path)
+        return real_read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", recording_read_bytes)
+    with pytest.raises(ValueError, match="심볼릭 링크"):
+        demo.validate()
+    assert not [path for path in read if path.resolve().is_relative_to(outside)]
+
+
+@pytest.mark.requires_symlinks
+@pytest.mark.parametrize(
+    "linked", ["workflows/project", "slateharbor/project", "workflows/project/product"]
+)
+def test_a_linked_sample_folder_is_refused_before_reading_through_it(
+    demo, tmp_path, monkeypatch, linked
+):
+    workflows, slateharbor = tmp_path / "workflows", tmp_path / "slateharbor"
+    for root in (workflows, slateharbor):
+        (root / "project/product").mkdir(parents=True)
+        (root / "project/incidents").mkdir()
+    link = tmp_path / linked
+    outside = tmp_path / "outside"
+    shutil.copytree(link, outside)
+    (outside / "secret.md").write_text("outside the corpus", encoding="utf-8")
+    shutil.rmtree(link)
+    link.symlink_to(outside)
+    monkeypatch.setattr(demo, "ROOT", workflows)
+    monkeypatch.setattr(demo, "SLATEHARBOR", slateharbor)
+    read = []
+    real_read_bytes = Path.read_bytes
+
+    def recording_read_bytes(path):
+        read.append(path)
+        return real_read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", recording_read_bytes)
+    snapshot = (
+        (lambda: demo.product_snapshot(workflows / "project"))
+        if linked.endswith("product")
+        else demo.source_snapshot
+    )
+    with pytest.raises(ValueError, match="폴더가 심볼릭 링크"):
+        snapshot()
+    assert not [path for path in read if path.resolve().is_relative_to(outside)]
+
+
+def test_validate_checks_the_manifest_before_snapshotting_sources(demo, monkeypatch):
+    calls = []
+
+    def drifted(root):
+        calls.append("manifest")
+        raise ValueError("샘플이 변경되었습니다")
+
+    monkeypatch.setattr(demo, "verify_product_sources", drifted)
+    monkeypatch.setattr(demo, "source_snapshot", lambda: calls.append("snapshot"))
+    with pytest.raises(ValueError, match="샘플이 변경"):
+        demo.validate()
+    assert calls == ["manifest"]
+
+
 def test_retrieve_preserves_user_memory_hits_outside_corpus(demo, tmp_path):
     project = tmp_path / "project"
     saved = tmp_path / "memories/saved.md"
