@@ -692,7 +692,11 @@ async def _sync_settings_core(
 
     Duplicate-tier detection runs BEFORE the merge so the warning
     reflects pre-write state (ADR-0010 §4: the warning fires in the
-    user's actual workflow, not behind a separate command).
+    user's actual workflow, not behind a separate command). It stats,
+    reads and parses the other tiers, so it runs in a worker thread too
+    (#3781). That is a hand-off of its own, awaited before the merge is
+    dispatched: a caller that gives up during the scan dispatches no
+    merge at all.
 
     ``generate_all_settings`` takes a per-target ``portalocker``
     lock (#1123 B3-3). Run it in a worker thread: a cross-process
@@ -729,7 +733,7 @@ async def _sync_settings_core(
     ``/context/sync-all-projects``, which call this core directly, report a
     422 phase rather than an unclassified 500.
     """
-    # Pin the host homes before the hand-off, and keep duplicate detection
+    # Pin the host homes before the hand-offs, and keep duplicate detection
     # inside the same pin so the warning and the write agree on one set of
     # paths. ``asyncio.to_thread`` copies this context into the worker, so a
     # worker orphaned by the caller's timeout still writes to the homes this
@@ -738,7 +742,9 @@ async def _sync_settings_core(
     # that stops it writing at all (#2218).
     try:
         with pinned_host_homes(), abandon_sync_on_exit():
-            duplicates = detect_duplicate_tiers(project_root, active_scope=target_scope)
+            duplicates = await asyncio.to_thread(
+                detect_duplicate_tiers, project_root, active_scope=target_scope
+            )
             results = await asyncio.to_thread(
                 generate_all_settings,
                 project_root,
