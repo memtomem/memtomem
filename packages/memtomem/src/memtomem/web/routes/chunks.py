@@ -35,12 +35,14 @@ from memtomem.source_provenance import (
 from memtomem.tools.memory_writer import (
     EditBaseMismatchError,
     IndexedBase,
+    NonLfLineBreakError,
     OpenFenceEditError,
     SourceBase,
     SourceChangedError,
     SourceRemovedError,
     SourceReplacedError,
     WrittenSource,
+    non_lf_line_break_refusal,
     open_fence_delete_refusal,
     open_fence_edit_refusal,
     read_pre_image,
@@ -182,7 +184,11 @@ async def get_chunk_source(
     import asyncio
 
     from memtomem.source_provenance import source_span_hash
-    from memtomem.tools.memory_writer import chunk_source_text, source_text_hash
+    from memtomem.tools.memory_writer import (
+        chunk_source_text,
+        require_lf_line_breaks,
+        source_text_hash,
+    )
     from memtomem.web.routes.sources import resolve_readable_source
 
     # Screened like ``GET /{id}`` (ADR-0036) before anything about the source
@@ -213,6 +219,14 @@ async def get_chunk_source(
         raise HTTPException(status_code=409, detail=STALE_SOURCE_PROVENANCE_DETAIL) from exc
     except OSError as exc:
         raise HTTPException(status_code=500, detail="Cannot read file.") from exc
+    # Ahead of the span check, as the rewriters ask it: a separator before the
+    # span shifts the rows, and the stale advice it would get is a dead end (#3713).
+    try:
+        require_lf_line_breaks(text)
+    except NonLfLineBreakError as exc:
+        raise HTTPException(
+            status_code=409, detail=non_lf_line_break_refusal(exc.separators, exc.line)
+        ) from exc
     lines = text.splitlines()
     # The span must still be the one indexed; the edit re-checks this under the
     # source lock, so this only keeps a stale span's lines from being offered.
@@ -501,6 +515,12 @@ async def edit_chunk(
             # Raised inside the rewrite before a byte was written (#3633): the
             # edit would open a code fence over the entries after it.
             raise HTTPException(status_code=409, detail=open_fence_edit_refusal(exc.run)) from exc
+        except NonLfLineBreakError as exc:
+            # Ahead of its base class: raised inside the rewrite before a byte
+            # was written, and a reindex alone cannot clear it (#3713).
+            raise HTTPException(
+                status_code=409, detail=non_lf_line_break_refusal(exc.separators, exc.line)
+            ) from exc
         except StaleSourceProvenanceError as exc:
             # Normally a pure refusal. Invalidate conservatively: if this type
             # came from a later stage, the helper still ran its normal rollback.
@@ -987,6 +1007,14 @@ async def delete_chunk(
                     mutation_attempted = False
                     raise HTTPException(
                         status_code=409, detail=open_fence_delete_refusal(exc.run)
+                    ) from exc
+                except NonLfLineBreakError as exc:
+                    # Ahead of its base class below; a reindex alone cannot
+                    # clear it (#3713).
+                    mutation_attempted = False
+                    raise HTTPException(
+                        status_code=409,
+                        detail=non_lf_line_break_refusal(exc.separators, exc.line),
                     ) from exc
                 except StaleSourceProvenanceError as exc:
                     mutation_attempted = False

@@ -20,8 +20,9 @@ from httpx import ASGITransport, AsyncClient
 from helpers import StubCtx
 from memtomem.server.context import AppContext
 from memtomem.server.tools import memory_crud
-from memtomem.source_provenance import STALE_SOURCE_PROVENANCE_DETAIL, source_span_hash
+from memtomem.source_provenance import source_span_hash
 from memtomem.tools import memory_mutation
+from memtomem.tools.memory_writer import non_lf_line_break_refusal
 from memtomem.web.app import create_app
 from memtomem.web.deps import require_configured
 
@@ -243,7 +244,8 @@ async def test_a_tail_whose_line_breaks_changed_after_indexing_is_refused(
     ok, refusal, raw = await _edit(comp, surface, first.id, "New body of First.")
 
     assert not ok, raw
-    assert refusal == STALE_SOURCE_PROVENANCE_DETAIL
+    # Its own refusal, not the stale advice a reindex cannot satisfy (#3713).
+    assert refusal == non_lf_line_break_refusal(["U+2028"], 11)
     assert source.read_bytes() == before
 
 
