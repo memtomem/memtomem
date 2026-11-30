@@ -2221,17 +2221,21 @@ def test_harvest_window_reads_cannot_cross_a_sha_shaped_body_line(tmp_path: Path
 
     # The hazard: split on SHA lines, the old page gives B's tail to A and to a commit that
     # does not exist.
-    page: dict[str, str] = {}
-    current = ""
+    # Chunks are kept in order, not keyed, so A's spoofed chunk is not overwritten by A's own.
+    page: list[tuple[str, str]] = []
     for line in git(*_backfill_argv(f"Bash({_HARVEST_PAGE})")[1:]).splitlines():
         if _SHA_LINE.fullmatch(line):
-            current = line
-            page[current] = ""
+            page.append((line, ""))
         else:
-            page[current] += line + "\n"
-    assert page[second] == "second subject\n\n"
-    assert "Real tail." in page["f" * 40]
-    assert "Real tail." not in page[second]
+            sha, text = page[-1]
+            page[-1] = (sha, text + line + "\n")
+    assert [sha for sha, _ in page].count(first) == 2
+    b = [sha for sha, _ in page].index(second)
+    assert page[b : b + 3] == [
+        (second, "second subject\n\n"),
+        (first, "poses as a subject\n\n"),
+        ("f" * 40, "\nReal tail.\n\n"),
+    ]
 
     commands = _harvest_window_commands()
     harvest = next(row for row in _contract()["workflows"] if row["id"] == "harvest")
@@ -2253,6 +2257,7 @@ def test_harvest_window_reads_cannot_cross_a_sha_shaped_body_line(tmp_path: Path
     assert shas == truth
     assert shas[0] == git("rev-parse", "HEAD").strip()
     for k, sha in enumerate(shas):
+        assert f"Bash({read.replace('<K>', str(k))})" in grants, k
         lines = run(read.replace("<K>", str(k))).split("\n", 1)
         assert lines[0] == sha, k
         assert lines[1] == messages[sha], k
