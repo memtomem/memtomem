@@ -102,7 +102,7 @@ def test_stdio_direct_terminal_prints_help_and_exits(
     examples = [line for line in lines if "claude mcp add" in line]
     assert examples == [
         f"  claude mcp add memtomem -s user -e MEMTOMEM_EXTRA_TOOLS={extra_tools} "
-        f"-- uvx --python 3.12 --isolated --from '{pin}' memtomem-server"
+        f'-- uvx --python 3.12 --isolated --from "{pin}" memtomem-server'
     ]
     assert "-- memtomem-server\n" not in out
     # Direct server launches should point users to MCP setup/network transports.
