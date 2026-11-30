@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import email
+import functools
 import http.client
 import json
 import math
@@ -100,12 +101,28 @@ def _retry_transient(fetch_json: _FetchJSON, *, sleep: Callable[[float], None]) 
     return fetch
 
 
-def _request_json(url: str, timeout: float) -> tuple[int, Any]:
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Follow no redirect: a 3xx raises ``HTTPError`` with its own status."""
+
+    # Overridden here and not at ``redirect_request``: urllib parses ``Location`` before
+    # it calls that, and a malformed one raises a bare ``ValueError``.
+    def http_error_302(self, req, fp, code, msg, headers):
+        return None
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+def _open_without_redirects(request: urllib.request.Request, timeout: float) -> Any:
+    return urllib.request.build_opener(_NoRedirect).open(request, timeout=timeout)
+
+
+def _request_json(url: str, timeout: float, *, follow_redirects: bool = True) -> tuple[int, Any]:
     request = urllib.request.Request(
         url, headers={"Accept": "application/json", "User-Agent": "memtomem-release-preflight"}
     )
+    open_url = urllib.request.urlopen if follow_redirects else _open_without_redirects
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
+        with open_url(request, timeout=timeout) as response:  # noqa: S310
             if response.status != 200:
                 return response.status, None
             return response.status, json.load(response)
@@ -324,6 +341,7 @@ def validate_registry_publish(
     )
     if package.get("registryBaseUrl", "https://pypi.org") != "https://pypi.org":
         raise ReleaseCheckError("server.json must use production PyPI https://pypi.org")
+    lookup_json = fetch_json or functools.partial(_request_json, follow_redirects=False)
     fetch_json = fetch_json or _request_json
     deadline = monotonic() + timeout_seconds
     last_error = "no successful PyPI probe"
@@ -358,7 +376,8 @@ def validate_registry_publish(
     # 404 is the documented absence answer of this exact-version route. No second probe
     # backs it: a server-list lookup that also returned 404 could not tell a missing server
     # from a broken route, so the log names the route that was read as absence instead.
-    status, _ = fetch_json(url, 10)
+    # No redirect is followed, so a 404 counts only when the requested route answers it.
+    status, _ = lookup_json(url, 10)
     if status == 200:
         raise ReleaseCheckError(
             f"{_REGISTRY_SERVER_NAME} version {version} is already listed at {url}; "

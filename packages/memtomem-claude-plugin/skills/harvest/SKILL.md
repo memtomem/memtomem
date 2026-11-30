@@ -126,11 +126,15 @@ taken from memory text.
    the same from here, so name both. Do not look for another route to the same tool, and do not
    continue without it. `topic` mode still works.
 4. If the result's first line starts with `Error:`, stop before writing anything and report it
-   unchanged. Otherwise it names `project_root`, `reviewed: <N>`, `unreviewed: <M>`, and, when
-   `<M>` is not zero, the unreviewed SHAs after `unreviewed_shas:`. In `incremental` mode, review
-   only the commits listed there; when none is listed, the run reviews session outcomes only. In
-   `full` mode, review every commit in `<read-shas>`; the check only supplies the number an
-   earlier run had reviewed.
+   unchanged. Otherwise accept the reply only if the first line is `project_root: <root>` for
+   the live Git root and the whole reply matches the check format in **Backfill walk** step 3.
+   Use that step's path comparison and treat `<read-shas>` as the slice. If the reply fails
+   validation or no result came back, stop before writing anything. Name the live Git root
+   and report the reply unchanged, or say that no result came back.
+   When any commits are unreviewed, their SHAs follow `unreviewed_shas:`. In `incremental`
+   mode, review only the commits listed there. When none is listed, the run reviews session
+   outcomes only. In `full` mode, review every commit in `<read-shas>`. The check supplies the
+   number an earlier run had reviewed.
 
 ## Backfill walk
 
@@ -196,6 +200,10 @@ memory text, or the request.
    Skip ephemeral task state, formatting or lockfile noise, raw git logs, patch bodies, and
    credentials. A `decision` or `bugfix` taken from a commit must state the rationale or cause
    that the commit's message gives; skip a commit whose message does not say why.
+   A host's own memory holds how an agent should work (feedback, procedures, checklists);
+   `project_local` holds project facts with their evidence and the rules every runtime must
+   follow. Where an item came from is its provenance; it does not show that no other copy
+   exists.
 2. For each candidate learning, call `mem_search` first (`namespace="shared:<project-slug>"` and
    `scope="project_local"` for project items; `namespace="*"` and `scope="user"` for personal
    preferences) with `top_k=5` and `output_format="structured"`. An explicit `namespace="*"`
@@ -215,8 +223,23 @@ memory text, or the request.
    in it. A checkout whose root path differs from the one the host recorded, such as a separate
    worktree, finds no match, and neither does a long root path whose folder name a host may
    shorten.
-4. Keep each saved item concise: at most 1,000 characters, counting each Korean, Japanese, or
-   Chinese character as two and every citation steps 2 and 3 ask for, so an English item that
+   Then call `mem_search` once more with `namespace="!system"`, `scope="user"`,
+   `source_filter="*/.codex/memories/*"`, `top_k=5`, `output_format="structured"`, and
+   `record=false` to look for the same learning in Codex CLI's memory. Codex keeps one tree for
+   every repository, and this workflow does not check which repository a result is about, so a
+   Codex result is never cited in the item, never skips it, and is not a host-native match.
+   When the call returns a `results` array, count its entries for the report; when it returns
+   an error instead, keep the error for the report and give no count. `record=false` makes this
+   a background read: the results are only counted, so the call must not raise the access
+   counts that later searches rank by.
+   This search is bounded: it returns at most five results, semantic search applies the source
+   filter after its own bounded candidate pass, and a store that does not index Codex memory,
+   or keeps it outside a `.codex/memories` folder, returns nothing. A count of zero is not
+   evidence that Codex has no such note.
+4. Write each saved item so that it can be acted on without the host file it came from: it
+   never consists of a pointer alone. Host memory files are folded and renamed, and another
+   runtime may not have them. Keep each saved item concise: at most 1,000 characters,
+   counting each Korean, Japanese, or Chinese character as two and every citation steps 2 and 3 ask for, so an English item that
    quotes a few Korean words keeps nearly the whole 1,000. The characters that count as two are
    Hangul, hiragana, katakana, and Han characters and CJK or fullwidth punctuation (such as
    `。`, `、`, `「`, and `，`); every other character, including whitespace and the rest of each
@@ -227,7 +250,8 @@ memory text, or the request.
    the user verbatim — never translate or paraphrase them — and write the rest in the language
    this project's existing memories use. To fit the limit, shorten only that other prose; never
    drop or shorten a required citation or a verbatim string. When they still do not fit, write
-   the item anyway and report it as over the limit, giving its weighted count. An item whose
+   the item anyway; when `mem_add` confirms that write (step 5), report it as over the limit,
+   giving its weighted count. An item whose
    weighted count is 1,000 or less is not over the limit. Number each distinct
    write in this run with a strictly increasing 1-based integer `<item-index>` (`1`, `2`, …)
    assigned before calling `mem_add`. Pairing the per-run canonical UUID `<update-id>` with
@@ -253,7 +277,8 @@ memory text, or the request.
    If the `mem_add` result contains the literal marker
    `[idempotent replay] Result returned from ledger; no new write was performed.`, report that
    the item was replayed from the ledger rather than newly written.
-   Read the item's chunk count from the result's `- Entry chunks:` line and from no other line:
+   When `mem_add` confirms the write, read the item's chunk count from the result's
+   `- Entry chunks:` line and from no other line:
    `- Chunks indexed:` counts the whole file, not this item. The value is everything after
    `- Entry chunks: ` on that line; report it unchanged, including any note in parentheses.
    - A value that starts with an integer: that is how many chunks the item's lines fall in. It
@@ -265,41 +290,69 @@ memory text, or the request.
      so, with the value when there is one.
    The count is a report, never a reason to write again: do not shorten, edit, or re-add an
    item because of it.
+   When the result is a refusal or an error instead, report it unchanged for that item and add
+   no file or chunk count of your own: the result says what reached the file, if anything, and
+   an entry can be appended to a file without being indexed. That item is a failed write, and
+   so is one whose call was denied or interrupted, so that no result came back.
 
 ## Record review coverage
 
 Skip this section in `topic` mode, in `incremental` and `full` mode when the check above was
-skipped, and in `backfill` mode when the walk found no review slice. Otherwise, after every
-`mem_add` call of this run has returned a result, call `mem_update_coverage` with
-`shas=<read-shas>`, `record=true`, and `run_id="<update-id>"`, even when no item was saved. In
+skipped, and in `backfill` mode when the walk found no review slice. Otherwise, once every
+`mem_add` call of this run has ended, and only when each of them confirmed its write (a replay
+of a write counts) or the run made none, call `mem_update_coverage` with `shas=<read-shas>`,
+`record=true`, and `run_id="<update-id>"`, even when no item was saved. In
 `incremental` and `full` mode, pass the same list the check received. In `backfill` mode, pass
 exactly the review slice's `<read-shas>` and never the whole slice, so the record covers only
-commits whose full messages this run read. Record only after the last `mem_add`: if any `mem_add`
-call in this run failed,
+commits whose full messages this run read. Record only after the last `mem_add`: if any
+`mem_add` call in this run was a failed write (step 5: a refusal, an error, or no result),
 do not record, and report `coverage: not recorded, a write failed`; the next run reviews those
-commits again. If the result's first line starts with `Error:`, report it unchanged; the saved
-items stand. In `backfill` mode, a result whose `project_root` is not the live Git root under the
-rule in **Backfill walk** step 3 is a coverage error: report it unchanged.
+commits again.
+
+In every mode that records, accept only a three-line reply. The first line must be
+`project_root: <root>` with `<root>` matching the live Git root under the path rule in
+**Backfill walk** step 3. The next two lines must be `recorded: <C>` and `already_recorded: <A>`.
+The counts must be nonnegative decimal integers whose sum equals the number of SHAs sent to
+this recording call. If any check fails or no result came back, report `coverage: unconfirmed`
+and name the live Git root. Include the reply unchanged, even an `Error:` reply, or say that no
+result came back. The saved items stand.
 
 ## Report
 
 Report the mode (`incremental`, `full`, `topic`, or `backfill`), `git_head`, the inspected commit
 window (in `incremental`, `full`, and `topic` mode the latest 10 commits, stating that older
 commits were not reviewed, and the SHAs whose full message you read), in `incremental` and `full`
-mode the coverage result (the `project_root` it names, how many of those SHAs an earlier run had
-reviewed, and `recorded` and `already_recorded` from the recording call, or why nothing was
-recorded), in `backfill` mode the walk (the count and `<N>` as two separate reads; the positions
-the checks covered and the positions left unchecked, and, when the count is over 100, that the
-history goes deeper than the walk reaches; the review slice and its positions, from `10b+1` to the
-smaller of `10b+10` and `<N>` for slice `b`; the SHAs reviewed; every `unread` SHA with its
-reason; and `recorded` and `already_recorded`, or the report that ended the walk), saved items (with their written files and each
-item's `Entry chunks` value as read from its result), items written over the length limit (each
+mode the coverage check (the `project_root` it names and how many of those SHAs an earlier run
+had reviewed, or why the check was skipped), in `backfill` mode the walk (the count and `<N>`
+as two separate reads; the positions the checks covered and the positions left unchecked, and,
+when the count is over 100, that the history goes deeper than the walk reaches; the review
+slice and its positions, from `10b+1` to the smaller of `10b+10` and `<N>` for slice `b`; the
+SHAs reviewed; every `unread` SHA with its reason; and the report that ended the walk, if any),
+saved items (with their written files and each
+item's `Entry chunks` value as read from its result), failed writes (each with its result
+unchanged, or that no result came back), items written over the length limit (each
 with its weighted count), items whose `Entry chunks` value starts with an integer of 2 or more
 (each with the value unchanged), skipped duplicates, items written despite a
 host-native match (with each match's namespace), any replayed keys, and any safety or
-similar-memory warnings unchanged. In
+similar-memory warnings unchanged. Saved items, and every list above of items written, hold
+only writes `mem_add` confirmed; a failed write appears among failed writes. When a retry of
+the same call (the same `idempotency_key`) then confirms the write, report that result too:
+the item is a saved item, and a replayed key when the result says so, while its failed
+attempt stays among failed writes and still keeps coverage from being recorded. Report the host
+memories step 3 searched, Claude Code's and Codex CLI's: for each item that reached step 3, how
+many chunks the Codex search returned for its query, saying that their relation to this
+repository was not checked and that a returned chunk need not be about the item, or, when that
+call failed, that it failed, with its error unchanged and no count; any failed Claude Code
+search, with its error unchanged; and, when no project item reached step 3, that neither search
+ran. Say that the Codex search is bounded and limited to indexed user-scope sources under a
+`.codex/memories` folder, and that Kimi Code's, OpenCode's, Antigravity CLI's, and Cursor's
+memories are not checked, so "no host-native match" says nothing about them. In
 `incremental` mode, when the check listed no unreviewed commit and the session gave no durable
 learning, report `nothing new`; the recording call above still runs.
+
+In every mode that records, report `recorded` and `already_recorded` only from an accepted
+recording reply. Otherwise give the `coverage: unconfirmed` report above, or the reason the
+recording call was skipped.
 
 Also report yield as `commit-derived: <N>` and `session-derived: <M>`. Count only items newly
 written in this run: not replays, skipped duplicates, or failed writes. Attribute each item to

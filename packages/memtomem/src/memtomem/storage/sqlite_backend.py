@@ -2361,13 +2361,19 @@ class SqliteBackend(
                 changed = []
                 for chunk_id, stored_json, valid_from, valid_to in rows:
                     chunk = chunk_by_id[chunk_id]
+                    # Only an array holds tags: the chunk reader and the search
+                    # and recall tag filters see an object or a string as
+                    # untagged, so it is rewritten even when iterating it would
+                    # give the new tags.
+                    decoded = decode_tags_column(stored_json)
                     try:
-                        stored_tags: set[str] | None = set(json.loads(stored_json))
-                    except (json.JSONDecodeError, TypeError):
-                        # Corrupt tag JSON is exactly a row that should be
+                        stored_tags: set[str] | None = None if decoded is None else set(decoded)
+                    except TypeError:
+                        stored_tags = None  # an array holding objects or arrays
+                    if stored_tags is None:
+                        # Corrupt tags are exactly a row that should be
                         # rewritten from the file, not one to skip.
                         logger.warning("Corrupted tags for chunk %s", chunk_id)
-                        stored_tags = None
                     if (
                         stored_tags is None
                         or stored_tags != set(chunk.metadata.tags)

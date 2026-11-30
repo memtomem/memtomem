@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import importlib.util
 import json
 import os
@@ -957,6 +958,23 @@ _HANDOFF_SAVE_CONDITION = re.compile(
     r"\d\. When `(?:memtomem_)?mem_add` confirms the write, report the exact `handoff_id`"
 )
 
+# harvest's write step (#3444): the chunk count is read only from a confirmed write, and a
+# refusal or error is reported as itself. No literal prefix is named, for the reasons the
+# handoff sentence gives; "what reached the file" covers the error that says the entry was
+# appended but not indexed, so the report never claims it was not written. The tool name
+# in the condition is matched, not quoted, because OpenCode names it `memtomem_mem_add`.
+_HARVEST_SAVE_REPORT = (
+    "When the result is a refusal or an error instead, report it unchanged for that item and "
+    "add no file or chunk count of your own: the result says what reached the file, if "
+    "anything, and an entry can be appended to a file without being indexed.",
+    "That item is a failed write, and so is one whose call was denied or interrupted, so that "
+    "no result came back.",
+)
+_HARVEST_SAVE_CONDITION = re.compile(
+    r"When `(?:memtomem_)?mem_add` confirms the write, read the item's chunk count from the "
+    r"result's `- Entry chunks:` line"
+)
+
 
 def test_handoff_workflow_pins_sequential_project_local_contract() -> None:
     contract = _contract()
@@ -1214,23 +1232,57 @@ def test_handoff_workflow_pins_sequential_project_local_contract() -> None:
     assert not (kimi_root / "agents").exists()
 
 
-def _handoff_deliveries() -> dict[str, str]:
-    """Every shipped `handoff` text, by delivery: five SKILL.md files and OpenCode's command."""
+def _workflow_deliveries(workflow_id: str) -> dict[str, str]:
+    """Every shipped text of one workflow, by delivery: five SKILL.md files and OpenCode's
+    command."""
     rendered = _renderer().expected_files()  # type: ignore[attr-defined]
     by_path = {path.relative_to(_ROOT).as_posix(): text for path, text in rendered.items()}
-    # By the skill directory's exact name: a checkout path can contain "handoff" too.
+    # By the skill directory's exact name: a checkout path can contain the id too.
+    names = {workflow_id, f"memtomem-{workflow_id}"}
     deliveries = {
         path: text
         for path, text in by_path.items()
-        if path.endswith("/SKILL.md") and path.split("/")[-2] in {"handoff", "memtomem-handoff"}
+        if path.endswith("/SKILL.md") and path.split("/")[-2] in names
     }
     # The two hosts that ship the bound render.
     for package in ("packages/memtomem-antigravity-plugin/", "packages/memtomem-cursor-plugin/"):
         assert any(path.startswith(package) for path in deliveries), package
     commands = _opencode_commands(by_path["packages/opencode-memtomem/src/generated.ts"])
-    deliveries["opencode memtomem-handoff command"] = commands["memtomem-handoff"]["template"]
+    command = f"memtomem-{workflow_id}"
+    deliveries[f"opencode {command} command"] = commands[command]["template"]
     assert len(deliveries) == 6, sorted(deliveries)
     return deliveries
+
+
+def _handoff_deliveries() -> dict[str, str]:
+    """Every shipped `handoff` text, by delivery: five SKILL.md files and OpenCode's command."""
+    return _workflow_deliveries("handoff")
+
+
+def test_harvest_reports_a_refused_write_in_every_delivery() -> None:
+    """Every host's `harvest` reports a refused `mem_add` as the refusal (#3444)."""
+    for label, text in _workflow_deliveries("harvest").items():
+        flat = _flat(text)
+        for marker in _HARVEST_SAVE_REPORT:
+            assert marker in flat, (label, marker)
+        condition = _HARVEST_SAVE_CONDITION.search(flat)
+        assert condition is not None, label
+        # The refusal sentence sits after the chunk rule it limits, inside the same step.
+        assert flat.index(_HARVEST_SAVE_REPORT[0]) > condition.start(), label
+        assert flat.index(_HARVEST_SAVE_REPORT[0]) < flat.index("## Record review coverage"), label
+
+
+def test_harvest_checks_codex_memory_in_every_delivery() -> None:
+    """Every host's `harvest` carries the Codex lookup, counted and never cited (#2999)."""
+    for label, text in _workflow_deliveries("harvest").items():
+        flat = _flat(text)
+        calls = list(_HARVEST_CODEX_CALL.finditer(flat))
+        assert len(calls) == 1, label
+        assert calls[0].groupdict() == _HARVEST_CODEX_SELECTOR, label
+        for marker in _HARVEST_CODEX_CHECK:
+            assert marker in flat, (label, marker)
+        for removed in _HARVEST_CODEX_REMOVED:
+            assert removed not in flat, (label, removed)
 
 
 def test_handoff_save_reports_a_refusal_in_every_delivery() -> None:
@@ -1574,14 +1626,17 @@ def test_harvest_workflow_pins_bounded_window_and_idempotency_contract() -> None
         "If the result's first line starts with `Error:`, stop before writing anything",
         "In `incremental` mode, review only the commits listed there",
         "limited to the unreviewed ones in `incremental` mode",
-        # Recording follows the last write and is skipped after a failed one.
-        "after every `mem_add` call of this run has returned a result, call `mem_update_coverage` "
+        # Recording follows the last write and is skipped after a failed one. The condition
+        # is on the recording call itself: a call that was denied returns no result, so
+        # "after every call returned a result" never arrived and left the case open (#3444).
+        "once every `mem_add` call of this run has ended, and only when each of them confirmed "
+        "its write (a replay of a write counts) or the run made none, call `mem_update_coverage` "
         'with `shas=<read-shas>`, `record=true`, and `run_id="<update-id>"`, even when no item '
         "was saved",
-        "if any `mem_add` call in this run failed, do not record",
+        "if any `mem_add` call in this run was a failed write (step 5: a refusal, an error, or "
+        "no result), do not record",
         "`coverage: not recorded, a write failed`",
         "Report the mode (`incremental`, `full`, `topic`, or `backfill`)",
-        "`recorded` and `already_recorded` from the recording call, or why nothing was recorded",
         "when the check listed no unreviewed commit and the session gave no durable learning, "
         "report `nothing new`; the recording call above still runs",
         "insufficient_input: topic focus",
@@ -1648,8 +1703,6 @@ def test_harvest_workflow_pins_bounded_window_and_idempotency_contract() -> None
         "in `backfill` mode when the walk found no review slice",
         "In `backfill` mode, pass exactly the review slice's `<read-shas>` and never the whole "
         "slice, so the record covers only commits whose full messages this run read",
-        "a result whose `project_root` is not the live Git root under the rule in "
-        "**Backfill walk** step 3 is a coverage error",
         "the positions the checks covered and the positions left unchecked",
         "that the history goes deeper than the walk reaches",
         "every `unread` SHA with its reason",
@@ -1685,6 +1738,7 @@ def test_harvest_workflow_pins_bounded_window_and_idempotency_contract() -> None
         "A match there never skips the item",
         "Write the item and cite each match's namespace and `(source, chunk_id)` in it",
         "items written despite a host-native match (with each match's namespace)",
+        *_HARVEST_CODEX_CHECK,
         # Item size is set by the exact token ceiling, not by paragraph layout: a
         # multilingual-e5-small store (384 tokens) cut items of 1,000-1,200 characters at a
         # line boundary, so a trailing citation became its own chunk (#3002).
@@ -1701,8 +1755,9 @@ def test_harvest_workflow_pins_bounded_window_and_idempotency_contract() -> None
         "the limit is a practical target for that ceiling, not a guarantee",
         "To fit the limit, shorten only that other prose; never drop or shorten a required "
         "citation or a verbatim string",
-        "When they still do not fit, write the item anyway and report it as over the limit, "
-        "giving its weighted count",
+        # Over the limit is reported for a write that happened, not for one that was refused.
+        "When they still do not fit, write the item anyway; when `mem_add` confirms that write "
+        "(step 5), report it as over the limit, giving its weighted count",
         "An item whose weighted count is 1,000 or less is not over the limit",
         "items written over the length limit (each with its weighted count)",
         # The item's own count is the `- Entry chunks:` value (#3400), reported as printed.
@@ -1710,8 +1765,10 @@ def test_harvest_workflow_pins_bounded_window_and_idempotency_contract() -> None
         # a count of 2 with a note can be the previous section's chunk holding the item's
         # heading plus an intact body. Under the real E5 tokenizer an item of 399 tokens
         # reported 2, its citation alone in the second (test_mem_add_entry_chunks.py).
-        "Read the item's chunk count from the result's `- Entry chunks:` line and from no "
-        "other line: `- Chunks indexed:` counts the whole file, not this item",
+        "When `mem_add` confirms the write, read the item's chunk count from the result's "
+        "`- Entry chunks:` line and from no other line: `- Chunks indexed:` counts the whole "
+        "file, not this item",
+        *_HARVEST_SAVE_REPORT,
         "The value is everything after `- Entry chunks: ` on that line; report it unchanged, "
         "including any note in parentheses",
         "A value that starts with an integer: that is how many chunks the item's lines fall in",
@@ -1725,7 +1782,17 @@ def test_harvest_workflow_pins_bounded_window_and_idempotency_contract() -> None
         "The count is a report, never a reason to write again: do not shorten, edit, or re-add "
         "an item because of it",
         "saved items (with their written files and each item's `Entry chunks` value as read "
-        "from its result)",
+        "from its result), failed writes (each with its result unchanged, or that no result "
+        "came back)",
+        # The lists of written items (over the limit, two or more chunks, host-native match)
+        # hold confirmed writes only; a retry that confirms is a saved item, while its failed
+        # attempt still blocks the coverage record.
+        "Saved items, and every list above of items written, hold only writes `mem_add` "
+        "confirmed; a failed write appears among failed writes",
+        "When a retry of the same call (the same `idempotency_key`) then confirms the write, "
+        "report that result too",
+        "while its failed attempt stays among failed writes and still keeps coverage from being "
+        "recorded",
         "items whose `Entry chunks` value starts with an integer of 2 or more (each with the "
         "value unchanged)",
     )
@@ -1742,15 +1809,47 @@ def test_harvest_workflow_pins_bounded_window_and_idempotency_contract() -> None
     sections = [
         "## Inspect recent commits safely",
         "## Check review coverage",
+        "## Backfill walk",
         "## Deduplicate and save durable items",
         "## Record review coverage",
         "## Report",
     ]
     positions = [body.index(section) for section in sections]
     assert positions == sorted(positions)
-    record_section = body[positions[3] : positions[4]]
+    _, check, backfill, save, record, report = positions
+    check_section = _flat(body[check:backfill])
+    assert (
+        "the first line is `project_root: <root>` for the live Git root and the whole reply "
+        "matches the check format in **Backfill walk** step 3" in check_section
+    )
+    assert "Use that step's path comparison and treat `<read-shas>` as the slice" in check_section
+    assert (
+        "If the reply fails validation or no result came back, stop before writing anything"
+        in check_section
+    )
+    assert (
+        r"the identical path, except that on Windows `/` and `\` count as one separator and "
+        "letter case is ignored" in _flat(body[backfill:save])
+    )
+    record_section = body[record:report]
     assert "record=true" in record_section
     assert "record=true" not in body.replace(record_section, "")
+    record_text = _flat(record_section)
+    for marker in (
+        "In every mode that records, accept only a three-line reply",
+        "The first line must be `project_root: <root>` with `<root>` matching the live Git root "
+        "under the path rule in **Backfill walk** step 3",
+        "The next two lines must be `recorded: <C>` and `already_recorded: <A>`",
+        "nonnegative decimal integers whose sum equals the number of SHAs sent to this recording call",
+        "If any check fails or no result came back, report `coverage: unconfirmed` "
+        "and name the live Git root",
+        "The saved items stand",
+    ):
+        assert marker in record_text, marker
+    assert (
+        "report `recorded` and `already_recorded` only from an accepted recording reply"
+        in _flat(body[report:])
+    )
     # The opening describes the modes without naming a tool, so the first tool
     # mention still follows the Antigravity bind step.
     assert "`mem_" not in body.split("## Common checks", 1)[0]
@@ -2131,6 +2230,56 @@ def test_brief_and_harvest_user_preference_reads_select_every_namespace() -> Non
 _HOST_NATIVE_GLOB = "claude*:*-<host-slug>"
 _HOST_NATIVE_PAIR = "claude:<root-id>,claude-memory:<root-id>"
 
+# harvest step 3's Codex call (#2999). Codex memory is one tree for every repository and
+# comes in three namespace shapes (`codex:<class>` from `mm init`, `codex-memory:<slug>` from
+# `mm ingest codex-memory`, and an older flat `codex`), so the call selects by source path and
+# leaves out system namespaces (an archived copy is not current). Its results are counted,
+# never cited: a rule tying a Codex result to this repository (by a path, then by an exact
+# `cwd:` value) drew new findings in four review rounds running (prefix, `..`, merged
+# sections, which section the value belongs to), so the rule was removed, not patched again.
+_HARVEST_CODEX_CALL = re.compile(
+    r'Then call `(?:memtomem_)?mem_search` once more with `namespace="(?P<namespace>[^"]+)"`, '
+    r'`scope="(?P<scope>[^"]+)"`, `source_filter="(?P<source_filter>[^"]+)"`, `top_k=5`, '
+    r'`output_format="structured"`, and `record=(?P<record>[a-z]+)`'
+)
+_HARVEST_CODEX_SELECTOR = {
+    "namespace": "!system",
+    "scope": "user",
+    "source_filter": "*/.codex/memories/*",
+    # A count-only lookup is a background read: it must not raise access counts (#2999).
+    "record": "false",
+}
+_HARVEST_CODEX_CHECK = (
+    "to look for the same learning in Codex CLI's memory",
+    "Codex keeps one tree for every repository, and this workflow does not check which "
+    "repository a result is about, so a Codex result is never cited in the item, never skips "
+    "it, and is not a host-native match",
+    # A failed call has no `results` array: its count is unknown, never zero.
+    "When the call returns a `results` array, count its entries for the report; when it "
+    "returns an error instead, keep the error for the report and give no count",
+    "This search is bounded",
+    "semantic search applies the source filter after its own bounded candidate pass",
+    "A count of zero is not evidence that Codex has no such note",
+    # The writing rules from the issue's direction.
+    "Write each saved item so that it can be acted on without the host file it came from: it "
+    "never consists of a pointer alone",
+    "Where an item came from is its provenance; it does not show that no other copy exists",
+    # The report names what was searched and what was not.
+    # The count is of returned chunks: dense retrieval has no relevance floor, so it is not a
+    # count of notes on the item's topic.
+    "Report the host memories step 3 searched, Claude Code's and Codex CLI's: for each item "
+    "that reached step 3, how many chunks the Codex search returned for its query, saying "
+    "that their relation to this repository was not checked and that a returned chunk need "
+    "not be about the item",
+    "or, when that call failed, that it failed, with its error unchanged and no count",
+    "any failed Claude Code search, with its error unchanged",
+    "when no project item reached step 3, that neither search ran",
+    "Kimi Code's, OpenCode's, Antigravity CLI's, and Cursor's memories are not checked, so "
+    '"no host-native match" says nothing about them',
+)
+# The removed rule must not come back in part: a Codex result is never a citation.
+_HARVEST_CODEX_REMOVED = ("`cwd:", "Cite each such match", "degraded", "Codex match")
+
 
 def test_host_native_reads_select_this_repository_through_the_real_filter() -> None:
     """Drive brief's discovery glob and harvest's exact dedup pair through the namespace SQL.
@@ -2211,6 +2360,116 @@ def test_host_native_reads_select_this_repository_through_the_real_filter() -> N
         "claude:-Users-other-my-repo",
     }
     assert _selected(_HOST_NATIVE_PAIR) == {f"claude:{root_id}", f"claude-memory:{root_id}"}
+
+
+async def test_harvest_codex_lookup_selects_codex_memory_through_real_retrieval(
+    bm25_only_components,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Drive step 3's Codex selector, as the workflow writes it, through the search core.
+
+    The rows cover every Codex namespace shape, a Windows-style path, and the near misses the
+    selector must leave out: a lookalike folder, Claude's memory, a project-tier copy, an
+    archived copy. An ambient agent namespace and a bound project root are set, as in a real
+    session, so the explicit namespace must override the one and the scope must keep the
+    project tier out.
+    """
+    from uuid import uuid4
+
+    from memtomem.models import Chunk, ChunkMetadata
+    from memtomem.services.search_service import run_search
+
+    comp, _ = bm25_only_components
+    # The workflow source has no frontmatter, so it is flattened whole (`_flat_body` strips one).
+    flat = _flat(_HARVEST_WORKFLOW.read_text(encoding="utf-8"))
+    calls = list(_HARVEST_CODEX_CALL.finditer(flat))
+    assert len(calls) == 1, calls
+    selector = calls[0].groupdict()
+    assert selector == _HARVEST_CODEX_SELECTOR
+    record = selector.pop("record") == "true"
+
+    root = Path("/projects/repo")
+    home = Path("/home/u")
+    rows = {
+        "codex-global": ("codex:global", "user", home / ".codex/memories/raw_memories.md"),
+        "codex-rollout": (
+            "codex:rollout_summaries",
+            "user",
+            home / ".codex/memories/rollout_summaries/r1.md",
+        ),
+        "codex-ingest": ("codex-memory:global", "user", home / ".codex/memories/notes.md"),
+        "codex-flat": ("codex", "user", home / ".codex/memories/extensions/e.md"),
+        "codex-windows": ("codex:global", "user", Path(r"C:\Users\u\.codex\memories\w.md")),
+        "lookalike": ("codex:global", "user", home / ".codex/memories-backup/b.md"),
+        "claude": ("claude:-projects-repo", "user", home / ".claude/projects/x/memory/m.md"),
+        "project-tier": ("shared:repo", "project_local", root / ".codex/memories/p.md"),
+        "archived": ("archive:old", "user", home / ".codex/memories/old.md"),
+    }
+    chunks = []
+    for name, (namespace, scope, source) in rows.items():
+        chunks.append(
+            Chunk(
+                content=f"retry backoff decision {name}",
+                metadata=ChunkMetadata(
+                    source_file=source,
+                    namespace=namespace,
+                    scope=scope,
+                    project_root=root if scope == "project_local" else None,
+                ),
+                content_hash=f"hash-{uuid4().hex}",
+                embedding=[0.1] * 1024,
+            )
+        )
+    await comp.storage.upsert_chunks(chunks)
+
+    async def _found(*, record: bool = record, **overrides: str | None) -> set[str]:
+        kwargs: dict[str, str | None] = dict(selector)
+        kwargs.update(overrides)
+        results, _stats, _hints = await run_search(
+            comp.search_pipeline,
+            query="retry backoff decision",
+            top_k=20,
+            current_namespace="agent-runtime:worker-1",
+            project_context_root=root,
+            origin="mcp",
+            record=record,
+            **kwargs,  # type: ignore[arg-type]
+        )
+        return {result.chunk.content.rsplit(" ", 1)[1] for result in results}
+
+    # The pipeline raises access counts from a task it does not await, so a read of the
+    # counts right after the search can see zero either way. The spy records each call as the
+    # task makes it, and the yields let any task the search created reach that call.
+    assert comp.search_pipeline._storage is comp.storage
+    increments: list[object] = []
+    real_increment = comp.storage.increment_access
+
+    async def _spy_increment(chunk_ids):  # type: ignore[no-untyped-def]
+        increments.append(list(chunk_ids))
+        await real_increment(chunk_ids)
+
+    monkeypatch.setattr(comp.storage, "increment_access", _spy_increment)
+
+    async def _accessed() -> int:
+        for _ in range(5):
+            await asyncio.sleep(0)
+        return len(increments)
+
+    codex_user = {"codex-global", "codex-rollout", "codex-ingest", "codex-flat", "codex-windows"}
+    assert await _found() == codex_user
+    # The lookup as the workflow writes it leaves every access count where it was.
+    assert await _accessed() == 0
+    # Each part of the selector is load-bearing: a substring admits the lookalike folder,
+    # `*` admits the archived copy, no scope admits the project tier, and no namespace
+    # falls back to the ambient agent namespace, which holds none of these rows.
+    assert "lookalike" in await _found(source_filter=".codex/memories")
+    assert "archived" in await _found(namespace="*")
+    assert "project-tier" in await _found(scope=None)
+    assert await _found(namespace=None) == set()
+    assert await _accessed() == 0
+    # Witness: the same lookup recorded does raise them, so the zero above is observed.
+    assert await _found(record=True) == codex_user
+    assert await _accessed() == 1
 
 
 # Every `Bash(...)` grant a Claude skill ships, written out by hand per workflow rather than
@@ -2700,6 +2959,43 @@ def test_project_workflows_guide_matches_the_workflow_contract() -> None:
     )
     assert "the saved items with their files and each item's `Entry chunks` value" in flat_guide
     assert "Items whose value is 2 or more are listed separately" in flat_guide
+    # harvest's failed write (#3444): no count, not a saved item, and no coverage record;
+    # the "not reported" fallback is for a confirmed write only.
+    assert (
+        "For a write `mem_add` confirms, when the value starts with `unknown`, or the server "
+        "does not print the line, the report says the count was not reported" in flat_guide
+    )
+    assert (
+        "A write that `mem_add` refuses or answers with an error, and a call that returns no "
+        "result, is a failed write: the report gives that result unchanged, or says no result "
+        "came back, adds no file or chunk count, and does not list it among the saved items "
+        "unless a retry with the same key confirms the write; where the run would record "
+        "coverage, it records nothing." in flat_guide
+    )
+    assert (
+        "an item that still does not fit is written anyway and, once `mem_add` confirms the "
+        "write, reported as over the limit with its weighted count" in flat_guide
+    )
+    # The coverage paragraph states the recording condition the workflow sets, in every mode.
+    assert (
+        "In every mode that records, the record is made only when each `mem_add` call "
+        "confirmed its write, or when the run made none: a refusal, an error, or a call that "
+        "returned no result is a failed write, nothing is recorded, even when a retry of that "
+        "call then succeeds" in flat_guide
+    )
+    assert "again after the last `mem_add` has returned" not in flat_guide
+    # harvest's host-memory check (#2999): Codex results are counted, not cited, as in the
+    # workflow, and the hosts left out are named.
+    assert (
+        "and Codex CLI's, whose results it only counts in the report, because Codex keeps one "
+        "tree for every repository and `harvest` does not check which repository a result is "
+        "about. The "
+        "Codex search is bounded and limited to indexed user-scope sources under a "
+        "`.codex/memories` folder, and runs with `record=false`, so it raises no access "
+        "count." in flat_guide
+    )
+    assert "`cwd:`" not in flat_guide
+    assert "Kimi Code, OpenCode, Antigravity CLI and Cursor memories are not checked." in flat_guide
     handoff_guide = " ".join(_CROSS_RUNTIME_HANDOFF_GUIDE.read_text(encoding="utf-8").split())
     assert "written file, and the `Entry chunks` value its `mem_add` result printed" in (
         handoff_guide

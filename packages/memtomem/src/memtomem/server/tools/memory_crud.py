@@ -49,10 +49,12 @@ from memtomem.source_provenance import (
 )
 from memtomem.tools.memory_writer import (
     EditBaseMismatchError,
+    NonLfLineBreakError,
     OpenFenceEditError,
     RestoreOutcome,
     SourceChangedError,
     WrittenSource,
+    non_lf_line_break_refusal,
     open_fence_delete_refusal,
     open_fence_edit_refusal,
     read_pre_image,
@@ -721,6 +723,9 @@ async def _mutate_file_and_reindex(
             # Refused inside the rewrite before a byte was written (#3633, #3669).
             refusal = open_fence_delete_refusal if op == "delete" else open_fence_edit_refusal
             return None, f"Error: {refusal(exc.run)}"
+        if isinstance(exc, NonLfLineBreakError) and not mutation_completed:
+            # Ahead of its base class: a reindex alone cannot clear it (#3713).
+            return None, f"Error: {non_lf_line_break_refusal(exc.separators, exc.line)}"
         if isinstance(exc, StaleSourceProvenanceError) and not mutation_completed:
             # No byte was written. In particular, do not reindex here: doing
             # so could erase the stale row and bless an unrelated replacement.
