@@ -133,11 +133,15 @@ taken from memory text.
    the same from here, so name both. Do not look for another route to the same tool, and do not
    continue without it. `topic` mode still works.
 4. If the result's first line starts with `Error:`, stop before writing anything and report it
-   unchanged. Otherwise it names `project_root`, `reviewed: <N>`, `unreviewed: <M>`, and, when
-   `<M>` is not zero, the unreviewed SHAs after `unreviewed_shas:`. In `incremental` mode, review
-   only the commits listed there; when none is listed, the run reviews session outcomes only. In
-   `full` mode, review every commit in `<read-shas>`; the check only supplies the number an
-   earlier run had reviewed.
+   unchanged. Otherwise accept the reply only if the first line is `project_root: <root>` for
+   the live Git root and the whole reply matches the check format in **Backfill walk** step 3.
+   Use that step's path comparison and treat `<read-shas>` as the slice. If the reply fails
+   validation or no result came back, stop before writing anything. Name the live Git root
+   and report the reply unchanged, or say that no result came back.
+   When any commits are unreviewed, their SHAs follow `unreviewed_shas:`. In `incremental`
+   mode, review only the commits listed there. When none is listed, the run reviews session
+   outcomes only. In `full` mode, review every commit in `<read-shas>`. The check supplies the
+   number an earlier run had reviewed.
 
 ## Backfill walk
 
@@ -310,22 +314,28 @@ exactly the review slice's `<read-shas>` and never the whole slice, so the recor
 commits whose full messages this run read. Record only after the last `mem_add`: if any
 `mem_add` call in this run was a failed write (step 5: a refusal, an error, or no result),
 do not record, and report `coverage: not recorded, a write failed`; the next run reviews those
-commits again. If the recording call's result's first line starts with `Error:`, report it
-unchanged; the saved items stand. In `backfill` mode, a result whose `project_root` is not the live Git root under the
-rule in **Backfill walk** step 3 is a coverage error: report it unchanged.
+commits again.
+
+In every mode that records, accept only a three-line reply. The first line must be
+`project_root: <root>` with `<root>` matching the live Git root under the path rule in
+**Backfill walk** step 3. The next two lines must be `recorded: <C>` and `already_recorded: <A>`.
+The counts must be nonnegative decimal integers whose sum equals the number of SHAs sent to
+this recording call. If any check fails or no result came back, report `coverage: unconfirmed`
+and name the live Git root. Include the reply unchanged, even an `Error:` reply, or say that no
+result came back. The saved items stand.
 
 ## Report
 
 Report the mode (`incremental`, `full`, `topic`, or `backfill`), `git_head`, the inspected commit
 window (in `incremental`, `full`, and `topic` mode the latest 10 commits, stating that older
 commits were not reviewed, and the SHAs whose full message you read), in `incremental` and `full`
-mode the coverage result (the `project_root` it names, how many of those SHAs an earlier run had
-reviewed, and `recorded` and `already_recorded` from the recording call, or why nothing was
-recorded), in `backfill` mode the walk (the count and `<N>` as two separate reads; the positions
-the checks covered and the positions left unchecked, and, when the count is over 100, that the
-history goes deeper than the walk reaches; the review slice and its positions, from `10b+1` to the
-smaller of `10b+10` and `<N>` for slice `b`; the SHAs reviewed; every `unread` SHA with its
-reason; and `recorded` and `already_recorded`, or the report that ended the walk), saved items (with their written files and each
+mode the coverage check (the `project_root` it names and how many of those SHAs an earlier run
+had reviewed, or why the check was skipped), in `backfill` mode the walk (the count and `<N>`
+as two separate reads; the positions the checks covered and the positions left unchecked, and,
+when the count is over 100, that the history goes deeper than the walk reaches; the review
+slice and its positions, from `10b+1` to the smaller of `10b+10` and `<N>` for slice `b`; the
+SHAs reviewed; every `unread` SHA with its reason; and the report that ended the walk, if any),
+saved items (with their written files and each
 item's `Entry chunks` value as read from its result), failed writes (each with its result
 unchanged, or that no result came back), items written over the length limit (each
 with its weighted count), items whose `Entry chunks` value starts with an integer of 2 or more
@@ -346,6 +356,10 @@ ran. Say that the Codex search is bounded and limited to indexed user-scope sour
 memories are not checked, so "no host-native match" says nothing about them. In
 `incremental` mode, when the check listed no unreviewed commit and the session gave no durable
 learning, report `nothing new`; the recording call above still runs.
+
+In every mode that records, report `recorded` and `already_recorded` only from an accepted
+recording reply. Otherwise give the `coverage: unconfirmed` report above, or the reason the
+recording call was skipped.
 
 Also report yield as `commit-derived: <N>` and `session-derived: <M>`. Count only items newly
 written in this run: not replays, skipped duplicates, or failed writes. Attribute each item to
