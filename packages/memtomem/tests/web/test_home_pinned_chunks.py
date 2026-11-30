@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 
 import pytest
+from playwright.sync_api import expect
 
 from .conftest import install_default_stubs
 
@@ -70,7 +71,10 @@ def test_home_pinned_chunk_open_is_keyboard_navigable(page, mm_web_url: str) -> 
     _install_home_stubs(page)
     page.route(f"**/api/chunks/{PIN_ID}", lambda r: _ok(r, _chunk_payload()))
 
-    page.goto(f"{mm_web_url}/#home")
+    # Home load reads every pin once (#3079); wait for that read so the
+    # request expected below is the one the key press sends.
+    with page.expect_request(f"**/api/chunks/{PIN_ID}"):
+        page.goto(f"{mm_web_url}/#home")
     opener = page.locator("#home-pinned-list .home-pinned-open")
     opener.wait_for()
 
@@ -106,15 +110,21 @@ def test_home_pinned_chunk_404_marks_stale_and_remove_does_not_navigate(
     page.goto(f"{mm_web_url}/#home")
     opener = page.locator("#home-pinned-list .home-pinned-open")
     opener.wait_for()
-    opener.click()
-
+    # Home load's own read of the pin marks it before any click (#3079).
     stale = page.locator("#home-pinned-list .home-pinned-stale")
     stale.wait_for()
+    assert request_count["chunk"] == 1
+    with page.expect_response(f"**/api/chunks/{PIN_ID}"):
+        opener.click()
+    # The click handles its own 404, not only the Home-load read before it.
+    expect(page.locator("#toast-container .toast-error")).to_contain_text(
+        "Pinned chunk no longer exists"
+    )
     assert page.locator(".home-pinned-stale-badge").text_content() == "Missing chunk"
 
     page.locator("#home-pinned-list .unpin-btn").click()
     page.wait_for_function("() => localStorage.getItem('m2m-pins') === '{}'")
-    assert request_count["chunk"] == 1
+    assert request_count["chunk"] == 2
 
 
 def test_remove_button_keyboard_activation_does_not_navigate(page, mm_web_url: str) -> None:
@@ -134,14 +144,17 @@ def test_remove_button_keyboard_activation_does_not_navigate(page, mm_web_url: s
 
     page.route(f"**/api/chunks/{PIN_ID}", _count_chunk)
 
-    page.goto(f"{mm_web_url}/#home")
+    with page.expect_response(f"**/api/chunks/{PIN_ID}"):
+        page.goto(f"{mm_web_url}/#home")
     remove_btn = page.locator("#home-pinned-list .unpin-btn")
     remove_btn.wait_for()
+    # Home load's read of the pin (#3079), before the key press.
+    assert request_count["chunk"] == 1
     remove_btn.focus()
     remove_btn.press("Enter")
 
     page.wait_for_function("() => localStorage.getItem('m2m-pins') === '{}'")
-    assert request_count["chunk"] == 0, (
+    assert request_count["chunk"] == 1, (
         "Enter on focused Remove must not also trigger the open-pin fetch"
     )
     assert not page.locator("#tabbtn-sources.active").count(), (

@@ -2635,6 +2635,9 @@ function _renderHomeDashboardError(err) {
 
 async function loadDashboard() {
   _setHomeDashboardLoading();
+  // Independent of the dashboard fetches: a pin's stale badge follows what a
+  // read of its id answers now, not what the last click found (#3079).
+  checkAllPins();
   // Not awaited and independent of the dashboard fetches below: the remote
   // inference notice must follow config changed outside this page even when
   // the rest of the dashboard fails to load. Defined in settings-config.js,
@@ -4245,6 +4248,10 @@ qs('d-save-btn').addEventListener('click', async () => {
   try {
     const resp = await saveChunkBody(chunkId, { new_content: newContent, base_hash: session.hash });
     if (resp === null) return;
+    // First after the confirmed write: the re-index can have retired this id
+    // or a pinned sibling's, and nothing after this line should be able to
+    // skip the check (#3079).
+    checkAllPins();
     // History push must follow a confirmed write — pushing before the
     // request would pollute the undo stack with a no-op entry when the
     // user cancels the redaction-blocked confirm dialog. History keeps the
@@ -6969,6 +6976,8 @@ function _startChunkEdit(card, chunk, sourcePath) {
         ta.readOnly = false;
         return;
       }
+      // As in the detail save: the re-index can have retired pinned ids.
+      checkAllPins();
       // ``saveChunkBody`` already showed a held re-index's warning (#2923).
       if (!resp.warning) showToast(t('toast.chunk_updated'), 'success');
       _markDataStale();
@@ -8747,14 +8756,19 @@ function isPinned(id) {
   return id !== null && String(id) in _getPinStore();
 }
 function pinChunk(id, preview) {
+  const key = String(id);
   const store = _getPinStore();
-  store[String(id)] = preview;
+  store[key] = preview;
   _savePinStore(store);
+  // A read that started before this pin existed describes nothing about it.
+  _pinWrittenSeq.set(key, ++_pinReadSeq);
+  _pinUnsaved.delete(key);
 }
 function unpinChunk(id) {
   const store = _getPinStore();
   delete store[String(id)];
   _savePinStore(store);
+  _pinUnsaved.delete(String(id));
 }
 function _updatePinPreview(id, patch) {
   const store = _getPinStore();
@@ -8770,31 +8784,135 @@ function updatePinBtn(chunkId) {
   btn.textContent = pinned ? '★ Pinned' : '☆ Pin';
   btn.classList.toggle('btn-pin-active', pinned);
 }
-// Monotonic counter so a slow click on pin A doesn't clobber the result of
+// A pin's ``stale`` flag says what the last by-id read of it answered: 404
+// marks it, 200 clears it. An edit re-indexes the whole file and can retire
+// the pinned id or a sibling's, so pins are read again after every confirmed
+// save, on Home load, and when created, not only when clicked (#3079).
+//
+// Every read takes a number when it starts. Only a conclusive answer (200 or
+// 404) changes the pin, and only if no later-started read already has, so a
+// slow answer cannot overwrite a newer one; any other failure writes nothing.
+let _pinReadSeq = 0;
+const _pinWrittenSeq = new Map();
+// Read results this tab could not store (a full localStorage), shown over the
+// stored entry so Home still says what the read found.
+const _pinUnsaved = new Map();
+
+function _pinPreviewFromChunk(chunk) {
+  return {
+    source: chunk.source_file || '',
+    snippet: (chunk.content || '').slice(0, 100),
+    stale: false,
+  };
+}
+
+// Returns false when a later-started read already decided the pin, so the
+// caller's answer is out of date.
+function _applyPinRead(key, readSeq, patch) {
+  if ((_pinWrittenSeq.get(key) || 0) > readSeq) return false;
+  _pinWrittenSeq.set(key, readSeq);
+  // What an earlier read found but could not store goes along, or a later
+  // successful write would show the older stored preview again.
+  const merged = { ...(_pinUnsaved.get(key) || {}), ...patch };
+  try {
+    _updatePinPreview(key, merged);
+    _pinUnsaved.delete(key);
+  } catch (err) {
+    console.warn('[pin] could not store a pin check', err);
+    _pinUnsaved.set(key, merged);
+  }
+  _patchPinnedRow(key);
+  return true;
+}
+
+function _pinShownStale(key) {
+  const p = { ...(_getPinStore()[key] || {}), ...(_pinUnsaved.get(key) || {}) };
+  return Boolean(p.stale);
+}
+
+// One queue for every trigger, so overlapping Home loads and saves cannot
+// multiply the requests: an id is queued at most once. An id asked for while
+// its read is in flight gets one more read after it, however many times it
+// was asked: that read started before whatever prompted the ask (a save, a
+// new pin, a Home visit), so its answer can predate it.
+const _PIN_CHECK_CONCURRENCY = 4;
+const _pinCheckPending = new Set();
+const _pinCheckInFlight = new Set();
+const _pinCheckAgain = new Set();
+
+function checkPins(ids) {
+  for (const raw of ids) {
+    const key = String(raw);
+    if (_pinCheckInFlight.has(key)) _pinCheckAgain.add(key);
+    else _pinCheckPending.add(key);
+  }
+  _drainPinChecks();
+}
+
+function checkAllPins() {
+  checkPins(Object.keys(_getPinStore()));
+}
+
+function _drainPinChecks() {
+  while (_pinCheckInFlight.size < _PIN_CHECK_CONCURRENCY && _pinCheckPending.size) {
+    const key = _pinCheckPending.values().next().value;
+    _pinCheckPending.delete(key);
+    if (!(key in _getPinStore())) continue;
+    _pinCheckInFlight.add(key);
+    _checkPin(key)
+      .catch(err => console.warn('[pin] pin check failed', err))
+      .finally(() => {
+        _pinCheckInFlight.delete(key);
+        if (_pinCheckAgain.delete(key)) _pinCheckPending.add(key);
+        _drainPinChecks();
+      });
+  }
+}
+
+async function _checkPin(key) {
+  const readSeq = ++_pinReadSeq;
+  let patch;
+  try {
+    patch = _pinPreviewFromChunk(await api('GET', `/api/chunks/${encodeURIComponent(key)}`));
+  } catch (err) {
+    if (!err || err.status !== 404) return;
+    patch = { stale: true };
+  }
+  _applyPinRead(key, readSeq, patch);
+}
+
+// Monotonic counter so a slow click on pin A doesn't navigate or toast over
 // a later click on pin B (same pattern as the tier-loader stale-response
-// guard in settings-hooks-watchdog.js).
+// guard in settings-hooks-watchdog.js). What the read says about pin A is
+// still recorded, ordered by ``_pinReadSeq``.
 let _pinOpenSeq = 0;
 async function openPinnedChunk(id) {
   const key = String(id);
   const seq = ++_pinOpenSeq;
+  const readSeq = ++_pinReadSeq;
   try {
     const chunk = await api('GET', `/api/chunks/${encodeURIComponent(key)}`);
+    const current = _applyPinRead(key, readSeq, _pinPreviewFromChunk(chunk));
     if (seq !== _pinOpenSeq) return;
-    _updatePinPreview(key, {
-      source: chunk.source_file || '',
-      snippet: (chunk.content || '').slice(0, 100),
-      stale: false,
-    });
+    // A read started after this click (e.g. after a save) found the chunk
+    // gone: do not open what that read says no longer exists.
+    if (!current && _pinShownStale(key)) {
+      showToast(t('toast.pinned_chunk_missing'), 'error');
+      return;
+    }
     if (!chunk.source_file) {
       showToast(t('toast.chunk_target_missing'), 'info');
       return;
     }
     _navigateToSource(chunk.source_file, key);
   } catch (err) {
+    const missing = Boolean(err && err.status === 404);
+    const current = missing && _applyPinRead(key, readSeq, { stale: true });
     if (seq !== _pinOpenSeq) return;
-    if (err && err.status === 404) {
-      _updatePinPreview(key, { stale: true });
-      renderPinnedSection();
+    if (missing) {
+      // A later-started read found the chunk readable: this 404 is out of
+      // date, and the row already shows the newer answer.
+      if (!current && !_pinShownStale(key)) return;
       showToast(t('toast.pinned_chunk_missing'), 'error');
       return;
     }
@@ -8802,6 +8920,53 @@ async function openPinnedChunk(id) {
     showToast(t('toast.error', { error: err.message }), 'error');
   }
 }
+
+function _pinRowView(id, stored) {
+  const p = { ...(stored || {}), ...(_pinUnsaved.get(String(id)) || {}) };
+  const stale = Boolean(p.stale);
+  const source = p.source || t('home.health.unknown');
+  return {
+    stale,
+    source,
+    snippet: truncate(p.snippet || '', 50),
+    openTitle: stale ? t('home.pin.missing_title') : t('home.pin.open_title', { source }),
+    removeLabel: stale ? t('home.pin.remove_label') : '✕',
+    removeTitle: stale ? t('home.pin.remove_title') : t('home.pin.unpin_title'),
+  };
+}
+
+function _staleBadgeHtml() {
+  return `<span class="badge badge-yellow home-pinned-stale-badge">${escapeHtml(t('home.pin.missing_badge'))}</span>`;
+}
+
+// Updates one rendered row in place rather than re-rendering the list: a
+// check can finish while a keyboard user has focus on a row's button.
+function _patchPinnedRow(key) {
+  const list = qs('home-pinned-list');
+  if (!list) return;
+  const open = [...list.querySelectorAll('.home-pinned-open')].find(el => el.dataset.id === key);
+  if (!open) return;
+  const store = _getPinStore();
+  if (!(key in store)) return;
+  const v = _pinRowView(key, store[key]);
+  const row = open.closest('.home-pinned-item');
+  if (row) row.classList.toggle('home-pinned-stale', v.stale);
+  open.title = v.openTitle;
+  open.setAttribute('aria-label', v.openTitle);
+  const name = open.querySelector('.home-source-name');
+  if (name) name.textContent = v.source;
+  const snippet = open.querySelector('.home-pinned-snippet');
+  if (snippet) snippet.textContent = v.snippet;
+  const badge = open.querySelector('.home-pinned-stale-badge');
+  if (v.stale && !badge) open.insertAdjacentHTML('beforeend', _staleBadgeHtml());
+  else if (!v.stale && badge) badge.remove();
+  const remove = row && row.querySelector('.unpin-btn');
+  if (remove) {
+    remove.title = v.removeTitle;
+    remove.textContent = v.removeLabel;
+  }
+}
+
 function renderPinnedSection() {
   const list = qs('home-pinned-list');
   if (!list) return;
@@ -8825,23 +8990,15 @@ function renderPinnedSection() {
   // Sibling buttons sidestep both — each gets native keyboard handling and
   // there's no shared listener between them.
   list.innerHTML = items.map(([id, p]) => {
-    const stale = Boolean(p.stale);
-    const source = p.source || t('home.health.unknown');
-    const openTitle = stale
-      ? t('home.pin.missing_title')
-      : t('home.pin.open_title', { source });
-    const removeLabel = stale ? t('home.pin.remove_label') : '✕';
-    const removeTitle = stale
-      ? t('home.pin.remove_title')
-      : t('home.pin.unpin_title');
+    const v = _pinRowView(id, p);
     return `
-    <div class="home-source-item home-pinned-item${stale ? ' home-pinned-stale' : ''}">
-      <button type="button" class="home-pinned-open" data-id="${escapeAttr(id)}" title="${escapeAttr(openTitle)}" aria-label="${escapeAttr(openTitle)}">
-        <span class="home-source-name">${escapeHtml(source)}</span>
-        <span class="home-pinned-snippet">${escapeHtml(truncate(p.snippet || '', 50))}</span>
-        ${stale ? `<span class="badge badge-yellow home-pinned-stale-badge">${escapeHtml(t('home.pin.missing_badge'))}</span>` : ''}
+    <div class="home-source-item home-pinned-item${v.stale ? ' home-pinned-stale' : ''}">
+      <button type="button" class="home-pinned-open" data-id="${escapeAttr(id)}" title="${escapeAttr(v.openTitle)}" aria-label="${escapeAttr(v.openTitle)}">
+        <span class="home-source-name">${escapeHtml(v.source)}</span>
+        <span class="home-pinned-snippet">${escapeHtml(v.snippet)}</span>
+        ${v.stale ? _staleBadgeHtml() : ''}
       </button>
-      <button class="unpin-btn btn-ghost btn-xs" data-id="${escapeAttr(id)}" title="${escapeAttr(removeTitle)}">${escapeHtml(removeLabel)}</button>
+      <button class="unpin-btn btn-ghost btn-xs" data-id="${escapeAttr(id)}" title="${escapeAttr(v.removeTitle)}">${escapeHtml(v.removeLabel)}</button>
     </div>`;
   }).join('');
   list.querySelectorAll('.home-pinned-open').forEach(el => {
@@ -8868,6 +9025,8 @@ qs('d-pin-btn').addEventListener('click', () => {
       source: qs('d-file').textContent || '',
       snippet: qs('d-editor').value.slice(0, 100),
     });
+    // The result shown can be older than the last save's re-index.
+    checkPins([id]);
     showToast(t('toast.pinned'), 'info');
   }
   updatePinBtn(id);
