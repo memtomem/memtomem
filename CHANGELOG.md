@@ -7,6 +7,24 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Changed
 
+- **`harvest` also searches Codex CLI's memory, and its report names the host memories it
+  searched (#2999).** Step 3 searched only Claude Code's memory for this repository, and
+  nothing said that Codex was left out. It now also searches indexed user-scope sources under
+  a `.codex/memories` folder, across the Codex namespace layouts memtomem writes (`codex:*`
+  from `mm init`, `codex-memory:*` from `mm ingest codex-memory`, an older flat `codex`),
+  excluding configured system namespaces such as `archive:*`; Codex memory indexed from
+  another folder is not searched. Codex keeps one tree for every repository, and `harvest`
+  does not check which repository a result is about, so Codex results are only counted in the
+  report: they are not cited in the item and never skip it. The search is bounded (five
+  results, and semantic search filters by source after its own candidate pass), and a returned
+  chunk need not be about the item. It runs with `record=false`, so counting results raises
+  no access count that later searches rank by. The report gives, per item, how many chunks
+  the Codex search returned (or its error, with no count) and any failed Claude Code search,
+  and says that Kimi Code, OpenCode, Antigravity CLI and Cursor memories are not checked. The
+  workflow also states that a saved item must stand on its own without the host file it came
+  from. Plugin versions: Claude `0.5.50`, Codex `0.3.48`, OpenCode `0.3.44`, Kimi `0.2.36`,
+  Antigravity `0.2.27`, Cursor `0.1.4`.
+
 - **The Web UI's legacy Memory Dirs panel is removed (#3704).** Since the Sources tab became
   one tree, nothing mounted `_buildMemoryDirsPanel`: `renderMemoryDirsPanel` built it only
   when a `#memory-dirs-panel` element existed, and `index.html` has none. Its own copies of
@@ -15,6 +33,60 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   actions are unchanged.
 
 ### Fixed
+
+- **An append to a Markdown file that already ends inside an open code fence says so (#3632).**
+  #3618 refuses an entry that would leave a fence open, but a file can already end inside one
+  (an entry written before that, a truncated record, a hand edit), and the Markdown index reads
+  everything appended after it as code: no chunk, heading or tags of its own in the plain case,
+  while the write reported plain success. The append is still written and nothing is repaired,
+  so the file stays writable; the result now adds one line naming the file and the line that
+  opened the fence, as the Markdown index read the file before the write (a fence marker inside
+  YAML frontmatter counts, as it does for the index). It is given by MCP `mem_add` and
+  `mem_batch_add` (in the result an idempotent replay returns too), `mm add`, the `mm shell`
+  add, `mm review approve`, the LangGraph store, and the Web UI's add and scratch promote (as
+  `warning`, and in the error detail when the promote cannot be marked). It says "may": an
+  entry's own fence markers can change which of its lines are read as Markdown, and the note
+  does not say which.
+
+- **`harvest` reads one commit per command in `incremental`, `full` and `topic` mode too
+  (#3580).** These modes read the latest ten commits as one `git log --format=%H%n%B` page and
+  found each message by its SHA line, so a body line of exactly 40 lowercase hex characters
+  posed as the start of another commit: a message was cut short, its tail was attributed to
+  another SHA, and the coverage record could mark a commit reviewed whose own message was not
+  read. They now list the latest ten SHAs (a count capped at ten, then an inventory, checked
+  for shape, repeats, length and that it starts at `HEAD`) and read each commit alone with the
+  per-position command `backfill` already uses. A read is used only when the command succeeded,
+  its result came back inline with no sign of truncation, and its first line is the SHA asked
+  for (a host that clips output without saying so cannot be detected); any other read is
+  reported as `unread <sha>: <reason>`, is evidence for nothing, and is not recorded. The
+  multi-commit page is no longer granted to the Claude skill. Plugin versions: Claude `0.5.51`,
+  Codex `0.3.49`, OpenCode `0.3.45`, Kimi `0.2.37`, Antigravity `0.2.28`, Cursor `0.1.5`.
+
+- **A chunk edit or delete refused for a line separator other than LF names the repair, not
+  "reindex and retry" (#3713).** A source holding U+2028, U+2029, U+0085, a vertical tab, a
+  form feed or U+001C–U+001E was answered with the stale-provenance advice, which cannot
+  succeed: the reindex makes every chunk of such a file read-only. The refusal now names each
+  such character in the file and the first one's line. It says to replace each with an ordinary
+  line break where it ends a line, or with the format's escape where it is part of a value (a
+  literal line break inside a JSON string, in a data file or a Markdown code block, would break
+  it). Then reindex, find the entry again, and retry. The refusal is the same for MCP
+  `mem_edit` and `mem_delete`, the Web UI's edit and delete, and the editor's source view, also
+  when the character sits before the entry.
+
+- Double-quote the `uvx --from` requirements in the Context Portal, server CLI help, and AnyIO
+  guide so the commands can be copied into Windows Command Prompt (#3497).
+
+- **`harvest` reports a refused or failed `mem_add` as that result, with no chunk count, and
+  records no coverage after one (#3444).** The write step read every result as a write: a
+  refusal or an error has no `- Entry chunks:` line, so the item was reported with a count the
+  server "did not report". The count is now read only when `mem_add` confirms the write. A
+  refusal or an error is reported unchanged for that item, with no file or chunk count added,
+  and so is a call that returned no result. Such an attempt is a failed write: it is listed
+  among failed writes, not among saved items or the over-limit and chunk lists (unless a retry
+  with the same key confirms the write), and it stops the coverage record, which is now made
+  only when every write was confirmed or there was none. Plugin versions: Claude
+  `0.5.49`, Codex `0.3.47`, OpenCode `0.3.43`, Kimi `0.2.35`, Antigravity `0.2.26`, Cursor
+  `0.1.3`.
 
 - **A Notion or Obsidian re-import applies the tags passed to it when the content did not
   change (#3186).** The importers tagged only when the call as a whole indexed at least one

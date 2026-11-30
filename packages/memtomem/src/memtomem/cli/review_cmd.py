@@ -280,7 +280,7 @@ async def _decide(candidate_id: str, decision: str, reviewer: str, reason: str) 
             if claimed is None:
                 raise click.ClickException("Candidate state changed concurrently")
             write_location = "the durable destination"
-            excluded_warning: str | None = None
+            append_note: str | None = None
             try:
                 if candidate["destination"] == "pinned":
                     block = PinnedContextStore(
@@ -344,9 +344,10 @@ async def _decide(candidate_id: str, decision: str, reviewer: str, reason: str) 
                                 lock_held=True,
                                 written_source=appended.source,
                             )
-                            # Excluded, or replaced by a link, while the entry was
-                            # appended: on disk, so the approval stands; say so.
-                            excluded_warning = append_warning(stats, judged)
+                            # Excluded or relinked while the entry was appended, or
+                            # already open-fenced (#3632): on disk, so the approval
+                            # stands; say so.
+                            append_note = append_warning(stats, judged, appended)
                         except PrivacyRejection as exc:
                             # Appended, unindexed. Quarantine the claim rather than
                             # releasing it, or a re-approval appends it again.
@@ -407,8 +408,8 @@ async def _decide(candidate_id: str, decision: str, reviewer: str, reason: str) 
                 )
                 raise click.ClickException(warning + suffix)
             approved: dict[str, object] = {"ok": True, "status": decision}
-            if excluded_warning is not None:
-                approved["warning"] = excluded_warning
+            if append_note is not None:
+                approved["warning"] = append_note
             click.echo(json.dumps(approved))
             return
         else:
