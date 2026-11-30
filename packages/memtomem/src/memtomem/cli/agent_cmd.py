@@ -287,8 +287,11 @@ async def _run_list(as_json: bool) -> None:
     from memtomem.cli._bootstrap import cli_components
 
     async with cli_components() as comp:
-        ns_counts = dict(await comp.storage.list_namespaces())
-        all_meta = await comp.storage.list_namespace_meta()
+        # One snapshot: every stored or registered namespace, with the chunks
+        # the Sources tree lists. A namespace whose chunks are all held stays,
+        # at 0 — this is where an agent namespace is looked up to be managed.
+        all_meta = await comp.storage.list_namespace_meta(listed=True)
+        ns_counts = {m["namespace"]: m["chunk_count"] for m in all_meta}
 
         agents: list[dict] = []
         for meta in all_meta:

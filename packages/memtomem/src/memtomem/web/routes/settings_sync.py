@@ -345,6 +345,20 @@ def _malformed_hook_rules(hooks_record: dict) -> list[dict]:
     return rows
 
 
+def _load_for_compare(path: Path) -> object:
+    """:func:`_safe_load_json` plus the two decoder failures it lets through.
+
+    Nesting past the recursion limit raises ``RecursionError`` and an integer
+    past the digit limit a plain ``ValueError``. Either one yields ``None``, a
+    non-dict, so :func:`_compare_hooks` answers with its malformed-file
+    ``error`` and the GET still reports the unscanned files (#3679).
+    """
+    try:
+        return _safe_load_json(path)
+    except (ValueError, RecursionError):
+        return None
+
+
 def _compare_hooks(
     canonical_path: Path,
     target_path: Path,
@@ -371,7 +385,7 @@ def _compare_hooks(
 
     target_hooks: dict = {}
     if target_path.is_file():
-        target = _safe_load_json(target_path)
+        target = _load_for_compare(target_path)
         if not isinstance(target, dict):
             result["status"] = "error"
             result["error"] = f"{target_path} is not valid JSON"
@@ -390,7 +404,7 @@ def _compare_hooks(
         result["status"] = "no_source"
         return result
 
-    canonical = _safe_load_json(canonical_path)
+    canonical = _load_for_compare(canonical_path)
     if not isinstance(canonical, dict):
         result["status"] = "error"
         result["error"] = f"{canonical_path} is not valid JSON"
@@ -610,6 +624,17 @@ async def get_settings_sync(
     ),
 ) -> dict:
     """Return structured settings sync status with conflict details."""
+    # Every tier is stat'ed, read and parsed, so a tier on a slow mount would
+    # hold the event loop for the whole report (#3680). The report only reads:
+    # it owes neither ``pinned_host_homes`` nor ``abandon_sync_on_exit``, both
+    # of which guard a worker's late *write* (#2211, #2218), and a fresh pin
+    # would add a ``$KIMI_CODE_HOME`` expansion this Claude-only report never
+    # made before.
+    return await asyncio.to_thread(_settings_sync_report, project_root, target_scope)
+
+
+def _settings_sync_report(project_root: Path, target_scope: TargetScope) -> dict:
+    """Body of :func:`get_settings_sync`, run in a worker thread."""
     canonical_path = project_root / CANONICAL_SETTINGS_FILE
     target_path = _claude_target(project_root, target_scope)
     payload = _compare_hooks(canonical_path, target_path)

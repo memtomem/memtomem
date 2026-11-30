@@ -613,7 +613,16 @@ Examples:
         "out-of-project = user only."
     ),
 )
-@click.option("--format", "fmt", type=click.Choice(["table", "json", "plain"]), default="table")
+@click.option(
+    "--format",
+    "fmt",
+    type=click.Choice(["table", "json", "plain"]),
+    default="table",
+    help=(
+        "Output format: table (aligned columns), json (one object per chunk), "
+        "plain (source line plus the first 200 characters)."
+    ),
+)
 @click.option(
     "--json",
     "as_json",

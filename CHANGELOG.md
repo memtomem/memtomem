@@ -5,6 +5,88 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Changed
+
+- **`harvest` also searches Codex CLI's memory, and its report names the host memories it
+  searched (#2999).** Step 3 searched only Claude Code's memory for this repository, and
+  nothing said that Codex was left out. It now also searches indexed user-scope sources under
+  a `.codex/memories` folder, across the Codex namespace layouts memtomem writes (`codex:*`
+  from `mm init`, `codex-memory:*` from `mm ingest codex-memory`, an older flat `codex`),
+  excluding configured system namespaces such as `archive:*`; Codex memory indexed from
+  another folder is not searched. Codex keeps one tree for every repository, and `harvest`
+  does not check which repository a result is about, so Codex results are only counted in the
+  report: they are not cited in the item and never skip it. The search is bounded (five
+  results, and semantic search filters by source after its own candidate pass), and a returned
+  chunk need not be about the item. It runs with `record=false`, so counting results raises
+  no access count that later searches rank by. The report gives, per item, how many chunks
+  the Codex search returned (or its error, with no count) and any failed Claude Code search,
+  and says that Kimi Code, OpenCode, Antigravity CLI and Cursor memories are not checked. The
+  workflow also states that a saved item must stand on its own without the host file it came
+  from. Plugin versions: Claude `0.5.50`, Codex `0.3.48`, OpenCode `0.3.44`, Kimi `0.2.36`,
+  Antigravity `0.2.27`, Cursor `0.1.4`.
+
+- **The Web UI's legacy Memory Dirs panel is removed (#3704).** Since the Sources tab became
+  one tree, nothing mounted `_buildMemoryDirsPanel`: `renderMemoryDirsPanel` built it only
+  when a `#memory-dirs-panel` element existed, and `index.html` has none. Its own copies of
+  the add, remove and reindex actions meant a fix to one of them had to be made, and tested,
+  twice. The builder, the wrapper and the panel's CSS are gone; the Sources tree and its
+  actions are unchanged.
+
+### Fixed
+
+- Double-quote the `uvx --from` requirements in the Context Portal, server CLI help, and AnyIO
+  guide so the commands can be copied into Windows Command Prompt (#3497).
+
+- **`harvest` reports a refused or failed `mem_add` as that result, with no chunk count, and
+  records no coverage after one (#3444).** The write step read every result as a write: a
+  refusal or an error has no `- Entry chunks:` line, so the item was reported with a count the
+  server "did not report". The count is now read only when `mem_add` confirms the write. A
+  refusal or an error is reported unchanged for that item, with no file or chunk count added,
+  and so is a call that returned no result. Such an attempt is a failed write: it is listed
+  among failed writes, not among saved items or the over-limit and chunk lists (unless a retry
+  with the same key confirms the write), and it stops the coverage record, which is now made
+  only when every write was confirmed or there was none. Plugin versions: Claude
+  `0.5.49`, Codex `0.3.47`, OpenCode `0.3.43`, Kimi `0.2.35`, Antigravity `0.2.26`, Cursor
+  `0.1.3`.
+
+- **A Notion or Obsidian re-import applies the tags passed to it when the content did not
+  change (#3186).** The importers tagged only when the call as a whole indexed at least one
+  chunk. On a re-import that indexed none, tags first passed then were never applied, and
+  tags that only an earlier import had supplied (not the note itself) were removed even when
+  passed again: the index pass rewrites a file's tags from its text, and the pass that puts
+  the import's tags back was skipped. Both reported `import complete`. The tags now go on
+  every file the import finds current, on all of its chunks (the pass used to stop at 50).
+  The write changes only the rows that miss a tag and leaves `updated_at` as it was, so it
+  does not reset time decay, and adding tags alone does not mark the session's provenance
+  incomplete. When a tag write fails, the importer still drops the search cache and, if the
+  index pass changed storage, still tries to flag the session. A symlink put at a file's
+  name after it was indexed is not followed, so the link's target does not get the tags.
+
+- **The Web UI header totals and the Home chunk-size chart also leave out `project_local`
+  sources, as the Sources tree does (#3719).** The 0.7.15 counts (#3115) still included every
+  residency tier, so a registered project's `.memtomem/memories.local` drafts raised the
+  header and the Home **Chunks** tile while the Sources tree and the Home list hid them.
+  `GET /api/stats` now applies the tier rule in the same SQL statement, against the
+  registered project roots bound as one JSON array, and `totals_only` still reads in one
+  statement. With one registered root over 500 of 5,000 sources, that totals read went from
+  13.9 ms to 18.6 ms (median of 15, one macOS run). The SQL compares the stored key, where
+  the Sources tree resolves it first, so a key that now resolves elsewhere, a case-only
+  difference on Windows, or a Unicode-form difference on macOS can count differently there.
+
+- **Namespace counts leave out held and pending sources, and `mem_stats` says it counts
+  stored rows (#3718).** `mem_ns_list` named a namespace whose only source was held, with
+  chunks a search naming it does not return. `mem_ns_list`, `memtomem://namespaces`,
+  `GET /api/namespaces` and its rename and update receipts, the CLI's empty-result hint and
+  `mm agent list` now count chunks under the Sources tree's held/pending rule; `mm shell`
+  stats counts namespaces that way and labels its chunk and source counts as stored.
+  `mem_ns_list`, the resource and the hint leave out a namespace with none listed.
+  `GET /api/namespaces` (the Settings cards) and `mm agent list` keep it at 0, so it can
+  still be managed there; the Settings delete confirmation says that held and pending
+  chunks are deleted too. Rename, delete and the 404 of `GET /api/namespaces/{ns}` still
+  find a namespace by its stored rows. `mem_stats` keeps the stored counts and labels them
+  `Stored chunks` / `Stored sources`, and `mem_activity` ends with a line saying what its
+  columns count.
+
 ## [0.7.15] — 2026-11-29
 
 A patch of fixes and one rename. The project-memory workflow `update` is now `harvest` on every

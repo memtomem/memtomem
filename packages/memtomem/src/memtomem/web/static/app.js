@@ -194,7 +194,7 @@ const STATE = {
       }
     });
     // Activate tab from URL hash now that i18n has loaded — tabs that
-    // render JS-built UI (like the Sources tab's Memory Dirs panel) call
+    // render JS-built UI (like the Sources tab's tree) call
     // ``t()`` at build time, so they must run after the locale cache is
     // populated to avoid raw-key flashes.
     const hash = location.hash.slice(1);
@@ -2437,8 +2437,8 @@ window.addEventListener('hashchange', () => {
   }
 });
 // Note: initial hash-based activateTab dispatch moved into the i18n init
-// handler above so ``t()``-backed JS widgets (Sources tab's Memory Dirs
-// panel) render with translated strings instead of raw keys.
+// handler above so ``t()``-backed JS widgets (the Sources tab's tree)
+// render with translated strings instead of raw keys.
 
 // ---------------------------------------------------------------------------
 // Stats
@@ -2679,8 +2679,9 @@ async function loadDashboard() {
 
     // A. Stats cards
     qs('home-chunks').textContent = Number(stats.total_chunks || 0).toLocaleString();
-    // The tile counts the list it sits above. ``total_sources`` still counts
-    // ``project_local`` sources the list leaves out, so an empty list is 0.
+    // The tile counts the list it sits above, so an empty list is 0.
+    // ``total_sources`` applies the same rules in SQL (#3719); the list stays
+    // the authority where the two can differ.
     const sourceCount = Array.isArray(stats.home_sources)
       ? stats.home_sources.length
       : Number(stats.total_sources || 0);
@@ -4095,16 +4096,18 @@ function clearDetail() {
 
 // A Markdown note's YAML frontmatter is shown as metadata, not handed to
 // ``marked``, which reads ``---`` as a rule and ``key: value`` above the
-// closing ``---`` as a heading (#3030). The regex is
-// ``chunking/markdown.py:_FRONT_MATTER_RE`` verbatim, and a span counts only
-// where ``leading_frontmatter`` counts it: ending at a line boundary.
+// closing ``---`` as a heading (#3030). Match the same first closing
+// candidate as ``chunking/markdown.py:_FRONT_MATTER_RE`` and apply
+// ``leading_frontmatter``'s closing-line boundary check.
 const _FRONT_MATTER_RE = /^---\n([\s\S]*?)\n---\n?/;
 
 function _leadingFrontmatter(text) {
   const m = _FRONT_MATTER_RE.exec(text);
   if (!m) return null;
   const span = m[0];
-  return (span.endsWith('\n') || span.length === text.length) ? span : null;
+  if (span.endsWith('\n')) return span;
+  const rest = /^[ \t]*(?:\n|$)/.exec(text.slice(span.length));
+  return rest ? text.slice(0, span.length + rest[0].length) : null;
 }
 
 function _isMarkdownSource(path) {
@@ -4308,7 +4311,13 @@ qs('d-delete-btn').addEventListener('click', async () => {
     // re-indexed (#2923); it replaces the plain success toast.
     if (resp && resp.warning) showToast(resp.warning, 'warning');
     else showToast(t('toast.chunk_deleted'), 'success');
-    clearDetail();
+    // Another chunk may have been opened, and put into edit, while the
+    // DELETE was pending; only the panel still showing this one closes.
+    // Prev/next reads a listing that can still hold the deleted chunk, so it
+    // is dropped (as a save does) and a kept panel's position recomputed.
+    _sourceChunksCache = { file: null, chunks: [] };
+    if (String(STATE.selectedChunkId) === String(chunkId)) clearDetail();
+    else _updateSourceNav();
     _markDataStale();
     _refreshBrowserAfterDetailWrite(sourcePath, chunkId);
     doSearch();
@@ -6183,19 +6192,16 @@ function memoryDirVisibleCounts(st) {
   };
 }
 
-// ``{text, title}`` for the muted "N hidden" note, or ``null`` when the
-// root hides nothing. ``text`` is the short form the Memory Dirs panel
-// appends to its meta line; ``title`` is the full sentence, which the Sources
-// tree shows as a line inside the group. Both lead with the union, so a held
-// draft reads as one hidden source; the sentence then names each reason,
-// which can overlap. With no ``project_local`` part the sentence is the
+// ``{title}`` for the hidden-sources note, or ``null`` when the root hides
+// nothing. ``title`` is the full sentence, which the Sources tree shows as a
+// line inside the group and as the badge tooltip. It leads with the union, so
+// a held draft reads as one hidden source, then names each reason, which can
+// overlap. With no ``project_local`` part the sentence is the
 // #2561 one.
 function memoryDirHiddenNote(counts) {
   if (!counts || counts.hiddenSources <= 0) return null;
-  const text = t('sources.memory_dirs.status_held', { count: counts.hiddenSources });
   if (counts.localSources <= 0) {
     return {
-      text,
       title: t('sources.memory_dirs.status_held_title', {
         count: counts.hiddenSources,
         chunks: counts.hiddenChunks,
@@ -6213,7 +6219,7 @@ function memoryDirHiddenNote(counts) {
   if (counts.heldSources + counts.localSources > counts.hiddenSources) {
     parts.push(t('sources.memory_dirs.status_hidden_overlap'));
   }
-  return { text, title: parts.join(' ') };
+  return { title: parts.join(' ') };
 }
 
 function _renderMemoryDirGroup(dir, items, status, maxChunks, opts) {
@@ -9366,6 +9372,8 @@ async function _updateSourceNav() {
     prevBtn.disabled = true; nextBtn.disabled = true; posEl.textContent = ''; return;
   }
   const chunks = await _loadSourceChunks(sf);
+  // Another file opened while the listing loaded: this answer is not its.
+  if (qs('d-file')?.textContent !== sf) return;
   const idx = _getSourceIdx(chunks);
   prevBtn.disabled = idx <= 0;
   nextBtn.disabled = idx < 0 || idx >= chunks.length - 1;

@@ -612,7 +612,7 @@ def _read_context(app: object) -> object:
 def _fake_app(namespaces: list[tuple[str, int]]) -> MagicMock:
     app = MagicMock()
     app.ensure_initialized = AsyncMock()
-    app.storage.list_namespaces = AsyncMock(return_value=namespaces)
+    app.storage.list_listed_namespaces = AsyncMock(return_value=namespaces)
     return app
 
 
@@ -639,7 +639,7 @@ async def test_resource_read_binds_the_requests_app_and_retracts_it() -> None:
         seen.append(context_mod._active_app())
         return [("work", 3)]
 
-    app.storage.list_namespaces = list_namespaces
+    app.storage.list_listed_namespaces = list_namespaces
 
     assert context_mod._active_app() is None
     assert await _read_namespaces(_read_context(app)) == [{"namespace": "work", "chunks": 3}]
@@ -654,7 +654,7 @@ async def test_resource_read_retracts_the_app_when_the_handler_raises() -> None:
     from mcp.server.mcpserver.exceptions import ResourceError
 
     app = _fake_app([])
-    app.storage.list_namespaces = AsyncMock(side_effect=OSError("disk"))
+    app.storage.list_listed_namespaces = AsyncMock(side_effect=OSError("disk"))
 
     with pytest.raises(ResourceError):
         await _read_namespaces(_read_context(app))
@@ -676,7 +676,7 @@ async def test_nested_resource_read_hands_the_outer_app_back() -> None:
         seen["outer_after"] = context_mod._active_app()
         return [("outer", 2)]
 
-    outer.storage.list_namespaces = outer_list_namespaces
+    outer.storage.list_listed_namespaces = outer_list_namespaces
 
     assert await _read_namespaces(_read_context(outer)) == [{"namespace": "outer", "chunks": 2}]
     assert seen["inner_result"] == [{"namespace": "inner", "chunks": 1}]
@@ -706,7 +706,7 @@ async def test_overlapping_resource_reads_do_not_share_the_active_app() -> None:
         seen["first_after"] = context_mod._active_app()
         return [("first", 1)]
 
-    first.storage.list_namespaces = first_list_namespaces
+    first.storage.list_listed_namespaces = first_list_namespaces
 
     task = asyncio.create_task(_read_namespaces(_read_context(first)))
     reached = asyncio.create_task(in_first.wait())
@@ -763,7 +763,7 @@ async def test_task_started_during_a_resource_read_loses_the_app_when_the_read_e
         await asyncio.sleep(0)
         return []
 
-    app.storage.list_namespaces = list_namespaces
+    app.storage.list_listed_namespaces = list_namespaces
 
     try:
         assert await _read_namespaces(_read_context(app)) == []

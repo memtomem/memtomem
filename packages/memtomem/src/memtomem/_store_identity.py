@@ -57,6 +57,17 @@ def configured_store_path() -> Path | None:
         return None
 
 
+def is_non_file_target(configured: str | Path) -> bool:
+    """Whether ``configured`` is ``:memory:`` or a ``file:`` URI.
+
+    Those targets are excluded from pid naming and from daemon sharing: they
+    get no per-store pid name and no shared daemon, even when a ``file:`` URI
+    points at a database on disk.
+    """
+    raw = str(configured)
+    return raw == ":memory:" or raw.startswith("file:")
+
+
 def resolve_store_path(configured: str | Path) -> Path:
     """The store a shared daemon names, or raise when it cannot be named.
 
@@ -83,7 +94,6 @@ def resolve_shared_store(db_path: Path | None) -> tuple[Path, Path]:
     for a relative configured path when the process refuses those
     (``memtomem.config.refuse_relative_config_paths``).
     """
-    from memtomem._runtime_paths import store_pid_digest
     from memtomem.config import RelativeConfigPathError
     from memtomem.config_signature import build_fresh_config
 
@@ -92,7 +102,7 @@ def resolve_shared_store(db_path: Path | None) -> tuple[Path, Path]:
     except RelativeConfigPathError as exc:
         raise StoreNotShareable(str(exc)) from exc
     configured = config.storage.sqlite_path
-    if db_path is None or store_pid_digest(configured) is None:
+    if db_path is None or is_non_file_target(configured):
         raise StoreNotShareable(
             f"the store {str(configured)!r} cannot be named, so it cannot be shared",
             "the configured store (storage.sqlite_path) cannot be named, so it cannot be shared",
@@ -100,6 +110,11 @@ def resolve_shared_store(db_path: Path | None) -> tuple[Path, Path]:
     try:
         frozen = resolve_store_path(configured)
         named = resolve_store_path(db_path)
+        # A pid file is named from the UTF-8 text of the path; text that
+        # cannot be encoded cannot name one (UnicodeEncodeError is a
+        # ValueError).
+        str(frozen).encode("utf-8")
+        str(named).encode("utf-8")
     except (OSError, RuntimeError, ValueError) as exc:
         raise StoreNotShareable(
             f"the store {str(configured)!r} cannot be resolved: {exc}",

@@ -295,13 +295,26 @@ def _registry_components(
 ):
     """Storage stub for the register/list path.
 
-    ``list_namespaces`` returns ``(namespace, count)`` pairs and
-    ``list_namespace_meta`` returns the agent meta records. ``get_namespace_meta``
-    returns ``shared_meta`` when queried for ``"shared"`` (the only key the
-    list command looks up explicitly), and ``None`` otherwise.
+    ``list_namespaces`` returns ``(namespace, count)`` pairs.
+    ``list_namespace_meta`` returns the union the real query returns: every
+    meta record and every namespace with chunks, each with its ``chunk_count``.
+    ``get_namespace_meta`` returns ``shared_meta`` when queried for ``"shared"``
+    (the only key the list command looks up explicitly), and ``None`` otherwise.
     """
     namespaces = namespaces or []
     namespace_meta = namespace_meta or []
+    counts = dict(namespaces)
+    by_name = {m["namespace"]: m for m in namespace_meta}
+    union = [
+        {
+            "description": None,
+            "color": None,
+            **by_name.get(ns, {}),
+            "namespace": ns,
+            "chunk_count": counts.get(ns, 0),
+        }
+        for ns in sorted({*counts, *by_name})
+    ]
 
     async def _get_meta(ns: str) -> dict | None:
         if ns == "shared":
@@ -310,7 +323,8 @@ def _registry_components(
 
     storage = SimpleNamespace(
         list_namespaces=AsyncMock(return_value=namespaces),
-        list_namespace_meta=AsyncMock(return_value=namespace_meta),
+        list_listed_namespaces=AsyncMock(return_value=namespaces),
+        list_namespace_meta=AsyncMock(return_value=union),
         get_namespace_meta=AsyncMock(side_effect=_get_meta),
         set_namespace_meta=AsyncMock(return_value=None),
     )
@@ -510,7 +524,7 @@ def _search_components(results=None, namespaces=None):
     storage = SimpleNamespace(
         get_current_session=AsyncMock(return_value=None),
         count_chunks=AsyncMock(return_value=0),
-        list_namespaces=AsyncMock(return_value=list(namespaces or [])),
+        list_listed_namespaces=AsyncMock(return_value=list(namespaces or [])),
         list_namespace_meta=AsyncMock(return_value=[]),
     )
     return SimpleNamespace(

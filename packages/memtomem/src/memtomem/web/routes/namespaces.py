@@ -51,9 +51,11 @@ _RENAME_CONFLICT_DETAIL = {
 # Registered on the read router in namespaces_read.py; not on admin_router
 # (read-side surface lives in the prod tier — see web/app.py _PROD_ROUTERS).
 async def list_namespaces(storage=Depends(get_storage)) -> NamespacesListResponse:
-    """List all namespaces with chunk counts and metadata."""
+    """List every namespace with metadata and its chunks listed under the Sources visibility rule."""
     with writer_busy_as_503(WRITER_BUSY_READ_DETAIL):
-        meta_list = await storage.list_namespace_meta()
+        # Every stored namespace stays, so the Settings cards can still rename
+        # or delete one whose chunks are all held; the count is the listed one.
+        meta_list = await storage.list_namespace_meta(listed=True)
     out = [
         NamespaceOut(
             namespace=m["namespace"],
@@ -69,13 +71,11 @@ async def list_namespaces(storage=Depends(get_storage)) -> NamespacesListRespons
 @admin_router.get("/{namespace}", response_model=NamespaceInfoResponse)
 async def get_namespace(namespace: str, storage=Depends(get_storage)) -> NamespaceInfoResponse:
     """Get info for a specific namespace."""
-    ns_list = await storage.list_namespaces()
-    count = dict(ns_list).get(namespace, 0)
-    if count == 0:
-        # Check if namespace exists at all
-        all_ns = dict(ns_list)
-        if namespace not in all_ns:
-            raise HTTPException(status_code=404, detail=f"Namespace '{namespace}' not found")
+    # Whether it exists is the stored count's answer; the count shown is listed.
+    # One statement, so a rename cannot land between the two.
+    stored, count = await storage.count_namespace_stored_and_listed(namespace)
+    if stored == 0:
+        raise HTTPException(status_code=404, detail=f"Namespace '{namespace}' not found")
 
     with writer_busy_as_503(WRITER_BUSY_READ_DETAIL):
         meta = await storage.get_namespace_meta(namespace)
@@ -107,8 +107,7 @@ async def update_metadata(
             surface="web_api_namespace_update",
         )
         meta = await storage.get_namespace_meta(namespace)
-        ns_list = await storage.list_namespaces()
-    count = dict(ns_list).get(namespace, 0)
+        _stored, count = await storage.count_namespace_stored_and_listed(namespace)
     return NamespaceInfoResponse(
         namespace=namespace,
         chunk_count=count,
@@ -185,9 +184,10 @@ async def rename_namespace(
         raise HTTPException(status_code=404, detail=f"Namespace '{namespace}' not found")
     # Report the target's resulting total, not the moved-row count: on a merge
     # the two differ, and the list / info endpoints would immediately
-    # contradict a moved count. Counted directly rather than through
-    # ``list_namespaces``, which aggregates every chunk row to read one bucket.
-    count = await storage.count_chunks_by_namespace(body.new_name)
+    # contradict a moved count. Listed, as those endpoints count (#3718), and
+    # read for that one namespace only, on the writer: the rename has just
+    # committed, and a pool reader can still hold the snapshot from before it.
+    _stored, count = await storage.count_namespace_stored_and_listed(body.new_name, writer=True)
     meta = await storage.get_namespace_meta(body.new_name)
     return NamespaceRenameResponse(
         namespace=body.new_name,

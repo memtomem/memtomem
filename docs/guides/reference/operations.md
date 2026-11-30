@@ -44,8 +44,7 @@ most specific one. Only files outside every configured root land under
 "Other (unregistered)". The tree hides unavailable sources (a missing or
 unreadable file, or one waiting for an availability check) and `project_local`
 drafts, but they stay in the index. A root's counts leave them out and its
-group's first line says how many are hidden. The Memory Dirs panel shows the
-same as "N hidden".
+group's first line says how many are hidden.
 
 | What you see | Meaning |
 |---|---|

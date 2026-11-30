@@ -1,14 +1,13 @@
 """Browser tests for the memory-dir remove confirm (#2534).
 
-Both remove entry points, the Sources tree's ``mdRemove`` and the legacy
-Memory Dirs panel's ``handleRemove``, build their dialog with
+The Sources tree's remove entry point, ``mdRemove``, builds its dialog with
 ``memoryDirRemoveConfirmOptions``. The dialog offers *delete chunks* with the
 status ``delete_chunk_count``, a preview of the number the server's sweep
 deletes (#2537). A dir that another root still contains deletes nothing, so
 the dialog drops the checkbox and says the chunks stay. A status without the field (an older
 server) keeps offering the full ``chunk_count``.
 
-Both entry points refetch the status when the dialog opens and build it from
+``mdRemove`` refetches the status when the dialog opens and builds it from
 the fresh entry, not the page's cached one. The count includes chunks of held
 or pending sources, which the tree does not list, and the label says how many.
 If the refetch fails, the dialog offers only the registration remove (#2561).
@@ -165,74 +164,40 @@ def test_md_remove_when_status_refresh_fails_offers_no_chunk_delete(page, mm_web
     assert posted == [{"path": "/tmp/work/notes", "delete_chunks": False}]
 
 
-def test_panel_remove_uses_the_refetched_status(page, mm_web_url: str) -> None:
-    """The Memory Dirs panel's ``handleRemove`` opens the same dialog from the
-    refetched status: its held part, not the panel's cached numbers."""
+def test_md_remove_labels_the_held_part_from_the_refetched_status(page, mm_web_url: str) -> None:
+    """The cached status says 2 deletable chunks and nothing held; the
+    refetch says 9, of which 4 are held. The checkbox label names the held
+    part from the refetched row, and ticking it asks for the chunk delete."""
     install_default_stubs(page)
-    fresh = [
-        {
-            "path": "/tmp/work/notes",
-            "exists": True,
-            "category": "user",
-            "provider": "user",
-            "chunk_count": 9,
-            "delete_chunk_count": 9,
-            "held_chunk_count": 4,
-        },
-        {
-            "path": "/tmp/work/other",
-            "exists": True,
-            "category": "user",
-            "provider": "user",
-            "chunk_count": 1,
-            "delete_chunk_count": 1,
-        },
-    ]
-    served = {
-        "dirs": [dict(fresh[0], chunk_count=2, delete_chunk_count=2, held_chunk_count=0), fresh[1]]
-    }
-
-    def _status(route):
-        route.fulfill(status=200, content_type="application/json", body=json.dumps(served))
-
-    page.route("**/api/memory-dirs/status", _status)
-    posted = _stub_remove(page)
-    goto_after_i18n_init(page, mm_web_url, probe_key=_COVERED_KEY)
-    page.evaluate(
-        """() => {
-          const host = document.createElement('div');
-          host.id = 'test-md-panel';
-          document.body.appendChild(host);
-          host.appendChild(_buildMemoryDirsPanel(['/tmp/work/notes', '/tmp/work/other']));
-        }"""
-    )
-    row = page.locator("#test-md-panel .memory-dirs-item").filter(
-        has=page.locator('.memory-dirs-path[title="/tmp/work/notes"]')
-    )
-    # The remove buttons render before ``fetchStatus`` resolves. Wait until the
-    # row shows the stale entry's count, so the panel has cached it.
-    stale_counts = page.evaluate(
-        "() => t('sources.memory_dirs.status_group', { files: 0, indexed: 0, chunks: 2 })"
-    )
-    page.wait_for_function(
-        """([sel, text]) => {
-          const meta = document.querySelector(sel);
-          return !!meta && meta.textContent.includes(text);
-        }""",
-        arg=[
-            '#test-md-panel .memory-dirs-item:has(.memory-dirs-path[title="/tmp/work/notes"]) '
-            ".memory-dirs-item-meta",
-            stale_counts,
+    _stub_status(
+        page,
+        [
+            {
+                "path": "/tmp/work/notes",
+                "exists": True,
+                "chunk_count": 9,
+                "delete_chunk_count": 9,
+                "held_chunk_count": 4,
+            }
         ],
     )
-    served["dirs"] = fresh
-    row.locator(".memory-dirs-remove-btn").click()
+    posted = _stub_remove(page)
+    goto_after_i18n_init(page, mm_web_url, probe_key=_COVERED_KEY)
+
+    page.evaluate(
+        """() => {
+          STATE.memoryStatusByPath = {
+            '/tmp/work/notes': { chunk_count: 2, delete_chunk_count: 2, held_chunk_count: 0 },
+          };
+          window.__mdRemoveDone = mdRemove('/tmp/work/notes');
+        }"""
+    )
     page.locator("#confirm-modal").wait_for(state="visible")
     assert page.locator("#confirm-extra-row").is_visible()
     assert page.locator("#confirm-extra-row").text_content().strip() == page.evaluate(
         "() => t('confirm.memory_dir_delete_chunks_label_held', { count: 9, held: 4 })"
     )
     page.locator("#confirm-extra-row input[type=checkbox]").check()
-    with page.expect_response("**/api/memory-dirs/remove"):
-        page.locator("#confirm-ok-btn").click()
+    page.locator("#confirm-ok-btn").click()
+    page.evaluate("() => window.__mdRemoveDone")
     assert posted == [{"path": "/tmp/work/notes", "delete_chunks": True}]
