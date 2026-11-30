@@ -988,23 +988,67 @@ def open_fence_delete_refusal(run: str) -> str:
     )
 
 
-def _require_lf_line_breaks(text: str) -> None:
-    """Refuse a source whose ``splitlines()`` rows are not its LF rows.
+class NonLfLineBreakError(StaleSourceProvenanceError):
+    """The source holds a line break other than LF; nothing was written.
+
+    Not a stale span: reindexing alone cannot clear it, because the indexer
+    marks every chunk of such a file read-only (#3713). Carries only the
+    separators' code points and the first one's line, never caller text. Every
+    surface words it with :func:`non_lf_line_break_refusal`.
+    """
+
+    def __init__(self, separators: list[str], line: int) -> None:
+        super().__init__("non_lf_line_break")
+        self.separators = separators
+        self.line = line
+
+
+def non_lf_line_break_refusal(separators: list[str], line: int) -> str:
+    """The refusal every chunk edit and delete surface gives for :class:`NonLfLineBreakError`.
+
+    Names both repairs and leaves the choice to the caller: such a character
+    can end a line of prose, where a line break is the repair, or sit inside a
+    value, such as a JSON string in a data file or in a Markdown code block,
+    where a literal line break would break it and the format's escape is the
+    repair. Neither the file's suffix nor the span says which.
+    """
+    escape = "\\u" + separators[0].removeprefix("U+").lower()
+    return (
+        f"The source file holds {', '.join(separators)} (first on line {line}), characters "
+        "the index does not count as line breaks, so its entries can no longer be changed "
+        "by line. Nothing was written. Replace every one of them in the file: with an "
+        "ordinary line break where it ends a line, or with the format's escape where it is "
+        f"part of a value (in a JSON string, {escape}). Then reindex the file, find the "
+        "entry again and retry."
+    )
+
+
+# What ``str.splitlines()`` splits on besides LF. Pinned to ``splitlines()``
+# over every code point by ``test_line_break_refusal.py``.
+_NON_LF_LINE_BREAKS = tuple(map(chr, (0x0D, 0x0B, 0x0C, 0x1C, 0x1D, 0x1E, 0x85, 0x2028, 0x2029)))
+
+
+def require_lf_line_breaks(text: str) -> None:
+    """Raise :class:`NonLfLineBreakError` when ``splitlines()`` rows are not LF rows.
 
     The rewrites splice ``splitlines()`` rows, the chunker counts LF rows, and
     the indexer gives such a snapshot no span hash for that reason
-    (``IndexEngine.chunk_content``). A separator written outside the span
-    after indexing leaves the span's hash valid, so the rewrite asks again:
-    it would turn the separator into a line break and misplace the fence
-    judgement of :func:`_edit_open_fence`.
+    (``IndexEngine.chunk_content``). A separator written after indexing
+    leaves a span's hash valid when it lies after the span, so the rewrite
+    asks again: it would turn the separator into a line break and misplace the
+    fence judgement of :func:`_edit_open_fence`. One before the span shifts
+    the ``splitlines()`` rows, so the rewriters ask this ahead of the span
+    check, which would otherwise answer the stale advice. The line reported is
+    the LF row, the numbering the index shows.
     """
-    lf_lines = text.split("\n")
-    if text.endswith("\n"):
-        lf_lines.pop()
-    if text.splitlines() != lf_lines:
-        raise StaleSourceProvenanceError(
-            "Source holds line breaks other than LF; it can no longer be edited by line"
-        )
+    # One C-level find per kind, not a scan over every match: this also runs on
+    # the web event loop (``GET /api/chunks/{id}/source``), and a file can hold
+    # one on every line.
+    found = sorted((at, char) for char in _NON_LF_LINE_BREAKS if (at := text.find(char)) >= 0)
+    if not found:
+        return
+    separators = [f"U+{ord(char):04X}" for _, char in found]
+    raise NonLfLineBreakError(separators, text.count("\n", 0, found[0][0]) + 1)
 
 
 def _edit_open_fence(file_path: Path, before: str, after: str, tail_lines: int) -> None:
@@ -1163,8 +1207,8 @@ def replace_chunk_body(
     def edit(text: str) -> str:
         trailing_newline = text.endswith("\n")
         lines = text.splitlines()
+        require_lf_line_breaks(text)
         _validate_source_span(lines, start_line, end_line, expected_source_span_hash)
-        _require_lf_line_breaks(text)
         span = lines[start_line - 1 : end_line]
         source = chunk_source_text(lines, start_line, end_line)
         source_hash = source_text_hash(source)
@@ -1230,8 +1274,8 @@ def replace_lines(
     def edit(text: str) -> str:
         trailing_newline = text.endswith("\n")
         lines = text.splitlines()
+        require_lf_line_breaks(text)
         _validate_source_span(lines, start_line, end_line, expected_source_span_hash)
-        _require_lf_line_breaks(text)
         before = lines[: start_line - 1]
         after = lines[end_line:]
         new_lines = before + new_content.splitlines() + after
@@ -1263,14 +1307,14 @@ def remove_lines(
     would put the text after the span inside a code fence, or leave the file
     ending inside one it did not end inside, raises :class:`OpenFenceEditError`,
     and a source whose ``splitlines()`` rows are not its LF rows raises
-    :class:`StaleSourceProvenanceError`, both having written nothing.
+    :class:`NonLfLineBreakError`, both having written nothing.
     """
 
     def edit(text: str) -> str:
         trailing_newline = text.endswith("\n")
         lines = text.splitlines()
+        require_lf_line_breaks(text)
         _validate_source_span(lines, start_line, end_line, expected_source_span_hash)
-        _require_lf_line_breaks(text)
         new_lines = lines[: start_line - 1] + lines[end_line:]
         result = "\n".join(new_lines)
         if trailing_newline and new_lines:

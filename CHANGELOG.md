@@ -48,6 +48,17 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   entry's own fence markers can change which of its lines are read as Markdown, and the note
   does not say which.
 
+- **A chunk edit or delete refused for a line separator other than LF names the repair, not
+  "reindex and retry" (#3713).** A source holding U+2028, U+2029, U+0085, a vertical tab, a
+  form feed or U+001C–U+001E was answered with the stale-provenance advice, which cannot
+  succeed: the reindex makes every chunk of such a file read-only. The refusal now names each
+  such character in the file and the first one's line. It says to replace each with an ordinary
+  line break where it ends a line, or with the format's escape where it is part of a value (a
+  literal line break inside a JSON string, in a data file or a Markdown code block, would break
+  it). Then reindex, find the entry again, and retry. The refusal is the same for MCP
+  `mem_edit` and `mem_delete`, the Web UI's edit and delete, and the editor's source view, also
+  when the character sits before the entry.
+
 - Double-quote the `uvx --from` requirements in the Context Portal, server CLI help, and AnyIO
   guide so the commands can be copied into Windows Command Prompt (#3497).
 
