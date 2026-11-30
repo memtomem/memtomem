@@ -1558,6 +1558,8 @@
   "toast.indexing_files": "Indexing {count} files\u2026",
   "toast.indexed_files_chunks": "Indexed {files} files \u2192 {chunks} chunks",
   "toast.bulk_delete_partial": "{deleted} deleted, {failed} failed",
+  "toast.bulk_delete_more_reasons": "{count} more reasons not shown",
+  "toast.bulk_delete_reason_unknown": "no reason given (HTTP {status})",
   "toast.bulk_delete_ok": "{count} chunks deleted",
   "toast.expired_count": "{count} chunks expired and deleted.",
   "toast.imported_count": "{count} chunks imported.",
