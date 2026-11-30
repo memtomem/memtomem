@@ -342,7 +342,7 @@ async def promote_scratch(
             # it again while this mark waits for the writer.
             if not await _mark_promoted(storage, key, entry["value"]):
                 detail = _NOT_MARKED_PROMOTED.format(file=target.name)
-                warning = append_warning(stats, judged)
+                warning = append_warning(stats, judged, appended)
                 if warning is not None:
                     detail = f"{warning} {detail}"
                 raise HTTPException(status_code=503, detail=detail)
@@ -356,6 +356,6 @@ async def promote_scratch(
         promoted=True,
         file=str(target),
         indexed_chunks=stats.indexed_chunks,
-        # Excluded, or replaced by a link, while the entry was appended.
-        warning=append_warning(stats, judged),
+        # Excluded or relinked while the entry was appended, or already open-fenced (#3632).
+        warning=append_warning(stats, judged, appended),
     )

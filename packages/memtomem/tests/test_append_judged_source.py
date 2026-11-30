@@ -1042,8 +1042,13 @@ def test_the_relinked_warning_names_the_key_the_hold_used(tmp_path, monkeypatch)
 
     monkeypatch.setattr(sqlite_helpers, "FOLDS_UNICODE_FORMS", True)
     nfd = Path(unicodedata.normalize("NFD", str(tmp_path / "café.md")))
-    judged = replace(read_for_append(tmp_path / "x.md"), source_path=nfd)
+    # Bytes ending inside an open fence: the relink notice still comes first (#3632).
+    judged = replace(read_for_append(tmp_path / "x.md"), source_path=nfd, data=b"```\ncode\n")
 
-    warning = append_warning(SimpleNamespace(excluded_files=0, relinked_files=1), judged)
+    appended = memory_writer.Appended(
+        "\n## Entry\n", memory_writer.WrittenSource(judged.source_path, None)
+    )
+
+    warning = append_warning(SimpleNamespace(excluded_files=0, relinked_files=1), judged, appended)
 
     assert warning is not None and "chunks are held" in warning, warning

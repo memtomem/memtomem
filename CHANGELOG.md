@@ -34,6 +34,20 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **An append to a Markdown file that already ends inside an open code fence says so (#3632).**
+  #3618 refuses an entry that would leave a fence open, but a file can already end inside one
+  (an entry written before that, a truncated record, a hand edit), and the Markdown index reads
+  everything appended after it as code: no chunk, heading or tags of its own in the plain case,
+  while the write reported plain success. The append is still written and nothing is repaired,
+  so the file stays writable; the result now adds one line naming the file and the line that
+  opened the fence, as the Markdown index read the file before the write (a fence marker inside
+  YAML frontmatter counts, as it does for the index). It is given by MCP `mem_add` and
+  `mem_batch_add` (in the result an idempotent replay returns too), `mm add`, the `mm shell`
+  add, `mm review approve`, the LangGraph store, and the Web UI's add and scratch promote (as
+  `warning`, and in the error detail when the promote cannot be marked). It says "may": an
+  entry's own fence markers can change which of its lines are read as Markdown, and the note
+  does not say which.
+
 - **`harvest` reads one commit per command in `incremental`, `full` and `topic` mode too
   (#3580).** These modes read the latest ten commits as one `git log --format=%H%n%B` page and
   found each message by its SHA line, so a body line of exactly 40 lowercase hex characters
