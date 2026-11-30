@@ -507,7 +507,7 @@ def _print_direct_stdio_help() -> None:
                 "Example:",
                 f"  claude mcp add memtomem -s user -e MEMTOMEM_EXTRA_TOOLS={extra_tools} "
                 "-- uvx --python 3.12 --isolated "
-                f"--from 'memtomem[all]=={_memtomem_version}' memtomem-server",
+                f'--from "memtomem[all]=={_memtomem_version}" memtomem-server',
                 "",
                 "For a manually started network server, use:",
                 "  memtomem-server --transport sse --host 127.0.0.1 --port 8000 --url http://127.0.0.1:8000/sse",
