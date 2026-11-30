@@ -9,9 +9,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 - **`setup project` initializes the repository's `project_local` tier through `mm mem init`
   (#3788).** The plugins do not put `mm` on PATH, and the workflows named `mm mem init` only
-  after stopping on a missing tier (`handoff`, `harvest`), so an agent asked to "set up
-  project memory" created `.memtomem/memories.local/` and edited `~/.memtomem/config.json` by
-  hand, skipping the `.gitignore` guard that `mm mem init` writes. `/memtomem:setup project`
+  after stopping on a missing tier, so an agent asked to "set up project memory" created
+  `.memtomem/memories.local/` and edited `~/.memtomem/config.json` by hand, skipping the
+  `.gitignore` guard that `mm mem init` writes. `/memtomem:setup project`
   (Codex and Kimi `memtomem-setup project`, OpenCode `/memtomem-setup project`) now says what
   the command changes, asks, and after a yes runs
   `uvx --python 3.12 --from 'memtomem[onnx]==<version>' mm mem init --scope project_local`
