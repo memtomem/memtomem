@@ -34,7 +34,7 @@ behaviour is the same everywhere and only the invocation differs.
 
 This guide describes the workflows as this checkout's contract pins them:
 memtomem `0.7.15` and these plugin versions:
-`claude` 0.5.50 · `codex` 0.3.48 · `opencode` 0.3.44 · `kimi` 0.2.36 · `antigravity` 0.2.27 · `cursor` 0.1.4.
+`claude` 0.5.51 · `codex` 0.3.49 · `opencode` 0.3.45 · `kimi` 0.2.37 · `antigravity` 0.2.28 · `cursor` 0.1.5.
 A version listed here can be ahead of what npm (the OpenCode plugin) and the
 Claude plugin directory serve: each of those gets a version only once that
 plugin's own tagged release has published it, which happens after the version
@@ -177,18 +177,25 @@ The window is the latest ten commits in every mode but `backfill`, and it is
 bounded, not a cursor: older commits are not reviewed. Session outcomes are
 reviewed in every mode.
 
+Every mode reads commit messages one commit per command: it lists SHAs first,
+and each message it reads comes from a command that prints that one commit, so a
+message is never split out of a multi-commit listing and a body line that happens
+to be 40 hex characters cannot pass for the start of another commit. Which commits
+it reads depends on the mode. A read is used when the command succeeded, its
+result came back inline with no sign of truncation, and its first line is the SHA
+asked for; any other read is reported as unread, and that commit is neither
+reviewed nor recorded. A host that clips output without saying so cannot be
+detected.
+
 **Backfill.** When more than ten commits land between two runs, `incremental`
 never sees the excess. `backfill` reaches back to the latest 100: it lists their
 SHAs, asks the coverage tool slice by slice (ten at a time) which ones no run has
-recorded, and reads a slice's unreviewed commits one commit at a time, so a message
-is never split out of a multi-commit listing. The first slice in which at least one
-of those reads can be used is the one it reviews; a slice whose unreviewed commits
+recorded, and reads a slice's unreviewed commits one commit at a time. The first
+slice in which at least one of those reads can be used is the one it reviews; a slice whose unreviewed commits
 all fail to read is reported and passed over. It reviews at most one slice per run,
 records exactly the commits it read and reviewed, and reports
 the positions it checked, the ones it left unchecked, and any commit whose read it
-could not use. A read is used when the command succeeded, its result came back
-inline with no sign of truncation, and its first line is the SHA asked for; a host
-that clips output without saying so cannot be detected. Run it again to reach the next slice. Commits deeper than 100 are out
+could not use. Run it again to reach the next slice. Commits deeper than 100 are out
 of its reach. Coverage is kept per machine, so each machine backfills its own
 store.
 
@@ -228,9 +235,18 @@ no commit message was read in full, neither call is made and the run reviews
 session outcomes only. In `backfill` mode the checks come first and use the
 listed SHAs, before any message is read, one call per slice it walks; the record
 call passes only the commits of the review slice that were read and reviewed,
-and is not made when the walk finds no review slice. A `backfill` check reply that
-names another project root, or whose counts do not add up, stops the run before
-it writes. memtomem `0.7.2` and later have the tool, exposed
+and is not made when the walk finds no review slice.
+
+The workflow in this checkout validates both coverage replies in `incremental`,
+`full`, and `backfill` mode. Before writing, it checks that the reply names the live
+Git root and accounts for all SHAs sent. A missing or malformed reply, or a root
+mismatch, stops the run. The root must fit on one line and match the Git path
+exactly, allowing separator and letter-case differences on Windows. After recording,
+the reply must name the same root and its two counts must add up to the number of SHAs
+sent to the recording call. If the workflow cannot confirm that reply, it reports
+`coverage: unconfirmed`. Coverage may already have been written, and saved memories stand.
+
+memtomem `0.7.2` and later have the tool, exposed
 through `MEMTOMEM_EXTRA_TOOLS=mem_update_coverage`. The plugins' bundled server
 configurations set that variable, and so does every registration `mm init --mcp`
 writes; a server entry written by hand, or by an earlier `mm init`, has to add

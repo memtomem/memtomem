@@ -34,6 +34,34 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **`harvest` reads one commit per command in `incremental`, `full` and `topic` mode too
+  (#3580).** These modes read the latest ten commits as one `git log --format=%H%n%B` page and
+  found each message by its SHA line, so a body line of exactly 40 lowercase hex characters
+  posed as the start of another commit: a message was cut short, its tail was attributed to
+  another SHA, and the coverage record could mark a commit reviewed whose own message was not
+  read. They now list the latest ten SHAs (a count capped at ten, then an inventory, checked
+  for shape, repeats, length and that it starts at `HEAD`) and read each commit alone with the
+  per-position command `backfill` already uses. A read is used only when the command succeeded,
+  its result came back inline with no sign of truncation, and its first line is the SHA asked
+  for (a host that clips output without saying so cannot be detected); any other read is
+  reported as `unread <sha>: <reason>`, is evidence for nothing, and is not recorded. The
+  multi-commit page is no longer granted to the Claude skill. Plugin versions: Claude `0.5.51`,
+  Codex `0.3.49`, OpenCode `0.3.45`, Kimi `0.2.37`, Antigravity `0.2.28`, Cursor `0.1.5`.
+
+- **A chunk edit or delete refused for a line separator other than LF names the repair, not
+  "reindex and retry" (#3713).** A source holding U+2028, U+2029, U+0085, a vertical tab, a
+  form feed or U+001C–U+001E was answered with the stale-provenance advice, which cannot
+  succeed: the reindex makes every chunk of such a file read-only. The refusal now names each
+  such character in the file and the first one's line. It says to replace each with an ordinary
+  line break where it ends a line, or with the format's escape where it is part of a value (a
+  literal line break inside a JSON string, in a data file or a Markdown code block, would break
+  it). Then reindex, find the entry again, and retry. The refusal is the same for MCP
+  `mem_edit` and `mem_delete`, the Web UI's edit and delete, and the editor's source view, also
+  when the character sits before the entry.
+
+- Double-quote the `uvx --from` requirements in the Context Portal, server CLI help, and AnyIO
+  guide so the commands can be copied into Windows Command Prompt (#3497).
+
 - **`harvest` reports a refused or failed `mem_add` as that result, with no chunk count, and
   records no coverage after one (#3444).** The write step read every result as a write: a
   refusal or an error has no `- Entry chunks:` line, so the item was reported with a count the
