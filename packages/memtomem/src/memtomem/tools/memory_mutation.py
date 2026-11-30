@@ -41,6 +41,7 @@ from memtomem.tools.memory_writer import (
     RestoreOutcome,
     SourceChangedError,
     WrittenSource,
+    explain_read_only_span,
     read_pre_image,
     read_with_source_key,
     restore_pre_image_quietly,
@@ -176,7 +177,7 @@ async def locked_source_chunk(
 async def mutate_source_and_reindex(
     index_engine,
     source_file: Path,
-    mutate: Callable[[PreImage], Rewrite | None],
+    mutate: Callable[[PreImage], Rewrite | None] | None,
     *,
     force_unsafe: bool = False,
     stored: ChunkMetadata | None = None,
@@ -228,6 +229,12 @@ async def mutate_source_and_reindex(
     result after the write restores the pre-image and re-raises with
     ``mutation_outcome="rolled_back"``, without the rollback re-index that would
     lift the hold the refusal placed.
+
+    ``mutate=None`` is for a chunk stored ``source_read_only`` (#3793), as in
+    the MCP twin: every gate above runs, and in place of the write
+    :func:`~memtomem.tools.memory_writer.explain_read_only_span` raises
+    ``NonLfLineBreakError`` or ``StoredReadOnlyError`` from the pre-image the
+    preflight judged, before the rollback region, having written nothing.
     """
     if index_engine.is_excluded(source_file):
         raise ExcludedSourceError(str(source_file))
@@ -264,6 +271,9 @@ async def mutate_source_and_reindex(
     blocker = preflight.blocker("edit", source_file.name, needs_valve=force_unsafe)
     if blocker is not None:
         raise MutationBlockedError(blocker)
+    if mutate is None:
+        await asyncio.to_thread(explain_read_only_span, pre_image.data)
+        raise AssertionError("explain_read_only_span returned")
     mutation_completed = False
     try:
         written = await asyncio.to_thread(mutate, pre_image)

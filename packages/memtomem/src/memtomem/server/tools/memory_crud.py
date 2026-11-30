@@ -53,7 +53,9 @@ from memtomem.tools.memory_writer import (
     OpenFenceEditError,
     RestoreOutcome,
     SourceChangedError,
+    StoredReadOnlyError,
     WrittenSource,
+    explain_read_only_span,
     non_lf_line_break_refusal,
     open_fence_delete_refusal,
     open_fence_edit_refusal,
@@ -592,13 +594,19 @@ def _rewrite_notices(op: str, stats: IndexingStats, source_file: Path) -> str:
 async def _mutate_file_and_reindex(
     app: AppContext,
     source_file: Path,
-    mutate: Callable[[PreImage], Rewrite | None],
+    mutate: Callable[[PreImage], Rewrite | None] | None,
     op: str,
     *,
     force_unsafe: bool = False,
     stored: ChunkMetadata | None = None,
 ) -> tuple[IndexingStats | None, str | None]:
     """Backup-read → ``mutate`` → incremental re-index, rolling back on failure.
+
+    ``mutate=None`` is for a chunk stored ``source_read_only`` (#3793): every
+    gate below runs as for a write, and in place of the write
+    :func:`~memtomem.tools.memory_writer.explain_read_only_span` says why, from
+    the pre-image the preflight judged. It writes nothing, so it runs before the
+    rollback region and the answer is always an error.
 
     Shared tail of ``mem_edit`` and ``mem_delete``'s chunk branch so the
     rollback contract lives in exactly one place. The caller MUST hold the
@@ -686,6 +694,14 @@ async def _mutate_file_and_reindex(
     blocker = preflight.blocker(f"mem_{op}", source_file.name, needs_valve=force_unsafe)
     if blocker is not None:
         return None, blocker
+    if mutate is None:
+        try:
+            await asyncio.to_thread(explain_read_only_span, pre_image.data)
+        except NonLfLineBreakError as exc:
+            return None, f"Error: {non_lf_line_break_refusal(exc.separators, exc.line)}"
+        except StoredReadOnlyError:
+            return None, f"Error: {SOURCE_READ_ONLY_DETAIL}"
+        raise AssertionError("explain_read_only_span returned")
     mutation_completed = False
     try:
         written = await asyncio.to_thread(mutate, pre_image)
@@ -1751,8 +1767,9 @@ async def mem_edit(
                 "Edit the original source and reindex this masked projection."
             )
 
-        if meta.source_read_only:
-            return f"Error: {SOURCE_READ_ONLY_DETAIL}"
+        # A chunk stored ``source_read_only`` is not refused here: it takes the
+        # write's gates to the pre-image, and ``mutate=None`` below says why it
+        # cannot be rewritten instead of rewriting it (#3793).
 
         # ADR-0011: infer scope from the loaded chunk's persisted metadata.
         # Both gates below see the same scope the chunk lives under, so
@@ -1823,7 +1840,9 @@ async def mem_edit(
             # ``expected_identity`` is the pre-image's, so the rewrite refuses
             # rather than recreating a source removed since it was read, or
             # splicing a replacement at the removed file's line numbers (#2367).
-            lambda pre: replace_chunk_body(
+            None
+            if meta.source_read_only
+            else lambda pre: replace_chunk_body(
                 meta.source_file,
                 meta.start_line,
                 meta.end_line,
@@ -1974,6 +1993,7 @@ async def _delete_chunk(
     surface: str = "mem_delete",
     precheck: Callable[[Chunk], Awaitable[str | None]] | None = None,
     index_only_if_missing: bool = False,
+    explain_read_only: bool = False,
 ) -> str:
     """Remove one chunk's lines from its file and re-index it: ``mem_delete``'s chunk branch.
 
@@ -1981,6 +2001,9 @@ async def _delete_chunk(
     pre-image read, on the fresh chunk; a string it returns is the refusal and
     nothing past it runs. ``mem_dedup_remove`` uses it to check the member it
     keeps. ``surface`` names the tool in the consent audit and its log line.
+    ``explain_read_only`` sends a chunk stored read-only down the write path to
+    be told why (#3793) instead of refusing it at the flag; the dedup removal
+    leaves it off, since its ``precheck`` reads both members' files first.
 
     ``index_only_if_missing=True`` removes the chunk from the index without
     writing the file when the source file is missing, as the web route's chunk
@@ -2020,7 +2043,7 @@ async def _delete_chunk(
             # cross-process lock (#2346).
             return _degraded_source_error(chunk_id)
         meta = chunk.metadata
-        if meta.source_read_only or meta.redaction_count:
+        if meta.redaction_count or (meta.source_read_only and not explain_read_only):
             return f"Error: {SOURCE_READ_ONLY_DETAIL}"
         # Confirm gate on the fresh chunk: a migrate could have re-scoped
         # it while we waited for the lock (see mem_edit for the rationale).
@@ -2036,7 +2059,9 @@ async def _delete_chunk(
             meta.source_file,
             # See ``mem_edit``: the pre-image's identity is what keeps this
             # from recreating a source somebody else already removed (#2367).
-            lambda pre: remove_lines(
+            None
+            if meta.source_read_only
+            else lambda pre: remove_lines(
                 meta.source_file,
                 meta.start_line,
                 meta.end_line,
@@ -2101,7 +2126,12 @@ async def mem_delete(
             return f"Error: invalid chunk ID format: {chunk_id}"
 
         return await _delete_chunk(
-            app, uid, chunk_id, confirm_project_shared, index_only_if_missing=True
+            app,
+            uid,
+            chunk_id,
+            confirm_project_shared,
+            index_only_if_missing=True,
+            explain_read_only=True,
         )
 
     if source_file:
