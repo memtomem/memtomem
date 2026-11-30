@@ -34,6 +34,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- Double-quote the `uvx --from` requirements in the Context Portal, server CLI help, and AnyIO
+  guide so the commands can be copied into Windows Command Prompt (#3497).
+
 - **`harvest` reports a refused or failed `mem_add` as that result, with no chunk count, and
   records no coverage after one (#3444).** The write step read every result as a write: a
   refusal or an error has no `- Entry chunks:` line, so the item was reported with a count the
