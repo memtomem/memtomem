@@ -221,11 +221,10 @@ async def get_chunk_source(
     # Ahead of the span check, as the rewriters ask it: a separator before the
     # span shifts the rows, and the stale advice it would get is a dead end (#3713).
     try:
-        require_lf_line_breaks(text, path)
+        require_lf_line_breaks(text)
     except NonLfLineBreakError as exc:
         raise HTTPException(
-            status_code=409,
-            detail=non_lf_line_break_refusal(exc.separators, exc.line, markdown=exc.markdown),
+            status_code=409, detail=non_lf_line_break_refusal(exc.separators, exc.line)
         ) from exc
     lines = text.splitlines()
     # The span must still be the one indexed; the edit re-checks this under the
@@ -568,8 +567,7 @@ async def edit_chunk(
             # Ahead of its base class: raised inside the rewrite before a byte
             # was written, and a reindex alone cannot clear it (#3713).
             raise HTTPException(
-                status_code=409,
-                detail=non_lf_line_break_refusal(exc.separators, exc.line, markdown=exc.markdown),
+                status_code=409, detail=non_lf_line_break_refusal(exc.separators, exc.line)
             ) from exc
         except StaleSourceProvenanceError as exc:
             # Normally a pure refusal. Invalidate conservatively: if this type
@@ -1064,9 +1062,7 @@ async def delete_chunk(
                     mutation_attempted = False
                     raise HTTPException(
                         status_code=409,
-                        detail=non_lf_line_break_refusal(
-                            exc.separators, exc.line, markdown=exc.markdown
-                        ),
+                        detail=non_lf_line_break_refusal(exc.separators, exc.line),
                     ) from exc
                 except StaleSourceProvenanceError as exc:
                     mutation_attempted = False

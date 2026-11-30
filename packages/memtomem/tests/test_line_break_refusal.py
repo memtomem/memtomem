@@ -7,9 +7,10 @@ Answering that refusal with the stale-provenance advice ("reindex the source
 and retry") sends the caller into a dead end: the reindex marks every chunk of
 the file read-only with no span hash, and the retry is refused again. The
 refusal has its own text, which names the separators found and the step that
-works: in Markdown, replace them with ordinary line breaks; in another format,
-write them as the format's escape, since a literal line break inside a JSON
-string, say, breaks the file. Then reindex and find the entry again.
+works: an ordinary line break where one ends a line, or the format's escape
+where it is part of a value, since a literal line break inside a JSON string
+(in a data file or a Markdown code block) breaks it. Then reindex and find the
+entry again.
 
 The surfaces: MCP ``mem_edit`` / ``mem_delete``, and the web ``PATCH`` /
 ``DELETE /api/chunks/{id}`` plus ``GET /api/chunks/{id}/source``, which the
@@ -117,33 +118,29 @@ async def _run(comp, surface, op, chunk_id, base_hash=None):
     return False, detail if isinstance(detail, str) else None, raw
 
 
-MARKDOWN_REMEDY = "Replace every one of them in the file with an ordinary line break"
+def _assert_names_the_remedy(refusal, separators: list[str], line: int) -> None:
+    """The caller-facing text, pinned apart from the formatter that builds it.
 
-
-def _assert_names_the_remedy(
-    refusal, separators: list[str], line: int, *, markdown: bool = True
-) -> None:
-    """The caller-facing text, pinned apart from the formatter that builds it."""
+    One text for every file: whether a character is prose or part of a value
+    (a JSON string, in a data file or in a Markdown code block) is not something
+    the refusal can know, so it names both repairs and leaves the choice to the
+    caller. A bare "replace with a line break" breaks a JSON string (#3786 review).
+    """
     assert isinstance(refusal, str), refusal
     for separator in separators:
         assert separator in refusal, refusal
     assert f"line {line}" in refusal, refusal
-    if markdown:
-        assert MARKDOWN_REMEDY in refusal, refusal
-    else:
-        # A literal line break inside a JSON string, say, breaks the file (#3786
-        # review): outside Markdown the remedy is the format's escape.
-        assert MARKDOWN_REMEDY not in refusal, refusal
-        assert "escape" in refusal, refusal
-        escape = chr(92) + "u" + separators[0].removeprefix("U+").lower()
-        assert escape in refusal, refusal
+    assert "ordinary line break where it ends a line" in refusal, refusal
+    assert "escape where it is part of a value" in refusal, refusal
+    escape = chr(92) + "u" + separators[0].removeprefix("U+").lower()
+    assert escape in refusal, refusal
     assert "reindex" in refusal, refusal
     assert "find the entry again" in refusal, refusal
     assert "Nothing was written" in refusal, refusal
     assert refusal != STALE_SOURCE_PROVENANCE_DETAIL
     from memtomem.tools.memory_writer import non_lf_line_break_refusal
 
-    assert refusal == non_lf_line_break_refusal(separators, line, markdown=markdown)
+    assert refusal == non_lf_line_break_refusal(separators, line)
 
 
 @pytest.fixture
@@ -439,7 +436,7 @@ async def test_each_rewriter_asks_ahead_of_the_span_check(tmp_path, name):
     assert source.read_bytes() == before
 
 
-# ── outside Markdown: the format's escape, not a line break ──────────────
+# ── inside a value: the format's escape is the repair ────────────────────
 
 # Rows: 1 "{", 2 "first", 3 "second", 4 "third", 5 "}"; one chunk, rows 2-5.
 JSON_SOURCE = '{\n  "first": "one",\n  "second": "two",\n  "third": "three"\n}\n'
@@ -468,9 +465,7 @@ async def _json_source_with_separator(comp, mem_dir):
 
 @pytest.mark.parametrize("op", OPS)
 @pytest.mark.parametrize("surface", SURFACES)
-async def test_a_json_source_is_told_to_escape_not_to_break_the_line(
-    bm25_only_components, spies, surface, op
-):
+async def test_a_json_source_is_offered_the_escape(bm25_only_components, spies, surface, op):
     comp, mem_dir = bm25_only_components
     source, chunk = await _json_source_with_separator(comp, mem_dir)
     before = source.read_bytes()
@@ -479,19 +474,19 @@ async def test_a_json_source_is_told_to_escape_not_to_break_the_line(
     ok, refusal, raw = await _run(comp, surface, op, chunk.id)
 
     assert not ok, raw
-    _assert_names_the_remedy(refusal, ["U+2028"], 4, markdown=False)
+    _assert_names_the_remedy(refusal, ["U+2028"], 4)
     assert source.read_bytes() == before
     _assert_untouched(spies)
 
 
-async def test_the_editor_source_route_tells_a_json_source_to_escape(bm25_only_components):
+async def test_the_editor_source_route_offers_a_json_source_the_escape(bm25_only_components):
     comp, mem_dir = bm25_only_components
     source, chunk = await _json_source_with_separator(comp, mem_dir)
 
     status, body = await _source(comp, chunk.id)
 
     assert status == 409, body
-    _assert_names_the_remedy(body.get("detail"), ["U+2028"], 4, markdown=False)
+    _assert_names_the_remedy(body.get("detail"), ["U+2028"], 4)
 
 
 @pytest.mark.parametrize("surface", SURFACES)
@@ -502,7 +497,7 @@ async def test_following_the_json_remedy_keeps_the_file_valid(bm25_only_componen
     source, chunk = await _json_source_with_separator(comp, mem_dir)
     ok, refusal, raw = await _run(comp, surface, "delete", chunk.id)
     assert not ok, raw
-    _assert_names_the_remedy(refusal, ["U+2028"], 4, markdown=False)
+    _assert_names_the_remedy(refusal, ["U+2028"], 4)
 
     # The remedy the refusal names: the escape, which keeps the file valid JSON
     # and its value unchanged. (A literal line break there would not parse.)
@@ -517,3 +512,31 @@ async def test_following_the_json_remedy_keeps_the_file_valid(bm25_only_componen
 
     assert (ok, refusal) == (True, None), raw
     assert '"third"' not in source.read_text(encoding="utf-8")
+
+
+# Rows: 1 "## A", 3 "Body of A.", 5 "## C", 7 "```json", 8 the JSON value, 9 "```".
+FENCED_JSON = '## A\n\nBody of A.\n\n## C\n\n```json\n{"k": "v"}\n```\n'
+
+
+@pytest.mark.parametrize("surface", SURFACES)
+async def test_json_in_a_markdown_code_block_is_offered_the_escape(bm25_only_components, surface):
+    """Markdown is no promise of prose: a value in a code block needs the escape too."""
+    import json
+
+    comp, mem_dir = bm25_only_components
+    source = await _write_and_index(comp, mem_dir, FENCED_JSON)
+    a = await _chunk(comp, source, "## A")
+    _hand_edit(source, '"v"', f'"v{JSON_SEPARATOR}w"')
+    ok, refusal, raw = await _run(comp, surface, "delete", a.id)
+    assert not ok, raw
+    _assert_names_the_remedy(refusal, ["U+2028"], 8)
+
+    # The escape keeps the example valid JSON with the same value.
+    _hand_edit(source, JSON_SEPARATOR, JSON_ESCAPE)
+    block = source.read_text(encoding="utf-8").split("\n")[7]
+    assert json.loads(block) == {"k": f"v{JSON_SEPARATOR}w"}
+    await _index(comp, source)
+    ok, refusal, raw = await _retry_after_reindex(comp, surface, "delete", source, "## A")
+
+    assert (ok, refusal) == (True, None), raw
+    assert "## A" not in source.read_text(encoding="utf-8")
