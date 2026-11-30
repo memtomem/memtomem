@@ -556,9 +556,10 @@ async def test_json_in_a_markdown_code_block_is_offered_the_escape(bm25_only_com
 # surfaces stop at the stored-flag gate before any rewriter runs. That gate now
 # sends the chunk down the same path a write takes (the same locks, relink and
 # privacy gates, the same pre-image read), and the rewrite is replaced by
-# ``explain_read_only_span``, which writes nothing and says why.
+# ``explain_read_only_span``, which writes nothing: it names the line-break
+# repair when the file holds such a break, and keeps the read-only text otherwise.
 
-THREE_WITH_SEPARATOR = THREE.replace("Body of C.", "Body of C.")
+THREE_WITH_SEPARATOR = THREE.replace("Body of C.", "Body\u2028of C.")
 
 
 async def _indexed_with_separator(comp, mem_dir, text=THREE_WITH_SEPARATOR):
@@ -619,7 +620,7 @@ async def test_a_file_indexed_with_a_separator_names_the_remedy(
     assert not await comp.storage.is_source_held(source)
 
     # The remedy it names: a line break, reindex, find the entry again.
-    _hand_edit(source, "Body of C.", "Body\nof C.")
+    _hand_edit(source, "Body\u2028of C.", "Body\nof C.")
     await _index(comp, source)
     ok, refusal, raw = await _retry_after_reindex(comp, surface, op, source, "## A")
 
@@ -666,7 +667,7 @@ async def test_a_read_only_row_of_an_lf_only_file_keeps_the_read_only_text(
     comp, mem_dir = bm25_only_components
     source = await _indexed_with_separator(comp, mem_dir)
     a = await _chunk(comp, source, "## A")
-    _hand_edit(source, "Body of C.", "Body\nof C.")
+    _hand_edit(source, "Body\u2028of C.", "Body\nof C.")
     before = source.read_bytes()
     rows = await _row_state(comp, source)
     spies[0].reset_mock()

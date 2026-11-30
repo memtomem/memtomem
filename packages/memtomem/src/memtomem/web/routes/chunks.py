@@ -400,7 +400,8 @@ async def edit_chunk(
             raise HTTPException(status_code=409, detail="masked_projection_read_only")
         # On the fresh chunk as well. Every masked chunk is also stored read-only,
         # and that flag no longer refuses here: a chunk stored read-only takes the
-        # write's gates to the pre-image and is told why below (#3793).
+        # write's gates to the pre-image, where a line break other than LF is
+        # named with its repair (#3793).
         if meta.redaction_count:
             raise HTTPException(status_code=409, detail="masked_projection_read_only")
         # Config, not the stored flag: a source indexed before its root was
@@ -517,7 +518,8 @@ async def edit_chunk(
                 # ``expected_identity`` is the pre-image's: the rewrite refuses
                 # rather than recreating a source removed since it was read, or
                 # splicing a replacement at the old file's line numbers (#2367).
-                # A chunk stored read-only is told why instead (#3793).
+                # A chunk stored read-only is checked for a line break other than
+                # LF instead, and written nothing (#3793).
                 None
                 if meta.source_read_only
                 else lambda pre: replace_chunk_body(
@@ -577,8 +579,9 @@ async def edit_chunk(
             # pre-image or written.
             raise HTTPException(status_code=409, detail=SOURCE_READ_ONLY_DETAIL) from exc
         except NonLfLineBreakError as exc:
-            # Ahead of its base class: raised inside the rewrite before a byte
-            # was written, and a reindex alone cannot clear it (#3713).
+            # Ahead of its base class: raised before a byte was written, by the
+            # rewrite or, for a chunk stored read-only, by the stand-in that
+            # replaces it (#3793), and a reindex alone cannot clear it (#3713).
             raise HTTPException(
                 status_code=409, detail=non_lf_line_break_refusal(exc.separators, exc.line)
             ) from exc
@@ -895,7 +898,8 @@ async def delete_chunk(
         try:
             if source_exists:
                 # A chunk stored read-only without a mask goes on through the
-                # gates below and is told why in place of the removal (#3793).
+                # gates below and is checked for a line break other than LF in
+                # place of the removal (#3793).
                 if meta.redaction_count:
                     raise HTTPException(status_code=409, detail=SOURCE_READ_ONLY_DETAIL)
                 # This route removes lines itself rather than through

@@ -604,9 +604,11 @@ async def _mutate_file_and_reindex(
 
     ``mutate=None`` is for a chunk stored ``source_read_only`` (#3793): every
     gate below runs as for a write, and in place of the write
-    :func:`~memtomem.tools.memory_writer.explain_read_only_span` says why, from
-    the pre-image the preflight judged. It writes nothing, so it runs before the
-    rollback region and the answer is always an error.
+    :func:`~memtomem.tools.memory_writer.explain_read_only_span` checks the
+    pre-image the preflight judged for a line break other than LF: the answer
+    names that repair when it finds one and is the read-only refusal otherwise.
+    It writes nothing, so it runs before the rollback region, and the answer is
+    always an error.
 
     Shared tail of ``mem_edit`` and ``mem_delete``'s chunk branch so the
     rollback contract lives in exactly one place. The caller MUST hold the
@@ -1768,8 +1770,8 @@ async def mem_edit(
             )
 
         # A chunk stored ``source_read_only`` is not refused here: it takes the
-        # write's gates to the pre-image, and ``mutate=None`` below says why it
-        # cannot be rewritten instead of rewriting it (#3793).
+        # write's gates to the pre-image, and ``mutate=None`` below names the
+        # line-break repair when that applies, or refuses it as read-only (#3793).
 
         # ADR-0011: infer scope from the loaded chunk's persisted metadata.
         # Both gates below see the same scope the chunk lives under, so
@@ -2001,8 +2003,9 @@ async def _delete_chunk(
     pre-image read, on the fresh chunk; a string it returns is the refusal and
     nothing past it runs. ``mem_dedup_remove`` uses it to check the member it
     keeps. ``surface`` names the tool in the consent audit and its log line.
-    ``explain_read_only`` sends a chunk stored read-only down the write path to
-    be told why (#3793) instead of refusing it at the flag; the dedup removal
+    ``explain_read_only`` sends a chunk stored read-only down the write path,
+    where a line break other than LF is named with its repair (#3793), instead
+    of refusing it at the flag; the dedup removal
     leaves it off, since its ``precheck`` reads both members' files first.
 
     ``index_only_if_missing=True`` removes the chunk from the index without
