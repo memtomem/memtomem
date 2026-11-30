@@ -1,6 +1,6 @@
 {
   "name": "opencode-memtomem",
-  "version": "0.3.43",
+  "version": "0.3.44",
   "description": "Safe memtomem MCP, commands, and read skills for OpenCode",
   "type": "module",
   "sideEffects": false,
