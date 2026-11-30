@@ -3692,6 +3692,20 @@ class SqliteBackend(
             ).fetchall()
         return sorted(str(row[0]) for row in rows)
 
+    async def source_has_redacted_chunks(self, source_file: Path) -> bool:
+        # ``!= 0``, not ``> 0``: the listing it replaced refused on any truthy
+        # count, and the column takes any integer.
+        # Matched as ``list_chunks_by_source`` matches by default (the path is
+        # normalised) and read through the same lease, so this answers for the
+        # rows that listing would have returned without building a ``Chunk``
+        # for each of them.
+        async with self._lease_txn_read_db() as db:
+            row = db.execute(
+                "SELECT 1 FROM chunks WHERE source_file=? AND redaction_count != 0 LIMIT 1",
+                (norm_path(source_file),),
+            ).fetchone()
+        return row is not None
+
     async def count_chunks_by_source(
         self, source_file: Path, *, exclude_hidden: bool = False, as_stored: bool = False
     ) -> int:

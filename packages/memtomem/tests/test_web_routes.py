@@ -252,6 +252,8 @@ def app(_isolated_config_paths: Path):
     storage.is_source_held = AsyncMock(return_value=False)
     storage.search_source_files_by_content = AsyncMock(return_value=[Path("/tmp/test.md")])
     storage.list_chunks_by_source = AsyncMock(return_value=[_make_test_chunk()])
+    # The listing's one chunk is not a masked projection.
+    storage.source_has_redacted_chunks = AsyncMock(return_value=False)
     storage.count_chunks_by_source = AsyncMock(return_value=1)
     storage.delete_chunks = AsyncMock()
     storage.delete_by_source = AsyncMock(return_value=1)

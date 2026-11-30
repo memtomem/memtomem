@@ -464,7 +464,7 @@ function _renderRelatedList() {
         <span style="font-size:0.78rem;font-family:var(--mono)">${escapeHtml(basename(r.chunk.source_file || ''))}</span>
         <span class="score-badge">${r.score.toFixed(3)}</span>
       </div>
-      <div class="similar-item-snippet">${escapeHtml(truncate(r.chunk.content, 90))}</div>
+      <div class="similar-item-snippet">${escapeHtml(_resultSnippet(r, 90, null))}</div>
     </div>
   `).join('');
   list.querySelectorAll('.similar-item').forEach(el => {

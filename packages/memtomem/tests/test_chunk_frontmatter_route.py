@@ -265,16 +265,21 @@ async def test_an_unknown_id_is_the_screened_404(bm25_only_components):
 
 async def test_a_slow_read_does_not_hold_other_requests(bm25_only_components, monkeypatch):
     comp, directory = bm25_only_components
+    from memtomem.cli import _liveness
+
     source, chunk = await _index(comp, directory, BASIC.encode("utf-8"))
-    real_read_text = type(source).read_text
+    real_read = _liveness._read_bounded_regular_file
     finished = {}
+    slowed = []
 
-    def _slow(self, *args, **kwargs):
-        if self == source:
+    # The reader ``web.frontmatter._read_span`` calls, looked up at call time.
+    def _slow(path, *args, **kwargs):
+        if Path(path) == source:
+            slowed.append(path)
             time.sleep(0.5)
-        return real_read_text(self, *args, **kwargs)
+        return real_read(path, *args, **kwargs)
 
-    monkeypatch.setattr(type(source), "read_text", _slow)
+    monkeypatch.setattr(_liveness, "_read_bounded_regular_file", _slow)
     app = _web_app(comp)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as c:
 
@@ -288,6 +293,7 @@ async def test_a_slow_read_does_not_hold_other_requests(bm25_only_components, mo
             _timed("other", f"/api/chunks/{chunk.id}"),
         )
 
+    assert slowed, "the slow read never ran, so the ordering below proves nothing"
     assert fm.json() == {"leading": True}
     assert other.status_code == 200
     assert finished["other"] < finished["fm"]
