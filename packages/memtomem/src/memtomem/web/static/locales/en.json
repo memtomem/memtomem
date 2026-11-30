@@ -296,6 +296,7 @@
   "sources.title": "Sources",
   "sources.filter_placeholder": "Type to filter by path or body… e.g. .md, src/, utils",
   "sources.filter_title": "Filters source list by partial path or indexed body match",
+  "sources.ns_filter_clear": "Clear filter",
   "sources.sort_name": "Name",
   "sources.sort_chunks": "Chunks",
   "sources.sort_size": "Size",
