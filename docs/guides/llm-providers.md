@@ -61,7 +61,10 @@ mm search "캐시 무효화 방식을 왜 바꿨지?" --translate en
 
 To keep the translation on your machine, configure a local provider such as
 Ollama. For example, use `MEMTOMEM_LLM__MODEL=qwen3.5:4b` if that model is
-installed in your local Ollama server.
+installed in your local Ollama server. The first request after Ollama unloads
+the model can take longer while it reloads. The translation step uses the
+configured LLM time limit, `MEMTOMEM_LLM__TIMEOUT` (60 seconds by default).
+This option is available on the standalone `mm search` command.
 
 ## Supported Providers
 

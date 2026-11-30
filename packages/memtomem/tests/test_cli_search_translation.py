@@ -1,5 +1,6 @@
 """Opt-in English query translation through the public CLI."""
 
+import asyncio
 import json
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -18,7 +19,7 @@ QUERY = "캐시 무효화"
 ENGLISH = "cache invalidation"
 
 
-def setup_search(monkeypatch, provider):
+def setup_search(monkeypatch, provider, *, timeout=60.0, original_empty=False):
     original = make_chunk("Original match", source="original.md")
     shared = make_chunk("Shared match", source="shared.md")
     translated = make_chunk("Translated match", source="translated.md")
@@ -29,11 +30,26 @@ def setup_search(monkeypatch, provider):
             for rank, chunk in enumerate(chunks, 1)
         ]
 
-    stats = RetrievalStats(score_scale="rerank", reranker_model="example-model", final_total=2)
+    original_stats = RetrievalStats(
+        score_scale="rerank",
+        reranker_model="example-model",
+        final_total=0 if original_empty else 2,
+        bm25_candidates=1,
+        dense_candidates=2,
+        hidden_system_ns=1,
+    )
+    translated_stats = RetrievalStats(
+        score_scale="rerank",
+        reranker_model="example-model",
+        final_total=2,
+        bm25_candidates=3,
+        dense_candidates=4,
+        hidden_system_ns=2,
+    )
     search = AsyncMock(
         side_effect=[
-            (results([original, shared]), stats),
-            (results([shared, translated]), stats),
+            ([] if original_empty else results([original, shared]), original_stats),
+            (results([shared, translated]), translated_stats),
         ]
     )
 
@@ -42,7 +58,10 @@ def setup_search(monkeypatch, provider):
         yield SimpleNamespace(
             llm=provider,
             search_pipeline=SimpleNamespace(search=search),
-            config=SimpleNamespace(indexing=SimpleNamespace(project_memory_dirs=[])),
+            config=SimpleNamespace(
+                indexing=SimpleNamespace(project_memory_dirs=[]),
+                llm=SimpleNamespace(timeout=timeout),
+            ),
         )
 
     monkeypatch.setattr("memtomem.cli._bootstrap.cli_components", fake_components)
@@ -105,7 +124,8 @@ def test_translate_fuses_and_preserves_filters(monkeypatch):
     [
         (None, "requires a configured LLM"),
         (" ", "translation was empty"),
-        (TimeoutError("private endpoint example"), "translation failed"),
+        (RuntimeError("private endpoint example"), "translation failed"),
+        (TimeoutError("private endpoint example"), "translation timed out after 60s"),
         (QUERY, ""),
     ],
 )
@@ -125,7 +145,7 @@ def test_translate_falls_back_to_original(monkeypatch, outcome, warning):
     if warning:
         assert warning in result.stderr
     else:
-        assert result.stderr == ""
+        assert "English query translation" not in result.stderr
     assert "private endpoint example" not in result.output
     rows = json.loads(result.stdout)
     assert rows[0]["content"] == "Original match"
@@ -139,3 +159,28 @@ def test_search_without_translate_never_calls_provider(monkeypatch):
     assert result.exit_code == 0, result.output
     provider.generate.assert_not_awaited()
     assert search.await_count == 1
+
+
+def test_translation_uses_configured_timeout(monkeypatch):
+    async def delayed_translation(*args, **kwargs):
+        await asyncio.Event().wait()
+
+    provider = SimpleNamespace(generate=delayed_translation)
+    search = setup_search(monkeypatch, provider, timeout=0.01)
+    result = CliRunner().invoke(cli, ["search", QUERY, "--translate", "en", "--json"])
+    assert result.exit_code == 0, result.output
+    assert "translation timed out after 0.01s" in result.stderr
+    assert "MEMTOMEM_LLM__TIMEOUT" in result.stderr
+    assert json.loads(result.stdout)[0]["content"] == "Original match"
+    assert search.await_count == 1
+
+
+def test_translated_only_hits_render_with_combined_table_stats(monkeypatch):
+    provider = SimpleNamespace(generate=AsyncMock(return_value=ENGLISH))
+    setup_search(monkeypatch, provider, original_empty=True)
+    result = CliRunner().invoke(cli, ["search", QUERY, "--translate", "en"])
+    assert result.exit_code == 0, result.output
+    assert "Translated match" in result.stdout
+    assert "4 BM25 + 6 dense across both queries → 2 results" in result.stdout
+    assert "Score: RRF of original-query and English-query ranks" in result.stdout
+    assert result.stderr.count("hidden") == 1

@@ -17,7 +17,7 @@ import json
 import click
 
 from memtomem.cli._errors import exit_json_failure, raise_cli_error
-from memtomem.services.search_service import run_search
+from memtomem.services.search_service import hidden_namespace_hint, run_search
 from memtomem.tools.temporal import format_source_name
 
 # ADR-0011 §6: re-export the project-context resolver from the MCP tool so
@@ -342,11 +342,18 @@ async def _search_with_components(
     if translate_to == "en" and query.strip():
         from memtomem.search.fusion import reciprocal_rank_fusion
 
-        translated, warning = await _english_query(comp.llm, query)
+        translated, warning = await _english_query(comp.llm, query, timeout=comp.config.llm.timeout)
         if warning:
             hints = [*hints, warning]
         if translated and translated.casefold() != " ".join(query.split()).casefold():
+            # Query history records the original search, before CLI rank fusion.
             other, other_stats, other_hints = await search_query(query=translated, record=False)
+            if stats.hidden_system_ns and other_stats.hidden_system_ns:
+                # Counts describe individual queries and may count the same chunks.
+                translated_hidden_hint = hidden_namespace_hint(
+                    other_stats.hidden_system_ns, other_stats.hidden_by_prefix
+                )
+                other_hints = [hint for hint in other_hints if hint != translated_hidden_hint]
             hints = list(dict.fromkeys([*hints, *other_hints]))
             if other:
                 results = reciprocal_rank_fusion(
@@ -400,7 +407,9 @@ async def _search_with_components(
     )
 
 
-async def _english_query(provider: LLMProvider | None, query: str) -> tuple[str, str | None]:
+async def _english_query(
+    provider: LLMProvider | None, query: str, *, timeout: float
+) -> tuple[str, str | None]:
     from memtomem.llm.utils import strip_llm_response
 
     if provider is None:
@@ -416,9 +425,14 @@ async def _english_query(provider: LLMProvider | None, query: str) -> tuple[str,
                 ),
                 max_tokens=128,
             ),
-            timeout=3.0,
+            timeout=timeout,
         )
         translated = " ".join(strip_llm_response(response).split())
+    except TimeoutError:
+        return "", (
+            f"English query translation timed out after {timeout:g}s; "
+            "showing original-query results. Adjust MEMTOMEM_LLM__TIMEOUT if needed."
+        )
     except Exception:
         # Provider failures may contain credentials, endpoints, or query text.
         return "", "English query translation failed; showing original-query results."
