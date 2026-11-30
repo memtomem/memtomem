@@ -202,6 +202,7 @@ def notion_wire(
     status=200,
     paged=False,
     notification_status=202,
+    tool_error=None,
 ):
     searches = []
     result = {
@@ -237,7 +238,11 @@ def notion_wire(
             searches.append(msg["params"])
             if status != 200:
                 return httpx2.Response(status, headers={"Retry-After": "8"})
-            body = {"content": [{"type": "text", "text": json.dumps(result)}]}
+            if tool_error is not None:
+                error = {"error": tool_error}
+                body = {"isError": True, "content": [{"type": "text", "text": json.dumps(error)}]}
+            else:
+                body = {"content": [{"type": "text", "text": json.dumps(result)}]}
         return httpx2.Response(200, json={"jsonrpc": "2.0", "id": msg["id"], "result": body})
 
     client = httpx2.AsyncClient
@@ -644,3 +649,14 @@ def test_failed_replacement_restores_the_previous_credential(monkeypatch, vault)
         credentials.replace("notion", {"access_token": "replacement"})
     assert refused.value.code == "keyring_unavailable"
     assert credentials.load("notion") == {"access_token": "working"}
+
+
+def test_failed_notification_does_not_mask_the_tool_error(monkeypatch, vault):
+    notion_wire(
+        monkeypatch,
+        notification_status=400,
+        tool_error={"code": "rate_limited", "retry_after_seconds": 17},
+    )
+    credentials.replace("notion", {"access_token": "testtoken"})
+    result = mcp_search("notion")
+    assert result["code"] == "rate_limited" and result["retry_after"] == "17"

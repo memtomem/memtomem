@@ -116,9 +116,26 @@ async def search(token: str, query: str) -> list[Hit]:
     # an MCP error. Keep only the safe HTTP status from the actual request.
     failure: CollectionError | None = None
 
+    def is_notification(request) -> bool:
+        # The SDK tolerates a failed notification and carries on; its status must not
+        # stand in for the result of the request that follows.
+        try:
+            message = json.loads(request.content)
+        except (ValueError, RecursionError):
+            return False
+        return (
+            isinstance(message, dict)
+            and isinstance(message.get("method"), str)
+            and message["method"].startswith("notifications/")
+        )
+
     async def observe(response):
         nonlocal failure
-        if response.request.method == "POST" and response.status_code >= 400:
+        if (
+            response.request.method == "POST"
+            and response.status_code >= 400
+            and not is_notification(response.request)
+        ):
             try:
                 check_status(response.status_code, response.headers.get("retry-after"))
             except CollectionError as exc:
