@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from memtomem.llm.base import LLMProvider
     from memtomem.models import SearchResult
     from memtomem.search.pipeline import RetrievalStats
 
@@ -15,7 +16,7 @@ import json
 import click
 
 from memtomem.cli._errors import exit_json_failure, raise_cli_error
-from memtomem.services.search_service import run_search
+from memtomem.services.search_service import hidden_namespace_hint, run_search
 from memtomem.tools.temporal import format_source_name
 
 # ADR-0011 §6: re-export the project-context resolver from the MCP tool so
@@ -59,6 +60,7 @@ class SearchPayload:
     stats: RetrievalStats
     hints: list[str]
     empty_message: str
+    translation_merged: bool = False
 
 
 # ``\b`` is Click's raw-paragraph marker: without it Click rewraps the epilog as
@@ -71,6 +73,7 @@ Examples:
   mm search "payment timeout"
   mm search "onboarding flow" --tag-filter onboarding --top-k 5
   mm search "incident" --scope project_shared --format context
+  mm search "캐시 무효화" --translate en
 """
 
 
@@ -139,6 +142,12 @@ Examples:
         "precision; otherwise follows server config)."
     ),
 )
+@click.option(
+    "--translate",
+    "translate_to",
+    type=click.Choice(["en"]),
+    help="Search the original query and its English translation using the configured LLM.",
+)
 def search(
     query: str,
     top_k: int,
@@ -150,6 +159,7 @@ def search(
     fmt: str,
     as_json: bool = False,
     no_rerank: bool = False,
+    translate_to: str | None = None,
 ) -> None:
     """Search the knowledge base."""
     if as_json:
@@ -166,6 +176,7 @@ def search(
                 as_of,
                 fmt,
                 rerank=False if no_rerank else None,
+                translate_to=translate_to,
             )
         )
     except Exception as e:
@@ -184,6 +195,7 @@ async def _search(
     as_of: str | None,
     fmt: str,
     rerank: bool | None = None,
+    translate_to: str | None = None,
 ) -> None:
     from memtomem.cli._bootstrap import cli_components
     from memtomem.models import (
@@ -256,6 +268,7 @@ async def _search(
             ],
             count_flag="-k",
             rerank=rerank,
+            translate_to=translate_to,
         )
 
     render_search_results(query, fmt, payload)
@@ -277,6 +290,7 @@ async def _search_with_components(
     namespace_label: str = "--namespace",
     scope_note: str | None = None,
     rerank: bool | None = None,
+    translate_to: str | None = None,
 ) -> SearchPayload:
     """Run one search against already-open components and return its payload.
 
@@ -322,6 +336,56 @@ async def _search_with_components(
         rerank=rerank,
         origin="cli",
     )
+    translation_merged = False
+    if translate_to == "en" and query.strip():
+        from memtomem.search.fusion import reciprocal_rank_fusion
+
+        translated, warning = await _english_query(comp.llm, query, timeout=comp.config.llm.timeout)
+        if warning:
+            hints = [*hints, warning]
+        if translated and translated.casefold() != " ".join(query.split()).casefold():
+            # Query history and access counts describe the original search, before CLI fusion.
+            other, other_stats, other_hints = await run_search(
+                comp.search_pipeline,
+                query=translated,
+                top_k=top_k,
+                source_filter=source_filter,
+                tag_filter=tag_filter,
+                namespace=namespace,
+                current_namespace=None,
+                as_of=as_of,
+                scope=scope,
+                project_context_root=project_context_root,
+                rerank=rerank,
+                origin="cli",
+                record=False,
+            )
+            if stats.hidden_system_ns and other_stats.hidden_system_ns:
+                # Counts describe individual queries and may count the same chunks.
+                translated_hidden_hint = hidden_namespace_hint(
+                    other_stats.hidden_system_ns, other_stats.hidden_by_prefix
+                )
+                other_hints = [hint for hint in other_hints if hint != translated_hidden_hint]
+            hints = list(dict.fromkeys([*hints, *other_hints]))
+            if other:
+                results = reciprocal_rank_fusion(
+                    [results, other],
+                    k=60,
+                    top_k=top_k,
+                    list_labels=["original", "translated"],
+                )
+                stats = replace(
+                    stats,
+                    bm25_candidates=stats.bm25_candidates + other_stats.bm25_candidates,
+                    dense_candidates=stats.dense_candidates + other_stats.dense_candidates,
+                    dense_suppressed_mismatch=(
+                        stats.dense_suppressed_mismatch or other_stats.dense_suppressed_mismatch
+                    ),
+                    final_total=len(results),
+                    score_scale="rrf",
+                    reranker_model=None,
+                )
+                translation_merged = True
     # Built inside the block: naming the filter that emptied the result
     # needs the store, and ``cli_components`` has closed it by the time
     # the message is printed (#2255). Gated on the format that prints it
@@ -346,7 +410,48 @@ async def _search_with_components(
         else ""
     )
 
-    return SearchPayload(results=results, stats=stats, hints=hints, empty_message=empty_message)
+    return SearchPayload(
+        results=results,
+        stats=stats,
+        hints=hints,
+        empty_message=empty_message,
+        translation_merged=translation_merged,
+    )
+
+
+async def _english_query(
+    provider: LLMProvider | None, query: str, *, timeout: float
+) -> tuple[str, str | None]:
+    from memtomem.llm.utils import strip_llm_response
+
+    if provider is None:
+        return "", "--translate en requires a configured LLM; showing original-query results."
+    try:
+        response = await asyncio.wait_for(
+            provider.generate(
+                query,
+                system=(
+                    "Translate the search query into concise English. Preserve exact technical "
+                    "names, identifiers, paths, negations and requested document type. "
+                    "Do not answer the query or add information. If the input is already English, "
+                    "return it unchanged. Return only the query."
+                ),
+                max_tokens=128,
+            ),
+            timeout=timeout,
+        )
+        translated = " ".join(strip_llm_response(response).split())
+    except TimeoutError:
+        return "", (
+            f"English query translation timed out (configured limit: {timeout:g}s); "
+            "showing original-query results. Adjust MEMTOMEM_LLM__TIMEOUT if needed."
+        )
+    except Exception:
+        # Provider failures may contain credentials, endpoints, or query text.
+        return "", "English query translation failed; showing original-query results."
+    if not translated:
+        return "", "English query translation was empty; showing original-query results."
+    return translated, None
 
 
 def render_search_results(query: str, fmt: str, payload: SearchPayload) -> None:
@@ -378,6 +483,7 @@ def render_search_results(query: str, fmt: str, payload: SearchPayload) -> None:
     if fmt == "context":
         if not results:
             return
+        score_digits = 4 if payload.translation_merged else 3
         lines = [f"## Relevant Memories (query: {query})", ""]
         for r in results:
             source = str(r.chunk.metadata.source_file)
@@ -386,7 +492,7 @@ def render_search_results(query: str, fmt: str, payload: SearchPayload) -> None:
                 if r.chunk.metadata.heading_hierarchy
                 else ""
             )
-            lines.append(f"### [{r.rank}] {heading or source} (score: {r.score:.3f})")
+            lines.append(f"### [{r.rank}] {heading or source} (score: {r.score:.{score_digits}f})")
             lines.append(f"Source: {source}")
             lines.append("")
             lines.append(r.chunk.content.strip())
@@ -403,6 +509,7 @@ def render_search_results(query: str, fmt: str, payload: SearchPayload) -> None:
             ns = r.chunk.metadata.namespace or "default"
             groups.setdefault(ns, []).append(r)
 
+        score_digits = 4 if payload.translation_merged else 2
         lines = [f"## Memory Context (query: {query})", ""]
         for ns, group in groups.items():
             lines.append(f"### [{ns}]")
@@ -423,7 +530,7 @@ def render_search_results(query: str, fmt: str, payload: SearchPayload) -> None:
                 else:
                     content = r.chunk.content[:200].strip() + "..."
 
-                lines.append(f"- **{label}** ({r.score:.2f}){tag_suffix}")
+                lines.append(f"- **{label}** ({r.score:.{score_digits}f}){tag_suffix}")
                 lines.append(f"  {content}")
                 lines.append("")
         click.echo("\n".join(lines))
@@ -468,10 +575,13 @@ def render_search_results(query: str, fmt: str, payload: SearchPayload) -> None:
             snippet = r.chunk.content[:60].replace("\n", " ")
             click.echo(f"{r.rank:<6}{r.score:<10.4f}{src:<40}{snippet}")
         dense_note = " (suppressed: embedding mismatch)" if stats.dense_suppressed_mismatch else ""
+        search_note = " across both queries" if payload.translation_merged else ""
         click.echo(
             f"\n{stats.bm25_candidates} BM25 + {stats.dense_candidates} dense{dense_note}"
-            f" → {stats.final_total} results"
+            f"{search_note} → {stats.final_total} results"
         )
         scale_note = _SCORE_SCALE_NOTES.get(stats.score_scale or "")
-        if scale_note is not None:
+        if payload.translation_merged:
+            click.echo("Score: RRF of original-query and English-query ranks")
+        elif scale_note is not None:
             click.echo(f"Score: {scale_note} ({_SCORE_MODIFIER_CAVEAT})")

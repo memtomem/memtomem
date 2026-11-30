@@ -235,9 +235,18 @@ no commit message was read in full, neither call is made and the run reviews
 session outcomes only. In `backfill` mode the checks come first and use the
 listed SHAs, before any message is read, one call per slice it walks; the record
 call passes only the commits of the review slice that were read and reviewed,
-and is not made when the walk finds no review slice. A `backfill` check reply that
-names another project root, or whose counts do not add up, stops the run before
-it writes. memtomem `0.7.2` and later have the tool, exposed
+and is not made when the walk finds no review slice.
+
+The workflow in this checkout validates both coverage replies in `incremental`,
+`full`, and `backfill` mode. Before writing, it checks that the reply names the live
+Git root and accounts for all SHAs sent. A missing or malformed reply, or a root
+mismatch, stops the run. The root must fit on one line and match the Git path
+exactly, allowing separator and letter-case differences on Windows. After recording,
+the reply must name the same root and its two counts must add up to the number of SHAs
+sent to the recording call. If the workflow cannot confirm that reply, it reports
+`coverage: unconfirmed`. Coverage may already have been written, and saved memories stand.
+
+memtomem `0.7.2` and later have the tool, exposed
 through `MEMTOMEM_EXTRA_TOOLS=mem_update_coverage`. The plugins' bundled server
 configurations set that variable, and so does every registration `mm init --mcp`
 writes; a server entry written by hand, or by an earlier `mm init`, has to add

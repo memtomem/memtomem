@@ -1643,7 +1643,6 @@ def test_harvest_workflow_pins_bounded_window_and_idempotency_contract() -> None
         "no result), do not record",
         "`coverage: not recorded, a write failed`",
         "Report the mode (`incremental`, `full`, `topic`, or `backfill`)",
-        "`recorded` and `already_recorded` from the recording call, or why nothing was recorded",
         "when the check listed no unreviewed commit and the session gave no durable learning, "
         "report `nothing new`; the recording call above still runs",
         "insufficient_input: topic focus",
@@ -1712,8 +1711,6 @@ def test_harvest_workflow_pins_bounded_window_and_idempotency_contract() -> None
         "in `backfill` mode when the walk found no review slice",
         "In `backfill` mode, pass exactly the review slice's `<read-shas>` and never the whole "
         "slice, so the record covers only commits whose full messages this run read",
-        "a result whose `project_root` is not the live Git root under the rule in "
-        "**Backfill walk** step 3 is a coverage error",
         "the positions the checks covered and the positions left unchecked",
         "that the history goes deeper than the walk reaches",
         "every `unread` SHA with its reason",
@@ -1823,15 +1820,47 @@ def test_harvest_workflow_pins_bounded_window_and_idempotency_contract() -> None
     sections = [
         "## Inspect recent commits safely",
         "## Check review coverage",
+        "## Backfill walk",
         "## Deduplicate and save durable items",
         "## Record review coverage",
         "## Report",
     ]
     positions = [body.index(section) for section in sections]
     assert positions == sorted(positions)
-    record_section = body[positions[3] : positions[4]]
+    _, check, backfill, save, record, report = positions
+    check_section = _flat(body[check:backfill])
+    assert (
+        "the first line is `project_root: <root>` for the live Git root and the whole reply "
+        "matches the check format in **Backfill walk** step 3" in check_section
+    )
+    assert "Use that step's path comparison and treat `<read-shas>` as the slice" in check_section
+    assert (
+        "If the reply fails validation or no result came back, stop before writing anything"
+        in check_section
+    )
+    assert (
+        r"the identical path, except that on Windows `/` and `\` count as one separator and "
+        "letter case is ignored" in _flat(body[backfill:save])
+    )
+    record_section = body[record:report]
     assert "record=true" in record_section
     assert "record=true" not in body.replace(record_section, "")
+    record_text = _flat(record_section)
+    for marker in (
+        "In every mode that records, accept only a three-line reply",
+        "The first line must be `project_root: <root>` with `<root>` matching the live Git root "
+        "under the path rule in **Backfill walk** step 3",
+        "The next two lines must be `recorded: <C>` and `already_recorded: <A>`",
+        "nonnegative decimal integers whose sum equals the number of SHAs sent to this recording call",
+        "If any check fails or no result came back, report `coverage: unconfirmed` "
+        "and name the live Git root",
+        "The saved items stand",
+    ):
+        assert marker in record_text, marker
+    assert (
+        "report `recorded` and `already_recorded` only from an accepted recording reply"
+        in _flat(body[report:])
+    )
     # The opening describes the modes without naming a tool, so the first tool
     # mention still follows the Antigravity bind step.
     assert "`mem_" not in body.split("## Common checks", 1)[0]
