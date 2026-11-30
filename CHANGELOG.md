@@ -21,8 +21,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   itself. It then checks `mem_status` for the tier row and the project root, and points at
   the client's own MCP list for duplicate registrations, which `mem_status` cannot see. A
   directory named `project` is indexed as `./project`. Hermes, OpenClaw, Antigravity CLI and
-  Cursor keep their setup unchanged. Plugin versions: Claude `0.5.51`, Codex `0.3.49`,
-  OpenCode `0.3.45`, Kimi `0.2.37`.
+  Cursor keep their setup unchanged. Plugin versions: Claude `0.5.52`, Codex `0.3.50`,
+  OpenCode `0.3.46`, Kimi `0.2.38`.
 
 - **`harvest` also searches Codex CLI's memory, and its report names the host memories it
   searched (#2999).** Step 3 searched only Claude Code's memory for this repository, and
@@ -50,6 +50,61 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   actions are unchanged.
 
 ### Fixed
+
+- **A search result's snippet starts at the note's body, not at its YAML frontmatter (#3092).**
+  The Search tab, the similar-chunks card and the related-chunks list cut the snippet from the
+  start of the indexed content, so a note opening with `---` / `tags: […]` / `---` showed that
+  block as its first characters. Each result from `GET /api/search` and
+  `GET /api/chunks/{id}/similar` now carries `leading_frontmatter`: `true` certifies, from the
+  file, that the content opens with the file's frontmatter, as `GET /api/chunks/{id}/frontmatter`
+  does (content alone cannot tell a frontmatter block from a file that opens `# Topic` / `---` /
+  text / `---`). For a certified block the snippet starts at the body that follows it. It stays
+  unchanged when there is no body, or when the query's only highlighted match is in the
+  frontmatter, so the result still shows why it matched. `false` is also the answer for a result
+  the id route would not answer (outside the project boundary, or held since it was retrieved)
+  and for candidates past the 50th distinct candidate source in one response.
+  Highlighting of search results and of the Sources list now matches the text rather than its
+  escaped HTML, so a query such as `amp` no longer marks the inside of `&amp;`, and a query token
+  such as `A&B` or `<tag>` is highlighted where it appears.
+
+- **An append to a Markdown file that already ends inside an open code fence says so (#3632).**
+  #3618 refuses an entry that would leave a fence open, but a file can already end inside one
+  (an entry written before that, a truncated record, a hand edit), and the Markdown index reads
+  everything appended after it as code: no chunk, heading or tags of its own in the plain case,
+  while the write reported plain success. The append is still written and nothing is repaired,
+  so the file stays writable; the result now adds one line naming the file and the line that
+  opened the fence, as the Markdown index read the file before the write (a fence marker inside
+  YAML frontmatter counts, as it does for the index). It is given by MCP `mem_add` and
+  `mem_batch_add` (in the result an idempotent replay returns too), `mm add`, the `mm shell`
+  add, `mm review approve`, the LangGraph store, and the Web UI's add and scratch promote (as
+  `warning`, and in the error detail when the promote cannot be marked). It says "may": an
+  entry's own fence markers can change which of its lines are read as Markdown, and the note
+  does not say which.
+
+- **`harvest` reads one commit per command in `incremental`, `full` and `topic` mode too
+  (#3580).** These modes read the latest ten commits as one `git log --format=%H%n%B` page and
+  found each message by its SHA line, so a body line of exactly 40 lowercase hex characters
+  posed as the start of another commit: a message was cut short, its tail was attributed to
+  another SHA, and the coverage record could mark a commit reviewed whose own message was not
+  read. They now list the latest ten SHAs (a count capped at ten, then an inventory, checked
+  for shape, repeats, length and that it starts at `HEAD`) and read each commit alone with the
+  per-position command `backfill` already uses. A read is used only when the command succeeded,
+  its result came back inline with no sign of truncation, and its first line is the SHA asked
+  for (a host that clips output without saying so cannot be detected); any other read is
+  reported as `unread <sha>: <reason>`, is evidence for nothing, and is not recorded. The
+  multi-commit page is no longer granted to the Claude skill. Plugin versions: Claude `0.5.51`,
+  Codex `0.3.49`, OpenCode `0.3.45`, Kimi `0.2.37`, Antigravity `0.2.28`, Cursor `0.1.5`.
+
+- **A chunk edit or delete refused for a line separator other than LF names the repair, not
+  "reindex and retry" (#3713).** A source holding U+2028, U+2029, U+0085, a vertical tab, a
+  form feed or U+001C–U+001E was answered with the stale-provenance advice, which cannot
+  succeed: the reindex makes every chunk of such a file read-only. The refusal now names each
+  such character in the file and the first one's line. It says to replace each with an ordinary
+  line break where it ends a line, or with the format's escape where it is part of a value (a
+  literal line break inside a JSON string, in a data file or a Markdown code block, would break
+  it). Then reindex, find the entry again, and retry. The refusal is the same for MCP
+  `mem_edit` and `mem_delete`, the Web UI's edit and delete, and the editor's source view, also
+  when the character sits before the entry.
 
 - Double-quote the `uvx --from` requirements in the Context Portal, server CLI help, and AnyIO
   guide so the commands can be copied into Windows Command Prompt (#3497).

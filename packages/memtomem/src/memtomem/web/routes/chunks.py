@@ -35,12 +35,14 @@ from memtomem.source_provenance import (
 from memtomem.tools.memory_writer import (
     EditBaseMismatchError,
     IndexedBase,
+    NonLfLineBreakError,
     OpenFenceEditError,
     SourceBase,
     SourceChangedError,
     SourceRemovedError,
     SourceReplacedError,
     WrittenSource,
+    non_lf_line_break_refusal,
     open_fence_delete_refusal,
     open_fence_edit_refusal,
     read_pre_image,
@@ -56,6 +58,7 @@ from memtomem.web.deps import (
     get_search_pipeline,
     get_storage,
 )
+from memtomem.web.frontmatter import chunk_opens_with_frontmatter, leading_frontmatter_flags
 from memtomem.web.routes._confirm import needs_confirmation_envelope
 from memtomem.web.routes._writer_wait import (
     WRITER_BUSY_NOTHING_CHANGED_DETAIL,
@@ -181,7 +184,11 @@ async def get_chunk_source(
     import asyncio
 
     from memtomem.source_provenance import source_span_hash
-    from memtomem.tools.memory_writer import chunk_source_text, source_text_hash
+    from memtomem.tools.memory_writer import (
+        chunk_source_text,
+        require_lf_line_breaks,
+        source_text_hash,
+    )
     from memtomem.web.routes.sources import resolve_readable_source
 
     # Screened like ``GET /{id}`` (ADR-0036) before anything about the source
@@ -212,6 +219,14 @@ async def get_chunk_source(
         raise HTTPException(status_code=409, detail=STALE_SOURCE_PROVENANCE_DETAIL) from exc
     except OSError as exc:
         raise HTTPException(status_code=500, detail="Cannot read file.") from exc
+    # Ahead of the span check, as the rewriters ask it: a separator before the
+    # span shifts the rows, and the stale advice it would get is a dead end (#3713).
+    try:
+        require_lf_line_breaks(text)
+    except NonLfLineBreakError as exc:
+        raise HTTPException(
+            status_code=409, detail=non_lf_line_break_refusal(exc.separators, exc.line)
+        ) from exc
     lines = text.splitlines()
     # The span must still be the one indexed; the edit re-checks this under the
     # source lock, so this only keeps a stale span's lines from being offered.
@@ -238,60 +253,11 @@ async def get_chunk_frontmatter(
 
     The detail view shows that block as metadata instead of handing it to the
     Markdown renderer, which reads ``---`` as a rule and ``key: value`` above
-    the closing ``---`` as a heading (#3030). Indexed content cannot tell a
-    frontmatter-led chunk from a file that opens ``# Topic``, ``---``, a line,
-    ``---``; the file can. Only one bit about content the caller already holds
-    is answered, so read-only sources are answered too, and every refusal past
-    screening is the same ``False`` as "no frontmatter".
+    the closing ``---`` as a heading (#3030). The answer is
+    ``memtomem.web.frontmatter``'s, which search results carry too (#3092).
     """
-    import asyncio
-
-    from memtomem.chunking.markdown import MARKDOWN_EXTENSIONS, leading_frontmatter
-    from memtomem.web.routes.sources import resolve_readable_source
-
     chunk = await _screened_chunk(storage, chunk_id, config)
-    meta = chunk.metadata
-    content = chunk.content
-    if (
-        meta.start_line != 1
-        or Path(meta.source_file).suffix not in MARKDOWN_EXTENSIONS
-        or meta.redaction_count
-        or not content.startswith("---\n")
-    ):
-        return ChunkFrontmatterOut(leading=False)
-    # The raw-text gates, unchanged: they judge visibility on the file a read
-    # reaches, which a parent directory retargeted since indexing can move.
-    try:
-        path = await resolve_readable_source(storage, str(meta.source_file))
-    except (HTTPException, OSError):
-        # ``OSError``: the resolver's own filesystem checks, e.g. a source
-        # removed between its ``exists()`` and ``stat()``.
-        return ChunkFrontmatterOut(leading=False)
-
-    def _read() -> str:
-        # As the indexer reads (``IndexEngine`` file read), so the span below is
-        # the one the chunker saw.
-        try:
-            return path.read_text(encoding="utf-8")
-        except UnicodeDecodeError:
-            return path.read_text(encoding="utf-8", errors="replace")
-
-    try:
-        text = await asyncio.to_thread(_read)
-    except OSError:
-        return ChunkFrontmatterOut(leading=False)
-    span = leading_frontmatter(text)
-    if span is None:
-        return ChunkFrontmatterOut(leading=False)
-    block = span.rstrip("\n")
-    # Indexing can strip the closing line's padding when it trims the
-    # frontmatter chunk, including before merging it with the body.
-    return ChunkFrontmatterOut(
-        leading=any(
-            content == candidate or content.startswith(candidate + "\n")
-            for candidate in (block, block.rstrip(" \t"))
-        )
-    )
+    return ChunkFrontmatterOut(leading=await chunk_opens_with_frontmatter(storage, chunk))
 
 
 @router.patch("/{chunk_id}", response_model=ChunkOut | ChunkEditNeedsConfirmation)
@@ -549,6 +515,12 @@ async def edit_chunk(
             # Raised inside the rewrite before a byte was written (#3633): the
             # edit would open a code fence over the entries after it.
             raise HTTPException(status_code=409, detail=open_fence_edit_refusal(exc.run)) from exc
+        except NonLfLineBreakError as exc:
+            # Ahead of its base class: raised inside the rewrite before a byte
+            # was written, and a reindex alone cannot clear it (#3713).
+            raise HTTPException(
+                status_code=409, detail=non_lf_line_break_refusal(exc.separators, exc.line)
+            ) from exc
         except StaleSourceProvenanceError as exc:
             # Normally a pure refusal. Invalidate conservatively: if this type
             # came from a later stage, the helper still ran its normal rollback.
@@ -1036,6 +1008,14 @@ async def delete_chunk(
                     raise HTTPException(
                         status_code=409, detail=open_fence_delete_refusal(exc.run)
                     ) from exc
+                except NonLfLineBreakError as exc:
+                    # Ahead of its base class below; a reindex alone cannot
+                    # clear it (#3713).
+                    mutation_attempted = False
+                    raise HTTPException(
+                        status_code=409,
+                        detail=non_lf_line_break_refusal(exc.separators, exc.line),
+                    ) from exc
                 except StaleSourceProvenanceError as exc:
                     mutation_attempted = False
                     raise HTTPException(
@@ -1240,15 +1220,20 @@ async def similar_chunks(
         project_context_root=chunk.metadata.project_root,
     )
 
+    # Ranks stay the dense positions, the chunk itself included.
+    neighbours = [(i + 1, r) for i, r in enumerate(raw) if r.chunk.id != chunk_id][:top_k]
+    flags = await leading_frontmatter_flags(
+        storage, [r.chunk for _, r in neighbours], project_context_root=_boundary(config)
+    )
     results = [
         SearchResultOut(
             chunk=chunk_to_out(r.chunk),
             score=r.score,
-            rank=i + 1,
+            rank=rank,
             source="dense",
+            leading_frontmatter=flag,
         )
-        for i, r in enumerate(raw)
-        if r.chunk.id != chunk_id
-    ][:top_k]
+        for (rank, r), flag in zip(neighbours, flags, strict=True)
+    ]
 
     return SimilarChunksResponse(results=results, total=len(results))

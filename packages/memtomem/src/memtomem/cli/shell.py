@@ -316,8 +316,8 @@ async def _cmd_add(comp, args: list[str]) -> None:
         comp.search_pipeline.invalidate_cache()
 
     click.secho(f"Added to {target.name} ({stats.indexed_chunks} chunks indexed)", fg="green")
-    # Excluded, or replaced by a link, while the entry was appended.
-    warning = append_warning(stats, judged)
+    # Excluded or relinked while the entry was appended, or already open-fenced (#3632).
+    warning = append_warning(stats, judged, appended)
     if warning is not None:
         click.secho(warning, fg="yellow")
 
