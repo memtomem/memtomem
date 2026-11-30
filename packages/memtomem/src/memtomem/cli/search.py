@@ -3,7 +3,6 @@
 from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
-from functools import partial
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -323,9 +322,9 @@ async def _search_with_components(
     from memtomem.cli._empty_results import explain_empty_result
 
     project_context_root = _resolve_project_context_root_from_cwd(comp)
-    search_query = partial(
-        run_search,
+    results, stats, hints = await run_search(
         comp.search_pipeline,
+        query=query,
         top_k=top_k,
         source_filter=source_filter,
         tag_filter=tag_filter,
@@ -337,7 +336,6 @@ async def _search_with_components(
         rerank=rerank,
         origin="cli",
     )
-    results, stats, hints = await search_query(query=query)
     translation_merged = False
     if translate_to == "en" and query.strip():
         from memtomem.search.fusion import reciprocal_rank_fusion
@@ -347,7 +345,21 @@ async def _search_with_components(
             hints = [*hints, warning]
         if translated and translated.casefold() != " ".join(query.split()).casefold():
             # Query history and access counts describe the original search, before CLI fusion.
-            other, other_stats, other_hints = await search_query(query=translated, record=False)
+            other, other_stats, other_hints = await run_search(
+                comp.search_pipeline,
+                query=translated,
+                top_k=top_k,
+                source_filter=source_filter,
+                tag_filter=tag_filter,
+                namespace=namespace,
+                current_namespace=None,
+                as_of=as_of,
+                scope=scope,
+                project_context_root=project_context_root,
+                rerank=rerank,
+                origin="cli",
+                record=False,
+            )
             if stats.hidden_system_ns and other_stats.hidden_system_ns:
                 # Counts describe individual queries and may count the same chunks.
                 translated_hidden_hint = hidden_namespace_hint(
