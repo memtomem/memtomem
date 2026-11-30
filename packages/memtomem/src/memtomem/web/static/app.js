@@ -3647,7 +3647,7 @@ function _buildResultItem(r) {
     </div>
     <div class="result-item-meta">${escapeHtml(dir)} \u00b7 #${r.rank} \u00b7 ${escapeHtml(age)}</div>
     <div class="result-score-bar"><div class="result-score-fill" style="width:${scorePct}%;background:${barColor}"></div></div>
-    <div class="result-snippet">${highlightText(truncate(r.chunk.content, 200), STATE.lastQuery)}</div>
+    <div class="result-snippet">${highlightText(_resultSnippet(r, 200, STATE.lastQuery), STATE.lastQuery)}</div>
   `;
 
   // Filename click → open source preview modal
@@ -4108,6 +4108,28 @@ function _leadingFrontmatter(text) {
   if (span.endsWith('\n')) return span;
   const rest = /^[ \t]*(?:\n|$)/.exec(text.slice(span.length));
   return rest ? text.slice(0, span.length + rest[0].length) : null;
+}
+
+// A result's snippet text: ``content`` cut at ``n``, started at the note's body
+// when the server certifies that it opens with its file's frontmatter
+// (``leading_frontmatter`` on each search result, #3092). Content alone cannot
+// say so. When the query's only visible highlight is in the frontmatter, the
+// snippet stays as it was, so the result keeps a visible reason for being there.
+function _resultSnippet(r, n, query) {
+  const content = r.chunk.content || '';
+  const whole = truncate(content, n);
+  if (!r.leading_frontmatter) return whole;
+  const span = _leadingFrontmatter(content);
+  if (span === null) return whole;
+  const body = content.slice(span.length).replace(/^(?:[ \t]*\n)+/, '');
+  if (!body.trim()) return whole;
+  const snippet = truncate(body, n);
+  // ``highlightText`` escapes before marking, so a ``<mark>`` is always its own.
+  if (query && !highlightText(snippet, query).includes('<mark>')
+      && highlightText(whole, query).includes('<mark>')) {
+    return whole;
+  }
+  return snippet;
 }
 
 function _isMarkdownSource(path) {
@@ -8226,7 +8248,7 @@ async function findSimilar() {
           <span class="score-badge">${r.score.toFixed(3)}</span>
           <span class="file-path" style="font-size:0.72rem">${escapeHtml(truncate(r.chunk.source_file, 55))}</span>
         </div>
-        <div class="similar-card-content">${escapeHtml(truncate(r.chunk.content, 180))}</div>
+        <div class="similar-card-content">${escapeHtml(_resultSnippet(r, 180, null))}</div>
       `;
       card.addEventListener('click', () => {
         showDetail(r);

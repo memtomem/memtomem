@@ -9,7 +9,8 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 
 from memtomem.models import InvalidFilterSyntaxError, NamespaceFilter, ScopeFilter
 from memtomem.services.search_service import validate_scope_vocabulary
-from memtomem.web.deps import get_project_context_root, get_search_pipeline
+from memtomem.web.deps import get_project_context_root, get_search_pipeline, get_storage
+from memtomem.web.frontmatter import leading_frontmatter_flags
 from memtomem.web.middleware.csrf import request_carries_csrf_token
 from memtomem.web.schemas.core import RetrievalStatsOut, to_result_out
 from memtomem.web.schemas.search import SearchResponse
@@ -53,6 +54,7 @@ async def search(
         ),
     ),
     pipeline=Depends(get_search_pipeline),
+    storage=Depends(get_storage),
     project_context_root=Depends(get_project_context_root),
 ) -> SearchResponse:
     # #750: ``q`` is optional so a tag/source-only search (no keyword)
@@ -140,6 +142,11 @@ async def search(
         # one and search again instead of going on unrecorded.
         response.headers["X-Memtomem-CSRF-Stale"] = "1"
     out = [to_result_out(r) for r in results]
+    flags = await leading_frontmatter_flags(
+        storage, [r.chunk for r in results], project_context_root=project_context_root
+    )
+    for item, flag in zip(out, flags, strict=True):
+        item.leading_frontmatter = flag
     return SearchResponse(
         results=out,
         total=len(out),

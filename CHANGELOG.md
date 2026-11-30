@@ -34,6 +34,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **A search result's snippet starts at the note's body, not at its YAML frontmatter (#3092).**
+  The Search tab, the similar-chunks card and the related-chunks list cut the snippet from the
+  start of the indexed content, so a note opening with `---` / `tags: […]` / `---` showed that
+  block as its first characters. Each result from `GET /api/search` and
+  `GET /api/chunks/{id}/similar` now carries `leading_frontmatter`: `true` certifies, from the
+  file, that the content opens with the file's frontmatter, as `GET /api/chunks/{id}/frontmatter`
+  does (content alone cannot tell a frontmatter block from a file that opens `# Topic` / `---` /
+  text / `---`). For a certified block the snippet starts at the body that follows it. It stays
+  unchanged when there is no body, or when the query's only highlighted match is in the
+  frontmatter, so the result still shows why it matched. `false` is also the answer for a result
+  the id route would not answer (outside the project boundary, or held since it was retrieved)
+  and for candidates past the 50th source read in one response.
+
 - Double-quote the `uvx --from` requirements in the Context Portal, server CLI help, and AnyIO
   guide so the commands can be copied into Windows Command Prompt (#3497).
 
