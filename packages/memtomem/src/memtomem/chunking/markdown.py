@@ -161,9 +161,19 @@ def unclosed_fence(text: str) -> str | None:
     info string. ``text`` is taken as the chunker reads it: a caller holding
     text before wikilink resolution or newline translation resolves it first.
     """
+    opener = unclosed_fence_opener(text)
+    return None if opener is None else opener[0]
+
+
+def unclosed_fence_opener(text: str) -> tuple[str, int] | None:
+    """The run and 1-indexed opener line of the fence ``text`` ends inside, or ``None``.
+
+    :func:`unclosed_fence`'s reading, with the line that opened the fence, so a
+    writer can point at it (#3632). The line is counted in ``text`` as given.
+    """
     spans = _fence_spans(split_source_lines(text))
     if spans and not spans[-1].closed:
-        return spans[-1].run
+        return spans[-1].run, spans[-1].start + 1
     return None
 
 
