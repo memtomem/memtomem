@@ -245,7 +245,7 @@ async def test_a_tail_whose_line_breaks_changed_after_indexing_is_refused(
 
     assert not ok, raw
     # Its own refusal, not the stale advice a reindex cannot satisfy (#3713).
-    assert refusal == non_lf_line_break_refusal(["U+2028"], 11)
+    assert refusal == non_lf_line_break_refusal(["U+2028"], 11, markdown=True)
     assert source.read_bytes() == before
 
 

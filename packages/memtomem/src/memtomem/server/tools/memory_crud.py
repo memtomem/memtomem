@@ -725,7 +725,10 @@ async def _mutate_file_and_reindex(
             return None, f"Error: {refusal(exc.run)}"
         if isinstance(exc, NonLfLineBreakError) and not mutation_completed:
             # Ahead of its base class: a reindex alone cannot clear it (#3713).
-            return None, f"Error: {non_lf_line_break_refusal(exc.separators, exc.line)}"
+            return (
+                None,
+                f"Error: {non_lf_line_break_refusal(exc.separators, exc.line, markdown=exc.markdown)}",
+            )
         if isinstance(exc, StaleSourceProvenanceError) and not mutation_completed:
             # No byte was written. In particular, do not reindex here: doing
             # so could erase the stale row and bless an unrelated replacement.
