@@ -318,6 +318,128 @@ def test_claude_setup_skill_carries_the_registration_check(workflow: str) -> Non
     assert sidecar.is_file(), "Claude-only appendix moved; update the renderer sidecar path"
 
 
+def _fenced_lines(text: str) -> list[str]:
+    """Stripped lines inside ``` fences, list-item indentation removed."""
+    fenced: list[str] = []
+    inside = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            inside = not inside
+            continue
+        if inside:
+            fenced.append(stripped)
+    return fenced
+
+
+def test_setup_project_initializes_the_tier_only_through_mm_mem_init() -> None:
+    """`setup project` runs the pinned `mm mem init` after asking and never hand-edits (#3788).
+
+    Without a command to run, an agent asked to set up project memory created the tier
+    directory and appended to ``~/.memtomem/config.json`` itself, skipping the ``.gitignore``
+    guard that ``mm mem init`` writes first. Every project-render surface must carry the
+    command as one fenced line pinned to this release, the rule against doing the work by
+    hand, the consent gate, and the no-path rule (the root is never substituted into a shell
+    command). The user renders, whose hosts have no project, must not gain any of it.
+    """
+    contract = _contract()
+    version = contract["core"]["version"]
+    setup = next(row for row in contract["workflows"] if row["id"] == "setup")
+    pinned = (
+        f"uvx --python 3.12 --from 'memtomem[onnx]=={version}' mm mem init --scope project_local"
+    )
+    rendered = _renderer().expected_files()  # type: ignore[attr-defined]
+    opencode = _opencode_commands(rendered[_ROOT / "packages/opencode-memtomem/src/generated.ts"])
+    project_surfaces = {
+        "claude": rendered[_ROOT / "packages/memtomem-claude-plugin/skills/setup/SKILL.md"],
+        "codex": rendered[_ROOT / "plugins/memtomem/skills/memtomem-setup/SKILL.md"],
+        "kimi": rendered[_ROOT / "packages/memtomem-kimi-skills/skills/memtomem-setup/SKILL.md"],
+        "opencode": opencode["memtomem-setup"]["template"],
+    }
+    for label, text in project_surfaces.items():
+        # The section runs to the next heading (Claude appends its registration check).
+        head = text.index("## Project memory tier")
+        tail = text.find("\n## ", head + 1)
+        section = text[head:] if tail == -1 else text[head:tail]
+        # The section's only executed form is the pinned command, alone in its block: no
+        # `cd`, no substituted root, no second command beside it.
+        assert _fenced_lines(section) == [pinned], label
+        flat_section = " ".join(section.split())
+        for phrase in (
+            "Only `mm mem init` creates and registers this tier.",
+            "Never create `.memtomem/` or anything in it, never edit `.gitignore` or "
+            "`~/.memtomem/config.json`, and never register the tier through an MCP tool call",
+            "not when a step below fails, is refused, or goes unanswered",
+            # The root is the rule `mm mem init` applies, not Git's answer (#3788 review:
+            # `GIT_DIR`/`GIT_WORK_TREE` made Git name a directory the CLI does not use).
+            "the command runs only in a directory that itself holds `.git`",
+            "Run `pwd -P` and `test -e .git`: the directory `pwd -P` printed is `<root>` when "
+            "`test -e .git` exits 0.",
+            "Git is not asked",
+            "When `test -e .git` exits non-zero, do not change directory: stop",
+            "appends memtomem's block to `<root>/.gitignore`",
+            "~/.memtomem/config.json`, which every project on this machine shares",
+            "After the yes, run `pwd -P` once more in the shell that will run the command; if it "
+            "no longer prints `<root>`, stop and give the command.",
+            "Then ask whether to run it, and wait for the reply.",
+            "Run it only on a yes to that question; the request that started this workflow is "
+            "not that answer.",
+            "In a non-interactive context (a subagent or scripted run with nobody to ask), or "
+            "when the user declines or does not answer, do not run it: stop and give the command.",
+            "Do not retry it and do not work around it.",
+            "`Already initialized: … Nothing to do.`",
+            "Look for a `Project sources` row that, with a leading `~` expanded, is "
+            "`<root>/.memtomem/memories.local`",
+            "The tier is ready for this session when that row is there and `Project root:`",
+            "with a leading `~` expanded and without a trailing ` (bound)`, is `<root>`.",
+            "the row is there but `Project root:` names another directory (give both paths)",
+            "`/mcp` in Claude Code or `codex mcp list` in Codex CLI",
+        ):
+            assert phrase in flat_section, (label, phrase)
+        # Disclosure, then the question, then the command, then the status check: an agent
+        # that runs first and explains afterwards has not asked.
+        post_status = re.search(r"Then call `(memtomem_)?mem_status`", flat_section)
+        assert post_status is not None, label
+        assert "git rev-parse" not in flat_section, label
+        positions = [
+            flat_section.index("Tell the user what the command may change"),
+            flat_section.index("Then ask whether to run it"),
+            flat_section.index(pinned),
+            post_status.start(),
+        ]
+        assert positions == sorted(positions), (label, positions)
+        flat = " ".join(text.split())
+        for phrase in (
+            "instead of steps 1–6",
+            "give it as `./project` or as an absolute path",
+        ):
+            assert phrase in flat, (label, phrase)
+        # Routing comes before the status-first directory flow, so `project` reaches no
+        # memtomem call before the user agrees.
+        # (OpenCode spells the tool `memtomem_mem_status`, so the step is matched by its text.)
+        first_status = re.search(r"1\. Call `(memtomem_)?mem_status`", flat)
+        assert first_status is not None, label
+        assert flat.index("instead of steps 1–6") < first_status.start(), label
+
+    user_surfaces = {
+        "hermes": _HERMES_SKILLS,
+        "openclaw": _OPENCLAW_SKILLS,
+        "antigravity": _ANTIGRAVITY_SKILLS,
+        "cursor": _CURSOR_SKILLS,
+    }
+    for label, root in user_surfaces.items():
+        text = (root / "memtomem-setup" / "SKILL.md").read_text(encoding="utf-8")
+        flat = " ".join(text.split())
+        assert "mm mem init" not in flat, label
+        assert "Project memory tier" not in flat, label
+        assert "`project`" not in flat, label
+        frontmatter = _frontmatter(text)
+        assert isinstance(frontmatter, dict)
+        assert frontmatter["description"] == setup["user_scope_description"], label
+        assert setup["user_scope_input_kind"] == "memory source path"
+        assert "If the request does not clearly specify the memory source path, ask" in flat, label
+
+
 def test_generated_plugin_assets_are_in_sync() -> None:
     completed = subprocess.run(
         [sys.executable, str(_RENDERER), "--check"],
@@ -468,8 +590,29 @@ def test_every_input_taking_surface_carries_the_non_interactive_fallback() -> No
         "harvest",
     }
 
+    # Hermes and OpenClaw ship the user render; Antigravity and Cursor ship it for a workflow
+    # without a bound render. Those surfaces read `user_scope_input_kind` when it is set.
+    user_render_roots = (
+        "packages/memtomem-hermes-plugin/",
+        "packages/memtomem-openclaw-bundle/",
+    )
+    bound_or_user_roots = (
+        "packages/memtomem-antigravity-plugin/",
+        "packages/memtomem-cursor-plugin/",
+    )
+
+    def _effective_input_kind(label: str, workflow: dict) -> str:
+        # The label is `str(Path)`, which uses `\` on Windows.
+        posix = Path(label).as_posix()
+        user_render = posix.startswith(user_render_roots) or (
+            posix.startswith(bound_or_user_roots) and "bound" not in workflow.get("scopes", [])
+        )
+        if user_render:
+            return workflow.get("user_scope_input_kind", workflow["input_kind"])
+        return workflow["input_kind"]
+
     for label, workflow, content in surfaces:
-        input_kind = workflow["input_kind"]
+        input_kind = _effective_input_kind(label, workflow)
         flat = " ".join(content.split())
         if workflow.get("input_optional"):
             # A workflow with a defined no-input mode must run it: asking or refusing
@@ -2479,6 +2622,9 @@ async def test_harvest_codex_lookup_selects_codex_memory_through_real_retrieval(
 # an exact command, which Claude matches as written with nothing appended (#3579).
 _GIT_INSPECT_GRANTS = ["Bash(git rev-parse:*)", "Bash(git status:*)"]
 _CLAUDE_BASH_GRANTS: dict[str, list[str]] = {
+    # Two exact read-only commands. `mm mem init` stays behind Claude's own permission
+    # prompt, so the user is asked by the host as well as by the workflow (#3788).
+    "setup": ["Bash(pwd -P)", "Bash(test -e .git)"],
     "handoff": _GIT_INSPECT_GRANTS,
     "brief": _GIT_INSPECT_GRANTS,
     "harvest": [

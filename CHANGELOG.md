@@ -7,6 +7,23 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Changed
 
+- **`setup project` initializes the repository's `project_local` tier through `mm mem init`
+  (#3788).** The plugins do not put `mm` on PATH, and the workflows named `mm mem init` only
+  after stopping on a missing tier (`handoff`, `harvest`), so an agent asked to "set up
+  project memory" created `.memtomem/memories.local/` and edited `~/.memtomem/config.json` by
+  hand, skipping the `.gitignore` guard that `mm mem init` writes. `/memtomem:setup project`
+  (Codex and Kimi `memtomem-setup project`, OpenCode `/memtomem-setup project`) now says what
+  the command changes, asks, and after a yes runs
+  `uvx --python 3.12 --from 'memtomem[onnx]==<version>' mm mem init --scope project_local`
+  from the working directory, only when that directory holds `.git` (the same rule
+  `mm mem init` uses to pick its root); elsewhere, without a yes, or when the command cannot
+  run, it stops and gives the command. It never creates the tier, edits `.gitignore` or the config
+  itself. It then checks `mem_status` for the tier row and the project root, and points at
+  the client's own MCP list for duplicate registrations, which `mem_status` cannot see. A
+  directory named `project` is indexed as `./project`. Hermes, OpenClaw, Antigravity CLI and
+  Cursor keep their setup unchanged. Plugin versions: Claude `0.5.51`, Codex `0.3.49`,
+  OpenCode `0.3.45`, Kimi `0.2.37`.
+
 - **`harvest` also searches Codex CLI's memory, and its report names the host memories it
   searched (#2999).** Step 3 searched only Claude Code's memory for this repository, and
   nothing said that Codex was left out. It now also searches indexed user-scope sources under
