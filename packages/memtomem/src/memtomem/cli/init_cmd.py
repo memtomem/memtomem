@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -138,6 +139,16 @@ def _detect_source_install() -> Path | None:
     return None
 
 
+# Flags for :func:`_load_pyproject`'s open. Windows has neither of the first two
+# (and no FIFOs) and opens in text mode unless ``O_BINARY`` is given.
+_PYPROJECT_OPEN_FLAGS = (
+    os.O_RDONLY
+    | getattr(os, "O_NONBLOCK", 0)
+    | getattr(os, "O_NOCTTY", 0)
+    | getattr(os, "O_BINARY", 0)
+)
+
+
 def _load_pyproject(pyproject: Path) -> dict | None:
     """Parse *pyproject*, or ``None`` when it is missing, not a regular file
     (opening a FIFO would block), unreadable (including a ``PermissionError``
@@ -145,15 +156,26 @@ def _load_pyproject(pyproject: Path) -> dict | None:
     and ``Path.is_file()`` raise on Python 3.13), not valid UTF-8
     (``tomllib`` raises ``UnicodeDecodeError`` for that, not
     ``TOMLDecodeError``) or not valid TOML. Callers pass the path without an
-    ``exists()`` check of their own. A file swapped for a FIFO between the
-    check and the open still blocks."""
+    ``exists()`` check of their own.
+
+    ``is_file()`` keeps anything else from being opened at all; the open does
+    not block and the descriptor is checked again, so a file swapped for a
+    FIFO after that check is refused rather than waited on (#3526)."""
     try:
         if not pyproject.is_file():
             return None
-        with pyproject.open("rb") as fh:
+        fd = os.open(pyproject, _PYPROJECT_OPEN_FLAGS)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        with open(fd, "rb", closefd=False) as fh:
             return tomllib.load(fh)
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
         return None
+    finally:
+        os.close(fd)
 
 
 def _uv_table(data: dict) -> dict:
@@ -205,6 +227,9 @@ def _is_memtomem_workspace(root: Path) -> bool:
 # string). Group 1 captures the bare name before any extras / specifiers /
 # markers. Used by :func:`_list_has_memtomem`.
 _PEP508_NAME_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)")
+# The name, then the bracketed extras if any (group 2). Used by
+# :func:`_workspace_requests_extras`.
+_PEP508_EXTRAS_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[([^\]]*)\])?")
 
 
 def _canonical_pkg_name(name: str) -> str:
@@ -229,6 +254,53 @@ def _list_has_memtomem(deps: object) -> bool:
         if match and _canonical_pkg_name(match.group(1)) == "memtomem":
             return True
     return False
+
+
+def _workspace_requests_extras(root: Path, extras: list[str]) -> bool | None:
+    """Whether ``uv sync --dev`` at *root* certainly installs memtomem with every
+    one of *extras*; ``None`` when ``root/pyproject.toml`` cannot be read.
+
+    Reads the three lists :func:`_is_memtomem_workspace` accepts — ``[project]
+    dependencies``, the ``dev`` group and ``[tool.uv] dev-dependencies`` — and
+    takes the union of the extras their memtomem entries request; ``all``
+    covers every extra. Only certain evidence counts: an entry with an
+    environment marker, a group the ``dev`` group includes and a default group
+    are left out, because whether the sync selects them depends on the platform
+    and on uv's settings. ``False`` therefore means "not shown", which the
+    recovery words as a condition, not as a missing extra (#3526)."""
+    data = _load_pyproject(root / "pyproject.toml")
+    if data is None:
+        return None
+    project = data.get("project")
+    groups = data.get("dependency-groups")
+    lists = (
+        project.get("dependencies") if isinstance(project, dict) else None,
+        groups.get("dev") if isinstance(groups, dict) else None,
+        _uv_table(data).get("dev-dependencies"),
+    )
+    requested: set[str] = set()
+    for deps in lists:
+        if not isinstance(deps, list):
+            continue
+        for entry in deps:
+            if not isinstance(entry, str) or ";" in entry:
+                continue
+            match = _PEP508_EXTRAS_RE.match(entry.strip())
+            if not match or _canonical_pkg_name(match.group(1)) != "memtomem":
+                continue
+            for extra in (match.group(2) or "").split(","):
+                if extra.strip():
+                    requested.add(_canonical_pkg_name(extra.strip()))
+    if "all" in requested:
+        return True
+    return all(_canonical_pkg_name(extra) in requested for extra in extras)
+
+
+def _workspace_extras_condition(root: Path) -> str:
+    """The requirement a source checkout's ``uv sync --dev`` must select, for
+    :func:`_extra_install_hint` and the missing-``.venv`` line."""
+    pyproject = scrub_text(str(root / "pyproject.toml"))
+    return f"a memtomem requirement in {pyproject} that uv sync --dev installs on this platform"
 
 
 def _pyproject_depends_on_memtomem(pyproject: Path) -> bool:
@@ -2025,14 +2097,18 @@ def _extra_install_hint(extras: list[str], state: dict | None = None) -> str:
     memtomem: the source root ``memtomem-workspace`` defines none, and in a
     project it names the project's own extra (#3500).
 
-    - source checkout → ``run uv sync --dev in <root>``. The root's ``dev``
-      group holds ``memtomem[all]``, and ``--dev`` names it: with uv 0.12.13 and
+    - source checkout → ``run uv sync --dev in <root>``. memtomem's own root's
+      ``dev`` group holds ``memtomem[all]``, and ``--dev`` names it: with uv 0.12.13 and
       ``UV_NO_DEV=1`` set, a dry run of ``uv sync`` reported it would uninstall
       memtomem itself, and adding ``--dev`` restored the plan seen with the
       variable unset (#3507). The root is named because the checkout is detected from up
       to four levels below it, and a bare ``uv sync`` in ``packages/memtomem``
       syncs only that member (a dry run would have removed fastembed and
-      kiwipiepy).
+      kiwipiepy). A checkout is also detected when the root lists a memtomem
+      requirement without those extras, and that sync installs only what it
+      requests; unless :func:`_workspace_requests_extras` finds them requested,
+      the hint first asks for a requirement the sync installs to request them
+      (#3526).
     - project install → add the extras to the memtomem requirement in the
       project's ``pyproject.toml``, then the project's usual sync from its root
       (see ``_PROJECT_SYNC``). ``uv add`` would write a second entry when
@@ -2064,7 +2140,14 @@ def _extra_install_hint(extras: list[str], state: dict | None = None) -> str:
         # Prose, not a command, so the path is shown through `scrub_text` (#3512).
         shown = scrub_text(str(root))
         if target == "workspace":
-            return f"run uv sync --dev in {shown}"
+            sync = f"run uv sync --dev in {shown}"
+            if _workspace_requests_extras(root, extras) is False:
+                names = ", ".join(f'"{name}"' for name in extras)
+                return (
+                    f"make sure {_workspace_extras_condition(root)} requests {names} "
+                    f'("all" covers them), then {sync}'
+                )
+            return sync
         names = ", ".join(f'"{name}"' for name in extras)
         pyproject = scrub_text(str(root / "pyproject.toml"))
         return (
@@ -2652,7 +2735,9 @@ def _emit_missing_extras_warning(missing: list[str], state: dict) -> None:
     adds no output noise. When non-empty, names the missing extras, lists
     which ``Next steps`` commands will fail without them, and prints a single
     recovery. The hint is branched by install type: a source checkout gets
-    ``run uv sync --dev in <root>``, a project the requirement to edit; tool
+    ``run uv sync --dev in <root>``, preceded by the requirement the sync must
+    select when the root does not show the extras requested, a project the
+    requirement to edit; tool
     installs get ``uv tool install --reinstall "memtomem[all]"``
     and ``uvx`` runs a ``uvx`` re-invocation from ``memtomem[all]``, both
     whichever extras are missing (see :func:`_extra_install_hint`). On a
@@ -3123,6 +3208,17 @@ def _write_config_and_summary(
         click.echo()
         if source_install:
             sync_line = f"Workspace .venv not found — {_extra_install_hint([], state)} first."
+            # memtomem's own root requests `memtomem[all]`; a root that does not show
+            # the extras requested gets them named before the sync (#3526).
+            root = profile.cwd_install_dir
+            needed = _required_extras_of_written_config(state, config_path)
+            if needed and root is not None and _workspace_requests_extras(root, needed) is False:
+                names = ", ".join(f'"{name}"' for name in needed)
+                click.secho(
+                    f"  This config needs memtomem extras: {names}. Before syncing, make sure "
+                    f'{_workspace_extras_condition(root)} requests them ("all" covers them).',
+                    fg="yellow",
+                )
         else:
             shown = scrub_text(str(profile.cwd_install_dir))
             sync_line = f"Project .venv not found — {_PROJECT_SYNC} in {shown} first."
