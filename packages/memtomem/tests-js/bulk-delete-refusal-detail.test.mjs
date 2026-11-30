@@ -110,7 +110,8 @@ describe('bulk delete — refusal detail (#3794)', () => {
       { msg: `Delete failed: ${blocked}`, sev: 'error' },
       { msg: t('toast.delete_failed', { error: reasons[1] }), sev: 'error' },
       { msg: t('toast.delete_failed', { error: reasons[2] }), sev: 'error' },
-      { msg: t('toast.bulk_delete_more_reasons', { count: 2 }), sev: 'error' },
+      // A count, not a refusal: polite (``info``), not another assertive alert.
+      { msg: t('toast.bulk_delete_more_reasons', { count: 2 }), sev: 'info' },
     ]);
     expect(t('toast.bulk_delete_more_reasons', { count: 2 })).toBe('2 more reasons not shown');
   });

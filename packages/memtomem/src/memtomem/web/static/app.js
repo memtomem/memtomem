@@ -4602,7 +4602,8 @@ qs('bulk-delete-btn').addEventListener('click', async () => {
   showToast(msg, failed ? 'error' : 'success');
   for (const warning of warnings) showToast(warning, 'warning');
   // Some refusals name the file, so a selection across files can give one
-  // reason per file: the first few are shown, the rest only counted.
+  // reason per file: the first few are shown, the rest only counted. The count
+  // is ``info`` so it is announced politely, not as one more alert.
   const reasons = [...refusals];
   for (const reason of reasons.slice(0, BULK_DELETE_REASON_LIMIT)) {
     showToast(t('toast.delete_failed', { error: reason }), 'error');
@@ -4610,7 +4611,7 @@ qs('bulk-delete-btn').addEventListener('click', async () => {
   if (reasons.length > BULK_DELETE_REASON_LIMIT) {
     showToast(
       t('toast.bulk_delete_more_reasons', { count: reasons.length - BULK_DELETE_REASON_LIMIT }),
-      'error',
+      'info',
     );
   }
   STATE.selectedIds.clear();
