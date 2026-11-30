@@ -444,8 +444,9 @@ async def resolve_readable_source(storage, path: str) -> Path:
     # masking manifest, and a second copy of that decision would drift from it.
     # Not read as stored: like the hold check, this judges the file the read
     # reaches, since its bytes are what is served.
-    chunks = await storage.list_chunks_by_source(request_path, limit=None)
-    if any(c.metadata.redaction_count for c in chunks):
+    # An existence query, not a listing: search probes this gate once per result
+    # source, and a listing hydrated every chunk of each one.
+    if await storage.source_has_redacted_chunks(request_path):
         raise HTTPException(status_code=409, detail="masked_projection_read_only")
 
     if request_path.stat().st_size > MAX_SOURCE_READ_BYTES:

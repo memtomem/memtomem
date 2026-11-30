@@ -758,8 +758,8 @@ class MemtomemStore:
         }
         from memtomem.tools.memory_mutation import append_warning
 
-        # Excluded, or replaced by a link, while the entry was appended.
-        warning = append_warning(stats, judged)
+        # Excluded or relinked while the entry was appended, or already open-fenced (#3632).
+        warning = append_warning(stats, judged, appended)
         if warning is not None:
             result["warning"] = warning
         return result

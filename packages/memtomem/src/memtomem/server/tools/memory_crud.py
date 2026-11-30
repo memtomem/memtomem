@@ -1263,7 +1263,10 @@ async def _mem_add_core(
         # attempt leaves no trace — not on disk, and not in the ledger.
         from memtomem.indexing.append_attribution import append_region
         from memtomem.indexing.engine import PrivacyRejection
-        from memtomem.tools.memory_mutation import appended_valve_text
+        from memtomem.tools.memory_mutation import (
+            appended_valve_text,
+            preexisting_open_fence_notice,
+        )
 
         for _attempt in range(NS_RETARGET_ATTEMPTS):
             # Re-asked each attempt, not only before the loop: a retarget moves
@@ -1442,6 +1445,11 @@ async def _mem_add_core(
                         result += "\n- " + relinked_after_write_notice(
                             "entry", fold_path_form(str(judged.source_path))
                         )
+                    # Indexed, but after a fence the file already left open (#3632).
+                    elif not stats.excluded_files and (
+                        fence_note := preexisting_open_fence_notice(judged, appended)
+                    ):
+                        result += f"\n- {fence_note}"
                     # Fill in the won claim with the base result, under the lock. Only
                     # the deterministic base message is stored — the advisory tails
                     # below are non-deterministic and original-only. A complete failure
@@ -2627,7 +2635,10 @@ async def mem_batch_add(
         # is only authoritative once resolved inside the lock.
         from memtomem.indexing.append_attribution import append_region
         from memtomem.indexing.engine import PrivacyRejection
-        from memtomem.tools.memory_mutation import appended_valve_text
+        from memtomem.tools.memory_mutation import (
+            appended_valve_text,
+            preexisting_open_fence_notice,
+        )
 
         for _attempt in range(NS_RETARGET_ATTEMPTS):
             # Before the sidecar acquire: ``memory_lock_path`` RESOLVES the target, so a day file that is a symlink into a protected root gets its ``.lock`` created inside that root — a write into the directory we are about to refuse to write. The in-lock gate stays authoritative for the final target.
@@ -2771,6 +2782,12 @@ async def mem_batch_add(
                         result += "\n- " + relinked_after_write_notice(
                             "batch", fold_path_form(str(judged.source_path))
                         )
+                    # Indexed, but after a fence the file already left open (#3632).
+                    # ``None`` for a batch that appended nothing.
+                    elif not stats.excluded_files and (
+                        fence_note := preexisting_open_fence_notice(judged, appended)
+                    ):
+                        result += f"\n- {fence_note}"
                     # Fill in the won claim under the lock. A complete failure leaves the
                     # row pending (never released — the append is durable), so a retry
                     # replays/blocks instead of duplicating.

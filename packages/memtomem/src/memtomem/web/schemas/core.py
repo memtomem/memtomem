@@ -53,6 +53,10 @@ class SearchResultOut(BaseModel):
     rank: int
     source: str
     context: ContextInfoOut | None = None
+    # Whether ``chunk.content`` opens with its file's YAML frontmatter, as
+    # ``GET /api/chunks/{id}/frontmatter`` answers it; the UI starts the
+    # snippet at the body when it does (#3092).
+    leading_frontmatter: bool = False
 
 
 class RetrievalStatsOut(BaseModel):
