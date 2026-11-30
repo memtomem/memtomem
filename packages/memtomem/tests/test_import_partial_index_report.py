@@ -488,6 +488,35 @@ async def test_a_note_that_carries_every_tag_itself_is_not_rewritten(
     assert changed == [0]
 
 
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_reimport_rewrites_a_tags_object_whose_keys_are_the_tags(
+    bm25_only_components, tmp_path, monkeypatch, kind
+):
+    comp, _ = bm25_only_components
+    ctx = StubCtx(AppContext.from_components(comp))
+    tool, _label = _tool(kind)
+    _flag_spy(monkeypatch)
+    # The note carries every tag the pass adds, so the index pass sees no drift
+    # in the object's keys and leaves the row for the tag pass.
+    src = _source(tmp_path, kind, {"Alpha": f"> tags: [own, {kind}, imported]\n\nalpha body"})
+    await tool(str(src), tags=["own"], ctx=ctx)
+    (original,) = await comp.storage.recall_chunks(tag_filter="own")
+    db = comp.storage._get_db()
+    db.execute(
+        "UPDATE chunks SET tags=? WHERE id=?",
+        (json.dumps(dict.fromkeys(["own", kind, "imported"], 1)), str(original.id)),
+    )
+    db.commit()
+    assert await comp.storage.recall_chunks(tag_filter="own") == []
+
+    await tool(str(src), tags=["own"], ctx=ctx)
+
+    recalled = await comp.storage.recall_chunks(tag_filter="own")
+    assert [(chunk.id, set(chunk.metadata.tags)) for chunk in recalled] == [
+        (original.id, {"own", kind, "imported"})
+    ]
+
+
 @pytest.mark.requires_symlinks
 @pytest.mark.parametrize("swap", ["after_index", "before_listing"])
 @pytest.mark.parametrize("kind", KINDS)

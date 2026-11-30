@@ -24,6 +24,7 @@ import pytest
 from click.testing import CliRunner
 
 from memtomem.cli import cli
+from memtomem.cli.schedule_cmd import schedule
 from memtomem.config import HealthWatchdogConfig, SchedulerConfig
 from memtomem.scheduler.jobs import JOB_KINDS
 from memtomem.server.context import AppContext
@@ -778,6 +779,36 @@ def test_the_plain_listing_names_an_unreadable_id(rows, components, monkeypatch,
     assert closing.startswith("1 schedule(s) have an id that cannot be read"), closing
     assert "delete <id>" not in closing
     assert "mm schedule add" in closing and "SQLite" in closing
+
+
+def test_the_plain_listing_escapes_a_surrogate_in_a_skipped_reason(rows, components, monkeypatch):
+    @asynccontextmanager
+    async def fake_components():
+        yield components
+
+    monkeypatch.setattr("memtomem.cli._bootstrap.cli_components", fake_components)
+    damaged = rows.add()
+    healthy = rows.add()
+    rows.set(damaged, "created_at", "2026-01-01T00:00:00+00:00")
+    rows.set(healthy, "created_at", "2026-01-01T00:00:01+00:00")
+    stamp = "2026-01-01T00:00:00.000000+00:00"
+    rows.set(damaged, "last_run_at", stamp)
+    rows.set(damaged, "last_run_status", "skipped")
+    # Stored as JSON escapes; reading them back gives a str holding U+D800.
+    envelope = _result_envelope(stamp, {"skipped_reason": "a\ud800b é"})
+    rows.set(damaged, "last_run_result", envelope)
+
+    # The group itself, not the root ``cli``: on win32 the root reconfigures
+    # stdout to ``errors="replace"``, which would hide an unescaped surrogate.
+    runner = CliRunner(charset="utf-8")
+    plain = runner.invoke(schedule, ["list"])
+    as_json = runner.invoke(schedule, ["list", "--json"])
+
+    assert plain.exit_code == 0, plain.exception
+    first, second = [ln for ln in plain.output.splitlines() if damaged in ln or healthy in ln]
+    assert damaged in first and r"(skipped: a\ud800b é)" in first, first
+    assert healthy in second, second
+    assert as_json.exit_code == 0, as_json.exception
 
 
 def _cleanup_statements() -> tuple[str, str]:

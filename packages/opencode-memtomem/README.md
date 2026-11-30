@@ -12,12 +12,12 @@ no automatic indexing.
 
 ## Install
 
-This page pins `opencode-memtomem@0.3.42`, the npm release built for this
+This page pins `opencode-memtomem@0.3.44`, the npm release built for this
 core version (bundling core `0.7.15`). It becomes installable only after the
 release workflow that its versioned `opencode-v*` tag starts has published it, and that
 happens after the version bump merges, so a page read from `main` in between
 can name a version npm does not serve yet. Before copying the configuration
-below, run `npm view opencode-memtomem@0.3.42 version`: it prints the requested
+below, run `npm view opencode-memtomem@0.3.44 version`: it prints the requested
 version once npm serves it and fails while it does not; add the pin only once
 it prints. An earlier published release follows its own release's docs, not
 this page.
@@ -26,7 +26,7 @@ Do not use an `opencode plugin add` command; OpenCode loads npm plugins from
 the singular `plugin` array in `opencode.json`:
 
 ```json
-{"plugin": ["opencode-memtomem@0.3.42"]}
+{"plugin": ["opencode-memtomem@0.3.44"]}
 ```
 
 Upgrade if your pin is still `0.1.3` or older: those bundle pre-`0.3.14`
