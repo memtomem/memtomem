@@ -46,6 +46,29 @@ shows falls back as noted:
 | Chunk context | `indexing.enrich_chunk_context` (off by default; needs `indexing.hard_max_chunk_tokens`) | A 1–2 sentence description of each chunk's purpose, embedded with the chunk alongside its structural context; the structural context alone is kept when no description is produced |
 | Session summaries | `session_summary.auto` (on by default) | A summary chunk written when `mem_session_end` is called without a `summary` and the session wrote at least `session_summary.min_chunks` chunks (5 by default); a session too large for `session_summary.max_input_chars` is skipped. `mm session end --auto` does not use the LLM: it writes an event-count line |
 
+## Search with an English translation
+
+Use `mm search --translate en` to find English documents with a query in
+another language. The command uses the LLM provider you configure.
+
+To keep the original query on your machine, configure a local provider such
+as Ollama. For example, set `MEMTOMEM_LLM__MODEL=qwen3.5:4b` if that model
+is installed in your local Ollama server. Hosted LLMs are also supported.
+If you configure a hosted endpoint, that service receives the original query.
+
+```bash
+mm search "캐시 무효화 방식을 왜 바꿨지?" --translate en
+```
+
+The command searches both the original and English wording with the same
+filters, merges their ranks, and deduplicates matches by chunk. The first
+request after Ollama unloads a model can take longer while it reloads. The
+translation step uses `MEMTOMEM_LLM__TIMEOUT` (60 seconds by default). If the
+configured LLM is unavailable, times out, or returns an empty translation,
+the command warns on stderr and returns the original search results.
+
+This option is available on the standalone `mm search` command.
+
 ## Supported Providers
 
 ### Ollama (local, default)
