@@ -4554,6 +4554,15 @@ qs('bulk-select-all').addEventListener('change', () => {
   updateBulkToolbar(checkboxes.length);
 });
 
+const BULK_DELETE_REASON_LIMIT = 3;
+
+// Why one DELETE of a bulk delete failed, as ``api()`` put it; a response that
+// gave no reason at all (no JSON detail and no status text) still gets one line.
+function _bulkDeleteReason(err) {
+  if (err && typeof err.message === 'string' && err.message) return err.message;
+  return t('toast.bulk_delete_reason_unknown', { status: err?.status ?? '?' });
+}
+
 qs('bulk-delete-btn').addEventListener('click', async () => {
   const asked = [...STATE.selectedIds];
   if (!asked.length) return;
@@ -4570,16 +4579,21 @@ qs('bulk-delete-btn').addEventListener('click', async () => {
   const btn = qs('bulk-delete-btn');
   btnLoading(btn, true);
   let deleted = 0, failed = 0;
-  // A delete whose re-index was held answers with a warning (#2923); the
-  // count toast alone would hide it.
+  // The count toast alone would hide two things: the warning a delete whose
+  // re-index was held answers with (#2923), and the reason each refused chunk
+  // was kept (#3794). Both are deduplicated by text.
   const warnings = new Set();
+  const refusals = new Set();
   for (const id of ids) {
     try {
       const resp = await api('DELETE', `/api/chunks/${id}`);
       deleted++;
       if (resp && resp.warning) warnings.add(resp.warning);
     }
-    catch (_) { failed++; }
+    catch (err) {
+      failed++;
+      refusals.add(_bulkDeleteReason(err));
+    }
   }
   btnLoading(btn, false);
   const msg = failed
@@ -4587,6 +4601,19 @@ qs('bulk-delete-btn').addEventListener('click', async () => {
     : t('toast.bulk_delete_ok', { count: deleted });
   showToast(msg, failed ? 'error' : 'success');
   for (const warning of warnings) showToast(warning, 'warning');
+  // Some refusals name the file, so a selection across files can give one
+  // reason per file: the first few are shown, the rest only counted. The count
+  // is ``info`` so it is announced politely, not as one more alert.
+  const reasons = [...refusals];
+  for (const reason of reasons.slice(0, BULK_DELETE_REASON_LIMIT)) {
+    showToast(t('toast.delete_failed', { error: reason }), 'error');
+  }
+  if (reasons.length > BULK_DELETE_REASON_LIMIT) {
+    showToast(
+      t('toast.bulk_delete_more_reasons', { count: reasons.length - BULK_DELETE_REASON_LIMIT }),
+      'info',
+    );
+  }
   STATE.selectedIds.clear();
   updateBulkToolbar(0);
   clearDetail();
