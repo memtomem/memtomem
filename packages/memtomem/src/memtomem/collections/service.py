@@ -66,14 +66,30 @@ async def search(collection: str, query: str) -> dict:
         else:
             from memtomem.collections import notion, notion_auth
 
-            token = await asyncio.to_thread(notion_auth.access_token, record)
+            # A reconnect can land between the load above and this refresh; block the
+            # connection that actually searched, not the one first read.
+            searched = await asyncio.to_thread(notion_auth.usable_record, record)
             try:
-                hits = await notion.search(token, query)
+                hits = await notion.search(searched["access_token"], query)
             except notion.ScopeLeak:
                 # The query already reached a mixed-source search; stop the next one before
                 # it is sent instead of refusing every search only after the fact.
-                await asyncio.to_thread(credentials.block, collection, record)
-                raise credentials.blocked_error() from None
+                error = credentials.blocked_error()
+                try:
+                    if not await asyncio.to_thread(credentials.block, collection, searched):
+                        error = CollectionError(
+                            "unsupported_scope",
+                            "This search ran outside Notion. The connection it used was "
+                            "replaced or removed meanwhile, so nothing was blocked.",
+                        )
+                except CollectionError:
+                    # Still report the scope: the caller must learn the query left Notion.
+                    error = CollectionError(
+                        "unsupported_scope",
+                        "This connection searched outside Notion, and blocking it failed; "
+                        "run mm collection disconnect notion before searching again.",
+                    )
+                raise error from None
     return search_payload(collection, hits)
 
 

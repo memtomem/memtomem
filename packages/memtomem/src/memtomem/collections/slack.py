@@ -74,11 +74,20 @@ async def search(token: str, query: str) -> list[Hit]:
             "limit": 10,
         },
     )
+    # Slack documents no zero-match example and may omit either key on a successful
+    # reply; absence is an empty result, a value of the wrong type is not.
     results = data.get("results")
-    if not isinstance(results, dict) or not isinstance(results.get("messages"), list):
+    if results is None:
+        results = {}
+    if not isinstance(results, dict):
+        raise invalid_response()
+    messages = results.get("messages")
+    if messages is None:
+        messages = []
+    if not isinstance(messages, list):
         raise invalid_response()
     hits = []
-    for item in results["messages"][:10]:
+    for item in messages[:10]:
         if not isinstance(item, dict):
             raise invalid_response()
         hits.append(

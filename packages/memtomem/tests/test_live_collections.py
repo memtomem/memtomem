@@ -367,11 +367,12 @@ def test_refresh_reads_latest_credentials_and_honors_disconnect(monkeypatch, vau
     monkeypatch.setattr(
         httpx, "Client", lambda **kwargs: client(transport=httpx.MockTransport(token), **kwargs)
     )
-    assert notion_auth.access_token(old) == notion_auth.access_token(old) == "new"
+    assert notion_auth.usable_record(old)["access_token"] == "new"
+    assert notion_auth.usable_record(old)["access_token"] == "new"
     assert len(requests) == 1 and credentials.load("notion")["refresh_token"] == "two"
     credentials.disconnect("notion")
     with pytest.raises(CollectionError, match="Connect Notion"):
-        notion_auth.access_token(old)
+        notion_auth.usable_record(old)
 
 
 def test_notion_mcp_rate_limit_in_successful_http_response():
@@ -515,7 +516,7 @@ def test_refresh_does_not_unblock_a_connection_blocked_meanwhile(monkeypatch, va
         ),
     )
     with pytest.raises(CollectionError) as refused:
-        notion_auth.access_token(stale)
+        notion_auth.usable_record(stale)
     assert refused.value.code == "unsupported_scope"
     assert credentials.load("notion")["blocked"] is True
 
@@ -547,3 +548,99 @@ def test_scope_leak_outranks_a_tolerated_http_error(monkeypatch, vault):
     credentials.replace("notion", {"access_token": "testtoken"})
     assert mcp_search("notion")["code"] == "unsupported_scope"
     assert len(calls) == 1 and credentials.load("notion")["blocked"] is True
+
+
+def test_block_lands_on_the_connection_that_searched(monkeypatch, vault):
+    # A is expired when the search reads it; a reconnect to B lands before the refresh,
+    # so B's token is the one sent, and B is the connection to block.
+    first = {"access_token": "old", "expires_at": 1, "refresh_token": "r", "client_id": "a"}
+    second = {"access_token": "testtoken", "refresh_token": "s", "client_id": "b"}
+    credentials.replace("notion", first)
+    load = credentials.load
+
+    def reconnect_after_first_read(name):
+        record = load(name)
+        monkeypatch.setattr(credentials, "load", load)
+        credentials.replace("notion", second)
+        return record
+
+    monkeypatch.setattr(credentials, "load", reconnect_after_first_read)
+    calls = notion_wire(monkeypatch, result_type="ai_search")
+    assert mcp_search("notion")["code"] == "unsupported_scope"
+    assert len(calls) == 1
+    assert credentials.load("notion") == {**second, "blocked": True}
+
+
+def test_failed_block_still_reports_the_scope(monkeypatch, vault):
+    def locked(*args):
+        raise CollectionError("busy", "Another collection credential update is in progress.")
+
+    notion_wire(monkeypatch, result_type="ai_search")
+    credentials.replace("notion", {"access_token": "testtoken"})
+    monkeypatch.setattr(credentials, "block", locked)
+    for result in (
+        mcp_search("notion"),
+        json.loads(run_cli("search", "notion", QUERY, "--json").stdout),
+    ):
+        assert result["code"] == "unsupported_scope"
+        assert "mm collection disconnect notion" in result["error"]
+
+
+@pytest.mark.parametrize(
+    ("body", "code"),
+    [
+        ({"ok": True}, None),
+        ({"ok": True, "results": {}}, None),
+        ({"ok": True, "results": {"messages": None}}, None),
+        ({"ok": True, "results": "x"}, "invalid_response"),
+        ({"ok": True, "results": {"messages": "x"}}, "invalid_response"),
+    ],
+)
+def test_slack_empty_reply_shapes(monkeypatch, vault, body, code):
+    mock_http(monkeypatch, lambda _: httpx.Response(200, json=body))
+    credentials.replace("slack", {"access_token": "xoxp-test"})
+    cli_result = run_cli("search", "slack", QUERY, "--json")
+    for result in (json.loads(cli_result.stdout), mcp_search("slack")):
+        if code:
+            assert result["code"] == code
+        else:
+            assert result == {"collection": "slack", "results": []}
+    assert cli_result.exit_code == (1 if code else 0)
+
+
+def test_late_block_on_a_replaced_connection_says_nothing_was_blocked(monkeypatch, vault):
+    credentials.replace("notion", {"access_token": "testtoken", "client_id": "a"})
+    newer = {"access_token": "newer", "client_id": "b"}
+
+    async def leak_after_reconnect(token, query):
+        credentials.replace("notion", newer)
+        raise notion.ScopeLeak()
+
+    monkeypatch.setattr(notion, "search", leak_after_reconnect)
+    result = mcp_search("notion")
+    assert result["code"] == "unsupported_scope"
+    assert "nothing was blocked" in result["error"]
+    assert credentials.load("notion") == newer
+
+
+def test_failed_replacement_restores_the_previous_credential(monkeypatch, vault):
+    credentials.replace("notion", {"access_token": "working"})
+    calls = []
+
+    class DeleteThenFail:
+        # keyring's macOS backend removes the item before adding the replacement.
+        def get_password(self, service, name):
+            return vault.get(name)
+
+        def set_password(self, service, name, data):
+            calls.append(data)
+            vault.pop(name, None)
+            if len(calls) == 1:
+                raise RuntimeError("SecItemAdd failed")
+            vault[name] = data
+
+    monkeypatch.setattr(credentials, "_backend", DeleteThenFail)
+    with pytest.raises(CollectionError) as refused:
+        credentials.replace("notion", {"access_token": "replacement"})
+    assert refused.value.code == "keyring_unavailable"
+    assert credentials.load("notion") == {"access_token": "working"}

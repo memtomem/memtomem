@@ -66,7 +66,18 @@ def load(collection: str) -> dict | None:
 
 
 def save(collection: str, record: dict) -> None:
-    _operation("set_password", collection, json.dumps(record))
+    # keyring's macOS backend deletes the item before adding the new one, so a failed
+    # add would erase a working connection. Put the previous value back on failure.
+    previous = _operation("get_password", collection)
+    try:
+        _operation("set_password", collection, json.dumps(record))
+    except CollectionError:
+        if previous is not None:
+            try:
+                _operation("set_password", collection, previous)
+            except CollectionError:
+                pass
+        raise
 
 
 @contextmanager
@@ -104,20 +115,20 @@ def _connection(record: dict) -> object:
     return record.get("client_id") or record["access_token"]
 
 
-def block(collection: str, searched: dict) -> None:
+def block(collection: str, searched: dict) -> bool:
     """Refuse further searches on the connection *searched* used, until a reconnect.
 
-    Best effort: a reconnect made while that search ran is left alone, and a block that
-    cannot be saved leaves the connection open.
+    Returns False when that connection is no longer the stored one (replaced or removed
+    while the search ran), which is left alone. Best effort: a block that cannot be
+    saved leaves the connection open.
     """
     with change_lock(collection):
         record = load(collection)
-        if (
-            record is not None
-            and not record.get("blocked")
-            and _connection(record) == _connection(searched)
-        ):
+        if record is None or _connection(record) != _connection(searched):
+            return False
+        if not record.get("blocked"):
             save(collection, {**record, "blocked": True})
+        return True
 
 
 def blocked_error() -> CollectionError:

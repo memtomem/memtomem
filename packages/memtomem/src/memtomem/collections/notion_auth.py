@@ -147,15 +147,19 @@ async def authorize() -> dict:
         return _token_record(response.json(), client_id)
 
 
-def access_token(record: dict) -> str:
-    """Refresh under the same cross-process lock used by connect and disconnect."""
+def usable_record(record: dict) -> dict:
+    """Return the stored connection to search with, refreshed if its token has expired.
+
+    Refresh runs under the same cross-process lock as connect and disconnect, so the
+    result can be a newer connection than *record*; callers act on the one returned.
+    """
 
     def expired(row: dict) -> bool:
         expiry = row.get("expires_at")
         return expiry is not None and expiry <= time.time() + 30
 
     if not expired(record):
-        return record["access_token"]
+        return record
     with credentials.change_lock("notion"):
         current = credentials.load("notion")
         if current is None:
@@ -166,7 +170,7 @@ def access_token(record: dict) -> str:
         if current.get("blocked"):
             raise credentials.blocked_error()
         if not expired(current):
-            return current["access_token"]
+            return current
         if not current.get("refresh_token"):
             check_status(401)
         with httpx.Client(timeout=10, trust_env=False) as client:
@@ -184,4 +188,4 @@ def access_token(record: dict) -> str:
         check_status(response.status_code, response.headers.get("retry-after"))
         updated = _token_record(response.json(), current["client_id"], current["refresh_token"])
         credentials.save("notion", updated)
-        return updated["access_token"]
+        return updated
