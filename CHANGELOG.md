@@ -34,6 +34,36 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **A search result's snippet starts at the note's body, not at its YAML frontmatter (#3092).**
+  The Search tab, the similar-chunks card and the related-chunks list cut the snippet from the
+  start of the indexed content, so a note opening with `---` / `tags: […]` / `---` showed that
+  block as its first characters. Each result from `GET /api/search` and
+  `GET /api/chunks/{id}/similar` now carries `leading_frontmatter`: `true` certifies, from the
+  file, that the content opens with the file's frontmatter, as `GET /api/chunks/{id}/frontmatter`
+  does (content alone cannot tell a frontmatter block from a file that opens `# Topic` / `---` /
+  text / `---`). For a certified block the snippet starts at the body that follows it. It stays
+  unchanged when there is no body, or when the query's only highlighted match is in the
+  frontmatter, so the result still shows why it matched. `false` is also the answer for a result
+  the id route would not answer (outside the project boundary, or held since it was retrieved)
+  and for candidates past the 50th distinct candidate source in one response.
+  Highlighting of search results and of the Sources list now matches the text rather than its
+  escaped HTML, so a query such as `amp` no longer marks the inside of `&amp;`, and a query token
+  such as `A&B` or `<tag>` is highlighted where it appears.
+
+- **An append to a Markdown file that already ends inside an open code fence says so (#3632).**
+  #3618 refuses an entry that would leave a fence open, but a file can already end inside one
+  (an entry written before that, a truncated record, a hand edit), and the Markdown index reads
+  everything appended after it as code: no chunk, heading or tags of its own in the plain case,
+  while the write reported plain success. The append is still written and nothing is repaired,
+  so the file stays writable; the result now adds one line naming the file and the line that
+  opened the fence, as the Markdown index read the file before the write (a fence marker inside
+  YAML frontmatter counts, as it does for the index). It is given by MCP `mem_add` and
+  `mem_batch_add` (in the result an idempotent replay returns too), `mm add`, the `mm shell`
+  add, `mm review approve`, the LangGraph store, and the Web UI's add and scratch promote (as
+  `warning`, and in the error detail when the promote cannot be marked). It says "may": an
+  entry's own fence markers can change which of its lines are read as Markdown, and the note
+  does not say which.
+
 - **`harvest` reads one commit per command in `incremental`, `full` and `topic` mode too
   (#3580).** These modes read the latest ten commits as one `git log --format=%H%n%B` page and
   found each message by its SHA line, so a body line of exactly 40 lowercase hex characters
