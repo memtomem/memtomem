@@ -1,13 +1,15 @@
 """#3713: the line-break refusal names the remedy that unblocks the caller.
 
-A Markdown source can hold a character ``str.splitlines()`` reads as a line
+A source can hold a character ``str.splitlines()`` reads as a line
 break and the chunker does not (U+2028, U+2029, U+0085, ``\\x0b``, ``\\x0c``,
 ``\\x1c``-``\\x1e``). The chunk rewriters refuse such a source (#3633, #3669).
 Answering that refusal with the stale-provenance advice ("reindex the source
 and retry") sends the caller into a dead end: the reindex marks every chunk of
 the file read-only with no span hash, and the retry is refused again. The
 refusal has its own text, which names the separators found and the step that
-works: replace them with ordinary line breaks, reindex, find the entry again.
+works: in Markdown, replace them with ordinary line breaks; in another format,
+write them as the format's escape, since a literal line break inside a JSON
+string, say, breaks the file. Then reindex and find the entry again.
 
 The surfaces: MCP ``mem_edit`` / ``mem_delete``, and the web ``PATCH`` /
 ``DELETE /api/chunks/{id}`` plus ``GET /api/chunks/{id}/source``, which the
