@@ -189,7 +189,8 @@ async def get_chunk_source(
         require_lf_line_breaks,
         source_text_hash,
     )
-    from memtomem.web.routes.sources import resolve_readable_source
+    from memtomem.indexing.redaction_exemption import indexer_text
+    from memtomem.web.routes.sources import read_resolved_source, resolve_readable_source
 
     # Screened like ``GET /{id}`` (ADR-0036) before anything about the source
     # is answered.
@@ -213,12 +214,11 @@ async def get_chunk_source(
     # The raw-text gates ``GET /api/sources/content`` applies, on the stored
     # spelling: this serves a slice of the same text that route serves whole.
     path = await resolve_readable_source(storage, str(meta.source_file))
+    data = await asyncio.to_thread(read_resolved_source, path)
     try:
-        text = await asyncio.to_thread(path.read_text, encoding="utf-8")
+        text = indexer_text(data)
     except UnicodeDecodeError as exc:
         raise HTTPException(status_code=409, detail=STALE_SOURCE_PROVENANCE_DETAIL) from exc
-    except OSError as exc:
-        raise HTTPException(status_code=500, detail="Cannot read file.") from exc
     # Ahead of the span check, as the rewriters ask it: a separator before the
     # span shifts the rows, and the stale advice it would get is a dead end (#3713).
     try:
