@@ -346,7 +346,7 @@ async def _search_with_components(
         if warning:
             hints = [*hints, warning]
         if translated and translated.casefold() != " ".join(query.split()).casefold():
-            # Query history records the original search, before CLI rank fusion.
+            # Query history and access counts describe the original search, before CLI fusion.
             other, other_stats, other_hints = await search_query(query=translated, record=False)
             if stats.hidden_system_ns and other_stats.hidden_system_ns:
                 # Counts describe individual queries and may count the same chunks.
@@ -421,7 +421,8 @@ async def _english_query(
                 system=(
                     "Translate the search query into concise English. Preserve exact technical "
                     "names, identifiers, paths, negations and requested document type. "
-                    "Do not answer the query or add information. Return only the translated query."
+                    "Do not answer the query or add information. If the input is already English, "
+                    "return it unchanged. Return only the query."
                 ),
                 max_tokens=128,
             ),
@@ -430,7 +431,7 @@ async def _english_query(
         translated = " ".join(strip_llm_response(response).split())
     except TimeoutError:
         return "", (
-            f"English query translation timed out after {timeout:g}s; "
+            f"English query translation timed out (configured limit: {timeout:g}s); "
             "showing original-query results. Adjust MEMTOMEM_LLM__TIMEOUT if needed."
         )
     except Exception:
@@ -470,6 +471,7 @@ def render_search_results(query: str, fmt: str, payload: SearchPayload) -> None:
     if fmt == "context":
         if not results:
             return
+        score_digits = 4 if payload.translation_merged else 3
         lines = [f"## Relevant Memories (query: {query})", ""]
         for r in results:
             source = str(r.chunk.metadata.source_file)
@@ -478,7 +480,7 @@ def render_search_results(query: str, fmt: str, payload: SearchPayload) -> None:
                 if r.chunk.metadata.heading_hierarchy
                 else ""
             )
-            lines.append(f"### [{r.rank}] {heading or source} (score: {r.score:.3f})")
+            lines.append(f"### [{r.rank}] {heading or source} (score: {r.score:.{score_digits}f})")
             lines.append(f"Source: {source}")
             lines.append("")
             lines.append(r.chunk.content.strip())
@@ -495,6 +497,7 @@ def render_search_results(query: str, fmt: str, payload: SearchPayload) -> None:
             ns = r.chunk.metadata.namespace or "default"
             groups.setdefault(ns, []).append(r)
 
+        score_digits = 4 if payload.translation_merged else 2
         lines = [f"## Memory Context (query: {query})", ""]
         for ns, group in groups.items():
             lines.append(f"### [{ns}]")
@@ -515,7 +518,7 @@ def render_search_results(query: str, fmt: str, payload: SearchPayload) -> None:
                 else:
                     content = r.chunk.content[:200].strip() + "..."
 
-                lines.append(f"- **{label}** ({r.score:.2f}){tag_suffix}")
+                lines.append(f"- **{label}** ({r.score:.{score_digits}f}){tag_suffix}")
                 lines.append(f"  {content}")
                 lines.append("")
         click.echo("\n".join(lines))

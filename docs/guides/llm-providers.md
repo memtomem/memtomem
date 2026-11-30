@@ -49,9 +49,10 @@ shows falls back as noted:
 ## Search with an English translation
 
 Use `mm search --translate en` when an original query might miss evidence in
-English documents. The command sends the query to the configured LLM and
-searches both the original and English wording with the same filters. It
-merges their ranks and deduplicates matches by chunk. If the LLM is unavailable,
+English documents. The command sends the original query to the configured LLM.
+If you use a hosted provider, that service receives the original query text.
+The command searches both the original and English wording with the same filters,
+merges their ranks, and deduplicates matches by chunk. If the LLM is unavailable,
 times out, or returns an empty translation, the command emits a warning to
 stderr and returns the original results.
 

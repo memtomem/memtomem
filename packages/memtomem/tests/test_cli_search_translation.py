@@ -125,7 +125,7 @@ def test_translate_fuses_and_preserves_filters(monkeypatch):
         (None, "requires a configured LLM"),
         (" ", "translation was empty"),
         (RuntimeError("private endpoint example"), "translation failed"),
-        (TimeoutError("private endpoint example"), "translation timed out after 60s"),
+        (TimeoutError("private endpoint example"), "translation timed out (configured limit: 60s)"),
         (QUERY, ""),
     ],
 )
@@ -169,7 +169,7 @@ def test_translation_uses_configured_timeout(monkeypatch):
     search = setup_search(monkeypatch, provider, timeout=0.01)
     result = CliRunner().invoke(cli, ["search", QUERY, "--translate", "en", "--json"])
     assert result.exit_code == 0, result.output
-    assert "translation timed out after 0.01s" in result.stderr
+    assert "translation timed out (configured limit: 0.01s)" in result.stderr
     assert "MEMTOMEM_LLM__TIMEOUT" in result.stderr
     assert json.loads(result.stdout)[0]["content"] == "Original match"
     assert search.await_count == 1
@@ -184,3 +184,13 @@ def test_translated_only_hits_render_with_combined_table_stats(monkeypatch):
     assert "4 BM25 + 6 dense across both queries → 2 results" in result.stdout
     assert "Score: RRF of original-query and English-query ranks" in result.stdout
     assert result.stderr.count("hidden") == 1
+
+
+@pytest.mark.parametrize("fmt", ["context", "smart"])
+def test_translation_formats_show_four_digit_fusion_scores(monkeypatch, fmt):
+    provider = SimpleNamespace(generate=AsyncMock(return_value=ENGLISH))
+    setup_search(monkeypatch, provider)
+    result = CliRunner().invoke(cli, ["search", QUERY, "--translate", "en", "--format", fmt])
+    assert result.exit_code == 0, result.output
+    assert "0.0325" in result.stdout
+    assert "0.0164" in result.stdout
