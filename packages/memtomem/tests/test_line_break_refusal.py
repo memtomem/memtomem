@@ -724,6 +724,36 @@ async def test_a_failing_diagnosis_restores_and_reindexes_nothing(
         restore.assert_not_called()
 
 
+@pytest.mark.parametrize("op", OPS)
+@pytest.mark.parametrize("surface", SURFACES)
+async def test_an_unreadable_source_keeps_the_read_only_text(
+    bm25_only_components, spies, explain_spies, monkeypatch, surface, op
+):
+    """A read that fails is answered as the flag was before it was diagnosed.
+
+    Not a 500 on the web and not the server's error wording on MCP: the chunk
+    was refused at its stored flag before #3793, with nothing read.
+    """
+    comp, mem_dir = bm25_only_components
+    source = await _indexed_with_separator(comp, mem_dir)
+    a = await _chunk(comp, source, "## A")
+    before = source.read_bytes()
+
+    def _denied(_path):
+        raise PermissionError(13, "Permission denied")
+
+    for module in (memory_crud, memory_mutation, chunk_routes):
+        monkeypatch.setattr(module, "read_pre_image", _denied)
+    spies[0].reset_mock()
+
+    ok, refusal, raw = await _run(comp, surface, op, a.id)
+
+    assert (ok, refusal) == (False, SOURCE_READ_ONLY_DETAIL), raw
+    assert _explained(explain_spies) == 0
+    assert source.read_bytes() == before
+    _assert_untouched(spies)
+
+
 @pytest.mark.parametrize("surface", SURFACES)
 async def test_invalid_utf8_beside_the_separator_still_names_it(bm25_only_components, surface):
     """The indexer read the file with replacement decoding when it set the flag."""

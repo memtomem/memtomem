@@ -40,6 +40,7 @@ from memtomem.source_provenance import (
 from memtomem.tools.memory_writer import (
     RestoreOutcome,
     SourceChangedError,
+    StoredReadOnlyError,
     WrittenSource,
     explain_read_only_span,
     read_pre_image,
@@ -259,6 +260,12 @@ async def mutate_source_and_reindex(
     except FileNotFoundError as exc:
         # Nothing read, nothing written (#2833).
         raise SourceMissingError(str(source_file)) from exc
+    except OSError as exc:
+        # A chunk stored read-only whose source cannot be read keeps the
+        # read-only refusal (#3793); a write still raises the error.
+        if mutate is None:
+            raise StoredReadOnlyError() from exc
+        raise
     preflight = await asyncio.to_thread(
         index_engine.preflight_mutation, source_file, pre_image.data, source_path=source_path
     )

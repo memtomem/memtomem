@@ -1008,9 +1008,18 @@ async def delete_chunk(
                 from memtomem.indexing.engine import PrivacyRejection
                 from memtomem.tools.memory_mutation import outcome_after_restore
 
-                pre_image, source_path = await asyncio.to_thread(
-                    read_with_source_key, read_pre_image, source
-                )
+                try:
+                    pre_image, source_path = await asyncio.to_thread(
+                        read_with_source_key, read_pre_image, source
+                    )
+                except OSError as exc:
+                    # A chunk stored read-only whose source cannot be read keeps
+                    # the read-only refusal (#3793); a removal still raises.
+                    if meta.source_read_only:
+                        raise HTTPException(
+                            status_code=409, detail=SOURCE_READ_ONLY_DETAIL
+                        ) from exc
+                    raise
                 preflight = await asyncio.to_thread(
                     index_engine.preflight_mutation,
                     source,

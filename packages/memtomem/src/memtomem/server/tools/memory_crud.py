@@ -684,6 +684,12 @@ async def _mutate_file_and_reindex(
         # A missing source stays visible under ``retain_missing_dirs`` (#2833);
         # nothing has been read or written yet.
         return None, f"Error: {SOURCE_MISSING_DETAIL}"
+    except OSError:
+        # A chunk stored read-only whose source cannot be read is refused as
+        # it was before it was diagnosed (#3793); a write still raises.
+        if mutate is None:
+            return None, f"Error: {SOURCE_READ_ONLY_DETAIL}"
+        raise
     preflight = await asyncio.to_thread(
         app.index_engine.preflight_mutation, source_file, pre_image.data, source_path=source_path
     )
