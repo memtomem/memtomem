@@ -432,11 +432,14 @@ def preexisting_open_fence_notice(judged: JudgedSource, appended: Appended) -> s
     if opener is None:
         return None
     run, line = opener
+    # The fence is described, not quoted: a run has no length limit, and the
+    # note is returned on every append and stored for an idempotent replay.
+    fence = f"{len(run)}-{'backtick' if run[0] == '`' else 'tilde'}"
     # Every line separator is unprintable, so the path cannot split the note
     # into apparent result lines, nor carry a terminal escape to the CLI.
     return (
         f"{scrub_text(str(judged.source_path))}: before this write, the Markdown index read "
-        f"the file as ending inside a {run} code fence opened at line {line}, so what this "
+        f"the file as ending inside a {fence} code fence opened at line {line}, so what this "
         "write added may be read as code inside that fence. The entry was written; check "
         f"line {line} of the file."
     )

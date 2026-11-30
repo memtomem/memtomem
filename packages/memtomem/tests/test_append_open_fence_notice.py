@@ -241,6 +241,13 @@ class TestNotice:
     def test_the_line_is_the_chunkers(self, data, line):
         assert NOTE.findall(_note(data) or "") == [line]
 
+    @pytest.mark.parametrize(("char", "kind"), [(b"`", "backtick"), (b"~", "tilde")])
+    def test_a_long_opener_is_described_not_quoted(self, char, kind):
+        note = _note(char * 1_000_000 + b"\ncode\n")
+
+        assert note is not None and len(note) < 500, len(note or "")
+        assert f"a 1000000-{kind} code fence opened at line 1" in note, note
+
     def test_a_balanced_file_gets_none(self):
         assert _note(b"## A\n\n```\ncode\n```\n") is None
 
@@ -289,7 +296,8 @@ async def open_day_file(bm25_only_components):
     return comp, source
 
 
-# ``mm agent share`` appends to the target namespace's own day file, not this one.
+# ``mm agent share`` writes each copy to a file of its own and refuses one that already
+# exists, so it never appends after a fence a file left open.
 SURFACES = ("mcp_add", "mcp_batch_add", "cli_add", "shell_add", "web_add", "langgraph_add")
 
 
