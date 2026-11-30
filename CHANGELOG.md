@@ -45,7 +45,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   unchanged when there is no body, or when the query's only highlighted match is in the
   frontmatter, so the result still shows why it matched. `false` is also the answer for a result
   the id route would not answer (outside the project boundary, or held since it was retrieved)
-  and for candidates past the 50th source read in one response.
+  and for candidates past the 50th distinct candidate source in one response.
 
 - Double-quote the `uvx --from` requirements in the Context Portal, server CLI help, and AnyIO
   guide so the commands can be copied into Windows Command Prompt (#3497).
