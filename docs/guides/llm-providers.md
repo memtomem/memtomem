@@ -46,6 +46,23 @@ shows falls back as noted:
 | Chunk context | `indexing.enrich_chunk_context` (off by default; needs `indexing.hard_max_chunk_tokens`) | A 1–2 sentence description of each chunk's purpose, embedded with the chunk alongside its structural context; the structural context alone is kept when no description is produced |
 | Session summaries | `session_summary.auto` (on by default) | A summary chunk written when `mem_session_end` is called without a `summary` and the session wrote at least `session_summary.min_chunks` chunks (5 by default); a session too large for `session_summary.max_input_chars` is skipped. `mm session end --auto` does not use the LLM: it writes an event-count line |
 
+## Search with an English translation
+
+Use `mm search --translate en` when an original query might miss evidence in
+English documents. The command sends the query to the configured LLM and
+searches both the original and English wording with the same filters. It
+merges their ranks and deduplicates matches by chunk. If the LLM is unavailable,
+times out, or returns an empty translation, the command emits a warning to
+stderr and returns the original results.
+
+```bash
+mm search "캐시 무효화 방식을 왜 바꿨지?" --translate en
+```
+
+To keep the translation on your machine, configure a local provider such as
+Ollama. For example, use `MEMTOMEM_LLM__MODEL=qwen3.5:4b` if that model is
+installed in your local Ollama server.
+
 ## Supported Providers
 
 ### Ollama (local, default)
