@@ -250,7 +250,7 @@ class TestNotice:
     def test_an_append_of_nothing_gets_none(self):
         assert _note(b"```\ncode\n", text="") is None
 
-    @pytest.mark.parametrize("sep", ["\n", "\r", "\x85", " ", " ", "\x1b"])
+    @pytest.mark.parametrize("sep", ["\n", "\r", "\x85", chr(0x2028), chr(0x2029), "\x1b"])
     def test_the_note_stays_one_line(self, sep):
         from memtomem._runtime_paths import scrub_text
 
@@ -259,7 +259,8 @@ class TestNotice:
 
         assert note is not None and len(note.splitlines()) == 1, note
         assert sep not in note, note
-        assert note.startswith(f"{scrub_text('/m/' + name)}: "), note
+        # The path as the platform spells it (``\`` on Windows), then escaped.
+        assert note.startswith(f"{scrub_text(str(_judged(b'', name).source_path))}: "), note
 
     def test_an_exclusion_comes_before_the_note(self):
         from types import SimpleNamespace
