@@ -48,23 +48,25 @@ shows falls back as noted:
 
 ## Search with an English translation
 
-Use `mm search --translate en` when an original query might miss evidence in
-English documents. The command sends the original query to the configured LLM.
-If you use a hosted provider, that service receives the original query text.
-The command searches both the original and English wording with the same filters,
-merges their ranks, and deduplicates matches by chunk. If the LLM is unavailable,
-times out, or returns an empty translation, the command emits a warning to
-stderr and returns the original results.
+Use `mm search --translate en` to find English documents with a query in
+another language. The command uses the LLM provider you configure.
+
+To keep the original query on your machine, configure a local provider such
+as Ollama. For example, set `MEMTOMEM_LLM__MODEL=qwen3.5:4b` if that model
+is installed in your local Ollama server. Hosted LLMs are also supported.
+If you configure a hosted endpoint, that service receives the original query.
 
 ```bash
 mm search "캐시 무효화 방식을 왜 바꿨지?" --translate en
 ```
 
-To keep the translation on your machine, configure a local provider such as
-Ollama. For example, use `MEMTOMEM_LLM__MODEL=qwen3.5:4b` if that model is
-installed in your local Ollama server. The first request after Ollama unloads
-the model can take longer while it reloads. The translation step uses the
-configured LLM time limit, `MEMTOMEM_LLM__TIMEOUT` (60 seconds by default).
+The command searches both the original and English wording with the same
+filters, merges their ranks, and deduplicates matches by chunk. The first
+request after Ollama unloads a model can take longer while it reloads. The
+translation step uses `MEMTOMEM_LLM__TIMEOUT` (60 seconds by default). If the
+configured LLM is unavailable, times out, or returns an empty translation,
+the command warns on stderr and returns the original search results.
+
 This option is available on the standalone `mm search` command.
 
 ## Supported Providers
