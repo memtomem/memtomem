@@ -5,6 +5,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Added
+
+- Personal Slack and Notion [live search collections](docs/guides/reference/data-config-cli.md#live-search-collections) for the CLI and local stdio MCP. Each search queries one app and returns original links. The optional `collections` extra stores credentials in the OS credential store.
+
 ### Changed
 
 - **`harvest` also searches Codex CLI's memory, and its report names the host memories it

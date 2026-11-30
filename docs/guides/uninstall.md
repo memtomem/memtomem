@@ -29,6 +29,12 @@ After `mm uninstall` finishes, follow the binary-removal command it prints
 uninstall memtomem`, etc.). Then continue with step 1 below to clean up
 editor MCP entries.
 
+`mm uninstall` leaves [live search collection](reference/data-config-cli.md#live-search-collections)
+credentials in place: they live in the OS credential store, not under
+`~/.memtomem/`. Run `mm collection disconnect notion` and
+`mm collection disconnect slack` before removing the package, or a reinstall
+searches with the old connections without asking you to reconnect.
+
 If you don't have the CLI available (e.g. the wheel is broken or you
 never installed it), follow the manual steps below.
 
