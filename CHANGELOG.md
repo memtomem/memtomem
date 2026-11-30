@@ -48,6 +48,20 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   entry's own fence markers can change which of its lines are read as Markdown, and the note
   does not say which.
 
+- **`harvest` reads one commit per command in `incremental`, `full` and `topic` mode too
+  (#3580).** These modes read the latest ten commits as one `git log --format=%H%n%B` page and
+  found each message by its SHA line, so a body line of exactly 40 lowercase hex characters
+  posed as the start of another commit: a message was cut short, its tail was attributed to
+  another SHA, and the coverage record could mark a commit reviewed whose own message was not
+  read. They now list the latest ten SHAs (a count capped at ten, then an inventory, checked
+  for shape, repeats, length and that it starts at `HEAD`) and read each commit alone with the
+  per-position command `backfill` already uses. A read is used only when the command succeeded,
+  its result came back inline with no sign of truncation, and its first line is the SHA asked
+  for (a host that clips output without saying so cannot be detected); any other read is
+  reported as `unread <sha>: <reason>`, is evidence for nothing, and is not recorded. The
+  multi-commit page is no longer granted to the Claude skill. Plugin versions: Claude `0.5.51`,
+  Codex `0.3.49`, OpenCode `0.3.45`, Kimi `0.2.37`, Antigravity `0.2.28`, Cursor `0.1.5`.
+
 - **A chunk edit or delete refused for a line separator other than LF names the repair, not
   "reindex and retry" (#3713).** A source holding U+2028, U+2029, U+0085, a vertical tab, a
   form feed or U+001C–U+001E was answered with the stale-provenance advice, which cannot

@@ -1,6 +1,6 @@
 {
   "name": "memtomem",
-  "version": "0.5.50",
+  "version": "0.5.51",
   "description": "Safe, explicit memory search and persistence workflows backed by the memtomem MCP server",
   "author": {
     "name": "memtomem",
