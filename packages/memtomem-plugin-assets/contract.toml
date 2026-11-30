@@ -8,15 +8,15 @@ mcp_extras = ["onnx"]
 extra_tools = ["mem_update_coverage"]
 
 [plugins]
-claude_version = "0.5.49"
-codex_version = "0.3.47"
+claude_version = "0.5.50"
+codex_version = "0.3.48"
 automation_version = "0.3.29"
-opencode_version = "0.3.43"
-kimi_version = "0.2.35"
+opencode_version = "0.3.44"
+kimi_version = "0.2.36"
 hermes_version = "0.1.31"
 hermes_memory_version = "0.2.2"
-antigravity_version = "0.2.26"
-cursor_version = "0.1.3"
+antigravity_version = "0.2.27"
+cursor_version = "0.1.4"
 openclaw_version = "0.1.7"
 
 [opencode]
