@@ -61,13 +61,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 - **The same repair is named once the file has been reindexed with the character in it
   (#3793).** That reindex, by hand or by the file watcher, stores every chunk of the file
-  read-only, and MCP `mem_edit` and `mem_delete` and the Web UI's edit and delete then answered
-  only the generic read-only refusal. They now check the file, through the same gates and read an
-  edit takes, and name the character, its line and the repair when it is there; the generic
-  refusal stays when it is not. Such a chunk now meets those gates before it is answered: a file
-  that has since gained content that may not be indexed is refused and held, as for any edit, and
-  a `project_shared` chunk is asked for confirmation first. The editor's source view, which the
-  Web UI opens before an edit, still shows the generic refusal for such a chunk.
+  read-only, and MCP `mem_edit` and `mem_delete`, the Web UI's delete and the chunk edit API
+  (`PATCH /api/chunks/{id}`) then answered only the generic read-only refusal. They now check the
+  file, through the same gates and read an edit takes, and name the character, its line and the
+  repair when it is there; the generic refusal stays when it is not, and when the file cannot be
+  read. Such a chunk now meets those gates before it is answered: a file that has since gained
+  content that may not be indexed is refused and held, as for any edit, and a `project_shared`
+  chunk is asked for confirmation first. Editing in the Web UI is unchanged: its editor opens the
+  source view first, which still shows the generic refusal for such a chunk.
 
 - Double-quote the `uvx --from` requirements in the Context Portal, server CLI help, and AnyIO
   guide so the commands can be copied into Windows Command Prompt (#3497).
