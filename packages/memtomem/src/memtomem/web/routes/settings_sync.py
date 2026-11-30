@@ -624,6 +624,17 @@ async def get_settings_sync(
     ),
 ) -> dict:
     """Return structured settings sync status with conflict details."""
+    # Every tier is stat'ed, read and parsed, so a tier on a slow mount would
+    # hold the event loop for the whole report (#3680). The report only reads:
+    # it owes neither ``pinned_host_homes`` nor ``abandon_sync_on_exit``, both
+    # of which guard a worker's late *write* (#2211, #2218), and a fresh pin
+    # would add a ``$KIMI_CODE_HOME`` expansion this Claude-only report never
+    # made before.
+    return await asyncio.to_thread(_settings_sync_report, project_root, target_scope)
+
+
+def _settings_sync_report(project_root: Path, target_scope: TargetScope) -> dict:
+    """Body of :func:`get_settings_sync`, run in a worker thread."""
     canonical_path = project_root / CANONICAL_SETTINGS_FILE
     target_path = _claude_target(project_root, target_scope)
     payload = _compare_hooks(canonical_path, target_path)
