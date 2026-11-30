@@ -1169,6 +1169,6 @@ async def add_memory(
     return AddMemoryResponse(
         file=str(target),
         indexed_chunks=stats.indexed_chunks,
-        # Excluded, or replaced by a link, while the entry was appended.
-        warning=append_warning(stats, judged),
+        # Excluded or relinked while the entry was appended, or already open-fenced (#3632).
+        warning=append_warning(stats, judged, appended),
     )

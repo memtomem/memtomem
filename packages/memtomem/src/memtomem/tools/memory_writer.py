@@ -339,6 +339,11 @@ def entry_open_fence(
     no fence reader sees costs a retry; letting one through costs the index of
     every later entry.
 
+    A file that already ends inside an open fence is not refused here: the
+    append is written, and a Markdown file's note is given by
+    ``memory_mutation.preexisting_open_fence_notice`` unless an exclusion or
+    relink notice takes its place (``append_warning``, #3632).
+
     Callers pass the same ``content``, ``title`` and ``tags`` they pass to
     :func:`append_entry`, and call this before their privacy guard.
     """

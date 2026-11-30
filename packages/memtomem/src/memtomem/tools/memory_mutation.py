@@ -54,7 +54,7 @@ if TYPE_CHECKING:
     from uuid import UUID
 
     from memtomem.models import Chunk, ChunkMetadata, IndexingStats
-    from memtomem.tools.memory_writer import JudgedSource, PreImage
+    from memtomem.tools.memory_writer import Appended, JudgedSource, PreImage
 
 logger = logging.getLogger(__name__)
 
@@ -381,19 +381,65 @@ async def refuse_changed_append(index_engine, path: Path, judged: JudgedSource, 
     )
 
 
-def append_warning(stats: IndexingStats, judged: JudgedSource) -> str | None:
-    """What an append that landed tells its caller when the re-index did not index it.
+def append_warning(stats: IndexingStats, judged: JudgedSource, appended: Appended) -> str | None:
+    """What an append that landed tells its caller when its entry may not be indexed as written.
 
     An exclusion installed between the append and its re-index (#3165), or
     the file replaced by a symlink in that window, which the re-index holds
-    rather than following (#3289). The entry is on disk either way, so it is a
-    warning, not a failure: a failure would invite the caller to append it again.
+    rather than following (#3289). Otherwise, a file that already ended inside
+    an open code fence before the append (:func:`preexisting_open_fence_notice`,
+    #3632). The entry is on disk in every case, so it is a warning, not a
+    failure: a failure would invite the caller to append it again.
     """
     if stats.excluded_files:
         return EXCLUDED_AFTER_APPEND_NOTICE
     if stats.relinked_files:
         return relinked_after_write_notice("entry", fold_path_form(str(judged.source_path)))
-    return None
+    return preexisting_open_fence_notice(judged, appended)
+
+
+def preexisting_open_fence_notice(judged: JudgedSource, appended: Appended) -> str | None:
+    """The note for an append to a file that already ended inside an open code fence (#3632).
+
+    Every entry writer refuses an entry that would leave a fence open
+    (``memory_writer.entry_open_fence``, #3618), but a file can already end
+    inside one: an entry written before that, a truncated record, a hand edit.
+    The Markdown chunker reads an unclosed fence as running to the end of the
+    file, so what is appended after it may be read as code: no chunk, heading
+    or tags of its own. The append is not refused, which would leave the file
+    unwritable until someone repaired it, and nothing is repaired here; the
+    caller is told which line opened the fence.
+
+    It judges the bytes the preflight read (``judged.data``), in the view
+    ``entry_open_fence`` uses (indexer text, wikilinks resolved), and says
+    nothing about how the appended text itself pairs with that fence: an entry
+    whose own fence markers re-pair it can still be indexed in part, which is
+    why the note says "may". ``None`` when nothing was appended, or when the
+    file is not one the Markdown chunker reads.
+    """
+    from memtomem._runtime_paths import scrub_text
+    from memtomem.chunking.markdown import (
+        MARKDOWN_EXTENSIONS,
+        resolve_wikilinks,
+        unclosed_fence_opener,
+    )
+    from memtomem.indexing.redaction_exemption import indexer_text
+
+    if not appended.text or judged.source_path.suffix not in MARKDOWN_EXTENSIONS:
+        return None
+    # Wikilinks never span a newline, so the line number is the file's own.
+    opener = unclosed_fence_opener(resolve_wikilinks(indexer_text(judged.data, errors="replace")))
+    if opener is None:
+        return None
+    run, line = opener
+    # Every line separator is unprintable, so the path cannot split the note
+    # into apparent result lines, nor carry a terminal escape to the CLI.
+    return (
+        f"{scrub_text(str(judged.source_path))}: before this write, the Markdown index read "
+        f"the file as ending inside a {run} code fence opened at line {line}, so what this "
+        "write added may be read as code inside that fence. The entry was written; check "
+        f"line {line} of the file."
+    )
 
 
 def outcome_after_restore(restore: RestoreOutcome) -> MutationOutcome:
