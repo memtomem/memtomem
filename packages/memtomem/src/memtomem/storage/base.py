@@ -374,6 +374,10 @@ class StorageBackend(Protocol):
     async def count_chunks_by_source(
         self, source_file: Path, *, exclude_hidden: bool = False, as_stored: bool = False
     ) -> int: ...
+    # Whether any stored chunk of the source is a masked projection
+    # (``redaction_count`` other than 0) — the raw-text routes' refusal, asked without
+    # materialising the source's chunks.
+    async def source_has_redacted_chunks(self, source_file: Path) -> bool: ...
     # Batch sibling of the above (#2261). Two contract points:
     #   * **Sparse** — a file with no chunks is absent, not zero — and keys are
     #     the caller's own Path objects, so two spellings that normalise to one

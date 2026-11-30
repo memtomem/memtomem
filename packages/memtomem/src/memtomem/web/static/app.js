@@ -4124,7 +4124,8 @@ function _resultSnippet(r, n, query) {
   const body = content.slice(span.length).replace(/^(?:[ \t]*\n)+/, '');
   if (!body.trim()) return whole;
   const snippet = truncate(body, n);
-  // ``highlightText`` escapes before marking, so a ``<mark>`` is always its own.
+  // ``highlightText`` matches the text before escaping it, so a ``<mark>`` is
+  // always its own and always a match in the text itself.
   if (query && !highlightText(snippet, query).includes('<mark>')
       && highlightText(whole, query).includes('<mark>')) {
     return whole;
@@ -8271,19 +8272,27 @@ async function findSimilar() {
  * Safely escapes all content to prevent XSS.
  */
 function highlightText(text, query) {
-  const escaped = escapeHtml(text);
-  if (!query) return escaped;
+  const raw = String(text);
+  if (!query) return escapeHtml(raw);
 
   // Split query into non-empty tokens (word characters, 2+ chars)
   const tokens = query.split(/\s+/).filter(t => t.length >= 2);
-  if (!tokens.length) return escaped;
+  if (!tokens.length) return escapeHtml(raw);
 
   // Build alternation regex from escaped token literals
   const pattern = tokens
     .map(t => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
     .join('|');
-  const re = new RegExp(`(${pattern})`, 'gi');
-  return escaped.replace(re, '<mark>$1</mark>');
+  // Matched against the text, not its escaped HTML, so a query such as ``amp``
+  // or ``lt`` cannot mark the inside of an entity the escaping added.
+  const re = new RegExp(pattern, 'gi');
+  let html = '';
+  let last = 0;
+  for (const m of raw.matchAll(re)) {
+    html += escapeHtml(raw.slice(last, m.index)) + '<mark>' + escapeHtml(m[0]) + '</mark>';
+    last = m.index + m[0].length;
+  }
+  return html + escapeHtml(raw.slice(last));
 }
 
 function escapeHtml(str) {

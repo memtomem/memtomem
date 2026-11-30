@@ -140,6 +140,15 @@ describe('search result snippet frontmatter (#3092)', () => {
     expect(searchSnippet(w, result(A, BASIC), '').textContent).toBe(BASIC);
   });
 
+  it('does not take an escaped entity in the body for a hit', async () => {
+    const w = await boot();
+    // ``&`` is escaped to ``&amp;``; the query must not match inside it.
+    const content = '---\nowner: amp\n---\n\nA & B';
+    const el = searchSnippet(w, result(A, content, true), 'amp');
+    expect(el.textContent).toBe(content);
+    expect([...el.querySelectorAll('mark')].map((m) => m.textContent)).toEqual(['amp']);
+  });
+
   it('shows markup in the block as text, not as HTML', async () => {
     const w = await boot();
     const { content } = CASES.markup;
@@ -174,5 +183,19 @@ describe('similar card and related list snippets (#3092)', () => {
     w.eval(`_relatedResults = ${JSON.stringify([result(A, BASIC, true)])}; _renderRelatedList();`);
     const el = w.document.querySelector('#related-list .similar-item-snippet');
     expect(el.textContent).toBe('Redis LRU eviction.');
+  });
+});
+
+describe('highlightText', () => {
+  it('marks matches in the text and escapes everything around them', async () => {
+    const w = await boot();
+    expect(w.highlightText('A & B <lt> amp', 'amp lt')).toBe(
+      'A &amp; B &lt;<mark>lt</mark>&gt; <mark>amp</mark>',
+    );
+    expect(w.highlightText('<b>x</b>', '<b>')).toBe('<mark>&lt;b&gt;</mark>x&lt;/b&gt;');
+    expect(w.highlightText('a & b', '')).toBe('a &amp; b');
+    expect(w.highlightText('Quote "q" QUOTE', 'quote')).toBe(
+      '<mark>Quote</mark> &quot;q&quot; <mark>QUOTE</mark>',
+    );
   });
 });

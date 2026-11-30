@@ -10,8 +10,11 @@ gives, as ``leading_frontmatter`` on each result. Every chunk here comes from
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import json
+import os
+import stat
 from pathlib import Path
 from uuid import uuid4
 
@@ -356,3 +359,165 @@ async def test_a_parser_error_is_false_and_search_still_answers(bm25_only_compon
     body = await _get(comp, "/api/search", source_exact=str(source), top_k=10)
 
     assert _flag_of(body, chunk.id) is False
+
+
+# ---------------------------------------------------------------------------
+# The file read: what reaches the path after the resolver passed it.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="named pipes are POSIX")
+async def test_a_source_replaced_by_a_named_pipe_is_false_without_waiting(
+    bm25_only_components,
+):
+    """The resolver's checks pass a FIFO (it exists, is no symlink, has size 0)."""
+    comp, directory = bm25_only_components
+    source, chunk = await _index(comp, directory, BASIC.encode("utf-8"))
+    source.unlink()
+    os.mkfifo(source)
+    try:
+        flags = await asyncio.wait_for(
+            _fm().leading_frontmatter_flags(comp.storage, [chunk], project_context_root=None),
+            timeout=10,
+        )
+    finally:
+        # A read blocked on the pipe (the defect) is released, so the worker
+        # thread does not keep the test run from exiting.
+        try:
+            os.close(os.open(source, os.O_WRONLY | os.O_NONBLOCK))
+        except OSError:
+            pass
+
+    assert flags == [False]
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="named pipes are POSIX")
+async def test_a_named_pipe_holding_the_frontmatter_is_never_read(
+    bm25_only_components, monkeypatch
+):
+    """Not answered from whatever a pipe delivers: only a regular file is read."""
+    comp, directory = bm25_only_components
+    source, chunk = await _index(comp, directory, BASIC.encode("utf-8"))
+    source.unlink()
+    os.mkfifo(source)
+    # A reader held open keeps the written bytes queued after the writer
+    # closes, so a probe that reads the pipe gets them and then EOF.
+    held = os.open(source, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        writer = os.open(source, os.O_WRONLY | os.O_NONBLOCK)
+        os.write(writer, BASIC.encode("utf-8"))
+        os.close(writer)
+        fifo_reads: list[int] = []
+        real_read = os.read
+
+        def _read(fd, n):
+            if stat.S_ISFIFO(os.fstat(fd).st_mode):
+                fifo_reads.append(fd)
+            return real_read(fd, n)
+
+        monkeypatch.setattr(os, "read", _read)
+        flags = await asyncio.wait_for(
+            _fm().leading_frontmatter_flags(comp.storage, [chunk], project_context_root=None),
+            timeout=10,
+        )
+    finally:
+        os.close(held)
+
+    assert flags == [False]
+    assert fifo_reads == []
+
+
+@pytest.mark.skipif(not Path("/dev/fd").is_dir(), reason="needs /dev/fd to count descriptors")
+def test_a_source_replaced_by_a_directory_is_none_and_closes_its_descriptor(tmp_path):
+    path = tmp_path / "note.md"
+    path.mkdir()
+    before = len(os.listdir("/dev/fd"))
+
+    spans = [_fm()._read_span(path) for _ in range(20)]
+
+    assert spans == [None] * 20
+    assert len(os.listdir("/dev/fd")) == before
+
+
+def test_the_read_asks_for_at_most_one_byte_past_the_limit(tmp_path, monkeypatch):
+    limit = sources_routes.MAX_SOURCE_READ_BYTES
+    path = tmp_path / "grown.md"
+    path.write_bytes(BASIC.encode("utf-8") + b"x" * (3 * limit))
+    received: list[int] = []
+    real_read = os.read
+
+    def _read(fd, n):
+        part = real_read(fd, n)
+        received.append(len(part))
+        return part
+
+    monkeypatch.setattr(os, "read", _read)
+
+    assert _fm()._read_span(path) is None
+    # Read through the counted call, and no further than one byte past the limit.
+    assert received and sum(received) == limit + 1
+
+
+@pytest.mark.parametrize("extra, expected", [(0, True), (1, False)])
+def test_the_size_limit_holds_across_short_reads(tmp_path, monkeypatch, extra, expected):
+    limit = sources_routes.MAX_SOURCE_READ_BYTES
+    head = BASIC.encode("utf-8")
+    path = tmp_path / "big.md"
+    path.write_bytes(head + b"x" * (limit - len(head) + extra))
+    real_read = os.read
+    monkeypatch.setattr(os, "read", lambda fd, n: real_read(fd, min(n, 4096)))
+
+    span = _fm()._read_span(path)
+
+    assert (span is not None) is expected
+
+
+@pytest.mark.parametrize("extra, expected", [(0, True), (1, False)])
+def test_the_read_itself_enforces_the_size_limit(tmp_path, extra, expected):
+    """Judged on the bytes read, not on a ``stat`` the file can outgrow."""
+    limit = sources_routes.MAX_SOURCE_READ_BYTES
+    head = BASIC.encode("utf-8")
+    path = tmp_path / "big.md"
+    path.write_bytes(head + b"x" * (limit - len(head) + extra))
+
+    span = _fm()._read_span(path)
+
+    assert (span is not None) is expected
+
+
+async def test_the_masked_projection_gate_does_not_list_the_source(
+    bm25_only_components, monkeypatch
+):
+    comp, directory = bm25_only_components
+    _, chunk = await _index(comp, directory, BASIC.encode("utf-8"))
+
+    async def _no_listing(*_args, **_kwargs):
+        raise AssertionError("listed every chunk of the source")
+
+    monkeypatch.setattr(comp.storage, "list_chunks_by_source", _no_listing)
+
+    flags = await _fm().leading_frontmatter_flags(comp.storage, [chunk], project_context_root=None)
+
+    assert flags == [True]
+
+
+@pytest.mark.parametrize("count", [1, -1])
+async def test_a_masked_later_chunk_makes_the_first_chunk_false(bm25_only_components, count):
+    """Any masked row refuses the file, not only the row being answered.
+
+    Any count other than 0, as the listing this replaced judged it by truthiness.
+    """
+    comp, directory = bm25_only_components
+    text = BASIC + "".join(f"\n## Part {i}\n\n" + "words " * 200 + "\n" for i in range(3))
+    source, first = await _index(comp, directory, text.encode("utf-8"))
+    chunks = await comp.storage.list_chunks_by_source(source)
+    later = max(chunks, key=lambda c: c.metadata.start_line)
+    assert later.id != first.id
+    assert not await comp.storage.source_has_redacted_chunks(source)
+    later.metadata = dataclasses.replace(later.metadata, redaction_count=count)
+    await comp.storage.upsert_chunks([later])
+    assert await comp.storage.source_has_redacted_chunks(source)
+
+    flags = await _fm().leading_frontmatter_flags(comp.storage, [first], project_context_root=None)
+
+    assert flags == [False]

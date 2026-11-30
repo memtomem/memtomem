@@ -17,6 +17,7 @@ from pathlib import Path
 from fastapi import HTTPException
 
 from memtomem.chunking.markdown import MARKDOWN_EXTENSIONS, leading_frontmatter
+from memtomem.indexing.redaction_exemption import indexer_text
 from memtomem.search.visibility import resolve_visible_chunk
 
 logger = logging.getLogger(__name__)
@@ -36,8 +37,35 @@ def _may_open_with_frontmatter(chunk) -> bool:
     )
 
 
-async def _source_text(storage, source_file) -> str | None:
-    """The file behind the stored key, read as the indexer reads it, or None."""
+def _read_span(path: Path) -> str | None:
+    """The file's leading frontmatter as the chunker saw it, or None.
+
+    Runs in a worker thread: the read and the parse both scale with the file,
+    and a search probes up to ``PROBE_SOURCE_LIMIT`` of them.
+    """
+    # The pid-file probe's reader, reused. It checks that the path is a regular
+    # file without following a link, then opens it without blocking and checks
+    # the descriptor again, so a FIFO, device or directory at the path is
+    # refused before any read and a FIFO swapped in after the first check does
+    # not block the open. It refuses a file past the limit from the bytes it
+    # read, not from an earlier ``stat``.
+    from memtomem.cli._liveness import _read_bounded_regular_file
+    from memtomem.web.routes.sources import MAX_SOURCE_READ_BYTES
+
+    data = _read_bounded_regular_file(path, MAX_SOURCE_READ_BYTES)
+    if data is None:
+        return None
+    # Decoded as the indexer reads (``Path.read_text``: UTF-8, universal
+    # newlines), so the span below is the one the chunker saw.
+    try:
+        text = indexer_text(data)
+    except UnicodeDecodeError:
+        text = indexer_text(data, errors="replace")
+    return leading_frontmatter(text)
+
+
+async def _source_span(storage, source_file) -> str | None:
+    """The leading frontmatter of the file behind the stored key, or None."""
     from memtomem.web.routes.sources import resolve_readable_source
 
     # The raw-text gates, unchanged: they judge visibility on the file a read
@@ -48,25 +76,13 @@ async def _source_text(storage, source_file) -> str | None:
         # ``OSError``: the resolver's own filesystem checks, e.g. a source
         # removed between its ``exists()`` and ``stat()``.
         return None
-
-    def _read() -> str:
-        # As the indexer reads (``IndexEngine`` file read), so the span below is
-        # the one the chunker saw.
-        try:
-            return path.read_text(encoding="utf-8")
-        except UnicodeDecodeError:
-            return path.read_text(encoding="utf-8", errors="replace")
-
     try:
-        return await asyncio.to_thread(_read)
+        return await asyncio.to_thread(_read_span, path)
     except OSError:
         return None
 
 
-def _content_opens_with(content: str, text: str | None) -> bool:
-    if text is None:
-        return False
-    span = leading_frontmatter(text)
+def _content_opens_with(content: str, span: str | None) -> bool:
     if span is None:
         return False
     block = span.rstrip("\n")
@@ -82,8 +98,8 @@ async def chunk_opens_with_frontmatter(storage, chunk) -> bool:
     """The answer for one chunk the caller has already screened."""
     if not _may_open_with_frontmatter(chunk):
         return False
-    text = await _source_text(storage, chunk.metadata.source_file)
-    return _content_opens_with(chunk.content, text)
+    span = await _source_span(storage, chunk.metadata.source_file)
+    return _content_opens_with(chunk.content, span)
 
 
 async def leading_frontmatter_flags(
@@ -97,13 +113,13 @@ async def leading_frontmatter_flags(
     but its id may not — an out-of-project ``scope=project_shared`` hit, or a
     row held since retrieval — answers ``False`` without opening the file. The
     re-read row must still hold the content being annotated. Only the file's
-    text is shared between results of one source. The first
+    span is shared between results of one source. The first
     ``PROBE_SOURCE_LIMIT`` distinct sources among the candidates, in rank
     order, are the ones answered; a candidate of any later source is ``False``.
     """
     flags = [False] * len(chunks)
     slots: set[str] = set()
-    texts: dict[str, str | None] = {}
+    spans: dict[str, str | None] = {}
     for i, chunk in enumerate(chunks):
         if not _may_open_with_frontmatter(chunk):
             continue
@@ -115,13 +131,13 @@ async def leading_frontmatter_flags(
         # A display hint: a failure answers ``False`` and the snippet shows the
         # content as it always has.
         try:
-            flags[i] = await _answer(storage, chunk, key, texts, project_context_root)
+            flags[i] = await _answer(storage, chunk, key, spans, project_context_root)
         except Exception:
             logger.debug("frontmatter probe failed for chunk %s", chunk.id, exc_info=True)
     return flags
 
 
-async def _answer(storage, chunk, key, texts, project_context_root) -> bool:
+async def _answer(storage, chunk, key, spans, project_context_root) -> bool:
     fresh = await resolve_visible_chunk(
         storage, chunk.id, project_context_root=project_context_root
     )
@@ -132,8 +148,8 @@ async def _answer(storage, chunk, key, texts, project_context_root) -> bool:
         or not _may_open_with_frontmatter(fresh)
     ):
         return False
-    if key not in texts:
+    if key not in spans:
         # Set first: a read that raises is not retried for the source's other rows.
-        texts[key] = None
-        texts[key] = await _source_text(storage, key)
-    return _content_opens_with(chunk.content, texts[key])
+        spans[key] = None
+        spans[key] = await _source_span(storage, key)
+    return _content_opens_with(chunk.content, spans[key])
