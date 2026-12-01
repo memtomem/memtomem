@@ -52,8 +52,8 @@ describe('hooks duplicate-tier banner (#1247 id 32)', () => {
     const window = await bootHooksPanel({
       ...BASE_SYNC,
       duplicate_tier_warnings: [
-        dup('user', '/home/u/.claude/settings.json', 2),
-        dup('project_local', '/proj/.claude/settings.local.json', 1),
+        dup('user', '~/.claude/settings.json', 2),
+        dup('project_local', '.claude/settings.local.json', 1),
       ],
     });
     const el = window.document.getElementById('hooks-duplicate-banner');
@@ -67,7 +67,7 @@ describe('hooks duplicate-tier banner (#1247 id 32)', () => {
     expect(rows.length).toBe(2);
     expect(rows[0].textContent).toContain('2');
     expect(rows[0].textContent).toContain('user');
-    expect(rows[0].textContent).toContain('/home/u/.claude/settings.json');
+    expect(rows[0].textContent).toContain('~/.claude/settings.json');
     expect(rows[0].textContent).toContain(
       'mm context settings-migrate --from=user --to=project_shared',
     );
@@ -80,7 +80,7 @@ describe('hooks duplicate-tier banner (#1247 id 32)', () => {
     const window = await bootHooksPanel({
       ...BASE_SYNC,
       target_scope: 'user',
-      duplicate_tier_warnings: [dup('project_shared', '/proj/.claude/settings.json', 1)],
+      duplicate_tier_warnings: [dup('project_shared', '.claude/settings.json', 1)],
     });
     const el = window.document.getElementById('hooks-duplicate-banner');
     expect(el.textContent).toContain(
@@ -91,7 +91,7 @@ describe('hooks duplicate-tier banner (#1247 id 32)', () => {
   it('stays hidden with no duplicates and clears after a clean re-fetch', async () => {
     const window = await bootHooksPanel({
       ...BASE_SYNC,
-      duplicate_tier_warnings: [dup('user', '/home/u/.claude/settings.json', 1)],
+      duplicate_tier_warnings: [dup('user', '~/.claude/settings.json', 1)],
     });
     const el = window.document.getElementById('hooks-duplicate-banner');
     expect(el.hidden).toBe(false);
@@ -119,7 +119,7 @@ describe('hooks duplicate-tier banner (#1247 id 32)', () => {
   it('clears the banner when a scoped refetch fails (no stale --to hint)', async () => {
     const window = await bootHooksPanel({
       ...BASE_SYNC,
-      duplicate_tier_warnings: [dup('user', '/home/u/.claude/settings.json', 1)],
+      duplicate_tier_warnings: [dup('user', '~/.claude/settings.json', 1)],
     });
     const el = window.document.getElementById('hooks-duplicate-banner');
     expect(el.hidden).toBe(false);
@@ -141,7 +141,7 @@ describe('hooks duplicate-tier banner (#1247 id 32)', () => {
   it('langchange does not resurrect a cleared banner from the stale cache', async () => {
     const window = await bootHooksPanel({
       ...BASE_SYNC,
-      duplicate_tier_warnings: [dup('user', '/home/u/.claude/settings.json', 1)],
+      duplicate_tier_warnings: [dup('user', '~/.claude/settings.json', 1)],
     });
     const el = window.document.getElementById('hooks-duplicate-banner');
     expect(el.hidden).toBe(false);
