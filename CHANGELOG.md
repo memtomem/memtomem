@@ -44,6 +44,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   during the checks all answer `404 Source file not found on disk.`, as a missing file does
   (a failed read was a `500`). The preview's `size` is the number of bytes served.
 
+- **A Web UI detail save no longer reports failure when its edit history cannot be stored
+  (#3774).** The save keeps the chunk's previous text in this browser's local storage after
+  the edit is written. When that storage was full, or held a value that was not a list of
+  entries, the error landed in the save's failure path: a committed edit showed "save failed",
+  and the steps after it (refreshing stats and the source browser, closing the panel) were
+  skipped. The save now finishes either way. A history write that fails shows a separate
+  warning that History could not keep the previous version; a malformed stored value is
+  replaced on the next successful write, keeping its well-formed entries. An entry whose time
+  cannot be read is listed with an unknown time instead of breaking the History panel. New
+  entries also record the source path reported when they were saved. This adds no way to
+  reach history kept under a chunk id that an edit retired from the chunk the edit became;
+  that remains open on #3774.
+
 - **A search result's snippet starts at the note's body, not at its YAML frontmatter (#3092).**
   The Search tab, the similar-chunks card and the related-chunks list cut the snippet from the
   start of the indexed content, so a note opening with `---` / `tags: […]` / `---` showed that

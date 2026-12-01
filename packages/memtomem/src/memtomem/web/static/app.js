@@ -4278,8 +4278,11 @@ qs('d-save-btn').addEventListener('click', async () => {
     // History push must follow a confirmed write — pushing before the
     // request would pollute the undo stack with a no-op entry when the
     // user cancels the redaction-blocked confirm dialog. History keeps the
-    // indexed content it has always kept.
-    _pushHistory(chunkId, indexed);
+    // indexed content it has always kept. It cannot fail the save: the write
+    // is on disk, and every step below still has to run (#3774).
+    if (!_pushHistory(chunkId, indexed, resp.source_file || sourcePath)) {
+      showToast(t('toast.history_not_saved'), 'warning');
+    }
     // ``saveChunkBody`` already showed a held re-index's warning (#2923).
     if (!resp.warning) showToast(t('toast.chunk_saved'), 'success');
     // The save re-indexed the file, so the chunk's id and span can have
@@ -9826,16 +9829,37 @@ qs('export-all-btn').addEventListener('click', () => {
 const _HIST_PREFIX = 'm2m-hist-';
 const _HIST_MAX = 5;
 
+// Only well-formed entries: whatever else is stored under the key (another
+// version's shape, a hand edit, a truncated write) must neither break the
+// History panel nor the save that pushes the next entry. A ``ts`` that is not
+// a parseable date string becomes ``null`` and is shown as an unknown time.
 function _getHistory(chunkId) {
-  try { return JSON.parse(localStorage.getItem(_HIST_PREFIX + chunkId) || '[]'); }
+  let stored;
+  try { stored = JSON.parse(localStorage.getItem(_HIST_PREFIX + chunkId) || '[]'); }
   catch (_) { return []; }
+  if (!Array.isArray(stored)) return [];
+  return stored
+    .filter(h => h !== null && typeof h === 'object' && typeof h.content === 'string')
+    .map(h => ({
+      ...h,
+      ts: typeof h.ts === 'string' && !Number.isNaN(Date.parse(h.ts)) ? h.ts : null,
+    }));
 }
 
-function _pushHistory(chunkId, content) {
-  const hist = _getHistory(chunkId);
-  hist.unshift({ content, ts: new Date().toISOString() });
-  hist.splice(_HIST_MAX);
-  localStorage.setItem(_HIST_PREFIX + chunkId, JSON.stringify(hist));
+// Runs after the save's write has committed, so it reports failure instead of
+// throwing it: a full storage must not turn a committed save into a failed one
+// (#3774). ``source`` is the source path the save reported.
+function _pushHistory(chunkId, content, source) {
+  try {
+    const hist = _getHistory(chunkId);
+    hist.unshift({ content, ts: new Date().toISOString(), source });
+    hist.splice(_HIST_MAX);
+    localStorage.setItem(_HIST_PREFIX + chunkId, JSON.stringify(hist));
+    return true;
+  } catch (err) {
+    console.warn('[history] could not store an edit history entry', err);
+    return false;
+  }
 }
 
 function _updateHistoryBtn(chunkId) {
@@ -9856,8 +9880,8 @@ qs('d-history-btn').addEventListener('click', () => {
     list.innerHTML = hist.map((h, i) => `
       <div class="similar-item" data-idx="${i}" style="cursor:pointer">
         <div class="similar-item-header">
-          <span class="badge badge-gray" style="font-size:0.65rem">${relativeTime(h.ts)}</span>
-          <span style="font-size:0.65rem;color:var(--muted)">${escapeHtml(new Date(h.ts).toLocaleString())}</span>
+          <span class="badge badge-gray" style="font-size:0.65rem">${h.ts === null ? escapeHtml(t('search.detail_history_time_unknown')) : relativeTime(h.ts)}</span>
+          <span style="font-size:0.65rem;color:var(--muted)">${h.ts === null ? '' : escapeHtml(new Date(h.ts).toLocaleString())}</span>
         </div>
         <div class="similar-item-snippet">${escapeHtml(truncate(h.content, 80))}</div>
       </div>`).join('');
