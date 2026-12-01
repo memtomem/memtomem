@@ -42,6 +42,7 @@ class ProfileSpec:
     embedding_models: dict[str, tuple[str, int]] | None
     tokenizer: str = "unicode61"
     reranker: RerankerSpec | None = None
+    embedding_provider: str = "onnx"
 
 
 MULTILINGUAL_RERANKER = "jinaai/jina-reranker-v2-base-multilingual"
@@ -80,6 +81,12 @@ E5_MODELS = {
     "cross_language": ("intfloat/multilingual-e5-small", 384),
 }
 E5_TOKENIZER = "kiwipiepy"
+# The `minimal` preset: no embedding provider, BM25 over `unicode61`.
+NONE_MODELS = {
+    "english": ("", 0),
+    "korean": ("", 0),
+    "cross_language": ("", 0),
+}
 
 PROFILES: dict[str, ProfileSpec] = {
     "language_specific": ProfileSpec(None),
@@ -90,7 +97,14 @@ PROFILES: dict[str, ProfileSpec] = {
     "e5_kiwipiepy_jina": ProfileSpec(E5_MODELS, E5_TOKENIZER, JINA_FP32),
     "e5_kiwipiepy_jina_int8": ProfileSpec(E5_MODELS, E5_TOKENIZER, JINA_INT8),
     "e5_kiwipiepy_gte": ProfileSpec(E5_MODELS, E5_TOKENIZER, GTE_INT8),
+    # The stacks the `minimal` and `english` `mm init` presets configure.
+    "minimal": ProfileSpec(NONE_MODELS, "unicode61", embedding_provider="none"),
+    "e5_unicode61": ProfileSpec(E5_MODELS, "unicode61"),
 }
+# Run only when named in `--profiles`, so a run without it, the README's
+# reproduce commands and the committed reports select what they did before.
+OPT_IN_PROFILES = frozenset({"minimal", "e5_unicode61"})
+DEFAULT_PROFILES = tuple(name for name in PROFILES if name not in OPT_IN_PROFILES)
 
 # delta name -> (candidate profile, control profile)
 DELTAS: dict[str, tuple[str, str]] = {
@@ -101,6 +115,9 @@ DELTAS: dict[str, tuple[str, str]] = {
     "jina_int8_on_e5_kiwipiepy": ("e5_kiwipiepy_jina_int8", "e5_kiwipiepy"),
     "gte_on_e5_kiwipiepy": ("e5_kiwipiepy_gte", "e5_kiwipiepy"),
     "jina_int8_vs_jina_on_e5_kiwipiepy": ("e5_kiwipiepy_jina_int8", "e5_kiwipiepy_jina"),
+    # Not a dense-only delta: E5 also changes chunk budgets and the input prefix.
+    "e5_unicode61_vs_minimal": ("e5_unicode61", "minimal"),
+    "kiwipiepy_on_e5": ("e5_kiwipiepy", "e5_unicode61"),
 }
 
 # Files fastembed 0.8 downloads for a Hugging Face model besides model_file and
@@ -271,6 +288,15 @@ def _peak_rss_bytes() -> int:
     return int(raw if sys.platform == "darwin" else raw * 1024)
 
 
+def _installed_version(distribution: str) -> str | None:
+    """The installed version, or None: fastembed is the optional ``[onnx]`` extra,
+    which a BM25-only profile does not need."""
+    try:
+        return importlib.metadata.version(distribution)
+    except importlib.metadata.PackageNotFoundError:
+        return None
+
+
 def run_profile(name: str, *, runs: int, reranker_pool: int) -> dict[str, Any]:
     """Run one profile in this process; meant for the child process only."""
     import asyncio
@@ -289,6 +315,7 @@ def run_profile(name: str, *, runs: int, reranker_pool: int) -> dict[str, Any]:
             tokenizer=spec.tokenizer,
             reranker_model=spec.reranker.model if spec.reranker else None,
             reranker_pool=reranker_pool,
+            embedding_provider=spec.embedding_provider,
         )
     )
     wall_s = time.perf_counter() - started
@@ -308,7 +335,7 @@ def run_profile(name: str, *, runs: int, reranker_pool: int) -> dict[str, Any]:
         "corpus": report["corpus"],
         "environment": {
             **report["environment"],
-            "fastembed": importlib.metadata.version("fastembed"),
+            "fastembed": _installed_version("fastembed"),
             "python": platform.python_version(),
             "platform": platform.platform(),
         },
@@ -353,7 +380,7 @@ def compare(
     *,
     runs: int = 1,
     reranker_pool: int = 20,
-    profiles: tuple[str, ...] = tuple(PROFILES),
+    profiles: tuple[str, ...] = DEFAULT_PROFILES,
     run_child: Callable[..., dict[str, Any]] = _run_child,
 ) -> dict[str, Any]:
     unknown = [name for name in profiles if name not in PROFILES]
@@ -418,8 +445,11 @@ def main() -> int:
     parser.add_argument("--reranker-pool", type=int, default=20)
     parser.add_argument(
         "--profiles",
-        default=",".join(PROFILES),
-        help=f"comma-separated profiles to run (default: all of {', '.join(PROFILES)})",
+        default=",".join(DEFAULT_PROFILES),
+        help=(
+            f"comma-separated profiles to run (default: {', '.join(DEFAULT_PROFILES)}; "
+            f"run only when named: {', '.join(sorted(OPT_IN_PROFILES))})"
+        ),
     )
     parser.add_argument("--run-profile", help=argparse.SUPPRESS)
     parser.add_argument("--output", type=Path, required=True)

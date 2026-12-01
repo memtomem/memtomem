@@ -54,6 +54,22 @@ PYTHONHASHSEED=0 OMP_NUM_THREADS=1 uv run python \
   --output tools/retrieval-eval/dimension_sweep_v2.json
 ```
 
+`compare_models_v2.py` also has two profiles for the stacks the `mm init` presets
+`minimal` (no embedding provider, BM25 over `unicode61`) and `english` (ONNX
+multilingual-e5-small over `unicode61`) configure; the `korean` preset is
+`e5_kiwipiepy`. `minimal` and `e5_unicode61` run only when named in `--profiles`
+and have no committed report, so write their output outside the repository:
+
+```bash
+PYTHONHASHSEED=0 OMP_NUM_THREADS=1 uv run python \
+  tools/retrieval-eval/compare_models_v2.py \
+  --profiles minimal,e5_unicode61,e5_kiwipiepy --runs 5 \
+  --output /tmp/preset_stacks_v2.json
+```
+
+Every track refuses a run in which any search lost its BM25 or dense leg
+(the search pipeline logs that failure and goes on with the other leg).
+
 Run an individual stage only for investigation and write it outside the
 committed all-stage artifact, for example:
 

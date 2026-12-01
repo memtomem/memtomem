@@ -2208,6 +2208,15 @@ class TestHelpEpilog:
         assert 'mm search "onboarding flow" --tag-filter onboarding --top-k 5' in lines
         assert 'mm search "incident" --scope project_shared --format context' in lines
 
+    def test_watchdog_help_shows_examples(self, runner: CliRunner) -> None:
+        result = runner.invoke(cli, ["watchdog", "--help"])
+        assert result.exit_code == 0
+        lines = [line.strip() for line in result.output.splitlines()]
+        assert "Examples:" in lines
+        assert "mm watchdog run" in lines
+        assert "mm watchdog status" in lines
+        assert "mm watchdog history orphan_count --hours 72" in lines
+
     def test_add_help_shows_examples(self, runner: CliRunner) -> None:
         result = runner.invoke(cli, ["add", "--help"])
         assert result.exit_code == 0
@@ -2297,7 +2306,17 @@ class TestHelpEpilog:
         left for the terminal to soft-wrap, which breaks it mid-flag on screen.
         Nothing else in the help output can regress this, so pin it here.
         """
-        for command in ("search", "add", "recall", "index", "config", "session", "pinned", "tags"):
+        for command in (
+            "search",
+            "watchdog",
+            "add",
+            "recall",
+            "index",
+            "config",
+            "session",
+            "pinned",
+            "tags",
+        ):
             result = runner.invoke(cli, [command, "--help"])
             assert result.exit_code == 0
             examples = [
