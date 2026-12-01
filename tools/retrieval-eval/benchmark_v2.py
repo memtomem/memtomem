@@ -21,6 +21,9 @@ from typing import Any, Iterable
 
 FIXTURE_ROOT = Path("packages/memtomem/tests/fixtures/corpus_v2")
 GENRES = frozenset({"runbook", "postmortem", "adr", "troubleshooting"})
+TRACKS = ("english", "korean", "cross_language")
+# "none" is the `minimal` preset's stack: no embedder, BM25 only.
+EMBEDDING_PROVIDERS = frozenset({"onnx", "none"})
 
 
 def _load_sibling(name: str) -> Any:
@@ -138,6 +141,7 @@ def _build_config(
     reranker_pool: int,
     rrf_k: int,
     candidate_k: int,
+    embedding_provider: str = "onnx",
 ) -> Any:
     """Build one track's config through the product validators, ambient-free.
 
@@ -175,11 +179,15 @@ def _build_config(
             "min_pool": reranker_pool,
             "max_pool": reranker_pool,
         }
+    if embedding_provider == "none":
+        # What the `minimal` preset writes. A dimension above 0 would make the
+        # store create its vector table even with no embedder.
+        embedding_model, embedding_dimension = "", 0
     return _BenchmarkConfig(
         storage={"sqlite_path": tmp / "benchmark.db"},
         indexing={"memory_dirs": [memory_root]},
         embedding={
-            "provider": "onnx",
+            "provider": embedding_provider,
             "model": embedding_model,
             "dimension": embedding_dimension,
         },
@@ -239,6 +247,22 @@ def _check_rerank_coverage(
     return len(reranked)
 
 
+def _check_leg_errors(observed: list[tuple[str | None, str | None]]) -> None:
+    """Refuse a track in which any search lost a retrieval leg.
+
+    ``observed`` holds ``(bm25_error, dense_error)`` per search. A leg that
+    raises is logged and the search goes on with the other leg alone, so a
+    hybrid profile would otherwise be scored as BM25-only (or dense-only)
+    without any error. A leg the profile does not run reports no error.
+    """
+    for index, leg in enumerate(("bm25", "dense")):
+        errors = [row[index] for row in observed if row[index] is not None]
+        if errors:
+            raise RuntimeError(
+                f"{len(errors)}/{len(observed)} searches lost the {leg} leg: {errors[:3]}"
+            )
+
+
 def _load_ir_metrics() -> Any:
     path = Path("packages/memtomem/tests/ir_metrics.py")
     spec = importlib.util.spec_from_file_location("retrieval_v2_ir_metrics", path)
@@ -264,6 +288,7 @@ async def _evaluate_track(
     top_k: int,
     rrf_k: int,
     candidate_k: int,
+    embedding_provider: str = "onnx",
 ) -> dict[str, Any]:
     from memtomem.runtime import close_components, create_components
 
@@ -276,6 +301,7 @@ async def _evaluate_track(
     config = _build_config(
         tmp=tmp,
         memory_root=memory_root,
+        embedding_provider=embedding_provider,
         embedding_model=embedding_model,
         embedding_dimension=embedding_dimension,
         tokenizer=tokenizer,
@@ -312,6 +338,7 @@ async def _evaluate_track(
         rows: list[dict[str, Any]] = []
         latencies: list[float] = []
         rerank_observed: list[tuple[str | None, str | None, bool]] = []
+        legs_observed: list[tuple[str | None, str | None]] = []
         for query in queries:
             qrels = build_qrels(query, all_chunks)
             allowed_primary = {
@@ -342,6 +369,7 @@ async def _evaluate_track(
             rerank_observed.append(
                 (search_stats.score_scale, search_stats.reranker_model, search_stats.cache_hit)
             )
+            legs_observed.append((search_stats.bm25_error, search_stats.dense_error))
             retrieved = [_portable_result_key(result, memory_root) for result in results]
             recall = ir_metrics.recall_at_k(retrieved, allowed_primary, top_k)
             mrr = ir_metrics.reciprocal_rank_at_k(retrieved, allowed_primary, top_k)
@@ -402,6 +430,10 @@ async def _evaluate_track(
         searched = components.storage.fts_tokenizer_effective
         if searched != tokenizer:
             raise RuntimeError(f"{track} searched with {searched}, not {tokenizer}")
+        try:
+            _check_leg_errors(legs_observed)
+        except RuntimeError as exc:
+            raise RuntimeError(f"{track}: {exc}") from None
         searches_reranked = _check_rerank_coverage(rerank_observed, reranker_model)
 
         aggregate: dict[str, float] = {}
@@ -498,6 +530,55 @@ async def _repeat_track(runs: int, **kwargs: Any) -> dict[str, Any]:
     return _combine_track_runs([await _evaluate_track(**kwargs) for _ in range(runs)])
 
 
+def _validate_weights(weights: tuple[float, float]) -> None:
+    """Apply the product's RRF weight rule.
+
+    The pipeline replaces a weight pair it cannot honor with ``(1, 1)`` and
+    goes on, while the report records the pair as given.
+    """
+    from memtomem.config import _validate_rrf_weights
+
+    try:
+        _validate_rrf_weights(list(weights))
+    except ValueError as exc:
+        raise ValueError(f"invalid RRF weights {weights!r}: {exc}") from None
+
+
+def _resolve_track_models(
+    weights: tuple[float, float],
+    embedding_provider: str,
+    embedding_models: dict[str, tuple[str, int]] | None,
+) -> dict[str, tuple[str, int]]:
+    """Check the inputs every track would run with, before any track starts."""
+    _validate_weights(weights)
+    if embedding_provider not in EMBEDDING_PROVIDERS:
+        raise ValueError(
+            f"embedding provider {embedding_provider!r} is not one of {sorted(EMBEDDING_PROVIDERS)}"
+        )
+    if embedding_models and set(embedding_models) != set(TRACKS):
+        raise ValueError(
+            f"embedding_models must name every track {list(TRACKS)}, got {sorted(embedding_models)}"
+        )
+    if embedding_provider == "none":
+        # With no embedder the dense leg is empty; without BM25 as well, every
+        # query would score zero and neither leg would report an error.
+        if weights[0] <= 0:
+            raise ValueError("embedding provider 'none' needs a positive BM25 weight")
+        # A model map means nothing without an embedder; _build_config drops it.
+        return {track: ("", 0) for track in TRACKS}
+    return embedding_models or {
+        "english": ("BAAI/bge-small-en-v1.5", 384),
+        "korean": (
+            "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+            384,
+        ),
+        "cross_language": (
+            "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+            384,
+        ),
+    }
+
+
 async def benchmark(
     weights: tuple[float, float] = (1.0, 1.0),
     *,
@@ -509,6 +590,7 @@ async def benchmark(
     top_k: int = 10,
     rrf_k: int = 60,
     candidate_k: int = 50,
+    embedding_provider: str = "onnx",
 ) -> dict[str, Any]:
     if runs <= 0:
         raise ValueError("runs must be positive")
@@ -516,19 +598,9 @@ async def benchmark(
         raise ValueError("top_k, rrf_k, and candidate_k must be positive")
     if reranker_model is not None and reranker_pool < top_k:
         raise ValueError("reranker_pool must be at least top_k")
+    models = _resolve_track_models(weights, embedding_provider, embedding_models)
     portfolio = _load_sibling("query_holdout_v2")
     chunks = collect_tagged_chunks()
-    models = embedding_models or {
-        "english": ("BAAI/bge-small-en-v1.5", 384),
-        "korean": (
-            "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
-            384,
-        ),
-        "cross_language": (
-            "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
-            384,
-        ),
-    }
     qrel_manifest = {query.query_id: build_qrels(query, chunks) for query in portfolio.QUERIES}
     same_en = await _repeat_track(
         runs,
@@ -537,6 +609,7 @@ async def benchmark(
         queries=tuple(query for query in portfolio.QUERIES if query.lang == "en"),
         all_chunks=chunks,
         weights=weights,
+        embedding_provider=embedding_provider,
         embedding_model=models["english"][0],
         embedding_dimension=models["english"][1],
         tokenizer=tokenizer,
@@ -553,6 +626,7 @@ async def benchmark(
         queries=tuple(query for query in portfolio.QUERIES if query.lang == "ko"),
         all_chunks=chunks,
         weights=weights,
+        embedding_provider=embedding_provider,
         embedding_model=models["korean"][0],
         embedding_dimension=models["korean"][1],
         tokenizer=tokenizer,
@@ -569,6 +643,7 @@ async def benchmark(
         queries=portfolio.QUERIES,
         all_chunks=chunks,
         weights=weights,
+        embedding_provider=embedding_provider,
         embedding_model=models["cross_language"][0],
         embedding_dimension=models["cross_language"][1],
         tokenizer=tokenizer,
@@ -623,9 +698,14 @@ def main() -> int:
     parser.add_argument("--candidate-k", type=int, default=50)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
-    values = tuple(float(value.strip()) for value in args.weights.split(","))
-    if len(values) != 2 or any(value < 0 for value in values) or not any(values):
-        parser.error("--weights requires two non-negative values with at least one non-zero")
+    message = "--weights requires two finite, non-negative values with at least one non-zero"
+    try:
+        values = tuple(float(value.strip()) for value in args.weights.split(","))
+        if len(values) != 2:
+            parser.error(message)
+        _validate_weights((values[0], values[1]))
+    except ValueError as exc:
+        parser.error(f"{message}: {exc}")
     report = asyncio.run(
         benchmark(
             (values[0], values[1]),
