@@ -51,6 +51,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **The Sources preview and the chunk editor refuse a named pipe instead of waiting on it
+  (#3800).** `GET /api/sources/content` and `GET /api/chunks/{id}/source` read an indexed
+  source's file after their checks passed it, and a named pipe at that path passed them: the
+  read waited for a writer forever, on the web server's event loop for the preview, so every
+  other request waited with it. Both now read only a regular file, without blocking, and stop
+  one byte past the 1 MB limit, so a file that grew after the size check is no longer served
+  whole. A pipe, device or directory at an indexed path, a refused read, and a source removed
+  during the checks all answer `404 Source file not found on disk.`, as a missing file does
+  (a failed read was a `500`). The preview's `size` is the number of bytes served.
+
 - **A search result's snippet starts at the note's body, not at its YAML frontmatter (#3092).**
   The Search tab, the similar-chunks card and the related-chunks list cut the snippet from the
   start of the indexed content, so a note opening with `---` / `tags: […]` / `---` showed that
