@@ -3988,7 +3988,9 @@ function showDetail(r) {
   STATE.selectedResult = r;
   _endSourceEdit();
   _frontmatterGen += 1;
-  STATE.detailFrontmatter = { chunkId: r.chunk.id, leading: false };
+  STATE.detailFrontmatter = {
+    chunkId: r.chunk.id, leading: false, pending: _mayOpenWithFrontmatter(r.chunk),
+  };
 
   const scoreView = _scoreViewForResult(r);
   qs('d-score').textContent = scoreView.isReranked
@@ -4161,19 +4163,25 @@ function _markdownHtml(content, span) {
 // frontmatter (a file opening ``# Topic`` / ``---`` / text / ``---`` stores the
 // same shape), so the server answers from the file. Source text needs no
 // answer: a span starting at line 1 is the file's head.
+//
+// Until the answer arrives the candidate span renders in the box too, so it is
+// never handed to ``marked`` while it may be frontmatter: as Markdown it would
+// show as a rule and a heading, and markup inside it would be a live element
+// (#3706). A negative or failed answer renders it as Markdown.
 let _frontmatterGen = 0;
 
 async function _requestFrontmatter(chunk) {
   if (!_mayOpenWithFrontmatter(chunk)) return;
   const gen = _frontmatterGen;
-  let resp;
+  let leading = false;
   try {
-    resp = await api('GET', `/api/chunks/${chunk.id}/frontmatter`);
+    const resp = await api('GET', `/api/chunks/${chunk.id}/frontmatter`);
+    leading = !!(resp && resp.leading);
   } catch (_err) {
-    return;  // A display hint: the note renders as it always has.
+    // A display hint: the note renders as Markdown, as it always has.
   }
   if (gen !== _frontmatterGen) return;
-  STATE.detailFrontmatter = { chunkId: chunk.id, leading: !!(resp && resp.leading) };
+  STATE.detailFrontmatter = { chunkId: chunk.id, leading, pending: false };
   if (STATE.detailViewMode === 'view') _setDetailMode('view');
 }
 
@@ -4185,7 +4193,7 @@ function _detailFrontmatterSpan(text) {
   const session = STATE.sourceEdit;
   if (session && session.chunkId === id && session.loaded) return _leadingFrontmatter(text);
   const fm = STATE.detailFrontmatter;
-  if (fm && fm.chunkId === id && fm.leading) return _leadingFrontmatter(text);
+  if (fm && fm.chunkId === id && (fm.leading || fm.pending)) return _leadingFrontmatter(text);
   return null;
 }
 

@@ -34,6 +34,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **The detail view and the related-chunks preview no longer show a note's YAML frontmatter as
+  a heading while they wait for `GET /api/chunks/{id}/frontmatter` (#3706).** Both rendered the
+  content as Markdown first and boxed the frontmatter only once the server answered, so until
+  then the opening `---` showed as a rule, the `key: value` lines as a heading, and markup inside
+  the block (an image, for example) was a live element that could send a request. While the
+  answer is pending, the candidate block is now shown as text in the frontmatter box. A negative
+  or failed answer renders the content as Markdown, as before; an answer for an earlier
+  selection, or for a preview since replaced, changes nothing.
+
 - **The Sources preview and the chunk editor refuse a named pipe instead of waiting on it
   (#3800).** `GET /api/sources/content` and `GET /api/chunks/{id}/source` read an indexed
   source's file after their checks passed it, and a named pipe at that path passed them: the
