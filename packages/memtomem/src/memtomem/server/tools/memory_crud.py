@@ -1710,10 +1710,9 @@ async def mem_add(
         content: The memory content to store
         title: Optional heading title for the entry
         tags: Optional tags for categorisation
-        file: Target .md filename (relative or absolute). If omitted, a
-              timestamped file is created in the first memory_dir. It must be
-              spelled as the path it resolves to: no symbolic link, junction
-              or ``..`` on it.
+        file: Target .md filename (relative or absolute; no symlink or
+              ``..`` on it). If omitted, a timestamped file is created in
+              the first memory_dir.
         namespace: Assign indexed chunks to this namespace (default: config default)
         template: Use a built-in template (adr, meeting, debug, decision,
                   procedure). Content can be JSON with field values or plain text.
