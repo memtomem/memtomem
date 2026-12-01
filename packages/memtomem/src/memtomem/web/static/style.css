@@ -2203,15 +2203,24 @@ select:focus-visible {
 .recent-chip:hover { border-color: var(--accent); color: var(--accent); }
 
 /* ── A1: Toast Notifications ── */
+/* The stack is bounded to the viewport and scrolls (#3801): unbounded, a burst
+   of toasts grew upward past the top of a short window and the oldest expired
+   out of reach. The 4px inset + 16px padding keeps the cards 20px from the
+   edges and leaves room for their shadow inside the overflow box. The wheel
+   still scrolls it through ``pointer-events: none`` (the cards take events). */
 .toast-container {
-  position: fixed; bottom: 20px; right: 20px; z-index: 300;
+  position: fixed; bottom: 4px; right: 4px; z-index: 300;
   display: flex; flex-direction: column; gap: 8px; pointer-events: none;
+  box-sizing: border-box; padding: 16px;
+  max-height: calc(100vh - 8px);
+  max-height: calc(100dvh - 8px);
+  overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain;
 }
 .toast {
   background: var(--surface); border: 1px solid var(--border);
   border-radius: var(--radius); padding: 10px 14px;
   display: flex; align-items: center; gap: 10px;
-  min-width: 220px; max-width: 360px;
+  min-width: min(220px, calc(100vw - 40px)); max-width: min(360px, calc(100vw - 40px));
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4);
   pointer-events: all;
   animation: toast-in 0.2s ease;
@@ -2220,7 +2229,10 @@ select:focus-visible {
 .toast-success { border-left: 3px solid var(--green); }
 .toast-error   { border-left: 3px solid var(--danger); }
 .toast-info    { border-left: 3px solid var(--accent); }
-.toast-msg { flex: 1; font-size: 0.83rem; line-height: 1.4; }
+.toast-msg {
+  flex: 1; min-width: 0; overflow-wrap: anywhere;
+  font-size: 0.83rem; line-height: 1.4;
+}
 .toast-close {
   background: none; border: none; color: var(--muted); cursor: pointer;
   font-size: 0.75rem; padding: 0; line-height: 1; flex-shrink: 0;
