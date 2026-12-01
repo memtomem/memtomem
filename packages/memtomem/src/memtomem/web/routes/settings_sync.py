@@ -188,21 +188,19 @@ def _stale_mtime_response(current_mtime_ns: int | None) -> JSONResponse:
     )
 
 
-def _serialize_duplicate_tiers(duplicates: list[DuplicateTier], project_root: Path) -> list[dict]:
+def _serialize_duplicate_tiers(duplicates: list[DuplicateTier]) -> list[dict]:
     """Serialize :class:`DuplicateTier` results for the JSON response.
 
     Per ADR-0010 §4 the Web hooks panel surfaces this list as a
-    read-only banner; the schema mirrors the CLI ``settings-doctor
-    --json`` payload so both surfaces stay in lock-step. ``path`` is
-    display-sanitized (#1550): a user-tier duplicate is the absolute
-    ``$HOME``-anchored settings file, the same disclosure class as the
-    sync-result ``target`` below — the banner is display-only, so the
-    collapsed form stays actionable.
+    read-only banner; each row has the keys of an item in the
+    ``duplicates`` list of ``mm context settings-doctor --json``.
+    ``path`` is the tier's fixed location (:data:`_TIER_DISPLAY_PATHS`),
+    never the file's host path (#3681); the CLI keeps the real path.
     """
     return [
         {
             "tier": dup.tier,
-            "path": sanitize_diff_reason(str(dup.path), project_root),
+            "path": _TIER_DISPLAY_PATHS[dup.tier],
             "entries": [
                 {
                     "event": sig.event,
@@ -230,13 +228,13 @@ def _path_free_text(text: str, project_root: Path) -> str:
     return scrub_residual_absolute_paths(sanitize_diff_reason(text, project_root) or "")
 
 
-#: Where each settings file lives, as the panel names it. A row's ``path`` is
-#: looked up here by its tier rather than derived from the file's host path:
-#: ``resolve_scope_path`` places every tier at a fixed spot under the project
-#: root or the home, so the tier alone names the file, and no host path is
-#: read, trimmed or redacted for display. Trimming the real path by text or
-#: by anchor leaked parts of it in every form tried (``~ice/…`` for a home
-#: that is a string prefix of the frozen one, ``<path>'private/…`` after a
+#: Where each settings file lives, as the panel names it. A duplicate or
+#: unscanned row's tier ``path`` is looked up here rather than derived from the
+#: file's host path: ``resolve_scope_path`` places every tier at a fixed spot
+#: under the project root or the home, so the tier alone names the file, and no
+#: host path is read, trimmed or redacted for display. Trimming the real path by
+#: text or by anchor leaked parts of it in every form tried (``~ice/…`` when the
+#: frozen home is a string prefix of the live one, ``<path>'private/…`` after a
 #: quote, ``alice/…`` for a home under the project root).
 #: ``test_display_paths_match_resolve_scope_path`` keeps this in step. POSIX
 #: separators on every platform, as the Web API's display paths use
@@ -655,7 +653,7 @@ def _settings_sync_report(project_root: Path, target_scope: TargetScope) -> dict
     # project_shared or project_local.
     payload["target_scope"] = target_scope
     payload["duplicate_tier_warnings"] = _serialize_duplicate_tiers(
-        detect_duplicate_tiers(project_root, active_scope=target_scope), project_root
+        detect_duplicate_tiers(project_root, active_scope=target_scope)
     )
     # GET only: the panel paints its banners from this response, and every
     # successful POST reloads it. The POST body is also the ``settings`` row of
@@ -783,7 +781,7 @@ async def _sync_settings_core(
         )
     return {
         "results": out,
-        "duplicate_tier_warnings": _serialize_duplicate_tiers(duplicates, project_root),
+        "duplicate_tier_warnings": _serialize_duplicate_tiers(duplicates),
     }
 
 
