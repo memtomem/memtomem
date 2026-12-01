@@ -129,6 +129,7 @@ keep: an `[onnx]` install reinstalled as `'memtomem[web]'` loses ONNX. A plain
 | `web` | FastAPI/uvicorn Web UI runtime |
 | `langfuse` | Langfuse tracing |
 | `langgraph` | `MemtomemStore` and `MemtomemBaseStore` adapters |
+| `collections` | OS credential storage for live Slack and Notion search |
 | `all` | Every extra above |
 
 The `ollama` and `openai` extras are the two exceptions to the "extra unlocks a
