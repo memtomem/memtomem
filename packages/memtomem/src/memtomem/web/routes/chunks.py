@@ -41,7 +41,9 @@ from memtomem.tools.memory_writer import (
     SourceChangedError,
     SourceRemovedError,
     SourceReplacedError,
+    StoredReadOnlyError,
     WrittenSource,
+    explain_read_only_span,
     non_lf_line_break_refusal,
     open_fence_delete_refusal,
     open_fence_edit_refusal,
@@ -189,7 +191,8 @@ async def get_chunk_source(
         require_lf_line_breaks,
         source_text_hash,
     )
-    from memtomem.web.routes.sources import resolve_readable_source
+    from memtomem.indexing.redaction_exemption import indexer_text
+    from memtomem.web.routes.sources import read_resolved_source, resolve_readable_source
 
     # Screened like ``GET /{id}`` (ADR-0036) before anything about the source
     # is answered.
@@ -213,12 +216,11 @@ async def get_chunk_source(
     # The raw-text gates ``GET /api/sources/content`` applies, on the stored
     # spelling: this serves a slice of the same text that route serves whole.
     path = await resolve_readable_source(storage, str(meta.source_file))
+    data = await asyncio.to_thread(read_resolved_source, path)
     try:
-        text = await asyncio.to_thread(path.read_text, encoding="utf-8")
+        text = indexer_text(data)
     except UnicodeDecodeError as exc:
         raise HTTPException(status_code=409, detail=STALE_SOURCE_PROVENANCE_DETAIL) from exc
-    except OSError as exc:
-        raise HTTPException(status_code=500, detail="Cannot read file.") from exc
     # Ahead of the span check, as the rewriters ask it: a separator before the
     # span shifts the rows, and the stale advice it would get is a dead end (#3713).
     try:
@@ -348,8 +350,12 @@ async def edit_chunk(
         # Mirrors MCP ``mem_edit``.
         if chunk.metadata.redaction_count:
             raise HTTPException(status_code=409, detail="masked_projection_read_only")
-        if meta.source_read_only:
-            raise HTTPException(status_code=409, detail=SOURCE_READ_ONLY_DETAIL)
+        # On the fresh chunk as well. Every masked chunk is also stored read-only,
+        # and that flag no longer refuses here: a chunk stored read-only takes the
+        # write's gates to the pre-image, where a line break other than LF is
+        # named with its repair (#3793).
+        if meta.redaction_count:
+            raise HTTPException(status_code=409, detail="masked_projection_read_only")
         # Config, not the stored flag: a source indexed before its root was
         # declared read-only still carries ``source_read_only=0``, and waiting
         # for a re-index to stamp it would leave exactly the files the user just
@@ -464,7 +470,11 @@ async def edit_chunk(
                 # ``expected_identity`` is the pre-image's: the rewrite refuses
                 # rather than recreating a source removed since it was read, or
                 # splicing a replacement at the old file's line numbers (#2367).
-                lambda pre: replace_chunk_body(
+                # A chunk stored read-only is checked for a line break other than
+                # LF instead, and written nothing (#3793).
+                None
+                if meta.source_read_only
+                else lambda pre: replace_chunk_body(
                     meta.source_file,
                     meta.start_line,
                     meta.end_line,
@@ -515,9 +525,15 @@ async def edit_chunk(
             # Raised inside the rewrite before a byte was written (#3633): the
             # edit would open a code fence over the entries after it.
             raise HTTPException(status_code=409, detail=open_fence_edit_refusal(exc.run)) from exc
+        except StoredReadOnlyError as exc:
+            # Ahead of its base class: a chunk stored read-only whose source
+            # holds no other line break (#3793). Nothing was read past the
+            # pre-image or written.
+            raise HTTPException(status_code=409, detail=SOURCE_READ_ONLY_DETAIL) from exc
         except NonLfLineBreakError as exc:
-            # Ahead of its base class: raised inside the rewrite before a byte
-            # was written, and a reindex alone cannot clear it (#3713).
+            # Ahead of its base class: raised before a byte was written, by the
+            # rewrite or, for a chunk stored read-only, by the stand-in that
+            # replaces it (#3793), and a reindex alone cannot clear it (#3713).
             raise HTTPException(
                 status_code=409, detail=non_lf_line_break_refusal(exc.separators, exc.line)
             ) from exc
@@ -833,7 +849,10 @@ async def delete_chunk(
         excluded = False
         try:
             if source_exists:
-                if meta.source_read_only or meta.redaction_count:
+                # A chunk stored read-only without a mask goes on through the
+                # gates below and is checked for a line break other than LF in
+                # place of the removal (#3793).
+                if meta.redaction_count:
                     raise HTTPException(status_code=409, detail=SOURCE_READ_ONLY_DETAIL)
                 # This route removes lines itself rather than through
                 # ``mutate_source_and_reindex``, so it needs its own copy of the
@@ -941,9 +960,18 @@ async def delete_chunk(
                 from memtomem.indexing.engine import PrivacyRejection
                 from memtomem.tools.memory_mutation import outcome_after_restore
 
-                pre_image, source_path = await asyncio.to_thread(
-                    read_with_source_key, read_pre_image, source
-                )
+                try:
+                    pre_image, source_path = await asyncio.to_thread(
+                        read_with_source_key, read_pre_image, source
+                    )
+                except OSError as exc:
+                    # A chunk stored read-only whose source cannot be read keeps
+                    # the read-only refusal (#3793); a removal still raises.
+                    if meta.source_read_only:
+                        raise HTTPException(
+                            status_code=409, detail=SOURCE_READ_ONLY_DETAIL
+                        ) from exc
+                    raise
                 preflight = await asyncio.to_thread(
                     index_engine.preflight_mutation,
                     source,
@@ -959,6 +987,22 @@ async def delete_chunk(
                 blocker = preflight.blocker("delete", source.name, needs_valve=False)
                 if blocker is not None:
                     raise index_blocked_http(blocker)
+                if meta.source_read_only:
+                    # In place of the removal, from the bytes the preflight
+                    # judged, and outside the handler below whose fallback is
+                    # an index-only delete: this writes nothing (#3793).
+                    try:
+                        await asyncio.to_thread(explain_read_only_span, pre_image.data)
+                    except NonLfLineBreakError as exc:
+                        raise HTTPException(
+                            status_code=409,
+                            detail=non_lf_line_break_refusal(exc.separators, exc.line),
+                        ) from exc
+                    except StoredReadOnlyError as exc:
+                        raise HTTPException(
+                            status_code=409, detail=SOURCE_READ_ONLY_DETAIL
+                        ) from exc
+                    raise AssertionError("explain_read_only_span returned")
                 try:
                     # Armed before the call, not after: a partial write that
                     # then raises is exactly the case the flag must cover.
