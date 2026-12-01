@@ -208,6 +208,7 @@ from memtomem.server.tools.search_history import (
 from memtomem.server.tools.quality import mem_quality_replay
 from memtomem.server.tools.conflict import mem_conflict_check
 from memtomem.server.tools.importance import mem_importance_scan
+from memtomem.server.tools.collections import mem_collection_list, mem_collection_search
 from memtomem.server.tools.importers import mem_import_notion, mem_import_obsidian
 from memtomem.server.tools.entity import mem_entity_scan, mem_entity_search
 from memtomem.server.tools.temporal import mem_timeline, mem_activity

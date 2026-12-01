@@ -63,6 +63,7 @@ EXTRA_PROBES: dict[str, dict[str, str]] = {
     "web": {"fastapi": "fastapi", "uvicorn": "uvicorn"},
     "langfuse": {"langfuse": "langfuse", "urllib3": "urllib3"},
     "langgraph": {"langgraph": "langgraph"},
+    "collections": {"keyring": "keyring"},
 }
 
 # The distribution whose extras these are; only its own self-reference can

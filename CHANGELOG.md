@@ -17,6 +17,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   checks its RRF weights against the product's rule before any track runs: the pipeline
   replaces a pair it cannot honor with `(1, 1)` while the report recorded the pair as given.
 
+- Personal Slack and Notion [live search collections](docs/guides/reference/data-config-cli.md#live-search-collections) for the CLI and local stdio MCP. Each search queries one app and returns original links. The optional `collections` extra stores credentials in the OS credential store.
+
 ### Changed
 
 - **`setup project` initializes the repository's `project_local` tier through `mm mem init`
