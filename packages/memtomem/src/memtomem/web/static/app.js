@@ -459,7 +459,7 @@ class RedactionBlockedError extends Error {
 // in lockstep with the back-end vocabulary).
 class ProjectTierBlockedError extends Error {
   constructor({ surface, scope, message, cli_hint, docs_url }) {
-    super(message || 'blocked_project_shared');
+    super(_nonEmptyString(message) ?? 'blocked_project_shared');
     this.name = 'ProjectTierBlockedError';
     this.surface = surface;
     this.scope = scope;
@@ -487,6 +487,22 @@ function formatProjectTierBlockedToast(err) {
 // /api/search``); ``api()`` sends it on them unless the caller says otherwise.
 const _RECORDED_READS = /^\/api\/search(\?|$)/;
 
+// An error body is whatever answered the request — a proxy or an error page
+// as well as a route — so a field is a message only when it is a string with
+// something in it.
+function _nonEmptyString(v) {
+  return typeof v === 'string' && v.trim() !== '' ? v : undefined;
+}
+
+// The last-resort message names the status. ``t()`` returns its key while the
+// locale is still loading (``settings-config.js`` calls ``api()`` at module
+// load), and is not defined in a page or test that loads ``app.js`` alone.
+function _requestFailedText(status) {
+  const key = 'toast.request_failed_status';
+  const text = typeof t === 'function' ? t(key, { status }) : undefined;
+  return text && text !== key ? text : `HTTP ${status}`;
+}
+
 async function api(method, path, body, opts = {}) {
   if (typeof opts !== 'object' || Array.isArray(opts)) opts = {};
   const fetchOpts = { method, headers: { 'Content-Type': 'application/json' } };
@@ -496,41 +512,47 @@ async function api(method, path, body, opts = {}) {
   const withToken = opts.withToken ?? _RECORDED_READS.test(path);
   const res = await csrfFetch(API + path, fetchOpts, { withToken });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    // JSON ``null``, a number, a string or an array carries no fields; a body
+    // that is not JSON at all carries none either.
+    const parsed = await res.json().catch(() => null);
+    const err = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
     if (
       res.status === 403 &&
-      err && typeof err.detail === 'object' && err.detail !== null &&
+      typeof err.detail === 'object' && err.detail !== null &&
       err.detail.detail === 'redaction_blocked'
     ) {
-      throw new RedactionBlockedError({
+      const blocked = new RedactionBlockedError({
         hits: err.detail.hits,
         surface: err.detail.surface,
         scope: err.detail.scope,
         labelOnly: err.detail.label_only,
       });
+      blocked.status = res.status;
+      throw blocked;
     }
     if (
       res.status === 403 &&
-      err && typeof err.detail === 'object' && err.detail !== null &&
+      typeof err.detail === 'object' && err.detail !== null &&
       err.detail.detail === 'blocked_project_shared'
     ) {
-      throw new ProjectTierBlockedError({
+      const blocked = new ProjectTierBlockedError({
         surface: err.detail.surface,
         scope: err.detail.scope,
         message: err.detail.message,
         cli_hint: err.detail.cli_hint,
         docs_url: err.detail.docs_url,
       });
+      blocked.status = res.status;
+      throw blocked;
     }
-    // Harden against ``[object Object]`` when ``detail`` is itself a dict
-    // (e.g. structured 4xx that isn't redaction_blocked).
-    const msg = typeof err.detail === 'string'
-      ? err.detail
-      : (err.detail && typeof err.detail === 'object' && typeof err.detail.message === 'string'
-        ? err.detail.message
-        : (err.detail && typeof err.detail === 'object' && typeof err.detail.detail === 'string'
-          ? err.detail.detail
-          : res.statusText));
+    // A structured ``detail`` gives its ``message``, then its ``detail``, so
+    // a dict never reaches the toast as ``[object Object]``.
+    const nested = typeof err.detail === 'object' && err.detail !== null ? err.detail : {};
+    const msg = _nonEmptyString(err.detail)
+      ?? _nonEmptyString(nested.message)
+      ?? _nonEmptyString(nested.detail)
+      ?? _nonEmptyString(res.statusText)
+      ?? _requestFailedText(res.status);
     // Thrown errors expose `.status` so callers can branch on HTTP code
     // (e.g. 404 → mark resource missing instead of generic toast).
     const apiErr = new Error(msg);
@@ -1800,7 +1822,15 @@ function showToast(message, type = 'success', options = {}) {
   closeBtn.addEventListener('click', dismiss);
   toast.appendChild(closeBtn);
   timer = setTimeout(dismiss, delay);
+  // The stack scrolls once it reaches the viewport's height (#3801). Follow the
+  // newest toast only when the reader is already at the bottom and has no focus
+  // inside the stack: someone who scrolled up to an older toast, or tabbed to
+  // one of its buttons, keeps their place.
+  const atBottom =
+    container.scrollHeight - container.scrollTop - container.clientHeight <= 4;
+  const focusInside = container.contains(document.activeElement);
   container.appendChild(toast);
+  if (atBottom && !focusInside) container.scrollTop = container.scrollHeight;
 }
 
 // ── A3: Confirm Dialog ──
@@ -2635,6 +2665,9 @@ function _renderHomeDashboardError(err) {
 
 async function loadDashboard() {
   _setHomeDashboardLoading();
+  // Independent of the dashboard fetches: a pin's stale badge follows what a
+  // read of its id answers now, not what the last click found (#3079).
+  checkAllPins();
   // Not awaited and independent of the dashboard fetches below: the remote
   // inference notice must follow config changed outside this page even when
   // the rest of the dashboard fails to load. Defined in settings-config.js,
@@ -3647,7 +3680,7 @@ function _buildResultItem(r) {
     </div>
     <div class="result-item-meta">${escapeHtml(dir)} \u00b7 #${r.rank} \u00b7 ${escapeHtml(age)}</div>
     <div class="result-score-bar"><div class="result-score-fill" style="width:${scorePct}%;background:${barColor}"></div></div>
-    <div class="result-snippet">${highlightText(truncate(r.chunk.content, 200), STATE.lastQuery)}</div>
+    <div class="result-snippet">${highlightText(_resultSnippet(r, 200, STATE.lastQuery), STATE.lastQuery)}</div>
   `;
 
   // Filename click → open source preview modal
@@ -3985,7 +4018,9 @@ function showDetail(r) {
   STATE.selectedResult = r;
   _endSourceEdit();
   _frontmatterGen += 1;
-  STATE.detailFrontmatter = { chunkId: r.chunk.id, leading: false };
+  STATE.detailFrontmatter = {
+    chunkId: r.chunk.id, leading: false, pending: _mayOpenWithFrontmatter(r.chunk),
+  };
 
   const scoreView = _scoreViewForResult(r);
   qs('d-score').textContent = scoreView.isReranked
@@ -4110,6 +4145,29 @@ function _leadingFrontmatter(text) {
   return rest ? text.slice(0, span.length + rest[0].length) : null;
 }
 
+// A result's snippet text: ``content`` cut at ``n``, started at the note's body
+// when the server certifies that it opens with its file's frontmatter
+// (``leading_frontmatter`` on each search result, #3092). Content alone cannot
+// say so. When the query's only visible highlight is in the frontmatter, the
+// snippet stays as it was, so the result keeps a visible reason for being there.
+function _resultSnippet(r, n, query) {
+  const content = r.chunk.content || '';
+  const whole = truncate(content, n);
+  if (!r.leading_frontmatter) return whole;
+  const span = _leadingFrontmatter(content);
+  if (span === null) return whole;
+  const body = content.slice(span.length).replace(/^(?:[ \t]*\n)+/, '');
+  if (!body.trim()) return whole;
+  const snippet = truncate(body, n);
+  // ``highlightText`` matches the text before escaping it, so a ``<mark>`` is
+  // always its own and always a match in the text itself.
+  if (query && !highlightText(snippet, query).includes('<mark>')
+      && highlightText(whole, query).includes('<mark>')) {
+    return whole;
+  }
+  return snippet;
+}
+
 function _isMarkdownSource(path) {
   const p = path || '';
   return p.endsWith('.md') || p.endsWith('.markdown');
@@ -4135,19 +4193,25 @@ function _markdownHtml(content, span) {
 // frontmatter (a file opening ``# Topic`` / ``---`` / text / ``---`` stores the
 // same shape), so the server answers from the file. Source text needs no
 // answer: a span starting at line 1 is the file's head.
+//
+// Until the answer arrives the candidate span renders in the box too, so it is
+// never handed to ``marked`` while it may be frontmatter: as Markdown it would
+// show as a rule and a heading, and markup inside it would be a live element
+// (#3706). A negative or failed answer renders it as Markdown.
 let _frontmatterGen = 0;
 
 async function _requestFrontmatter(chunk) {
   if (!_mayOpenWithFrontmatter(chunk)) return;
   const gen = _frontmatterGen;
-  let resp;
+  let leading = false;
   try {
-    resp = await api('GET', `/api/chunks/${chunk.id}/frontmatter`);
+    const resp = await api('GET', `/api/chunks/${chunk.id}/frontmatter`);
+    leading = !!(resp && resp.leading);
   } catch (_err) {
-    return;  // A display hint: the note renders as it always has.
+    // A display hint: the note renders as Markdown, as it always has.
   }
   if (gen !== _frontmatterGen) return;
-  STATE.detailFrontmatter = { chunkId: chunk.id, leading: !!(resp && resp.leading) };
+  STATE.detailFrontmatter = { chunkId: chunk.id, leading, pending: false };
   if (STATE.detailViewMode === 'view') _setDetailMode('view');
 }
 
@@ -4159,7 +4223,7 @@ function _detailFrontmatterSpan(text) {
   const session = STATE.sourceEdit;
   if (session && session.chunkId === id && session.loaded) return _leadingFrontmatter(text);
   const fm = STATE.detailFrontmatter;
-  if (fm && fm.chunkId === id && fm.leading) return _leadingFrontmatter(text);
+  if (fm && fm.chunkId === id && (fm.leading || fm.pending)) return _leadingFrontmatter(text);
   return null;
 }
 
@@ -4245,11 +4309,18 @@ qs('d-save-btn').addEventListener('click', async () => {
   try {
     const resp = await saveChunkBody(chunkId, { new_content: newContent, base_hash: session.hash });
     if (resp === null) return;
+    // First after the confirmed write: the re-index can have retired this id
+    // or a pinned sibling's, and nothing after this line should be able to
+    // skip the check (#3079).
+    checkAllPins();
     // History push must follow a confirmed write — pushing before the
     // request would pollute the undo stack with a no-op entry when the
     // user cancels the redaction-blocked confirm dialog. History keeps the
-    // indexed content it has always kept.
-    _pushHistory(chunkId, indexed);
+    // indexed content it has always kept. It cannot fail the save: the write
+    // is on disk, and every step below still has to run (#3774).
+    if (!_pushHistory(chunkId, indexed, resp.source_file || sourcePath)) {
+      showToast(t('toast.history_not_saved'), 'warning');
+    }
     // ``saveChunkBody`` already showed a held re-index's warning (#2923).
     if (!resp.warning) showToast(t('toast.chunk_saved'), 'success');
     // The save re-indexed the file, so the chunk's id and span can have
@@ -4524,6 +4595,16 @@ qs('bulk-select-all').addEventListener('change', () => {
   updateBulkToolbar(checkboxes.length);
 });
 
+const BULK_DELETE_REASON_LIMIT = 3;
+
+// Why one DELETE of a bulk delete failed, as ``api()`` put it. ``api()`` always
+// gives an HTTP refusal a message (#3803); the fallback covers a rejection that
+// carries none.
+function _bulkDeleteReason(err) {
+  if (err && typeof err.message === 'string' && err.message) return err.message;
+  return t('toast.bulk_delete_reason_unknown', { status: err?.status ?? '?' });
+}
+
 qs('bulk-delete-btn').addEventListener('click', async () => {
   const asked = [...STATE.selectedIds];
   if (!asked.length) return;
@@ -4540,16 +4621,21 @@ qs('bulk-delete-btn').addEventListener('click', async () => {
   const btn = qs('bulk-delete-btn');
   btnLoading(btn, true);
   let deleted = 0, failed = 0;
-  // A delete whose re-index was held answers with a warning (#2923); the
-  // count toast alone would hide it.
+  // The count toast alone would hide two things: the warning a delete whose
+  // re-index was held answers with (#2923), and the reason each refused chunk
+  // was kept (#3794). Both are deduplicated by text.
   const warnings = new Set();
+  const refusals = new Set();
   for (const id of ids) {
     try {
       const resp = await api('DELETE', `/api/chunks/${id}`);
       deleted++;
       if (resp && resp.warning) warnings.add(resp.warning);
     }
-    catch (_) { failed++; }
+    catch (err) {
+      failed++;
+      refusals.add(_bulkDeleteReason(err));
+    }
   }
   btnLoading(btn, false);
   const msg = failed
@@ -4557,6 +4643,19 @@ qs('bulk-delete-btn').addEventListener('click', async () => {
     : t('toast.bulk_delete_ok', { count: deleted });
   showToast(msg, failed ? 'error' : 'success');
   for (const warning of warnings) showToast(warning, 'warning');
+  // Some refusals name the file, so a selection across files can give one
+  // reason per file: the first few are shown, the rest only counted. The count
+  // is ``info`` so it is announced politely, not as one more alert.
+  const reasons = [...refusals];
+  for (const reason of reasons.slice(0, BULK_DELETE_REASON_LIMIT)) {
+    showToast(t('toast.delete_failed', { error: reason }), 'error');
+  }
+  if (reasons.length > BULK_DELETE_REASON_LIMIT) {
+    showToast(
+      t('toast.bulk_delete_more_reasons', { count: reasons.length - BULK_DELETE_REASON_LIMIT }),
+      'info',
+    );
+  }
   STATE.selectedIds.clear();
   updateBulkToolbar(0);
   clearDetail();
@@ -4750,7 +4849,8 @@ function _renderSourcesNsChip() {
   const chip = document.getElementById('sources-ns-chip');
   if (!chip) return;
   if (STATE.sourcesNsFilter) {
-    chip.innerHTML = `<span class="sources-ns-chip">ns: ${escapeHtml(STATE.sourcesNsFilter)} <button class="sources-ns-chip-clear" title="Clear filter">\u2715</button></span>`;
+    const clearLabel = escapeAttr(t('sources.ns_filter_clear'));
+    chip.innerHTML = `<span class="sources-ns-chip">ns: ${escapeHtml(STATE.sourcesNsFilter)} <button class="sources-ns-chip-clear" title="${clearLabel}" aria-label="${clearLabel}">\u2715</button></span>`;
     chip.querySelector('.sources-ns-chip-clear').addEventListener('click', () => {
       STATE.sourcesNsFilter = '';
       _renderSourcesNsChip();
@@ -6969,6 +7069,8 @@ function _startChunkEdit(card, chunk, sourcePath) {
         ta.readOnly = false;
         return;
       }
+      // As in the detail save: the re-index can have retired pinned ids.
+      checkAllPins();
       // ``saveChunkBody`` already showed a held re-index's warning (#2923).
       if (!resp.warning) showToast(t('toast.chunk_updated'), 'success');
       _markDataStale();
@@ -7214,13 +7316,14 @@ qs('add-btn').addEventListener('click', async () => {
     show(list);
     btn.disabled = false;
     list.innerHTML = '';
+    const removeLabel = escapeAttr(t('search.history_remove_title'));
     selectedFiles.forEach((f, i) => {
       const row = document.createElement('div');
       row.className = 'upload-file-item';
       row.innerHTML = `
         <span class="upload-file-name" title="${escapeHtml(f.name)}">${escapeHtml(f.name)}</span>
         <span class="upload-file-size">${fmtSize(f.size)}</span>
-        <button class="upload-file-remove" data-i="${i}" title="Remove">✕</button>
+        <button class="upload-file-remove" data-i="${i}" title="${removeLabel}" aria-label="${removeLabel}">✕</button>
       `;
       list.appendChild(row);
     });
@@ -8226,7 +8329,7 @@ async function findSimilar() {
           <span class="score-badge">${r.score.toFixed(3)}</span>
           <span class="file-path" style="font-size:0.72rem">${escapeHtml(truncate(r.chunk.source_file, 55))}</span>
         </div>
-        <div class="similar-card-content">${escapeHtml(truncate(r.chunk.content, 180))}</div>
+        <div class="similar-card-content">${escapeHtml(_resultSnippet(r, 180, null))}</div>
       `;
       card.addEventListener('click', () => {
         showDetail(r);
@@ -8249,19 +8352,27 @@ async function findSimilar() {
  * Safely escapes all content to prevent XSS.
  */
 function highlightText(text, query) {
-  const escaped = escapeHtml(text);
-  if (!query) return escaped;
+  const raw = String(text);
+  if (!query) return escapeHtml(raw);
 
   // Split query into non-empty tokens (word characters, 2+ chars)
   const tokens = query.split(/\s+/).filter(t => t.length >= 2);
-  if (!tokens.length) return escaped;
+  if (!tokens.length) return escapeHtml(raw);
 
   // Build alternation regex from escaped token literals
   const pattern = tokens
     .map(t => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
     .join('|');
-  const re = new RegExp(`(${pattern})`, 'gi');
-  return escaped.replace(re, '<mark>$1</mark>');
+  // Matched against the text, not its escaped HTML, so a query such as ``amp``
+  // or ``lt`` cannot mark the inside of an entity the escaping added.
+  const re = new RegExp(pattern, 'gi');
+  let html = '';
+  let last = 0;
+  for (const m of raw.matchAll(re)) {
+    html += escapeHtml(raw.slice(last, m.index)) + '<mark>' + escapeHtml(m[0]) + '</mark>';
+    last = m.index + m[0].length;
+  }
+  return html + escapeHtml(raw.slice(last));
 }
 
 function escapeHtml(str) {
@@ -8747,14 +8858,19 @@ function isPinned(id) {
   return id !== null && String(id) in _getPinStore();
 }
 function pinChunk(id, preview) {
+  const key = String(id);
   const store = _getPinStore();
-  store[String(id)] = preview;
+  store[key] = preview;
   _savePinStore(store);
+  // A read that started before this pin existed describes nothing about it.
+  _pinWrittenSeq.set(key, ++_pinReadSeq);
+  _pinUnsaved.delete(key);
 }
 function unpinChunk(id) {
   const store = _getPinStore();
   delete store[String(id)];
   _savePinStore(store);
+  _pinUnsaved.delete(String(id));
 }
 function _updatePinPreview(id, patch) {
   const store = _getPinStore();
@@ -8770,31 +8886,135 @@ function updatePinBtn(chunkId) {
   btn.textContent = pinned ? '★ Pinned' : '☆ Pin';
   btn.classList.toggle('btn-pin-active', pinned);
 }
-// Monotonic counter so a slow click on pin A doesn't clobber the result of
+// A pin's ``stale`` flag says what the last by-id read of it answered: 404
+// marks it, 200 clears it. An edit re-indexes the whole file and can retire
+// the pinned id or a sibling's, so pins are read again after every confirmed
+// save, on Home load, and when created, not only when clicked (#3079).
+//
+// Every read takes a number when it starts. Only a conclusive answer (200 or
+// 404) changes the pin, and only if no later-started read already has, so a
+// slow answer cannot overwrite a newer one; any other failure writes nothing.
+let _pinReadSeq = 0;
+const _pinWrittenSeq = new Map();
+// Read results this tab could not store (a full localStorage), shown over the
+// stored entry so Home still says what the read found.
+const _pinUnsaved = new Map();
+
+function _pinPreviewFromChunk(chunk) {
+  return {
+    source: chunk.source_file || '',
+    snippet: (chunk.content || '').slice(0, 100),
+    stale: false,
+  };
+}
+
+// Returns false when a later-started read already decided the pin, so the
+// caller's answer is out of date.
+function _applyPinRead(key, readSeq, patch) {
+  if ((_pinWrittenSeq.get(key) || 0) > readSeq) return false;
+  _pinWrittenSeq.set(key, readSeq);
+  // What an earlier read found but could not store goes along, or a later
+  // successful write would show the older stored preview again.
+  const merged = { ...(_pinUnsaved.get(key) || {}), ...patch };
+  try {
+    _updatePinPreview(key, merged);
+    _pinUnsaved.delete(key);
+  } catch (err) {
+    console.warn('[pin] could not store a pin check', err);
+    _pinUnsaved.set(key, merged);
+  }
+  _patchPinnedRow(key);
+  return true;
+}
+
+function _pinShownStale(key) {
+  const p = { ...(_getPinStore()[key] || {}), ...(_pinUnsaved.get(key) || {}) };
+  return Boolean(p.stale);
+}
+
+// One queue for every trigger, so overlapping Home loads and saves cannot
+// multiply the requests: an id is queued at most once. An id asked for while
+// its read is in flight gets one more read after it, however many times it
+// was asked: that read started before whatever prompted the ask (a save, a
+// new pin, a Home visit), so its answer can predate it.
+const _PIN_CHECK_CONCURRENCY = 4;
+const _pinCheckPending = new Set();
+const _pinCheckInFlight = new Set();
+const _pinCheckAgain = new Set();
+
+function checkPins(ids) {
+  for (const raw of ids) {
+    const key = String(raw);
+    if (_pinCheckInFlight.has(key)) _pinCheckAgain.add(key);
+    else _pinCheckPending.add(key);
+  }
+  _drainPinChecks();
+}
+
+function checkAllPins() {
+  checkPins(Object.keys(_getPinStore()));
+}
+
+function _drainPinChecks() {
+  while (_pinCheckInFlight.size < _PIN_CHECK_CONCURRENCY && _pinCheckPending.size) {
+    const key = _pinCheckPending.values().next().value;
+    _pinCheckPending.delete(key);
+    if (!(key in _getPinStore())) continue;
+    _pinCheckInFlight.add(key);
+    _checkPin(key)
+      .catch(err => console.warn('[pin] pin check failed', err))
+      .finally(() => {
+        _pinCheckInFlight.delete(key);
+        if (_pinCheckAgain.delete(key)) _pinCheckPending.add(key);
+        _drainPinChecks();
+      });
+  }
+}
+
+async function _checkPin(key) {
+  const readSeq = ++_pinReadSeq;
+  let patch;
+  try {
+    patch = _pinPreviewFromChunk(await api('GET', `/api/chunks/${encodeURIComponent(key)}`));
+  } catch (err) {
+    if (!err || err.status !== 404) return;
+    patch = { stale: true };
+  }
+  _applyPinRead(key, readSeq, patch);
+}
+
+// Monotonic counter so a slow click on pin A doesn't navigate or toast over
 // a later click on pin B (same pattern as the tier-loader stale-response
-// guard in settings-hooks-watchdog.js).
+// guard in settings-hooks-watchdog.js). What the read says about pin A is
+// still recorded, ordered by ``_pinReadSeq``.
 let _pinOpenSeq = 0;
 async function openPinnedChunk(id) {
   const key = String(id);
   const seq = ++_pinOpenSeq;
+  const readSeq = ++_pinReadSeq;
   try {
     const chunk = await api('GET', `/api/chunks/${encodeURIComponent(key)}`);
+    const current = _applyPinRead(key, readSeq, _pinPreviewFromChunk(chunk));
     if (seq !== _pinOpenSeq) return;
-    _updatePinPreview(key, {
-      source: chunk.source_file || '',
-      snippet: (chunk.content || '').slice(0, 100),
-      stale: false,
-    });
+    // A read started after this click (e.g. after a save) found the chunk
+    // gone: do not open what that read says no longer exists.
+    if (!current && _pinShownStale(key)) {
+      showToast(t('toast.pinned_chunk_missing'), 'error');
+      return;
+    }
     if (!chunk.source_file) {
       showToast(t('toast.chunk_target_missing'), 'info');
       return;
     }
     _navigateToSource(chunk.source_file, key);
   } catch (err) {
+    const missing = Boolean(err && err.status === 404);
+    const current = missing && _applyPinRead(key, readSeq, { stale: true });
     if (seq !== _pinOpenSeq) return;
-    if (err && err.status === 404) {
-      _updatePinPreview(key, { stale: true });
-      renderPinnedSection();
+    if (missing) {
+      // A later-started read found the chunk readable: this 404 is out of
+      // date, and the row already shows the newer answer.
+      if (!current && !_pinShownStale(key)) return;
       showToast(t('toast.pinned_chunk_missing'), 'error');
       return;
     }
@@ -8802,6 +9022,53 @@ async function openPinnedChunk(id) {
     showToast(t('toast.error', { error: err.message }), 'error');
   }
 }
+
+function _pinRowView(id, stored) {
+  const p = { ...(stored || {}), ...(_pinUnsaved.get(String(id)) || {}) };
+  const stale = Boolean(p.stale);
+  const source = p.source || t('home.health.unknown');
+  return {
+    stale,
+    source,
+    snippet: truncate(p.snippet || '', 50),
+    openTitle: stale ? t('home.pin.missing_title') : t('home.pin.open_title', { source }),
+    removeLabel: stale ? t('home.pin.remove_label') : '✕',
+    removeTitle: stale ? t('home.pin.remove_title') : t('home.pin.unpin_title'),
+  };
+}
+
+function _staleBadgeHtml() {
+  return `<span class="badge badge-yellow home-pinned-stale-badge">${escapeHtml(t('home.pin.missing_badge'))}</span>`;
+}
+
+// Updates one rendered row in place rather than re-rendering the list: a
+// check can finish while a keyboard user has focus on a row's button.
+function _patchPinnedRow(key) {
+  const list = qs('home-pinned-list');
+  if (!list) return;
+  const open = [...list.querySelectorAll('.home-pinned-open')].find(el => el.dataset.id === key);
+  if (!open) return;
+  const store = _getPinStore();
+  if (!(key in store)) return;
+  const v = _pinRowView(key, store[key]);
+  const row = open.closest('.home-pinned-item');
+  if (row) row.classList.toggle('home-pinned-stale', v.stale);
+  open.title = v.openTitle;
+  open.setAttribute('aria-label', v.openTitle);
+  const name = open.querySelector('.home-source-name');
+  if (name) name.textContent = v.source;
+  const snippet = open.querySelector('.home-pinned-snippet');
+  if (snippet) snippet.textContent = v.snippet;
+  const badge = open.querySelector('.home-pinned-stale-badge');
+  if (v.stale && !badge) open.insertAdjacentHTML('beforeend', _staleBadgeHtml());
+  else if (!v.stale && badge) badge.remove();
+  const remove = row && row.querySelector('.unpin-btn');
+  if (remove) {
+    remove.title = v.removeTitle;
+    remove.textContent = v.removeLabel;
+  }
+}
+
 function renderPinnedSection() {
   const list = qs('home-pinned-list');
   if (!list) return;
@@ -8825,23 +9092,15 @@ function renderPinnedSection() {
   // Sibling buttons sidestep both — each gets native keyboard handling and
   // there's no shared listener between them.
   list.innerHTML = items.map(([id, p]) => {
-    const stale = Boolean(p.stale);
-    const source = p.source || t('home.health.unknown');
-    const openTitle = stale
-      ? t('home.pin.missing_title')
-      : t('home.pin.open_title', { source });
-    const removeLabel = stale ? t('home.pin.remove_label') : '✕';
-    const removeTitle = stale
-      ? t('home.pin.remove_title')
-      : t('home.pin.unpin_title');
+    const v = _pinRowView(id, p);
     return `
-    <div class="home-source-item home-pinned-item${stale ? ' home-pinned-stale' : ''}">
-      <button type="button" class="home-pinned-open" data-id="${escapeAttr(id)}" title="${escapeAttr(openTitle)}" aria-label="${escapeAttr(openTitle)}">
-        <span class="home-source-name">${escapeHtml(source)}</span>
-        <span class="home-pinned-snippet">${escapeHtml(truncate(p.snippet || '', 50))}</span>
-        ${stale ? `<span class="badge badge-yellow home-pinned-stale-badge">${escapeHtml(t('home.pin.missing_badge'))}</span>` : ''}
+    <div class="home-source-item home-pinned-item${v.stale ? ' home-pinned-stale' : ''}">
+      <button type="button" class="home-pinned-open" data-id="${escapeAttr(id)}" title="${escapeAttr(v.openTitle)}" aria-label="${escapeAttr(v.openTitle)}">
+        <span class="home-source-name">${escapeHtml(v.source)}</span>
+        <span class="home-pinned-snippet">${escapeHtml(v.snippet)}</span>
+        ${v.stale ? _staleBadgeHtml() : ''}
       </button>
-      <button class="unpin-btn btn-ghost btn-xs" data-id="${escapeAttr(id)}" title="${escapeAttr(removeTitle)}">${escapeHtml(removeLabel)}</button>
+      <button class="unpin-btn btn-ghost btn-xs" data-id="${escapeAttr(id)}" title="${escapeAttr(v.removeTitle)}">${escapeHtml(v.removeLabel)}</button>
     </div>`;
   }).join('');
   list.querySelectorAll('.home-pinned-open').forEach(el => {
@@ -8868,6 +9127,8 @@ qs('d-pin-btn').addEventListener('click', () => {
       source: qs('d-file').textContent || '',
       snippet: qs('d-editor').value.slice(0, 100),
     });
+    // The result shown can be older than the last save's re-index.
+    checkPins([id]);
     showToast(t('toast.pinned'), 'info');
   }
   updatePinBtn(id);
@@ -9609,16 +9870,37 @@ qs('export-all-btn').addEventListener('click', () => {
 const _HIST_PREFIX = 'm2m-hist-';
 const _HIST_MAX = 5;
 
+// Only well-formed entries: whatever else is stored under the key (another
+// version's shape, a hand edit, a truncated write) must neither break the
+// History panel nor the save that pushes the next entry. A ``ts`` that is not
+// a parseable date string becomes ``null`` and is shown as an unknown time.
 function _getHistory(chunkId) {
-  try { return JSON.parse(localStorage.getItem(_HIST_PREFIX + chunkId) || '[]'); }
+  let stored;
+  try { stored = JSON.parse(localStorage.getItem(_HIST_PREFIX + chunkId) || '[]'); }
   catch (_) { return []; }
+  if (!Array.isArray(stored)) return [];
+  return stored
+    .filter(h => h !== null && typeof h === 'object' && typeof h.content === 'string')
+    .map(h => ({
+      ...h,
+      ts: typeof h.ts === 'string' && !Number.isNaN(Date.parse(h.ts)) ? h.ts : null,
+    }));
 }
 
-function _pushHistory(chunkId, content) {
-  const hist = _getHistory(chunkId);
-  hist.unshift({ content, ts: new Date().toISOString() });
-  hist.splice(_HIST_MAX);
-  localStorage.setItem(_HIST_PREFIX + chunkId, JSON.stringify(hist));
+// Runs after the save's write has committed, so it reports failure instead of
+// throwing it: a full storage must not turn a committed save into a failed one
+// (#3774). ``source`` is the source path the save reported.
+function _pushHistory(chunkId, content, source) {
+  try {
+    const hist = _getHistory(chunkId);
+    hist.unshift({ content, ts: new Date().toISOString(), source });
+    hist.splice(_HIST_MAX);
+    localStorage.setItem(_HIST_PREFIX + chunkId, JSON.stringify(hist));
+    return true;
+  } catch (err) {
+    console.warn('[history] could not store an edit history entry', err);
+    return false;
+  }
 }
 
 function _updateHistoryBtn(chunkId) {
@@ -9639,8 +9921,8 @@ qs('d-history-btn').addEventListener('click', () => {
     list.innerHTML = hist.map((h, i) => `
       <div class="similar-item" data-idx="${i}" style="cursor:pointer">
         <div class="similar-item-header">
-          <span class="badge badge-gray" style="font-size:0.65rem">${relativeTime(h.ts)}</span>
-          <span style="font-size:0.65rem;color:var(--muted)">${escapeHtml(new Date(h.ts).toLocaleString())}</span>
+          <span class="badge badge-gray" style="font-size:0.65rem">${h.ts === null ? escapeHtml(t('search.detail_history_time_unknown')) : relativeTime(h.ts)}</span>
+          <span style="font-size:0.65rem;color:var(--muted)">${h.ts === null ? '' : escapeHtml(new Date(h.ts).toLocaleString())}</span>
         </div>
         <div class="similar-item-snippet">${escapeHtml(truncate(h.content, 80))}</div>
       </div>`).join('');

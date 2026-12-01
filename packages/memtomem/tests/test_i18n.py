@@ -817,8 +817,8 @@ class TestNoHardcodedStrings:
     def test_no_hardcoded_search_history_chips(self) -> None:
         """``app.js`` ``renderHistoryDropdown()`` / ``renderRecentChips()`` must
         not re-introduce the English history/recent literals (#1021). Substrings
-        are scoped to these widgets — the upload and saved-chip ``title="Remove"``
-        buttons are out of scope and intentionally not matched."""
+        are scoped to these widgets — the saved-chip ``title="Remove"`` button is
+        out of scope and intentionally not matched."""
         text = (_STATIC_JS_DIR / "app.js").read_text(encoding="utf-8")
         forbidden = [
             "'Clear history'",

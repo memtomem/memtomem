@@ -399,4 +399,65 @@ class TestMemDoErrorScoping:
 
         assert "invalid parameter for action 'reset'" in result
         assert "no_such_param" in result
-        assert "category" in result
+        assert result.endswith(
+            'Use action=\'help\' with params={"action": "reset"} for its parameters.'
+        )
+
+
+class TestActionHelpIsAdvertised:
+    """``help`` with ``params={"action": ...}`` returns one action (a few hundred
+    characters) where the category form can return close to 4,000. Every place
+    that points a caller at help offers the action form."""
+
+    def test_catalog_footer_names_the_action_form(self):
+        assert _help().splitlines()[-1] == (
+            'Use params={"action": "<name>"} for one action\'s parameters, '
+            'or params={"category": "<name>"} for a whole category.'
+        )
+
+    def test_mem_do_description_names_the_action_form(self):
+        assert 'params={"action": "<name>"}' in (mem_do.__doc__ or "")
+
+    async def test_help_for_one_action(self):
+        result = await mem_do("help", params={"action": "dedup_scan"})
+        lines = result.splitlines()
+        assert lines[0] == "## dedup_scan (category: maintenance)"
+        rows = [line for line in lines if line.startswith("  - ")]
+        assert [row[4:].split(":", 1)[0] for row in rows] == list(ACTIONS["dedup_scan"].params)
+        assert rows[0] == (
+            f"  - threshold: float = 0.92 — {ACTIONS['dedup_scan'].param_docs['threshold']}"
+        )
+        assert "**consolidate**" not in result
+
+    async def test_action_selector_wins_over_category(self):
+        both = await mem_do("help", params={"action": "dedup_scan", "category": "sessions"})
+        assert both == await mem_do("help", params={"action": "dedup_scan"})
+
+    @pytest.mark.parametrize("key", ["action", "category"])
+    async def test_a_null_selector_means_omitted(self, key):
+        """MCP clients commonly send ``null`` for an optional field they did not
+        fill, so ``null`` is the absence of a selector, not a wrong type."""
+        assert await mem_do("help", params={key: None}) == _help()
+
+    async def test_help_for_an_alias_resolves_it(self):
+        result = await mem_do("help", params={"action": "orphans"})
+        assert result.splitlines()[0] == "## cleanup_orphans (category: maintenance)"
+
+    async def test_help_for_an_unknown_action_suggests_similar_ones(self):
+        result = await mem_do("help", params={"action": "dedup"})
+        assert result == (
+            "Unknown action 'dedup'. Did you mean: dedup_scan, dedup_merge, dedup_remove? "
+            "Use action='help' to list all."
+        )
+
+    async def test_help_refuses_a_misspelled_key_instead_of_listing_everything(self):
+        result = await mem_do("help", params={"acton": "dedup_scan"})
+        assert result == (
+            "Error: help takes only 'action' or 'category', not acton. "
+            "Use action='help' to list all."
+        )
+
+    @pytest.mark.parametrize("key", ["action", "category"])
+    async def test_help_refuses_a_non_string_selector(self, key):
+        result = await mem_do("help", params={key: ["dedup_scan"]})
+        assert result == f"Error: help '{key}' must be a string. Use action='help' to list all."

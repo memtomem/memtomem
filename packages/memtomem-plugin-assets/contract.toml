@@ -8,15 +8,15 @@ mcp_extras = ["onnx"]
 extra_tools = ["mem_update_coverage"]
 
 [plugins]
-claude_version = "0.5.50"
-codex_version = "0.3.48"
+claude_version = "0.5.52"
+codex_version = "0.3.50"
 automation_version = "0.3.29"
-opencode_version = "0.3.44"
-kimi_version = "0.2.36"
+opencode_version = "0.3.46"
+kimi_version = "0.2.38"
 hermes_version = "0.1.31"
 hermes_memory_version = "0.2.2"
-antigravity_version = "0.2.27"
-cursor_version = "0.1.4"
+antigravity_version = "0.2.28"
+cursor_version = "0.1.5"
 openclaw_version = "0.1.7"
 
 [opencode]
@@ -122,12 +122,19 @@ default_prompt = "Use $memtomem-index to index the notes directory."
 id = "setup"
 codex_name = "memtomem-setup"
 title = "Set up memtomem"
-description = "Set up and verify a first memtomem memory source. Use for onboarding, choosing an index path, or confirming that search works."
+description = "Set up and verify a first memtomem memory source, or initialize this repository's project memory tier. Use for onboarding, choosing an index path, confirming that search works, or making project memory ready with `project`."
+user_scope_description = "Set up and verify a first memtomem memory source. Use for onboarding, choosing an index path, or confirming that search works."
 tools = ["mem_status", "mem_index", "mem_search"]
+# Exact commands: the project tier step reads the working directory and whether it holds
+# `.git`, the same rule `mm mem init` uses to pick its root. `mm mem init` itself is not
+# granted, so Claude's permission prompt asks as well as the workflow.
+claude_host_tools = ["Bash(pwd -P)", "Bash(test -e .git)"]
 effect = "mixed"
 implicit = false
-argument_hint = "[path]"
-input_kind = "memory source path"
+argument_hint = "[path|project]"
+input_kind = "memory source path, or `project` for this repository's project memory tier"
+# The user render does not set up project tiers, so it keeps the path-only input.
+user_scope_input_kind = "memory source path"
 ui_name = "memtomem Setup"
 ui_description = "Set up and verify memory search"
 default_prompt = "Use $memtomem-setup to configure a first searchable directory."
@@ -178,13 +185,16 @@ tools = ["mem_status", "mem_search", "mem_add", "mem_update_coverage"]
 claude_host_tools = [
   "Bash(git rev-parse:*)",
   "Bash(git status:*)",
-  "Bash(git --no-pager --no-replace-objects log --no-ext-diff --no-show-signature --encoding=UTF-8 -n 10 --format=%H%n%B --)",
+  "Bash(git --no-pager --no-replace-objects rev-list --count --max-count=10 HEAD --)",
+  "Bash(git --no-pager --no-replace-objects log --no-ext-diff --no-show-signature --encoding=UTF-8 -n 10 --format=%H --)",
   "Bash(git --no-pager --no-replace-objects rev-list --count HEAD --)",
   "Bash(git --no-pager --no-replace-objects log --no-ext-diff --no-show-signature --encoding=UTF-8 -n 100 --format=%H --)",
 ]
-# backfill reads one commit per call at inventory position <K>. A Claude rule without `*`
-# matches one exact command, so the renderer grants one literal per K in range(stop) rather
-# than a wildcard whose trailing argument could be `--output=` (#2935, #3579).
+# Every mode reads one commit per call at inventory position <K>: positions 0-9 for the
+# latest-10 window, up to 99 for backfill, so no output holds two messages to split (#3580).
+# A Claude rule without `*` matches one exact command, so the renderer grants one literal per K
+# in range(stop) rather than a wildcard whose trailing argument could be `--output=`
+# (#2935, #3579).
 claude_host_tool_ranges = [
   { template = "Bash(git --no-pager --no-replace-objects log --no-ext-diff --no-show-signature --encoding=UTF-8 -n 1 --skip=<K> --format=%H%n%B --)", stop = 100 },
 ]
