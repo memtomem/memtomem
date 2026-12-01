@@ -25,6 +25,7 @@ from memtomem.server.tools.hermes_mirror import (
     render_mirror_markdown,
 )
 from memtomem.storage.mixins.hermes_mirror import MirrorEntry
+from test_pre_image_bounded_read import _release_a_blocked_reader
 
 OWNER = "0123456789abcdef0123456789abcdef"
 
@@ -179,6 +180,31 @@ async def test_a_failure_after_the_commit_is_reported_as_not_rendered(mirror, mo
     reply = json.loads(await mirror(op="add", content="Durable.", ts=1))
     assert reply["applied"] is True and reply["rendered"] is False
     assert "PermissionError" in reply["render_error"]
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="named pipes are POSIX")
+async def test_a_pipe_at_the_mirror_file_leaves_the_operation_accepted(mirror):
+    """The refusal speaks of the file only: the operation is already stored (#3805)."""
+    await mirror(op="add", content="First.", ts=1)
+    file = _file(mirror)
+    file.unlink()
+    os.mkfifo(file)
+
+    with _release_a_blocked_reader(file) as rescues:
+        reply = json.loads(await mirror(op="add", content="Second.", ts=2))
+
+    assert rescues == []
+    assert reply["changed"] is True and reply["accepted_revision"] == 2
+    assert reply["rendered"] is False and reply["rendered_revision"] == 1
+    assert "source_not_regular" in reply["render_error"]
+    assert "othing was" not in reply["render_error"]
+    state = await mirror.comp.storage.hermes_mirror_target_state(OWNER, "memory")
+    assert state["render_pending"] is True
+
+    # What the refusal tells the caller to do.
+    file.unlink()
+    assert json.loads(await mirror(op="reconcile"))["rendered"] is True
+    assert "Second." in file.read_text(encoding="utf-8")
 
 
 async def test_a_cancelled_write_holds_the_lock_until_its_thread_is_done(mirror, monkeypatch):

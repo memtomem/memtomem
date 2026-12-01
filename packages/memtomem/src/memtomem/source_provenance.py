@@ -36,8 +36,8 @@ SOURCE_MISSING_DETAIL = (
 
 SOURCE_NOT_REGULAR_DETAIL = (
     "source_not_regular: the source's path holds something other than a regular file (a named "
-    "pipe or a device), so it was not read. Nothing was changed. Put the file back at that "
-    "path, then retry."
+    "pipe or a device), so it was neither read nor written. Put the file back at that path, or "
+    "remove what is there, then retry."
 )
 
 
@@ -45,8 +45,8 @@ def source_too_large_detail(limit: int) -> str:
     """The refusal for a source past ``limit``, the size the indexer stops at."""
     return (
         "source_too_large: the source file is larger than the indexer reads "
-        f"(max {limit // 1024 // 1024} MB), so a change here would not be indexed. Nothing was "
-        "changed. Split the file, reindex the parts, then find the entry again."
+        f"(max {limit // 1024 // 1024} MB), so it cannot be rewritten from here and was left as "
+        "it is. Split the file, reindex the parts, then find the entry again."
     )
 
 

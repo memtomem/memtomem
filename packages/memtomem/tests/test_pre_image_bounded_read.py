@@ -47,7 +47,8 @@ def _release_a_blocked_reader(fifo: Path):
     """Keep opening *fifo* for writing until the block exits; yields the opens that succeeded.
 
     Without a reader the open fails (``ENXIO``), so a reader that did not wait
-    leaves the list empty.
+    leaves the list empty. Start it once the pipe is in place, around the read
+    alone: a slow machine then spends none of the grace second on other work.
     """
     stop = threading.Event()
     rescues: list[int] = []
@@ -74,23 +75,38 @@ def _release_a_blocked_reader(fifo: Path):
         thread.join(5)
 
 
-def _before_the_rewrite_read(monkeypatch, act) -> list[Path]:
-    """Run *act(path)* right before a rewrite's pre-image read; the reads it saw.
+def _before_the_rewrite_read(monkeypatch, act) -> tuple[list[Path], list[int]]:
+    """Run *act(path)* right before a rewrite's pre-image read.
+
+    Returns the reads it saw, and the rescues a pipe put there needed.
 
     After every gate, and after the ``stat`` the two deletes make, so the read
     itself is what meets the change.
     """
-    real = memory_writer.read_pre_image
-    reads: list[Path] = []
-
-    def read(path: Path):
-        reads.append(path)
-        act(path)
-        return real(path)
-
+    reads, rescued, read = _read_after(act)
     for module in (memory_crud, memory_mutation, chunk_routes):
         monkeypatch.setattr(module, "read_pre_image", read)
-    return reads
+    return reads, rescued
+
+
+def _read_after(act):
+    """``(reads, rescues, read)``: a ``read_pre_image`` that runs *act(path)* first."""
+    real = memory_writer.read_pre_image
+    reads: list[Path] = []
+    rescued: list[int] = []
+
+    def read(path: Path, **kwargs):
+        reads.append(path)
+        act(path)
+        if act is not _put_fifo:
+            return real(path, **kwargs)
+        try:
+            with _release_a_blocked_reader(path) as rescues:
+                return real(path, **kwargs)
+        finally:
+            rescued.extend(rescues)
+
+    return reads, rescued, read
 
 
 def _put_fifo(path: Path) -> None:
@@ -243,9 +259,8 @@ async def test_a_source_replaced_by_a_fifo_is_refused(
     rows = await _rows(comp, source)
 
     with monkeypatch.context() as m:
-        reads = _before_the_rewrite_read(m, _put_fifo)
-        with _release_a_blocked_reader(source) as rescues:
-            ok, refusal, raw = await surfaces._run(comp, surface, op, a.id)
+        reads, rescues = _before_the_rewrite_read(m, _put_fifo)
+        ok, refusal, raw = await surfaces._run(comp, surface, op, a.id)
 
     assert len(reads) == 1
     assert rescues == []
@@ -290,10 +305,9 @@ async def test_a_chunk_stored_read_only_keeps_its_own_refusal(
     comp, mem_dir = bm25_only_components
     source = await surfaces._indexed_with_separator(comp, mem_dir)
     a = await surfaces._chunk(comp, source, "## A")
-    reads = _before_the_rewrite_read(monkeypatch, _put_fifo)
+    reads, rescues = _before_the_rewrite_read(monkeypatch, _put_fifo)
 
-    with _release_a_blocked_reader(source) as rescues:
-        ok, refusal, raw = await surfaces._run(comp, surface, op, a.id)
+    ok, refusal, raw = await surfaces._run(comp, surface, op, a.id)
 
     assert len(reads) == 1
     assert rescues == []
@@ -313,7 +327,7 @@ async def test_a_source_gone_at_the_read_is_still_answered_as_missing(
     else:
         source = await surfaces._write_and_index(comp, mem_dir, THREE)
     a = await surfaces._chunk(comp, source, "## A")
-    reads = _before_the_rewrite_read(monkeypatch, Path.unlink)
+    reads, _rescues = _before_the_rewrite_read(monkeypatch, Path.unlink)
 
     ok, refusal, raw = await surfaces._run(comp, surface, op, a.id)
 
@@ -355,19 +369,7 @@ async def test_an_append_to_a_fifo_is_refused(bm25_only_components, monkeypatch,
     comp, mem_dir = bm25_only_components
     source = mem_dir.resolve() / "a.md"
     source.write_text(THREE, encoding="utf-8")
-    real = memory_writer.read_pre_image
-    rescued: list[int] = []
-    reads: list[Path] = []
-
-    def read(path: Path, **kwargs):
-        reads.append(path)
-        _put_fifo(path)
-        try:
-            with _release_a_blocked_reader(path) as rescues:
-                return real(path, **kwargs)
-        finally:
-            rescued.extend(rescues)
-
+    reads, rescued, read = _read_after(_put_fifo)
     monkeypatch.setattr(memory_writer, "read_pre_image", read)
 
     status, text = await _append(comp, caller, source)

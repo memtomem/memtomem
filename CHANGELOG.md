@@ -69,9 +69,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   the indexer skips (#3805).** The four rewrites (`mem_edit`, `mem_delete`, and `PATCH` / `DELETE
   /api/chunks/{id}`) read the source with a blocking open while holding its locks, so a named
   pipe at the path stopped that write and every later one to the source. The read is now
-  non-blocking, and a pipe or a device at the path is refused with `source_not_regular`
-  (409 on the web) and nothing is changed. Appends (`mem_add`, `mem_batch_add`, scratch promotion,
-  `POST /api/add`) refuse it the same way. A source past the 10 MB the indexer reads is refused
+  non-blocking, and a path that opens as a pipe or a device is refused with `source_not_regular`
+  (409 on the web). The checks ahead of the read keep their own answers: a delete that already
+  finds a pipe there, and a chunk stored read-only. Appends (`mem_add`, `mem_batch_add`, scratch
+  promotion, `POST /api/add`) refuse it the same way. A source past the 10 MB the indexer reads is refused
   for a rewrite with `source_too_large`: it used to be rewritten and reported as done while the
   re-index skipped the file, which left the old chunks searchable after an edit or an MCP delete.
 

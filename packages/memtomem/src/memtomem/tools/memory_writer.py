@@ -1437,8 +1437,9 @@ def read_for_append(file_path: Path) -> JudgedSource:
 
     The bytes and identity come off one descriptor, as :func:`read_pre_image`
     takes them, or ``b""`` and no identity when there is no file yet: a file
-    that does not exist holds nothing. Anything there but a regular file raises
-    ``UnsupportedSourceError``; the size is not limited. The resolution follows at once, as
+    that does not exist holds nothing. A path that opens as something other
+    than a regular file raises ``UnsupportedSourceError``; one that does not
+    open raises its own ``OSError``. The size is not limited. The resolution follows at once, as
     :func:`read_with_source_key` takes it, and is the path the preflight judges
     the bytes under (``source_path``). Call it as one worker-thread call, so
     the caller has no ``await`` between the read and the resolution.
