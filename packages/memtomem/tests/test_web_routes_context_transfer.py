@@ -1593,6 +1593,76 @@ async def test_privacy_422_unreadable_staged_file_gets_the_fixed_text(
     assert "Gate A: cannot read" in line
 
 
+def _escaped_credential() -> str:
+    """A synthetic GitHub token whose first letter is spelled ``\\u0067`` (#3570),
+    assembled at runtime. ``privacy.scan`` misses it; its escape views do not."""
+    return "\\u0067" + "hp_" + "b" * 36
+
+
+@pytest.mark.asyncio
+async def test_refusal_message_with_an_escaped_credential_is_redacted_on_the_wire(
+    client, cwd_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A refusal text the 400 would send is replaced when it spells a credential with
+    an escape (#3570). The engine is stubbed: a Windows file name cannot hold ``\\``."""
+    import click
+
+    from memtomem import privacy
+    from memtomem.web.routes import context_transfer as route_mod
+    from memtomem.web.routes._errors import _SECRET_REDACTED_MARKER
+
+    text = f"refused: unexpected value {_escaped_credential()}"
+    assert not privacy.scan(text)
+
+    def _refused(*_a: object, **_k: object) -> None:
+        raise click.ClickException(text)
+
+    monkeypatch.setattr(route_mod, "transfer_artifact", _refused)
+    _write_agent(_local_agents(cwd_root), "foo")
+
+    resp = await client.post("/api/context/agents/foo/transfer", json=_shared_body())
+
+    assert resp.status_code == 400, resp.text
+    assert resp.json()["detail"]["message"] == _SECRET_REDACTED_MARKER
+
+
+@pytest.mark.asyncio
+async def test_privacy_422_log_line_redacts_an_escaped_credential_in_a_file_name(
+    client, cwd_root: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A clean artifact name, and a blocked file whose name spells a credential with
+    an escape: the log line keeps the kind, name and reason code only (#3570)."""
+    from memtomem import privacy
+    from memtomem.context.privacy_scan import FileScan, PrivacyBlockedError
+    from memtomem.web.routes import context_transfer as route_mod
+    from memtomem.web.routes._errors import _SECRET_REDACTED_MARKER
+
+    offending = f"/srv/{_escaped_credential()}.md"
+    text = f"Gate A: blocked. Offending file: {offending}"
+    assert not privacy.scan(text)
+
+    def _blocked(*_a: object, **_k: object) -> None:
+        raise PrivacyBlockedError(
+            text,
+            blocked=FileScan(Path(offending), "blocked_project_shared", 1),
+            scope="project_shared",
+            kind="agents",
+            artifact_name="foo",
+        )
+
+    monkeypatch.setattr(route_mod, "transfer_artifact", _blocked)
+    _write_agent(_local_agents(cwd_root), "foo")
+
+    with caplog.at_level(logging.WARNING, logger=_ROUTE_LOGGER):
+        resp = await client.post("/api/context/agents/foo/transfer", json=_shared_body())
+
+    assert resp.status_code == 422, resp.text
+    assert resp.json() == {"detail": _gate_a_detail(1)}
+    assert _refusal_logs(caplog) == [
+        f"transfer agents/foo refused (privacy_blocked): {_SECRET_REDACTED_MARKER}"
+    ]
+
+
 @pytest.mark.asyncio
 async def test_privacy_422_never_sends_engine_text(
     client, cwd_root: Path, monkeypatch: pytest.MonkeyPatch

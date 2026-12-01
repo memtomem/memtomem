@@ -8,11 +8,11 @@ mcp_extras = ["onnx"]
 extra_tools = ["mem_update_coverage"]
 
 [plugins]
-claude_version = "0.5.51"
-codex_version = "0.3.49"
+claude_version = "0.5.52"
+codex_version = "0.3.50"
 automation_version = "0.3.29"
-opencode_version = "0.3.45"
-kimi_version = "0.2.37"
+opencode_version = "0.3.46"
+kimi_version = "0.2.38"
 hermes_version = "0.1.31"
 hermes_memory_version = "0.2.2"
 antigravity_version = "0.2.28"
@@ -122,12 +122,19 @@ default_prompt = "Use $memtomem-index to index the notes directory."
 id = "setup"
 codex_name = "memtomem-setup"
 title = "Set up memtomem"
-description = "Set up and verify a first memtomem memory source. Use for onboarding, choosing an index path, or confirming that search works."
+description = "Set up and verify a first memtomem memory source, or initialize this repository's project memory tier. Use for onboarding, choosing an index path, confirming that search works, or making project memory ready with `project`."
+user_scope_description = "Set up and verify a first memtomem memory source. Use for onboarding, choosing an index path, or confirming that search works."
 tools = ["mem_status", "mem_index", "mem_search"]
+# Exact commands: the project tier step reads the working directory and whether it holds
+# `.git`, the same rule `mm mem init` uses to pick its root. `mm mem init` itself is not
+# granted, so Claude's permission prompt asks as well as the workflow.
+claude_host_tools = ["Bash(pwd -P)", "Bash(test -e .git)"]
 effect = "mixed"
 implicit = false
-argument_hint = "[path]"
-input_kind = "memory source path"
+argument_hint = "[path|project]"
+input_kind = "memory source path, or `project` for this repository's project memory tier"
+# The user render does not set up project tiers, so it keeps the path-only input.
+user_scope_input_kind = "memory source path"
 ui_name = "memtomem Setup"
 ui_description = "Set up and verify memory search"
 default_prompt = "Use $memtomem-setup to configure a first searchable directory."

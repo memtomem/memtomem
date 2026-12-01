@@ -77,11 +77,14 @@ async def test_fragments_refuse_source_mutation(
         for table in ("chunks", "chunks_fts", "chunks_vec")
     }
     result = await _request(comp, surface, chunk.id)
+    # A file read-only only because of a line break other than LF is told the
+    # repair instead (#3793); the others keep the read-only refusal.
+    expected = "U+2028" if kind == "unicode_lines" else "read_only"
     if isinstance(result, str):
-        assert "read_only" in result
+        assert expected in result
     else:
         assert result.status_code == 409, result.text
-        assert "read_only" in result.json()["detail"]
+        assert expected in result.json()["detail"]
     assert source.read_bytes() == before
     for table, rows in snapshots.items():
         assert db.execute(f"SELECT * FROM {table}").fetchall() == rows  # noqa: S608

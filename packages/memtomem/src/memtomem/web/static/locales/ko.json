@@ -1558,6 +1558,8 @@
   "toast.indexing_files": "{count}개 파일 인덱싱 중\u2026",
   "toast.indexed_files_chunks": "{files}개 파일 \u2192 {chunks}개 청크 인덱싱됨",
   "toast.bulk_delete_partial": "{deleted}개 삭제, {failed}개 실패",
+  "toast.bulk_delete_more_reasons": "표시하지 않은 이유 {count}개 더",
+  "toast.bulk_delete_reason_unknown": "이유 없음 (HTTP {status})",
   "toast.bulk_delete_ok": "{count}개 청크 삭제됨",
   "toast.expired_count": "{count}개 청크가 만료 및 삭제되었습니다.",
   "toast.imported_count": "{count}개 청크를 가져왔습니다.",
