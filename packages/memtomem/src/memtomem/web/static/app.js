@@ -459,7 +459,7 @@ class RedactionBlockedError extends Error {
 // in lockstep with the back-end vocabulary).
 class ProjectTierBlockedError extends Error {
   constructor({ surface, scope, message, cli_hint, docs_url }) {
-    super(message || 'blocked_project_shared');
+    super(_nonEmptyString(message) ?? 'blocked_project_shared');
     this.name = 'ProjectTierBlockedError';
     this.surface = surface;
     this.scope = scope;
@@ -487,6 +487,22 @@ function formatProjectTierBlockedToast(err) {
 // /api/search``); ``api()`` sends it on them unless the caller says otherwise.
 const _RECORDED_READS = /^\/api\/search(\?|$)/;
 
+// An error body is whatever answered the request — a proxy or an error page
+// as well as a route — so a field is a message only when it is a string with
+// something in it.
+function _nonEmptyString(v) {
+  return typeof v === 'string' && v.trim() !== '' ? v : undefined;
+}
+
+// The last-resort message names the status. ``t()`` returns its key while the
+// locale is still loading (``settings-config.js`` calls ``api()`` at module
+// load), and is not defined in a page or test that loads ``app.js`` alone.
+function _requestFailedText(status) {
+  const key = 'toast.request_failed_status';
+  const text = typeof t === 'function' ? t(key, { status }) : undefined;
+  return text && text !== key ? text : `HTTP ${status}`;
+}
+
 async function api(method, path, body, opts = {}) {
   if (typeof opts !== 'object' || Array.isArray(opts)) opts = {};
   const fetchOpts = { method, headers: { 'Content-Type': 'application/json' } };
@@ -496,41 +512,47 @@ async function api(method, path, body, opts = {}) {
   const withToken = opts.withToken ?? _RECORDED_READS.test(path);
   const res = await csrfFetch(API + path, fetchOpts, { withToken });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    // JSON ``null``, a number, a string or an array carries no fields; a body
+    // that is not JSON at all carries none either.
+    const parsed = await res.json().catch(() => null);
+    const err = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
     if (
       res.status === 403 &&
-      err && typeof err.detail === 'object' && err.detail !== null &&
+      typeof err.detail === 'object' && err.detail !== null &&
       err.detail.detail === 'redaction_blocked'
     ) {
-      throw new RedactionBlockedError({
+      const blocked = new RedactionBlockedError({
         hits: err.detail.hits,
         surface: err.detail.surface,
         scope: err.detail.scope,
         labelOnly: err.detail.label_only,
       });
+      blocked.status = res.status;
+      throw blocked;
     }
     if (
       res.status === 403 &&
-      err && typeof err.detail === 'object' && err.detail !== null &&
+      typeof err.detail === 'object' && err.detail !== null &&
       err.detail.detail === 'blocked_project_shared'
     ) {
-      throw new ProjectTierBlockedError({
+      const blocked = new ProjectTierBlockedError({
         surface: err.detail.surface,
         scope: err.detail.scope,
         message: err.detail.message,
         cli_hint: err.detail.cli_hint,
         docs_url: err.detail.docs_url,
       });
+      blocked.status = res.status;
+      throw blocked;
     }
-    // Harden against ``[object Object]`` when ``detail`` is itself a dict
-    // (e.g. structured 4xx that isn't redaction_blocked).
-    const msg = typeof err.detail === 'string'
-      ? err.detail
-      : (err.detail && typeof err.detail === 'object' && typeof err.detail.message === 'string'
-        ? err.detail.message
-        : (err.detail && typeof err.detail === 'object' && typeof err.detail.detail === 'string'
-          ? err.detail.detail
-          : res.statusText));
+    // A structured ``detail`` gives its ``message``, then its ``detail``, so
+    // a dict never reaches the toast as ``[object Object]``.
+    const nested = typeof err.detail === 'object' && err.detail !== null ? err.detail : {};
+    const msg = _nonEmptyString(err.detail)
+      ?? _nonEmptyString(nested.message)
+      ?? _nonEmptyString(nested.detail)
+      ?? _nonEmptyString(res.statusText)
+      ?? _requestFailedText(res.status);
     // Thrown errors expose `.status` so callers can branch on HTTP code
     // (e.g. 404 → mark resource missing instead of generic toast).
     const apiErr = new Error(msg);
@@ -4564,8 +4586,9 @@ qs('bulk-select-all').addEventListener('change', () => {
 
 const BULK_DELETE_REASON_LIMIT = 3;
 
-// Why one DELETE of a bulk delete failed, as ``api()`` put it; a response that
-// gave no reason at all (no JSON detail and no status text) still gets one line.
+// Why one DELETE of a bulk delete failed, as ``api()`` put it. ``api()`` always
+// gives an HTTP refusal a message (#3803); the fallback covers a rejection that
+// carries none.
 function _bulkDeleteReason(err) {
   if (err && typeof err.message === 'string' && err.message) return err.message;
   return t('toast.bulk_delete_reason_unknown', { status: err?.status ?? '?' });
