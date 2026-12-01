@@ -7,6 +7,23 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Changed
 
+- **`setup project` initializes the repository's `project_local` tier through `mm mem init`
+  (#3788).** The plugins do not put `mm` on PATH, and the workflows named `mm mem init` only
+  after stopping on a missing tier, so an agent asked to "set up project memory" created
+  `.memtomem/memories.local/` and edited `~/.memtomem/config.json` by hand, skipping the
+  `.gitignore` guard that `mm mem init` writes. `/memtomem:setup project`
+  (Codex and Kimi `memtomem-setup project`, OpenCode `/memtomem-setup project`) now says what
+  the command changes, asks, and after a yes runs
+  `uvx --python 3.12 --from 'memtomem[onnx]==<version>' mm mem init --scope project_local`
+  from the working directory, only when that directory holds `.git` (the same rule
+  `mm mem init` uses to pick its root); elsewhere, without a yes, or when the command cannot
+  run, it stops and gives the command. It never creates the tier, edits `.gitignore` or the config
+  itself. It then checks `mem_status` for the tier row and the project root, and points at
+  the client's own MCP list for duplicate registrations, which `mem_status` cannot see. A
+  directory named `project` is indexed as `./project`. Hermes, OpenClaw, Antigravity CLI and
+  Cursor keep their setup unchanged. Plugin versions: Claude `0.5.52`, Codex `0.3.50`,
+  OpenCode `0.3.46`, Kimi `0.2.38`.
+
 - **`harvest` also searches Codex CLI's memory, and its report names the host memories it
   searched (#2999).** Step 3 searched only Claude Code's memory for this repository, and
   nothing said that Codex was left out. It now also searches indexed user-scope sources under
@@ -33,6 +50,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   actions are unchanged.
 
 ### Fixed
+
+- **The Sources preview and the chunk editor refuse a named pipe instead of waiting on it
+  (#3800).** `GET /api/sources/content` and `GET /api/chunks/{id}/source` read an indexed
+  source's file after their checks passed it, and a named pipe at that path passed them: the
+  read waited for a writer forever, on the web server's event loop for the preview, so every
+  other request waited with it. Both now read only a regular file, without blocking, and stop
+  one byte past the 1 MB limit, so a file that grew after the size check is no longer served
+  whole. A pipe, device or directory at an indexed path, a refused read, and a source removed
+  during the checks all answer `404 Source file not found on disk.`, as a missing file does
+  (a failed read was a `500`). The preview's `size` is the number of bytes served.
 
 - **A search result's snippet starts at the note's body, not at its YAML frontmatter (#3092).**
   The Search tab, the similar-chunks card and the related-chunks list cut the snippet from the
