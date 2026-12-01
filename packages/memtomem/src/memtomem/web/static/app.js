@@ -4578,8 +4578,9 @@ qs('bulk-select-all').addEventListener('change', () => {
 
 const BULK_DELETE_REASON_LIMIT = 3;
 
-// Why one DELETE of a bulk delete failed, as ``api()`` put it; a response that
-// gave no reason at all (no JSON detail and no status text) still gets one line.
+// Why one DELETE of a bulk delete failed, as ``api()`` put it. ``api()`` always
+// gives an HTTP refusal a message (#3803); the fallback covers a rejection that
+// carries none.
 function _bulkDeleteReason(err) {
   if (err && typeof err.message === 'string' && err.message) return err.message;
   return t('toast.bulk_delete_reason_unknown', { status: err?.status ?? '?' });
