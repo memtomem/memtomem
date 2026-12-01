@@ -5,6 +5,72 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+## [0.7.16] — 2026-12-02
+
+A patch with one security advisory: a click in a note rendered in the Web UI could run the UI's
+own actions
+([GHSA-2522-j4wr-cx3x](https://github.com/memtomem/memtomem/security/advisories/GHSA-2522-j4wr-cx3x),
+see Security). `mem_add` and `mem_batch_add` write an explicit `file=` only where it is spelled,
+the file watcher recovers a recreated index root, and the Web UI keeps another chunk's draft open
+through a pending delete, rechecks pins and refreshes the Sources list after a write, and refuses
+a named pipe instead of waiting on it (see Fixed). Live search collections search your own Notion
+or Slack's public channels, and `mm search --translate en` searches an English translation as well
+(see Added). `setup project` initializes the project tier, `harvest` also searches Codex CLI's
+memory, and `mem_do` help answers for one action (see Changed).
+
+### Upgrading
+
+- **The plugins move their pin to 0.7.16 in the same release; a plugin from 0.7.15 that
+  starts the server and is not updated keeps launching 0.7.15.** This release delivers Claude
+  `0.5.53`, Codex `0.3.51`, `memtomem-automation` `0.3.30`, OpenCode `0.3.46`, Hermes
+  `0.1.32`, Antigravity `0.2.29`, Cursor `0.1.6`, OpenClaw `0.1.8` and Kimi `0.2.39`, a skills
+  bundle that starts no server (its Kimi Code MCP entry is covered below). The Hermes memory
+  provider stays `0.2.2`. The Hermes catalog entries install a pinned commit, so
+  `hermes plugins install` keeps installing what that commit carries until the catalog moves
+  its pin. npm serves OpenCode `0.3.46` only after its own tagged release. No Claude plugin
+  directory release is made with 0.7.16, so that directory keeps serving an older version.
+  The Cursor plugin installs as a local copy of this repository's directory and the
+  Antigravity plugin installs from this repository; neither is in a marketplace yet.
+- **Claude automation plugin users: upgrade the CLI too, with `mm upgrade`.**
+  `memtomem-automation` 0.3.30 runs prompt search, write-time indexing and
+  stop-time flushing only when the `mm` on your `PATH` reports exactly 0.7.16;
+  updating the plugins does not upgrade that CLI. For a `uv tool` install run
+  `mm upgrade --version 0.7.16`; otherwise upgrade memtomem in the environment that
+  supplies that `mm`. Confirm with `mm --version`, then start a new Claude Code session.
+- **Claude plugin users with a manual MCP registration: align it with the new pin.** The
+  plugin now launches `uvx --python 3.12 --from 'memtomem[onnx]==0.7.16' memtomem-server`. A
+  manual entry that launches anything else does not match the plugin's launch, so Claude
+  cannot deduplicate the two and may expose duplicate tools. Run `mm doctor --claude-mcp`
+  (with no `mm` on `PATH`, as a plugin-only install has none:
+  `uvx --python 3.12 --from "memtomem[all]==0.7.16" mm doctor --claude-mcp`) and follow the
+  Claude Code guide's "Already registered via `claude mcp add`?" note.
+- **Any other MCP entry that launches an exact release keeps serving that release: move its
+  pin to 0.7.16.** Updating a plugin or the `mm` CLI does not touch it. That covers an entry
+  copied from the guides, one `mm init --mcp` wrote while `mm` ran through `uvx`, a Kimi Code
+  `mcp.json` entry, a Codex `[mcp_servers.memtomem]` section and an OpenCode `mcp.memtomem`
+  entry. Change the release it pins (`==0.7.15`, or an older one) to `==0.7.16` in place,
+  keep the rest of its launch as it is, and restart the client. For an entry that pinned
+  0.7.13 or older, read 0.7.14's Upgrading notes as well.
+- **Notes written by hand in HTML lose attributes and elements when shown in the Web UI
+  (GHSA-2522-j4wr-cx3x).** Rendered notes keep an allowlist of reading tags and attributes; see
+  Security for what is dropped. The files are not changed.
+- **`mem_add` and `mem_batch_add` refuse an explicit `file=` that is not already the path it
+  resolves to (#3631).** A `..` and an absolute path spelled through a machine alias (macOS
+  `/tmp`, a symlinked home) are refused even without a link in the way: spell the target
+  directly.
+- **`mem_do` help refuses what it used to ignore (#3810, #3829).** Its `params` take only
+  `action` and `category`, each a string or null, and a non-empty `action` wins over `category`.
+  The 64-character limit is on action names only.
+- **Some counts and labels change (#3718, #3719).** `mem_stats` labels its counts
+  `Stored chunks` and `Stored sources`; namespace lists and `GET /api/namespaces/{ns}` count
+  under the Sources tree's held/pending rule; and the Web header totals leave out
+  `project_local` sources. Code that matches the old text or expects the old numbers needs the
+  new ones.
+- **Two Web response details change (#3800, #3681).** The raw-text routes answer some failed reads
+  with 404 where they gave 500, and the preview's `size` changes meaning; the #3800 entry under
+  Fixed says which. `duplicate_tier_warnings[].path` is a fixed label per tier; it was already
+  shortened for display and never a stable absolute path.
+
 ### Added
 
 - **`mm mem init --dry-run` reports what it would start from and writes nothing (#3797).** It shows
@@ -19,6 +85,31 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   on a temporary store without a model. It shows a procedure and not a permission boundary: an
   agent with `mem_do` or a shell can still approve its own proposal, which its README says.
 
+- **Live search collections search your own Notion or Slack's public channels on demand (#3782).**
+  `mm collection connect|disconnect|list|search` manage and search them, as do `collection_list`
+  and `collection_search` through `mem_do` (new category `collections`). A search sends one query
+  to one connected app and returns up to ten of its own links. memtomem does not index, cache or
+  record a collection search: no chunk, no search history, no webhook event; the MCP client, shell
+  or proxy in between keeps its own history. The MCP actions answer only on a local stdio
+  connection; HTTP and SSE are refused. A credential update that meets another one in progress
+  reports `busy`, and a runtime directory whose filesystem refuses the lock reports
+  `runtime_unavailable`. Credentials are kept in the OS credential store through the new
+  `collections` extra, which the CLI's environment and the local stdio MCP server's environment
+  both need; the plugins launch `memtomem[onnx]`, which does not include it. `[all]` now includes
+  `collections`, so it gains `keyring`, and the base package requires `httpx2`, which `mcp`
+  already depended on. A Notion search can reach a workspace's connected sources, not only its
+  pages, in cases the guide describes. Read [Live search
+  collections](docs/guides/reference/data-config-cli.md#live-search-collections) before
+  connecting.
+
+- **`mm search --translate en` also searches an English translation of the query (#3780).** It
+  asks the configured LLM for a translation, searches both wordings with the same filters, and
+  merges the two rankings by RRF, one row per chunk. Off unless passed. The LLM provider receives
+  the original query, so a hosted provider means the query leaves the machine. When no LLM is
+  configured, or the translation fails, times out (`MEMTOMEM_LLM__TIMEOUT`) or comes back
+  empty, the command warns and shows the original query's results. Available on the standalone
+  `mm search` only.
+
 - **The retrieval benchmark measures the stacks the `minimal` and `english` presets configure
   (#3811).** `tools/retrieval-eval/compare_models_v2.py` gains two profiles that run only when
   named in `--profiles`: `minimal` (no embedding provider, BM25 over `unicode61`) and
@@ -28,8 +119,6 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   logs and works around, so a hybrid profile was scored as BM25-only. The benchmark also
   checks its RRF weights against the product's rule before any track runs: the pipeline
   replaces a pair it cannot honor with `(1, 1)` while the report recorded the pair as given.
-
-- Personal Slack and Notion [live search collections](docs/guides/reference/data-config-cli.md#live-search-collections) for the CLI and local stdio MCP. Each search queries one app and returns original links. The optional `collections` extra stores credentials in the OS credential store.
 
 ### Changed
 
@@ -41,14 +130,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   (Codex and Kimi `memtomem-setup project`, OpenCode `/memtomem-setup project`) now says what
   the command changes, asks, and after a yes runs
   `uvx --python 3.12 --from 'memtomem[onnx]==<version>' mm mem init --scope project_local`
-  from the working directory, only when that directory holds `.git` (the same rule
-  `mm mem init` uses to pick its root); elsewhere, without a yes, or when the command cannot
+  from the working directory, only when that directory holds `.git`, so that
+  directory is the root `mm mem init` picks; elsewhere, without a yes, or when the command cannot
   run, it stops and gives the command. It never creates the tier, edits `.gitignore` or the config
   itself. It then checks `mem_status` for the tier row and the project root, and points at
   the client's own MCP list for duplicate registrations, which `mem_status` cannot see. A
   directory named `project` is indexed as `./project`. Hermes, OpenClaw, Antigravity CLI and
-  Cursor keep their setup unchanged. Plugin versions: Claude `0.5.52`, Codex `0.3.50`,
-  OpenCode `0.3.46`, Kimi `0.2.38`.
+  Cursor keep their setup unchanged.
 
 - **`harvest` also searches Codex CLI's memory, and its report names the host memories it
   searched (#2999).** Step 3 searched only Claude Code's memory for this repository, and
@@ -65,15 +153,18 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   the Codex search returned (or its error, with no count) and any failed Claude Code search,
   and says that Kimi Code, OpenCode, Antigravity CLI and Cursor memories are not checked. The
   workflow also states that a saved item must stand on its own without the host file it came
-  from. Plugin versions: Claude `0.5.50`, Codex `0.3.48`, OpenCode `0.3.44`, Kimi `0.2.36`,
-  Antigravity `0.2.27`, Cursor `0.1.4`.
+  from.
 
-- **The Web UI's legacy Memory Dirs panel is removed (#3704).** Since the Sources tab became
-  one tree, nothing mounted `_buildMemoryDirsPanel`: `renderMemoryDirsPanel` built it only
-  when a `#memory-dirs-panel` element existed, and `index.html` has none. Its own copies of
-  the add, remove and reindex actions meant a fix to one of them had to be made, and tested,
-  twice. The builder, the wrapper and the panel's CSS are gone; the Sources tree and its
-  actions are unchanged.
+- **`mem_do` help answers for one action, and `mem_do` accepts spelling variants of a name
+  (#3810, #3829).** The help catalog, the `mem_do` description and the invalid-parameter error
+  now point at `params={"action": "<name>"}`, one action's parameters, where they named the
+  much longer category form. Help refuses a key other than `action` or `category`, and a value
+  that is neither a string nor null, instead of returning the whole catalog or failing on an
+  unhashable type. For an action or an alias, case, surrounding spaces and `-` for `_` are
+  ignored; a `mem_` prefix is accepted on an action's own name only (`mem_tag_list` runs
+  `tag_list`). An unknown name says when it is a core tool to call directly or a category, and
+  otherwise suggests close names when there are any. An action name over 64 characters is
+  refused before it is matched or echoed. New aliases: `namespace_get` and `namespace_update`.
 
 - **`update_coverage` is in its own `mem_do` help category, `coverage` (#3839).** It was listed
   in `maintenance`, whose help was 13 characters under the 4,000-character limit. The action,
@@ -88,18 +179,6 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   old category name says where each of its actions went.
 
 ### Fixed
-
-- **`mm init` in a source checkout or project with no `.venv` names the `web` extra its Next
-  steps need, and the checkout's sync hint says when `UV_NO_GROUP` drops the `dev` group
-  (#3820).** The extras line printed before the missing-`.venv` sync named only the extras
-  `--non-interactive` requires (`onnx`, `korean`), but Next steps always print `mm web`, so a
-  plain `memtomem` requirement synced as printed still failed there with the missing-`[web]`
-  error. The line now reads `This config and the commands below need memtomem extras: …` and
-  lists every extra the config and `mm web` need. A project always gets it; a source checkout
-  gets it when its root does not show those extras requested, so memtomem's own root
-  (`memtomem[all]`) stays silent. When `UV_NO_GROUP` names `dev`, `uv sync --dev` does not
-  install that group, and the hint now reads `run uv sync --dev in <root> with "dev" removed
-  from UV_NO_GROUP`. `--non-interactive` still refuses only a missing `onnx` or `korean`.
 
 - **`mem_add` and `mem_batch_add` write an explicit `file=` only where it is spelled
   (#3631).** The path was resolved and accepted whenever the result was under a configured
@@ -139,7 +218,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   one byte past the 1 MB limit, so a file that grew after the size check is no longer served
   whole. A pipe, device or directory at an indexed path, a refused read, and a source removed
   during the checks all answer `404 Source file not found on disk.`, as a missing file does
-  (a failed read was a `500`). The preview's `size` is the number of bytes served.
+  (a failed read was a `500`). The preview's `size` is the number of raw bytes read.
 
 - **A Web UI detail save no longer reports failure when its edit history cannot be stored
   (#3774).** The save keeps the chunk's previous text in this browser's local storage after
@@ -195,8 +274,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   its result came back inline with no sign of truncation, and its first line is the SHA asked
   for (a host that clips output without saying so cannot be detected); any other read is
   reported as `unread <sha>: <reason>`, is evidence for nothing, and is not recorded. The
-  multi-commit page is no longer granted to the Claude skill. Plugin versions: Claude `0.5.51`,
-  Codex `0.3.49`, OpenCode `0.3.45`, Kimi `0.2.37`, Antigravity `0.2.28`, Cursor `0.1.5`.
+  multi-commit page is no longer granted to the Claude skill.
 
 - **A chunk edit or delete refused for a line separator other than LF names the repair, not
   "reindex and retry" (#3713).** A source holding U+2028, U+2029, U+0085, a vertical tab, a
@@ -233,9 +311,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   and so is a call that returned no result. Such an attempt is a failed write: it is listed
   among failed writes, not among saved items or the over-limit and chunk lists (unless a retry
   with the same key confirms the write), and it stops the coverage record, which is now made
-  only when every write was confirmed or there was none. Plugin versions: Claude
-  `0.5.49`, Codex `0.3.47`, OpenCode `0.3.43`, Kimi `0.2.35`, Antigravity `0.2.26`, Cursor
-  `0.1.3`.
+  only when every write was confirmed or there was none. A retry that confirms the write does
+  not lift that: the run still records no coverage.
 
 - **A Notion or Obsidian re-import applies the tags passed to it when the content did not
   change (#3186).** The importers tagged only when the call as a whole indexed at least one
@@ -264,16 +341,133 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 - **Namespace counts leave out held and pending sources, and `mem_stats` says it counts
   stored rows (#3718).** `mem_ns_list` named a namespace whose only source was held, with
   chunks a search naming it does not return. `mem_ns_list`, `memtomem://namespaces`,
-  `GET /api/namespaces` and its rename and update receipts, the CLI's empty-result hint and
-  `mm agent list` now count chunks under the Sources tree's held/pending rule; `mm shell`
-  stats counts namespaces that way and labels its chunk and source counts as stored.
+  `GET /api/namespaces`, `GET /api/namespaces/{ns}` and its rename and update receipts, the
+  CLI's empty-result hint and `mm agent list` now count chunks under the Sources tree's
+  held/pending rule; `mm shell` stats counts namespaces that way and labels its chunk and
+  source counts as stored.
   `mem_ns_list`, the resource and the hint leave out a namespace with none listed.
   `GET /api/namespaces` (the Settings cards) and `mm agent list` keep it at 0, so it can
   still be managed there; the Settings delete confirmation says that held and pending
   chunks are deleted too. Rename, delete and the 404 of `GET /api/namespaces/{ns}` still
-  find a namespace by its stored rows. `mem_stats` keeps the stored counts and labels them
+  find a namespace by its stored rows, so a namespace with only held chunks answers 200 with
+  `chunk_count: 0` there. `mem_stats` keeps the stored counts and labels them
   `Stored chunks` / `Stored sources`, and `mem_activity` ends with a line saying what its
   columns count.
+
+- **`mm init` in a source checkout or project with no `.venv` names the extras to request before
+  the sync, and the checkout's sync hint says when `UV_NO_GROUP` drops the `dev` group (#3511,
+  #3526, #3820).** It printed only the sync line, and a sync installs only what the memtomem
+  requirement names, so a plain `memtomem` requirement synced as printed left the configured
+  stack, and the `mm web` in Next steps, without their extras. A line before it now reads `This
+  config and the commands below need memtomem extras: …` and lists every extra the config just
+  written and `mm web` need. A project always gets it; a source checkout gets it when its root's
+  `pyproject.toml` can be read and does not show those extras requested, so memtomem's own root
+  (`memtomem[all]`) stays silent.
+  The checkout's missing-extras hint makes the same request first in that case. When
+  `UV_NO_GROUP` names `dev`, `uv sync --dev` does not install that group, and the hint now reads
+  `run uv sync --dev in <root> with "dev" removed from UV_NO_GROUP`. `--non-interactive` still
+  refuses only a missing `onnx` or `korean`.
+
+- **`mm init` no longer waits on a `pyproject.toml` replaced by a named pipe (#3526).** The file
+  was checked and then opened, so one swapped for a pipe in between made the source and project
+  detection wait for a writer. The open no longer blocks, and what was opened must be a regular
+  file.
+
+- **The file watcher picks up an index root that was deleted and recreated, or that appeared
+  after start (#2857).** A root recreated at the same path could leave the watch on the old
+  directory, or on none, so new notes stayed unindexed until a restart. Every 5 seconds the
+  watcher now checks each configured root's directory identity, registers a new watch when it
+  changed, and queues a catch-up scan of that root.
+
+- **A `FileWatcher` started again on another event loop keeps its held-source recheck and its
+  lifecycle lock (#3552).** Both were bound to the first loop that waited on them, so a watcher
+  stopped in one `asyncio.run` and started in another lost its recheck, and a contended lifecycle
+  call raised. No memtomem command moves a watcher between loops; an in-process embedding can.
+  A lifecycle call on a second loop while the first is still open now always raises, where an
+  uncontended one happened to work: stop the watcher and close its loop first.
+
+- **Markdown frontmatter whose closing `---` is followed by spaces or tabs is read as frontmatter
+  (#3721).** Such a block could leave its YAML comments in the document outline as headings, and
+  the Web detail view and related preview rendered it as Markdown. Only ASCII spaces and tabs
+  are accepted: `----`, `--- x` and `---` with a non-breaking space still do not close a block.
+
+- **`harvest` checks that a coverage reply belongs to the live Git root before it uses it
+  (#3582).** In `incremental` and `full` mode, a reply naming another root, a malformed one or
+  none now stops the run before its first write, as it already did in `backfill` mode. In every
+  mode that records, the recording reply must name the live root and its two counts must add up
+  to the SHAs sent; otherwise the report says `coverage: unconfirmed`. Coverage may already have
+  been written then, and the saved memories stand.
+
+- **A Web detail-panel save or delete refreshes the Sources list of that file (#3079).** The
+  cards kept the old text under an id the re-index may have retired. The list now reloads at
+  once, or when the last open card editor closes.
+
+- **A Web detail-panel delete closes only the panel still showing the deleted chunk (#3751).** A
+  chunk opened while the request was pending was closed with its draft. Prev/Next no longer
+  reads the listing that held the deleted chunk, and a listing that answers after another
+  file was opened no longer blanks that file's position.
+
+- **A pinned chunk's "missing" badge follows what a read of it answers now (#3079).** A pin is
+  kept by chunk id, which an edit can retire, and it was marked missing only when clicked. Pins
+  are now read again after every confirmed save, when Home loads and when one is created. Pins
+  are not carried to the chunk an edit became.
+
+- **A Web bulk delete shows why refused chunks were kept (#3794).** It counted refusals
+  without saying why. The first three distinct reasons are now shown in the wording a single
+  delete uses, and the rest are counted.
+
+- **A Web error toast always has a readable message (#3803).** A JSON `null` error body made the
+  client throw a `TypeError` that hid the status; a non-JSON body with no reason phrase gave an
+  empty toast; a non-string `message` gave `[object Object]`. memtomem's own routes send none of
+  these; a proxy or an error page can.
+
+- **A burst of Web toasts scrolls inside the window, and an action toast stays readable at high
+  zoom (#3801, #3819).** On a short or narrow window the stack grew past the top and its oldest
+  toasts expired out of reach; on a very narrow one an action toast's buttons left its message no
+  width. The stack now grows up to the window's height and then scrolls, following the newest
+  toast only when the reader is at the bottom with no focus inside it. At 320 px and below, an
+  action toast's message has its own row.
+
+- **The ✕ tooltips of the Web upload list and the Sources namespace chip follow the UI language
+  (#3417).** Both were English with the UI in Korean; they also have an accessible name now.
+
+- **The Web settings-sync routes read the settings files off the event loop (#3680, #3781).** The
+  GET's report and the POST's duplicate-tier scan ran on it, so a settings tier on a slow mount
+  held every other request.
+
+- **The Web settings-sync GET reports a canonical or target file past a JSON decoder limit
+  (#3679).** Nesting too deep for the decoder, or an integer past Python's digit limit, failed
+  the request, so the panel got no `unscanned_settings` rows either. The file is now reported as
+  not valid JSON, with those rows. The POST's handling of such a file is unchanged.
+
+- **`duplicate_tier_warnings` names each settings file by its tier, not its host path (#3681).**
+  `GET` and `POST /api/settings-sync` redacted the host path by text, which kept parts of it for
+  some home directories. `path` is now the tier's fixed location: `~/.claude/settings.json`,
+  `.claude/settings.json` or `.claude/settings.local.json`. `mm context settings-doctor` still
+  prints the real path.
+
+- **A stored tags value that is a JSON object or string is rewritten as tags (#3707).** The
+  tag-update step compared its keys or characters with the new tags and skipped the row when they
+  matched, while searches and recall read the row as untagged. A plain re-index of an object
+  whose keys equal the file's tags still leaves it.
+
+- **A lone surrogate in a stored skip reason no longer stops `mm schedule list` (#3731).** The row
+  raised while printing and no row after it was shown. It is now printed as an escape
+  (`\ud800`).
+
+- **On Python 3.13 and later, a store path that cannot be resolved or stat-ed gets no
+  per-store server pid file (#3421).** `Path.resolve()` stopped raising on a symlink loop
+  there, so a pid name was made for a store no server can open. Such a path now degrades as
+  on 3.12. A store file that does not exist yet still gets its name, and names of other stores
+  do not change. On Windows a path under a looped directory link, a too-long component, and a
+  file used as a directory keep their name (#3743).
+
+- **`mm watchdog history` says how to record results when it has none (#3757).** It now adds the
+  `mm watchdog run` and `mm watchdog status` hint, and `mm watchdog --help` ends with examples.
+
+- **`examples/workflows/demo.py --validate` refuses a symbolic link in either sample tree before
+  it reads through it (#3725).** The trees were hashed before the check that refuses links, so a
+  linked file was read wherever it pointed.
 
 ### Security
 
@@ -295,6 +489,28 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   elements, a link to an id inside the same note no longer finds it, and a fenced code block
   with a language renders like one without (the `language-*` class that selected the code
   theme is dropped). The files are not changed.
+
+- **Error-message redaction also scans copies with JSON-style escapes resolved (#3570).** A
+  credential spelled with such escapes passed the plain scan and was written to the transfer
+  route's refusal log line, and to web response bodies and MCP context-tool errors that echo
+  engine text. Those messages are now replaced whole on a hit in any copy. A label-shaped path
+  such as `password\t=notes.txt` is redacted too. Not covered: field values redacted one at a
+  time (including the settings matcher and sync warnings), the partial-migration 500, names
+  echoed by name validation, and logged tracebacks.
+
+### Documentation
+
+- **The tool reference lists every `mem_do` action by its registry category (#3821).** The
+  category names `mem_do(action="help", params={"category": …})` takes were not all in the guides,
+  whose tables group tools by task. The table marks the categories `standard` mode exposes and
+  the actions with no tool of their own. The footnotes on full-mode-only tools now mention
+  `MEMTOMEM_EXTRA_TOOLS`.
+
+- **The project-workflows guide says its plugin versions are the ones its checkout pins (#3736).**
+  It called them shipped. npm and the Claude plugin directory can serve an older version until
+  that plugin's own tagged release.
+
+- **`mm recall --format` and `mm status --format` have help text (#3413).**
 
 ## [0.7.15] — 2026-11-29
 
