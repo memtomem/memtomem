@@ -313,7 +313,7 @@ async def test_following_the_remedy_unblocks_the_retry(bm25_only_components, sur
 
     # A reindex alone does not clear it: every chunk is now read-only, and the
     # retry is refused with the same remedy rather than the bare read-only text (#3793).
-    # Straight at the row: the editor's ``GET /source`` keeps the read-only text.
+    # Straight at the row: the editor's ``GET /source`` names it only as a condition.
     await _assert_read_only_after_reindex(comp, source)
     a = await _chunk(comp, source, "## A")
     ok, refusal, raw = await _run(comp, surface, op, a.id)
@@ -628,29 +628,115 @@ async def test_a_file_indexed_with_a_separator_names_the_remedy(
     assert _landed(source, op)
 
 
-async def test_the_editor_source_route_keeps_the_read_only_text(
-    bm25_only_components, explain_spies, monkeypatch
-):
-    """A known limit: ``GET /source`` is not diagnosed, and reads nothing.
-
-    A diagnosis there would give a token-exempt GET the write path's side
-    effects (a privacy or relink hold) and its blocking pre-image read. The
-    ``PATCH`` and ``DELETE`` it fronts name the remedy.
-    """
+def _forbid_reading_the_file(monkeypatch):
     from memtomem.web.routes import sources as sources_routes
 
-    async def _must_not_run(*_a, **_k):
+    def _must_not_run(*_a, **_k):
         raise AssertionError("the file was consulted")
 
-    monkeypatch.setattr(sources_routes, "resolve_readable_source", _must_not_run)
+    async def _must_not_run_async(*_a, **_k):
+        raise AssertionError("the file was consulted")
+
+    monkeypatch.setattr(sources_routes, "resolve_readable_source", _must_not_run_async)
+    monkeypatch.setattr(sources_routes, "read_resolved_source", _must_not_run)
+
+
+async def test_the_editor_source_route_names_the_repair_as_a_condition(
+    bm25_only_components, explain_spies, monkeypatch
+):
+    """#3807: the editor opens ``GET /source`` first, and is told the repair there.
+
+    As a condition, from nothing read: a diagnosis there needs a read bound to
+    the stored key with no side effects, which the write path's pre-image read
+    is not. The ``PATCH`` and ``DELETE`` it fronts name the separator found.
+    """
+    _forbid_reading_the_file(monkeypatch)
     comp, mem_dir = bm25_only_components
     source = await _indexed_with_separator(comp, mem_dir)
+    a = await _chunk(comp, source, "## A")
+    before = source.read_bytes()
+
+    status, body = await _source(comp, a.id)
+
+    assert status == 409, body
+    detail = body.get("detail")
+    assert isinstance(detail, str), body
+    # The generic text, then the repair; a client matching the prefix still matches.
+    assert detail.startswith(SOURCE_READ_ONLY_DETAIL), detail
+    # A condition, not a finding: nothing was read, so nothing is claimed found.
+    assert " If the file holds any of " in detail, detail
+    assert "first on line" not in detail, detail
+    assert "U+2028" in detail, detail
+    assert "ordinary line break where it ends a line" in detail, detail
+    # The escape is the character's own; one example alone was misread as the
+    # escape for every separator listed.
+    assert "escape for that same character" in detail, detail
+    assert "U+2028 becomes \\u2028" in detail, detail
+    assert "U+0085 becomes \\u0085" in detail, detail
+    assert "reindex the file, find the entry again" in detail, detail
+    assert _explained(explain_spies) == 0
+    assert source.read_bytes() == before
+    assert not await comp.storage.is_source_held(source)
+
+
+async def test_the_condition_names_what_the_indexer_counts_and_no_more():
+    """Every separator that makes a file read-only is named, and CR is not.
+
+    The indexer reads with universal newlines, so a CR never reaches the check:
+    naming it would send a CRLF file's owner to repair nothing.
+    """
+    from memtomem.indexing.redaction_exemption import indexer_text
+    from memtomem.tools.memory_writer import (
+        require_lf_line_breaks,
+        stored_read_only_source_refusal,
+    )
+
+    import re
+
+    detail = stored_read_only_source_refusal()
+    listed = detail.split(" If the file holds any of ", 1)[1].split(", characters", 1)[0]
+
+    assert set(re.findall(r"U\+[0-9A-F]{4}", listed)) == {
+        f"U+{ord(separator):04X}" for separator in SEPARATORS
+    }, listed
+    assert "U+000D" not in detail, detail
+    require_lf_line_breaks(indexer_text(b"one\r\ntwo\rthree\n"))
+
+
+async def test_following_the_condition_opens_the_editor(bm25_only_components):
+    comp, mem_dir = bm25_only_components
+    source = await _indexed_with_separator(comp, mem_dir)
+    a = await _chunk(comp, source, "## A")
+    status, _body = await _source(comp, a.id)
+    assert status == 409
+
+    _hand_edit(source, "Body of C.", "Body\nof C.")
+    await _index(comp, source)
+    a = await _chunk(comp, source, "## A")
+    status, body = await _source(comp, a.id)
+
+    assert status == 200, body
+    assert "Body of A." in body["text"], body
+
+
+async def test_the_editor_source_route_keeps_a_read_only_root_generic(
+    bm25_only_components, tmp_path, monkeypatch
+):
+    """A root declared read-only is why such a chunk is refused: no line-break condition."""
+    _forbid_reading_the_file(monkeypatch)
+    comp, _mem_dir = bm25_only_components
+    indexing = comp.config.indexing
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    indexing.memory_dirs = [*indexing.memory_dirs, vault]
+    source = await _indexed_with_separator(comp, vault)
+    indexing.memory_dirs = [d for d in indexing.memory_dirs if d != vault]
+    indexing.read_only_memory_dirs = [vault]
     a = await _chunk(comp, source, "## A")
 
     status, body = await _source(comp, a.id)
 
     assert (status, body.get("detail")) == (409, SOURCE_READ_ONLY_DETAIL), body
-    assert _explained(explain_spies) == 0
 
 
 @pytest.mark.parametrize("op", OPS)

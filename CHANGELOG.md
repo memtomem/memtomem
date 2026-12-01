@@ -65,6 +65,36 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **`mm init` in a source checkout or project with no `.venv` names the `web` extra its Next
+  steps need, and the checkout's sync hint says when `UV_NO_GROUP` drops the `dev` group
+  (#3820).** The extras line printed before the missing-`.venv` sync named only the extras
+  `--non-interactive` requires (`onnx`, `korean`), but Next steps always print `mm web`, so a
+  plain `memtomem` requirement synced as printed still failed there with the missing-`[web]`
+  error. The line now reads `This config and the commands below need memtomem extras: …` and
+  lists every extra the config and `mm web` need. A project always gets it; a source checkout
+  gets it when its root does not show those extras requested, so memtomem's own root
+  (`memtomem[all]`) stays silent. When `UV_NO_GROUP` names `dev`, `uv sync --dev` does not
+  install that group, and the hint now reads `run uv sync --dev in <root> with "dev" removed
+  from UV_NO_GROUP`. `--non-interactive` still refuses only a missing `onnx` or `korean`.
+
+- **`mem_add` and `mem_batch_add` write an explicit `file=` only where it is spelled
+  (#3631).** The path was resolved and accepted whenever the result was under a configured
+  memory directory, so a link on it — project A's tier entry, a directory below A's regular
+  tier, the file itself, a directory in another checkout or in the user tier — carried the
+  write into project B's registered tier, indexed as B's. #3623 closed this for tiers derived
+  from the project root; a caller-spelled path was not judged. `file=` must now already be the
+  path it resolves to: a symbolic link, junction or `..` anywhere on it is refused, and nothing
+  is written. **Behaviour change:** a link-free `..` (`file="../memories.local/x.md"` from the
+  shared tier) and an absolute path spelled through a machine alias (macOS `/tmp`, a symlinked
+  home) are refused too — spell the target directly. The same rule applies to the paths
+  reflections and procedures build for themselves and to the `file=` a caller passes to
+  scratch promotion. While `file=` is checked, a `file=` that names no file (`"."`), one that
+  cannot be resolved, and a configured memory directory that cannot be resolved are refused
+  without naming a path; `"."` and a symlink loop on the path used to report an internal error
+  carrying the absolute path. A registered directory that fails to resolve during the
+  project-context lookup that a project-scoped call makes first is not covered.
+  `mem_delete(source_file=)` is unchanged.
+
 - **The detail view and the related-chunks preview no longer show a note's YAML frontmatter as
   a heading while they wait for `GET /api/chunks/{id}/frontmatter` (#3706).** Both rendered the
   content as Markdown first and boxed the frontmatter only once the server answered, so until
@@ -160,8 +190,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   repair when it is there; the generic refusal stays when it is not, and when the file cannot be
   read. Such a chunk now meets those gates before it is answered: a file that has since gained
   content that may not be indexed is refused and held, as for any edit, and a `project_shared`
-  chunk is asked for confirmation first. Editing in the Web UI is unchanged: its editor opens the
-  source view first, which still shows the generic refusal for such a chunk.
+  chunk is asked for confirmation first. The Web UI's editor, which opens the source view first,
+  is now told the repair there too (#3807), as a condition without reading the file: the generic
+  refusal followed by every such character, the repair, and that each escape is the character's
+  own. A chunk under a root configured read-only still gets the generic refusal alone.
 
 - Double-quote the `uvx --from` requirements in the Context Portal, server CLI help, and AnyIO
   guide so the commands can be copied into Windows Command Prompt (#3497).

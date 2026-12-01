@@ -124,7 +124,7 @@ async def test_mem_add_judges_the_rendered_template(bm25_only_components):
     assert result == f"Error: {_refusal_text()}"
 
 
-@pytest.mark.parametrize("file", ["notes.py", "notes.md/unused/..", "notes.md\\"])
+@pytest.mark.parametrize("file", ["notes.py", "notes.md\\"])
 async def test_mem_add_judges_every_destination_whatever_its_name(bm25_only_components, file):
     """The name a writer is given is not the path it writes: no name is exempt."""
     comp, mem_dir = bm25_only_components
@@ -135,6 +135,18 @@ async def test_mem_add_judges_every_destination_whatever_its_name(bm25_only_comp
 
     assert _snapshot(mem_dir) == before
     assert result == f"Error: {_refusal_text()}"
+
+
+async def test_mem_add_refuses_a_dotdot_destination_before_judging_it(bm25_only_components):
+    """``notes.md/unused/..`` names ``notes.md``, but a ``..`` spelling is refused first (#3631)."""
+    comp, mem_dir = bm25_only_components
+    ctx = StubCtx(AppContext.from_components(comp))
+    before = _snapshot(mem_dir)
+
+    result = await memory_crud.mem_add(content=OPEN, file="notes.md/unused/..", ctx=ctx)
+
+    assert _snapshot(mem_dir) == before
+    assert result.startswith("Error: file= must be spelled as the path it resolves to"), result
 
 
 async def test_mem_batch_add_rejects_the_whole_batch(bm25_only_components):
