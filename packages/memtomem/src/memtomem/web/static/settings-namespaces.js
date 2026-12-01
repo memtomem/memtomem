@@ -486,7 +486,7 @@ function _showRelatedPreview(r, itemEl) {
   const span = asMarkdown && _mayOpenWithFrontmatter(r.chunk)
     ? _leadingFrontmatter(r.chunk.content) : null;
   const rendered = asMarkdown
-    ? DOMPurify.sanitize(_markdownHtml(r.chunk.content, span))
+    ? _markdownHtml(r.chunk.content, span)
     : `<pre style="white-space:pre-wrap;font-size:0.82rem">${escapeHtml(r.chunk.content)}</pre>`;
 
   preview.innerHTML = `
@@ -495,7 +495,7 @@ function _showRelatedPreview(r, itemEl) {
       <span class="score-badge">${r.score.toFixed(3)}</span>
       <span style="color:var(--muted);font-size:0.72rem">L${r.chunk.start_line}–${r.chunk.end_line}</span>
     </div>
-    <div class="related-preview-content${isMarkdown ? ' md-preview' : ''}">${rendered}</div>
+    <div class="related-preview-content${isMarkdown ? ' md-preview' : ''}" data-note-content>${rendered}</div>
     <div class="related-preview-actions">
       <button class="btn-primary btn-xs" id="related-go-btn">Go to this chunk</button>
       <button class="btn-ghost btn-xs" id="related-preview-close">Close</button>
@@ -536,7 +536,7 @@ async function _settleRelatedFrontmatter(chunk, contentEl) {
     // A display hint: the note renders as Markdown, as it always has.
   }
   if (leading || gen !== _frontmatterGen || !contentEl.isConnected) return;
-  contentEl.innerHTML = DOMPurify.sanitize(marked.parse(chunk.content));
+  contentEl.innerHTML = _markdownHtml(chunk.content, null);
 }
 
 // Toggle related list open/close

@@ -4180,13 +4180,49 @@ function _mayOpenWithFrontmatter(chunk) {
     && (chunk.content || '').startsWith('---\n');
 }
 
-// Markdown of ``content``, with ``span`` (from ``_leadingFrontmatter``, or
-// null) as a metadata box above the rendered rest. Unsanitized: the caller
-// passes it through ``DOMPurify``.
+// What a rendered note may contain: reading markup only. A note is written by
+// whoever can put a file in a memory directory, and it renders inside the UI's
+// own document, so anything that can reach outside its root is dropped: ids and
+// names (a UI id it duplicates shadows ``getElementById``), ``data-*`` (the
+// document-wide ``data-action`` dispatcher), ``for`` / ``popovertarget`` /
+// ``commandfor`` (they activate a UI control by id), ``class`` (UI styles such
+// as a viewport overlay), ``<style>``, ``<form>`` and ``<button>``. ``input``
+// stays for the task-list checkboxes ``marked`` emits: with no ``form`` element
+// and no ``form`` attribute it has no form owner. Dropping ``class`` also drops
+// the ``language-*`` that ``marked`` puts on fenced code, so such a block loses
+// the Prism theme and renders like a fence with no language.
+const _NOTE_HTML_TAGS = [
+  'p', 'br', 'hr', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'a', 'img',
+  'b', 'i', 'em', 'strong', 'del', 's', 'ins', 'u', 'sub', 'sup', 'small', 'mark',
+  'kbd', 'code', 'pre', 'blockquote', 'q', 'cite', 'abbr', 'time', 'span', 'div',
+  'ul', 'ol', 'li', 'dl', 'dt', 'dd', 'table', 'caption', 'thead', 'tbody', 'tfoot',
+  'tr', 'th', 'td', 'colgroup', 'col', 'details', 'summary', 'figure', 'figcaption',
+  'input',
+];
+const _NOTE_HTML_ATTRS = [
+  'href', 'title', 'src', 'alt', 'start', 'reversed', 'align', 'checked', 'disabled',
+  'type', 'width', 'height', 'colspan', 'rowspan', 'span', 'open', 'lang', 'dir',
+  'cite', 'datetime',
+];
+
+// The only sanitizer for a note's rendered Markdown (GHSA-2522-j4wr-cx3x).
+function sanitizeNoteHtml(html) {
+  return DOMPurify.sanitize(html, {
+    ALLOWED_TAGS: _NOTE_HTML_TAGS,
+    ALLOWED_ATTR: _NOTE_HTML_ATTRS,
+    ALLOW_DATA_ATTR: false,
+    ALLOW_ARIA_ATTR: false,
+  });
+}
+
+// Sanitized HTML of ``content`` as Markdown, with ``span`` (from
+// ``_leadingFrontmatter``, or null) as a metadata box above the rendered rest.
+// The box is the UI's own markup around escaped text, so it is joined after
+// sanitizing: it keeps its class, and a note cannot forge one.
 function _markdownHtml(content, span) {
-  if (span === null) return marked.parse(content);
+  if (span === null) return sanitizeNoteHtml(marked.parse(content));
   return `<pre class="md-frontmatter"><code>${escapeHtml(span.replace(/\n$/, ''))}</code></pre>`
-    + marked.parse(content.slice(span.length));
+    + sanitizeNoteHtml(marked.parse(content.slice(span.length)));
 }
 
 // Indexed content alone cannot say whether it opens with the file's
@@ -4456,8 +4492,7 @@ function _setDetailMode(mode) {
     const isMarkdown = (lang === 'markdown' || _isMarkdownSource(STATE.detailViewSource));
     if (isMarkdown && typeof marked !== 'undefined') {
       codeView.className = 'detail-code-view md-preview';
-      codeView.innerHTML = DOMPurify.sanitize(
-        _markdownHtml(content, _detailFrontmatterSpan(content)));
+      codeView.innerHTML = _markdownHtml(content, _detailFrontmatterSpan(content));
     } else if (lang && lang !== 'markdown' && window.Prism && Prism.languages[lang]) {
       codeView.className = 'detail-code-view';
       codeView.innerHTML = `<pre><code class="language-${lang}">${Prism.highlight(content, Prism.languages[lang], lang)}</code></pre>`;
@@ -10030,6 +10065,10 @@ qs('group-toggle').addEventListener('click', () => {
 // =====================================================================
 
 document.addEventListener('click', (e) => {
+  // A click that starts inside a rendered note dispatches nothing, even when an
+  // action element contains the note (GHSA-2522-j4wr-cx3x). The sanitizer
+  // already strips ``data-*`` from notes; this holds if a render path skips it.
+  if (e.target.closest('[data-note-content]')) return;
   const el = e.target.closest('[data-action]');
   if (!el) return;
   const action = el.dataset.action;

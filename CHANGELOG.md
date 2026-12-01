@@ -248,6 +248,27 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   `Stored chunks` / `Stored sources`, and `mem_activity` ends with a line saying what its
   columns count.
 
+### Security
+
+- **A click in a note rendered in the web UI can no longer run the UI's delegated actions or
+  activate a UI control by id, and the note can no longer restyle the page
+  ([GHSA-2522-j4wr-cx3x](https://github.com/memtomem/memtomem/security/advisories/GHSA-2522-j4wr-cx3x)).**
+  The search detail view and the related-chunks preview render a Markdown note as HTML in the
+  UI's own page. The sanitizer kept `data-*` attributes, so an element in a note carrying
+  `data-action="scratch-delete"` (or `scratch-promote`, `search-run-judge`,
+  `search-run-promote`) ran that action, with the note's chosen arguments, when the user
+  clicked it: a working-memory entry deleted with no confirmation, a scratch entry promoted,
+  a relevance judgment recorded. The note also kept `label for`, `popovertarget` and
+  `commandfor`, which activate a UI control by its id, ids that shadow the UI's own, and
+  `<style>`, `<form>` and `class`, which restyle or overlay the page. Rendered notes now keep
+  an allowlist of reading tags and attributes (no `data-*`, `aria-*`, `id`, `name`, `class`,
+  `style`, `for`, `form`, `popovertarget` or `commandfor`; no `<style>`, `<form>`, `<button>`
+  or `<label>`), and the page's action handler ignores a click that starts inside a note.
+  When shown in the web UI, notes written by hand in HTML lose those attributes and
+  elements, a link to an id inside the same note no longer finds it, and a fenced code block
+  with a language renders like one without (the `language-*` class that selected the code
+  theme is dropped). The files are not changed.
+
 ## [0.7.15] — 2026-11-29
 
 A patch of fixes and one rename. The project-memory workflow `update` is now `harvest` on every
