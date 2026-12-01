@@ -2274,6 +2274,15 @@ class TestSourceWorkspaceMarker:
         pyproject.write_bytes(b"[project]\r\nname = 'x'\r\n")
         assert _load_pyproject(pyproject) == {"project": {"name": "x"}}
 
+    def test_pyproject_is_read_as_bytes(self, tmp_path: Path) -> None:
+        """Read in binary mode on every platform: a Windows text-mode descriptor would
+        stop at the Ctrl-Z and parse only the valid part before it."""
+        from memtomem.cli.init_cmd import _load_pyproject
+
+        pyproject = tmp_path / "pyproject.toml"
+        pyproject.write_bytes(b"[project]\nname = 'x'\n\x1a = not toml\n")
+        assert _load_pyproject(pyproject) is None
+
     def test_invalid_utf8_nested_pyproject_walks_on_to_dependent_ancestor(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -10853,14 +10862,25 @@ class TestSourceHintNamesExtrasTheSyncMayLack:
 
     @staticmethod
     def _workspace(
-        tmp_path: Path, *, deps: str = "[]", dev: str = "['pytest']", legacy: str = ""
+        tmp_path: Path,
+        *,
+        deps: str = "[]",
+        dev: str = "['pytest']",
+        legacy: str = "",
+        name: str = "my checkout",
     ) -> Path:
-        root = tmp_path / "my checkout"
+        from memtomem.cli.init_cmd import _is_memtomem_workspace
+
+        root = tmp_path / name
         toml = _MEMTOMEM_WORKSPACE_ROOT.replace("dependencies = []", f"dependencies = {deps}")
         toml = toml.replace("dev = ['memtomem[all]', 'pytest']", f"dev = {dev}")
+        assert f"dependencies = {deps}" in toml and f"dev = {dev}" in toml
         if legacy:
             toml += f"\n[tool.uv]\ndev-dependencies = {legacy}\n"
         _write_memtomem_workspace(root, toml)
+        # Parsed, and a checkout the wizard detects: a fixture that fails to parse
+        # would read as "unreadable" and pass the sync-only cases for the wrong reason.
+        assert _is_memtomem_workspace(root)
         return root
 
     # Literals, not built from the module: these pin the wording users read.
@@ -10900,6 +10920,24 @@ class TestSourceHintNamesExtrasTheSyncMayLack:
                 '"onnx"',
                 id="marked-all",
             ),
+            # Extras on another package's requirement are not memtomem's.
+            pytest.param(
+                "['memtomem', 'memtomem-extra[all]']",
+                "['pytest[all]']",
+                "",
+                ["onnx"],
+                '"onnx"',
+                id="other-packages",
+            ),
+            # A group `dev` includes is not followed.
+            pytest.param(
+                "[]",
+                "[{include-group = 'full'}, 'memtomem']\nfull = ['memtomem[all]']",
+                "",
+                ["onnx"],
+                '"onnx"',
+                id="include-group",
+            ),
         ],
     )
     def test_uncovered_extras_name_the_requirement(
@@ -10922,25 +10960,46 @@ class TestSourceHintNamesExtrasTheSyncMayLack:
     def test_covered_extras_keep_the_sync_alone(
         self, tmp_path: Path, deps: str, dev: str, legacy: str
     ) -> None:
-        from memtomem.cli.init_cmd import _extra_install_hint
+        from memtomem.cli.init_cmd import _extra_install_hint, _workspace_requests_extras
 
         root = self._workspace(tmp_path, deps=deps, dev=dev, legacy=legacy)
+        # True, not None: the sync-only hint is the same for both.
+        assert _workspace_requests_extras(root, ["onnx", "korean"]) is True
         state = {"_profile": _make_test_profile(root, kind="source")}
         assert _extra_install_hint(["onnx", "korean"], state) == f"run uv sync --dev in {root}"
 
     def test_unreadable_manifest_keeps_the_sync_alone(self, tmp_path: Path) -> None:
-        from memtomem.cli.init_cmd import _extra_install_hint
+        from memtomem.cli.init_cmd import _extra_install_hint, _workspace_requests_extras
 
         root = tmp_path / "gone"
         root.mkdir()
+        assert _workspace_requests_extras(root, ["onnx"]) is None
         state = {"_profile": _make_test_profile(root, kind="source")}
         assert _extra_install_hint(["onnx"], state) == f"run uv sync --dev in {root}"
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="Windows names cannot hold a newline")
+    def test_root_path_is_escaped_in_the_condition(self, tmp_path: Path) -> None:
+        """The pyproject path in the added condition goes through ``scrub_text`` (#3512)."""
+        from memtomem._runtime_paths import scrub_text
+        from memtomem.cli.init_cmd import _extra_install_hint
+
+        root = self._workspace(tmp_path, deps="['memtomem']", name="a\nb\x07c")
+        state = {"_profile": _make_test_profile(root, kind="source")}
+        pyproject = scrub_text(str(root / "pyproject.toml"))
+        assert "\n" not in pyproject and "\x07" not in pyproject
+        assert _extra_install_hint(["onnx"], state) == (
+            f"make sure a memtomem requirement in {pyproject} that uv sync --dev installs on "
+            f'this platform requests "onnx" ("all" covers them), then run uv sync --dev in '
+            f"{scrub_text(str(root))}"
+        )
 
     @pytest.mark.parametrize(
         ("dev", "extras_line"),
         [
             pytest.param("['memtomem', 'pytest']", True, id="plain"),
             pytest.param("['memtomem[all]', 'pytest']", False, id="all"),
+            # Unreadable: no condition is added, as before #3526.
+            pytest.param(None, False, id="no-manifest"),
         ],
     )
     def test_missing_venv_names_the_extras_before_the_sync(
@@ -10948,7 +11007,7 @@ class TestSourceHintNamesExtrasTheSyncMayLack:
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
         capsys: pytest.CaptureFixture[str],
-        dev: str,
+        dev: str | None,
         extras_line: bool,
     ) -> None:
         from click import unstyle
@@ -10958,7 +11017,11 @@ class TestSourceHintNamesExtrasTheSyncMayLack:
         home = tmp_path / "home"
         home.mkdir()
         set_home(monkeypatch, home)
-        root = self._workspace(tmp_path, dev=dev)
+        if dev is None:
+            root = tmp_path / "gone"
+            root.mkdir()
+        else:
+            root = self._workspace(tmp_path, dev=dev)
         state = _make_init_state(home)
         state["_profile"] = _make_test_profile(root, kind="source")
         init_cmd._apply_preset(state, "korean")

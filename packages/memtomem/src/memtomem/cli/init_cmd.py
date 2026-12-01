@@ -139,8 +139,8 @@ def _detect_source_install() -> Path | None:
     return None
 
 
-# Flags for :func:`_load_pyproject`'s open. Windows has neither of the first two
-# (and no FIFOs) and opens in text mode unless ``O_BINARY`` is given.
+# Flags for :func:`_load_pyproject`'s open. Windows has no ``O_NONBLOCK`` or
+# ``O_NOCTTY`` (and no FIFOs) and opens in text mode unless ``O_BINARY`` is given.
 _PYPROJECT_OPEN_FLAGS = (
     os.O_RDONLY
     | getattr(os, "O_NONBLOCK", 0)
@@ -2141,7 +2141,7 @@ def _extra_install_hint(extras: list[str], state: dict | None = None) -> str:
         shown = scrub_text(str(root))
         if target == "workspace":
             sync = f"run uv sync --dev in {shown}"
-            if _workspace_requests_extras(root, extras) is False:
+            if extras and _workspace_requests_extras(root, extras) is False:
                 names = ", ".join(f'"{name}"' for name in extras)
                 return (
                     f"make sure {_workspace_extras_condition(root)} requests {names} "
