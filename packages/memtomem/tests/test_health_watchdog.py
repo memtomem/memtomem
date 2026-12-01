@@ -676,3 +676,13 @@ class TestWatchdogStatusCli:
 
         assert result.exit_code == 0, result.output
         assert result.stdout.startswith("No health check data found.")
+
+    def test_empty_history_suggests_recording_and_listing_checks(self, invoke):
+        result = invoke(["watchdog", "history", "orphan_cont"])
+
+        assert result.exit_code == 0, result.output
+        lines = result.stdout.splitlines()
+        assert "No history for 'orphan_cont' in the last 24.0h." in lines
+        assert (
+            "Record results with: mm watchdog run, then see check names with: mm watchdog status"
+        ) in lines
