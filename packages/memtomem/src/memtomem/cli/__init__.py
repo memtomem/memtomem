@@ -19,6 +19,7 @@ _LAZY_SUBCOMMANDS: dict[str, tuple[str, str]] = {
     "activity": ("memtomem.cli.session_cmd", "activity"),
     "add": ("memtomem.cli.memory", "add"),
     "agent": ("memtomem.cli.agent_cmd", "agent"),
+    "collection": ("memtomem.cli.collection_cmd", "collection"),
     "config": ("memtomem.cli.config_cmd", "config"),
     "context": ("memtomem.cli.context_cmd", "context"),
     "daemon": ("memtomem.cli.daemon_cmd", "daemon"),
