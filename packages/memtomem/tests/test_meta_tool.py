@@ -18,6 +18,7 @@ class TestToolRegistry:
     def test_all_categories_present(self):
         categories = {info.category for info in ACTIONS.values()}
         expected = {
+            "collections",
             "crud",
             "namespace",
             "tags",
