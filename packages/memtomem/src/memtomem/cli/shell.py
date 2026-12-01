@@ -316,8 +316,8 @@ async def _cmd_add(comp, args: list[str]) -> None:
         comp.search_pipeline.invalidate_cache()
 
     click.secho(f"Added to {target.name} ({stats.indexed_chunks} chunks indexed)", fg="green")
-    # Excluded, or replaced by a link, while the entry was appended.
-    warning = append_warning(stats, judged)
+    # Excluded or relinked while the entry was appended, or already open-fenced (#3632).
+    warning = append_warning(stats, judged, appended)
     if warning is not None:
         click.secho(warning, fg="yellow")
 
@@ -383,17 +383,17 @@ async def _cmd_tags(comp) -> None:
 async def _cmd_stats(comp) -> None:
     stats = await comp.storage.get_stats()
     click.secho("Index Statistics:", fg="cyan")
-    click.echo(f"  Chunks:    {stats['total_chunks']}")
-    click.echo(f"  Sources:   {stats['total_sources']}")
+    click.echo(f"  Stored chunks:     {stats['total_chunks']}")
+    click.echo(f"  Stored sources:    {stats['total_sources']}")
 
     from memtomem.server.tools.search import _resolve_project_context_root
 
     project_context_root = _resolve_project_context_root(comp)
     tag_counts = await comp.storage.get_tag_counts(project_context_root=project_context_root)
-    click.echo(f"  Tags:      {len(tag_counts)}")
+    click.echo(f"  Tags:              {len(tag_counts)}")
 
-    namespaces = await comp.storage.list_namespaces()
-    click.echo(f"  Namespaces: {len(namespaces)}")
+    namespaces = await comp.storage.list_listed_namespaces()
+    click.echo(f"  Listed namespaces: {len(namespaces)}")
 
 
 async def _cmd_index(comp, args: list[str]) -> None:

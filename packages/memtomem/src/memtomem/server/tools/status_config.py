@@ -162,8 +162,8 @@ async def mem_stats(
 
     out = (
         f"Memory index statistics:\n"
-        f"- Total chunks: {total_chunks}\n"
-        f"- Total sources: {total_sources}\n"
+        f"- Stored chunks: {total_chunks} (held and pending sources included)\n"
+        f"- Stored sources: {total_sources}\n"
         f"- Storage backend: {backend}"
     )
 

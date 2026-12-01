@@ -2106,6 +2106,21 @@ class TestSubcommandHelp:
         assert "--until" in result.output
         assert "--format" in result.output
 
+    def test_recall_help_explains_format_choices(self, runner: CliRunner) -> None:
+        result = runner.invoke(cli, ["recall", "--help"])
+        assert result.exit_code == 0, result.output
+        help_text = " ".join(result.output.split())
+        assert "table (aligned columns)" in help_text
+        assert "json (one object per chunk)" in help_text
+        assert "plain (source line plus the first 200 characters)" in help_text
+
+    def test_status_help_explains_format_choices(self, runner: CliRunner) -> None:
+        result = runner.invoke(cli, ["status", "--help"])
+        assert result.exit_code == 0, result.output
+        help_text = " ".join(result.output.split())
+        assert "table (the mem_status report)" in help_text
+        assert "the same report as one JSON object" in help_text
+
     def test_recall_until_help_explains_boundaries(self, runner: CliRunner) -> None:
         result = runner.invoke(cli, ["recall", "--help"])
         assert result.exit_code == 0, result.output

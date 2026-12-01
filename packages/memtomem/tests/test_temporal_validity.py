@@ -705,7 +705,7 @@ def _mock_cli_components_for_search(search_return):
         # #2255: an empty result set asks the store which namespaces exist,
         # so as to name the filter that emptied it. None here, which is the
         # empty-index answer the old message already gave.
-        storage=SimpleNamespace(list_namespaces=AsyncMock(return_value=[])),
+        storage=SimpleNamespace(list_listed_namespaces=AsyncMock(return_value=[])),
         config=config,
     )
 

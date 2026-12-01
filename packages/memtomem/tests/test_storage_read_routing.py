@@ -151,6 +151,14 @@ async def test_rename_receipt_count_reads_past_an_open_pool_statement(storage, m
         assert await storage.count_chunks_by_namespace("routed") == 3
 
 
+async def test_listed_rename_receipt_count_reads_past_an_open_pool_statement(storage, monkeypatch):
+    """The Web rename receipt's listed count is read right after the rename commits (#3718)."""
+    await storage.upsert_chunks([_chunk("one.md"), _chunk("two.md")])
+    with pool_reader_mid_statement(storage, monkeypatch):
+        await storage.upsert_chunks([_chunk("three.md")])
+        assert await storage.count_namespace_stored_and_listed("routed", writer=True) == (3, 3)
+
+
 async def test_consolidation_groups_read_past_an_open_pool_statement(storage, monkeypatch):
     """Policies run in sequence: consolidation groups right after expiry deleted rows."""
     expiring = _chunk("expiring.md")
@@ -184,6 +192,35 @@ async def test_reads_after_an_observation_flush_see_it_past_an_open_pool_stateme
         assert "quality query" in await storage.suggest_queries("quality")
         gaps = [g["query"] for g in await storage.get_knowledge_gaps()]
         assert gaps == ["nothing found here"]
+
+
+async def test_source_listing_in_a_transaction_reads_past_an_open_pool_statement(
+    storage, monkeypatch
+):
+    """The importers' tag pass merges onto the rows it lists, so it lists the writer's."""
+    source = _chunk("noted.md").metadata.source_file
+    await storage.upsert_chunks([_chunk("noted.md")])
+    with pool_reader_mid_statement(storage, monkeypatch):
+        await storage.upsert_chunks(
+            [make_chunk("a later section", namespace="routed", source="noted.md")]
+        )
+        async with storage.transaction():
+            rows = await storage.list_chunks_by_source(source)
+    assert len(rows) == 2
+
+
+async def test_source_listing_by_another_task_reads_committed_state_during_a_transaction(storage):
+    committed = _chunk("noted.md")
+    source = committed.metadata.source_file
+    await storage.upsert_chunks([committed])
+    async with storage.transaction():
+        await storage.upsert_chunks(
+            [make_chunk("a pending section", namespace="routed", source="noted.md")]
+        )
+        owner = await storage.list_chunks_by_source(source)
+        other = await asyncio.create_task(storage.list_chunks_by_source(source))
+    assert len(owner) == 2
+    assert [c.content for c in other] == [committed.content]
 
 
 def _commit_scope(storage, chunk_id, scope: str) -> None:

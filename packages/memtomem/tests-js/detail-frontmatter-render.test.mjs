@@ -88,6 +88,12 @@ function gated() {
 }
 
 describe('client and producer agree on every indexed fixture (#3030)', () => {
+  it('keeps spaces and tabs on the closing line at end of file (#3721)', async () => {
+    const { window } = await boot();
+    const source = '---\ntags: [alpha]\n--- \t';
+    expect(window._leadingFrontmatter(source)).toBe(source);
+  });
+
   it('finds the producer\'s block in each certified content, and in no file it rejects', async () => {
     const { window } = await boot();
     for (const entry of FIXTURE) {
@@ -113,7 +119,7 @@ describe('client and producer agree on every indexed fixture (#3030)', () => {
     for (const [i, entry] of leading.entries()) {
       window.showDetail(result(`id-${i}`, entry.content));
       await settle(window);
-      expect(box(window).textContent, entry.name).toBe(entry.block);
+      expect(box(window)?.textContent, entry.name).toBe(entry.block);
       expect(view(window).querySelector('hr'), entry.name).toBe(null);
       expect(view(window).querySelector('img'), entry.name).toBe(null);
     }
@@ -211,15 +217,17 @@ describe('detail view frontmatter (#3030)', () => {
   it('a response arriving after the panel closed changes nothing', async () => {
     const late = gated();
     const { window } = await boot({
-      fm: { [A]: async () => { await late.gate; return ok({ leading: true }); } },
+      fm: { [A]: async () => { await late.gate; return ok({ leading: false }); } },
     });
     window.showDetail(result(A, INDEXED));
     window.clearDetail();
+    const before = view(window).innerHTML;
     late.release();
     await settle(window);
 
     expect(window.STATE.detailFrontmatter).toBe(null);
-    expect(box(window)).toBe(null);
+    expect(window.document.getElementById('detail-view').hidden).toBe(true);
+    expect(view(window).innerHTML).toBe(before);
   });
 
   for (const order of ['frontmatter-first', 'source-first']) {
@@ -272,5 +280,118 @@ describe('detail view frontmatter (#3030)', () => {
 
       expect(box(window)).toBe(null);
     }
+  });
+});
+
+// #3706: until the server answers, the candidate block is not handed to
+// ``marked``. It renders as escaped text in the box, so it can neither show as a
+// rule and a heading nor become a live element (an image would fetch) before the
+// answer arrives. A negative or failed answer renders the content as Markdown.
+describe('detail view while the frontmatter answer is pending (#3706)', () => {
+  const PROBED = '---\ncover: ![x](/probe.png)\nStatus: draft\n---\nBody.';
+  const PROBED_BLOCK = '---\ncover: ![x](/probe.png)\nStatus: draft\n---';
+  const failed = { ok: false, status: 500, statusText: 'x', json: async () => ({ detail: 'x' }) };
+
+  function inert(window, block) {
+    expect(box(window)?.textContent).toBe(block);
+    expect(view(window).querySelector('hr')).toBe(null);
+    expect(headingTexts(window)).toEqual([]);
+    expect(view(window).querySelector('img')).toBe(null);
+  }
+
+  async function held(answer) {
+    const g = gated();
+    const booted = await boot({ fm: { [A]: async () => { await g.gate; return answer; } } });
+    booted.window.showDetail(result(A, PROBED));
+    await settle(booted.window);
+    return { ...booted, release: g.release };
+  }
+
+  it('shows the candidate as text, with no rule, heading or image', async () => {
+    const { window, fmGets } = await held(ok({ leading: true }));
+
+    expect(fmGets).toEqual([A]);
+    inert(window, PROBED_BLOCK);
+    expect(window.STATE.detailFrontmatter.pending).toBe(true);
+  });
+
+  for (const [name, answer] of [['negative', ok({ leading: false })], ['failed', failed]]) {
+    it(`renders it as Markdown on a ${name} answer`, async () => {
+      const { window, release } = await held(answer);
+      release();
+      await settle(window);
+
+      expect(window.STATE.detailFrontmatter).toMatchObject({ pending: false, leading: false });
+      expect(box(window)).toBe(null);
+      expect(view(window).querySelector('hr')).not.toBe(null);
+      expect(headingTexts(window)).toEqual(['cover: \nStatus: draft']);
+      expect(view(window).querySelector('img')?.getAttribute('src')).toBe('/probe.png');
+    });
+  }
+
+  it('keeps the box on a positive answer', async () => {
+    const { window, release } = await held(ok({ leading: true }));
+    release();
+    await settle(window);
+
+    expect(window.STATE.detailFrontmatter).toMatchObject({ pending: false, leading: true });
+    inert(window, PROBED_BLOCK);
+  });
+
+  it('settles a null body as a negative answer', async () => {
+    const { window, release } = await held(ok(null));
+    release();
+    await settle(window);
+
+    expect(window.STATE.detailFrontmatter).toMatchObject({ pending: false, leading: false });
+    expect(box(window)).toBe(null);
+  });
+
+  it('Edit → View while the source and the answer are both held stays inert', async () => {
+    const src = gated();
+    const fmg = gated();
+    const { window } = await boot({
+      fm: { [A]: async () => { await fmg.gate; return ok({ leading: true }); } },
+      sources: { [A]: async () => { await src.gate; return ok({ text: PROBED, base_hash: HASH }); } },
+    });
+    window.showDetail(result(A, PROBED));
+    window._setDetailMode('edit');
+    window._setDetailMode('view');
+    await settle(window);
+
+    inert(window, PROBED_BLOCK);
+    src.release();
+    fmg.release();
+    await settle(window);
+  });
+
+  it('a failure for an earlier selection of the same chunk leaves the new one pending', async () => {
+    const first = gated();
+    const second = gated();
+    let calls = 0;
+    const { window } = await boot({
+      fm: {
+        [A]: async () => {
+          calls += 1;
+          if (calls === 1) { await first.gate; return failed; }
+          await second.gate;
+          return ok({ leading: false });
+        },
+      },
+    });
+    window.showDetail(result(A, PROBED));
+    window.showDetail(result(A, PROBED));
+    await settle(window);
+    first.release();
+    await settle(window);
+
+    expect(calls).toBe(2);
+    inert(window, PROBED_BLOCK);
+    expect(window.STATE.detailFrontmatter.pending).toBe(true);
+
+    second.release();
+    await settle(window);
+    expect(window.STATE.detailFrontmatter.pending).toBe(false);
+    expect(view(window).querySelector('hr')).not.toBe(null);
   });
 });

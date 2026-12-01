@@ -16,6 +16,7 @@ from memtomem.models import Chunk, ChunkMetadata, ChunkType
 
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+)$", re.MULTILINE)
 _FRONT_MATTER_RE = re.compile(r"^---\n(.*?)\n---\n?", re.DOTALL)
+_FRONT_MATTER_CLOSE_REST_RE = re.compile(r"[ \t]*(?:\n|\Z)")
 # A wikilink lies on one line. Resolution drops an aliased link's target, so a
 # target spanning a newline would take that newline with it and number every
 # later line of the file one too early; padding the newline back instead would
@@ -160,9 +161,19 @@ def unclosed_fence(text: str) -> str | None:
     info string. ``text`` is taken as the chunker reads it: a caller holding
     text before wikilink resolution or newline translation resolves it first.
     """
+    opener = unclosed_fence_opener(text)
+    return None if opener is None else opener[0]
+
+
+def unclosed_fence_opener(text: str) -> tuple[str, int] | None:
+    """The run and 1-indexed opener line of the fence ``text`` ends inside, or ``None``.
+
+    :func:`unclosed_fence`'s reading, with the line that opened the fence, so a
+    writer can point at it (#3632). The line is counted in ``text`` as given.
+    """
     spans = _fence_spans(split_source_lines(text))
     if spans and not spans[-1].closed:
-        return spans[-1].run
+        return spans[-1].run, spans[-1].start + 1
     return None
 
 
@@ -416,21 +427,21 @@ def resolve_wikilinks(text: str) -> str:
 def leading_frontmatter(text: str) -> str | None:
     """The frontmatter span at the head of the text ``chunk_file`` stores, or None.
 
-    *text* is a whole file as the engine reads it. The span is the one
-    ``_FRONT_MATTER_RE`` consumes on the wikilink-resolved text, including the
-    newline after the closing ``---`` when there is one. A span that ends
-    mid-line (a closing ``----`` or ``--- x`` line) is None: the regex stops
-    after three hyphens, so no line holds just the block, and a reader that
-    showed it as a block would invent a boundary the producer did not use.
+    *text* is a whole file as the engine reads it. ``_FRONT_MATTER_RE`` finds
+    the first closing candidate on the wikilink-resolved text. The span
+    includes trailing spaces or tabs on that line and its newline if present.
+    Any other suffix on the candidate, such as ``----`` or ``--- x``, rejects
+    the block.
     """
     resolved = resolve_wikilinks(text)
     match = _FRONT_MATTER_RE.match(resolved)
     if match is None:
         return None
     span = match.group(0)
-    if span.endswith("\n") or len(span) == len(resolved):
+    if span.endswith("\n"):
         return span
-    return None
+    rest = _FRONT_MATTER_CLOSE_REST_RE.match(resolved, match.end())
+    return resolved[: rest.end()] if rest is not None else None
 
 
 def _frontmatter_line_set(text: str) -> frozenset[int]:

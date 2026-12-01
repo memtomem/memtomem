@@ -2127,8 +2127,10 @@ class TestRegistryAndInstallDocs:
             / "context-portal.js"
         )
         pin = f"memtomem[all]=={version}"
-        assert f"--from '{pin}' memtomem-server" in portal
-        assert portal.count(f'"{pin}"') == 2
+        assert f'--from "{pin}" memtomem-server' in portal
+        assert portal.count(f'"{pin}"') == 3
+        anyio_guide = _read(_REPO_ROOT / "docs" / "guides" / "anyio-security-update.md")
+        assert f'--from "memtomem[onnx]=={version}" python -c' in anyio_guide
         assert "<code>claude mcp add memtomem -- memtomem-server</code>" not in portal
         assert '"command": "memtomem-server"' not in portal
         assert 'command = "memtomem-server"' not in portal

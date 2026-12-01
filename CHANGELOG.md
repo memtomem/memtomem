@@ -5,7 +5,177 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Changed
+
+- **`setup project` initializes the repository's `project_local` tier through `mm mem init`
+  (#3788).** The plugins do not put `mm` on PATH, and the workflows named `mm mem init` only
+  after stopping on a missing tier, so an agent asked to "set up project memory" created
+  `.memtomem/memories.local/` and edited `~/.memtomem/config.json` by hand, skipping the
+  `.gitignore` guard that `mm mem init` writes. `/memtomem:setup project`
+  (Codex and Kimi `memtomem-setup project`, OpenCode `/memtomem-setup project`) now says what
+  the command changes, asks, and after a yes runs
+  `uvx --python 3.12 --from 'memtomem[onnx]==<version>' mm mem init --scope project_local`
+  from the working directory, only when that directory holds `.git` (the same rule
+  `mm mem init` uses to pick its root); elsewhere, without a yes, or when the command cannot
+  run, it stops and gives the command. It never creates the tier, edits `.gitignore` or the config
+  itself. It then checks `mem_status` for the tier row and the project root, and points at
+  the client's own MCP list for duplicate registrations, which `mem_status` cannot see. A
+  directory named `project` is indexed as `./project`. Hermes, OpenClaw, Antigravity CLI and
+  Cursor keep their setup unchanged. Plugin versions: Claude `0.5.52`, Codex `0.3.50`,
+  OpenCode `0.3.46`, Kimi `0.2.38`.
+
+- **`harvest` also searches Codex CLI's memory, and its report names the host memories it
+  searched (#2999).** Step 3 searched only Claude Code's memory for this repository, and
+  nothing said that Codex was left out. It now also searches indexed user-scope sources under
+  a `.codex/memories` folder, across the Codex namespace layouts memtomem writes (`codex:*`
+  from `mm init`, `codex-memory:*` from `mm ingest codex-memory`, an older flat `codex`),
+  excluding configured system namespaces such as `archive:*`; Codex memory indexed from
+  another folder is not searched. Codex keeps one tree for every repository, and `harvest`
+  does not check which repository a result is about, so Codex results are only counted in the
+  report: they are not cited in the item and never skip it. The search is bounded (five
+  results, and semantic search filters by source after its own candidate pass), and a returned
+  chunk need not be about the item. It runs with `record=false`, so counting results raises
+  no access count that later searches rank by. The report gives, per item, how many chunks
+  the Codex search returned (or its error, with no count) and any failed Claude Code search,
+  and says that Kimi Code, OpenCode, Antigravity CLI and Cursor memories are not checked. The
+  workflow also states that a saved item must stand on its own without the host file it came
+  from. Plugin versions: Claude `0.5.50`, Codex `0.3.48`, OpenCode `0.3.44`, Kimi `0.2.36`,
+  Antigravity `0.2.27`, Cursor `0.1.4`.
+
+- **The Web UI's legacy Memory Dirs panel is removed (#3704).** Since the Sources tab became
+  one tree, nothing mounted `_buildMemoryDirsPanel`: `renderMemoryDirsPanel` built it only
+  when a `#memory-dirs-panel` element existed, and `index.html` has none. Its own copies of
+  the add, remove and reindex actions meant a fix to one of them had to be made, and tested,
+  twice. The builder, the wrapper and the panel's CSS are gone; the Sources tree and its
+  actions are unchanged.
+
 ### Fixed
+
+- **The detail view and the related-chunks preview no longer show a note's YAML frontmatter as
+  a heading while they wait for `GET /api/chunks/{id}/frontmatter` (#3706).** Both rendered the
+  content as Markdown first and boxed the frontmatter only once the server answered, so until
+  then the opening `---` showed as a rule, the `key: value` lines as a heading, and markup inside
+  the block (an image, for example) was a live element that could send a request. While the
+  answer is pending, the candidate block is now shown as text in the frontmatter box. A negative
+  or failed answer renders the content as Markdown, as before; an answer for an earlier
+  selection, or for a preview since replaced, changes nothing.
+
+- **The Sources preview and the chunk editor refuse a named pipe instead of waiting on it
+  (#3800).** `GET /api/sources/content` and `GET /api/chunks/{id}/source` read an indexed
+  source's file after their checks passed it, and a named pipe at that path passed them: the
+  read waited for a writer forever, on the web server's event loop for the preview, so every
+  other request waited with it. Both now read only a regular file, without blocking, and stop
+  one byte past the 1 MB limit, so a file that grew after the size check is no longer served
+  whole. A pipe, device or directory at an indexed path, a refused read, and a source removed
+  during the checks all answer `404 Source file not found on disk.`, as a missing file does
+  (a failed read was a `500`). The preview's `size` is the number of bytes served.
+
+- **A Web UI detail save no longer reports failure when its edit history cannot be stored
+  (#3774).** The save keeps the chunk's previous text in this browser's local storage after
+  the edit is written. When that storage was full, or held a value that was not a list of
+  entries, the error landed in the save's failure path: a committed edit showed "save failed",
+  and the steps after it (refreshing stats and the source browser, closing the panel) were
+  skipped. The save now finishes either way. A history write that fails shows a separate
+  warning that History could not keep the previous version; a malformed stored value is
+  replaced on the next successful write, keeping its well-formed entries. An entry whose time
+  cannot be read is listed with an unknown time instead of breaking the History panel. New
+  entries also record the source path reported when they were saved. This adds no way to
+  reach history kept under a chunk id that an edit retired from the chunk the edit became;
+  that remains open on #3774.
+
+- **A search result's snippet starts at the note's body, not at its YAML frontmatter (#3092).**
+  The Search tab, the similar-chunks card and the related-chunks list cut the snippet from the
+  start of the indexed content, so a note opening with `---` / `tags: […]` / `---` showed that
+  block as its first characters. Each result from `GET /api/search` and
+  `GET /api/chunks/{id}/similar` now carries `leading_frontmatter`: `true` certifies, from the
+  file, that the content opens with the file's frontmatter, as `GET /api/chunks/{id}/frontmatter`
+  does (content alone cannot tell a frontmatter block from a file that opens `# Topic` / `---` /
+  text / `---`). For a certified block the snippet starts at the body that follows it. It stays
+  unchanged when there is no body, or when the query's only highlighted match is in the
+  frontmatter, so the result still shows why it matched. `false` is also the answer for a result
+  the id route would not answer (outside the project boundary, or held since it was retrieved)
+  and for candidates past the 50th distinct candidate source in one response.
+  Highlighting of search results and of the Sources list now matches the text rather than its
+  escaped HTML, so a query such as `amp` no longer marks the inside of `&amp;`, and a query token
+  such as `A&B` or `<tag>` is highlighted where it appears.
+
+- **An append to a Markdown file that already ends inside an open code fence says so (#3632).**
+  #3618 refuses an entry that would leave a fence open, but a file can already end inside one
+  (an entry written before that, a truncated record, a hand edit), and the Markdown index reads
+  everything appended after it as code: no chunk, heading or tags of its own in the plain case,
+  while the write reported plain success. The append is still written and nothing is repaired,
+  so the file stays writable; the result now adds one line naming the file and the line that
+  opened the fence, as the Markdown index read the file before the write (a fence marker inside
+  YAML frontmatter counts, as it does for the index). It is given by MCP `mem_add` and
+  `mem_batch_add` (in the result an idempotent replay returns too), `mm add`, the `mm shell`
+  add, `mm review approve`, the LangGraph store, and the Web UI's add and scratch promote (as
+  `warning`, and in the error detail when the promote cannot be marked). It says "may": an
+  entry's own fence markers can change which of its lines are read as Markdown, and the note
+  does not say which.
+
+- **`harvest` reads one commit per command in `incremental`, `full` and `topic` mode too
+  (#3580).** These modes read the latest ten commits as one `git log --format=%H%n%B` page and
+  found each message by its SHA line, so a body line of exactly 40 lowercase hex characters
+  posed as the start of another commit: a message was cut short, its tail was attributed to
+  another SHA, and the coverage record could mark a commit reviewed whose own message was not
+  read. They now list the latest ten SHAs (a count capped at ten, then an inventory, checked
+  for shape, repeats, length and that it starts at `HEAD`) and read each commit alone with the
+  per-position command `backfill` already uses. A read is used only when the command succeeded,
+  its result came back inline with no sign of truncation, and its first line is the SHA asked
+  for (a host that clips output without saying so cannot be detected); any other read is
+  reported as `unread <sha>: <reason>`, is evidence for nothing, and is not recorded. The
+  multi-commit page is no longer granted to the Claude skill. Plugin versions: Claude `0.5.51`,
+  Codex `0.3.49`, OpenCode `0.3.45`, Kimi `0.2.37`, Antigravity `0.2.28`, Cursor `0.1.5`.
+
+- **A chunk edit or delete refused for a line separator other than LF names the repair, not
+  "reindex and retry" (#3713).** A source holding U+2028, U+2029, U+0085, a vertical tab, a
+  form feed or U+001C–U+001E was answered with the stale-provenance advice, which cannot
+  succeed: the reindex makes every chunk of such a file read-only. The refusal now names each
+  such character in the file and the first one's line. It says to replace each with an ordinary
+  line break where it ends a line, or with the format's escape where it is part of a value (a
+  literal line break inside a JSON string, in a data file or a Markdown code block, would break
+  it). Then reindex, find the entry again, and retry. The refusal is the same for MCP
+  `mem_edit` and `mem_delete`, the Web UI's edit and delete, and the editor's source view, also
+  when the character sits before the entry.
+
+- **The same repair is named once the file has been reindexed with the character in it
+  (#3793).** That reindex, by hand or by the file watcher, stores every chunk of the file
+  read-only, and MCP `mem_edit` and `mem_delete`, the Web UI's delete and the chunk edit API
+  (`PATCH /api/chunks/{id}`) then answered only the generic read-only refusal. They now check the
+  file, through the same gates and read an edit takes, and name the character, its line and the
+  repair when it is there; the generic refusal stays when it is not, and when the file cannot be
+  read. Such a chunk now meets those gates before it is answered: a file that has since gained
+  content that may not be indexed is refused and held, as for any edit, and a `project_shared`
+  chunk is asked for confirmation first. Editing in the Web UI is unchanged: its editor opens the
+  source view first, which still shows the generic refusal for such a chunk.
+
+- Double-quote the `uvx --from` requirements in the Context Portal, server CLI help, and AnyIO
+  guide so the commands can be copied into Windows Command Prompt (#3497).
+
+- **`harvest` reports a refused or failed `mem_add` as that result, with no chunk count, and
+  records no coverage after one (#3444).** The write step read every result as a write: a
+  refusal or an error has no `- Entry chunks:` line, so the item was reported with a count the
+  server "did not report". The count is now read only when `mem_add` confirms the write. A
+  refusal or an error is reported unchanged for that item, with no file or chunk count added,
+  and so is a call that returned no result. Such an attempt is a failed write: it is listed
+  among failed writes, not among saved items or the over-limit and chunk lists (unless a retry
+  with the same key confirms the write), and it stops the coverage record, which is now made
+  only when every write was confirmed or there was none. Plugin versions: Claude
+  `0.5.49`, Codex `0.3.47`, OpenCode `0.3.43`, Kimi `0.2.35`, Antigravity `0.2.26`, Cursor
+  `0.1.3`.
+
+- **A Notion or Obsidian re-import applies the tags passed to it when the content did not
+  change (#3186).** The importers tagged only when the call as a whole indexed at least one
+  chunk. On a re-import that indexed none, tags first passed then were never applied, and
+  tags that only an earlier import had supplied (not the note itself) were removed even when
+  passed again: the index pass rewrites a file's tags from its text, and the pass that puts
+  the import's tags back was skipped. Both reported `import complete`. The tags now go on
+  every file the import finds current, on all of its chunks (the pass used to stop at 50).
+  The write changes only the rows that miss a tag and leaves `updated_at` as it was, so it
+  does not reset time decay, and adding tags alone does not mark the session's provenance
+  incomplete. When a tag write fails, the importer still drops the search cache and, if the
+  index pass changed storage, still tries to flag the session. A symlink put at a file's
+  name after it was indexed is not followed, so the link's target does not get the tags.
 
 - **The Web UI header totals and the Home chunk-size chart also leave out `project_local`
   sources, as the Sources tree does (#3719).** The 0.7.15 counts (#3115) still included every
@@ -17,6 +187,20 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   13.9 ms to 18.6 ms (median of 15, one macOS run). The SQL compares the stored key, where
   the Sources tree resolves it first, so a key that now resolves elsewhere, a case-only
   difference on Windows, or a Unicode-form difference on macOS can count differently there.
+
+- **Namespace counts leave out held and pending sources, and `mem_stats` says it counts
+  stored rows (#3718).** `mem_ns_list` named a namespace whose only source was held, with
+  chunks a search naming it does not return. `mem_ns_list`, `memtomem://namespaces`,
+  `GET /api/namespaces` and its rename and update receipts, the CLI's empty-result hint and
+  `mm agent list` now count chunks under the Sources tree's held/pending rule; `mm shell`
+  stats counts namespaces that way and labels its chunk and source counts as stored.
+  `mem_ns_list`, the resource and the hint leave out a namespace with none listed.
+  `GET /api/namespaces` (the Settings cards) and `mm agent list` keep it at 0, so it can
+  still be managed there; the Settings delete confirmation says that held and pending
+  chunks are deleted too. Rename, delete and the 404 of `GET /api/namespaces/{ns}` still
+  find a namespace by its stored rows. `mem_stats` keeps the stored counts and labels them
+  `Stored chunks` / `Stored sources`, and `mem_activity` ends with a line saying what its
+  columns count.
 
 ## [0.7.15] — 2026-11-29
 

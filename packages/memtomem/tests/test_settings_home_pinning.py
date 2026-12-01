@@ -113,8 +113,9 @@ class TestAbandonedWorkerAbortsItsRemainingWrites:
         real = settings_mod.ClaudeSettingsGenerator.target_file
 
         def _patched(self, project_root, scope):
-            # Only the worker: duplicate detection resolves targets on the
-            # calling thread too, and blocking there would stall the loop.
+            # Block only off the main thread, where a block would stall the
+            # loop. The thread this parks is the engine's worker; duplicate
+            # detection does not call ``target_file``.
             if threading.current_thread() is threading.main_thread():
                 return real(self, project_root, scope)
             entered.set()

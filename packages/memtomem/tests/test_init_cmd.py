@@ -2236,6 +2236,53 @@ class TestSourceWorkspaceMarker:
         assert kind == "source"
         assert Path(found).resolve() == root.resolve()
 
+    @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs os.mkfifo (POSIX)")
+    def test_fifo_swapped_in_after_the_is_file_check_does_not_block(self, tmp_path: Path) -> None:
+        """#3526: a ``pyproject.toml`` replaced by a FIFO after ``is_file()`` said
+        it was a regular file is still not read. ``Path.is_file`` answering
+        ``True`` stands in for the swap. Run in a child process with a timeout:
+        an open that waits for a writer hangs instead of failing."""
+        from memtomem.cli import init_cmd
+
+        fifo = tmp_path / "pyproject.toml"
+        os.mkfifo(fifo)
+        src_dir = Path(init_cmd.__file__).resolve().parents[2]
+        code = (
+            "import sys\n"
+            "from pathlib import Path\n"
+            "from memtomem.cli.init_cmd import _load_pyproject\n"
+            "Path.is_file = lambda self: True\n"
+            "print(_load_pyproject(Path(sys.argv[1])))\n"
+        )
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-c", code, str(fifo)],
+                env={**os.environ, "PYTHONPATH": str(src_dir)},
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        except subprocess.TimeoutExpired:
+            pytest.fail("_load_pyproject() blocked on a FIFO swapped in after is_file()")
+        assert proc.returncode == 0, proc.stderr
+        assert proc.stdout.splitlines() == ["None"]
+
+    def test_regular_pyproject_still_parses(self, tmp_path: Path) -> None:
+        from memtomem.cli.init_cmd import _load_pyproject
+
+        pyproject = tmp_path / "pyproject.toml"
+        pyproject.write_bytes(b"[project]\r\nname = 'x'\r\n")
+        assert _load_pyproject(pyproject) == {"project": {"name": "x"}}
+
+    def test_pyproject_is_read_as_bytes(self, tmp_path: Path) -> None:
+        """Read in binary mode on every platform: a Windows text-mode descriptor would
+        stop at the Ctrl-Z and parse only the valid part before it."""
+        from memtomem.cli.init_cmd import _load_pyproject
+
+        pyproject = tmp_path / "pyproject.toml"
+        pyproject.write_bytes(b"[project]\nname = 'x'\n\x1a = not toml\n")
+        assert _load_pyproject(pyproject) is None
+
     def test_invalid_utf8_nested_pyproject_walks_on_to_dependent_ancestor(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -3212,16 +3259,31 @@ class TestProjectInstallE2E:
         assert "uv sync --extra" not in out
         assert "uv tool install --reinstall" not in out
 
-    def test_project_install_missing_venv_shows_sync_one_liner(
+    # Literals, not built from the module: these pin the wording users read.
+    @staticmethod
+    def _extras_line(root: Path, names: str) -> str:
+        return (
+            f"  This config needs memtomem extras: {names}. Before syncing, add to the memtomem "
+            f"requirement in {root / 'pyproject.toml'} any it does not already include "
+            '("all" covers them).'
+        )
+
+    @staticmethod
+    def _sync_line(root: Path) -> str:
+        return (
+            "  Project .venv not found — run the project's usual uv sync, with all its options, "
+            f"in {root} first."
+        )
+
+    def test_project_install_missing_venv_names_extras_before_the_sync(
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
         capsys: pytest.CaptureFixture[str],
     ) -> None:
-        """Project install detected + no ``.venv/`` (fresh clone) → a single
-        ``Project .venv not found — run the project's usual uv sync, … in <dir>
-        first.`` line, NOT a ``[!] Missing extras:`` warning that would have
-        probed the wrong (parent-process) interpreter."""
+        """Project install detected + no ``.venv/`` (fresh clone) → the extras the
+        config needs, then the sync line, NOT a ``[!] Missing extras:`` warning
+        that would have probed the wrong (parent-process) interpreter."""
         from click import unstyle
 
         from memtomem.cli import init_cmd
@@ -3235,13 +3297,245 @@ class TestProjectInstallE2E:
         init_cmd._write_config_and_summary(state, tmp_path)
 
         out = unstyle(capsys.readouterr().out)
-        expected = (
-            "Project .venv not found — run the project's usual uv sync, with all its options, "
-            f"in {tmp_path} first."
-        )
-        assert expected in out
+        lines = out.splitlines()
+        sync = lines.index(self._sync_line(tmp_path))
+        assert lines[sync - 1] == self._extras_line(tmp_path, '"onnx"')
         assert "uv sync --extra" not in out
         assert "Missing extras:" not in out
+
+    @pytest.mark.parametrize(
+        ("preset", "overrides", "names"),
+        [
+            pytest.param(
+                None,
+                {
+                    "provider": "none",
+                    "model": "",
+                    "dimension": 0,
+                    "rerank_enabled": True,
+                    "rerank_model": "Xenova/ms-marco-MiniLM-L-6-v2",
+                },
+                '"onnx"',
+                id="fastembed-reranker",
+            ),
+            pytest.param("korean", {}, '"onnx", "korean"', id="korean-preset"),
+            pytest.param(
+                None,
+                {"provider": "none", "model": "", "dimension": 0, "tokenizer": "kiwipiepy"},
+                '"korean"',
+                id="kiwipiepy-tokenizer",
+            ),
+            # The wizard step already named it; the pre-sync line still lists it.
+            pytest.param(None, {"_extras_warned_inline": {"onnx"}}, '"onnx"', id="warned-inline"),
+        ],
+    )
+    def test_project_missing_venv_extras_follow_the_config(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        preset: str | None,
+        overrides: dict,
+        names: str,
+    ) -> None:
+        from click import unstyle
+
+        from memtomem.cli import init_cmd
+
+        set_home(monkeypatch, tmp_path)
+        state = self._project_state(tmp_path, with_venv=False)
+        if preset is not None:
+            init_cmd._apply_preset(state, preset)
+        state.update(overrides)
+
+        init_cmd._write_config_and_summary(state, tmp_path)
+
+        lines = unstyle(capsys.readouterr().out).splitlines()
+        sync = lines.index(self._sync_line(tmp_path))
+        assert lines[sync - 1] == self._extras_line(tmp_path, names)
+
+    @pytest.mark.parametrize(
+        ("prior_rerank", "names"),
+        [
+            pytest.param({"enabled": True}, '"onnx"', id="provider-omitted"),
+            pytest.param(
+                {
+                    "enabled": True,
+                    "provider": "fastembed",
+                    "model": "Xenova/ms-marco-MiniLM-L-6-v2",
+                },
+                '"onnx"',
+                id="fastembed",
+            ),
+            pytest.param({"enabled": True, "provider": "cohere"}, None, id="cohere"),
+            pytest.param({"enabled": False, "provider": "fastembed"}, None, id="disabled"),
+            # The loader's view, not the JSON literal: coerced, case-folded, rolled back.
+            pytest.param({"enabled": "yes"}, '"onnx"', id="coerced-enabled"),
+            pytest.param({"enabled": True, "provider": "FastEmbed"}, '"onnx"', id="mixed-case"),
+            pytest.param({"enabled": True, "model": ""}, '"onnx"', id="empty-model"),
+            pytest.param(
+                {"enabled": True, "min_pool": 30, "max_pool": 20}, None, id="rejected-section"
+            ),
+        ],
+    )
+    def test_project_missing_venv_extras_include_a_kept_reranker(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        prior_rerank: dict,
+        names: str | None,
+    ) -> None:
+        """A rerun with the minimal preset keeps the reranker of the existing
+        ``config.json`` (the merge preserves sections the wizard does not set), so
+        the pre-sync line reads the extras from the file as written (#3511)."""
+        from click import unstyle
+
+        from memtomem.cli import init_cmd
+
+        set_home(monkeypatch, tmp_path)
+        config_path = tmp_path / ".memtomem" / "config.json"
+        config_path.parent.mkdir(parents=True)
+        config_path.write_text(json.dumps({"rerank": prior_rerank}), encoding="utf-8")
+        state = self._project_state(tmp_path, with_venv=False)
+        init_cmd._apply_preset(state, "minimal")
+        assert state["provider"] != "onnx" and not state["rerank_enabled"]
+
+        init_cmd._write_config_and_summary(state, tmp_path)
+
+        written = json.loads(config_path.read_text(encoding="utf-8"))
+        assert written["rerank"] == prior_rerank
+        lines = unstyle(capsys.readouterr().out).splitlines()
+        sync = lines.index(self._sync_line(tmp_path))
+        if names is None:
+            assert not any("memtomem extras" in ln for ln in lines)
+        else:
+            assert lines[sync - 1] == self._extras_line(tmp_path, names)
+
+    def test_project_missing_venv_extras_read_the_loaded_embedding_provider(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """The provider the runtime loads wins over the one written, and is compared
+        case-folded as the embedder factory compares it."""
+        from click import unstyle
+
+        from memtomem.cli import init_cmd
+
+        set_home(monkeypatch, tmp_path)
+        monkeypatch.setenv("MEMTOMEM_EMBEDDING__PROVIDER", "ONNX")
+        state = self._project_state(tmp_path, with_venv=False)
+        init_cmd._apply_preset(state, "minimal")
+        assert state["provider"] != "onnx" and not state["rerank_enabled"]
+
+        init_cmd._write_config_and_summary(state, tmp_path)
+
+        lines = unstyle(capsys.readouterr().out).splitlines()
+        sync = lines.index(self._sync_line(tmp_path))
+        assert lines[sync - 1] == self._extras_line(tmp_path, '"onnx"')
+
+    def test_project_missing_venv_extras_fall_back_to_the_wizard_state(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """A config load that fails after the write leaves the hint on the wizard's
+        selections rather than failing ``mm init``."""
+        from click import unstyle
+
+        from memtomem import config_signature
+        from memtomem.cli import init_cmd
+
+        def broken(**_: object) -> None:
+            raise ValueError("load failed")
+
+        set_home(monkeypatch, tmp_path)
+        monkeypatch.setattr(config_signature, "build_fresh_config", broken)
+        state = self._project_state(tmp_path, with_venv=False)
+
+        init_cmd._write_config_and_summary(state, tmp_path)
+
+        lines = unstyle(capsys.readouterr().out).splitlines()
+        sync = lines.index(self._sync_line(tmp_path))
+        assert lines[sync - 1] == self._extras_line(tmp_path, '"onnx"')
+
+    @pytest.mark.parametrize(
+        ("kind", "provider"),
+        [("project", "none"), ("source", "onnx")],
+        ids=["project-no-extras", "source-checkout"],
+    )
+    def test_missing_venv_without_an_extras_line(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        kind: Literal["source", "project"],
+        provider: str,
+    ) -> None:
+        """A config that needs no extra, and a source checkout (``uv sync --dev``
+        there brings ``memtomem[all]``), get only the sync line."""
+        from click import unstyle
+
+        from memtomem.cli import init_cmd
+
+        set_home(monkeypatch, tmp_path)
+        state = _make_init_state(tmp_path)
+        state["_profile"] = _make_test_profile(tmp_path, kind=kind)
+        if provider == "onnx":
+            state.update(provider="onnx", model="bge-m3", dimension=1024)
+
+        init_cmd._write_config_and_summary(state, tmp_path)
+
+        out = unstyle(capsys.readouterr().out)
+        assert len([ln for ln in out.splitlines() if ".venv not found" in ln]) == 1
+        assert "memtomem extras" not in out
+
+    @pytest.mark.parametrize(
+        ("flags", "tokenizer", "names"),
+        [
+            ([], "kiwipiepy", '"onnx", "korean"'),
+            (["--tokenizer", "unicode61"], "unicode61", '"onnx"'),
+        ],
+        ids=["preset", "tokenizer-override"],
+    )
+    def test_scripted_korean_preset_names_the_written_configs_extras(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        flags: list[str],
+        tokenizer: str,
+        names: str,
+    ) -> None:
+        from click.testing import CliRunner
+
+        from memtomem.cli import cli, init_cmd
+
+        home = tmp_path / "home"
+        home.mkdir()
+        root = tmp_path / "proj"
+        root.mkdir()
+        set_home(monkeypatch, home)
+        monkeypatch.setattr(
+            init_cmd, "_runtime_profile", lambda: _make_test_profile(root, kind="project")
+        )
+        # The wizard's own interpreter has every extra, so the scripted gate passes.
+        monkeypatch.setattr("importlib.util.find_spec", lambda name: object())
+
+        result = CliRunner().invoke(
+            cli, ["init", "--non-interactive", "--preset", "korean", "--mcp", "skip", *flags]
+        )
+
+        assert result.exit_code == 0, result.output
+        config = json.loads((home / ".memtomem" / "config.json").read_text(encoding="utf-8"))
+        assert config["embedding"]["provider"] == "onnx"
+        assert config["search"]["tokenizer"] == tokenizer
+        lines = click.unstyle(result.output).splitlines()
+        sync = lines.index(self._sync_line(root))
+        assert lines[sync - 1] == self._extras_line(root, names)
+        assert not (root / ".venv").exists()
 
     def test_project_install_rerun_preserves_install_decisions(
         self,
@@ -10559,6 +10853,195 @@ class TestWorkspaceExtraHintNamesMemtomemsRoot:
         assert not (home / ".memtomem" / "config.json").exists()
 
 
+class TestSourceHintNamesExtrasTheSyncMayLack:
+    """#3526: a source checkout is detected when the root installs memtomem through
+    ``[project] dependencies``, the ``dev`` group or ``[tool.uv] dev-dependencies``,
+    with any extras. ``uv sync --dev`` installs only the extras those requirements
+    request, so the recovery names the extras unless the root's own requirements
+    show them requested, unconditionally."""
+
+    @staticmethod
+    def _workspace(
+        tmp_path: Path,
+        *,
+        deps: str = "[]",
+        dev: str = "['pytest']",
+        legacy: str = "",
+        name: str = "my checkout",
+    ) -> Path:
+        from memtomem.cli.init_cmd import _is_memtomem_workspace
+
+        root = tmp_path / name
+        toml = _MEMTOMEM_WORKSPACE_ROOT.replace("dependencies = []", f"dependencies = {deps}")
+        toml = toml.replace("dev = ['memtomem[all]', 'pytest']", f"dev = {dev}")
+        assert f"dependencies = {deps}" in toml and f"dev = {dev}" in toml
+        if legacy:
+            toml += f"\n[tool.uv]\ndev-dependencies = {legacy}\n"
+        _write_memtomem_workspace(root, toml)
+        # Parsed, and a checkout the wizard detects: a fixture that fails to parse
+        # would read as "unreadable" and pass the sync-only cases for the wrong reason.
+        assert _is_memtomem_workspace(root)
+        return root
+
+    # Literals, not built from the module: these pin the wording users read.
+    @staticmethod
+    def _edit_hint(root: Path, names: str) -> str:
+        return (
+            f"make sure a memtomem requirement in {root / 'pyproject.toml'} that "
+            f"uv sync --dev installs on this platform requests {names} "
+            f'("all" covers them), then run uv sync --dev in {root}'
+        )
+
+    @pytest.mark.parametrize(
+        ("deps", "dev", "legacy", "extras", "names"),
+        [
+            pytest.param("['memtomem']", "['pytest']", "", ["onnx"], '"onnx"', id="plain-dep"),
+            pytest.param(
+                "[]",
+                "['memtomem', 'pytest']",
+                "",
+                ["onnx", "korean"],
+                '"onnx", "korean"',
+                id="plain-dev",
+            ),
+            pytest.param(
+                "['memtomem[onnx]']",
+                "['pytest']",
+                "",
+                ["onnx", "korean"],
+                '"onnx", "korean"',
+                id="partial",
+            ),
+            pytest.param(
+                "[]",
+                "[\"memtomem[all]; sys_platform == 'win32'\"]",
+                "",
+                ["onnx"],
+                '"onnx"',
+                id="marked-all",
+            ),
+            # Extras on another package's requirement are not memtomem's.
+            pytest.param(
+                "['memtomem', 'memtomem-extra[all]']",
+                "['pytest[all]']",
+                "",
+                ["onnx"],
+                '"onnx"',
+                id="other-packages",
+            ),
+            # A group `dev` includes is not followed.
+            pytest.param(
+                "[]",
+                "[{include-group = 'full'}, 'memtomem']\nfull = ['memtomem[all]']",
+                "",
+                ["onnx"],
+                '"onnx"',
+                id="include-group",
+            ),
+        ],
+    )
+    def test_uncovered_extras_name_the_requirement(
+        self, tmp_path: Path, deps: str, dev: str, legacy: str, extras: list[str], names: str
+    ) -> None:
+        from memtomem.cli.init_cmd import _extra_install_hint
+
+        root = self._workspace(tmp_path, deps=deps, dev=dev, legacy=legacy)
+        state = {"_profile": _make_test_profile(root, kind="source")}
+        assert _extra_install_hint(extras, state) == self._edit_hint(root, names)
+
+    @pytest.mark.parametrize(
+        ("deps", "dev", "legacy"),
+        [
+            pytest.param("[]", "['memtomem[all]', 'pytest']", "", id="memtomem-own-root"),
+            pytest.param("['Memtomem [ ONNX , Korean ]>=0.7']", "['pytest']", "", id="both-listed"),
+            pytest.param("['memtomem[onnx]']", "['pytest']", "['memtomem[korean]']", id="union"),
+        ],
+    )
+    def test_covered_extras_keep_the_sync_alone(
+        self, tmp_path: Path, deps: str, dev: str, legacy: str
+    ) -> None:
+        from memtomem.cli.init_cmd import _extra_install_hint, _workspace_requests_extras
+
+        root = self._workspace(tmp_path, deps=deps, dev=dev, legacy=legacy)
+        # True, not None: the sync-only hint is the same for both.
+        assert _workspace_requests_extras(root, ["onnx", "korean"]) is True
+        state = {"_profile": _make_test_profile(root, kind="source")}
+        assert _extra_install_hint(["onnx", "korean"], state) == f"run uv sync --dev in {root}"
+
+    def test_unreadable_manifest_keeps_the_sync_alone(self, tmp_path: Path) -> None:
+        from memtomem.cli.init_cmd import _extra_install_hint, _workspace_requests_extras
+
+        root = tmp_path / "gone"
+        root.mkdir()
+        assert _workspace_requests_extras(root, ["onnx"]) is None
+        state = {"_profile": _make_test_profile(root, kind="source")}
+        assert _extra_install_hint(["onnx"], state) == f"run uv sync --dev in {root}"
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="Windows names cannot hold a newline")
+    def test_root_path_is_escaped_in_the_condition(self, tmp_path: Path) -> None:
+        """The pyproject path in the added condition goes through ``scrub_text`` (#3512)."""
+        from memtomem._runtime_paths import scrub_text
+        from memtomem.cli.init_cmd import _extra_install_hint
+
+        root = self._workspace(tmp_path, deps="['memtomem']", name="a\nb\x07c")
+        state = {"_profile": _make_test_profile(root, kind="source")}
+        pyproject = scrub_text(str(root / "pyproject.toml"))
+        assert "\n" not in pyproject and "\x07" not in pyproject
+        assert _extra_install_hint(["onnx"], state) == (
+            f"make sure a memtomem requirement in {pyproject} that uv sync --dev installs on "
+            f'this platform requests "onnx" ("all" covers them), then run uv sync --dev in '
+            f"{scrub_text(str(root))}"
+        )
+
+    @pytest.mark.parametrize(
+        ("dev", "extras_line"),
+        [
+            pytest.param("['memtomem', 'pytest']", True, id="plain"),
+            pytest.param("['memtomem[all]', 'pytest']", False, id="all"),
+            # Unreadable: no condition is added, as before #3526.
+            pytest.param(None, False, id="no-manifest"),
+        ],
+    )
+    def test_missing_venv_names_the_extras_before_the_sync(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        dev: str | None,
+        extras_line: bool,
+    ) -> None:
+        from click import unstyle
+
+        from memtomem.cli import init_cmd
+
+        home = tmp_path / "home"
+        home.mkdir()
+        set_home(monkeypatch, home)
+        if dev is None:
+            root = tmp_path / "gone"
+            root.mkdir()
+        else:
+            root = self._workspace(tmp_path, dev=dev)
+        state = _make_init_state(home)
+        state["_profile"] = _make_test_profile(root, kind="source")
+        init_cmd._apply_preset(state, "korean")
+        assert init_cmd._workspace_needs_sync(state) is True
+
+        init_cmd._write_config_and_summary(state, home)
+
+        lines = unstyle(capsys.readouterr().out).splitlines()
+        sync = lines.index(f"  Workspace .venv not found — run uv sync --dev in {root} first.")
+        extras = (
+            '  This config needs memtomem extras: "onnx", "korean". Before syncing, make sure '
+            f"a memtomem requirement in {root / 'pyproject.toml'} that uv sync --dev installs "
+            'on this platform requests them ("all" covers them).'
+        )
+        if extras_line:
+            assert lines[sync - 1] == extras
+        else:
+            assert not [ln for ln in lines if "This config needs memtomem extras" in ln]
+
+
 class TestCheckoutPathsPrintedEscaped:
     """(#3512) ``mm init`` prints a checkout's path through ``scrub_text``: a newline or
     another control character in a directory name is shown as ``\\xNN`` and cannot split
@@ -10626,6 +11109,13 @@ class TestCheckoutPathsPrintedEscaped:
             "project": f"  Project .venv not found — {self._SYNC} in {shown} first.",
         }[kind]
         assert [ln for ln in out.splitlines() if ".venv not found" in ln] == [expected]
+        if kind == "project":
+            pyproject = scrub_text(str(root / "pyproject.toml"))
+            assert (
+                '  This config needs memtomem extras: "onnx". Before syncing, add to the memtomem '
+                f"requirement in {pyproject} any it does not already include "
+                '("all" covers them).'
+            ) in out.splitlines()
         assert "\x07" not in out
 
     @pytest.mark.parametrize("kind", ["source", "project"])

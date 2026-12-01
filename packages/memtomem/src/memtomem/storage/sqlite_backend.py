@@ -2361,13 +2361,19 @@ class SqliteBackend(
                 changed = []
                 for chunk_id, stored_json, valid_from, valid_to in rows:
                     chunk = chunk_by_id[chunk_id]
+                    # Only an array holds tags: the chunk reader and the search
+                    # and recall tag filters see an object or a string as
+                    # untagged, so it is rewritten even when iterating it would
+                    # give the new tags.
+                    decoded = decode_tags_column(stored_json)
                     try:
-                        stored_tags: set[str] | None = set(json.loads(stored_json))
-                    except (json.JSONDecodeError, TypeError):
-                        # Corrupt tag JSON is exactly a row that should be
+                        stored_tags: set[str] | None = None if decoded is None else set(decoded)
+                    except TypeError:
+                        stored_tags = None  # an array holding objects or arrays
+                    if stored_tags is None:
+                        # Corrupt tags are exactly a row that should be
                         # rewritten from the file, not one to skip.
                         logger.warning("Corrupted tags for chunk %s", chunk_id)
-                        stored_tags = None
                     if (
                         stored_tags is None
                         or stored_tags != set(chunk.metadata.tags)
@@ -3660,7 +3666,9 @@ class SqliteBackend(
                 " AND NOT EXISTS (SELECT 1 FROM chunk_relations r WHERE r.source_id = chunks.id"
                 " AND r.relation_type = 'consolidated_into')"
             )
-        async with self._lease_read_db() as db:
+        # The writer inside this task's own transaction, so a caller that merges
+        # onto these rows there does not merge onto an older snapshot.
+        async with self._lease_txn_read_db() as db:
             rows = db.execute(
                 f"SELECT * FROM chunks WHERE source_file=?{filters} "  # nosec B608
                 "ORDER BY start_line, rowid LIMIT ?",
@@ -3683,6 +3691,20 @@ class SqliteBackend(
                 (norm_path(source_file),),
             ).fetchall()
         return sorted(str(row[0]) for row in rows)
+
+    async def source_has_redacted_chunks(self, source_file: Path) -> bool:
+        # ``!= 0``, not ``> 0``: the listing it replaced refused on any truthy
+        # count, and the column takes any integer.
+        # Matched as ``list_chunks_by_source`` matches by default (the path is
+        # normalised) and read through the same lease, so this answers for the
+        # rows that listing would have returned without building a ``Chunk``
+        # for each of them.
+        async with self._lease_txn_read_db() as db:
+            row = db.execute(
+                "SELECT 1 FROM chunks WHERE source_file=? AND redaction_count != 0 LIMIT 1",
+                (norm_path(source_file),),
+            ).fetchone()
+        return row is not None
 
     async def count_chunks_by_source(
         self, source_file: Path, *, exclude_hidden: bool = False, as_stored: bool = False
@@ -4138,6 +4160,16 @@ class SqliteBackend(
         assert self._ns is not None
         return await self._ns.list_namespaces()
 
+    async def list_listed_namespaces(self) -> list[tuple[str, int]]:
+        assert self._ns is not None
+        return await self._ns.list_listed_namespaces()
+
+    async def count_namespace_stored_and_listed(
+        self, namespace: str, *, writer: bool = False
+    ) -> tuple[int, int]:
+        assert self._ns is not None
+        return await self._ns.count_namespace_stored_and_listed(namespace, writer=writer)
+
     async def count_chunks_by_namespace(self, namespace: str) -> int:
         assert self._ns is not None
         return await self._ns.count_chunks_by_namespace(namespace)
@@ -4229,9 +4261,9 @@ class SqliteBackend(
         assert self._ns is not None
         return await self._ns.set_namespace_meta(namespace, description, color, surface=surface)
 
-    async def list_namespace_meta(self) -> list[dict]:
+    async def list_namespace_meta(self, *, listed: bool = False) -> list[dict]:
         assert self._ns is not None
-        return await self._ns.list_namespace_meta()
+        return await self._ns.list_namespace_meta(listed=listed)
 
     async def assign_namespace(
         self,

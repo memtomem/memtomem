@@ -464,7 +464,7 @@ function _renderRelatedList() {
         <span style="font-size:0.78rem;font-family:var(--mono)">${escapeHtml(basename(r.chunk.source_file || ''))}</span>
         <span class="score-badge">${r.score.toFixed(3)}</span>
       </div>
-      <div class="similar-item-snippet">${escapeHtml(truncate(r.chunk.content, 90))}</div>
+      <div class="similar-item-snippet">${escapeHtml(_resultSnippet(r, 90, null))}</div>
     </div>
   `).join('');
   list.querySelectorAll('.similar-item').forEach(el => {
@@ -480,8 +480,13 @@ function _showRelatedPreview(r, itemEl) {
   const src = r.chunk.source_file || '';
   const isMarkdown = _isMarkdownSource(src);
   const asMarkdown = isMarkdown && typeof marked !== 'undefined';
+  // A candidate block waits in the box for the server's answer, as in the
+  // detail view (#3706): it is never handed to ``marked`` while it may be
+  // frontmatter.
+  const span = asMarkdown && _mayOpenWithFrontmatter(r.chunk)
+    ? _leadingFrontmatter(r.chunk.content) : null;
   const rendered = asMarkdown
-    ? DOMPurify.sanitize(marked.parse(r.chunk.content))
+    ? DOMPurify.sanitize(_markdownHtml(r.chunk.content, span))
     : `<pre style="white-space:pre-wrap;font-size:0.82rem">${escapeHtml(r.chunk.content)}</pre>`;
 
   preview.innerHTML = `
@@ -511,26 +516,27 @@ function _showRelatedPreview(r, itemEl) {
     if (itemEl) itemEl.classList.remove('active');
   });
 
-  if (asMarkdown && _mayOpenWithFrontmatter(r.chunk)) {
-    _boxRelatedFrontmatter(r.chunk, preview.querySelector('.related-preview-content'));
+  if (span !== null) {
+    _settleRelatedFrontmatter(r.chunk, preview.querySelector('.related-preview-content'));
   }
 }
 
-// Re-renders a preview with the note's frontmatter as metadata once the server
-// certifies it, as the detail view does (#3030). ``contentEl`` is the element
-// of the preview that asked: every preview builds a new one, so an answer for a
-// replaced preview lands in a detached node.
-async function _boxRelatedFrontmatter(chunk, contentEl) {
-  let resp;
+// Keeps the boxed block when the server certifies it as the note's frontmatter
+// (#3030), and renders the content as Markdown on a negative or failed answer.
+// ``contentEl`` is the element of the preview that asked: every preview builds a
+// new one, so a replaced preview's node is detached. An answer for an earlier
+// detail selection is dropped, as the detail view drops it.
+async function _settleRelatedFrontmatter(chunk, contentEl) {
+  const gen = _frontmatterGen;
+  let leading = false;
   try {
-    resp = await api('GET', `/api/chunks/${chunk.id}/frontmatter`);
+    const resp = await api('GET', `/api/chunks/${chunk.id}/frontmatter`);
+    leading = !!(resp && resp.leading);
   } catch (_err) {
-    return;  // A display hint: the note renders as it always has.
+    // A display hint: the note renders as Markdown, as it always has.
   }
-  if (!(resp && resp.leading)) return;
-  const span = _leadingFrontmatter(chunk.content);
-  if (span === null) return;
-  contentEl.innerHTML = DOMPurify.sanitize(_markdownHtml(chunk.content, span));
+  if (leading || gen !== _frontmatterGen || !contentEl.isConnected) return;
+  contentEl.innerHTML = DOMPurify.sanitize(marked.parse(chunk.content));
 }
 
 // Toggle related list open/close

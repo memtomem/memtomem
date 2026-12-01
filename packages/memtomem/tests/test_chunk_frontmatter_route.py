@@ -83,11 +83,33 @@ async def test_answer_matches_the_file(bm25_only_components, name):
         assert leading_frontmatter(entry["file"]).rstrip("\n") == entry["block"]
 
 
-async def test_crlf_file_is_read_as_the_indexer_reads_it(bm25_only_components):
+@pytest.mark.parametrize("padding", ["", " \t"], ids=["none", "space-and-tab"])
+async def test_crlf_file_is_read_as_the_indexer_reads_it(bm25_only_components, padding):
     comp, directory = bm25_only_components
-    _, chunk = await _index(comp, directory, BASIC.replace("\n", "\r\n").encode("utf-8"))
+    source = BASIC.replace("\n---\n", f"\n---{padding}\n", 1)
+    _, chunk = await _index(comp, directory, source.replace("\n", "\r\n").encode("utf-8"))
 
     assert await _leading(comp, chunk.id) is True
+
+
+async def test_padded_closer_at_eof_is_trimmed_in_index(bm25_only_components):
+    comp, directory = bm25_only_components
+    block = "---\ntags: [alpha]\n---"
+    _, chunk = await _index(comp, directory, (block + " \t").encode("utf-8"))
+    assert chunk.content == block
+    assert await _leading(comp, chunk.id) is True
+
+
+async def test_padded_closer_at_eof_does_not_certify_an_indexed_mid_line_close(
+    bm25_only_components,
+):
+    comp, directory = bm25_only_components
+    block = "---\ntags: [alpha]\n---"
+    source, chunk = await _index(comp, directory, (block + " x\nBody.\n").encode("utf-8"))
+    assert chunk.content.startswith(block + " x\n")
+    source.write_text(block + " \t", encoding="utf-8")
+
+    assert await _leading(comp, chunk.id) is False
 
 
 async def test_a_later_file_edit_is_answered_from_the_file(bm25_only_components):
@@ -243,16 +265,21 @@ async def test_an_unknown_id_is_the_screened_404(bm25_only_components):
 
 async def test_a_slow_read_does_not_hold_other_requests(bm25_only_components, monkeypatch):
     comp, directory = bm25_only_components
+    from memtomem.cli import _liveness
+
     source, chunk = await _index(comp, directory, BASIC.encode("utf-8"))
-    real_read_text = type(source).read_text
+    real_read = _liveness._read_bounded_regular_file
     finished = {}
+    slowed = []
 
-    def _slow(self, *args, **kwargs):
-        if self == source:
+    # The reader ``web.frontmatter._read_span`` calls, looked up at call time.
+    def _slow(path, *args, **kwargs):
+        if Path(path) == source:
+            slowed.append(path)
             time.sleep(0.5)
-        return real_read_text(self, *args, **kwargs)
+        return real_read(path, *args, **kwargs)
 
-    monkeypatch.setattr(type(source), "read_text", _slow)
+    monkeypatch.setattr(_liveness, "_read_bounded_regular_file", _slow)
     app = _web_app(comp)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as c:
 
@@ -266,6 +293,7 @@ async def test_a_slow_read_does_not_hold_other_requests(bm25_only_components, mo
             _timed("other", f"/api/chunks/{chunk.id}"),
         )
 
+    assert slowed, "the slow read never ran, so the ordering below proves nothing"
     assert fm.json() == {"leading": True}
     assert other.status_code == 200
     assert finished["other"] < finished["fm"]

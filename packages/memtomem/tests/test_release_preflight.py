@@ -13,6 +13,7 @@ import tarfile
 import tomllib
 import urllib.error
 import urllib.parse
+import urllib.response
 import zipfile
 from pathlib import Path
 from types import ModuleType
@@ -2022,6 +2023,61 @@ def test_registry_unused_version_names_the_route_read_as_absence(tmp_path, capsy
     assert not output.out
 
 
+_PYPI_LOOKUP_URL = "https://pypi.org/pypi/memtomem/0.3.6/json"
+_REGISTRY_LOOKUP_URL = (
+    "https://registry.modelcontextprotocol.io/v0.1/servers/"
+    "io.github.memtomem%2Fmemtomem/versions/0.3.6?include_deleted=true"
+)
+
+
+def _fake_registry_wire(monkeypatch, status: int, location: str | None = None) -> list[str]:
+    """Answer on the wire, so urllib's own openers and redirect handling still run."""
+    requested: list[str] = []
+
+    def https_open(handler, request):
+        url = request.full_url
+        requested.append(url)
+        headers = http.client.HTTPMessage()
+        if url == _PYPI_LOOKUP_URL:
+            code, body = 200, json.dumps(_pypi_metadata()).encode()
+        elif url == _REGISTRY_LOOKUP_URL:
+            code, body = status, b""
+            if location is not None:
+                headers["Location"] = location
+        else:
+            code, body = 404, b""
+        response = urllib.response.addinfourl(io.BytesIO(body), headers, url, code)
+        response.msg = "fake"
+        return response
+
+    monkeypatch.setattr(rp.urllib.request.HTTPSHandler, "https_open", https_open)
+    return requested
+
+
+@pytest.mark.parametrize(
+    "status,location",
+    [
+        *[
+            pytest.param(code, "https://elsewhere.invalid/missing", id=str(code))
+            for code in (301, 302, 303, 307, 308)
+        ],
+        pytest.param(302, "https://[broken", id="malformed-location"),
+    ],
+)
+def test_registry_refuses_a_redirected_lookup(tmp_path, monkeypatch, status, location):
+    # Followed, the redirect would end in a 404 and read as an unused version.
+    requested = _fake_registry_wire(monkeypatch, status, location)
+    with pytest.raises(rp.ReleaseCheckError, match=f"cannot confirm registry.*HTTP {status}"):
+        rp.validate_registry_publish("v0.3.6", _repo(tmp_path))
+    assert requested == [_PYPI_LOOKUP_URL, _REGISTRY_LOOKUP_URL]
+
+
+def test_registry_accepts_a_direct_404_from_the_default_fetcher(tmp_path, monkeypatch):
+    requested = _fake_registry_wire(monkeypatch, 404)
+    assert rp.validate_registry_publish("v0.3.6", _repo(tmp_path)) == "0.3.6"
+    assert requested == [_PYPI_LOOKUP_URL, _REGISTRY_LOOKUP_URL]
+
+
 @pytest.mark.parametrize("change", ["version", "requirement", "duplicate", "missing", "contract"])
 def test_opencode_refuses_pin_drift_before_network(tmp_path, change):
     repo = _opencode_repo(tmp_path)
@@ -2148,6 +2204,7 @@ def test_registry_recovers_from_truncated_pypi_body(tmp_path, monkeypatch):
         raise urllib.error.HTTPError(request.full_url, 404, "not found", {}, io.BytesIO())
 
     monkeypatch.setattr(rp.urllib.request, "urlopen", open_request)
+    monkeypatch.setattr(rp, "_open_without_redirects", open_request)
     assert (
         rp.validate_registry_publish(
             "v0.3.6",
@@ -2199,6 +2256,7 @@ def test_readiness_cli_reports_http_failure_without_traceback(
         return _TruncatedResponse()
 
     monkeypatch.setattr(rp.urllib.request, "urlopen", open_request)
+    monkeypatch.setattr(rp, "_open_without_redirects", open_request)
     # The OpenCode probe retries a truncated body; keep the test from waiting.
     monkeypatch.setattr(rp, "_TRANSIENT_DELAY_SECONDS", 0)
     args = [command, "--repo-root", str(_opencode_repo(tmp_path))]
@@ -2222,7 +2280,7 @@ def test_readiness_cli_actually_runs_the_gate(tmp_path, monkeypatch, capsys, com
         if command == "registry"
         else [(200, _pypi_metadata()) if allowed else (404, None)]
     )
-    monkeypatch.setattr(rp, "_request_json", lambda *_: next(replies))
+    monkeypatch.setattr(rp, "_request_json", lambda *_, **__: next(replies))
     args = [command, "--repo-root", str(repo)]
     if command == "registry":
         args += ["--tag", "v0.3.6"]

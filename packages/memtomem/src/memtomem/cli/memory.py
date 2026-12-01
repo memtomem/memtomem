@@ -545,9 +545,9 @@ async def _add(
         from memtomem.tools.memory_mutation import append_warning
 
         # The file became excluded, or was replaced by a link, while the entry was
-        # appended. Exit 0: the entry is on disk, and a failure status would invite
-        # a duplicate.
-        warning = append_warning(stats, judged)
+        # appended, or it already ended inside an open code fence (#3632). Exit 0:
+        # the entry is on disk, and a failure status would invite a duplicate.
+        warning = append_warning(stats, judged, appended)
         if as_json:
             payload: dict[str, object] = {
                 "ok": True,
@@ -613,7 +613,16 @@ Examples:
         "out-of-project = user only."
     ),
 )
-@click.option("--format", "fmt", type=click.Choice(["table", "json", "plain"]), default="table")
+@click.option(
+    "--format",
+    "fmt",
+    type=click.Choice(["table", "json", "plain"]),
+    default="table",
+    help=(
+        "Output format: table (aligned columns), json (one object per chunk), "
+        "plain (source line plus the first 200 characters)."
+    ),
+)
 @click.option(
     "--json",
     "as_json",
