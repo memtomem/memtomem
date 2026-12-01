@@ -107,21 +107,23 @@ async def host_source(bm25_only_components, tmp_path):
     return comp, source
 
 
-@pytest.fixture
-def short_budgets(monkeypatch):
-    """Make a held lock a quick refusal instead of a ten-second wait."""
-    monkeypatch.setattr(_atomic, "_MEMORY_SIDECAR_LOCK_BUDGET_S", 0.3)
-    monkeypatch.setattr(namespace_management, "_NAMESPACE_MUTATION_BUDGET_S", 0.3)
-
-
 async def _assert_waits(comp, operation: str, source: Path) -> None:
-    """The operation is turned away by a lock somebody else holds."""
-    if operation == "index":
-        with pytest.raises(TimeoutError):
-            await comp.index_engine.index_file(source, ingress_guarded=True, force=True)
-    else:
-        with pytest.raises(NamespaceMutationBusyError):
-            await _run(comp, operation, source)
+    """The operation is turned away by a lock somebody else holds.
+
+    The budgets are short for this one call, so that a held lock is a quick
+    refusal instead of a ten-second wait. Calls that are expected to succeed
+    keep the normal budgets: a slow runner can spend 0.3 s before it reaches
+    a lock nobody holds (#3841).
+    """
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(_atomic, "_MEMORY_SIDECAR_LOCK_BUDGET_S", 0.3)
+        mp.setattr(namespace_management, "_NAMESPACE_MUTATION_BUDGET_S", 0.3)
+        if operation == "index":
+            with pytest.raises(TimeoutError):
+                await comp.index_engine.index_file(source, ingress_guarded=True, force=True)
+        else:
+            with pytest.raises(NamespaceMutationBusyError):
+                await _run(comp, operation, source)
 
 
 # --- the source's directory is left alone -----------------------------------
@@ -155,9 +157,7 @@ async def test_a_link_planted_at_the_sidecar_name_is_not_followed(host_source, t
     assert planted.is_symlink()
 
 
-async def test_a_link_to_a_file_somebody_holds_does_not_hold_up_the_index(
-    host_source, tmp_path, short_budgets
-):
+async def test_a_link_to_a_file_somebody_holds_does_not_hold_up_the_index(host_source, tmp_path):
     """Not followed means not locked through either: the target is nobody's sidecar."""
     comp, source = host_source
     held = tmp_path / "held-by-someone.lock"
@@ -288,9 +288,7 @@ async def test_a_read_only_root_source_keeps_its_sidecar(bm25_only_components, t
 
 
 @pytest.mark.parametrize("operation", OPERATIONS)
-async def test_an_existing_sidecar_held_elsewhere_turns_the_operation_away(
-    host_source, short_budgets, operation
-):
+async def test_an_existing_sidecar_held_elsewhere_turns_the_operation_away(host_source, operation):
     """Every other acquirer of this file takes its sidecar; one that exists keeps excluding."""
     comp, source = host_source
     await _index(comp, source)
@@ -307,9 +305,7 @@ async def test_an_existing_sidecar_held_elsewhere_turns_the_operation_away(
 
 
 @pytest.mark.parametrize("operation", OPERATIONS)
-async def test_the_detached_lock_held_elsewhere_turns_the_operation_away(
-    host_source, short_budgets, operation
-):
+async def test_the_detached_lock_held_elsewhere_turns_the_operation_away(host_source, operation):
     """With no sidecar, the detached lock is what the two functions contend on."""
     comp, source = host_source
     await _index(comp, source)
@@ -334,7 +330,7 @@ def _hold_detached_in_child(source: str, ready, release) -> None:
     asyncio.run(hold())
 
 
-async def test_another_process_computes_the_same_detached_lock(host_source, short_budgets):
+async def test_another_process_computes_the_same_detached_lock(host_source):
     """Two processes of one user agree on the file without sharing anything but the path."""
     comp, source = host_source
     mp = multiprocessing.get_context("spawn")
@@ -391,9 +387,7 @@ def _candidate(source: Path) -> NamespaceChunkCandidate:
     )
 
 
-async def test_two_sources_that_share_a_detached_lock_do_not_wait_for_each_other(
-    tmp_path, short_budgets
-):
+async def test_two_sources_that_share_a_detached_lock_do_not_wait_for_each_other(tmp_path):
     """The lock is not reentrant; the namespace service takes each key once."""
     first, second = tmp_path / "Notes.md", tmp_path / "notes.md"
     first.write_text(BODY, encoding="utf-8")
@@ -431,7 +425,7 @@ async def test_a_missing_runtime_directory_is_created_by_its_own_validator(host_
 @posix_modes
 @pytest.mark.parametrize("operation", ("index", "assign"))
 async def test_an_unsafe_runtime_directory_fails_the_operation_and_creates_nothing(
-    host_source, short_budgets, operation
+    host_source, operation
 ):
     """No fallback to a sidecar beside the source."""
     comp, source = host_source
