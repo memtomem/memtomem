@@ -44,7 +44,9 @@ def _result() -> tuple[dict, dict]:
     return result, stats
 
 
-def test_search_result_strings_are_translated_and_update_with_language(page, mm_web_url: str) -> None:
+def test_search_result_strings_are_translated_and_update_with_language(
+    page, mm_web_url: str
+) -> None:
     install_default_stubs(page)
     goto_after_i18n_init(page, mm_web_url, lang="ko", probe_key="search.view_source_title")
     result, stats = _result()
@@ -91,7 +93,9 @@ def test_source_preview_loading_and_loaded_status_are_translated(page, mm_web_ur
     expect(info).to_have_text("로딩 중...")
 
 
-def test_source_preview_loaded_status_uses_korean_line_and_size_format(page, mm_web_url: str) -> None:
+def test_source_preview_loaded_status_uses_korean_line_and_size_format(
+    page, mm_web_url: str
+) -> None:
     install_default_stubs(page)
     goto_after_i18n_init(page, mm_web_url, lang="ko", probe_key="search.view_source_title")
     page.route(
