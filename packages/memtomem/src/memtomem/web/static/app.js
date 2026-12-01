@@ -4849,7 +4849,8 @@ function _renderSourcesNsChip() {
   const chip = document.getElementById('sources-ns-chip');
   if (!chip) return;
   if (STATE.sourcesNsFilter) {
-    chip.innerHTML = `<span class="sources-ns-chip">ns: ${escapeHtml(STATE.sourcesNsFilter)} <button class="sources-ns-chip-clear" title="Clear filter">\u2715</button></span>`;
+    const clearLabel = escapeAttr(t('sources.ns_filter_clear'));
+    chip.innerHTML = `<span class="sources-ns-chip">ns: ${escapeHtml(STATE.sourcesNsFilter)} <button class="sources-ns-chip-clear" title="${clearLabel}" aria-label="${clearLabel}">\u2715</button></span>`;
     chip.querySelector('.sources-ns-chip-clear').addEventListener('click', () => {
       STATE.sourcesNsFilter = '';
       _renderSourcesNsChip();
@@ -7315,13 +7316,14 @@ qs('add-btn').addEventListener('click', async () => {
     show(list);
     btn.disabled = false;
     list.innerHTML = '';
+    const removeLabel = escapeAttr(t('search.history_remove_title'));
     selectedFiles.forEach((f, i) => {
       const row = document.createElement('div');
       row.className = 'upload-file-item';
       row.innerHTML = `
         <span class="upload-file-name" title="${escapeHtml(f.name)}">${escapeHtml(f.name)}</span>
         <span class="upload-file-size">${fmtSize(f.size)}</span>
-        <button class="upload-file-remove" data-i="${i}" title="Remove">✕</button>
+        <button class="upload-file-remove" data-i="${i}" title="${removeLabel}" aria-label="${removeLabel}">✕</button>
       `;
       list.appendChild(row);
     });

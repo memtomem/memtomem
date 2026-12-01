@@ -297,6 +297,7 @@
   "sources.title": "소스",
   "sources.filter_placeholder": "경로 또는 본문으로 필터… 예: .md, src/, utils",
   "sources.filter_title": "부분 경로 또는 인덱싱된 본문 매칭으로 소스 목록 필터",
+  "sources.ns_filter_clear": "필터 해제",
   "sources.sort_name": "이름",
   "sources.sort_chunks": "청크",
   "sources.sort_size": "크기",
