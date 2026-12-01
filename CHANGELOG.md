@@ -63,6 +63,24 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **`mem_add` and `mem_batch_add` write an explicit `file=` only where it is spelled
+  (#3631).** The path was resolved and accepted whenever the result was under a configured
+  memory directory, so a link on it — project A's tier entry, a directory below A's regular
+  tier, the file itself, a directory in another checkout or in the user tier — carried the
+  write into project B's registered tier, indexed as B's. #3623 closed this for tiers derived
+  from the project root; a caller-spelled path was not judged. `file=` must now already be the
+  path it resolves to: a symbolic link, junction or `..` anywhere on it is refused, and nothing
+  is written. **Behaviour change:** a link-free `..` (`file="../memories.local/x.md"` from the
+  shared tier) and an absolute path spelled through a machine alias (macOS `/tmp`, a symlinked
+  home) are refused too — spell the target directly. The same rule applies to the paths
+  reflections and procedures build for themselves and to the `file=` a caller passes to
+  scratch promotion. While `file=` is checked, a `file=` that names no file (`"."`), one that
+  cannot be resolved, and a configured memory directory that cannot be resolved are refused
+  without naming a path; `"."` and a symlink loop on the path used to report an internal error
+  carrying the absolute path. A registered directory that fails to resolve during the
+  project-context lookup that a project-scoped call makes first is not covered.
+  `mem_delete(source_file=)` is unchanged.
+
 - **The detail view and the related-chunks preview no longer show a note's YAML frontmatter as
   a heading while they wait for `GET /api/chunks/{id}/frontmatter` (#3706).** Both rendered the
   content as Markdown first and boxed the frontmatter only once the server answered, so until
