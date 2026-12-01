@@ -1051,6 +1051,47 @@ def require_lf_line_breaks(text: str) -> None:
     raise NonLfLineBreakError(separators, text.count("\n", 0, found[0][0]) + 1)
 
 
+class StoredReadOnlyError(StaleSourceProvenanceError):
+    """The chunk is stored read-only and its source holds no other line break; nothing was written.
+
+    Raised by :func:`explain_read_only_span`. The store does not record why a
+    chunk is read-only, and with no separator in the file the reason is one the
+    rewrite surfaces already answer with ``SOURCE_READ_ONLY_DETAIL``. A subclass
+    of the stale refusal, as :class:`NonLfLineBreakError` is, so that a handler
+    that does not name it still writes and restores nothing.
+    """
+
+    def __init__(self) -> None:
+        super().__init__("stored_read_only")
+
+
+def explain_read_only_span(data: bytes) -> None:
+    """Name the line-break repair for a chunk stored read-only, when its source's bytes need it (#3793).
+
+    Every chunk of a file indexed with a line break other than LF is stored
+    read-only (``IndexEngine.chunk_content``). The rewrite surfaces stop at that
+    flag, so they send such a chunk down the write path up to the pre-image
+    read and call this in place of the rewrite. ``data`` is that pre-image,
+    read after the gates the write itself meets. It always raises and writes
+    nothing: :class:`NonLfLineBreakError` when the file holds such a break,
+    whose refusal names the repair, and :class:`StoredReadOnlyError` otherwise.
+    The store does not record why the chunk is read-only, so the first is not
+    proof that the break is the only reason: a fragment stays read-only after
+    the repair, and is then answered with the generic refusal.
+
+    Decoded as the indexer decoded the file when it set the flag: strict UTF-8,
+    or invalid bytes replaced when that fails, with universal newlines.
+    """
+    from memtomem.indexing.redaction_exemption import indexer_text
+
+    try:
+        text = indexer_text(data)
+    except UnicodeDecodeError:
+        text = indexer_text(data, errors="replace")
+    require_lf_line_breaks(text)
+    raise StoredReadOnlyError()
+
+
 def _edit_open_fence(file_path: Path, before: str, after: str, tail_lines: int) -> None:
     """Raise :class:`OpenFenceEditError` when the edit fences the text after it.
 
