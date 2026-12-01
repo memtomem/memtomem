@@ -1,6 +1,6 @@
 {
   "name": "memtomem",
-  "version": "0.3.49",
+  "version": "0.3.50",
   "description": "Search, recall, save, and index Markdown-first agent memory with memtomem",
   "author": {
     "name": "memtomem",

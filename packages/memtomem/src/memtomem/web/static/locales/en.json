@@ -1592,6 +1592,7 @@
   "settings.ctx.sync_count_skipped": "{count} skipped",
   "toast.open_settings_action": "Open Settings",
   "toast.request_failed": "Request failed",
+  "toast.request_failed_status": "Request failed (HTTP {status})",
   "toast.unexpected_response": "Unexpected response",
   "toast.sync_failed": "Sync failed: {error}",
   "toast.push_failed": "Push failed: {error}",

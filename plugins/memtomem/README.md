@@ -56,7 +56,9 @@ cd /path/to/project
 uvx --python 3.12 --from 'memtomem[onnx]==0.7.15' mm mem init --scope project_local
 ```
 
-The plugin does not self-authorize these trust steps. After initialization,
+The plugin does not self-authorize these trust steps. `$memtomem-setup project`
+runs that same `mm mem init` command from the repository root once you agree,
+or gives you the command when it cannot run it. After initialization,
 use `$memtomem-setup` with an explicit path; it performs a one-shot index
 without silently registering a watched source.
 
