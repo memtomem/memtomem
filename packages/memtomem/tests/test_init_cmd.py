@@ -11079,10 +11079,8 @@ class TestSourceHintNamesExtrasTheSyncMayLack:
     def test_uv_no_group_naming_dev_is_named_in_the_sync(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: str
     ) -> None:
-        """``UV_NO_GROUP`` naming ``dev`` wins over ``--dev``: with uv 0.11.16,
-        0.12.17 and 0.13.7 a dry run of ``uv sync --dev`` with ``UV_NO_GROUP=dev``
-        planned no install of the ``dev`` group (#3820). The other spellings were
-        measured on uv 0.12.17 only; here they exercise the hint's matching."""
+        """The source sync asks for ``dev`` removed from ``UV_NO_GROUP`` whatever
+        spelling of the list names it (#3820)."""
         from memtomem.cli.init_cmd import _extra_install_hint
 
         monkeypatch.setenv("UV_NO_GROUP", value)

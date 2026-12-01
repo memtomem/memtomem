@@ -301,14 +301,10 @@ def _workspace_requests_extras(root: Path, extras: list[str]) -> bool | None:
 
 
 def _uv_no_group_names_dev() -> bool:
-    """True iff ``UV_NO_GROUP`` in this environment names the ``dev`` group.
-
-    uv reads the variable as a whitespace-separated list of group names, compared
-    normalized, and it wins over ``--dev``: with uv 0.11.16, 0.12.17 and 0.13.7, a
-    dry run of ``uv sync --dev`` with ``UV_NO_GROUP=dev`` planned no install of
-    the ``dev`` group. With uv 0.12.17, the same dry run with ``UV_NO_DEV=1``,
-    ``UV_NO_DEFAULT_GROUPS=1`` or ``[tool.uv] default-groups = []`` still planned
-    to install it (#3820)."""
+    """True iff ``UV_NO_GROUP`` in this environment names the ``dev`` group: the
+    value is split on whitespace and each name compared through
+    :func:`_canonical_pkg_name`. ``UV_NO_GROUP`` naming ``dev`` keeps
+    ``uv sync --dev`` from installing that group (#3820)."""
     names = os.environ.get("UV_NO_GROUP", "").split()
     return any(_canonical_pkg_name(name) == "dev" for name in names)
 
