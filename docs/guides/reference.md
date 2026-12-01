@@ -214,6 +214,7 @@ Actions marked † have no individual tool at all and are reachable only through
 |----------|----------------------------|---------|
 | `advanced` | no | `config`, `conflict_check`, `embedding_reset`, `export`, `import`, `importance_scan`, `reset`, `version`† |
 | `analytics` | no | `activity`, `eval`, `quality_replay`, `reflect`, `reflect_save`, `search_feedback`, `search_history`, `search_suggest`, `timeline` |
+| `collections` | no | `collection_list`†, `collection_search`† |
 | `context` | no | `context_detect`, `context_diff` |
 | `crud` | yes | `add_redaction_stats`, `batch_add`, `delete`, `edit` |
 | `decisions` | no | `decision_record` |
