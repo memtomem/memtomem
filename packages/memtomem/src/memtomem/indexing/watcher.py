@@ -374,7 +374,13 @@ class FileWatcher:
         # never settles its future.
         self._stalled_probes: dict[asyncio.Future[tuple[str, bool]], threading.Thread] = {}
         self._held_cursor = 0
+        # Replaced when ``start`` runs on a loop other than the last one
+        # (``_wakeup_for_loop``): an asyncio primitive binds to the first loop
+        # that waits on it (#3552). ``_recheck_wake_target`` pairs the current
+        # event with its loop in one attribute, so a relink thread reading it
+        # never sees one loop's event with another's loop.
         self._recheck_wakeup = asyncio.Event()
+        self._recheck_wake_target: tuple[asyncio.AbstractEventLoop, asyncio.Event] | None = None
         self._journal_failures = 0
         # Delete-event probe threads that outlived their wait (#3031). Shared by
         # every observer this watcher runs (``reconfigure`` briefly has two on
@@ -405,7 +411,58 @@ class FileWatcher:
         # reconfiguring this instance while that start — or the stop that
         # cleans up after a failed one — is midway through replacing the very
         # handles ``reconfigure`` reads.
+        #
+        # Taken only through ``_lifecycle_lock_for_loop``. One loop at a time: to
+        # reuse this watcher on another loop, await a successful ``stop`` on the
+        # old one and close it. The lock is then replaced for the new loop; a
+        # call from another loop while the old one is still open is refused.
         self._lifecycle_lock = asyncio.Lock()
+        self._lifecycle_lock_loop: asyncio.AbstractEventLoop | None = None
+
+    def _lifecycle_lock_for_loop(self) -> asyncio.Lock:
+        """The lifecycle lock for the running loop, replaced when the loop changed (#3552).
+
+        A lock contended on one loop raises on its next contended acquire on
+        another. It is replaced only once the loop it was made for is closed:
+        a closed loop runs no task again, so nothing there can resume to hold
+        the old lock or be queued on it. ``locked()`` would not prove that,
+        since it reads false between a release and the queued waiter resuming.
+        Nothing here awaits, so the check and the replacement happen together
+        on the calling loop.
+        """
+        loop = asyncio.get_running_loop()
+        previous = self._lifecycle_lock_loop
+        if previous is not loop:
+            if previous is not None and not previous.is_closed():
+                raise RuntimeError(
+                    "this file watcher is in use on another event loop; stop it there "
+                    "and close the event loop it last ran on before using it on this one"
+                )
+            self._lifecycle_lock = asyncio.Lock()
+            self._lifecycle_lock_loop = loop
+        return self._lifecycle_lock
+
+    def _wakeup_for_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+        """Give ``loop`` a wakeup event of its own, once per loop (#3552).
+
+        A start on the loop the event already belongs to keeps it, so a wake
+        in flight across a same-loop restart lands where the new recheck
+        waits. On another loop a new event is made, carrying the old one's
+        state: a wake made while stopped (``reconfigure`` with no observer)
+        still cuts short the retry wait if the new recheck's first fetch
+        fails. ``is_set`` binds no loop, so reading the old event is safe. A
+        wake still queued on the old loop is lost with it; the lifecycle lock
+        requires that loop to be closed by now, and the key such a wake was for
+        was journaled first, so the new recheck's first read finds it.
+        """
+        target = self._recheck_wake_target
+        if target is not None and target[0] is loop:
+            return
+        wakeup = asyncio.Event()
+        if self._recheck_wakeup.is_set():
+            wakeup.set()
+        self._recheck_wakeup = wakeup
+        self._recheck_wake_target = (loop, wakeup)
 
     def _invalidate_if_mutated(self, stats: IndexingStats) -> None:
         """Drop the search result cache when a run actually wrote something.
@@ -554,8 +611,11 @@ class FileWatcher:
         the start (#3080): the watcher runs on without live events, recording
         why in ``observer_error``, and its source checks and backfill still
         run — they guard the index whether or not events arrive.
+
+        A watcher may be started again on another event loop once it has been
+        stopped on the old one and that loop is closed (#3552).
         """
-        async with self._lifecycle_lock:
+        async with self._lifecycle_lock_for_loop():
             if self._failed_observer is not None:
                 raise RuntimeError(
                     "the observer of an earlier failed start could not be stopped; "
@@ -579,6 +639,7 @@ class FileWatcher:
             self._dropped_paths.clear()
             self._rescanning = None
             self._rescan_attempts.clear()
+            self._wakeup_for_loop(loop)
             handler = self._make_handler(loop)
             self._handler = handler
             backend = effective_watcher_backend(self._config)
@@ -683,7 +744,7 @@ class FileWatcher:
             root_ids = self._watch_root_ids
             for path in tuple(root_ids):
                 identity = await self._probe_watch_root(path)
-                async with self._lifecycle_lock:
+                async with self._lifecycle_lock_for_loop():
                     # Reconfigure can replace the root map or the observer
                     # while the probe is outside the lifecycle lock.
                     if (
@@ -773,13 +834,22 @@ class FileWatcher:
             logger.exception("Could not read stored sources for the relink check")
             return
 
-        loop = asyncio.get_running_loop()
+        # Only for a check run without ``start`` (no wake target yet).
+        started_on = asyncio.get_running_loop()
 
         def wake_recheck() -> None:
+            # The event current when the key was journaled, on its own loop
+            # (#3552). A check that outlives ``stop`` and a ``start`` on another
+            # loop wakes the recheck now running there; since the key was
+            # written first, a recheck whose first read came earlier is woken,
+            # and one that reads later sees the key. Read once: the pair is one
+            # attribute.
+            target = self._recheck_wake_target
+            loop, wakeup = target if target is not None else (started_on, self._recheck_wakeup)
             try:
-                loop.call_soon_threadsafe(self._recheck_wakeup.set)
+                loop.call_soon_threadsafe(wakeup.set)
             except RuntimeError:
-                pass  # The loop that started this check has closed.
+                pass  # That lifecycle's loop has closed; nothing waits on it.
 
         def journal(key: Path) -> None:
             error: Exception | None = None
@@ -1032,7 +1102,7 @@ class FileWatcher:
 
     async def reconfigure(self, config: IndexingConfig) -> None:
         """Reconcile live watchdog roots after a successful config change."""
-        async with self._lifecycle_lock:
+        async with self._lifecycle_lock_for_loop():
             observer = self._observer
             handler = self._handler
             if observer is None or handler is None:
@@ -1166,7 +1236,7 @@ class FileWatcher:
 
     async def stop(self) -> None:
         """Stop the observer and the processor task, clearing their handles."""
-        async with self._lifecycle_lock:
+        async with self._lifecycle_lock_for_loop():
             background = [
                 self._pending_replay_task,
                 self._held_recheck_task,
