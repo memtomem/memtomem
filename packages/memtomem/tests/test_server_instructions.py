@@ -497,10 +497,10 @@ def test_mem_do_params_examples_match_action_signature(label: str, text: str) ->
     ):
         if action == "help":
             # ``help`` is handled inside mem_do itself, not through the
-            # registry; its only parameter is the category key.
-            assert re.fullmatch(r'"category":\s*"\w+"', params_body.strip()), (
+            # registry. Each documented example uses one selector, action or category.
+            assert re.fullmatch(r'"(action|category)":\s*"\w+"', params_body.strip()), (
                 f'{label}: mem_do(action="help", params={{{params_body}}}) — the '
-                'only supported key is "category"'
+                'only supported keys are "action" and "category"'
             )
             continue
         assert action in ACTIONS, f'unknown action "{action}" in {label}'

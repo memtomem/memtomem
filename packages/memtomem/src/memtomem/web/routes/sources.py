@@ -431,7 +431,10 @@ async def resolve_readable_source(storage, path: str) -> Path:
     if await source_hidden(storage, Path(norm_path(request_path))):
         raise HTTPException(status_code=404, detail="Source file not found on disk.")
 
-    if not request_path.exists():
+    # Only a regular file is a source's text. A named pipe, device or directory
+    # left at an indexed path answers as a missing file does, here, ahead of the
+    # mask gate, so the two cannot be told apart (#3800).
+    if not request_path.is_file():
         raise HTTPException(status_code=404, detail="Source file not found on disk.")
 
     # Reject symlinks to prevent traversal via symlinked indexed files
@@ -449,9 +452,33 @@ async def resolve_readable_source(storage, path: str) -> Path:
     if await storage.source_has_redacted_chunks(request_path):
         raise HTTPException(status_code=409, detail="masked_projection_read_only")
 
-    if request_path.stat().st_size > MAX_SOURCE_READ_BYTES:
+    try:
+        size = request_path.stat().st_size
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        # Gone, or its parent replaced by a file, since the check above.
+        raise HTTPException(status_code=404, detail="Source file not found on disk.") from exc
+    if size > MAX_SOURCE_READ_BYTES:
         raise HTTPException(status_code=413, detail="File too large (max 1 MB).")
     return request_path
+
+
+def read_resolved_source(path: Path) -> bytes:
+    """The bytes of a path :func:`resolve_readable_source` returned.
+
+    Read through the pid-file probe's reader, as ``web/frontmatter.py`` does: it
+    checks the path is a regular file without following a link, opens it without
+    blocking and checks the descriptor again, so a named pipe swapped in after
+    the resolver's checks is refused instead of waiting for a writer (#3800). It
+    stops one byte past the limit, so a file that grew since the resolver's
+    ``stat`` is refused from the bytes read. Every refusal answers as a missing
+    file. Decode with ``indexer_text`` to get the text ``Path.read_text`` gave.
+    """
+    from memtomem.cli._liveness import _read_bounded_regular_file
+
+    data = _read_bounded_regular_file(path, MAX_SOURCE_READ_BYTES)
+    if data is None:
+        raise HTTPException(status_code=404, detail="Source file not found on disk.")
+    return data
 
 
 @router.get("/content")
@@ -460,14 +487,14 @@ async def source_content(
     storage=Depends(get_storage),
 ):
     """Return the raw text content of an indexed source file (max 1 MB)."""
-    request_path = await resolve_readable_source(storage, path)
-    size = request_path.stat().st_size
-    try:
-        text = request_path.read_text(encoding="utf-8", errors="replace")
-    except OSError as exc:
-        raise HTTPException(status_code=500, detail="Cannot read file.") from exc
+    from memtomem.indexing.redaction_exemption import indexer_text
 
-    return {"path": str(request_path), "content": text, "size": size}
+    request_path = await resolve_readable_source(storage, path)
+    # On the loop, as before: the read cannot wait on a pipe, and no await sits
+    # between the resolver's gates and the bytes they admitted.
+    data = read_resolved_source(request_path)
+    text = indexer_text(data, errors="replace")
+    return {"path": str(request_path), "content": text, "size": len(data)}
 
 
 @router.get("/chunk-sizes", response_model=list[ChunkSizeBucket])

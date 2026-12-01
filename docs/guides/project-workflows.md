@@ -34,7 +34,7 @@ behaviour is the same everywhere and only the invocation differs.
 
 This guide describes the workflows as this checkout's contract pins them:
 memtomem `0.7.15` and these plugin versions:
-`claude` 0.5.51 · `codex` 0.3.49 · `opencode` 0.3.45 · `kimi` 0.2.37 · `antigravity` 0.2.28 · `cursor` 0.1.5.
+`claude` 0.5.52 · `codex` 0.3.50 · `opencode` 0.3.46 · `kimi` 0.2.38 · `antigravity` 0.2.28 · `cursor` 0.1.5.
 A version listed here can be ahead of what npm (the OpenCode plugin) and the
 Claude plugin directory serve: each of those gets a version only once that
 plugin's own tagged release has published it, which happens after the version
