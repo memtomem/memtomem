@@ -459,7 +459,7 @@ class RedactionBlockedError extends Error {
 // in lockstep with the back-end vocabulary).
 class ProjectTierBlockedError extends Error {
   constructor({ surface, scope, message, cli_hint, docs_url }) {
-    super(message || 'blocked_project_shared');
+    super(_nonEmptyString(message) ?? 'blocked_project_shared');
     this.name = 'ProjectTierBlockedError';
     this.surface = surface;
     this.scope = scope;
@@ -487,6 +487,22 @@ function formatProjectTierBlockedToast(err) {
 // /api/search``); ``api()`` sends it on them unless the caller says otherwise.
 const _RECORDED_READS = /^\/api\/search(\?|$)/;
 
+// An error body is whatever answered the request — a proxy or an error page
+// as well as a route — so a field is a message only when it is a string with
+// something in it.
+function _nonEmptyString(v) {
+  return typeof v === 'string' && v.trim() !== '' ? v : undefined;
+}
+
+// The last-resort message names the status. ``t()`` returns its key while the
+// locale is still loading (``settings-config.js`` calls ``api()`` at module
+// load), and is not defined in a page or test that loads ``app.js`` alone.
+function _requestFailedText(status) {
+  const key = 'toast.request_failed_status';
+  const text = typeof t === 'function' ? t(key, { status }) : undefined;
+  return text && text !== key ? text : `HTTP ${status}`;
+}
+
 async function api(method, path, body, opts = {}) {
   if (typeof opts !== 'object' || Array.isArray(opts)) opts = {};
   const fetchOpts = { method, headers: { 'Content-Type': 'application/json' } };
@@ -496,41 +512,47 @@ async function api(method, path, body, opts = {}) {
   const withToken = opts.withToken ?? _RECORDED_READS.test(path);
   const res = await csrfFetch(API + path, fetchOpts, { withToken });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    // JSON ``null``, a number, a string or an array carries no fields; a body
+    // that is not JSON at all carries none either.
+    const parsed = await res.json().catch(() => null);
+    const err = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
     if (
       res.status === 403 &&
-      err && typeof err.detail === 'object' && err.detail !== null &&
+      typeof err.detail === 'object' && err.detail !== null &&
       err.detail.detail === 'redaction_blocked'
     ) {
-      throw new RedactionBlockedError({
+      const blocked = new RedactionBlockedError({
         hits: err.detail.hits,
         surface: err.detail.surface,
         scope: err.detail.scope,
         labelOnly: err.detail.label_only,
       });
+      blocked.status = res.status;
+      throw blocked;
     }
     if (
       res.status === 403 &&
-      err && typeof err.detail === 'object' && err.detail !== null &&
+      typeof err.detail === 'object' && err.detail !== null &&
       err.detail.detail === 'blocked_project_shared'
     ) {
-      throw new ProjectTierBlockedError({
+      const blocked = new ProjectTierBlockedError({
         surface: err.detail.surface,
         scope: err.detail.scope,
         message: err.detail.message,
         cli_hint: err.detail.cli_hint,
         docs_url: err.detail.docs_url,
       });
+      blocked.status = res.status;
+      throw blocked;
     }
-    // Harden against ``[object Object]`` when ``detail`` is itself a dict
-    // (e.g. structured 4xx that isn't redaction_blocked).
-    const msg = typeof err.detail === 'string'
-      ? err.detail
-      : (err.detail && typeof err.detail === 'object' && typeof err.detail.message === 'string'
-        ? err.detail.message
-        : (err.detail && typeof err.detail === 'object' && typeof err.detail.detail === 'string'
-          ? err.detail.detail
-          : res.statusText));
+    // A structured ``detail`` gives its ``message``, then its ``detail``, so
+    // a dict never reaches the toast as ``[object Object]``.
+    const nested = typeof err.detail === 'object' && err.detail !== null ? err.detail : {};
+    const msg = _nonEmptyString(err.detail)
+      ?? _nonEmptyString(nested.message)
+      ?? _nonEmptyString(nested.detail)
+      ?? _nonEmptyString(res.statusText)
+      ?? _requestFailedText(res.status);
     // Thrown errors expose `.status` so callers can branch on HTTP code
     // (e.g. 404 → mark resource missing instead of generic toast).
     const apiErr = new Error(msg);
@@ -1800,7 +1822,15 @@ function showToast(message, type = 'success', options = {}) {
   closeBtn.addEventListener('click', dismiss);
   toast.appendChild(closeBtn);
   timer = setTimeout(dismiss, delay);
+  // The stack scrolls once it reaches the viewport's height (#3801). Follow the
+  // newest toast only when the reader is already at the bottom and has no focus
+  // inside the stack: someone who scrolled up to an older toast, or tabbed to
+  // one of its buttons, keeps their place.
+  const atBottom =
+    container.scrollHeight - container.scrollTop - container.clientHeight <= 4;
+  const focusInside = container.contains(document.activeElement);
   container.appendChild(toast);
+  if (atBottom && !focusInside) container.scrollTop = container.scrollHeight;
 }
 
 // ── A3: Confirm Dialog ──
@@ -4286,8 +4316,11 @@ qs('d-save-btn').addEventListener('click', async () => {
     // History push must follow a confirmed write — pushing before the
     // request would pollute the undo stack with a no-op entry when the
     // user cancels the redaction-blocked confirm dialog. History keeps the
-    // indexed content it has always kept.
-    _pushHistory(chunkId, indexed);
+    // indexed content it has always kept. It cannot fail the save: the write
+    // is on disk, and every step below still has to run (#3774).
+    if (!_pushHistory(chunkId, indexed, resp.source_file || sourcePath)) {
+      showToast(t('toast.history_not_saved'), 'warning');
+    }
     // ``saveChunkBody`` already showed a held re-index's warning (#2923).
     if (!resp.warning) showToast(t('toast.chunk_saved'), 'success');
     // The save re-indexed the file, so the chunk's id and span can have
@@ -4564,8 +4597,9 @@ qs('bulk-select-all').addEventListener('change', () => {
 
 const BULK_DELETE_REASON_LIMIT = 3;
 
-// Why one DELETE of a bulk delete failed, as ``api()`` put it; a response that
-// gave no reason at all (no JSON detail and no status text) still gets one line.
+// Why one DELETE of a bulk delete failed, as ``api()`` put it. ``api()`` always
+// gives an HTTP refusal a message (#3803); the fallback covers a rejection that
+// carries none.
 function _bulkDeleteReason(err) {
   if (err && typeof err.message === 'string' && err.message) return err.message;
   return t('toast.bulk_delete_reason_unknown', { status: err?.status ?? '?' });
@@ -9834,16 +9868,37 @@ qs('export-all-btn').addEventListener('click', () => {
 const _HIST_PREFIX = 'm2m-hist-';
 const _HIST_MAX = 5;
 
+// Only well-formed entries: whatever else is stored under the key (another
+// version's shape, a hand edit, a truncated write) must neither break the
+// History panel nor the save that pushes the next entry. A ``ts`` that is not
+// a parseable date string becomes ``null`` and is shown as an unknown time.
 function _getHistory(chunkId) {
-  try { return JSON.parse(localStorage.getItem(_HIST_PREFIX + chunkId) || '[]'); }
+  let stored;
+  try { stored = JSON.parse(localStorage.getItem(_HIST_PREFIX + chunkId) || '[]'); }
   catch (_) { return []; }
+  if (!Array.isArray(stored)) return [];
+  return stored
+    .filter(h => h !== null && typeof h === 'object' && typeof h.content === 'string')
+    .map(h => ({
+      ...h,
+      ts: typeof h.ts === 'string' && !Number.isNaN(Date.parse(h.ts)) ? h.ts : null,
+    }));
 }
 
-function _pushHistory(chunkId, content) {
-  const hist = _getHistory(chunkId);
-  hist.unshift({ content, ts: new Date().toISOString() });
-  hist.splice(_HIST_MAX);
-  localStorage.setItem(_HIST_PREFIX + chunkId, JSON.stringify(hist));
+// Runs after the save's write has committed, so it reports failure instead of
+// throwing it: a full storage must not turn a committed save into a failed one
+// (#3774). ``source`` is the source path the save reported.
+function _pushHistory(chunkId, content, source) {
+  try {
+    const hist = _getHistory(chunkId);
+    hist.unshift({ content, ts: new Date().toISOString(), source });
+    hist.splice(_HIST_MAX);
+    localStorage.setItem(_HIST_PREFIX + chunkId, JSON.stringify(hist));
+    return true;
+  } catch (err) {
+    console.warn('[history] could not store an edit history entry', err);
+    return false;
+  }
 }
 
 function _updateHistoryBtn(chunkId) {
@@ -9864,8 +9919,8 @@ qs('d-history-btn').addEventListener('click', () => {
     list.innerHTML = hist.map((h, i) => `
       <div class="similar-item" data-idx="${i}" style="cursor:pointer">
         <div class="similar-item-header">
-          <span class="badge badge-gray" style="font-size:0.65rem">${relativeTime(h.ts)}</span>
-          <span style="font-size:0.65rem;color:var(--muted)">${escapeHtml(new Date(h.ts).toLocaleString())}</span>
+          <span class="badge badge-gray" style="font-size:0.65rem">${h.ts === null ? escapeHtml(t('search.detail_history_time_unknown')) : relativeTime(h.ts)}</span>
+          <span style="font-size:0.65rem;color:var(--muted)">${h.ts === null ? '' : escapeHtml(new Date(h.ts).toLocaleString())}</span>
         </div>
         <div class="similar-item-snippet">${escapeHtml(truncate(h.content, 80))}</div>
       </div>`).join('');

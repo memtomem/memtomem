@@ -37,8 +37,8 @@ async def mem_do(
     core tools (search, add, index, recall, status, stats, list, read).
 
     action="help" lists every action grouped by category;
-    params={"category": "<name>"} adds per-parameter detail and, for some
-    categories, usage notes.
+    params={"action": "<name>"} shows one action's parameters, and
+    params={"category": "<name>"} a whole category with its usage notes.
 
     Common aliases resolve automatically (e.g. "orphans" →
     "cleanup_orphans", "health" → "eval").
@@ -51,20 +51,26 @@ async def mem_do(
         return "Error: action name cannot be empty. Use action='help' to list all."
 
     if action == "help":
-        category = (params or {}).get("category")
-        target_action = (params or {}).get("action")
+        help_params = params or {}
+        unknown = sorted(str(k) for k in help_params if k not in ("action", "category"))
+        if unknown:
+            return (
+                f"Error: help takes only 'action' or 'category', not {', '.join(unknown)}. "
+                f"{_LIST_ALL}"
+            )
+        category = help_params.get("category")
+        target_action = help_params.get("action")
+        # ``None`` is an omitted selector (clients send null for unset fields).
+        for key, value in (("action", target_action), ("category", category)):
+            if value is not None and not isinstance(value, str):
+                return f"Error: help '{key}' must be a string. {_LIST_ALL}"
         return _help(category, action=target_action)
 
     # Resolve aliases
     resolved = _ALIASES.get(action, action)
     info = ACTIONS.get(resolved)
     if not info:
-        similar = [k for k in ACTIONS if action in k or k in action]
-        # Also check aliases
-        alias_matches = [k for k, v in _ALIASES.items() if action in k]
-        similar = list(dict.fromkeys(similar + [_ALIASES[a] for a in alias_matches]))
-        hint = f" Did you mean: {', '.join(similar[:3])}?" if similar else ""
-        return f"Error: unknown action '{action}'.{hint} Use action='help' to list all."
+        return f"Error: unknown action '{action}'.{_did_you_mean(action)} {_LIST_ALL}"
 
     kwargs = dict(params) if params else {}
     kwargs["ctx"] = ctx
@@ -72,7 +78,7 @@ async def mem_do(
     def _bad_parameter(exc: Exception) -> str:
         return (
             f"Error: invalid parameter for action '{resolved}' — {exc}. "
-            f'Use action=\'help\' with params={{"category": "{info.category}"}} for details.'
+            f'Use action=\'help\' with params={{"action": "{resolved}"}} for its parameters.'
         )
 
     try:
@@ -181,13 +187,24 @@ that can call the server can read it.
 }
 
 
+_LIST_ALL = "Use action='help' to list all."
+
+
+def _did_you_mean(action: str) -> str:
+    """Suggest registered actions whose names overlap the unknown *action*."""
+    similar = [k for k in ACTIONS if action in k or k in action]
+    alias_matches = [k for k in _ALIASES if action in k]
+    similar = list(dict.fromkeys(similar + [_ALIASES[a] for a in alias_matches]))
+    return f" Did you mean: {', '.join(similar[:3])}?" if similar else ""
+
+
 def _help(category: str | None = None, *, action: str | None = None) -> str:
     """Generate action catalog."""
     if action:
         resolved = _ALIASES.get(action, action)
         info = ACTIONS.get(resolved)
         if not info:
-            return f"Unknown action '{action}'. Use action='help' to list all."
+            return f"Unknown action '{action}'.{_did_you_mean(action)} {_LIST_ALL}"
         lines = [
             f"## {resolved} (category: {info.category})\n",
             f"**{resolved}**: {info.description}",
@@ -227,5 +244,8 @@ def _help(category: str | None = None, *, action: str | None = None) -> str:
     lines = [f"# Available Actions ({len(ACTIONS)} total)\n"]
     for cat, names in sorted(by_cat.items()):
         lines.append(f"**{cat}** ({len(names)}): {', '.join(sorted(names))}")
-    lines.append('\nUse params={"category": "<name>"} for details.')
+    lines.append(
+        '\nUse params={"action": "<name>"} for one action\'s parameters, '
+        'or params={"category": "<name>"} for a whole category.'
+    )
     return "\n".join(lines)

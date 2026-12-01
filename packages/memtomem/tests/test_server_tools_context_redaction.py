@@ -255,6 +255,33 @@ class TestWebParityGuard:
         for msg in cases:
             assert error_redact.redact_message(msg) == web_redact(msg), msg
 
+    @pytest.mark.parametrize(
+        ("message", "expected"),
+        [
+            # A synthetic token whose first letter is spelled ``\u0067``,
+            # assembled at runtime (#3570).
+            (
+                "unreadable: /srv/" + "\\u0067" + "hp_" + "b" * 36,
+                "<redacted: secret-shape>",
+            ),
+            # Windows segments that start like escapes stay as written.
+            (
+                r"unreadable: C:\srv\new\temp\build\report.md",
+                r"unreadable: C:\srv\new\temp\build\report.md",
+            ),
+        ],
+        ids=["escaped-credential", "windows-path"],
+    )
+    def test_both_twins_scan_escape_views(self, message: str, expected: str) -> None:
+        # Parity alone would pass if both twins missed the escaped spelling.
+        from memtomem import privacy
+        from memtomem.context import error_redact
+        from memtomem.web.routes._errors import _redact_message as web_redact
+
+        assert not privacy.scan(message)
+        assert error_redact.redact_message(message) == expected
+        assert web_redact(message) == expected
+
     def test_engine_reason_matches_web_single_root(self, tmp_path: Path) -> None:
         from memtomem.context.error_redact import redact_engine_reason
         from memtomem.web.routes.context_gateway import sanitize_diff_reason
