@@ -1822,7 +1822,15 @@ function showToast(message, type = 'success', options = {}) {
   closeBtn.addEventListener('click', dismiss);
   toast.appendChild(closeBtn);
   timer = setTimeout(dismiss, delay);
+  // The stack scrolls once it reaches the viewport's height (#3801). Follow the
+  // newest toast only when the reader is already at the bottom and has no focus
+  // inside the stack: someone who scrolled up to an older toast, or tabbed to
+  // one of its buttons, keeps their place.
+  const atBottom =
+    container.scrollHeight - container.scrollTop - container.clientHeight <= 4;
+  const focusInside = container.contains(document.activeElement);
   container.appendChild(toast);
+  if (atBottom && !focusInside) container.scrollTop = container.scrollHeight;
 }
 
 // ── A3: Confirm Dialog ──
