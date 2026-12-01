@@ -493,7 +493,9 @@ jobs:
           /tmp/first-user-notebook/bin/python examples/onboarding/slateharbor/validate.py --json
       - name: Validate model-free workflow packages
         # Reuse the previous step's [code] venv. Two stores exercise isolation.
-        run: /tmp/first-user-notebook/bin/python examples/workflows/demo.py --validate
+        run: |
+          /tmp/first-user-notebook/bin/python examples/workflows/demo.py --validate
+          /tmp/first-user-notebook/bin/python examples/workflows/review_queue.py
 
   test-js:
     name: js-unit (vitest + jsdom)

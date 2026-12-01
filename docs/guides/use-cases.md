@@ -113,6 +113,9 @@ After an abnormal process termination, operators can inspect
 `mm review list --status writing` and run `mm review recover`; fresh claims are
 left untouched and every recovery is audit-recorded.
 
+The [review queue example](../../examples/workflows/review/README.md) (Korean) runs the
+propose, decide and search steps against a temporary store.
+
 ## Public evaluation corpus
 
 The original regression portfolio uses synthetic data and fixes its contract
