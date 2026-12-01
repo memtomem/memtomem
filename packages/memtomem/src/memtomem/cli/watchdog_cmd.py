@@ -11,7 +11,17 @@ import click
 from memtomem.cli._errors import exit_json_failure, raise_cli_error
 
 
-@click.group()
+WATCHDOG_EPILOG = """\
+Examples:
+
+\b
+  mm watchdog run
+  mm watchdog status
+  mm watchdog history orphan_count --hours 72
+"""
+
+
+@click.group(epilog=WATCHDOG_EPILOG)
 def watchdog() -> None:
     """Health watchdog — check system status and run health checks."""
 
@@ -120,6 +130,9 @@ async def _watchdog_history(check_name: str, hours: float) -> None:
 
     if not trend:
         click.echo(f"No history for '{check_name}' in the last {hours}h.")
+        click.echo(
+            "Record results with: mm watchdog run, then see check names with: mm watchdog status"
+        )
         return
 
     import datetime
