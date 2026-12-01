@@ -65,6 +65,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **A chunk edit or delete no longer waits on a source replaced by a named pipe, or rewrites one
+  the indexer skips (#3805).** The four rewrites (`mem_edit`, `mem_delete`, and `PATCH` / `DELETE
+  /api/chunks/{id}`) read the source with a blocking open while holding its locks, so a named
+  pipe at the path stopped that write and every later one to the source. The read is now
+  non-blocking, and a pipe or a device at the path is refused with `source_not_regular`
+  (409 on the web) and nothing is changed. Appends (`mem_add`, `mem_batch_add`, scratch promotion,
+  `POST /api/add`) refuse it the same way. A source past the 10 MB the indexer reads is refused
+  for a rewrite with `source_too_large`: it used to be rewritten and reported as done while the
+  re-index skipped the file, which left the old chunks searchable after an edit or an MCP delete.
+
 - **`mm init` in a source checkout or project with no `.venv` names the `web` extra its Next
   steps need, and the checkout's sync hint says when `UV_NO_GROUP` drops the `dev` group
   (#3820).** The extras line printed before the missing-`.venv` sync named only the extras

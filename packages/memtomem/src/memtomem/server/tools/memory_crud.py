@@ -44,6 +44,7 @@ from memtomem.source_provenance import (
     STALE_SOURCE_PROVENANCE_DETAIL,
     UNMANAGED_SOURCE_DETAIL,
     StaleSourceProvenanceError,
+    UnsupportedSourceError,
     excluded_after_write_notice,
     relinked_after_write_notice,
 )
@@ -684,11 +685,13 @@ async def _mutate_file_and_reindex(
         # A missing source stays visible under ``retain_missing_dirs`` (#2833);
         # nothing has been read or written yet.
         return None, f"Error: {SOURCE_MISSING_DETAIL}"
-    except OSError:
+    except OSError as exc:
         # A chunk stored read-only whose source cannot be read is refused as
         # it was before it was diagnosed (#3793); a write still raises.
         if mutate is None:
             return None, f"Error: {SOURCE_READ_ONLY_DETAIL}"
+        if isinstance(exc, UnsupportedSourceError):
+            return None, f"Error: {exc}"
         raise
     preflight = await asyncio.to_thread(
         app.index_engine.preflight_mutation, source_file, pre_image.data, source_path=source_path
@@ -2014,8 +2017,8 @@ async def _source_missing_for_delete(
     on that, not on a stat: the file can come back after the acquire, and the
     row-only delete then writes no bytes to it (#2346). Otherwise only confirmed
     absence counts. A stat that fails another way, or finds something other
-    than a regular file, is refused: neither is an archive, and a FIFO there
-    would block the pre-image read.
+    than a regular file, is refused: neither is an archive. The pre-image read
+    refuses what is put there after this stat (#3805).
     """
     if not cross_process_held:
         return True, None

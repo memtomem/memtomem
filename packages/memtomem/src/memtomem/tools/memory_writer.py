@@ -19,7 +19,13 @@ from typing import IO
 from uuid import uuid4
 
 
-from memtomem.source_provenance import StaleSourceProvenanceError, source_span_hash
+from memtomem.source_provenance import (
+    SOURCE_NOT_REGULAR_DETAIL,
+    StaleSourceProvenanceError,
+    UnsupportedSourceError,
+    source_span_hash,
+    source_too_large_detail,
+)
 from memtomem.storage.sqlite_helpers import fold_path_form, resolve_path
 
 
@@ -447,6 +453,11 @@ _HAS_DIR_FD = (
 )
 
 
+def _open_read_only(path: str, _flags: int) -> int:
+    """An ``open`` opener for reading that a FIFO with no writer cannot block."""
+    return os.open(path, os.O_RDONLY | _O_NONBLOCK | _O_BINARY)
+
+
 def _open_existing(
     file_path: Path,
     mode: str,
@@ -577,15 +588,12 @@ def open_written(source: WrittenSource) -> IO[bytes]:
     off the handle and closes it.
     """
 
-    def read_only(path: str, _flags: int) -> int:
-        return os.open(path, os.O_RDONLY | _O_NONBLOCK | _O_BINARY)
-
     return _open_same_file(
         source.source_path,
         source.identity,
         source.source_path,
         mode="rb",
-        opener=read_only,
+        opener=_open_read_only,
         refusal=_REINDEX,
     )
 
@@ -1390,17 +1398,36 @@ def remove_lines(
     return _rewrite_in_place(file_path, expected_identity, edit)
 
 
-def read_pre_image(file_path: Path) -> PreImage:
+def read_pre_image(file_path: Path, *, bounded: bool = True) -> PreImage:
     """Read *file_path*'s bytes and identity for a later rollback.
+
+    The caller holds the source's locks, so the open must not wait and the read
+    must end (#3805). The open is non-blocking and the descriptor must be a
+    regular file. ``bounded`` also refuses a file past the size the indexer
+    stops at: the re-index after a rewrite would skip it, leaving the old
+    chunks beside the new bytes. The size is checked on the descriptor, then
+    again on what was read, since the file can grow in between. Both refusals
+    raise :class:`UnsupportedSourceError`; a symlink is followed, as the
+    restore follows it.
 
     Bytes rather than text on purpose: a rollback restores what was there. Text
     mode would translate newlines on the way back out and would raise
     ``UnicodeDecodeError`` on a file the mutation itself is about to reject —
     outside the caller's ``try``, where it could not be rolled back.
     """
-    with open(file_path, "rb") as f:
+    # Imported here: the engine imports this module.
+    from memtomem.indexing.engine import _MAX_INDEX_FILE_BYTES
+
+    limit = _MAX_INDEX_FILE_BYTES if bounded else None
+    with open(file_path, "rb", opener=_open_read_only) as f:
         info = os.fstat(f.fileno())
-        data = f.read()
+        if not stat.S_ISREG(info.st_mode):
+            raise UnsupportedSourceError(SOURCE_NOT_REGULAR_DETAIL)
+        if limit is not None and info.st_size > limit:
+            raise UnsupportedSourceError(source_too_large_detail(limit))
+        data = f.read() if limit is None else f.read(limit + 1)
+    if limit is not None and len(data) > limit:
+        raise UnsupportedSourceError(source_too_large_detail(limit))
     identity = None if info.st_ino == 0 else (info.st_dev, info.st_ino)
     return PreImage(data=data, identity=identity)
 
@@ -1410,13 +1437,14 @@ def read_for_append(file_path: Path) -> JudgedSource:
 
     The bytes and identity come off one descriptor, as :func:`read_pre_image`
     takes them, or ``b""`` and no identity when there is no file yet: a file
-    that does not exist holds nothing. The resolution follows at once, as
+    that does not exist holds nothing. Anything there but a regular file raises
+    ``UnsupportedSourceError``; the size is not limited. The resolution follows at once, as
     :func:`read_with_source_key` takes it, and is the path the preflight judges
     the bytes under (``source_path``). Call it as one worker-thread call, so
     the caller has no ``await`` between the read and the resolution.
     """
     try:
-        pre: PreImage | None = read_pre_image(file_path)
+        pre: PreImage | None = read_pre_image(file_path, bounded=False)
     except FileNotFoundError:
         pre = None
     try:
