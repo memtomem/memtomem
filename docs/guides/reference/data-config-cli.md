@@ -168,6 +168,83 @@ JSON downloads are **reports**, not restore bundles. CSV quotes all cells,
 preserves newlines, and prefixes formula-shaped text with a single quote; use
 JSON when exact text without that spreadsheet protection is required.
 
+### Live search collections
+
+Use a personal collection to find current material in one connected app. Install
+the `collections` extra in both the CLI and MCP server environments (included
+in `all`). Credentials are shared by the current OS user through macOS
+Keychain, Windows Credential Manager, or Linux Secret Service with an unlocked
+login keyring. This supports one account per provider. `mm uninstall` does not
+remove these credentials; run `mm collection disconnect <name>` first.
+
+```sh
+mm collection connect notion
+mm collection connect slack
+mm collection list --json
+mm collection search notion "deployment checklist"
+mm collection search slack "release approval" --json
+mm collection disconnect slack
+```
+
+**Notion.** Run connect from a terminal with a browser. Authorize your personal
+workspace in the browser and return to the terminal. The CLI performs PKCE
+authorization through a temporary loopback callback, then checks the search
+type with the phrase `memtomem connection check`. Queries use `notion-search`
+and require workspace results. Connections exposing legacy mixed-source search
+return `unsupported_scope`. Expiring credentials refresh in the OS store.
+On a workspace-owned connection with AI search, `notion-search` also searches
+connected sources and reports `ai_search`, unless the call passes an exact filter.
+Every query therefore carries a creation date filter that matches all pages, which
+keeps it on workspace search without changing the ordering. Notion does not define
+which filters count as exact, so results are also checked after Notion answers. The
+connection check refuses a connection that reports `ai_search` before any query of
+yours is sent. If the filter ever fails to hold on a connection that later gains AI
+search, that query reaches those sources before memtomem returns
+`unsupported_scope`; memtomem then
+blocks the connection, so later searches return `unsupported_scope` without
+contacting Notion, and `mm collection list` shows that status until you reconnect.
+The block is best effort: searches already running at the same time, from the CLI
+and MCP for example, can each reach those sources, and if the block cannot be
+saved (an unusable runtime directory or credential store) the next search is sent too.
+[Notion search tools](https://developers.notion.com/guides/mcp/tools-search-reference) ·
+[Notion OAuth](https://developers.notion.com/guides/mcp/build-mcp-client)
+
+**Slack.** Use a workspace-approved internal Slack app or an eligible Marketplace
+app. Enable the user OAuth scope `search:read.public` (the older `search:read`
+scope is not enough), install or reauthorize the app in the workspace, then enter its OAuth user token at the hidden CLI
+prompt. Connect verifies the token and scope. Search uses the Real-time Search
+API for public-channel messages. Access to the API depends on workspace and
+app eligibility. To replace an expired or revoked user token, run connect again.
+[Slack Real-time Search](https://docs.slack.dev/apis/web-api/real-time-search-api/)
+
+**Using MCP.** Configure a local stdio connection to memtomem, either direct or
+through the same user's shared daemon socket; HTTP and SSE transports are refused. Both
+actions return JSON with the same fields as the CLI. Each search returns up
+to ten matches in provider order with a collection name, title or channel,
+excerpt when available, and an original URL.
+
+```python
+mem_do(action="collection_list")
+mem_do(action="collection_search", params={"collection": "slack", "query": "release approval"})
+```
+
+A successful search with zero matches returns `"results": []`. Failed searches
+return `error` and `code`; on the CLI they exit nonzero. `not_connected` and
+`reauth_required` lead to the connect command. `permission_denied` needs a
+provider permission or workspace change. `rate_limited` includes
+`retry_after` in seconds when the provider supplies it. List reports local
+credential presence; search verifies current access. Disconnect removes the
+local credential. Use the provider’s settings to revoke the upstream grant.
+
+Collection calls bypass local search indexing, history, reranking, result
+caching and outgoing webhooks. The MCP client, shell and any intermediate
+proxy control their own histories and traces. Use Slack through a client with
+appropriate data retention and a direct route that does not cache or record
+returned Slack data. For a live verification, search an item you can access,
+open the original link, withdraw test access in the provider and repeat the
+same query. Confirm the item is gone and inspect the actual client and proxy
+retention settings. For local indexed search, use `mm search` or `mem_search`.
+
 ### Importing from Obsidian
 
 ```
@@ -386,7 +463,7 @@ The complete v0.7.15 top-level command catalog is grouped below. Run `mm
 | Configuration and lifecycle | `config`, `embedding-reset`, `warmup`, `version`, `upgrade`, `daemon`, `reset`, `purge`, `gc`, `uninstall`, `doctor` |
 | Organization and automation | `tags`, `agent`, `session`, `activity`, `schedule`, `watchdog` |
 | Retrieval quality | `quality` |
-| Import and synchronization | `ingest`, `context`, `wiki`, `sync-doctor` |
+| Import and synchronization | `collection`, `ingest`, `context`, `wiki`, `sync-doctor` |
 | Interfaces and utilities | `web`, `shell`, `serve` |
 
 For CI, use the exit code of `mm status --json` first. A successful report

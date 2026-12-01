@@ -97,6 +97,7 @@ TABLE: dict[str, dict[str, str]] = {
         "mem_agent_share": "chunk_id target idempotency_key",
         "mem_ask": "question namespace tag_filter as_of scope",
         "mem_batch_add": "entries namespace scope idempotency_key",
+        "mem_collection_search": "collection query",
         "mem_candidate_evidence": "candidate_id",
         "mem_candidate_list": "status",
         # ``source_ref`` may name a file, as text that is stored and never opened.
