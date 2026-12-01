@@ -61,11 +61,11 @@ _HELPERS = """
 """
 
 
-def _boot(page, mm_web_url: str, width: int, height: int) -> None:
+def _boot(page, mm_web_url: str, width: int, height: int, lang: str = "en") -> None:
     page.set_viewport_size({"width": width, "height": height})
     install_default_stubs(page)
     page.clock.install()
-    goto_after_i18n_init(page, mm_web_url, lang="en")
+    goto_after_i18n_init(page, mm_web_url, lang=lang)
     # The installed clock keeps running between these two calls, and
     # ``pause_at`` refuses a time already passed — give it a second of headroom.
     # No toast exists yet, so the jump fires none of their expiry timers. The
@@ -351,8 +351,28 @@ def _assert_one_row(g: dict) -> None:
 def test_action_toast_at_narrow_width_keeps_message_and_buttons(
     page, mm_web_url, width, kind
 ) -> None:
-    _boot(page, mm_web_url, width, 480)
+    # The Korean pair runs under ``lang="ko"`` so its font stack and
+    # ``word-break: keep-all`` apply, as they do for a Korean reader.
+    _boot(page, mm_web_url, width, 480, lang="ko" if kind == "korean" else "en")
     _assert_two_rows(_show_action_toast(page, *_ACTION_TOASTS[kind]))
+
+
+def test_plain_toast_keeps_one_row_at_narrow_width(page, mm_web_url) -> None:
+    # The narrow layout is scoped to toasts with an action; a plain toast keeps
+    # its close button beside the message.
+    _boot(page, mm_web_url, 160, 480)
+    page.evaluate("() => showToast('Saved', 'success')")
+    _wait_settled(page)
+    g = page.evaluate(
+        """() => {
+          const row = window.__toast.rows()[0];
+          const mid = (el) => { const r = el.getBoundingClientRect();
+                                return (r.top + r.bottom) / 2; };
+          return [mid(row.querySelector('.toast-msg')), mid(row.querySelector('.toast-close'))];
+        }"""
+    )
+    assert abs(g[0] - g[1]) <= 1, g
+    assert _visible(page, 0, ".toast-close")
 
 
 def test_unbroken_action_label_wraps_inside_its_button(page, mm_web_url) -> None:
