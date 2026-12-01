@@ -55,6 +55,8 @@ dependencies = [
     "python-dotenv>=1.2,<1.3",
     "sqlite-vec>=0.1.6",
     "httpx>=0.28",
+    # Transport type required by the MCP 2.x client used for Notion search.
+    "httpx2>=2.5,<3",
     # Both are httpx's own dependencies; declared because webhook delivery
     # imports them directly (an httpcore network backend and anyio's
     # resolver, #2728).
@@ -147,7 +149,8 @@ web = [
 ]
 langfuse = ["langfuse>=4.0", "urllib3>=2.7.0"]
 langgraph = ["langgraph>=1.0,<2"]
-all = ["memtomem[onnx,ollama,openai,korean,code,web,langfuse,langgraph]"]
+collections = ["keyring>=25,<27"]
+all = ["memtomem[onnx,ollama,openai,korean,code,web,langfuse,langgraph,collections]"]
 
 [project.scripts]
 memtomem = "memtomem.cli:cli"
