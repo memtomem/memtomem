@@ -48,6 +48,9 @@ async def _found(ctx, token: str, tag: str | None = None) -> bool:
     from memtomem.server.tools.search import mem_search
 
     out = await mem_search(query=token, tag_filter=tag, record=False, ctx=ctx)  # type: ignore[arg-type]
+    # An error reply or an unavailable search leg holds no token either.
+    assert out.startswith(("Found ", "No results found")), out
+    assert "unavailable" not in out, out
     return token in out
 
 
@@ -325,6 +328,29 @@ async def test_every_appender_names_the_open_fence(open_day_file, monkeypatch, c
     else:
         shown = result["warning"]
     assert NOTE.findall(shown) == ["5"], shown
+
+
+@pytest.mark.asyncio
+async def test_mm_add_json_names_the_open_fence(open_day_file, monkeypatch, capsys):
+    import json
+
+    from memtomem.cli.memory import _add
+    from test_excluded_target_writes import _patch_cli_components
+
+    comp, source = open_day_file
+    _patch_cli_components(monkeypatch, comp)
+    capsys.readouterr()
+
+    # Named, so a run crossing UTC midnight still appends to the seeded file.
+    await _add("NEW ENTRY", None, [], source.name, as_json=True)
+
+    out = capsys.readouterr()
+    payload = json.loads(out.out)
+    assert payload["ok"] is True, payload
+    assert NOTE.findall(payload["warning"]) == ["5"], payload
+    assert "NEW ENTRY" in source.read_text(encoding="utf-8")
+    # Log lines share stderr, so only the text warning is ruled out.
+    assert "Warning:" not in out.err, out.err
 
 
 @pytest.mark.asyncio
