@@ -103,7 +103,8 @@ async def authorize() -> dict:
             json={
                 "client_name": "memtomem local collections",
                 "redirect_uris": [redirect],
-                "token_endpoint_auth_method": "none",
+                # A public OAuth client (PKCE, no client secret); "none" is the method name.
+                "token_endpoint_auth_method": "none",  # nosec B105
                 "grant_types": ["authorization_code", "refresh_token"],
                 "response_types": ["code"],
             },
