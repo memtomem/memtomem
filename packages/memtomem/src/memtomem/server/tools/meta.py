@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from memtomem.server import mcp
+import difflib
+
+from memtomem.server import _CORE_TOOLS, mcp
 from memtomem.server.context import CtxType
 from memtomem.server.error_handler import tool_handler
 from memtomem.server.tool_registry import ACTIONS, validate_action_params
@@ -14,11 +16,13 @@ _ALIASES: dict[str, str] = {
     "health_check": "watchdog",
     "suggest": "search_suggest",
     "history": "search_history",
+    "namespace_get": "ns_get",
     "namespace_set": "ns_set",
     "namespace_list": "ns_list",
     "namespace_delete": "ns_delete",
     "namespace_rename": "ns_rename",
     "namespace_assign": "ns_assign",
+    "namespace_update": "ns_update",
     "tag_auto": "auto_tag",
     "orphans": "cleanup_orphans",
 }
@@ -47,10 +51,12 @@ async def mem_do(
         action: The action name (e.g. "session_start", "tag_list", "help")
         params: Optional dict of parameters for the action
     """
+    if len(action) > _MAX_NAME_LEN:
+        return f"Error: unknown action {_too_long(action)} {_LIST_ALL}"
     if not action or not action.strip():
         return "Error: action name cannot be empty. Use action='help' to list all."
 
-    if action == "help":
+    if _normalize(action) == "help":
         help_params = params or {}
         unknown = sorted(str(k) for k in help_params if k not in ("action", "category"))
         if unknown:
@@ -66,11 +72,10 @@ async def mem_do(
                 return f"Error: help '{key}' must be a string. {_LIST_ALL}"
         return _help(category, action=target_action)
 
-    # Resolve aliases
-    resolved = _ALIASES.get(action, action)
-    info = ACTIONS.get(resolved)
-    if not info:
-        return f"Error: unknown action '{action}'.{_did_you_mean(action)} {_LIST_ALL}"
+    resolved = resolve_action(action)
+    if resolved is None:
+        return f"Error: unknown action '{action}'.{_unknown_action_hint(action)} {_LIST_ALL}"
+    info = ACTIONS[resolved]
 
     kwargs = dict(params) if params else {}
     kwargs["ctx"] = ctx
@@ -189,22 +194,89 @@ that can call the server can read it.
 
 _LIST_ALL = "Use action='help' to list all."
 
+#: Longer names are refused before any work on them. Normalising, matching and
+#: echoing all cost time and memory in proportion to the name, and a registered
+#: name is a short identifier (``test_every_registered_name_fits_the_limit``).
+_MAX_NAME_LEN = 64
 
-def _did_you_mean(action: str) -> str:
-    """Suggest registered actions whose names overlap the unknown *action*."""
-    similar = [k for k in ACTIONS if action in k or k in action]
-    alias_matches = [k for k in _ALIASES if action in k]
-    similar = list(dict.fromkeys(similar + [_ALIASES[a] for a in alias_matches]))
-    return f" Did you mean: {', '.join(similar[:3])}?" if similar else ""
+
+def _too_long(action: str) -> str:
+    return f"(name is {len(action)} characters; registered names are at most {_MAX_NAME_LEN})."
+
+
+def _normalize(action: str) -> str:
+    """The spelling-only variants of one name: surrounding space, case, dashes."""
+    return action.strip().lower().replace("-", "_")
+
+
+def resolve_action(action: str) -> str | None:
+    """The registered action *action* names, or ``None``.
+
+    Dispatch and ``help`` both go through here, so a name that runs is exactly a
+    name whose help can be read. Spelling variants of an action or an alias
+    resolve. A ``mem_`` prefix is dropped only when what remains is a registered
+    action, never an alias: ``mem_tag_list`` is the tool ``tag_list`` registers,
+    while ``mem_health`` is no tool at all and must not run ``eval``.
+    """
+    for name in (action, _normalize(action)):
+        if name in ACTIONS:
+            return name
+        if name in _ALIASES:
+            return _ALIASES[name]
+    bare = _normalize(action).removeprefix("mem_")
+    return bare if bare in ACTIONS else None
+
+
+def _unknown_action_hint(action: str) -> str:
+    """What to tell a caller whose *action* resolves to nothing: a core tool and
+    a category of that name are named outright; otherwise near spellings."""
+    name = _normalize(action).removeprefix("mem_")
+    notes = []
+    if f"mem_{name}" in _CORE_TOOLS - {"mem_do"}:
+        notes.append(f" mem_{name} is a core tool: call it directly, not through mem_do.")
+    if any(info.category == name for info in ACTIONS.values()):
+        notes.append(
+            f" '{name}' is a category: use action='help' with "
+            f'params={{"category": "{name}"}} to see its actions.'
+        )
+    if notes:
+        return "".join(notes)
+    suggestions = _similar_actions(name) if name else []
+    return f" Did you mean: {', '.join(suggestions)}?" if suggestions else ""
+
+
+def _similar_actions(name: str, limit: int = 3) -> list[str]:
+    """Registered actions near *name*: a shared prefix first, then containment,
+    then close spellings. An alias counts as the action it names, ranked after
+    the registered names of its tier."""
+    names = {**{a: a for a in ACTIONS}, **_ALIASES}
+
+    def ranked(keys: list[str]) -> list[str]:
+        return sorted(keys, key=lambda k: (k not in ACTIONS, k))
+
+    found: list[str] = []
+
+    def take(keys: list[str]) -> None:
+        for key in keys:
+            if names[key] not in found:
+                found.append(names[key])
+
+    take(ranked([k for k in names if k.startswith(name) or name.startswith(k)]))
+    take(ranked([k for k in names if name in k or k in name]))
+    if len(found) < limit:
+        take(difflib.get_close_matches(name, list(names), n=limit, cutoff=0.75))
+    return found[:limit]
 
 
 def _help(category: str | None = None, *, action: str | None = None) -> str:
     """Generate action catalog."""
     if action:
-        resolved = _ALIASES.get(action, action)
-        info = ACTIONS.get(resolved)
-        if not info:
-            return f"Unknown action '{action}'.{_did_you_mean(action)} {_LIST_ALL}"
+        if len(action) > _MAX_NAME_LEN:
+            return f"Unknown action {_too_long(action)} {_LIST_ALL}"
+        resolved = resolve_action(action)
+        if resolved is None:
+            return f"Unknown action '{action}'.{_unknown_action_hint(action)} {_LIST_ALL}"
+        info = ACTIONS[resolved]
         lines = [
             f"## {resolved} (category: {info.category})\n",
             f"**{resolved}**: {info.description}",
