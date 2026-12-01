@@ -62,7 +62,7 @@ describe('bulk delete — refusal detail (#3794)', () => {
           message: gateB,
         },
       }),
-      // Not JSON, and no status text: the reason is unknown.
+      // Not JSON, and no status text: api() names the status (#3803).
       [id(5)]: () => ({
         ok: false, status: 500, statusText: '',
         json: async () => { throw new SyntaxError('Unexpected token'); },
@@ -76,17 +76,9 @@ describe('bulk delete — refusal detail (#3794)', () => {
       { msg: warning, sev: 'warning' },
       { msg: t('toast.delete_failed', { error: readOnly }), sev: 'error' },
       { msg: t('toast.delete_failed', { error: gateB }), sev: 'error' },
-      {
-        msg: t('toast.delete_failed', {
-          error: t('toast.bulk_delete_reason_unknown', { status: 500 }),
-        }),
-        sev: 'error',
-      },
+      // Literal, not through ``t``: a missing key would echo itself back.
+      { msg: 'Delete failed: Request failed (HTTP 500)', sev: 'error' },
     ]);
-    // The keys resolved: a missing key would echo itself back.
-    expect(t('toast.bulk_delete_reason_unknown', { status: 500 })).toBe(
-      'no reason given (HTTP 500)',
-    );
   });
 
   it('shows at most three reasons and counts the rest', async () => {
