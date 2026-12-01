@@ -683,3 +683,30 @@ def test_missing_slack_scope_is_named(monkeypatch, vault):
     result = mcp_search("slack")
     assert result["code"] == "permission_denied"
     assert "(granted: identify, search:read)" in result["error"] and "<b>" not in result["error"]
+
+
+def test_every_sdk_logger_is_silenced_during_a_notion_search():
+    from mcp.client import session
+
+    # The session module logs as "client", not under its module path.
+    assert logging.getLogger("client") in notion.SDK_LOGGERS
+    assert session.logger in notion.SDK_LOGGERS
+    record = logging.LogRecord("client", logging.WARNING, __file__, 1, QUERY, None, None)
+    token = notion._searching.set(True)
+    try:
+        assert not any(sdk.filter(record) for sdk in notion.SDK_LOGGERS)
+    finally:
+        notion._searching.reset(token)
+    assert all(sdk.filter(record) for sdk in notion.SDK_LOGGERS)
+
+
+def test_token_shaped_values_are_not_echoed_as_scopes(monkeypatch, vault):
+    body = {
+        "ok": False,
+        "error": "missing_scope",
+        "provided": "identify,xoxp-test,xoxe.xoxp-1-a,chat:write",
+    }
+    mock_http(monkeypatch, lambda _: httpx.Response(200, json=body))
+    credentials.replace("slack", {"access_token": "xoxp-test"})
+    error = mcp_search("slack")["error"]
+    assert "(granted: identify, chat:write)" in error and "xox" not in error

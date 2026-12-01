@@ -13,7 +13,9 @@ from memtomem.collections.common import (
 )
 
 
-_SCOPE = re.compile(r"[a-z][a-z0-9:._-]{0,63}")
+# Slack scope names are lowercase words joined by ":" and "." (search:read.public); no
+# hyphen or digit, so a token such as xoxp-... can never pass as one.
+_SCOPE = re.compile(r"[a-z]+(?:[:.][a-z_]+){0,4}")
 
 
 def _missing_scope(granted: object) -> CollectionError:

@@ -217,7 +217,8 @@ API for public-channel messages. Access to the API depends on workspace and
 app eligibility. To replace an expired or revoked user token, run connect again.
 [Slack Real-time Search](https://docs.slack.dev/apis/web-api/real-time-search-api/)
 
-**Using MCP.** Configure a direct local stdio connection to memtomem. Both
+**Using MCP.** Configure a local stdio connection to memtomem, either direct or
+through the same user's shared daemon socket; HTTP and SSE transports are refused. Both
 actions return JSON with the same fields as the CLI. Each search returns up
 to ten matches in provider order with a collection name, title or channel,
 excerpt when available, and an original URL.

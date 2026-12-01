@@ -9,7 +9,12 @@ from contextvars import ContextVar
 
 import httpx2
 from mcp import Client
+from mcp.client import client as _sdk_client
+from mcp.client import session as _sdk_session
+from mcp.client import streamable_http as _sdk_http
 from mcp.client.streamable_http import streamable_http_client
+from mcp.shared import dispatcher as _sdk_dispatcher
+from mcp.shared import jsonrpc_dispatcher as _sdk_jsonrpc
 
 from memtomem.collections.common import CollectionError, Hit, check_status, invalid_response
 from memtomem.collections.notion_auth import RESOURCE
@@ -24,12 +29,14 @@ def _keep_other_sessions(_record: logging.LogRecord) -> bool:
     return not _searching.get()
 
 
-for _logger in (
-    "mcp.client.streamable_http",
-    "mcp.client.session",
-    "mcp.shared.jsonrpc_dispatcher",
-):
-    logging.getLogger(_logger).addFilter(_keep_other_sessions)
+# Attach to the SDK modules' own logger objects: their names do not follow the module
+# path (mcp.client.session logs as "client"), so a list of names drifts silently.
+SDK_LOGGERS = tuple(
+    module.logger
+    for module in (_sdk_http, _sdk_session, _sdk_client, _sdk_jsonrpc, _sdk_dispatcher)
+)
+for _logger in SDK_LOGGERS:
+    _logger.addFilter(_keep_other_sessions)
 
 
 _SCOPE_MESSAGE = (
