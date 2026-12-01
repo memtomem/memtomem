@@ -6,7 +6,8 @@ import pytest
 from pydantic import ValidationError
 
 from memtomem.server.tool_registry import ACTIONS
-from memtomem.server.tools.meta import _ALIASES, _help, mem_do
+from memtomem.server.tools import meta
+from memtomem.server.tools.meta import _ALIASES, _help, _normalize, mem_do, resolve_action
 from memtomem.server.tools.status_config import mem_version
 
 
@@ -96,17 +97,6 @@ class TestMemDoRouting:
         result = _help()
         assert len(result) > 100
 
-    def test_unknown_action_message(self):
-        """Verify the error message format for unknown actions."""
-        # This tests the logic without needing async/ctx
-        info = ACTIONS.get("totally_nonexistent")
-        assert info is None
-
-    def test_similar_action_lookup(self):
-        """Verify fuzzy matching would find similar actions."""
-        similar = [k for k in ACTIONS if "tag" in k]
-        assert len(similar) >= 2  # tag_list, tag_rename, tag_delete, auto_tag
-
     @pytest.mark.parametrize("bad", ["false", "true", "yes", 0, 1, None])
     async def test_all_registered_booleans_are_literal_only_via_mem_do(self, bad):
         result = await mem_do("reset", params={"confirm": bad})
@@ -131,12 +121,11 @@ class TestAliasInvariants:
     def test_no_alias_shadows_a_registered_action(self):
         """An alias key MUST NOT equal a real action name.
 
-        ``mem_do`` resolves aliases FIRST (``resolved = _ALIASES.get(action,
-        action)``) before the registry lookup, so an alias whose key matches a
-        registered action silently HIJACKS that action. A "version" alias for
-        ``context_version`` did exactly this to ``mem_version`` (the
-        memtomem-stm protocol-negotiation action) and was caught in review.
-        This fails loudly if any future alias re-introduces the collision.
+        ``resolve_action`` checks registered actions before aliases, so such an
+        alias would be dead, and before that order it HIJACKED the action: a
+        "version" alias for ``context_version`` once made ``mem_version`` (the
+        memtomem-stm protocol-negotiation action) unreachable. Keeping the two
+        key sets disjoint means neither order can matter.
         """
         collisions = sorted(set(_ALIASES) & set(ACTIONS))
         assert not collisions, f"alias keys shadow real actions: {collisions}"
@@ -445,7 +434,7 @@ class TestActionHelpIsAdvertised:
     async def test_help_for_an_unknown_action_suggests_similar_ones(self):
         result = await mem_do("help", params={"action": "dedup"})
         assert result == (
-            "Unknown action 'dedup'. Did you mean: dedup_scan, dedup_merge, dedup_remove? "
+            "Unknown action 'dedup'. Did you mean: dedup_merge, dedup_remove, dedup_scan? "
             "Use action='help' to list all."
         )
 
@@ -460,3 +449,122 @@ class TestActionHelpIsAdvertised:
     async def test_help_refuses_a_non_string_selector(self, key):
         result = await mem_do("help", params={key: ["dedup_scan"]})
         assert result == f"Error: help '{key}' must be a string. Use action='help' to list all."
+
+
+class TestActionResolution:
+    """Dispatch and ``help`` share ``resolve_action``: a name that runs is a name
+    whose help can be read, and an unknown name says why it is unknown."""
+
+    @pytest.mark.parametrize(
+        ("given", "resolved"),
+        [
+            ("tag_list", "tag_list"),
+            ("TAG_LIST", "tag_list"),
+            ("tag-list", "tag_list"),
+            (" tag_list ", "tag_list"),
+            ("mem_tag_list", "tag_list"),
+            ("Health", "eval"),
+            ("namespace_get", "ns_get"),
+            ("namespace_update", "ns_update"),
+        ],
+    )
+    def test_spellings_of_one_name_resolve(self, given, resolved):
+        assert resolve_action(given) == resolved
+
+    @pytest.mark.parametrize("given", ["mem_health", "mem_namespace_get", "mem_orphans"])
+    def test_a_mem_prefix_never_reaches_an_alias(self, given):
+        """``mem_<x>`` is the tool an action registers; an alias has none."""
+        assert resolve_action(given) is None
+
+    @pytest.mark.parametrize("given", ["TAG-LIST", "mem_tag_list"])
+    async def test_dispatch_and_help_agree(self, given, monkeypatch):
+        import dataclasses
+
+        async def _stub(ctx=None):
+            return "tag_list ran"
+
+        monkeypatch.setitem(ACTIONS, "tag_list", dataclasses.replace(ACTIONS["tag_list"], fn=_stub))
+        assert await mem_do(given) == "tag_list ran"
+        help_text = await mem_do("help", params={"action": given})
+        assert help_text.splitlines()[0] == "## tag_list (category: tags)"
+
+    async def test_help_spelled_differently_is_still_help(self):
+        assert await mem_do(" HELP ") == _help()
+
+    @pytest.mark.parametrize(
+        ("given", "hint"),
+        [
+            (
+                "recall",
+                " mem_recall is a core tool: call it directly, not through mem_do.",
+            ),
+            (
+                "tags",
+                " 'tags' is a category: use action='help' with "
+                'params={"category": "tags"} to see its actions.',
+            ),
+            (
+                "search",
+                " mem_search is a core tool: call it directly, not through mem_do."
+                " 'search' is a category: use action='help' with "
+                'params={"category": "search"} to see its actions.',
+            ),
+            ("tag", " Did you mean: tag_delete, tag_list, tag_merge?"),
+            ("dedup", " Did you mean: dedup_merge, dedup_remove, dedup_scan?"),
+            ("watcdog", " Did you mean: watchdog?"),
+            ("forget", ""),
+        ],
+    )
+    async def test_unknown_action_says_why(self, given, hint):
+        assert await mem_do(given) == (
+            f"Error: unknown action '{given}'.{hint} Use action='help' to list all."
+        )
+        assert await mem_do("help", params={"action": given}) == (
+            f"Unknown action '{given}'.{hint} Use action='help' to list all."
+        )
+
+    async def test_mem_do_is_not_told_to_call_itself(self):
+        assert "core tool" not in await mem_do("mem_do")
+
+    def test_every_registered_name_is_already_in_resolved_form(self):
+        """Resolution normalises the caller's spelling and may drop ``mem_``, so
+        a registered action or alias key must be its own normal form: otherwise
+        two keys could become one route, or a key could be unreachable. ``help``
+        is answered before resolution, so a key by that name would never run."""
+        names = list(ACTIONS) + list(_ALIASES)
+        assert [n for n in names if _normalize(n) != n] == []
+        assert [n for n in names if n.startswith("mem_")] == []
+        assert "help" not in names
+        assert len(set(names)) == len(names)
+
+    async def test_a_bare_prefix_suggests_nothing(self):
+        assert await mem_do(" MEM- ") == (
+            "Error: unknown action ' MEM- '. Use action='help' to list all."
+        )
+
+    async def test_an_oversized_name_is_refused_before_any_work(self, monkeypatch):
+        """Normalising, matching and echoing a name all scale with its length;
+        a 10 MB name took ~5 s and ~375 MB before this limit."""
+
+        def _fail(*args, **kwargs):
+            raise AssertionError("an oversized name reached resolution")
+
+        monkeypatch.setattr(meta, "resolve_action", _fail)
+        monkeypatch.setattr(meta, "_unknown_action_hint", _fail)
+        name = "Q-" * 5_000_000
+        refusal = "(name is 10000000 characters; registered names are at most 64)."
+        assert await mem_do(name) == (
+            f"Error: unknown action {refusal} Use action='help' to list all."
+        )
+        assert await mem_do("help", params={"action": name}) == (
+            f"Unknown action {refusal} Use action='help' to list all."
+        )
+
+    async def test_a_name_at_the_limit_is_still_resolved(self):
+        name = "x" * meta._MAX_NAME_LEN
+        assert await mem_do(name) == (
+            f"Error: unknown action '{name}'. Use action='help' to list all."
+        )
+
+    def test_every_registered_name_fits_the_limit(self):
+        assert max(len(n) for n in (*ACTIONS, *_ALIASES)) <= meta._MAX_NAME_LEN
