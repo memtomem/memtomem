@@ -557,23 +557,36 @@ class _FakeIndexStats:
 
 
 class _FakeSearchStats:
-    def __init__(self, score_scale: str, reranker_model: str | None):
+    def __init__(
+        self,
+        score_scale: str,
+        reranker_model: str | None,
+        *,
+        bm25_error: str | None = None,
+        dense_error: str | None = None,
+    ):
         self.score_scale = score_scale
         self.reranker_model = reranker_model
         self.cache_hit = False
+        self.bm25_error = bm25_error
+        self.dense_error = dense_error
 
 
 def _fake_track_runtime(
     monkeypatch: pytest.MonkeyPatch,
     *,
-    search_stats: _FakeSearchStats,
+    search_stats: _FakeSearchStats | list[_FakeSearchStats],
     on_index=None,
     create_error: Exception | None = None,
 ) -> dict:
-    """Swap ``create_components`` for a stub that indexes and searches nothing real."""
+    """Swap ``create_components`` for a stub that indexes and searches nothing real.
+
+    A list of stats is handed out one per search, in order.
+    """
     import memtomem.runtime as runtime
 
     seen: dict = {"closed": 0}
+    queued = list(search_stats) if isinstance(search_stats, list) else None
 
     class _Storage:
         fts_tokenizer_effective = "unset"
@@ -586,7 +599,7 @@ def _fake_track_runtime(
 
     class _SearchPipeline:
         async def search(self, text: str, **kwargs):
-            return [], search_stats
+            return [], (queued.pop(0) if queued is not None else search_stats)
 
     class _Components:
         storage = _Storage()
@@ -689,6 +702,310 @@ def test_v2_track_cleans_up_when_components_fail(_benchmark_track, monkeypatch: 
         _run_fake_track(_benchmark_track, "kiwipiepy", None)
     assert seen["closed"] == 0
     assert not seen["config"].storage.sqlite_path.parent.exists()
+
+
+@pytest.mark.parametrize("leg", ["bm25", "dense"])
+def test_v2_track_refuses_a_search_that_lost_a_leg(
+    _benchmark_track, monkeypatch: pytest.MonkeyPatch, leg: str
+):
+    """The pipeline logs a failed leg and goes on with the other one (#3811)."""
+    healthy = _FakeSearchStats("rrf", None)
+    broken = _FakeSearchStats("rrf", None, **{f"{leg}_error": "boom"})
+    seen = _fake_track_runtime(monkeypatch, search_stats=[healthy, broken, healthy])
+    with pytest.raises(RuntimeError, match=f"korean: 1/3 searches lost the {leg} leg"):
+        _run_fake_track(_benchmark_track, "unicode61", None)
+    assert seen["closed"] == 1
+    assert not seen["config"].storage.sqlite_path.parent.exists()
+
+
+def test_v2_none_track_builds_no_vectors_and_still_retrieves(
+    _benchmark_track, monkeypatch: pytest.MonkeyPatch
+):
+    """The ``minimal`` preset's stack: no embedder, no vector table, BM25 answers."""
+    import sqlite3
+
+    import memtomem.runtime as runtime
+
+    real_create = runtime.create_components
+    real_close = runtime.close_components
+    db_paths: list[Path] = []
+    vector_tables: list[list[str]] = []
+
+    async def create_components(config, **kwargs):
+        db_paths.append(config.storage.sqlite_path)
+        return await real_create(config, **kwargs)
+
+    async def close_components(components):
+        db = sqlite3.connect(db_paths[-1])
+        try:
+            vector_tables.append(
+                [
+                    row[0]
+                    for row in db.execute(
+                        "SELECT name FROM sqlite_master WHERE name LIKE 'chunks_vec%'"
+                    )
+                ]
+            )
+        finally:
+            db.close()
+        await real_close(components)
+
+    monkeypatch.setattr(runtime, "create_components", create_components)
+    monkeypatch.setattr(runtime, "close_components", close_components)
+    portfolio = _load("query_holdout_v2_none", "tools/retrieval-eval/query_holdout_v2.py")
+    queries = tuple(query for query in portfolio.QUERIES if query.lang == "ko")[:3]
+    report = asyncio.run(
+        _benchmark_track._evaluate_track(
+            track="korean",
+            languages=("ko",),
+            queries=queries,
+            all_chunks=_benchmark_track.collect_tagged_chunks(),
+            weights=(1.0, 1.0),
+            embedding_provider="none",
+            # A stray model and dimension: a dimension above 0 would make the
+            # store create its vector table, so the config must drop both.
+            embedding_model="intfloat/multilingual-e5-small",
+            embedding_dimension=384,
+            tokenizer="unicode61",
+            reranker_model=None,
+            reranker_pool=20,
+            top_k=10,
+            rrf_k=60,
+            candidate_k=50,
+        )
+    )
+    assert vector_tables == [[]]
+    assert report["embedding"] == {"provider": "none", "model": "", "dimension": 0}
+    assert report["index"]["chunks"] == 96
+    assert report["zero_hit_count"] < 3
+    assert any(row["recall@10"] > 0 for row in report["per_query"])
+
+
+def _recording_tracks(benchmark, monkeypatch: pytest.MonkeyPatch) -> list[dict]:
+    calls: list[dict] = []
+
+    async def repeat_track(runs: int, **kwargs):
+        calls.append(kwargs)
+        return {}
+
+    monkeypatch.setattr(benchmark, "_repeat_track", repeat_track)
+    return calls
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"weights": (0.0, 1.0), "embedding_provider": "none"}, "BM25 weight"),
+        ({"embedding_models": {"english": ("m", 384)}}, "track"),
+        (
+            {
+                "embedding_models": {
+                    "english": ("m", 384),
+                    "korean": ("m", 384),
+                    "cross_language": ("m", 384),
+                    "japanese": ("m", 384),
+                }
+            },
+            "track",
+        ),
+        ({"embedding_provider": "openai"}, "provider"),
+        ({"weights": (float("inf"), 0.0)}, "weight"),
+        ({"weights": (1.0, -1.0)}, "weight"),
+        ({"weights": (float("nan"), 1.0)}, "weight"),
+        ({"weights": (0.0, 0.0)}, "weight"),
+        ({"weights": (True, 0.0)}, "weight"),
+    ],
+)
+def test_v2_benchmark_refuses_inputs_it_would_mislabel(
+    _benchmark_track, monkeypatch: pytest.MonkeyPatch, kwargs: dict, message: str
+):
+    calls = _recording_tracks(_benchmark_track, monkeypatch)
+    params = dict(kwargs)  # the parametrize dict is shared across reruns
+    weights = params.pop("weights", (1.0, 1.0))
+    with pytest.raises(ValueError, match=message):
+        asyncio.run(_benchmark_track.benchmark(weights, **params))
+    assert calls == []
+
+
+@pytest.mark.parametrize("weights", ["nan,1", "inf,0", "1,-1", "0,0", "1", "a,1"])
+def test_v2_benchmark_cli_refuses_weights_with_a_usage_error(
+    _benchmark_track, monkeypatch: pytest.MonkeyPatch, capsys, weights: str
+):
+    calls = _recording_tracks(_benchmark_track, monkeypatch)
+    monkeypatch.setattr(sys, "argv", ["benchmark_v2.py", "--weights", weights])
+    with pytest.raises(SystemExit) as exited:
+        _benchmark_track.main()
+    assert exited.value.code == 2
+    assert "--weights requires two finite" in capsys.readouterr().err
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "models",
+    [
+        None,
+        {
+            "english": ("intfloat/multilingual-e5-small", 384),
+            "korean": ("", 0),
+            "cross_language": ["", 0],
+        },
+    ],
+)
+def test_v2_benchmark_none_gives_every_track_no_model(
+    _benchmark_track, monkeypatch: pytest.MonkeyPatch, models
+):
+    calls = _recording_tracks(_benchmark_track, monkeypatch)
+    asyncio.run(_benchmark_track.benchmark(embedding_provider="none", embedding_models=models))
+    assert [
+        (call["track"], call["embedding_provider"], call["embedding_model"]) for call in calls
+    ] == [("english", "none", ""), ("korean", "none", ""), ("cross_language", "none", "")]
+    assert {call["embedding_dimension"] for call in calls} == {0}
+
+
+def test_v2_benchmark_empty_model_map_keeps_the_onnx_defaults(
+    _benchmark_track, monkeypatch: pytest.MonkeyPatch
+):
+    calls = _recording_tracks(_benchmark_track, monkeypatch)
+    asyncio.run(_benchmark_track.benchmark(embedding_models={}))
+    assert [call["embedding_model"] for call in calls] == [
+        "BAAI/bge-small-en-v1.5",
+        "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+        "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+    ]
+    assert {call["embedding_provider"] for call in calls} == {"onnx"}
+
+
+# The selection `compare_models_v2.py` ran with no `--profiles` before #3811.
+_PRE_3811_DEFAULT_PROFILES = (
+    "language_specific",
+    "language_specific_reranked",
+    "bge_m3",
+    "bge_m3_reranked",
+    "e5_kiwipiepy",
+    "e5_kiwipiepy_jina",
+    "e5_kiwipiepy_jina_int8",
+    "e5_kiwipiepy_gte",
+)
+
+
+def test_model_comparison_preset_profiles_are_opt_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    comparison = _load("compare_models_v2_opt_in", "tools/retrieval-eval/compare_models_v2.py")
+    assert comparison.DEFAULT_PROFILES == _PRE_3811_DEFAULT_PROFILES
+    assert {"minimal", "e5_unicode61"} <= set(comparison.PROFILES)
+
+    calls: list[str] = []
+
+    def run_child(name: str, *, runs: int, reranker_pool: int) -> dict:
+        calls.append(name)
+        return _child_report(name, reranker_pool)
+
+    comparison.compare(run_child=run_child)
+    assert tuple(calls) == _PRE_3811_DEFAULT_PROFILES
+
+    selected: list[tuple[str, ...]] = []
+
+    def record(**kwargs):
+        selected.append(kwargs["profiles"])
+        return {"queries": 0, "runs": 0}
+
+    monkeypatch.setattr(comparison, "compare", record)
+    monkeypatch.setattr(sys, "argv", ["compare_models_v2.py", "--output", str(tmp_path / "o")])
+    assert comparison.main() == 0
+    assert selected == [_PRE_3811_DEFAULT_PROFILES]
+
+
+def test_model_comparison_preset_profiles_match_minimal_and_english():
+    from memtomem.cli.init_presets import PRESETS
+    from memtomem.embedding.aliases import resolve_embedder_id
+
+    comparison = _load("compare_models_v2_presets", "tools/retrieval-eval/compare_models_v2.py")
+    minimal = comparison.PROFILES["minimal"]
+    preset = PRESETS["minimal"]
+    assert (minimal.embedding_provider, minimal.tokenizer, minimal.reranker) == (
+        preset.provider,
+        preset.tokenizer,
+        None,
+    )
+    assert set(minimal.embedding_models.values()) == {(preset.model, preset.dimension)}
+    assert set(minimal.embedding_models) == {"english", "korean", "cross_language"}
+
+    english = comparison.PROFILES["e5_unicode61"]
+    preset = PRESETS["english"]
+    assert (english.embedding_provider, english.tokenizer, english.reranker) == (
+        preset.provider,
+        preset.tokenizer,
+        None,
+    )
+    assert {
+        (resolve_embedder_id(model), dimension)
+        for model, dimension in english.embedding_models.values()
+    } == {(resolve_embedder_id(preset.model), preset.dimension)}
+    assert set(english.embedding_models) == {"english", "korean", "cross_language"}
+    assert comparison.DELTAS["e5_unicode61_vs_minimal"] == ("e5_unicode61", "minimal")
+    assert comparison.DELTAS["kiwipiepy_on_e5"] == ("e5_kiwipiepy", "e5_unicode61")
+
+
+def _recording_benchmark(comparison, monkeypatch: pytest.MonkeyPatch) -> dict:
+    """Make ``run_profile`` call a benchmark that records its arguments."""
+    received: dict = {}
+
+    class _Benchmark:
+        @staticmethod
+        async def benchmark(**kwargs):
+            received.update(kwargs)
+            return {
+                "runs": 1,
+                "portfolio": {"queries": 120},
+                "corpus": {},
+                "environment": {"memtomem": "0.0.0"},
+                "search": {"reranker_pool": None},
+                "tracks": {},
+            }
+
+    monkeypatch.setattr(comparison, "_load_benchmark", lambda: _Benchmark)
+    # It imports POSIX-only `resource`; the required Windows job runs these tests.
+    monkeypatch.setattr(comparison, "_peak_rss_bytes", lambda: 0)
+    return received
+
+
+def test_model_comparison_english_preset_child_forwards_e5_and_unicode61(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    comparison = _load("compare_models_v2_e5_child", "tools/retrieval-eval/compare_models_v2.py")
+    received = _recording_benchmark(comparison, monkeypatch)
+    comparison.run_profile("e5_unicode61", runs=1, reranker_pool=20)
+    assert received["embedding_provider"] == "onnx"
+    assert received["tokenizer"] == "unicode61"
+    assert received["reranker_model"] is None
+    assert received["embedding_models"] == {
+        "english": ("intfloat/multilingual-e5-small", 384),
+        "korean": ("intfloat/multilingual-e5-small", 384),
+        "cross_language": ("intfloat/multilingual-e5-small", 384),
+    }
+
+
+def test_model_comparison_bm25_child_runs_without_fastembed(monkeypatch: pytest.MonkeyPatch):
+    """fastembed is the ``[onnx]`` extra; a ``minimal`` child must not need it."""
+    import importlib.metadata
+
+    comparison = _load(
+        "compare_models_v2_no_fastembed", "tools/retrieval-eval/compare_models_v2.py"
+    )
+    received = _recording_benchmark(comparison, monkeypatch)
+    real_version = importlib.metadata.version
+
+    def version(name: str) -> str:
+        if name == "fastembed":
+            raise importlib.metadata.PackageNotFoundError(name)
+        return real_version(name)
+
+    monkeypatch.setattr(importlib.metadata, "version", version)
+    report = comparison.run_profile("minimal", runs=1, reranker_pool=20)
+    assert report["environment"]["fastembed"] is None
+    assert received["embedding_provider"] == "none"
+    assert received["tokenizer"] == "unicode61"
 
 
 def test_model_comparison_summary_keeps_spreads_settings_and_coverage():

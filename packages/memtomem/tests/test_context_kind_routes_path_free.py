@@ -35,6 +35,8 @@ from fastapi.testclient import TestClient
 
 from memtomem.web.routes import context_agents, context_commands, context_skills
 
+from .helpers import set_home
+
 
 def _client_for(router: APIRouter, project_root: Path) -> TestClient:
     """Minimal app exposing one context router with ``project_root`` pinned.
@@ -318,14 +320,11 @@ def test_get_settings_sync_user_scope_target_path_collapses_home(tmp_path: Path)
     assert data["canonical_path"] == str(Path(".memtomem/settings.json")), data
 
 
-def test_settings_sync_duplicate_tier_path_is_sanitized(
+def test_settings_sync_duplicate_tier_path_is_the_tiers_fixed_location(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """``duplicate_tier_warnings[*].path`` collapses the user-tier $HOME path.
-
-    The Codex round on this fix (#1550) caught that ``_serialize_duplicate_tiers``
-    still emitted ``str(dup.path)`` raw while the sibling ``results[*].target``
-    was being sanitized — same payload, same disclosure class.
+    """``duplicate_tier_warnings[*].path`` names the user-tier file by its fixed
+    location, with POSIX separators on every platform (#1550, #3681).
     """
     from memtomem.context.settings_doctor import DuplicateTier, HookSignature
     from memtomem.web.routes import settings_sync as ss
@@ -344,8 +343,84 @@ def test_settings_sync_duplicate_tier_path_is_sanitized(
     body = res.json()
     _assert_path_free(body, tmp_path)
     dup = body["duplicate_tier_warnings"][0]
-    assert dup["path"] == os.path.join("~", ".claude", "settings.json"), dup
+    assert dup["path"] == "~/.claude/settings.json", dup
     assert dup["tier"] == "user", dup  # banner keys survive for the JS renderer
+
+
+def _strings(value: object) -> list[str]:
+    """Every decoded string in a JSON value (the raw body escapes a Windows
+    path's backslashes)."""
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        return [s for k, v in value.items() for s in (*_strings(k), *_strings(v))]
+    if isinstance(value, list):
+        return [s for v in value for s in _strings(v)]
+    return []
+
+
+@pytest.mark.parametrize(
+    ("home_rel", "frozen_rel"),
+    [
+        pytest.param("home-elsewhere", "frozen-home", id="unrelated-homes"),
+        pytest.param("O'Brien", "frozen-home", id="quote-in-home"),
+        pytest.param("alice", "al", id="frozen-home-is-a-prefix"),
+        pytest.param("project'private", "frozen-home", id="project-root-is-a-prefix"),
+        pytest.param("project/alice", "project/alice", id="home-under-the-project-root"),
+    ],
+)
+@pytest.mark.parametrize("method", ["get", "post"])
+@pytest.mark.parametrize("active", ["user", "project_shared", "project_local"])
+def test_duplicate_tier_rows_name_the_tier_and_no_host_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    active: str,
+    method: str,
+    home_rel: str,
+    frozen_rel: str,
+) -> None:
+    """Real files and the real detector: each non-active tier holding the
+    canonical hook is one row, whose ``path`` is the tier's fixed location
+    (#3681). Redacting the host path by text kept parts of it, such as
+    ``~ice/…`` when the frozen home is a string prefix of the live one."""
+    from memtomem.context import error_redact
+    from memtomem.context.settings import CANONICAL_SETTINGS_FILE
+    from memtomem.web.routes import settings_sync as ss
+
+    root = tmp_path / "project"
+    home = tmp_path / home_rel
+    home.mkdir(parents=True)
+    set_home(monkeypatch, home)
+    monkeypatch.setattr(error_redact, "_HOME", str(tmp_path / frozen_rel))
+    hook = {"type": "command", "command": "mm session end"}
+    settings = json.dumps({"hooks": {"Stop": [{"matcher": "", "hooks": [hook]}]}})
+    for path in (
+        root / CANONICAL_SETTINGS_FILE,
+        home / ".claude" / "settings.json",
+        root / ".claude" / "settings.json",
+        root / ".claude" / "settings.local.json",
+    ):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(settings, encoding="utf-8")
+
+    url = f"/settings-sync?target_scope={active}"
+    if method == "get":
+        res = _client_for(ss.router, root).get(url)
+    else:
+        monkeypatch.setattr(ss, "generate_all_settings", lambda *a, **k: {})
+        res = _settings_client(root).post(url)
+
+    assert res.status_code == 200, res.text
+    rows = res.json()["duplicate_tier_warnings"]
+    expected = {
+        "user": "~/.claude/settings.json",
+        "project_shared": ".claude/settings.json",
+        "project_local": ".claude/settings.local.json",
+    }
+    del expected[active]
+    assert sorted((r["tier"], r["path"]) for r in rows) == sorted(expected.items()), rows
+    home_name = Path(home_rel).name
+    assert not [s for s in _strings(rows) if str(tmp_path) in s or home_name in s], rows
 
 
 def test_promote_privacy_block_422_hint_is_path_free(tmp_path: Path) -> None:
