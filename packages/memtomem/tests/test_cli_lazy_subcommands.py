@@ -24,6 +24,7 @@ EXPECTED_COMMANDS = {
     "activity",
     "add",
     "agent",
+    "collection",
     "config",
     "context",
     "daemon",
