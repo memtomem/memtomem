@@ -697,8 +697,10 @@ def _uv_workspace_root_is_the_directory(
     ``UV_PROJECT_ENVIRONMENT`` from the developer's shell would move the
     environment those profiles name, and ``UV_NO_PROJECT`` / ``UV_ISOLATED``
     make the real function answer unknown; tests that exercise them set them.
+    ``UV_NO_GROUP`` naming ``dev`` adds a clause to a source checkout's sync
+    hint (#3820), which many tests pin without it.
     """
-    for name in ("UV_PROJECT_ENVIRONMENT", "UV_NO_PROJECT", "UV_ISOLATED"):
+    for name in ("UV_PROJECT_ENVIRONMENT", "UV_NO_PROJECT", "UV_ISOLATED", "UV_NO_GROUP"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(
         "memtomem.cli.init_cmd._uv_workspace_root",
