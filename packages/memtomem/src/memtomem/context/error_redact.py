@@ -42,6 +42,7 @@ import re
 from pathlib import Path
 
 from memtomem.privacy import scan as _privacy_scan
+from memtomem.privacy import scan_with_escape_views as _privacy_scan_views
 
 # Frozen at import time (cross-platform #1506 discipline): a process that
 # rewrites ``$HOME`` after startup keeps the original collapse anchor, matching
@@ -122,10 +123,13 @@ def redact_message(message: str) -> str:
     truncation alone is not enough at this trust boundary. We reuse the LTM
     secret-class scanner; any hit replaces the *whole* message with a fixed
     marker (span-splicing was rejected because assignment-anchored patterns
-    like ``api_key=…`` would leave the secret value behind).
+    like ``api_key=…`` would leave the secret value behind). The scan reads the
+    message and up to two copies with JSON-style escapes resolved
+    (:func:`~memtomem.privacy.escape_views`); a pattern that matches in any of
+    them is a hit (#3570).
     """
     redacted = message.replace(_HOME, "~") if _HOME else message
-    if _privacy_scan(redacted):
+    if _privacy_scan_views(redacted):
         return _SECRET_REDACTED_MARKER
     if len(redacted) > _ERROR_MESSAGE_LIMIT:
         redacted = redacted[:_ERROR_MESSAGE_LIMIT]

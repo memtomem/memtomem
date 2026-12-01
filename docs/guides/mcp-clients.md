@@ -369,16 +369,16 @@ Call mem_status to check the memtomem connection status
 
 ## 8. OpenCode
 
-This page pins `opencode-memtomem@0.3.45`, the npm plugin built for this core
+This page pins `opencode-memtomem@0.3.46`, the npm plugin built for this core
 version (bundling core `0.7.15`). It becomes installable only after the release
 workflow that its versioned `opencode-v*` tag starts has published it, and that happens
 after the version bump merges, so a page read from `main` in between can name a
 version npm does not serve yet. Before copying the configuration below, run
-`npm view opencode-memtomem@0.3.45 version`: it prints the requested version
+`npm view opencode-memtomem@0.3.46 version`: it prints the requested version
 once npm serves it and fails while it does not; add the pin only once it
 prints. An earlier published release follows its own release's docs, not this
 page. Add the pinned plugin through OpenCode's plugin form —
-`{"plugin": ["opencode-memtomem@0.3.45"]}` in `opencode.json`. The plugin
+`{"plugin": ["opencode-memtomem@0.3.46"]}` in `opencode.json`. The plugin
 supplies an exact-pinned MCP server, nine commands, three read-only skills,
 and conservative permissions. Upgrade any pin still on `0.1.3` or older:
 those bundle pre-`0.3.14` cores, whose `mcp` dependency has no `<2` upper

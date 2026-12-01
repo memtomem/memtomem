@@ -179,7 +179,7 @@ In **core** tool mode (default), most features are accessed through `mem_do(acti
 - **Maintenance** uses descriptive names: `dedup_scan`, `decay_expire`, `cleanup_orphans`
 - **Analytics** uses short names: `eval`, `activity`, `timeline`, `reflect`
 
-Use `mem_do(action="help")` to see all available actions, or `mem_do(action="help", params={"category": "sessions"})` for per-category details with parameter descriptions. Common aliases are supported (e.g. `health_report` → `eval`, `namespace_set` → `ns_set`).
+Use `mem_do(action="help")` to see all available actions, `mem_do(action="help", params={"action": "dedup_scan"})` for one action's parameters, or `mem_do(action="help", params={"category": "sessions"})` for a whole category with its usage notes. Common aliases are supported (e.g. `health_report` → `eval`, `namespace_set` → `ns_set`).
 
 `mem_do(action="version")` returns the server version, a capability map, and a secret-free `runtime_profile` (`schema_version: 1`) describing the configured retrieval runtime and locally detectable dependency availability. Collection reads configuration without initializing models or storage or running searches; it is not evidence that each retriever has returned results successfully.
 

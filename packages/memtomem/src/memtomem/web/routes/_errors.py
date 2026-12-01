@@ -37,7 +37,7 @@ from typing import Any
 
 from fastapi import HTTPException
 
-from memtomem.privacy import scan as _privacy_scan
+from memtomem.privacy import scan_with_escape_views as _privacy_scan
 
 try:
     import tomllib
@@ -201,6 +201,10 @@ def _scan_secrets(message: str) -> str:
     for text the caller composed itself and needs whole — a path-free
     ``safe_message`` whose last clause would otherwise be cut, or a log line.
     Whole-message replace for the same reason given there.
+
+    The scan reads the message and up to two copies with JSON-style escapes
+    resolved (:func:`~memtomem.privacy.escape_views`); a pattern that matches
+    in any of them replaces the message (#3570).
     """
     if _privacy_scan(message):
         return _SECRET_REDACTED_MARKER

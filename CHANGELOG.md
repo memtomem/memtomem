@@ -5,7 +5,36 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Added
+
+- **The retrieval benchmark measures the stacks the `minimal` and `english` presets configure
+  (#3811).** `tools/retrieval-eval/compare_models_v2.py` gains two profiles that run only when
+  named in `--profiles`: `minimal` (no embedding provider, BM25 over `unicode61`) and
+  `e5_unicode61` (ONNX `multilingual-e5-small` over `unicode61`); the default selection is
+  unchanged. One run gives Korean nDCG@10 0.4025 for `minimal` and 0.520 for `e5_unicode61`.
+  A track is now refused when any search lost its BM25 or dense leg, which the search pipeline
+  logs and works around, so a hybrid profile was scored as BM25-only. The benchmark also
+  checks its RRF weights against the product's rule before any track runs: the pipeline
+  replaces a pair it cannot honor with `(1, 1)` while the report recorded the pair as given.
+
 ### Changed
+
+- **`setup project` initializes the repository's `project_local` tier through `mm mem init`
+  (#3788).** The plugins do not put `mm` on PATH, and the workflows named `mm mem init` only
+  after stopping on a missing tier, so an agent asked to "set up project memory" created
+  `.memtomem/memories.local/` and edited `~/.memtomem/config.json` by hand, skipping the
+  `.gitignore` guard that `mm mem init` writes. `/memtomem:setup project`
+  (Codex and Kimi `memtomem-setup project`, OpenCode `/memtomem-setup project`) now says what
+  the command changes, asks, and after a yes runs
+  `uvx --python 3.12 --from 'memtomem[onnx]==<version>' mm mem init --scope project_local`
+  from the working directory, only when that directory holds `.git` (the same rule
+  `mm mem init` uses to pick its root); elsewhere, without a yes, or when the command cannot
+  run, it stops and gives the command. It never creates the tier, edits `.gitignore` or the config
+  itself. It then checks `mem_status` for the tier row and the project root, and points at
+  the client's own MCP list for duplicate registrations, which `mem_status` cannot see. A
+  directory named `project` is indexed as `./project`. Hermes, OpenClaw, Antigravity CLI and
+  Cursor keep their setup unchanged. Plugin versions: Claude `0.5.52`, Codex `0.3.50`,
+  OpenCode `0.3.46`, Kimi `0.2.38`.
 
 - **`harvest` also searches Codex CLI's memory, and its report names the host memories it
   searched (#2999).** Step 3 searched only Claude Code's memory for this repository, and
@@ -34,6 +63,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **The detail view and the related-chunks preview no longer show a note's YAML frontmatter as
+  a heading while they wait for `GET /api/chunks/{id}/frontmatter` (#3706).** Both rendered the
+  content as Markdown first and boxed the frontmatter only once the server answered, so until
+  then the opening `---` showed as a rule, the `key: value` lines as a heading, and markup inside
+  the block (an image, for example) was a live element that could send a request. While the
+  answer is pending, the candidate block is now shown as text in the frontmatter box. A negative
+  or failed answer renders the content as Markdown, as before; an answer for an earlier
+  selection, or for a preview since replaced, changes nothing.
+
 - **The Sources preview and the chunk editor refuse a named pipe instead of waiting on it
   (#3800).** `GET /api/sources/content` and `GET /api/chunks/{id}/source` read an indexed
   source's file after their checks passed it, and a named pipe at that path passed them: the
@@ -43,6 +81,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   whole. A pipe, device or directory at an indexed path, a refused read, and a source removed
   during the checks all answer `404 Source file not found on disk.`, as a missing file does
   (a failed read was a `500`). The preview's `size` is the number of bytes served.
+
+- **A Web UI detail save no longer reports failure when its edit history cannot be stored
+  (#3774).** The save keeps the chunk's previous text in this browser's local storage after
+  the edit is written. When that storage was full, or held a value that was not a list of
+  entries, the error landed in the save's failure path: a committed edit showed "save failed",
+  and the steps after it (refreshing stats and the source browser, closing the panel) were
+  skipped. The save now finishes either way. A history write that fails shows a separate
+  warning that History could not keep the previous version; a malformed stored value is
+  replaced on the next successful write, keeping its well-formed entries. An entry whose time
+  cannot be read is listed with an unknown time instead of breaking the History panel. New
+  entries also record the source path reported when they were saved. This adds no way to
+  reach history kept under a chunk id that an edit retired from the chunk the edit became;
+  that remains open on #3774.
 
 - **A search result's snippet starts at the note's body, not at its YAML frontmatter (#3092).**
   The Search tab, the similar-chunks card and the related-chunks list cut the snippet from the
@@ -98,6 +149,17 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   it). Then reindex, find the entry again, and retry. The refusal is the same for MCP
   `mem_edit` and `mem_delete`, the Web UI's edit and delete, and the editor's source view, also
   when the character sits before the entry.
+
+- **The same repair is named once the file has been reindexed with the character in it
+  (#3793).** That reindex, by hand or by the file watcher, stores every chunk of the file
+  read-only, and MCP `mem_edit` and `mem_delete`, the Web UI's delete and the chunk edit API
+  (`PATCH /api/chunks/{id}`) then answered only the generic read-only refusal. They now check the
+  file, through the same gates and read an edit takes, and name the character, its line and the
+  repair when it is there; the generic refusal stays when it is not, and when the file cannot be
+  read. Such a chunk now meets those gates before it is answered: a file that has since gained
+  content that may not be indexed is refused and held, as for any edit, and a `project_shared`
+  chunk is asked for confirmation first. Editing in the Web UI is unchanged: its editor opens the
+  source view first, which still shows the generic refusal for such a chunk.
 
 - Double-quote the `uvx --from` requirements in the Context Portal, server CLI help, and AnyIO
   guide so the commands can be copied into Windows Command Prompt (#3497).

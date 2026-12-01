@@ -172,16 +172,13 @@ describe('related-chunks preview frontmatter (#3093)', () => {
     expect(window.pwned).toBe(undefined);
   });
 
-  it('leaves the preview alone when the certified content holds no block', async () => {
-    const late = gated(ok({ leading: true }));
-    const { window, fmGets } = await boot({ fm: { [A]: late.next } });
+  it('renders content that holds no block as Markdown, and asks nothing', async () => {
+    const { window, fmGets } = await boot({ fm: { [A]: true } });
     await preview(window, result(A, '---\ntags: [alpha]'));
-    const before = body(window).firstElementChild;
-    late.release();
-    await settle(window);
 
-    expect(fmGets).toEqual([A]);
-    expect(body(window).firstElementChild).toBe(before);
+    expect(fmGets).toEqual([]);
+    expect(box(window)).toBe(null);
+    expect(body(window).querySelector('hr')).not.toBe(null);
   });
 
   it('never writes an answer for a replaced preview into the one shown', async () => {
@@ -207,5 +204,82 @@ describe('related-chunks preview frontmatter (#3093)', () => {
 
     expect(fmGets).toEqual([A]);
     expect(panel(window).hidden).toBe(true);
+  });
+});
+
+// #3706: the preview shows the candidate block as text until the answer
+// arrives, as the detail view does, and renders Markdown only on a negative or
+// failed answer for the preview and selection that asked.
+describe('related-chunks preview while the frontmatter answer is pending (#3706)', () => {
+  const PROBED = '---\ncover: ![x](/probe.png)\nStatus: draft\n---\n<b onclick="window.pwned=1">Body.</b>';
+  const PROBED_BLOCK = '---\ncover: ![x](/probe.png)\nStatus: draft\n---';
+  const failed = { ok: false, status: 500, statusText: 'x', json: async () => ({ detail: 'x' }) };
+
+  function inert(window) {
+    expect(box(window)?.textContent).toBe(PROBED_BLOCK);
+    expect(body(window).querySelector('hr')).toBe(null);
+    expect(headingTexts(window)).toEqual([]);
+    expect(body(window).querySelector('img')).toBe(null);
+  }
+
+  async function held(answer) {
+    const late = gated(answer);
+    const booted = await boot({ fm: { [A]: late.next } });
+    await preview(booted.window, result(A, PROBED));
+    return { ...booted, release: late.release };
+  }
+
+  it('shows the candidate as text, with no rule, heading or image', async () => {
+    const { window, fmGets } = await held(ok({ leading: true }));
+
+    expect(fmGets).toEqual([A]);
+    inert(window);
+  });
+
+  for (const [name, answer] of [['negative', ok({ leading: false })], ['failed', failed]]) {
+    it(`renders it as Markdown on a ${name} answer`, async () => {
+      const { window, release } = await held(answer);
+      release();
+      await settle(window);
+
+      expect(box(window)).toBe(null);
+      expect(body(window).querySelector('hr')).not.toBe(null);
+      expect(body(window).querySelector('img')?.getAttribute('src')).toBe('/probe.png');
+      // The fallback is sanitized too: the element stays, its handler does not.
+      expect(body(window).querySelector('b')?.textContent).toBe('Body.');
+      expect(body(window).querySelector('b').getAttribute('onclick')).toBe(null);
+    });
+  }
+
+  it('keeps the box on a positive answer', async () => {
+    const { window, release } = await held(ok({ leading: true }));
+    release();
+    await settle(window);
+
+    inert(window);
+  });
+
+  it('a negative answer for a replaced preview leaves its detached node as it was', async () => {
+    const { window, release } = await held(ok({ leading: false }));
+    const node = body(window);
+    const before = node.innerHTML;
+    await preview(window, result(B, 'Other note.', { start: 4 }));
+    release();
+    await settle(window);
+
+    expect(node.isConnected).toBe(false);
+    expect(node.innerHTML).toBe(before);
+  });
+
+  it('a failure arriving after the detail selection changed leaves the old preview inert', async () => {
+    const { window, release } = await held(failed);
+    const node = body(window);
+    window.showDetail(result(B, 'Other note.', { start: 4 }));
+    release();
+    await settle(window);
+
+    expect(node.querySelector('pre.md-frontmatter')?.textContent).toBe(PROBED_BLOCK);
+    expect(node.querySelector('hr')).toBe(null);
+    expect(node.querySelector('img')).toBe(null);
   });
 });

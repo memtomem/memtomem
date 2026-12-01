@@ -51,7 +51,7 @@ skills, and MCP server are reloaded.
 | `memtomem-status` | Configuration and index health | May be selected implicitly |
 | `memtomem-remember` | Persist a user-requested memory | Explicit only |
 | `memtomem-index` | Index a selected path | Explicit only |
-| `memtomem-setup` | Status → explicit path → index → search | Explicit only |
+| `memtomem-setup` | Status → explicit path → index → search; with `project`, runs `mm mem init --scope project_local` after asking | Explicit only |
 | `memtomem-handoff` | Save or resume a compact project-local handoff | Explicit only |
 | `memtomem-brief` | Assemble a read-only project memory briefing | Explicit only |
 | `memtomem-harvest` | Review recent commits and session context to save project-local lessons | Explicit only |

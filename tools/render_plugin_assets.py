@@ -561,6 +561,7 @@ def expected_files() -> dict[Path, str]:
         if "user" in scopes:
             user = dict(workflow)
             user["description"] = workflow.get("user_scope_description", workflow["description"])
+            user["input_kind"] = workflow.get("user_scope_input_kind", workflow["input_kind"])
             user_body = _workflow_body(workflow["id"], "user")
             user_skill = _portable_skill(user, user_body)
             files[HERMES_ROOT / "skills" / workflow["codex_name"] / "SKILL.md"] = user_skill
