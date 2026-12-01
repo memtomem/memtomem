@@ -257,8 +257,8 @@ def _list_has_memtomem(deps: object) -> bool:
 
 
 def _workspace_requests_extras(root: Path, extras: list[str]) -> bool | None:
-    """Whether ``uv sync --dev`` at *root* certainly installs memtomem with every
-    one of *extras*; ``None`` when ``root/pyproject.toml`` cannot be read.
+    """Whether the memtomem requirements *root* lists for ``uv sync --dev`` request
+    every one of *extras*; ``None`` when ``root/pyproject.toml`` cannot be read.
 
     Reads the three lists :func:`_is_memtomem_workspace` accepts — ``[project]
     dependencies``, the ``dev`` group and ``[tool.uv] dev-dependencies`` — and
@@ -267,7 +267,11 @@ def _workspace_requests_extras(root: Path, extras: list[str]) -> bool | None:
     environment marker, a group the ``dev`` group includes and a default group
     are left out, because whether the sync selects them depends on the platform
     and on uv's settings. ``False`` therefore means "not shown", which the
-    recovery words as a condition, not as a missing extra (#3526)."""
+    recovery words as a condition, not as a missing extra (#3526).
+
+    ``True`` is about the manifest, not the sync: the ``dev`` group's entries are
+    installed only when the sync selects that group, which ``UV_NO_GROUP`` naming
+    it prevents (see :func:`_uv_no_group_names_dev`)."""
     data = _load_pyproject(root / "pyproject.toml")
     if data is None:
         return None
@@ -294,6 +298,15 @@ def _workspace_requests_extras(root: Path, extras: list[str]) -> bool | None:
     if "all" in requested:
         return True
     return all(_canonical_pkg_name(extra) in requested for extra in extras)
+
+
+def _uv_no_group_names_dev() -> bool:
+    """True iff ``UV_NO_GROUP`` in this environment names the ``dev`` group: the
+    value is split on whitespace and each name compared through
+    :func:`_canonical_pkg_name`. ``UV_NO_GROUP`` naming ``dev`` keeps
+    ``uv sync --dev`` from installing that group (#3820)."""
+    names = os.environ.get("UV_NO_GROUP", "").split()
+    return any(_canonical_pkg_name(name) == "dev" for name in names)
 
 
 def _workspace_extras_condition(root: Path) -> str:
@@ -2044,7 +2057,8 @@ def _workspace_needs_sync(state: dict) -> bool:
     """True iff source/project install detected and uv names an environment
     that has no interpreter yet — a fresh clone / fresh worktree. The summary
     shows a ``.venv not found`` sync line in this case (after the extras the
-    config needs, for a project) instead of a missing-extras warning that would
+    config and Next steps need, for a project, and for a source checkout whose
+    root does not show them requested) instead of a missing-extras warning that would
     have probed the wrong interpreter. False when uv could not name the
     environment: nothing says it is absent."""
     profile = state["_profile"]
@@ -2108,7 +2122,8 @@ def _extra_install_hint(extras: list[str], state: dict | None = None) -> str:
       requirement without those extras, and that sync installs only what it
       requests; unless :func:`_workspace_requests_extras` finds them requested,
       the hint first asks for a requirement the sync installs to request them
-      (#3526).
+      (#3526). ``UV_NO_GROUP`` naming ``dev`` keeps ``--dev`` from selecting the
+      group, so the hint then asks for it removed (#3820).
     - project install → add the extras to the memtomem requirement in the
       project's ``pyproject.toml``, then the project's usual sync from its root
       (see ``_PROJECT_SYNC``). ``uv add`` would write a second entry when
@@ -2141,6 +2156,8 @@ def _extra_install_hint(extras: list[str], state: dict | None = None) -> str:
         shown = scrub_text(str(root))
         if target == "workspace":
             sync = f"run uv sync --dev in {shown}"
+            if _uv_no_group_names_dev():
+                sync += ' with "dev" removed from UV_NO_GROUP'
             if extras and _workspace_requests_extras(root, extras) is False:
                 names = ", ".join(f'"{name}"' for name in extras)
                 return (
@@ -2649,14 +2666,15 @@ def _extras_needed(state: dict) -> list[str]:
 # missing client never blocks a valid config (see ``_extras_needed``).
 # Update this set alongside new provider/tokenizer entries in
 # ``_extras_needed`` if they gain a runtime fallback that silently
-# flips the user-visible config. The summary of a project with no ``.venv``
-# reads it too, for the extras the config requires.
+# flips the user-visible config. The summary of a checkout or project with no
+# ``.venv`` does not filter by it: the sync it prints must also bring ``web``,
+# which Next steps' ``mm web`` needs (#3820).
 _REQUIRED_EXTRAS_FOR_NON_INTERACTIVE: frozenset[str] = frozenset({"onnx", "korean"})
 
 
-def _required_extras_of_written_config(state: dict, config_path: Path) -> list[str]:
-    """The extras of :data:`_REQUIRED_EXTRAS_FOR_NON_INTERACTIVE` that the config
-    just written needs, by :func:`_extras_needed`'s rules applied to the config
+def _extras_of_written_config(state: dict, config_path: Path) -> list[str]:
+    """The extras the config just written and the printed Next steps need
+    (``web``, for ``mm web``), by :func:`_extras_needed`'s rules applied to the config
     the runtime will load, not the wizard state: a rerun's merge keeps a reranker
     the wizard did not set (#3511). The canonical builder applies
     the loader's coercion, defaults and section rollback; only its read of the
@@ -2688,7 +2706,7 @@ def _required_extras_of_written_config(state: dict, config_path: Path) -> list[s
             "rerank_model": fastembed_rerank,
             "tokenizer": config.search.tokenizer,
         }
-    return [x for x in _extras_needed(effective) if x in _REQUIRED_EXTRAS_FOR_NON_INTERACTIVE]
+    return _extras_needed(effective)
 
 
 def _emit_cwd_runtime_mismatch_banner(state: dict) -> None:
@@ -3182,7 +3200,8 @@ def _write_config_and_summary(
     # Source/project install + workspace .venv absent (fresh worktree) →
     # the missing-extras probe has no authoritative interpreter to query;
     # show a ``.venv not found`` sync line instead, which a project precedes
-    # with the extras its config needs (#3511). Otherwise probe the
+    # with the extras its config and Next steps need (#3511, #3820), and a
+    # checkout too when its root does not show them requested (#3526). Otherwise probe the
     # workspace venv (if present) or in-process and emit the regular
     # warning. Issue #360 Phase 1.
     #
@@ -3211,12 +3230,13 @@ def _write_config_and_summary(
             # memtomem's own root requests `memtomem[all]`; a root that does not show
             # the extras requested gets them named before the sync (#3526).
             root = profile.cwd_install_dir
-            needed = _required_extras_of_written_config(state, config_path)
+            needed = _extras_of_written_config(state, config_path)
             if needed and root is not None and _workspace_requests_extras(root, needed) is False:
                 names = ", ".join(f'"{name}"' for name in needed)
                 click.secho(
-                    f"  This config needs memtomem extras: {names}. Before syncing, make sure "
-                    f'{_workspace_extras_condition(root)} requests them ("all" covers them).',
+                    f"  This config and the commands below need memtomem extras: {names}. "
+                    f"Before syncing, make sure {_workspace_extras_condition(root)} requests "
+                    'them ("all" covers them).',
                     fg="yellow",
                 )
         else:
@@ -3224,15 +3244,16 @@ def _write_config_and_summary(
             sync_line = f"Project .venv not found — {_PROJECT_SYNC} in {shown} first."
             # A sync installs only what the requirement names (#3511). Nothing is
             # probed here and the requirement may already be `memtomem[all]`, so
-            # the edit is conditional.
-            needed = _required_extras_of_written_config(state, config_path)
+            # the edit is conditional. `web` is always named: Next steps run
+            # `mm web` (#3820).
+            needed = _extras_of_written_config(state, config_path)
             if needed:
                 names = ", ".join(f'"{name}"' for name in needed)
                 pyproject = scrub_text(str(profile.cwd_install_dir / "pyproject.toml"))
                 click.secho(
-                    f"  This config needs memtomem extras: {names}. Before syncing, add to the "
-                    f"memtomem requirement in {pyproject} any it does not already include "
-                    '("all" covers them).',
+                    f"  This config and the commands below need memtomem extras: {names}. "
+                    f"Before syncing, add to the memtomem requirement in {pyproject} any it "
+                    'does not already include ("all" covers them).',
                     fg="yellow",
                 )
         click.secho(f"  {sync_line}", fg="yellow")

@@ -65,6 +65,18 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **`mm init` in a source checkout or project with no `.venv` names the `web` extra its Next
+  steps need, and the checkout's sync hint says when `UV_NO_GROUP` drops the `dev` group
+  (#3820).** The extras line printed before the missing-`.venv` sync named only the extras
+  `--non-interactive` requires (`onnx`, `korean`), but Next steps always print `mm web`, so a
+  plain `memtomem` requirement synced as printed still failed there with the missing-`[web]`
+  error. The line now reads `This config and the commands below need memtomem extras: …` and
+  lists every extra the config and `mm web` need. A project always gets it; a source checkout
+  gets it when its root does not show those extras requested, so memtomem's own root
+  (`memtomem[all]`) stays silent. When `UV_NO_GROUP` names `dev`, `uv sync --dev` does not
+  install that group, and the hint now reads `run uv sync --dev in <root> with "dev" removed
+  from UV_NO_GROUP`. `--non-interactive` still refuses only a missing `onnx` or `korean`.
+
 - **`mem_add` and `mem_batch_add` write an explicit `file=` only where it is spelled
   (#3631).** The path was resolved and accepted whenever the result was under a configured
   memory directory, so a link on it — project A's tier entry, a directory below A's regular
