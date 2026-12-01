@@ -210,7 +210,8 @@ async def get_chunk_source(
     if index_engine.is_read_only_source(meta.source_file):
         raise HTTPException(status_code=409, detail=SOURCE_READ_ONLY_DETAIL)
     # Answered without reading the file: the repair is named as a condition
-    # (#3807). The ``PATCH`` and ``DELETE`` this editor fronts diagnose it.
+    # (#3807). A ``PATCH`` or ``DELETE`` that reaches the diagnosis reads the
+    # file and names the separator found.
     if meta.source_read_only:
         raise HTTPException(status_code=409, detail=stored_read_only_source_refusal())
     # This route serves the editor, and the edit of such a source is refused.
