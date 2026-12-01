@@ -1028,6 +1028,30 @@ def non_lf_line_break_refusal(separators: list[str], line: int) -> str:
 _NON_LF_LINE_BREAKS = tuple(map(chr, (0x0D, 0x0B, 0x0C, 0x1C, 0x1D, 0x1E, 0x85, 0x2028, 0x2029)))
 
 
+def stored_read_only_source_refusal() -> str:
+    """What the editor's ``GET /api/chunks/{id}/source`` answers a chunk stored read-only (#3807).
+
+    The store does not record why a chunk is read-only, and the route reads
+    nothing to find out: a read bound to the stored key, with no side effects,
+    is what diagnosing there would take. So it adds the line-break repair as a
+    condition to the generic text, naming every character that can cause it.
+    A ``PATCH`` or ``DELETE`` of the same chunk that reaches the diagnosis
+    reads the file and names the ones it holds. CR is left out: the indexer
+    reads with universal newlines, which turn it into LF.
+    """
+    from memtomem.source_provenance import SOURCE_READ_ONLY_DETAIL
+
+    names = ", ".join(f"U+{ord(char):04X}" for char in _NON_LF_LINE_BREAKS if char != "\r")
+    return (
+        f"{SOURCE_READ_ONLY_DETAIL} If the file holds any of {names}, characters the index "
+        "does not count as line breaks, that is enough to make every entry of it read-only: "
+        "replace each one with an ordinary line break where it ends a line, or with the "
+        "format's escape for that same character where it is part of a value (in a JSON "
+        "string, U+2028 becomes \\u2028 and U+0085 becomes \\u0085). Then reindex the file, "
+        "find the entry again and retry."
+    )
+
+
 def require_lf_line_breaks(text: str) -> None:
     """Raise :class:`NonLfLineBreakError` when ``splitlines()`` rows are not LF rows.
 
