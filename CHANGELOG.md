@@ -63,6 +63,18 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **`mm init` in a source checkout or project with no `.venv` names the `web` extra its Next
+  steps need, and the checkout's sync hint says when `UV_NO_GROUP` drops the `dev` group
+  (#3820).** The extras line printed before the missing-`.venv` sync named only the extras
+  `--non-interactive` requires (`onnx`, `korean`), but Next steps always print `mm web`, so a
+  plain `memtomem` requirement synced as printed still failed there with the missing-`[web]`
+  error. The line now reads `This config and the commands below need memtomem extras: …` and
+  lists every extra the config and `mm web` need. A project always gets it; a source checkout
+  gets it when its root does not show those extras requested, so memtomem's own root
+  (`memtomem[all]`) stays silent. When `UV_NO_GROUP` names `dev`, `uv sync --dev` does not
+  install that group, and the hint now reads `run uv sync --dev in <root> with "dev" removed
+  from UV_NO_GROUP`. `--non-interactive` still refuses only a missing `onnx` or `korean`.
+
 - **The detail view and the related-chunks preview no longer show a note's YAML frontmatter as
   a heading while they wait for `GET /api/chunks/{id}/frontmatter` (#3706).** Both rendered the
   content as Markdown first and boxed the frontmatter only once the server answered, so until
