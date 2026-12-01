@@ -158,8 +158,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   repair when it is there; the generic refusal stays when it is not, and when the file cannot be
   read. Such a chunk now meets those gates before it is answered: a file that has since gained
   content that may not be indexed is refused and held, as for any edit, and a `project_shared`
-  chunk is asked for confirmation first. Editing in the Web UI is unchanged: its editor opens the
-  source view first, which still shows the generic refusal for such a chunk.
+  chunk is asked for confirmation first. The Web UI's editor, which opens the source view first,
+  is now told the repair there too (#3807), as a condition without reading the file: the generic
+  refusal followed by every such character, the repair, and that each escape is the character's
+  own. A chunk under a root configured read-only still gets the generic refusal alone.
 
 - Double-quote the `uvx --from` requirements in the Context Portal, server CLI help, and AnyIO
   guide so the commands can be copied into Windows Command Prompt (#3497).
