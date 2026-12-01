@@ -22,8 +22,12 @@ takes every module with an acquiring function, whether or not it still names a
 gate: when modules were chosen by the gate's name, deleting every use of that
 name dropped the module from the scan.
 
-The check is that such a call exists and where it stands, not that its result is
-honoured.
+A gate has to be on an earlier line than the acquire it protects. A call written
+in the body of a ``def`` or ``lambda`` nested in the function is not counted for
+that function: defining it does not run that body.
+
+The check is that such a call exists and where it stands, not that it runs or
+that its result is honoured.
 """
 
 from __future__ import annotations
@@ -96,10 +100,33 @@ _EXEMPT = {
 }
 
 
-def _calls(node: ast.AST, *, names: set[str] | None = None, attr: str | None = None) -> list[int]:
-    """Line numbers of matching calls anywhere under ``node``."""
+def _walk_run_here(root: ast.AST):
+    """``ast.walk`` without the bodies of the ``def`` / ``lambda`` nested under ``root``.
+
+    Defining the function or creating the lambda leaves that body unevaluated. The
+    rest of the tree is kept, decorators and argument defaults included, so this is
+    not a claim that every node left in it runs. "Nested" is relative to ``root``:
+    a loop that sits in a nested ``def`` keeps its own calls when it is the root.
+    """
+    todo = [root]
+    while todo:
+        node = todo.pop()
+        yield node
+        skipped: list[ast.AST] = []
+        if node is not root:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                skipped = list(node.body)
+            elif isinstance(node, ast.Lambda):
+                skipped = [node.body]
+        todo.extend(child for child in ast.iter_child_nodes(node) if child not in skipped)
+
+
+def _calls(
+    node: ast.AST, *, names: set[str] | None = None, attr: str | None = None, walk=ast.walk
+) -> list[int]:
+    """Line numbers of matching calls among the nodes ``walk`` yields for ``node``."""
     out: list[int] = []
-    for n in ast.walk(node):
+    for n in walk(node):
         if not isinstance(n, ast.Call):
             continue
         f = n.func
@@ -112,19 +139,22 @@ def _calls(node: ast.AST, *, names: set[str] | None = None, attr: str | None = N
     return sorted(out)
 
 
-def _bare_calls(node: ast.AST, names: set[str]) -> list[int]:
+def _bare_calls(node: ast.AST, names: set[str], *, walk=ast.walk) -> list[int]:
     """Line numbers of ``name(...)`` calls, not ``obj.name(...)``."""
     return sorted(
         n.lineno
-        for n in ast.walk(node)
+        for n in walk(node)
         if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in names
     )
 
 
-def _gate_calls(node: ast.AST, rel: str) -> list[int]:
-    """Line numbers of the read-only gates under ``node`` in module ``rel``."""
+def _gate_calls(node: ast.AST, rel: str, *, walk=_walk_run_here) -> list[int]:
+    """Line numbers of the read-only gates under ``node`` in module ``rel``.
+
+    Nested ``def`` / ``lambda`` bodies are left out unless ``walk`` says otherwise.
+    """
     helpers = _SHARED_GATE_HELPERS | _LOCAL_GATE_HELPERS.get(rel, set())
-    return sorted(_calls(node, attr=_GATE_ATTR) + _bare_calls(node, helpers))
+    return sorted(_calls(node, attr=_GATE_ATTR, walk=walk) + _bare_calls(node, helpers, walk=walk))
 
 
 def _functions(tree: ast.AST):
@@ -156,7 +186,15 @@ def _offending_source(
         if not acquires:
             continue
         if not gates:
-            if (rel, fn.name) in must_gate:
+            # Reported for any acquiring function: one whose only gate sits in a
+            # closure below the lock must not become "nothing to check".
+            if _gate_calls(fn, rel, walk=ast.walk):
+                out.append(
+                    f"{rel}:{fn.name} acquires an L2 lock and its read-only gate is written "
+                    "only in a nested def or lambda. Defining it does not run that body, so the "
+                    "call is not counted; gate in the function itself, before the lock."
+                )
+            elif (rel, fn.name) in must_gate:
                 out.append(
                     f"{rel}:{fn.name} acquires an L2 lock on a memory-write path but has "
                     "no read-only gate at all. Deleting the gate is the failure this "
@@ -164,12 +202,13 @@ def _offending_source(
                 )
             continue
 
-        # Clause 1 — the first gate must come before the first acquire.
-        if min(gates) > min(acquires):
+        # Clause 1 — the first gate must be on an earlier line than the first
+        # acquire. One line holding both does not say which runs first.
+        if min(gates) >= min(acquires):
             out.append(
-                f"{rel}:{fn.name}: the read-only gate (line {min(gates)}) comes after the "
-                f"lock acquire (line {min(acquires)}); the sidecar is created before the "
-                "refusal."
+                f"{rel}:{fn.name}: the read-only gate (line {min(gates)}) is not on an earlier "
+                f"line than the lock acquire (line {min(acquires)}); the refusal has to be "
+                "written before the lock."
             )
             continue
 
@@ -371,8 +410,81 @@ async def f(app, target):
         pass
 """
 
+_NESTED_DEF_GATE = """
+async def f(app, target):
+    def check():
+        return refuse_replace_target(target, app.index_engine)
+    async with async_file_lock(target):
+        if check():
+            return
+"""
+
+_NESTED_ASYNC_DEF_GATE = """
+async def f(app, target):
+    async def check():
+        return refuse_replace_target(target, app.index_engine)
+    async with async_file_lock(target):
+        if await check():
+            return
+"""
+
+_LAMBDA_GATE = """
+async def f(app, target):
+    check = lambda: app.index_engine.is_read_only_source(target)
+    async with async_file_lock(target):
+        if check():
+            return
+"""
+
+_NESTED_GATE_BELOW_THE_LOCK = """
+async def f(app, target):
+    async with async_file_lock(target):
+        def check():
+            return app.index_engine.is_read_only_source(target)
+        if check():
+            return
+"""
+
+_NESTED_GATE_IN_A_LOOP = """
+async def f(app, target):
+    if refuse_replace_target(target, app.index_engine):
+        return
+    for _ in range(3):
+        def check():
+            return refuse_replace_target(target, app.index_engine)
+        async with async_file_lock(target):
+            target = other()
+"""
+
+_GATE_IN_A_NESTED_DEFAULT = """
+async def f(app, target):
+    def check(refusal=refuse_replace_target(target, app.index_engine)):
+        return refusal
+    async with async_file_lock(target):
+        if check():
+            return
+"""
+
+_GATE_IN_A_NESTED_DECORATOR = """
+async def f(app, target):
+    @register(refuse_replace_target(target, app.index_engine))
+    def check():
+        return None
+    async with async_file_lock(target):
+        pass
+"""
+
+# Python enters the lock before it evaluates the second context manager.
+_GATE_ON_THE_ACQUIRE_LINE = """
+async def f(app, target):
+    async with async_file_lock(target), nullcontext(refuse_replace_target(target, app.index_engine)) as refusal:
+        if refusal:
+            return
+"""
+
 _NO_GATE = "no read-only gate at all"
-_LATE = "comes after the lock acquire"
+_NESTED_ONLY = "only in a nested def or lambda"
+_LATE = "is not on an earlier line than the lock acquire"
 _NOT_IN_LOOP = "no read-only gate before it *in that loop*"
 
 _PROBE = "_synthetic_guard_probe.py"
@@ -397,6 +509,15 @@ _HERMES = "server/tools/hermes_mirror.py"
         pytest.param(_LOCAL_HELPER, _PROBE, _NO_GATE, id="private helper of another module"),
         pytest.param(_QUALIFIED_SHARED_HELPER, _PROBE, _NO_GATE, id="qualified shared name"),
         pytest.param(_QUALIFIED_LOCAL_HELPER, _HERMES, _NO_GATE, id="qualified private name"),
+        pytest.param(_NESTED_DEF_GATE, _PROBE, _NESTED_ONLY, id="gate in a nested def"),
+        pytest.param(_NESTED_ASYNC_DEF_GATE, _PROBE, _NESTED_ONLY, id="gate in a nested async def"),
+        pytest.param(_LAMBDA_GATE, _PROBE, _NESTED_ONLY, id="gate in a lambda"),
+        pytest.param(
+            _NESTED_GATE_IN_A_LOOP, _PROBE, _NOT_IN_LOOP, id="only a nested gate is in the loop"
+        ),
+        pytest.param(_GATE_IN_A_NESTED_DEFAULT, _PROBE, None, id="gate in a nested default"),
+        pytest.param(_GATE_IN_A_NESTED_DECORATOR, _PROBE, None, id="gate in a nested decorator"),
+        pytest.param(_GATE_ON_THE_ACQUIRE_LINE, _PROBE, _LATE, id="gate on the acquire's line"),
     ],
 )
 def test_the_matcher_judges_synthetic_shapes(source, rel, expected):
@@ -407,6 +528,13 @@ def test_the_matcher_judges_synthetic_shapes(source, rel, expected):
         assert len(offences) == 1 and expected in offences[0], offences
 
 
+def test_a_gate_only_in_a_nested_def_is_reported_outside_the_registry():
+    """A function outside ``must_gate`` is still held to the order. Leaving the
+    closure out of the lookup must not turn "late" into "nothing to check"."""
+    offences = _offending_source(_NESTED_GATE_BELOW_THE_LOCK, _PROBE, must_gate=set())
+    assert len(offences) == 1 and _NESTED_ONLY in offences[0], offences
+
+
 # --- the listed helpers ------------------------------------------------------
 
 _EDGES = [(rel, helper, callee) for (rel, helper), callee in sorted(_HELPER_EDGES.items())]
@@ -415,8 +543,22 @@ _EDGES = [(rel, helper, callee) for (rel, helper), callee in sorted(_HELPER_EDGE
 def _helper_makes_its_call(source: str, helper: str, callee: str) -> bool:
     (fn,) = [f for f in _functions(ast.parse(source)) if f.name == helper]
     if callee == _GATE_ATTR:
-        return bool(_calls(fn, attr=callee))
-    return bool(_bare_calls(fn, {callee}))
+        return bool(_calls(fn, attr=callee, walk=_walk_run_here))
+    return bool(_bare_calls(fn, {callee}, walk=_walk_run_here))
+
+
+@pytest.mark.parametrize(
+    "callee,call",
+    [
+        pytest.param(_GATE_ATTR, "guard.is_read_only_source(target)", id="method"),
+        pytest.param("refuse_replace_target", "refuse_replace_target(target, guard)", id="bare"),
+    ],
+)
+def test_a_call_only_in_a_nested_def_does_not_make_a_helper_edge(callee, call):
+    source = (
+        f"def helper(target, guard):\n    def check():\n        return {call}\n    return check\n"
+    )
+    assert not _helper_makes_its_call(source, "helper", callee)
 
 
 def test_every_listed_helper_has_an_edge():

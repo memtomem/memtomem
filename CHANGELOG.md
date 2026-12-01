@@ -5,6 +5,18 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Added
+
+- **The retrieval benchmark measures the stacks the `minimal` and `english` presets configure
+  (#3811).** `tools/retrieval-eval/compare_models_v2.py` gains two profiles that run only when
+  named in `--profiles`: `minimal` (no embedding provider, BM25 over `unicode61`) and
+  `e5_unicode61` (ONNX `multilingual-e5-small` over `unicode61`); the default selection is
+  unchanged. One run gives Korean nDCG@10 0.4025 for `minimal` and 0.520 for `e5_unicode61`.
+  A track is now refused when any search lost its BM25 or dense leg, which the search pipeline
+  logs and works around, so a hybrid profile was scored as BM25-only. The benchmark also
+  checks its RRF weights against the product's rule before any track runs: the pipeline
+  replaces a pair it cannot honor with `(1, 1)` while the report recorded the pair as given.
+
 ### Changed
 
 - **`setup project` initializes the repository's `project_local` tier through `mm mem init`
