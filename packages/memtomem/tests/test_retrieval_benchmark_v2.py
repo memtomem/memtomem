@@ -820,9 +820,10 @@ def test_v2_benchmark_refuses_inputs_it_would_mislabel(
     _benchmark_track, monkeypatch: pytest.MonkeyPatch, kwargs: dict, message: str
 ):
     calls = _recording_tracks(_benchmark_track, monkeypatch)
-    weights = kwargs.pop("weights", (1.0, 1.0))
+    params = dict(kwargs)  # the parametrize dict is shared across reruns
+    weights = params.pop("weights", (1.0, 1.0))
     with pytest.raises(ValueError, match=message):
-        asyncio.run(_benchmark_track.benchmark(weights, **kwargs))
+        asyncio.run(_benchmark_track.benchmark(weights, **params))
     assert calls == []
 
 
@@ -964,6 +965,8 @@ def _recording_benchmark(comparison, monkeypatch: pytest.MonkeyPatch) -> dict:
             }
 
     monkeypatch.setattr(comparison, "_load_benchmark", lambda: _Benchmark)
+    # It imports POSIX-only `resource`; the required Windows job runs these tests.
+    monkeypatch.setattr(comparison, "_peak_rss_bytes", lambda: 0)
     return received
 
 
