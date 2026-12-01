@@ -107,8 +107,19 @@ async def _workspace_search(client, query: str) -> list[Hit]:
         seen.add(cursor)
     if "notion-search" not in names or "notion-ai-search" in names:
         raise _scope_error()
-    response = await client.call_tool("notion-search", {"query": query, "query_type": "internal"})
+    response = await client.call_tool("notion-search", search_arguments(query))
     return _hits(response)
+
+
+# Notion's tools reference: a call that passes an exact filter "stays on Notion workspace
+# search", where AI search would also reach connected sources. A catch-all creation
+# date range is such a filter on every plan and keeps relevance ordering; the result
+# type check stays as the backstop, since "exact filter" is not defined further.
+_WORKSPACE_ONLY_FILTER = {"created_date_range": {"start_date": "1970-01-01"}}
+
+
+def search_arguments(query: str) -> dict:
+    return {"query": query, "query_type": "internal", "filters": _WORKSPACE_ONLY_FILTER}
 
 
 async def search(token: str, query: str) -> list[Hit]:

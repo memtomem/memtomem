@@ -192,11 +192,15 @@ authorization through a temporary loopback callback, then checks the search
 type with the phrase `memtomem connection check`. Queries use `notion-search`
 and require workspace results. Connections exposing legacy mixed-source search
 return `unsupported_scope`. Expiring credentials refresh in the OS store.
-Results are checked after Notion answers: on a workspace-owned connection with
-AI search, `notion-search` also searches connected sources and reports
-`ai_search`. The connection check refuses such a connection before any query of
-yours is sent. If a working connection later gains AI search, the first query
-reaches those sources before memtomem returns `unsupported_scope`; memtomem then
+On a workspace-owned connection with AI search, `notion-search` also searches
+connected sources and reports `ai_search`, unless the call passes an exact filter.
+Every query therefore carries a creation date filter that matches all pages, which
+keeps it on workspace search without changing the ordering. Notion does not define
+which filters count as exact, so results are also checked after Notion answers. The
+connection check refuses a connection that reports `ai_search` before any query of
+yours is sent. If the filter ever fails to hold on a connection that later gains AI
+search, that query reaches those sources before memtomem returns
+`unsupported_scope`; memtomem then
 blocks the connection, so later searches return `unsupported_scope` without
 contacting Notion, and `mm collection list` shows that status until you reconnect.
 The block is best effort: searches already running at the same time, from the CLI
@@ -206,8 +210,8 @@ saved (an unusable runtime directory or credential store) the next search is sen
 [Notion OAuth](https://developers.notion.com/guides/mcp/build-mcp-client)
 
 **Slack.** Use a workspace-approved internal Slack app or an eligible Marketplace
-app. Enable the user OAuth scope `search:read.public`, install or reauthorize
-the app in the workspace, then enter its OAuth user token at the hidden CLI
+app. Enable the user OAuth scope `search:read.public` (the older `search:read`
+scope is not enough), install or reauthorize the app in the workspace, then enter its OAuth user token at the hidden CLI
 prompt. Connect verifies the token and scope. Search uses the Real-time Search
 API for public-channel messages. Access to the API depends on workspace and
 app eligibility. To replace an expired or revoked user token, run connect again.

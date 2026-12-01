@@ -71,6 +71,7 @@ def test_search_parity_and_no_retention(monkeypatch, vault, tmp_path, caplog):
     def handler(req):
         assert str(req.url) == "https://slack.com/api/assistant.search.context"
         assert req.headers["authorization"] == "Bearer xoxp-test"
+        assert req.headers["content-type"] == "application/json; charset=utf-8"
         calls.append(json.loads(req.content))
         rows = (
             [
@@ -191,7 +192,8 @@ def test_connection_status_disconnect_and_failed_replacement(monkeypatch, vault)
     assert not vault
 
 
-WIRE_ARGS = {"query": QUERY, "query_type": "internal"}
+ALL_PAGES = {"created_date_range": {"start_date": "1970-01-01"}}
+WIRE_ARGS = {"query": QUERY, "query_type": "internal", "filters": ALL_PAGES}
 
 
 def notion_wire(
@@ -347,7 +349,7 @@ async def test_notion_oauth_loopback_and_pkce(monkeypatch, vault):
     probes = notion_wire(monkeypatch)
     await service.connect("notion")
     assert credentials.load("notion")["refresh_token"] == "refresh"
-    probe = {"query": "memtomem connection check", "query_type": "internal"}
+    probe = {"query": "memtomem connection check", "query_type": "internal", "filters": ALL_PAGES}
     assert [(p["name"], p["arguments"]) for p in probes] == [("notion-search", probe)]
 
 
@@ -660,3 +662,24 @@ def test_failed_notification_does_not_mask_the_tool_error(monkeypatch, vault):
     credentials.replace("notion", {"access_token": "testtoken"})
     result = mcp_search("notion")
     assert result["code"] == "rate_limited" and result["retry_after"] == "17"
+
+
+def test_missing_slack_scope_is_named(monkeypatch, vault):
+    def handle(req):
+        if req.url.path == "/api/auth.test":
+            return httpx.Response(
+                200, json={"ok": True}, headers={"x-oauth-scopes": "identify,search:read"}
+            )
+        body = {"ok": False, "error": "missing_scope", "provided": "identify,<b>x</b>,search:read"}
+        return httpx.Response(200, json=body)
+
+    mock_http(monkeypatch, handle)
+    with pytest.raises(CollectionError) as refused:
+        asyncio.run(service.connect("slack", "xoxp-valid"))
+    assert refused.value.code == "permission_denied"
+    assert "search:read.public" in str(refused.value)
+    assert "(granted: identify, search:read)" in str(refused.value)
+    credentials.replace("slack", {"access_token": "xoxp-test"})
+    result = mcp_search("slack")
+    assert result["code"] == "permission_denied"
+    assert "(granted: identify, search:read)" in result["error"] and "<b>" not in result["error"]

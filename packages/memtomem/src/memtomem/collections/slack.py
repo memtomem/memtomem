@@ -1,5 +1,7 @@
 """Slack Real-time Search. Only user-initiated public-channel message searches."""
 
+import re
+
 import httpx
 
 from memtomem.collections.common import (
@@ -11,11 +13,32 @@ from memtomem.collections.common import (
 )
 
 
+_SCOPE = re.compile(r"[a-z][a-z0-9:._-]{0,63}")
+
+
+def _missing_scope(granted: object) -> CollectionError:
+    # Scope names are not secrets and are what the user must fix; echo only names
+    # shaped like Slack scopes, never other text from the response.
+    names = [s.strip() for s in granted.split(",")] if isinstance(granted, str) else []
+    names = [s for s in names if _SCOPE.fullmatch(s)][:30]
+    has = f" (granted: {', '.join(names)})" if names else ""
+    return CollectionError(
+        "permission_denied",
+        f"This Slack token lacks the search:read.public user scope{has}. Add it to your "
+        "Slack app's user token scopes, reinstall the app, and connect again.",
+    )
+
+
 async def _call(method: str, token: str, params: dict) -> tuple[dict, httpx.Headers]:
     async with httpx.AsyncClient(timeout=15, trust_env=False) as client:
         response = await client.post(
             f"https://slack.com/api/{method}",
-            headers={"Authorization": f"Bearer {token}", "Cache-Control": "no-store"},
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Cache-Control": "no-store",
+                # Without a charset Slack attaches a missing_charset warning to every reply.
+                "Content-Type": "application/json; charset=utf-8",
+            },
             json=params,
         )
     check_status(response.status_code, response.headers.get("retry-after"))
@@ -24,6 +47,8 @@ async def _call(method: str, token: str, params: dict) -> tuple[dict, httpx.Head
         raise invalid_response()
     if data.get("ok") is not True:
         code = data.get("error")
+        if code == "missing_scope":
+            raise _missing_scope(data.get("provided"))
         if code in (
             "invalid_auth",
             "token_expired",
@@ -33,7 +58,6 @@ async def _call(method: str, token: str, params: dict) -> tuple[dict, httpx.Head
         ):
             check_status(401)
         if code in (
-            "missing_scope",
             "access_denied",
             "ekm_access_denied",
             "feature_not_enabled",
@@ -57,10 +81,9 @@ async def verify(token: str) -> None:
             "invalid_token", "Supply a Slack OAuth user token issued to your app."
         )
     _, headers = await _call("auth.test", token, {})
-    if "search:read.public" not in [
-        s.strip() for s in headers.get("x-oauth-scopes", "").split(",")
-    ]:
-        check_status(403)
+    granted = headers.get("x-oauth-scopes", "")
+    if "search:read.public" not in [s.strip() for s in granted.split(",")]:
+        raise _missing_scope(granted)
 
 
 async def search(token: str, query: str) -> list[Hit]:
