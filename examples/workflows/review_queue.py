@@ -65,9 +65,10 @@ async def server_session(lab):
             "PYTHON_DOTENV_DISABLED": "1",
         },
     )
-    async with asyncio.timeout(SESSION_SECONDS):
-        async with stdio_client(parameters) as (read, write):
-            async with ClientSession(read, write, read_timeout_seconds=CALL_SECONDS) as session:
+    async with stdio_client(parameters) as (read, write):
+        async with ClientSession(read, write, read_timeout_seconds=CALL_SECONDS) as session:
+            # Inside the client, so the deadline never cuts the server's shutdown short.
+            async with asyncio.timeout(SESSION_SECONDS):
                 await session.initialize()
                 yield session
 
@@ -103,6 +104,8 @@ async def propose(lab):
             )
             check(queued["status"] == "pending", f"{marker}: {queued}")
             ids[marker] = queued["candidate_id"]
+        # After both, so the second proposal cannot make the first searchable unseen.
+        for marker in ids:
             check_absent(await search(session, marker), marker)
     return ids
 

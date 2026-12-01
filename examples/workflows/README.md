@@ -110,4 +110,4 @@ PY
 ```
 
 CI는 이 실행기와 테스트를 린트하고, 모델 없는 최소 설치 환경에서 `demo.py --validate`와 `review_queue.py`를 실행합니다.
-검증 진행 로그는 stderr, 최종 JSON 보고서는 stdout으로 출력합니다.
+`demo.py --validate`의 진행 로그는 stderr, 최종 JSON 보고서는 stdout으로 출력합니다.
