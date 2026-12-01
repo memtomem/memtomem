@@ -864,10 +864,13 @@ def _same_spelling(spelled: PurePath, resolved: PurePath) -> bool:
         d = p.drive
         return d.casefold() if len(d) == 2 and d[1] == ":" else d
 
+    def rest(p: PurePath) -> tuple[str, ...]:
+        return p.parts[1:] if p.anchor else p.parts
+
     return (
         drive(spelled) == drive(resolved)
         and spelled.root == resolved.root
-        and spelled.parts[1:] == resolved.parts[1:]
+        and rest(spelled) == rest(resolved)
     )
 
 
@@ -914,7 +917,10 @@ def _validate_path(
             raw = Path(path_str).expanduser()
         except (OSError, RuntimeError, ValueError):
             return None, _UNRESOLVABLE_FILE_ERROR
-        if not raw.parts:
+        # ``name`` rather than ``parts``: ``/``, ``C:\`` and the drive-relative
+        # ``C:`` / ``C:.`` have parts but no name, and the last two joined to the
+        # base are the base itself.
+        if not raw.name:
             return None, "Error: file= names no file; nothing was written."
         if ".." in raw.parts:
             return None, _UNRESOLVED_SPELLING_ERROR

@@ -92,9 +92,13 @@ def _real_a_local(p) -> Path:
     return p.a_local
 
 
-def _assert_refused(text: str, p, before) -> None:
+def _assert_refused(text: str, p, before, *, refusal: str | None = REFUSAL) -> None:
+    """``refusal=None`` accepts any of the bounded refusals, for a case whose
+    answer depends on the interpreter (a loop: 3.12 raises, 3.13 does not)."""
     assert text.startswith("Error: "), text
     assert "nothing was written" in text, text
+    if refusal is not None:
+        assert refusal in text, text
     assert str(p.root) not in text, text
     assert p.root.as_posix() not in text, text
     assert _snapshot(p.b_dot) == before
@@ -295,7 +299,7 @@ async def test_symlink_loop_on_the_path_is_refused_without_its_path(
 
     out = await _add(ctx, "loop/x.md", scope="project_local")
 
-    _assert_refused(out, projects, before)
+    _assert_refused(out, projects, before, refusal=None)
 
 
 @pytest.mark.requires_symlinks
@@ -361,17 +365,31 @@ async def test_absolute_dotdot_is_refused(bm25_only_components, monkeypatch, pro
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("file", [".", "./"])
+@pytest.mark.parametrize("file", [".", "./", "/"])
 async def test_file_naming_no_file_is_refused(bm25_only_components, monkeypatch, projects, file):
     comp, mem_dir = bm25_only_components
     ctx = _ctx(comp, monkeypatch, projects)
-    before = sorted(p.name for p in mem_dir.iterdir())
+    before = sorted(p.name for p in mem_dir.parent.iterdir())
 
     out = await _add(ctx, file)
 
-    assert out.startswith("Error: "), out
-    assert "names no file" in out, out
-    assert sorted(p.name for p in mem_dir.iterdir()) == before
+    assert out == "Error: file= names no file; nothing was written.", out
+    assert sorted(p.name for p in mem_dir.parent.iterdir()) == before
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="drive-relative spellings")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("suffix", ["", "."])
+async def test_drive_only_file_is_refused(bm25_only_components, monkeypatch, projects, suffix):
+    """``C:`` joined to the base is the base itself: it names no file (#3631 range review)."""
+    comp, mem_dir = bm25_only_components
+    ctx = _ctx(comp, monkeypatch, projects)
+    before = sorted(p.name for p in mem_dir.parent.iterdir())
+
+    out = await _add(ctx, mem_dir.drive + suffix)
+
+    assert out == "Error: file= names no file; nothing was written.", out
+    assert sorted(p.name for p in mem_dir.parent.iterdir()) == before
 
 
 @pytest.mark.asyncio
@@ -450,7 +468,6 @@ async def test_unresolvable_file_is_refused_without_its_path(
     assert sorted(p.name for p in mem_dir.iterdir()) == before
 
 
-@pytest.mark.requires_symlinks
 @pytest.mark.asyncio
 async def test_a_configured_directory_that_fails_to_resolve_is_not_named(
     bm25_only_components, monkeypatch, projects
@@ -528,6 +545,8 @@ async def test_windows_junction_into_another_tier_is_refused(
         (PureWindowsPath("C:/RUNNER~1/x.md"), PureWindowsPath("C:/runneradmin/x.md"), False),
         (PureWindowsPath("//Server/Share/m/x.md"), PureWindowsPath("//server/share/m/x.md"), False),
         (PureWindowsPath("//server/share/m/x.md"), PureWindowsPath("//server/share/m/x.md"), True),
+        (PurePosixPath("a/b"), PurePosixPath("c/b"), False),
+        (PurePosixPath("a/b"), PurePosixPath("/a/b"), False),
     ],
 )
 def test_same_spelling(a, b, same):
