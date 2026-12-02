@@ -13,6 +13,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   report describes the current state; a run checks everything again. The marker state is the text
   check `mm mem init` makes, not Git's answer (#3796).
 
+- **A runnable review-queue example (`examples/workflows/review_queue.py`).** It proposes two
+  memories through `mem_candidate_propose` on a real stdio server, approves one and rejects the
+  other with `mm review`, and checks that a fresh server finds only the approved one. It runs
+  on a temporary store without a model. It shows a procedure and not a permission boundary: an
+  agent with `mem_do` or a shell can still approve its own proposal, which its README says.
+
 - **The retrieval benchmark measures the stacks the `minimal` and `english` presets configure
   (#3811).** `tools/retrieval-eval/compare_models_v2.py` gains two profiles that run only when
   named in `--profiles`: `minimal` (no embedding provider, BM25 over `unicode61`) and

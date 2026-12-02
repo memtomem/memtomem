@@ -11,6 +11,9 @@ Markdown 자료를 저장·검색하고 원문을 확인하는 기존 기능 위
 | 프로젝트 이해·온보딩 | 이 기능은 어떻게, 왜 이렇게 동작하지? | [문서·코드·설정 근거 찾기](../../examples/workflows/onboarding/README.md) |
 | 장애 해결 기록 | 지난번에 무엇이 실패했고 무엇으로 고쳤지? | [실패한 실행의 memo와 해결 기록 찾기](../../examples/workflows/incidents/README.md) |
 
+검색 과제와 별개인 절차 예제로
+[에이전트의 제안을 검토한 뒤 기억하기](../../examples/workflows/review/README.md)도 있습니다.
+
 ## 시작하기
 
 [공통 실행 안내](../../examples/workflows/README.md)에 따라 합성 자료로 먼저 체험하세요.
