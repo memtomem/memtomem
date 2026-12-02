@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import json
+import logging
 import sys
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 
-import portalocker
-
+from memtomem._lock_errors import LOCK_CALL_ERRORS_WIDE
 from memtomem._runtime_paths import ensure_runtime_dir
 from memtomem.collections.common import CollectionError, is_bearer_token
+from memtomem.context._atomic import _file_lock
+
+logger = logging.getLogger(__name__)
 
 _SERVICE = "memtomem.live-collections"
+_LOCK_TIMEOUT_S = 15.0
 
 
 def _backend():
@@ -84,24 +88,31 @@ def save(collection: str, record: dict) -> None:
 def change_lock(collection: str):
     # Coordinate rotating refresh tokens, reconnect and disconnect across the CLI and MCP.
     # Only acquiring the lock is mapped here; errors from the caller's body pass through.
+    finished = False
     try:
-        lock = portalocker.Lock(
-            ensure_runtime_dir() / f"collection-{collection}.lock", mode="a", timeout=15
-        )
-        lock.acquire()
-    except portalocker.exceptions.LockException:
-        raise CollectionError(
-            "busy", "Another collection credential update is in progress."
-        ) from None
-    except OSError:
-        raise CollectionError(
-            "runtime_unavailable",
-            "Cannot use the memtomem runtime directory; check its permissions and retry.",
-        ) from None
-    try:
-        yield
-    finally:
-        lock.release()
+        with ExitStack() as held:
+            try:
+                path = ensure_runtime_dir() / f"collection-{collection}.lock"
+                held.enter_context(_file_lock(path, timeout=_LOCK_TIMEOUT_S))
+            except OSError as exc:
+                # A filesystem ETIMEDOUT is a TimeoutError too, but only the lock's own
+                # deadline carries no errno.
+                if isinstance(exc, TimeoutError) and exc.errno is None:
+                    raise CollectionError(
+                        "busy", "Another collection credential update is in progress."
+                    ) from None
+                raise CollectionError(
+                    "runtime_unavailable",
+                    "Cannot lock a file in the memtomem runtime directory; check its "
+                    "permissions and that its filesystem supports file locks.",
+                ) from None
+            yield
+            finished = True
+    except LOCK_CALL_ERRORS_WIDE as exc:
+        if not finished:
+            raise
+        # The change is already stored, so a failed release must not report it as failed.
+        logger.warning("Could not release the collection credential lock: %s", exc)
 
 
 def replace(collection: str, record: dict) -> None:
