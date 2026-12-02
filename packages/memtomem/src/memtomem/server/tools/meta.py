@@ -222,6 +222,21 @@ def _retired_category(name: str) -> str | None:
     return f"'{name}' is no longer a category; its actions moved: {'; '.join(parts)}."
 
 
+#: A one-line pointer, on a category's help page, to an action registered in
+#: another category whose name suggests it belongs here. The target's category
+#: is read from the registry when the page renders, so a later move cannot leave
+#: the pointer naming the wrong page. This is not a category note: a note holds
+#: narrative moved out of the server instructions and needs a pointer back from
+#: them (``test_instructions_point_at_every_category_note``); naming one action
+#: does not.
+_CATEGORY_SEE_ALSO: dict[str, tuple[str, str]] = {
+    "context": (
+        "context_compose",
+        "assembles Pinned Context; the actions here detect agent configuration files "
+        "and show their sync status",
+    ),
+}
+
 #: Longer names are refused before any work on them. Normalising, matching and
 #: echoing all cost time and memory in proportion to the name, and a registered
 #: name is a short identifier (``test_every_registered_name_fits_the_limit``).
@@ -329,6 +344,10 @@ def _help(category: str | None = None, *, action: str | None = None) -> str:
             cats = sorted({v.category for v in ACTIONS.values()})
             return f"Unknown category '{category}'. Available: {', '.join(cats)}"
         lines = [f"## {category} ({len(actions)} actions)\n"]
+        see_also = _CATEGORY_SEE_ALSO.get(category)
+        if see_also:
+            target, why = see_also
+            lines.append(f"See also: {target} (category: {ACTIONS[target].category}) {why}.\n")
         note = _CATEGORY_NOTES.get(category)
         if note:
             lines.append(note)
