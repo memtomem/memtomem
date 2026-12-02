@@ -359,6 +359,26 @@ async def test_mem_add_times_out_when_sidecar_held(bm25_only_components, monkeyp
     assert "locked by another process" in out
 
 
+@pytest.mark.asyncio
+async def test_mem_batch_add_times_out_when_sidecar_held(bm25_only_components, monkeypatch):
+    """``mem_batch_add`` refuses the same way, and writes nothing (#3621)."""
+    comp, mem_dir = bm25_only_components
+    ctx = StubCtx(AppContext.from_components(comp))
+
+    monkeypatch.setattr(atomic_mod, "_CRUD_SIDECAR_LOCK_BUDGET_S", 0.2)
+    target = (mem_dir / "d.md").resolve()
+    (mem_dir / "d.md").write_text("## Seed\n\nseed.\n", encoding="utf-8")
+    before = target.read_bytes()
+
+    async with async_file_lock(_lock_path_for(target), timeout=5.0):
+        out = await memory_crud.mem_batch_add(
+            entries=[{"key": "New", "value": "new entry"}], file="d.md", ctx=ctx
+        )
+
+    assert "locked by another process" in out
+    assert target.read_bytes() == before
+
+
 # ==================================================== B2. bulk index_path (#2105)
 
 

@@ -305,6 +305,187 @@ class TestMemAddIdempotency:
         assert _heading_count(target) == 2
 
 
+# ── A timeout after the append (#3621) ──────────────────────────────────────
+
+
+def _assert_appended_timeout(result: str, target, *, appended: str) -> None:
+    """The post-append timeout result: an error that says the entry landed.
+
+    Matched on the text after the path, so a ``retry`` in the path itself
+    cannot satisfy or fail the check.
+    """
+    assert result.startswith("Error: "), result
+    head, sep, tail = result.partition(str(target))
+    assert sep, result
+    assert f"{appended} appended to" in head, result
+    assert "locked by another process" not in tail, result
+    assert "retry" not in tail, result
+    assert "may not be indexed" in tail, result
+    assert "Do not repeat this write." in tail, result
+
+
+async def _timeout(*_a, **_k):
+    raise TimeoutError
+
+
+class TestTimeoutAfterAppend:
+    """A ``TimeoutError`` raised after the append is not lock contention.
+
+    The span's ``except TimeoutError`` used to answer it with the
+    "locked by another process; retry" refusal while the entry was on disk,
+    and an unkeyed retry appended it a second time.
+    """
+
+    @pytest.mark.asyncio
+    async def test_index_timeout_unkeyed_says_appended(self, bm25_only_components, monkeypatch):
+        comp, mem_dir = bm25_only_components
+        ctx = StubCtx(AppContext.from_components(comp))
+        target = mem_dir / "x.md"
+        monkeypatch.setattr(comp.index_engine, "index_file", _timeout)
+
+        out = await mem_add(content="durable", title="A", file="x.md", ctx=ctx)  # type: ignore[arg-type]
+
+        _assert_appended_timeout(out, target.resolve(), appended="the entry was")
+        assert _heading_count(target) == 1
+
+    @pytest.mark.asyncio
+    async def test_index_timeout_keyed_then_retry_in_progress(
+        self, bm25_only_components, monkeypatch
+    ):
+        comp, mem_dir = bm25_only_components
+        ctx = StubCtx(AppContext.from_components(comp))
+        target = mem_dir / "x.md"
+        monkeypatch.setattr(comp.index_engine, "index_file", _timeout)
+
+        first = await mem_add(  # type: ignore[arg-type]
+            content="durable", title="A", file="x.md", idempotency_key="k1", ctx=ctx
+        )
+        _assert_appended_timeout(first, target.resolve(), appended="the entry was")
+        assert _heading_count(target) == 1
+
+        retry = await mem_add(  # type: ignore[arg-type]
+            content="durable", title="A", file="x.md", idempotency_key="k1", ctx=ctx
+        )
+        assert "in progress" in retry
+        assert _heading_count(target) == 1
+
+    @pytest.mark.asyncio
+    async def test_core_raises_when_on_appended_times_out(self, bm25_only_components, monkeypatch):
+        """The core raises rather than returning ``(message, None)``.
+
+        Its callers read ``stats is None`` as "nothing landed"; public
+        ``mem_add`` drops ``stats``, so only a direct call can see the
+        difference. The callback runs before the re-index, so a timeout there
+        must already count as after the append.
+        """
+        from memtomem.errors import IndexingError
+        from memtomem.server.tools.memory_crud import _mem_add_core
+
+        comp, mem_dir = bm25_only_components
+        ctx = StubCtx(AppContext.from_components(comp))
+        target = mem_dir / "x.md"
+        calls = 0
+
+        async def counting(*_a, **_k):
+            nonlocal calls
+            calls += 1
+            raise AssertionError("index_file must not run")
+
+        monkeypatch.setattr(comp.index_engine, "index_file", counting)
+
+        def on_appended(_text: str) -> None:
+            raise TimeoutError
+
+        with pytest.raises(IndexingError) as excinfo:
+            await _mem_add_core(
+                content="durable",
+                title="A",
+                tags=None,
+                file="x.md",
+                namespace=None,
+                template=None,
+                ctx=ctx,  # type: ignore[arg-type]
+                event_type="add",
+                on_appended=on_appended,
+            )
+
+        assert isinstance(excinfo.value.__cause__, TimeoutError)
+        assert calls == 0
+        assert _heading_count(target) == 1
+
+    @pytest.mark.asyncio
+    async def test_timeout_after_successful_index_says_appended(
+        self, bm25_only_components, monkeypatch
+    ):
+        from memtomem.server.tools import memory_crud
+
+        comp, mem_dir = bm25_only_components
+        ctx = StubCtx(AppContext.from_components(comp))
+        target = mem_dir / "x.md"
+        label_calls = 0
+
+        async def counting_label_timeout(*_a, **_k):
+            nonlocal label_calls
+            label_calls += 1
+            raise TimeoutError
+
+        monkeypatch.setattr(memory_crud, "_written_namespace_label", counting_label_timeout)
+
+        out = await mem_add(content="durable", title="A", file="x.md", ctx=ctx)  # type: ignore[arg-type]
+
+        # Reached only after ``index_file`` returned: the timeout is past indexing.
+        assert label_calls == 1
+        _assert_appended_timeout(out, target.resolve(), appended="the entry was")
+        assert _heading_count(target) == 1
+
+    @pytest.mark.asyncio
+    async def test_batch_index_timeout_counts_what_landed(self, bm25_only_components, monkeypatch):
+        comp, mem_dir = bm25_only_components
+        ctx = StubCtx(AppContext.from_components(comp))
+        target = mem_dir / "b.md"
+        monkeypatch.setattr(comp.index_engine, "index_file", _timeout)
+        entries = [
+            {"key": "One", "value": "first"},
+            {"key": "Empty", "value": ""},
+            {"key": "Two", "value": "second"},
+        ]
+
+        out = await mem_batch_add(entries=entries, file=str(target), ctx=ctx)  # type: ignore[arg-type]
+
+        _assert_appended_timeout(out, target.resolve(), appended="2 of 3 entries were")
+        assert _heading_count(target) == 2
+
+    @pytest.mark.asyncio
+    async def test_batch_of_empty_entries_timeout_stays_lock_refusal(
+        self, bm25_only_components, monkeypatch
+    ):
+        """Compatibility: an all-empty batch appends nothing, so nothing to report."""
+        comp, mem_dir = bm25_only_components
+        ctx = StubCtx(AppContext.from_components(comp))
+        target = mem_dir / "b.md"
+        target.write_text("## Seed\n\nseed.\n", encoding="utf-8")
+        before = target.read_bytes()
+        calls = 0
+
+        async def counting_timeout(*_a, **_k):
+            nonlocal calls
+            calls += 1
+            raise TimeoutError
+
+        monkeypatch.setattr(comp.index_engine, "index_file", counting_timeout)
+
+        out = await mem_batch_add(  # type: ignore[arg-type]
+            entries=[{"key": "Empty", "value": ""}], file=str(target), ctx=ctx
+        )
+
+        assert calls == 1
+        assert target.read_bytes() == before
+        # Compared after the path, which may itself hold any word.
+        _head, sep, tail = out.partition(str(target.resolve()))
+        assert sep, out
+        assert tail == " is locked by another process (migration in flight?); retry.", out
+
+
 # ── mem_batch_add ────────────────────────────────────────────────────────────
 
 
