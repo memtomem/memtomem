@@ -863,6 +863,11 @@ _UPSTREAM += "exception."
 INTERCEPT_SITES: dict[tuple[str, str, tuple[str, ...], int], _Row] = {
     # ── cli/context_cmd.py ───────────────────────────────────────────────
     ("cli/context_cmd.py", "_read_agent_file", ("OSError",), 0): (_U, "no_recovery_callee", _RO),
+    ("cli/context_cmd.py", "gitignore_marker_state", ("OSError",), 0): (
+        _U,
+        "no_recovery_callee",
+        _RO,
+    ),
     ("cli/context_cmd.py", "_translate_to_click", ("<dynamic>",), 0): (
         _T,
         "",

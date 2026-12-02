@@ -7,6 +7,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Added
 
+- **`mm mem init --dry-run` reports what it would start from and writes nothing (#3797).** It shows
+  the project root, the tier directory, the config file, whether the tier is already registered,
+  the `.gitignore` marker state, and the first refusal found, with `--json` for one object. The
+  report describes the current state; a run checks everything again. The marker state is the text
+  check `mm mem init` makes, not Git's answer (#3796).
+
 - **The retrieval benchmark measures the stacks the `minimal` and `english` presets configure
   (#3811).** `tools/retrieval-eval/compare_models_v2.py` gains two profiles that run only when
   named in `--profiles`: `minimal` (no embedding provider, BM25 over `unicode61`) and
