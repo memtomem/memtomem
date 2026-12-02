@@ -5,6 +5,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Changed
+
+- **`mem_do` help for the `context` category points at `context_compose` (#3839).** The name
+  suggests it is one of the context actions, but it assembles Pinned Context and is listed
+  under `pinned`; the `context` page now says so in one line.
+
 ## [0.7.16] — 2026-12-02
 
 A patch with one security advisory: a click in a note rendered in the Web UI could run the UI's
