@@ -115,9 +115,9 @@ async def _assert_waits(comp, operation: str, source: Path) -> None:
     expected to succeed keep the normal budgets: a slow runner can spend 0.3 s
     before it reaches a lock nobody holds (#3841).
 
-    Which lock refused the call is not checked. A runner that spends the
-    budget before the sidecar acquire gets the same timeout from a sidecar
-    nobody holds, so asserting the message here would bring the flake back.
+    Which lock refused the call is not checked. When the budget is spent before
+    the second lock, the call is refused whether or not that lock is held, so
+    asserting which lock refused it would bring the flake back.
     """
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(_atomic, "_MEMORY_SIDECAR_LOCK_BUDGET_S", 0.3)
