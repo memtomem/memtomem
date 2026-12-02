@@ -10,6 +10,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 - **`mem_do` help for the `context` category points at `context_compose` (#3839).** The name
   suggests it is one of the context actions, but it assembles Pinned Context and is listed
   under `pinned`; the `context` page now says so in one line.
+- **`mem_do` help matches a category name the way it matches an action name (#3861).**
+  `params={"category": "Tags"}`, `" tags "` and `"Multi-Agent"` now open the `tags` and
+  `multi_agent` pages instead of answering `Unknown category`; surrounding space, case and `-`
+  for `_` are ignored, for the retired `advanced` and `ingest` names too.
 
 ### Fixed
 
