@@ -192,13 +192,20 @@ async def test_a_directory_relinked_after_the_check_is_refused_unread(
 
 @pytest.mark.asyncio
 @needs_symlinks
-@needs_walk
+@BOTH_READERS
 @pytest.mark.parametrize("op", _OPS)
 async def test_a_link_taken_away_before_the_resolution_is_still_refused(
-    bm25_only_components, tmp_path: Path, monkeypatch, op: str
+    bm25_only_components, tmp_path: Path, monkeypatch, op: str, walks: bool
 ) -> None:
-    """The link stands only while the source is opened: only the walk can see it."""
+    """The link stands only while the source is opened.
+
+    The walk refuses it at the open. Read by path, the resolution names the key
+    again, and only the identity of the file now at the key tells the two apart.
+    """
     comp, _ = bm25_only_components
+    if not walks and os.stat(tmp_path).st_ino == 0:
+        pytest.skip("this filesystem reports no identity, so only the spelling is checked")
+    monkeypatch.setattr(memory_writer, "_WALKS", walks, raising=False)
     race, chunk_id = await _setup(comp, tmp_path, monkeypatch)
     note_rows = await _note_rows(comp, race)
     real_resolve = memory_writer.resolve_path
@@ -235,7 +242,45 @@ def test_a_plain_read_gives_bytes_identity_and_the_key(tmp_path: Path) -> None:
 
     info = os.stat(note)
     assert pre.data == b"one\r\ntwo\n"
-    assert pre.identity == (info.st_dev, info.st_ino)
+    # ``None`` where the filesystem reports no inode, as ``read_pre_image`` gives it.
+    expected = None if info.st_ino == 0 else (info.st_dev, info.st_ino)
+    assert pre.identity == expected
+    assert str(source_path) == str(key)
+
+
+def test_read_by_path_refuses_another_file_at_the_key(tmp_path: Path, monkeypatch) -> None:
+    """Off the walk, the file at the key after the read must be the one the read opened."""
+    monkeypatch.setattr(memory_writer, "_WALKS", False, raising=False)
+    note = tmp_path / "note.md"
+    note.write_text("x\n", encoding="utf-8")
+    key = _key(note)
+    monkeypatch.setattr(
+        memory_writer,
+        "read_pre_image",
+        lambda path: memory_writer.PreImage(data=b"x\n", identity=(-1, -1)),
+    )
+
+    with pytest.raises(memory_writer.SourcePathChangedError):
+        memory_writer.read_bound_pre_image(key)
+
+
+def test_read_by_path_without_an_identity_checks_the_spelling_only(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """``st_ino == 0`` filesystems: no identity to compare, so the spelling check stands alone."""
+    monkeypatch.setattr(memory_writer, "_WALKS", False, raising=False)
+    note = tmp_path / "note.md"
+    note.write_text("x\n", encoding="utf-8")
+    key = _key(note)
+    monkeypatch.setattr(
+        memory_writer,
+        "read_pre_image",
+        lambda path: memory_writer.PreImage(data=b"x\n", identity=None),
+    )
+
+    pre, source_path = memory_writer.read_bound_pre_image(key)
+
+    assert pre.data == b"x\n"
     assert str(source_path) == str(key)
 
 

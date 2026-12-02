@@ -1527,8 +1527,12 @@ def read_bound_pre_image(key: Path) -> tuple[PreImage, Path]:
       link or a non-directory on it was not there when it was indexed.
     - Otherwise (no ``dir_fd``, as on Windows; no search-only directory open;
       a key that is not absolute) the key is opened by path, as
-      :func:`read_pre_image` opens it. Narrower: a link put in before the open
-      and taken away before the resolution below is not seen.
+      :func:`read_pre_image` opens it, and the file at the key after the
+      resolution below must have the identity the read's descriptor had
+      (:func:`_require_read_identity`), so a link put in before the open and
+      taken away before the resolution is refused too. Narrower than the walk
+      where the filesystem reports no identity: there only the spelling of the
+      resolution is checked, and such a link is not seen.
 
     The checks :func:`read_pre_image` makes follow on the descriptor (a
     regular file, the size bound), with its ``UnsupportedSourceError``. Then
@@ -1558,7 +1562,32 @@ def read_bound_pre_image(key: Path) -> tuple[PreImage, Path]:
     except UnsupportedSourceError:
         _bound_resolution(key, walked=False)
         raise
-    return pre, _bound_resolution(key, walked=False)
+    resolved = _bound_resolution(key, walked=False)
+    _require_read_identity(key, pre)
+    return pre, resolved
+
+
+def _require_read_identity(key: Path, pre: PreImage) -> None:
+    """After an open by path: the file at ``key`` now is the file the read's descriptor was.
+
+    The resolution check compares only the path's spelling, so a directory
+    replaced by a link before the open and put back before the resolution
+    passes it while the bytes came from the link's target. That target is
+    another inode, and ``stat`` of the key now names the original one, so the
+    two identities differ. Where the filesystem reports no identity
+    (``st_ino == 0``, some FUSE/SMB mounts) only the spelling check stands, as
+    for :func:`_open_same_file`; a ``stat`` that fails is refused.
+    """
+    if pre.identity is None:
+        return
+    try:
+        info = os.stat(key)
+    except OSError as exc:
+        raise SourcePathChangedError(
+            f"{key} could not be looked at after it was read; nothing was written"
+        ) from exc
+    if (info.st_dev, info.st_ino) != pre.identity:
+        raise SourcePathChangedError(f"{key} is not the file that was read; nothing was written")
 
 
 def _bound_resolution(key: Path, *, walked: bool) -> Path:

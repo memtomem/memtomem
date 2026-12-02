@@ -49,10 +49,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   time without following a link, checks the path's resolution after the read, and refuses with
   "could not verify that the path still names the indexed source" (409 on the web) before
   anything is judged, held or written. On Windows, which has no descriptor-relative open (and on
-  a Python without `O_PATH` or `O_SEARCH`), the read follows the path and only the check after it
-  runs: a link put in place and removed again
-  before that check is not seen there, and a source that opens but whose path cannot be
-  resolved is now refused there rather than rewritten.
+  a Python without `O_PATH` or `O_SEARCH`), the read follows the path; the checks after it then
+  also require the file at the stored path to be the one the read opened, which refuses a link
+  put in place and removed again before them. On a filesystem that reports no file identity
+  (some network and FUSE mounts) only the path check runs there, and such a link is not seen. A
+  source that opens but whose path cannot be resolved is now refused there rather than rewritten.
 
 ## [0.7.16] — 2026-12-02
 
