@@ -3892,6 +3892,90 @@ def save_config_overrides(
         return SaveReceipt(before=before, after=copy.deepcopy(existing))
 
 
+def canonical_project_tier_dir(target_dir: Path) -> Path:
+    """*target_dir* resolved, or ``ValueError`` when it cannot be registered as a tier."""
+    resolved = target_dir.expanduser().resolve()
+    # Must be ``<project_root>/.memtomem/memories[.local]`` with a NON-EMPTY
+    # project root above ``.memtomem`` — the scope classifier only matches
+    # ``/.memtomem/...`` at a positive offset (something before the marker),
+    # so a root-level ``/.memtomem/memories`` would register but never
+    # classify as a project tier. ``project_root == project_root.parent`` is
+    # true only at the filesystem root.
+    memtomem_dir = resolved.parent
+    project_root = memtomem_dir.parent
+    if (
+        resolved.name not in ("memories", "memories.local")
+        or memtomem_dir.name != ".memtomem"
+        or not project_root.name
+        or project_root == project_root.parent
+    ):
+        raise ValueError(
+            f"not a project memory tier directory: {resolved} "
+            "(expected <project>/.memtomem/memories or <project>/.memtomem/memories.local)"
+        )
+    return resolved
+
+
+def _read_registration_config(path: Path) -> dict[str, Any]:
+    """config.json as a dict whose ``indexing`` entry is a dict.
+
+    A missing file reads as ``{"indexing": {}}``.
+    """
+    import json as _json
+
+    existing: Any = {}
+    if path.exists():
+        existing = _json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(existing, dict):
+        raise ValueError(f"config file is not a JSON object: {path}")
+    if not isinstance(existing.get("indexing"), dict):
+        existing["indexing"] = {}
+    return existing
+
+
+def _registration_list(existing: dict[str, Any], path: Path) -> list[object]:
+    """The list registration appends to.
+
+    Mirrors load semantics: config.json REPLACES the fragment-appended value
+    when it holds a list.
+    """
+    raw = existing["indexing"].get("project_memory_dirs")
+    if isinstance(raw, list):
+        return list(raw)
+    # A fragment may be valid only under the target file's profile. A
+    # context-free comparand would discard its entire indexing section and
+    # let the registrar's REPLACE-on-load write hide existing roots. Replay
+    # the exact data read, with no migration or final runtime validation:
+    # registration can repair an otherwise incomplete config and must not
+    # consult a different config.json.
+    from memtomem.config_signature import _build_config
+
+    loaded = _build_config(
+        quiet=True,
+        validate_profile=False,
+        _override_snapshot=_ConfigFileSnapshot(path, data=existing),
+    )
+    return list(loaded.indexing.project_memory_dirs)
+
+
+def _resolved_dirs(dirs: Iterable[object]) -> set[Path]:
+    return {Path(str(d)).expanduser().resolve() for d in dirs if isinstance(d, (str, Path))}
+
+
+def project_memory_dir_registered(target_dir: Path, config_path: Path | None = None) -> bool:
+    """Whether :func:`register_project_memory_dir` would leave the config as it is.
+
+    Takes no lock, since writers publish config.json with an atomic replace,
+    so the answer can be stale by the time a registration runs. It is not
+    whether the running configuration holds the tier: an environment variable
+    replaces a saved list. Raises what the registration read raises.
+    """
+    resolved = canonical_project_tier_dir(target_dir)
+    path = config_path if config_path is not None else _override_path()
+    existing = _read_registration_config(path)
+    return resolved in _resolved_dirs(_registration_list(existing, path))
+
+
 def register_project_memory_dir(target_dir: Path, config_path: Path | None = None) -> bool:
     """Append *target_dir* to ``indexing.project_memory_dirs`` in config.json.
 
@@ -3920,66 +4004,14 @@ def register_project_memory_dir(target_dir: Path, config_path: Path | None = Non
     tier directory, ``TimeoutError`` when another writer holds the config
     lock, and ``OSError`` when the write itself fails.
     """
-    import json as _json
-
-    resolved = target_dir.expanduser().resolve()
-    # Must be ``<project_root>/.memtomem/memories[.local]`` with a NON-EMPTY
-    # project root above ``.memtomem`` — the scope classifier only matches
-    # ``/.memtomem/...`` at a positive offset (something before the marker),
-    # so a root-level ``/.memtomem/memories`` would register but never
-    # classify as a project tier. ``project_root == project_root.parent`` is
-    # true only at the filesystem root.
-    memtomem_dir = resolved.parent
-    project_root = memtomem_dir.parent
-    if (
-        resolved.name not in ("memories", "memories.local")
-        or memtomem_dir.name != ".memtomem"
-        or not project_root.name
-        or project_root == project_root.parent
-    ):
-        raise ValueError(
-            f"not a project memory tier directory: {resolved} "
-            "(expected <project>/.memtomem/memories or <project>/.memtomem/memories.local)"
-        )
-
+    resolved = canonical_project_tier_dir(target_dir)
     path = config_path if config_path is not None else _override_path()
 
     with _config_write_lock(path):
-        existing: dict = {}
-        if path.exists():
-            existing = _json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(existing, dict):
-            raise ValueError(f"config file is not a JSON object: {path}")
-
-        indexing = existing.get("indexing")
-        if not isinstance(indexing, dict):
-            indexing = {}
-            existing["indexing"] = indexing
-
-        # Effective list mirrors load semantics: config.json REPLACES the
-        # fragment-appended value when the key is present.
-        raw = indexing.get("project_memory_dirs")
-        if isinstance(raw, list):
-            effective: list[object] = list(raw)
-        else:
-            # A fragment may be valid only under the target file's profile.
-            # A context-free comparand would discard its entire indexing
-            # section and let this REPLACE-on-load write hide existing roots.
-            # Replay the exact target read under this lock, with no migration
-            # or final runtime validation: registration can repair an otherwise
-            # incomplete config and must not consult a different config.json.
-            from memtomem.config_signature import _build_config
-
-            loaded = _build_config(
-                quiet=True,
-                validate_profile=False,
-                _override_snapshot=_ConfigFileSnapshot(path, data=existing),
-            )
-            effective = list(loaded.indexing.project_memory_dirs)
-
-        registered = {
-            Path(str(d)).expanduser().resolve() for d in effective if isinstance(d, (str, Path))
-        }
+        existing = _read_registration_config(path)
+        indexing = existing["indexing"]
+        effective = _registration_list(existing, path)
+        registered = _resolved_dirs(effective)
         if resolved in registered:
             return False
 

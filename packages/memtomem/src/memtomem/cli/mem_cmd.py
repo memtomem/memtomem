@@ -22,7 +22,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import stat
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from collections.abc import Iterator
 from typing import cast, get_args
@@ -31,16 +33,24 @@ import click
 
 from memtomem.cli._errors import exit_json_failure, raise_cli_error
 
+from memtomem import config as _config
 from memtomem import privacy
 from memtomem.cli.context_cmd import (
     GITIGNORE_IS_LINK,
     _append_gitignore_marker,
     _find_project_root,
+    gitignore_marker_state,
 )
-from memtomem.config import TargetScope, register_project_memory_dir
+from memtomem.config import (
+    TargetScope,
+    canonical_project_tier_dir,
+    project_memory_dir_registered,
+    register_project_memory_dir,
+)
 from memtomem.memory_scope import (
     MemoryScopeError,
     ProjectEntryRelinked,
+    project_tier_dir,
     resolve_project_tier_write_dir,
 )
 
@@ -88,6 +98,178 @@ def _resolve_source_filter(source: str) -> tuple[Path | None, Path | None]:
     )
 
 
+def _has_project_marker(root: Path) -> bool:
+    return (root / ".git").exists() or (root / "pyproject.toml").exists()
+
+
+def _no_project_root_message(root: Path) -> str:
+    return (
+        f"mm mem init requires a project root (with .git or pyproject.toml); "
+        f"none found at or above {root}. Run `git init` first."
+    )
+
+
+def _no_git_repo_message(root: Path) -> str:
+    return (
+        f"--scope=project_local needs a git repository at {root} so the "
+        "draft tier stays gitignored; without one a later `git init` "
+        "would start tracking it. Run `git init` first, then re-run "
+        "(or use --scope=project_shared for a git-tracked tier)."
+    )
+
+
+def _gitignore_link_message() -> str:
+    return (
+        f"{ProjectEntryRelinked('.gitignore')} Aborting before registration so "
+        "the project_local tier is never registered without git protection."
+    )
+
+
+@dataclass
+class _InitRefusal:
+    reason: str
+    message: str
+
+
+@dataclass
+class _InitReport:
+    """``mm mem init --dry-run``: what is there now, not what a run will do.
+
+    A field stays ``None`` when a refusal was found before it was looked at.
+    """
+
+    scope: str
+    project_root: str
+    config_path: str
+    needs_confirmation: bool
+    dry_run: bool = True
+    config_dir_resolved: str | None = None
+    tier_dir: str | None = None
+    tier_dir_exists: bool | None = None
+    registered: bool | None = None
+    gitignore: str | None = None
+    ready: bool = False
+    refusal: _InitRefusal | None = None
+
+    def refuse(self, reason: str, message: str) -> _InitReport:
+        self.refusal = _InitRefusal(reason, message)
+        return self
+
+
+def _non_directory_entry(root: Path, tier: Path) -> str | None:
+    """The first of ``.memtomem`` and the tier that exists and is not a directory."""
+    for entry in (tier.parent, tier):
+        try:
+            mode = os.lstat(entry).st_mode
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        if not stat.S_ISDIR(mode):
+            return entry.relative_to(root).as_posix()
+    return None
+
+
+def _inspect_init(scope: TargetScope, *, needs_confirmation: bool) -> _InitReport:
+    """Report the state ``mm mem init`` would start from. Writes nothing.
+
+    Looks in the order the command does and stops at the first refusal. Raises
+    what reading the configuration raises.
+    """
+    root = _find_project_root()
+    config_path = _config._override_path()
+    report = _InitReport(
+        scope=scope,
+        project_root=str(root),
+        config_path=str(config_path),
+        needs_confirmation=needs_confirmation,
+    )
+    if not _has_project_marker(root):
+        return report.refuse("no_project_root", _no_project_root_message(root))
+
+    try:
+        tier_dir = resolve_project_tier_write_dir(scope, root)
+    except MemoryScopeError as exc:
+        return report.refuse("tier_relinked", str(exc))
+    report.tier_dir = str(tier_dir)
+
+    if scope == "project_local":
+        if not (root / ".git").exists():
+            return report.refuse("no_git_repo", _no_git_repo_message(root))
+        report.gitignore = gitignore_marker_state(root)
+        if report.gitignore == "is_link":
+            return report.refuse("gitignore_link", _gitignore_link_message())
+        if report.gitignore == "not_regular":
+            return report.refuse(
+                "gitignore_not_regular", f"{root / '.gitignore'} is not a regular file."
+            )
+        if report.gitignore == "unreadable":
+            return report.refuse(
+                "gitignore_unreadable", f"{root / '.gitignore'} cannot be read as UTF-8 text."
+            )
+    else:
+        report.gitignore = "not_applicable"
+
+    blocker = _non_directory_entry(root, project_tier_dir(scope, root))
+    if blocker is not None:
+        return report.refuse("tier_not_directory", f"{root / blocker} is not a directory.")
+    report.tier_dir_exists = tier_dir.is_dir()
+
+    try:
+        canonical_project_tier_dir(tier_dir)
+    except ValueError as exc:
+        return report.refuse("tier_path_invalid", str(exc))
+    report.config_dir_resolved = str(config_path.parent.resolve())
+    report.registered = project_memory_dir_registered(tier_dir)
+
+    report.ready = (
+        not needs_confirmation
+        and report.tier_dir_exists
+        and report.registered
+        and report.gitignore in ("present", "not_applicable")
+    )
+    return report
+
+
+def _echo_init_report(report: _InitReport, *, as_json: bool) -> None:
+    if as_json:
+        click.echo(json.dumps(asdict(report)))
+        return
+
+    def show(value: object) -> str:
+        if value is None:
+            return "not checked"
+        if isinstance(value, bool):
+            return "yes" if value else "no"
+        return str(value)
+
+    click.echo("Dry run: nothing was changed. This reports the current state only.")
+    for label, value in (
+        ("Scope", report.scope),
+        ("Project root", report.project_root),
+        ("Tier directory", report.tier_dir),
+        ("Tier directory exists", report.tier_dir_exists),
+        ("Config file", report.config_path),
+        ("Config directory resolves to", report.config_dir_resolved),
+        ("Registered (a run would not add it)", report.registered),
+        (".gitignore marker", report.gitignore),
+        ("Needs confirmation", report.needs_confirmation),
+        ("Ready", report.ready),
+    ):
+        click.echo(f"  {label}: {show(value)}")
+    if report.refusal is not None:
+        click.echo(f"  Refusal ({report.refusal.reason}): {report.refusal.message}")
+
+
+def _run_init_dry_run(scope: TargetScope, *, needs_confirmation: bool, as_json: bool) -> None:
+    try:
+        report = _inspect_init(scope, needs_confirmation=needs_confirmation)
+    except Exception as exc:  # any configuration read failure is the answer
+        failure = click.ClickException(str(exc) or type(exc).__name__)
+        if as_json:
+            exit_json_failure(failure, shape="error")
+        raise failure from exc
+    _echo_init_report(report, as_json=as_json)
+
+
 @mem.command("init")
 @click.option(
     "--scope",
@@ -111,7 +293,23 @@ def _resolve_source_filter(source: str) -> tuple[Path | None, Path | None]:
         "interactively) when --scope=project_shared."
     ),
 )
-def init_cmd(scope: str, confirm_project_shared: bool) -> None:
+@click.option(
+    "--dry-run",
+    is_flag=True,
+    default=False,
+    help=(
+        "Report the project root, tier, configuration and .gitignore state and "
+        "write nothing. Exits 0 when a report is printed, a refusal included."
+    ),
+)
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    default=False,
+    help="With --dry-run, print the report as one JSON object.",
+)
+def init_cmd(scope: str, confirm_project_shared: bool, dry_run: bool, as_json: bool) -> None:
     """Create and register the project memory tier for the current project.
 
     ADR-0011 project-tier writes (``mm add`` / MCP ``mem_add`` with
@@ -130,14 +328,26 @@ def init_cmd(scope: str, confirm_project_shared: bool) -> None:
     ``.gitignore`` write aborts so the local tier is never registered
     unprotected. Deliberately CLI-only: exposing registration over MCP
     would let the same principal the gate blocks self-authorize (#1700).
+
+    ``--dry-run`` reports the current state and writes nothing. A later run
+    checks everything again; one that reaches registration takes the config
+    lock, so it creates ``~/.memtomem/.config.json.lock`` when absent, even
+    when the report says ready. The ``.gitignore`` line says whether the marker text is in the
+    file, not whether Git ignores the tier.
     """
-    root = _find_project_root()
-    has_signal = (root / ".git").exists() or (root / "pyproject.toml").exists()
-    if not has_signal:
-        raise click.ClickException(
-            f"mm mem init requires a project root (with .git or pyproject.toml); "
-            f"none found at or above {root}. Run `git init` first."
+    if as_json and not dry_run:
+        raise click.UsageError("--json requires --dry-run.")
+    if dry_run:
+        _run_init_dry_run(
+            cast(TargetScope, scope),
+            needs_confirmation=scope == "project_shared" and not confirm_project_shared,
+            as_json=as_json,
         )
+        return
+
+    root = _find_project_root()
+    if not _has_project_marker(root):
+        raise click.ClickException(_no_project_root_message(root))
 
     # Gate B — same disclosure as ``mm context init --scope=project_shared``
     # (ADR-0011 §5). Registration only creates an empty directory, but it
@@ -176,12 +386,7 @@ def init_cmd(scope: str, confirm_project_shared: bool) -> None:
     # would be tracked). Refuse instead of warning-and-registering.
     if scope == "project_local":
         if not (root / ".git").exists():
-            raise click.ClickException(
-                f"--scope=project_local needs a git repository at {root} so the "
-                "draft tier stays gitignored; without one a later `git init` "
-                "would start tracking it. Run `git init` first, then re-run "
-                "(or use --scope=project_shared for a git-tracked tier)."
-            )
+            raise click.ClickException(_no_git_repo_message(root))
         try:
             wrote, msg = _append_gitignore_marker(root)
         except OSError as exc:
@@ -191,10 +396,7 @@ def init_cmd(scope: str, confirm_project_shared: bool) -> None:
                 "is never registered without git protection."
             ) from exc
         if msg == GITIGNORE_IS_LINK:
-            raise click.ClickException(
-                f"{ProjectEntryRelinked('.gitignore')} Aborting before registration so "
-                "the project_local tier is never registered without git protection."
-            )
+            raise click.ClickException(_gitignore_link_message())
         if wrote:
             click.secho(
                 "  Appended .gitignore marker (.memtomem/*.local/, .memtomem/.staging/)",

@@ -7,6 +7,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Added
 
+- **`mm mem init --dry-run` reports what it would start from and writes nothing (#3797).** It shows
+  the project root, the tier directory, the config file, whether the tier is already registered,
+  the `.gitignore` marker state, and the first refusal found, with `--json` for one object. The
+  report describes the current state; a run checks everything again. The marker state is the text
+  check `mm mem init` makes, not Git's answer (#3796).
+
 - **A runnable review-queue example (`examples/workflows/review_queue.py`).** It proposes two
   memories through `mem_candidate_propose` on a real stdio server, approves one and rejects the
   other with `mm review`, and checks that a fresh server finds only the approved one. It runs
