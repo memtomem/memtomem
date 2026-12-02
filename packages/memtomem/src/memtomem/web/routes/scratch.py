@@ -14,6 +14,7 @@ from memtomem.storage.sqlite_helpers import norm_path
 from memtomem.source_provenance import (
     EXCLUDED_TARGET_DETAIL,
     READ_ONLY_TARGET_DETAIL,
+    UnsupportedSourceError,
 )
 from memtomem.web.deps import get_config, get_index_engine, get_search_pipeline, get_storage
 from memtomem.web.routes._writer_wait import (
@@ -276,7 +277,10 @@ async def promote_scratch(
             from memtomem.tools.memory_writer import SourceChangedError, read_for_append
 
             needs_valve = guard.decision == "bypassed"
-            judged = await _asyncio.to_thread(read_for_append, target)
+            try:
+                judged = await _asyncio.to_thread(read_for_append, target)
+            except UnsupportedSourceError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
             preflight = await _asyncio.to_thread(
                 index_engine.preflight_mutation,
                 target,

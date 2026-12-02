@@ -14,6 +14,34 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   `params={"category": "Tags"}`, `" tags "` and `"Multi-Agent"` now open the `tags` and
   `multi_agent` pages instead of answering `Unknown category`; surrounding space, case and `-`
   for `_` are ignored, for the retired `advanced` and `ingest` names too.
+- **A `mem_do` help category longer than 64 characters is refused without being echoed (#3870).**
+  An action name already was; an unknown category of any length came back whole in the reply.
+  As for an action name, the limit counts surrounding spaces.
+
+### Fixed
+
+- **On Windows, a live-collection credential is kept under one Credential Manager target, so
+  an older token cannot come back (#3856).** When a credential was replaced, keyring's Windows
+  backend copied the existing one to a second
+  `<collection>@memtomem.live-collections.<collection>` target and read that copy when the
+  primary target was missing, so a disconnect interrupted between its two deletes left the old
+  token in use. memtomem now reads and writes only the primary target. A copy left by an earlier
+  version stays in Credential Manager until the next save or disconnect, which remove it before
+  anything else; until then it is never read. A save refuses a primary target that names another
+  user, and disconnect leaves such targets untouched. On every platform, a failed save writes the
+  previous value back only when the store lost it. macOS still stores credentials through keyring.
+
+- **A chunk edit or delete no longer waits on a source replaced by a named pipe, or rewrites one
+  already past the size the indexer reads (#3805).** The four rewrites (`mem_edit`,
+  `mem_delete`, and `PATCH` / `DELETE /api/chunks/{id}`) read the source with a blocking open
+  while holding its locks, so a named pipe at the path stopped that write and every later one to
+  the source. The read is now non-blocking, and a path that opens as a pipe or a device is
+  refused with `source_not_regular` (409 on the web). The checks ahead of the read keep their
+  own answers: a delete that already finds a pipe there, and a chunk stored read-only. Appends
+  (`mem_add`, `mem_batch_add`, scratch promotion, `POST /api/add`) refuse it the same way. A
+  source past the 10 MB the indexer reads is refused for a rewrite with `source_too_large`: it
+  used to be rewritten and reported as done while the re-index skipped the file, which left the
+  old chunks searchable after an edit or an MCP delete.
 
 ## [0.7.16] — 2026-12-02
 

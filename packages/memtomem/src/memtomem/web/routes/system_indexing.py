@@ -23,6 +23,7 @@ from memtomem.source_provenance import (
     ExcludedSourceError,
     ReadOnlySourceError,
     UPLOAD_DIR,
+    UnsupportedSourceError,
 )
 from memtomem.web.deps import (
     get_config,
@@ -1044,7 +1045,10 @@ async def add_memory(
             from memtomem.web.routes import system as _sys
 
             needs_valve = guard.decision == "bypassed"
-            judged = await _asyncio.to_thread(read_for_append, target)
+            try:
+                judged = await _asyncio.to_thread(read_for_append, target)
+            except UnsupportedSourceError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
             preflight = await _asyncio.to_thread(
                 index_engine.preflight_mutation,
                 target,
