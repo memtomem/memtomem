@@ -108,8 +108,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   scratch promotion. While `file=` is checked, a `file=` that names no file (`"."`), one that
   cannot be resolved, and a configured memory directory that cannot be resolved are refused
   without naming a path; `"."` and a symlink loop on the path used to report an internal error
-  carrying the absolute path. A registered directory that fails to resolve during the
-  project-context lookup that a project-scoped call makes first is not covered.
+  carrying the absolute path. The project-context lookup a project-scoped call makes before
+  that check and the scope classification after it are bounded the same way (#3831). The
+  checks run just before the append (excluded and read-only targets, the existing file's
+  content) are not, nor is a call without `file=`, nor a directory that already fails to
+  resolve when the server initializes (#2843).
   `mem_delete(source_file=)` is unchanged.
 
 - **The detail view and the related-chunks preview no longer show a note's YAML frontmatter as
