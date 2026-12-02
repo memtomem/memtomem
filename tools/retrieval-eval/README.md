@@ -101,8 +101,32 @@ the balanced `[1.0, 1.0]` BM25/dense weighting.
 
 ## Metrics
 
-- Recall@10 and MRR@10 use primary-tag binary relevance.
-- nDCG@10 uses primary `1.0` and secondary `0.5` graded relevance.
+- Recall@10 and MRR@10 count only chunks of grade `1.0`; nDCG@10 also credits
+  grade `0.5` where the rule assigns it. Which chunks get a grade depends on the
+  baseline.
+- The original portfolio (`baseline_v0.3.8.json`,
+  `calibrate_portfolio.py:build_relevance`) applies one tag rule to every query
+  type, over chunks in the query's language: grade `1.0` when the chunk's primary
+  tag is one of the query's targets, otherwise grade `0.5` when one of its
+  secondary tags is. Genre is not part of the label.
+- The v2 holdout (`baseline_v2.json`, `benchmark_v2.py:build_qrels`) uses the same
+  two tag grades for `direct`, `paraphrase`, `underspecified` and `multi_topic`.
+  Two types use another rule, with grade `1.0` only:
+  - `genre_primary`: the chunk has a target's topic **and** the query's genre. The
+    subtopic is ignored.
+  - `negation`: the chunk's primary tag is a target **and** it has the query's
+    genre. A chunk whose primary tag is a target but whose genre is another is a
+    hard negative.
+
+  The single-language tracks count chunks of the query's language; the
+  cross-language track counts both languages.
+- So the original portfolio's `genre_primary` and `negation` Recall, MRR and nDCG
+  floors are regression floors under a subtopic-only rule: those scores measure
+  tag relevance and enforce no genre constraint. v2 is the capability reading for
+  those two types. A gap between the two baselines cannot be attributed to the
+  relevance rule alone: v2 also uses a different query set, indexes one language
+  in its English and Korean tracks, and uses a different model in its English
+  track.
 - The original 100-query portfolio (`baseline_v0.3.8.json`) sets each
   per-language/query-type floor to `round(10-run mean * 0.85, 2)`. The 15%
   margin covers observed cross-platform ONNX numeric variation while retaining
