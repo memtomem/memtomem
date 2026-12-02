@@ -14,6 +14,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   `params={"category": "Tags"}`, `" tags "` and `"Multi-Agent"` now open the `tags` and
   `multi_agent` pages instead of answering `Unknown category`; surrounding space, case and `-`
   for `_` are ignored, for the retired `advanced` and `ingest` names too.
+- **A `mem_do` help category longer than 64 characters is refused without being echoed (#3870).**
+  An action name already was; an unknown category of any length came back whole in the reply.
+  As for an action name, the limit counts surrounding spaces.
 
 ## [0.7.16] — 2026-12-02
 
