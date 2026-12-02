@@ -11,7 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 
 from memtomem.embedding.probe import embed_document_probe
 from memtomem.errors import NamespaceResolutionError
-from memtomem.indexing.scope_guard import scope_held_notice
+from memtomem.indexing.scope_guard import path_changed_detail, scope_held_notice
 from memtomem.models import InvalidFilterSyntaxError, NamespaceFilter
 from memtomem.search.visibility import resolve_visible_chunk
 from memtomem.storage.base import WRITER_WAIT_S
@@ -40,6 +40,7 @@ from memtomem.tools.memory_writer import (
     OpenFenceEditError,
     SourceBase,
     SourceChangedError,
+    SourcePathChangedError,
     SourceRemovedError,
     SourceReplacedError,
     StoredReadOnlyError,
@@ -48,8 +49,7 @@ from memtomem.tools.memory_writer import (
     non_lf_line_break_refusal,
     open_fence_delete_refusal,
     open_fence_edit_refusal,
-    read_pre_image,
-    read_with_source_key,
+    read_bound_pre_image,
     remove_lines,
     replace_chunk_body,
     restore_pre_image_quietly,
@@ -972,9 +972,11 @@ async def delete_chunk(
                 from memtomem.tools.memory_mutation import outcome_after_restore
 
                 try:
-                    pre_image, source_path = await asyncio.to_thread(
-                        read_with_source_key, read_pre_image, source
-                    )
+                    pre_image, source_path = await asyncio.to_thread(read_bound_pre_image, source)
+                except SourcePathChangedError as exc:
+                    # A directory on the key's path replaced since the check
+                    # above: nothing it led to is judged or held (#3806).
+                    raise index_blocked_http(path_changed_detail(source.name, op="delete")) from exc
                 except OSError as exc:
                     # A chunk stored read-only whose source cannot be read keeps
                     # the read-only refusal (#3793); a removal still raises.

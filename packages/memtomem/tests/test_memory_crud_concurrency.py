@@ -688,14 +688,14 @@ class TestForwardWriteAgainstExternalRemoval:
         describes, and it leaves the production write untouched so the refusal
         under test is the helper's own.
         """
-        real_read = memory_crud.read_pre_image
+        real_read = memory_crud.read_bound_pre_image
 
         def read_then_sabotage(path):
-            pre = real_read(path)
+            read = real_read(path)
             sabotage(path)
-            return pre
+            return read
 
-        monkeypatch.setattr(memory_crud, "read_pre_image", read_then_sabotage)
+        monkeypatch.setattr(memory_crud, "read_bound_pre_image", read_then_sabotage)
 
     @staticmethod
     def _count_restores(monkeypatch):

@@ -1,0 +1,407 @@
+"""A chunk rewrite reads the source its stored key names, or nothing (#3806).
+
+``IndexEngine.rewrite_refusal`` checks that the stored key still resolves to
+itself before a rewrite reads the source. A parent directory replaced by a
+symlink after that check used to be followed by the pre-image read, so the
+privacy preflight judged another file's bytes and held a file nobody asked
+about. The read now walks the key one component at a time without following a
+link (where the platform can), checks the resolution after it either way, and
+refuses before the preflight sees anything.
+
+Every surface test indexes both files clean, then gives the file behind the
+link a credential no tool scanned: a preflight that judges it refuses and holds
+it. The tests assert that nothing is refused by privacy and nothing is held,
+under either key.
+"""
+
+from __future__ import annotations
+
+import errno
+import io
+import os
+import stat
+import types
+from pathlib import Path
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+
+from helpers import StubCtx
+from memtomem.indexing import engine
+from memtomem.server.context import AppContext
+from memtomem.server.tools.memory_crud import mem_delete, mem_edit
+from memtomem.source_provenance import UnsupportedSourceError
+from memtomem.storage.sqlite_helpers import norm_path
+from memtomem.tools import memory_writer
+from memtomem.web.app import create_app
+from memtomem.web.routes._errors import INDEX_BLOCKED
+from memtomem.web.deps import require_configured
+from test_pre_image_bounded_read import _release_a_blocked_reader
+
+_NOTE = "## Plans\n\nprivate falcon roadmap\n\n## Later\n\nsecond falcon item\n"
+_SECRET = "\n## Keys\n\naws " + "AKIA" + "IOSFODNN7EXAMPLE" + "\n"
+_REFUSED = "could not verify that the path still names the indexed source"
+# Read once: a test that forces the fallback changes the module flag.
+_CAN_WALK = getattr(memory_writer, "_WALKS", True)
+_OPS = ("mcp_edit", "mcp_delete", "web_edit", "web_delete")
+needs_symlinks = pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")
+needs_walk = pytest.mark.skipif(not _CAN_WALK, reason="this platform reads by path, not by walk")
+# Each reader the platform has: the walk only where it exists, so the fallback
+# is never run twice under the walk's name.
+BOTH_READERS = pytest.mark.parametrize(
+    "walks", [pytest.param(True, id="walk", marks=needs_walk), pytest.param(False, id="fallback")]
+)
+
+
+def _project(base: Path, name: str) -> Path:
+    root = base / name
+    (root / ".git").mkdir(parents=True)
+    local = root / ".memtomem" / "memories.local"
+    local.mkdir(parents=True)
+    return local.resolve()
+
+
+def _holds(comp) -> dict[str, str]:
+    rows = comp.storage._get_db().execute("SELECT source_file, reason FROM held_sources")
+    return {row[0]: row[1] for row in rows.fetchall()}
+
+
+def _web_client(comp):
+    app = create_app(lifespan=None, mode="dev")
+    for name in ("storage", "index_engine", "search_pipeline", "config"):
+        setattr(app.state, name, getattr(comp, name))
+    app.state.project_root = None
+    app.state.csrf_enforce = False
+    app.dependency_overrides[require_configured] = lambda: None
+    return AsyncClient(
+        transport=ASGITransport(app=app, raise_app_exceptions=False), base_url="http://test"
+    )
+
+
+class _Race:
+    """Two same-named notes in two projects, and the swap of one's directory for a link."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        a_local = _project(tmp_path, "a")
+        b_local = _project(tmp_path, "b")
+        self.locals = [a_local, b_local]
+        self.topic = a_local / "topic"
+        self.topic.mkdir()
+        self.aside = a_local / "topic-real"
+        self.other_dir = b_local / "topic"
+        self.other_dir.mkdir()
+        self.note = self.topic / "note.md"
+        self.other = self.other_dir / "note.md"
+        self.note_key = Path(norm_path(self.note))
+        self.swaps = 0
+        self.put_backs = 0
+
+    def swap(self) -> None:
+        """Put a link to the other project's directory where the note's directory was."""
+        self.topic.rename(self.aside)
+        self.topic.symlink_to(self.other_dir, target_is_directory=True)
+        self.swaps += 1
+
+    def put_back(self) -> None:
+        self.topic.unlink()
+        self.aside.rename(self.topic)
+        self.put_backs += 1
+
+
+async def _setup(comp, tmp_path: Path, monkeypatch) -> tuple[_Race, str]:
+    race = _Race(tmp_path)
+    comp.config.indexing.project_memory_dirs = race.locals
+    monkeypatch.chdir(race.locals[0].parent.parent)
+    for path in (race.note, race.other):
+        path.write_text(_NOTE, encoding="utf-8")
+        stats = await comp.index_engine.index_file(path)
+        assert stats.indexed_chunks, stats
+    with race.other.open("a", encoding="utf-8") as fh:
+        fh.write(_SECRET)
+    rows = await comp.storage.list_chunks_by_source(race.note, limit=None)
+    chunk_id = next(str(c.id) for c in rows if "roadmap" in c.content)
+
+    real_refusal = comp.index_engine.rewrite_refusal
+
+    async def refusal_then_swap(*args, **kwargs):
+        answer = await real_refusal(*args, **kwargs)
+        race.swap()
+        return answer
+
+    monkeypatch.setattr(comp.index_engine, "rewrite_refusal", refusal_then_swap)
+    return race, chunk_id
+
+
+async def _rewrite(comp, op: str, chunk_id: str) -> str:
+    """The refusal text the surface answered with."""
+    if op.startswith("mcp_"):
+        ctx = StubCtx(AppContext.from_components(comp))
+        if op == "mcp_edit":
+            return await mem_edit(chunk_id=chunk_id, new_content="revised", ctx=ctx)
+        return await mem_delete(chunk_id=chunk_id, ctx=ctx)
+    async with _web_client(comp) as client:
+        if op == "web_edit":
+            resp = await client.patch(f"/api/chunks/{chunk_id}", json={"new_content": "revised"})
+        else:
+            resp = await client.delete(f"/api/chunks/{chunk_id}")
+    assert resp.status_code == 409, resp.text
+    # The shape ``index_blocked_http`` gives every rewrite refusal, as
+    # ``rewrite_refusal``'s own refusals answer.
+    detail = resp.json()["detail"]
+    assert detail["detail"] == INDEX_BLOCKED, detail
+    assert detail["written"] is False, detail
+    return detail["message"]
+
+
+async def _note_rows(comp, race: _Race) -> list[tuple[str, str]]:
+    """The note's rows by its stored key, never by resolving the path, which a link redirects."""
+    rows = await comp.storage.list_chunks_by_source(race.note_key, limit=None, as_stored=True)
+    return sorted((str(c.id), c.content) for c in rows)
+
+
+async def _assert_refused_untouched(
+    comp, race: _Race, text: str, note_rows: list[tuple[str, str]]
+) -> None:
+    assert _REFUSED in text, text
+    assert _holds(comp) == {}
+    # Read through the real directory: the link may still be in place.
+    real_note = (race.aside if race.aside.exists() else race.topic) / "note.md"
+    assert real_note.read_text(encoding="utf-8") == _NOTE
+    assert race.other.read_text(encoding="utf-8") == _NOTE + _SECRET
+    assert note_rows
+    assert await _note_rows(comp, race) == note_rows
+
+
+@pytest.mark.asyncio
+@needs_symlinks
+@BOTH_READERS
+@pytest.mark.parametrize("op", _OPS)
+async def test_a_directory_relinked_after_the_check_is_refused_unread(
+    bm25_only_components, tmp_path: Path, monkeypatch, op: str, walks: bool
+) -> None:
+    comp, _ = bm25_only_components
+    monkeypatch.setattr(memory_writer, "_WALKS", walks, raising=False)
+    race, chunk_id = await _setup(comp, tmp_path, monkeypatch)
+    note_rows = await _note_rows(comp, race)
+
+    text = await _rewrite(comp, op, chunk_id)
+
+    assert race.swaps == 1
+    await _assert_refused_untouched(comp, race, text, note_rows)
+
+
+@pytest.mark.asyncio
+@needs_symlinks
+@needs_walk
+@pytest.mark.parametrize("op", _OPS)
+async def test_a_link_taken_away_before_the_resolution_is_still_refused(
+    bm25_only_components, tmp_path: Path, monkeypatch, op: str
+) -> None:
+    """The link stands only while the source is opened: only the walk can see it."""
+    comp, _ = bm25_only_components
+    race, chunk_id = await _setup(comp, tmp_path, monkeypatch)
+    note_rows = await _note_rows(comp, race)
+    real_resolve = memory_writer.resolve_path
+
+    def put_back_then_resolve(path):
+        if race.put_backs == 0 and race.topic.is_symlink():
+            race.put_back()
+        return real_resolve(path)
+
+    monkeypatch.setattr(memory_writer, "resolve_path", put_back_then_resolve)
+
+    text = await _rewrite(comp, op, chunk_id)
+
+    assert race.swaps == 1
+    await _assert_refused_untouched(comp, race, text, note_rows)
+
+
+# ---------------------------------------------------------------------------
+# The reader itself
+# ---------------------------------------------------------------------------
+
+
+def _key(path: Path) -> Path:
+    return Path(norm_path(path))
+
+
+def test_a_plain_read_gives_bytes_identity_and_the_key(tmp_path: Path) -> None:
+    note = tmp_path / "d" / "note.md"
+    note.parent.mkdir()
+    note.write_bytes(b"one\r\ntwo\n")
+    key = _key(note)
+
+    pre, source_path = memory_writer.read_bound_pre_image(key)
+
+    info = os.stat(note)
+    assert pre.data == b"one\r\ntwo\n"
+    assert pre.identity == (info.st_dev, info.st_ino)
+    assert str(source_path) == str(key)
+
+
+@BOTH_READERS
+@pytest.mark.parametrize("missing", ["leaf", "parent"])
+def test_a_missing_source_is_not_found(tmp_path: Path, monkeypatch, walks, missing) -> None:
+    monkeypatch.setattr(memory_writer, "_WALKS", walks, raising=False)
+    key = _key(tmp_path) / "d" / "note.md"
+    if missing == "leaf":
+        key.parent.mkdir()
+
+    with pytest.raises(FileNotFoundError):
+        memory_writer.read_bound_pre_image(key)
+
+
+@needs_symlinks
+@BOTH_READERS
+@pytest.mark.parametrize("where", ["leaf", "parent"])
+def test_a_link_on_the_key_is_refused(tmp_path: Path, monkeypatch, walks, where) -> None:
+    monkeypatch.setattr(memory_writer, "_WALKS", walks, raising=False)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "note.md").write_text("other\n", encoding="utf-8")
+    key = _key(tmp_path) / "d" / "note.md"
+    if where == "leaf":
+        key.parent.mkdir()
+        key.symlink_to(elsewhere / "note.md")
+    else:
+        key.parent.symlink_to(elsewhere, target_is_directory=True)
+
+    with pytest.raises(memory_writer.SourcePathChangedError):
+        memory_writer.read_bound_pre_image(key)
+
+
+@needs_walk
+def test_a_file_where_a_directory_was_is_refused(tmp_path: Path) -> None:
+    key = _key(tmp_path) / "d" / "note.md"
+    key.parent.write_text("not a directory\n", encoding="utf-8")
+
+    with pytest.raises(memory_writer.SourcePathChangedError):
+        memory_writer.read_bound_pre_image(key)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="named pipes are POSIX")
+@BOTH_READERS
+def test_a_pipe_keeps_its_refusal_without_waiting(tmp_path: Path, monkeypatch, walks) -> None:
+    """A reader that lost ``O_NONBLOCK`` is released by a writer and fails on the rescue."""
+    monkeypatch.setattr(memory_writer, "_WALKS", walks, raising=False)
+    pipe = _key(tmp_path) / "pipe.md"
+    os.mkfifo(pipe)
+
+    with _release_a_blocked_reader(pipe) as rescues:
+        with pytest.raises(UnsupportedSourceError):
+            memory_writer.read_bound_pre_image(pipe)
+
+    assert rescues == []
+
+
+@BOTH_READERS
+def test_an_oversized_source_keeps_its_refusal(tmp_path: Path, monkeypatch, walks) -> None:
+    monkeypatch.setattr(memory_writer, "_WALKS", walks, raising=False)
+    big = _key(tmp_path) / "big.md"
+    big.write_bytes(b"x" * 11)
+    monkeypatch.setattr(engine, "_MAX_INDEX_FILE_BYTES", 10)
+
+    with pytest.raises(UnsupportedSourceError) as raised:
+        memory_writer.read_bound_pre_image(big)
+
+    assert not isinstance(raised.value, memory_writer.SourcePathChangedError)
+
+
+@needs_symlinks
+@BOTH_READERS
+def test_an_oversized_file_behind_a_link_is_not_described(
+    tmp_path: Path, monkeypatch, walks
+) -> None:
+    """The refusal of a file the key does not name is the path refusal, not its size."""
+    monkeypatch.setattr(memory_writer, "_WALKS", walks, raising=False)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "note.md").write_bytes(b"x" * 11)
+    key = _key(tmp_path) / "d" / "note.md"
+    key.parent.symlink_to(elsewhere, target_is_directory=True)
+    monkeypatch.setattr(engine, "_MAX_INDEX_FILE_BYTES", 10)
+
+    with pytest.raises(memory_writer.SourcePathChangedError):
+        memory_writer.read_bound_pre_image(key)
+
+
+@BOTH_READERS
+def test_a_link_put_in_after_the_open_is_refused(tmp_path: Path, monkeypatch, walks) -> None:
+    """The resolution after the read must still name the key."""
+    monkeypatch.setattr(memory_writer, "_WALKS", walks, raising=False)
+    note = tmp_path / "note.md"
+    note.write_text("x\n", encoding="utf-8")
+    elsewhere = tmp_path / "elsewhere.md"
+    elsewhere.write_text("y\n", encoding="utf-8")
+    monkeypatch.setattr(memory_writer, "resolve_path", lambda path: elsewhere.resolve())
+
+    with pytest.raises(memory_writer.SourcePathChangedError):
+        memory_writer.read_bound_pre_image(_key(note))
+
+
+@BOTH_READERS
+def test_a_resolution_that_fails_after_the_read(tmp_path: Path, monkeypatch, walks) -> None:
+    """The walk proved the key, so the key stands; by path nothing confirms what was read."""
+    monkeypatch.setattr(memory_writer, "_WALKS", walks, raising=False)
+    note = tmp_path / "note.md"
+    note.write_text("x\n", encoding="utf-8")
+    key = _key(note)
+
+    def fails(path):
+        raise OSError(errno.EIO, "resolution failed")
+
+    monkeypatch.setattr(memory_writer, "resolve_path", fails)
+
+    if memory_writer._WALKS:
+        pre, source_path = memory_writer.read_bound_pre_image(key)
+        assert pre.data == b"x\n"
+        assert source_path == key
+    else:
+        with pytest.raises(memory_writer.SourcePathChangedError):
+            memory_writer.read_bound_pre_image(key)
+
+
+@needs_walk
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root ignores modes")
+def test_a_note_under_a_search_only_directory_reads(tmp_path: Path) -> None:
+    locked = tmp_path / "locked"
+    inner = locked / "inner"
+    inner.mkdir(parents=True)
+    note = inner / "note.md"
+    note.write_text("x\n", encoding="utf-8")
+    key = _key(note)
+    locked.chmod(stat.S_IXUSR)
+    try:
+        pre, _ = memory_writer.read_bound_pre_image(key)
+    finally:
+        locked.chmod(stat.S_IRWXU)
+    assert pre.data == b"x\n"
+
+
+@needs_walk
+def test_short_reads_still_give_the_whole_file(tmp_path: Path, monkeypatch) -> None:
+    """A read system call may return short of EOF; the pre-image is still the whole file."""
+    note = tmp_path / "note.md"
+    body = b"0123456789" * 7
+    note.write_bytes(body)
+    calls: list[int] = []
+
+    class ShortReads(io.FileIO):
+        """Every system call returns at most 3 bytes, whichever entry point asks."""
+
+        def readinto(self, buffer):
+            calls.append(len(buffer))
+            return super().readinto(memoryview(buffer)[:3])
+
+        def read(self, size=-1):
+            calls.append(size)
+            return super().read(3 if size is None or size < 0 else min(size, 3))
+
+    # The module's own ``io`` only, not the interpreter's.
+    shim = types.SimpleNamespace(**{**vars(io), "FileIO": ShortReads})
+    monkeypatch.setattr(memory_writer, "io", shim)
+
+    pre, _ = memory_writer.read_bound_pre_image(_key(note))
+
+    assert pre.data == body
+    assert len(calls) > 1

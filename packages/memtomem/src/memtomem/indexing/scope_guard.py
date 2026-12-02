@@ -118,6 +118,19 @@ def relinked_detail(name: str, *, op: str) -> str:
     )
 
 
+def path_changed_detail(name: str, *, op: str) -> str:
+    """The refusal for a rewrite whose pre-image read could not be bound to its key (#3806).
+
+    Unlike :func:`relinked_detail`, it claims only what was checked: the read
+    found a link or a non-directory on the key's path, or a resolution that did
+    not name the key, and cannot tell which.
+    """
+    return (
+        f"{op} refused: could not verify that the path still names the indexed source "
+        f"{name} (a link or another file may stand on it now); nothing was written."
+    )
+
+
 def twin_detail(key: str, twin: str, *, op: str, surface: RemedySurface = "neutral") -> str:
     """The refusal for a rewrite through a key whose file is also stored as ``twin`` (#3408).
 

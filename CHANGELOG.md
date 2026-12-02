@@ -40,6 +40,20 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   used to be rewritten and reported as done while the re-index skipped the file, which left the
   old chunks searchable after an edit or an MCP delete.
 
+- **A chunk edit or delete reads only the file its stored path names, and no longer judges or
+  holds another file behind a directory replaced by a symlink (#3806).** The four rewrites
+  checked that the stored path still resolved to itself, then opened it by path. A parent
+  directory replaced by a symlink between the two was followed: the privacy check judged the
+  other file's bytes, and a refusal held that file, or the note itself when the link was gone
+  again by the time the path was resolved. The read now walks the stored path one directory at a
+  time without following a link, checks the path's resolution after the read, and refuses with
+  "could not verify that the path still names the indexed source" (409 on the web) before
+  anything is judged, held or written. On Windows, which has no descriptor-relative open (and on
+  a Python without `O_PATH` or `O_SEARCH`), the read follows the path and only the check after it
+  runs: a link put in place and removed again
+  before that check is not seen there, and a source that opens but whose path cannot be
+  resolved is now refused there rather than rewritten.
+
 ## [0.7.16] — 2026-12-02
 
 A patch with one security advisory: a click in a note rendered in the Web UI could run the UI's

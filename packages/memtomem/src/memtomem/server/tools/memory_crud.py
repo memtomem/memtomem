@@ -14,7 +14,7 @@ from uuid import UUID
 from memtomem.config import TargetScope
 from memtomem.constants import writable_namespace_arg
 from memtomem.errors import RetryableError, StorageError
-from memtomem.indexing.scope_guard import scope_held_notice
+from memtomem.indexing.scope_guard import path_changed_detail, scope_held_notice
 from memtomem.memory_scope import NS_RETARGET_ATTEMPTS, MemoryScopeError, entry_is_link
 from memtomem.memory_scope import NS_RETARGET_EXHAUSTED_ERROR as _NS_RETARGET_EXHAUSTED
 from memtomem.server import mcp
@@ -54,14 +54,14 @@ from memtomem.tools.memory_writer import (
     OpenFenceEditError,
     RestoreOutcome,
     SourceChangedError,
+    SourcePathChangedError,
     StoredReadOnlyError,
     WrittenSource,
     explain_read_only_span,
     non_lf_line_break_refusal,
     open_fence_delete_refusal,
     open_fence_edit_refusal,
-    read_pre_image,
-    read_with_source_key,
+    read_bound_pre_image,
     restore_pre_image_quietly,
     valid_base_hash,
 )
@@ -678,13 +678,16 @@ async def _mutate_file_and_reindex(
     # inherit a mutation that happened in its predecessor.
     provenance_session_id = await capture_session_for_untracked_write(app)
     try:
-        pre_image, source_path = await asyncio.to_thread(
-            read_with_source_key, read_pre_image, source_file
-        )
+        pre_image, source_path = await asyncio.to_thread(read_bound_pre_image, source_file)
     except FileNotFoundError:
         # A missing source stays visible under ``retain_missing_dirs`` (#2833);
         # nothing has been read or written yet.
         return None, f"Error: {SOURCE_MISSING_DETAIL}"
+    except SourcePathChangedError:
+        # A directory on the key's path replaced since ``rewrite_refusal``
+        # checked it: nothing it led to is judged or held (#3806). Ahead of the
+        # read-only arm, as ``rewrite_refusal`` answers a relink ahead of it.
+        return None, f"Error: {path_changed_detail(source_file.name, op=f'mem_{op}')}"
     except OSError as exc:
         # A chunk stored read-only whose source cannot be read is refused as
         # it was before it was diagnosed (#3793); a write still raises.

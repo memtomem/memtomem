@@ -100,6 +100,16 @@ class SourceReplacedError(SourceChangedError):
     outcome = RestoreOutcome.source_replaced
 
 
+class SourcePathChangedError(SourceReplacedError):
+    """A stored key's pre-image read could not be bound to the file the key names (#3806).
+
+    Raised by :func:`read_bound_pre_image` before anything it read reaches a
+    caller: a link or a non-directory stands on the key's path, or the path's
+    resolution after the read does not name the key. The read cannot tell which,
+    so the caller's refusal says only that the path could not be verified.
+    """
+
+
 @dataclass(frozen=True, slots=True)
 class JudgedSource:
     """What a memory tool read before an append, and the preflight judged (#3289).
@@ -133,7 +143,7 @@ class WrittenSource:
     index that one under the tool's namespace and tags.
 
     ``source_path`` is the resolution taken with the read the preflight judged
-    (``JudgedSource.source_path``, or :func:`read_with_source_key`'s). It is
+    (``JudgedSource.source_path``, or :func:`read_bound_pre_image`'s). It is
     never resolved again: the re-index opens it as given, judges the content
     under it and keys its rows by it. ``identity`` is the ``(st_dev, st_ino)``
     of the descriptor the write went through, ``None`` where the filesystem
@@ -451,6 +461,15 @@ _HAS_DIR_FD = (
     and os.stat in os.supports_dir_fd
     and os.stat in os.supports_follow_symlinks
 )
+# Whether :func:`read_bound_pre_image` walks a stored key by descriptor. Only
+# with a search-only directory open: the ``O_RDONLY`` fallback would refuse a
+# note under a ``0o111`` ancestor that an open by path reads today.
+_WALKS = (
+    _HAS_DIR_FD
+    and _O_NOFOLLOW != 0
+    and _O_DIRECTORY != 0
+    and (hasattr(os, "O_PATH") or hasattr(os, "O_SEARCH"))
+)
 
 
 def _open_read_only(path: str, _flags: int) -> int:
@@ -683,16 +702,15 @@ def _enter_directory(parent_fd: int, name: str, source_path: Path) -> int:
     since ``O_PATH`` opens a symlink itself rather than refusing it on some
     kernels. Anything else at the name is a replacement.
     """
-    flags = _O_WALK | _O_DIRECTORY | _O_NOFOLLOW | _O_NONBLOCK
     try:
         try:
-            child = os.open(name, flags, dir_fd=parent_fd)
+            child = _walk_open(parent_fd, name)
         except FileNotFoundError:
             try:
                 os.mkdir(name, 0o777, dir_fd=parent_fd)
             except FileExistsError:
                 pass
-            child = os.open(name, flags, dir_fd=parent_fd)
+            child = _walk_open(parent_fd, name)
     except OSError as exc:
         if _occupied(name, dir_fd=parent_fd):
             raise SourceReplacedError(
@@ -700,16 +718,40 @@ def _enter_directory(parent_fd: int, name: str, source_path: Path) -> int:
                 "nothing was written"
             ) from exc
         raise
-    try:
-        if not stat.S_ISDIR(os.fstat(child).st_mode):
-            raise SourceReplacedError(
-                f"{source_path}: a directory on its path was replaced after it was read; "
-                "nothing was written"
-            )
-    except BaseException:
-        os.close(child)
-        raise
+    if _only_directory(child) is None:
+        raise SourceReplacedError(
+            f"{source_path}: a directory on its path was replaced after it was read; "
+            "nothing was written"
+        )
     return child
+
+
+def _walk_open(parent_fd: int, name: str) -> int:
+    """Open ``name`` under ``parent_fd`` as a directory without following a link: a walk step.
+
+    A failed open raises its own ``OSError``; a link at the name answers
+    ``ELOOP`` (Linux) or ``ENOTDIR`` (macOS). What opened is checked by
+    :func:`_only_directory`, outside the caller's handling of a failed open.
+    Shared by the create walk (:func:`_enter_directory`) and the read walk
+    (:func:`read_bound_pre_image`).
+    """
+    return os.open(name, _O_WALK | _O_DIRECTORY | _O_NOFOLLOW | _O_NONBLOCK, dir_fd=parent_fd)
+
+
+def _only_directory(fd: int) -> int | None:
+    """``fd`` if it is a directory, else ``None`` with ``fd`` closed.
+
+    ``O_PATH`` opens a symlink itself on some kernels rather than refusing it.
+    An ``fstat`` that fails closes ``fd`` and raises.
+    """
+    try:
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            return fd
+    except BaseException:
+        os.close(fd)
+        raise
+    os.close(fd)
+    return None
 
 
 def _create_judged_by_path(source_path: Path) -> IO[str]:
@@ -1416,17 +1458,22 @@ def read_pre_image(file_path: Path, *, bounded: bool = True) -> PreImage:
     ``UnicodeDecodeError`` on a file the mutation itself is about to reject —
     outside the caller's ``try``, where it could not be rolled back.
     """
+    with open(file_path, "rb", opener=_open_read_only) as f:
+        return _pre_image_of(f, bounded=bounded)
+
+
+def _pre_image_of(f: IO[bytes], *, bounded: bool) -> PreImage:
+    """The bytes and identity of the open file ``f``: :func:`read_pre_image`'s checks."""
     # Imported here: the engine imports this module.
     from memtomem.indexing.engine import _MAX_INDEX_FILE_BYTES
 
     limit = _MAX_INDEX_FILE_BYTES if bounded else None
-    with open(file_path, "rb", opener=_open_read_only) as f:
-        info = os.fstat(f.fileno())
-        if not stat.S_ISREG(info.st_mode):
-            raise UnsupportedSourceError(SOURCE_NOT_REGULAR_DETAIL)
-        if limit is not None and info.st_size > limit:
-            raise UnsupportedSourceError(source_too_large_detail(limit))
-        data = f.read() if limit is None else f.read(limit + 1)
+    info = os.fstat(f.fileno())
+    if not stat.S_ISREG(info.st_mode):
+        raise UnsupportedSourceError(SOURCE_NOT_REGULAR_DETAIL)
+    if limit is not None and info.st_size > limit:
+        raise UnsupportedSourceError(source_too_large_detail(limit))
+    data = f.read() if limit is None else f.read(limit + 1)
     if limit is not None and len(data) > limit:
         raise UnsupportedSourceError(source_too_large_detail(limit))
     identity = None if info.st_ino == 0 else (info.st_dev, info.st_ino)
@@ -1440,9 +1487,10 @@ def read_for_append(file_path: Path) -> JudgedSource:
     takes them, or ``b""`` and no identity when there is no file yet: a file
     that does not exist holds nothing. A path that opens as something other
     than a regular file raises ``UnsupportedSourceError``; one that does not
-    open raises its own ``OSError``. The size is not limited. The resolution follows at once, as
-    :func:`read_with_source_key` takes it, and is the path the preflight judges
-    the bytes under (``source_path``). Call it as one worker-thread call, so
+    open raises its own ``OSError``. The size is not limited. The resolution
+    follows at once and is the path the preflight judges the bytes under
+    (``source_path``); a resolution that raises ``OSError`` gives ``file_path``
+    as given. Call it as one worker-thread call, so
     the caller has no ``await`` between the read and the resolution.
     """
     try:
@@ -1461,29 +1509,138 @@ def read_for_append(file_path: Path) -> JudgedSource:
     )
 
 
-def read_with_source_key[T](read: Callable[[Path], T], file_path: Path) -> tuple[T, Path]:
-    """``read(file_path)``, and the path of the source it read, resolved right after it.
+def read_bound_pre_image(key: Path) -> tuple[PreImage, Path]:
+    """The pre-image of the file the stored key ``key`` names, and the path to judge it under.
 
-    For a memory tool that hands the bytes to ``IndexEngine.preflight_mutation``
-    as ``source_path``. The preflight judges the bytes under this path, not
-    under a later resolution of ``file_path``, and a refusal holds the source
-    under this path's stored key, so both must be the source whose bytes were
-    read. Resolved later, after an ``await``, a path replaced by a symlink
-    meanwhile would be judged under the link target's scope (#3191) and hold the
-    link's target (#3183). Call it as one worker-thread call, so the caller has
-    no ``await`` between the read and the resolution. Not seen: another process
-    swapping the path between the read and the resolution right after it.
+    For a chunk rewrite (#3806). ``IndexEngine.rewrite_refusal`` has checked
+    that the key resolves to itself, but a parent directory replaced by a
+    symlink after that check would be followed by an open by path, and the
+    privacy preflight would judge, refuse and hold another file. So the read is
+    bound to the key itself:
 
-    The path is not folded: the preflight compares it with registered roots and
-    manifest keys as the index gate does. Its stored key is
-    ``fold_path_form(str(path))``, which is ``norm_path(file_path)``, fallback
-    included: a resolution that raises ``OSError`` gives ``file_path`` as given.
+    - Where :data:`_WALKS`, the key is walked from its root one component at a
+      time by descriptor, each opened ``O_NOFOLLOW`` without making anything
+      (:func:`_walk_open`), and the leaf is opened ``O_NOFOLLOW`` under the last
+      one. The kernel resolves each name and refuses a link in the same
+      operation, so a link put on the path before the open is refused whether
+      or not it is taken away after. A stored key is a ``norm_path`` form, so a
+      link or a non-directory on it was not there when it was indexed.
+    - Otherwise (no ``dir_fd``, as on Windows; no search-only directory open;
+      a key that is not absolute) the key is opened by path, as
+      :func:`read_pre_image` opens it. Narrower: a link put in before the open
+      and taken away before the resolution below is not seen.
+
+    The checks :func:`read_pre_image` makes follow on the descriptor (a
+    regular file, the size bound), with its ``UnsupportedSourceError``. Then
+    the key is resolved, at once, as the path the preflight judges the bytes
+    under (it compares it with registered roots and manifest keys, so it is not
+    folded), and it must fold to the key, as ``stored_key_moved`` compares: a
+    link put in after the open is refused too. A resolution that raises
+    ``OSError`` gives the key itself after a walk, which proved every component
+    of it; after an open by path nothing else confirms what was read, so it is
+    refused. That refusal is a change for a source that opens but cannot be
+    resolved: it was rewritten before #3806 and is refused now, off the walk
+    only. Off the walk, a read refused as not a regular file or too large is
+    checked the same way before its refusal is raised: the file it describes
+    may be another one, behind a link that is still in place.
+
+    Raises ``FileNotFoundError`` when a component or the leaf is missing, and
+    :class:`SourcePathChangedError` when the read cannot be bound to the key.
+    Call it as one worker-thread call, so the caller has no ``await`` between
+    the read and the resolution.
     """
-    data = read(file_path)
+    walked = _WALKS and key.is_absolute()
+    if walked:
+        pre = _read_by_walk(key)
+        return pre, _bound_resolution(key, walked=True)
     try:
-        return data, resolve_path(file_path)
-    except OSError:
-        return data, file_path
+        pre = read_pre_image(key)
+    except UnsupportedSourceError:
+        _bound_resolution(key, walked=False)
+        raise
+    return pre, _bound_resolution(key, walked=False)
+
+
+def _bound_resolution(key: Path, *, walked: bool) -> Path:
+    """``key``'s resolution right after its read, or :class:`SourcePathChangedError`.
+
+    It must fold to ``key``, as ``stored_key_moved`` compares. A resolution
+    that raises ``OSError`` gives ``key`` itself after a walk, which proved
+    every component of it, and is refused after an open by path.
+    """
+    try:
+        resolved = resolve_path(key)
+    except OSError as exc:
+        if walked:
+            return key
+        raise SourcePathChangedError(
+            f"{key} could not be resolved after it was read; nothing was written"
+        ) from exc
+    if fold_path_form(str(resolved)) != fold_path_form(str(key)):
+        raise SourcePathChangedError(
+            f"{key} resolves to {resolved} after it was read; nothing was written"
+        )
+    return resolved
+
+
+def _read_by_walk(key: Path) -> PreImage:
+    """:func:`read_bound_pre_image`'s read, by descriptor from the root, following no link."""
+    try:
+        dir_fd = os.open(key.anchor, _O_WALK | _O_DIRECTORY)
+    except OSError as exc:
+        _refuse_changed_path(key, exc)
+        raise
+    try:
+        for name in key.parent.parts[1:]:
+            try:
+                opened = _walk_open(dir_fd, name)
+            except OSError as exc:
+                _refuse_changed_path(key, exc)
+                raise
+            child = _only_directory(opened)
+            if child is None:
+                raise SourcePathChangedError(_CHANGED_PATH.format(key=key))
+            os.close(dir_fd)
+            dir_fd = child
+        flags = os.O_RDONLY | _O_NONBLOCK | _O_NOFOLLOW | _O_BINARY
+        try:
+            fd = os.open(key.name, flags, dir_fd=dir_fd)
+        except OSError as exc:
+            _refuse_changed_path(key, exc)
+            raise
+    finally:
+        os.close(dir_fd)
+    try:
+        raw = io.FileIO(fd, "rb", closefd=True)
+    except BaseException:
+        os.close(fd)
+        raise
+    # Buffered, as ``open(..., "rb")`` gives it to :func:`read_pre_image`: a raw
+    # ``read(n)`` is one system call and may return short of EOF, which would
+    # hand the preflight and the rollback a prefix of the file.
+    try:
+        f = io.BufferedReader(raw)
+    except BaseException:
+        raw.close()
+        raise
+    with f:
+        return _pre_image_of(f, bounded=True)
+
+
+_CHANGED_PATH = "{key}: a link or a non-directory stands on its path; nothing was written"
+
+
+def _refuse_changed_path(key: Path, exc: OSError) -> None:
+    """Raise :class:`SourcePathChangedError` for a failed walk step whose errno says the path changed.
+
+    Judged by the errno alone, not by looking at the name afterwards: by then a
+    directory put back would answer as if nothing had happened. ``ELOOP`` (a
+    link, Linux) and ``ENOTDIR`` (a link, macOS; or a non-directory where a
+    directory was) are a path that changed. Anything else, ``ENOENT`` among
+    them, returns, for the caller to raise as it came.
+    """
+    if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+        raise SourcePathChangedError(_CHANGED_PATH.format(key=key)) from exc
 
 
 def restore_pre_image_quietly(file_path: Path, pre_image: PreImage) -> RestoreOutcome:

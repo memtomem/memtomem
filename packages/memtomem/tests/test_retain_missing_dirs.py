@@ -910,8 +910,8 @@ async def test_a_file_removed_after_the_gates_is_refused_at_the_read(env, monkey
     def gone(_source):
         raise FileNotFoundError(2, "No such file or directory", str(path))
 
-    monkeypatch.setattr(memory_crud, "read_pre_image", gone)
-    monkeypatch.setattr(memory_mutation, "read_pre_image", gone)
+    monkeypatch.setattr(memory_crud, "read_bound_pre_image", gone)
+    monkeypatch.setattr(memory_mutation, "read_bound_pre_image", gone)
 
     result = await _request(comp, surface, chunk.id)
 
