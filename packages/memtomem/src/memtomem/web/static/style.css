@@ -2238,6 +2238,19 @@ select:focus-visible {
   font-size: 0.75rem; padding: 0; line-height: 1; flex-shrink: 0;
 }
 .toast-close:hover { color: var(--text); }
+/* Narrow viewports (high zoom): an action toast gives its message a row of its
+   own and puts the action and close buttons on a second row (#3819). In one row
+   the buttons do not shrink, so the message was squeezed to 0 px and the close
+   button overflowed the stack's clip. A grid rather than flex-wrap: flex places
+   items on lines before shrinking them, so a long action label would take a whole
+   line and push the close button to a third. Wider viewports keep the one row. */
+@media (max-width: 320px) {
+  .toast:has(.toast-action) { display: grid; grid-template-columns: minmax(0, 1fr) auto; }
+  .toast:has(.toast-action) .toast-msg { grid-column: 1 / -1; }
+  .toast:has(.toast-action) .toast-action {
+    justify-self: end; max-width: 100%; min-width: 0; overflow-wrap: anywhere;
+  }
+}
 @keyframes toast-in  { from { opacity: 0; transform: translateY(12px); } to { opacity: 1; transform: translateY(0); } }
 @keyframes toast-out { from { opacity: 1; transform: translateY(0); }    to { opacity: 0; transform: translateY(8px); } }
 

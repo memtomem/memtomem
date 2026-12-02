@@ -61,11 +61,11 @@ _HELPERS = """
 """
 
 
-def _boot(page, mm_web_url: str, width: int, height: int) -> None:
+def _boot(page, mm_web_url: str, width: int, height: int, lang: str = "en") -> None:
     page.set_viewport_size({"width": width, "height": height})
     install_default_stubs(page)
     page.clock.install()
-    goto_after_i18n_init(page, mm_web_url, lang="en")
+    goto_after_i18n_init(page, mm_web_url, lang=lang)
     # The installed clock keeps running between these two calls, and
     # ``pause_at`` refuses a time already passed — give it a second of headroom.
     # No toast exists yet, so the jump fires none of their expiry timers. The
@@ -280,3 +280,138 @@ def test_narrow_viewport_keeps_card_and_controls_on_screen(page, mm_web_url) -> 
     assert card[1] <= card[2], card
     assert _visible(page, 0, ".toast-action")
     assert _visible(page, 0, ".toast-close")
+
+
+# An action toast at narrow widths (#3819). The action and close buttons do not
+# shrink, so in one row they squeezed the message to 0 px and, at 160 px, pushed
+# the close button out of the stack's clip. At or below ``_WRAP_MAX_WIDTH`` the message
+# takes a row of its own and the two buttons share the second row.
+_WRAP_MAX_WIDTH = 320
+
+_ACTION_TOASTS = {
+    "short": ("Indexed 1 chunks", "Register as Source"),
+    "korean": ("1개 청크 인덱싱 완료", "소스로 등록"),
+    "long": ("Saved." + _FILLER, "Register as Source"),
+}
+
+# Row geometry of the first toast, read in one pass. ``content`` is the card's
+# content-box width (its padding box minus horizontal padding).
+_LAYOUT = """
+() => {
+  const row = window.__toast.rows()[0];
+  const msg = row.querySelector('.toast-msg');
+  const action = row.querySelector('.toast-action');
+  const close = row.querySelector('.toast-close');
+  const box = (el) => {
+    const r = el.getBoundingClientRect();
+    return {top: r.top, bottom: r.bottom, mid: (r.top + r.bottom) / 2, width: r.width,
+            sw: el.scrollWidth, cw: el.clientWidth, visible: window.__toast.visible(el)};
+  };
+  const cs = getComputedStyle(row);
+  const content = row.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
+  const c = window.__toast.c;
+  return {msg: box(msg), action: box(action), close: box(close), content,
+          stack: {sw: c.scrollWidth, cw: c.clientWidth}};
+}
+"""
+
+
+def _show_action_toast(page, message: str, label: str) -> dict:
+    page.evaluate(
+        """([message, label]) => showToast(message, 'info',
+             {action: {label, onClick() {}}})""",
+        [message, label],
+    )
+    _wait_settled(page)
+    return page.evaluate(_LAYOUT)
+
+
+def _assert_two_rows(g: dict) -> None:
+    assert g["msg"]["width"] >= 40, g
+    assert abs(g["msg"]["width"] - g["content"]) <= 1, g
+    assert g["msg"]["visible"], g
+    assert g["action"]["visible"], g
+    assert g["close"]["visible"], g
+    assert g["msg"]["sw"] <= g["msg"]["cw"], g
+    assert g["action"]["sw"] <= g["action"]["cw"], g
+    assert g["msg"]["bottom"] <= min(g["action"]["top"], g["close"]["top"]) + 0.5, g
+    assert abs(g["action"]["mid"] - g["close"]["mid"]) <= 1, g
+    assert g["stack"]["sw"] <= g["stack"]["cw"], g
+
+
+def _assert_one_row(g: dict) -> None:
+    mids = [g["msg"]["mid"], g["action"]["mid"], g["close"]["mid"]]
+    assert max(mids) - min(mids) <= 1, g
+    assert g["msg"]["width"] >= 40, g
+    assert g["action"]["visible"] and g["close"]["visible"], g
+
+
+@pytest.mark.parametrize("width", [230, 200, 160])
+@pytest.mark.parametrize("kind", sorted(_ACTION_TOASTS))
+def test_action_toast_at_narrow_width_keeps_message_and_buttons(
+    page, mm_web_url, width, kind
+) -> None:
+    # The Korean pair runs under ``lang="ko"`` so its font stack and
+    # ``word-break: keep-all`` apply, as they do for a Korean reader.
+    _boot(page, mm_web_url, width, 480, lang="ko" if kind == "korean" else "en")
+    _assert_two_rows(_show_action_toast(page, *_ACTION_TOASTS[kind]))
+
+
+def test_plain_toast_keeps_one_row_at_narrow_width(page, mm_web_url) -> None:
+    # The narrow layout is scoped to toasts with an action; a plain toast keeps
+    # its close button beside the message.
+    _boot(page, mm_web_url, 160, 480)
+    page.evaluate("() => showToast('Saved', 'success')")
+    _wait_settled(page)
+    g = page.evaluate(
+        """() => {
+          const row = window.__toast.rows()[0];
+          const mid = (el) => { const r = el.getBoundingClientRect();
+                                return (r.top + r.bottom) / 2; };
+          return [mid(row.querySelector('.toast-msg')), mid(row.querySelector('.toast-close'))];
+        }"""
+    )
+    assert abs(g[0] - g[1]) <= 1, g
+    assert _visible(page, 0, ".toast-close")
+
+
+def test_unbroken_action_label_wraps_inside_its_button(page, mm_web_url) -> None:
+    _boot(page, mm_web_url, 160, 480)
+    _assert_two_rows(_show_action_toast(page, "Saved", "X" * 40))
+
+
+@pytest.mark.parametrize("width", [1280, 390])
+def test_short_action_toast_keeps_one_row_at_normal_widths(page, mm_web_url, width) -> None:
+    _boot(page, mm_web_url, width, 480)
+    _assert_one_row(_show_action_toast(page, *_ACTION_TOASTS["short"]))
+
+
+def test_action_toast_layout_switches_at_the_breakpoint(page, mm_web_url) -> None:
+    # "Push destination now" (context-gateway-conflict.js) is the widest action
+    # label any caller passes, so it leaves a one-row message the least room just
+    # above the breakpoint.
+    toast = ("Copied skill to project", "Push destination now")
+    _boot(page, mm_web_url, _WRAP_MAX_WIDTH + 1, 480)
+    _assert_one_row(_show_action_toast(page, *toast))
+    page.evaluate("() => window.__toast.c.replaceChildren()")
+    page.set_viewport_size({"width": _WRAP_MAX_WIDTH, "height": 480})
+    _assert_two_rows(_show_action_toast(page, *toast))
+
+
+def test_two_row_action_toast_on_a_short_window(page, mm_web_url) -> None:
+    # At 230 x 90 the two-row card is taller than the stack's scrollport. The
+    # stack follows the newest toast to the bottom, so the buttons are in view
+    # on arrival, and the message comes into view when the stack is scrolled up.
+    _boot(page, mm_web_url, 230, 90)
+    g = _show_action_toast(page, *_ACTION_TOASTS["short"])
+    assert g["action"]["visible"] and g["close"]["visible"], g
+    # Not vacuous: the stack really overflows and was followed to the bottom.
+    scroll = page.evaluate(
+        "() => { const c = window.__toast.c;"
+        " return [c.scrollHeight, c.clientHeight, c.scrollTop]; }"
+    )
+    assert scroll[0] > scroll[1] and scroll[2] > 0, scroll
+    assert not _visible(page, 0, ".toast-msg")
+    page.evaluate("() => { window.__toast.c.scrollTop = 0; }")
+    page.wait_for_function("() => window.__toast.c.scrollTop === 0", timeout=3_000)
+    assert _visible(page, 0, ".toast-msg")

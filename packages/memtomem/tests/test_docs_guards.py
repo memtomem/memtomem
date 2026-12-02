@@ -1854,6 +1854,31 @@ def _doc_lines(path: Path, root: Path = _REPO_ROOT) -> list[tuple[str, str]]:
     return lines
 
 
+def _expected_mem_do_category_table() -> str:
+    """The reference's category table exactly as the registry dictates it."""
+    by_category: dict[str, list[str]] = {}
+    for name, info in sorted(ACTIONS.items()):
+        mark = "" if f"mem_{name}" in _ALL_REGISTERED_TOOLS else "†"
+        by_category.setdefault(info.category, []).append(f"`{name}`{mark}")
+    lines = [
+        "| Category | Default in `standard` mode | Actions |",
+        "|----------|----------------------------|---------|",
+    ]
+    for category, actions in sorted(by_category.items()):
+        standard = "yes" if category in _STANDARD_PACKS else "no"
+        lines.append(f"| `{category}` | {standard} | {', '.join(actions)} |")
+    return "\n".join(lines)
+
+
+def _has_mem_do_category_table(text: str) -> bool:
+    """True when the section holds the expected table as one block: preceded by
+    a blank line and followed by one, so an extra, duplicated or split row
+    breaks the match instead of being skipped."""
+    section = _heading_section(text, "### `mem_do` actions by category")
+    # The section is joined from its lines, so it lacks the final newline.
+    return f"\n\n{_expected_mem_do_category_table()}\n\n" in section + "\n"
+
+
 class TestRegistryAndInstallDocs:
     def test_cli_reference_names_every_top_level_command(self) -> None:
         text = _read(_GUIDES / "reference" / "data-config-cli.md")
@@ -1880,6 +1905,47 @@ class TestRegistryAndInstallDocs:
             f"mem_{name}" for name, info in ACTIONS.items() if info.category in _STANDARD_PACKS
         }
         assert len(standard & set(_ALL_REGISTERED_TOOLS)) == 39
+
+    def test_mem_do_category_table_matches_the_registry(self) -> None:
+        """The guide's names for groups of tools are its own (Health, Data, …),
+        but ``help`` takes the registry's category names. This table is where a
+        reader finds those, so it must be exactly what the registry holds: the
+        category, whether ``standard`` mode exposes it by default, and its
+        actions, with † on the ones that have no individual tool at all.
+
+        Compared as text, not parsed: a row-matching reader skipped every row it
+        could not read (a duplicate with trailing spaces, a row without its outer
+        pipes, a broken separator, a blank line ending the table early). Wrapping
+        the whole table in a code fence or an HTML comment still passes; nothing
+        that changes the registry produces that, so it is not guarded."""
+        assert _has_mem_do_category_table(_read(_GUIDES / "reference.md")), (
+            "reference.md's mem_do category table drifted from the registry; "
+            "expected exactly:\n" + _expected_mem_do_category_table()
+        )
+
+    @pytest.mark.parametrize(
+        "damage",
+        [
+            pytest.param(lambda rows: rows + [rows[3] + "  "], id="duplicate-row-trailing-space"),
+            pytest.param(lambda rows: rows + ["`extra` | no | `x`"], id="row-without-pipes"),
+            pytest.param(lambda rows: rows + ["| **extra** | no | `x` |"], id="bold-category"),
+            pytest.param(lambda rows: rows[:1] + ["|---|---|"] + rows[2:], id="broken-separator"),
+            pytest.param(lambda rows: rows[:5] + [""] + rows[5:], id="blank-line-splits-table"),
+            pytest.param(lambda rows: rows[:4] + rows[5:], id="missing-row"),
+        ],
+    )
+    def test_mem_do_category_table_check_rejects_a_damaged_table(self, damage) -> None:
+        text = _read(_GUIDES / "reference.md")
+        table = _expected_mem_do_category_table()
+        assert text.count(table) == 1
+        damaged = "\n".join(damage(table.split("\n")))
+        assert not _has_mem_do_category_table(text.replace(table, damaged))
+
+    def test_mem_do_category_table_check_rejects_a_table_under_another_heading(self) -> None:
+        text = _read(_GUIDES / "reference.md")
+        table = _expected_mem_do_category_table()
+        moved = text.replace(table, "## Unrelated reference\n\n" + table)
+        assert not _has_mem_do_category_table(moved)
 
     def test_optional_extras_table_matches_package_metadata(self) -> None:
         with (_REPO_ROOT / "packages" / "memtomem" / "pyproject.toml").open("rb") as handle:

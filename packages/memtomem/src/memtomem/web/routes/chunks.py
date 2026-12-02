@@ -190,6 +190,7 @@ async def get_chunk_source(
         chunk_source_text,
         require_lf_line_breaks,
         source_text_hash,
+        stored_read_only_source_refusal,
     )
     from memtomem.indexing.redaction_exemption import indexer_text
     from memtomem.web.routes.sources import read_resolved_source, resolve_readable_source
@@ -206,8 +207,13 @@ async def get_chunk_source(
     meta = chunks[0].metadata
     if meta.redaction_count:
         raise HTTPException(status_code=409, detail="masked_projection_read_only")
-    if meta.source_read_only or index_engine.is_read_only_source(meta.source_file):
+    if index_engine.is_read_only_source(meta.source_file):
         raise HTTPException(status_code=409, detail=SOURCE_READ_ONLY_DETAIL)
+    # Answered without reading the file: the repair is named as a condition
+    # (#3807). A ``PATCH`` or ``DELETE`` that reaches the diagnosis reads the
+    # file and names the separator found.
+    if meta.source_read_only:
+        raise HTTPException(status_code=409, detail=stored_read_only_source_refusal())
     # This route serves the editor, and the edit of such a source is refused.
     if not index_engine.is_managed_source(meta.source_file, meta):
         raise HTTPException(status_code=409, detail=UNMANAGED_SOURCE_DETAIL)
