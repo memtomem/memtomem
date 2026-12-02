@@ -125,7 +125,8 @@ describe('Search filters - add/remove UX', () => {
     const params = new URL(`http://localhost${searchUrls[0]}`).searchParams;
     expect(params.get('q')).toBe('cache');
     expect(params.get('top_k')).toBe('20');
-    expect(params.get('namespace')).toBe('work');
+    expect(params.get('namespace_exact')).toBe('work');
+    expect(params.has('namespace')).toBe(false);
     expect(params.get('scope')).toBe('project_local');
     expect(params.get('context_window')).toBe('2');
     expect(params.getAll('source_exact')).toEqual(['/repo/docs/cache.md']);

@@ -3374,7 +3374,9 @@ function _buildSearchParams(topK) {
   const params = new URLSearchParams({ top_k: topK });
   if (q) params.set('q', q);
   if (tf) params.set('tag_filter', tf);
-  if (nsFilter) params.set('namespace', nsFilter);
+  // The dropdown holds stored names, some from before the write gate refused
+  // ',', '*' and '!system': send it as a name, not as filter syntax (#3280).
+  if (nsFilter) params.set('namespace_exact', nsFilter);
   // Scope is a filter, never an axis: an empty value means "let the server
   // apply the ADR-0011 default merge", which is not the same as "user".
   const scopeFilter = qs('scope-filter')?.value || '';
@@ -8349,7 +8351,7 @@ async function findSimilar() {
     // hides the system namespaces, as a search does.
     const params = new URLSearchParams({ top_k: 5 });
     const nsFilter = qs('ns-filter')?.value;
-    if (nsFilter) params.set('namespace', nsFilter);
+    if (nsFilter) params.set('namespace_exact', nsFilter);
     const data = await api('GET', `/api/chunks/${STATE.selectedChunkId}/similar?${params}`);
     if (!data.results.length) {
       list.innerHTML = '<div class="empty-state" style="height:60px"><p>No similar chunks found</p></div>';
