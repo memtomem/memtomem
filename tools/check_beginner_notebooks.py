@@ -25,7 +25,14 @@ NAMES = (
     "00_start_here.ipynb",
     "05_langgraph_memory_basics.ipynb",
     "06_langgraph_retrieval_memory.ipynb",
+    "07_langgraph_three_tier_memory.ipynb",
 )
+# How many "PASS " lines one Run All of each notebook prints. 00 reports a completion marker instead.
+PASS_COUNTS = {
+    "05_langgraph_memory_basics.ipynb": 6,
+    "06_langgraph_retrieval_memory.ipynb": 6,
+    "07_langgraph_three_tier_memory.ipynb": 8,
+}
 # The outbound calls a notebook could make. This is the guard's exact reach:
 # it does not cover a reference bound before the guard cell ran, nor the
 # lower-level ``_socket`` module.
@@ -95,7 +102,7 @@ def execute_notebook(name: str, repeat: int = 1, html_dir: Path | None = None) -
     if name == "00_start_here.ipynb":
         assert text.count("SLATEHARBOR COMPLETE") == repeat, text
     else:
-        assert text.count("PASS ") == 6 * repeat, text
+        assert text.count("PASS ") == PASS_COUNTS[name] * repeat, text
     if name.startswith("06"):
         assert "SKIP LLM" in text, text
     if html_dir is not None:
@@ -109,7 +116,7 @@ def execute_notebook(name: str, repeat: int = 1, html_dir: Path | None = None) -
         (html_dir / f"{Path(name).stem}.html").write_text(body, encoding="utf-8")
     return {
         "notebook": name,
-        "checks": "Run All assertions" if name.startswith("00") else 6,
+        "checks": "Run All assertions" if name.startswith("00") else PASS_COUNTS[name],
         "status": "PASS",
         "network_blocked": list(_BLOCKED_SOCKET_APIS),
         # The guard on the CLI children 00 spawns lives in lab.py's bootstrap and

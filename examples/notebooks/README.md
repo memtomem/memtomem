@@ -1,6 +1,6 @@
 # memtomem — example notebooks
 
-Runnable Jupyter notebooks that walk through memtomem's Python API. 01–06 are
+Runnable Jupyter notebooks that walk through memtomem's Python API. 01–07 are
 self-contained; 00 includes a companion project folder. Every lab keeps its database, configuration, and sample memories in a
 throwaway temp directory. Notebooks 01–04 use local **ONNX** embeddings — there is no
 embedding server to start; model snapshots download once and are shared through
@@ -16,6 +16,7 @@ explicit temporary path as well if you need strict home-directory isolation.
 | 04 | [`04_multi_agent_mcp_memory.ipynb`](./04_multi_agent_mcp_memory.ipynb) | Multi-agent memory coordination: registration, session management, private-vs-shared namespaces, and LangGraph flow orchestration. | ~15 min |
 | 05 | [`05_langgraph_memory_basics.ipynb`](./05_langgraph_memory_basics.ipynb) | Korean beginner lab: thread state vs JSON-backed cross-thread memory, user namespaces, update and reopen. No model or API key. | ~15 min |
 | 06 | [`06_langgraph_retrieval_memory.ipynb`](./06_langgraph_retrieval_memory.ipynb) | Korean beginner lab: Core BM25 retrieval → draft → explicit approval → Markdown save. Optional paid Responses API preview is off by default. | ~20 min |
+| 07 | [`07_langgraph_three_tier_memory.ipynb`](./07_langgraph_three_tier_memory.ipynb) | Korean lab: one graph, three memory layers — thread state (checkpointer), app memory ranked by the search pipeline (`MemtomemPipelineStore`), and reviewed Core Markdown (`MemtomemStore`). Needs `langchain-memtomem`. No model or API key. | ~15 min |
 
 ## First visit: Slateharbor (00)
 
@@ -27,7 +28,7 @@ The lab needs memtomem 0.5.0 or newer and no model download.
 See the bundle README for install options and VALIDATION.md for the versions actually exercised.
 Source data, setup, and validation travel with the bundle; this notebook is not standalone.
 
-Continue to 01–04 for lower-level Python APIs, or 05–06 for LangGraph application development.
+Continue to 01–04 for lower-level Python APIs, or 05–07 for LangGraph application development.
 
 ## Start without a model (05–06)
 
@@ -47,11 +48,30 @@ For a coding-agent demonstration instead, use the [retry-policy sample](../onboa
 
 Maintainers can install `nbclient ipykernel` and run
 `python tools/check_beginner_notebooks.py --json` from the repository root.
-That default list includes 00, so the environment needs `memtomem[code,langgraph]`;
-pass `--notebook 05_langgraph_memory_basics.ipynb` to check only this pair under
-the `[langgraph]` install above, which is what CI does.
+That default list includes 00 and 07, so the environment needs `memtomem[code,langgraph]`
+and `langchain-memtomem`; `--notebook <file>` checks one notebook. CI checks 05 and 06
+one at a time under the `[langgraph]` install above, then adds `langchain-memtomem` for 07.
 This runs new kernels with Python socket connections blocked, without modifying
 the notebooks' saved outputs. It does not test an actual AI client or paid API.
+
+## Three memory layers (07)
+
+07 builds on 05–06 and adds the separate `langchain-memtomem` package:
+
+```bash
+uv venv .venv
+uv pip install --python .venv/bin/python "memtomem[langgraph]==0.7.15" "langchain-memtomem==0.2.1" jupyterlab ipykernel
+uv run --python .venv/bin/python --no-project jupyter lab
+```
+
+One graph reads three layers and keeps them apart: thread state in the
+checkpointer, per-user app memory in `MemtomemPipelineStore` (JSON records with
+Markdown projections, ranked by memtomem's search pipeline in an index the store
+owns), and reviewed notes in Core through `MemtomemStore`, which the graph only
+reads. It also runs one query over the same two items through 05's
+`MemtomemBaseStore`: without an embedder it returns both, including the one that
+shares no word with the query, while the pipeline store (BM25 only in this lab)
+returns the single keyword match.
 
 ## Setup
 
