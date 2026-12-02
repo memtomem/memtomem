@@ -5,6 +5,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Fixed
+
+- **On Windows, a live-collection credential is kept under one Credential Manager target, so
+  an older token cannot come back (#3856).** When a credential was replaced, keyring's Windows
+  backend copied the existing one to a second
+  `<collection>@memtomem.live-collections.<collection>` target and read that copy when the
+  primary target was missing, so a disconnect interrupted between its two deletes left the old
+  token in use. memtomem now reads and writes only the primary target. A copy left by an earlier
+  version stays in Credential Manager until the next save or disconnect, which remove it before
+  anything else; until then it is never read. A save refuses a primary target that names another
+  user, and disconnect leaves such targets untouched. On every platform, a failed save writes the
+  previous value back only when the store lost it. macOS still stores credentials through keyring.
+
 ## [0.7.16] — 2026-12-02
 
 A patch with one security advisory: a click in a note rendered in the Web UI could run the UI's
