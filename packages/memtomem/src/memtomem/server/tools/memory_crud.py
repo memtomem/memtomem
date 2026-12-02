@@ -1005,6 +1005,56 @@ def _validate_path(
     return target, None
 
 
+def _judge_explicit_file(
+    app: AppContext,
+    file: str,
+    scope: TargetScope,
+    project_root_override: Path | None = None,
+) -> tuple[Path, TargetScope, Path | None] | str:
+    """Where an explicit ``file=`` is written, and the scope its tier gives it.
+
+    Returns ``(target, scope, project_root)``, the last two read from the target,
+    or an error message. The caller's ``scope`` picks the base of a relative path
+    (ADR-0011 PR-D round 8); for a project tier that base comes from
+    ``project_root_override``, else the project context, which is looked up first
+    for an absolute path too.
+
+    The unbound context lookup, and the classification of a project-shaped
+    target, resolve registered project directories themselves. Python 3.12 raises on one that became a
+    symlink loop, naming its absolute path, which may be another project's
+    (#3831), so the write is refused instead. It is not given a ``None`` context:
+    which project the caller is in is unknown then.
+    """
+    from memtomem.config import classify_scope
+    from memtomem.server.tools.search import _resolve_project_context_root
+
+    pmdirs = app.config.indexing.project_memory_dirs
+    project_root: Path | None = None
+    if scope in ("project_shared", "project_local"):
+        project_root = project_root_override
+        if project_root is None:
+            try:
+                project_root = _resolve_project_context_root(app)
+            except (OSError, RuntimeError, ValueError):
+                return _UNRESOLVABLE_ROOTS_ERROR
+    target, err = _validate_path(
+        file,
+        app.config.indexing.memory_dirs,
+        pmdirs,
+        scope=scope,
+        project_root=project_root,
+        require_resolved_spelling=True,
+    )
+    if err:
+        return err
+    assert target is not None
+    try:
+        inferred_scope, inferred_root = classify_scope(target, pmdirs)
+    except (OSError, RuntimeError, ValueError):
+        return _UNRESOLVABLE_ROOTS_ERROR
+    return target, cast(TargetScope, inferred_scope), inferred_root
+
+
 async def _mem_add_core(
     content: str,
     title: str | None,
@@ -1109,7 +1159,6 @@ async def _mem_add_core(
     from datetime import datetime, timezone
 
     from memtomem import privacy
-    from memtomem.config import classify_scope
     from memtomem.tools.memory_writer import append_entry
 
     app = await _get_app_initialized(ctx)
@@ -1149,36 +1198,11 @@ async def _mem_add_core(
     day_base: Path | None = None
     date_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     if file:
-        # ADR-0011 PR-D round 8: thread caller's explicit scope into the
-        # path validator so a relative ``file=`` under project-tier
-        # scope resolves to the project's ``.memtomem/...`` directory
-        # instead of the user-tier base. Project root for the relative
-        # branch comes from the override (used by consolidate-apply for
-        # cross-project summaries) or the server-cwd resolver.
-        validate_project_root: Path | None = None
-        if scope in ("project_shared", "project_local"):
-            from memtomem.server.tools.search import _resolve_project_context_root
-
-            validate_project_root = (
-                project_root_override
-                if project_root_override is not None
-                else _resolve_project_context_root(app)
-            )
-        target, err = _validate_path(
-            file,
-            mdirs,
-            pmdirs,
-            scope=scope,
-            project_root=validate_project_root,
-            require_resolved_spelling=True,
-        )
-        if err:
-            return (err, None)
-        assert target is not None
-        inferred_scope, inferred_root = classify_scope(target, pmdirs)
-        inferred_scope = cast(TargetScope, inferred_scope)
-        effective_scope = inferred_scope
-        effective_project_root: Path | None = inferred_root
+        judged_file = _judge_explicit_file(app, file, scope, project_root_override)
+        if isinstance(judged_file, str):
+            return (judged_file, None)
+        effective_project_root: Path | None
+        target, effective_scope, effective_project_root = judged_file
     else:
         effective_scope = scope
         effective_project_root = None
@@ -2489,7 +2513,6 @@ async def mem_batch_add(
     from datetime import datetime, timezone
 
     from memtomem import privacy
-    from memtomem.config import classify_scope
     from memtomem.tools.memory_writer import append_blocks, format_entry_block
 
     app = await _get_app_initialized(ctx)
@@ -2521,28 +2544,10 @@ async def mem_batch_add(
     day_base: Path | None = None
     date_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     if file:
-        # ADR-0011 PR-D round 8: relative ``file=`` under project-tier
-        # scope must resolve to the project's tier base, not the user
-        # tier — see ``_mem_add_core`` for the rationale.
-        validate_project_root: Path | None = None
-        if scope in ("project_shared", "project_local"):
-            from memtomem.server.tools.search import _resolve_project_context_root
-
-            validate_project_root = _resolve_project_context_root(app)
-        target, err = _validate_path(
-            file,
-            mdirs,
-            pmdirs,
-            scope=scope,
-            project_root=validate_project_root,
-            require_resolved_spelling=True,
-        )
-        if err:
-            return err
-        assert target is not None
-        inferred_scope, _ = classify_scope(target, pmdirs)
-        inferred_scope = cast(TargetScope, inferred_scope)
-        effective_scope = inferred_scope
+        judged_file = _judge_explicit_file(app, file, scope)
+        if isinstance(judged_file, str):
+            return judged_file
+        target, effective_scope, _ = judged_file
     else:
         effective_scope = scope
 
