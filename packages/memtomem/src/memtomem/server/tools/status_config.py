@@ -1379,7 +1379,7 @@ async def _revert_candidate(
 
 @mcp.tool()
 @tool_handler
-@register("advanced")
+@register("admin")
 async def mem_config(
     key: str | None = None,
     value: str | None = None,
@@ -1957,7 +1957,7 @@ async def _revert_to_stored_locked(
 
 @mcp.tool()
 @tool_handler
-@register("advanced")
+@register("admin")
 async def mem_embedding_reset(
     mode: str = "status",
     ctx: CtxType = None,
@@ -2074,7 +2074,7 @@ async def mem_embedding_reset(
 
 @mcp.tool()
 @tool_handler
-@register("advanced")
+@register("admin")
 async def mem_reset(
     confirm: bool = False,
     ctx: CtxType = None,
@@ -2103,7 +2103,7 @@ async def mem_reset(
 
 
 @tool_handler
-@register("advanced")
+@register("admin")
 async def mem_version(
     ctx: CtxType = None,
 ) -> str:
