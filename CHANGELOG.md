@@ -75,6 +75,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   twice. The builder, the wrapper and the panel's CSS are gone; the Sources tree and its
   actions are unchanged.
 
+- **`update_coverage` is in its own `mem_do` help category, `coverage` (#3839).** It was listed
+  in `maintenance`, whose help was 13 characters under the 4,000-character limit. The action,
+  the `mem_update_coverage` tool and the tools each mode exposes are unchanged;
+  `help` with `params={"category": "coverage"}` now shows it.
+
 ### Fixed
 
 - **`mm init` in a source checkout or project with no `.venv` names the `web` extra its Next

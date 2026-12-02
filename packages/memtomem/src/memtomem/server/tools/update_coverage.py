@@ -55,7 +55,7 @@ def _validate_shas(shas: object) -> list[str] | str:
 # never deletes memories, so a caching proxy must not replay a check.
 @mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False))
 @tool_handler
-@register("maintenance")
+@register("coverage")
 async def mem_update_coverage(
     shas: list[str],
     record: bool = False,
