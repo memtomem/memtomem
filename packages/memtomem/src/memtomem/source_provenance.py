@@ -34,6 +34,32 @@ SOURCE_MISSING_DETAIL = (
 )
 
 
+SOURCE_NOT_REGULAR_DETAIL = (
+    "source_not_regular: the source's path holds something other than a regular file (a named "
+    "pipe or a device), so it was neither read nor written. Put a regular file at that path (the "
+    "original, if there was one), then retry."
+)
+
+
+def source_too_large_detail(limit: int) -> str:
+    """The refusal for a source past ``limit``, the size the indexer stops at."""
+    return (
+        "source_too_large: the source file is larger than the indexer reads "
+        f"(max {limit // 1024 // 1024} MB), so it cannot be rewritten from here and was left as "
+        "it is. Split the file, reindex the parts, then find the entry again."
+    )
+
+
+class UnsupportedSourceError(OSError):
+    """A source read refused for what the path holds; the message is the caller-facing detail.
+
+    Raised before anything is written. An ``OSError`` so a caller that only
+    knows the broad class treats it as a source that cannot be read; built
+    with a single argument because ``OSError`` remaps a two-argument call to
+    another class.
+    """
+
+
 EXCLUDED_SOURCE_DETAIL = (
     "source_excluded: indexing now skips this source (an exclude pattern, a built-in rule, "
     "or a nested git worktree), so an edit would not reach the index. Nothing was written. "

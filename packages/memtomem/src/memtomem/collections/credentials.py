@@ -23,11 +23,15 @@ def _backend():
         if sys.platform == "darwin":
             from keyring.backends.macOS import Keyring
         elif sys.platform == "win32":
-            from keyring.backends.Windows import WinVaultKeyring
+            from memtomem.collections.native_store import WindowsVault
 
-            vault = WinVaultKeyring()
-            vault.persist = "local machine"
-            return vault
+            try:
+                return WindowsVault()
+            except (ImportError, OSError, AttributeError):
+                raise CollectionError(
+                    "keyring_unavailable",
+                    "pywin32 is missing; reinstall memtomem to use Windows Credential Manager.",
+                ) from None
         elif sys.platform.startswith("linux"):
             from keyring.backends.SecretService import Keyring
         else:
@@ -71,14 +75,16 @@ def load(collection: str) -> dict | None:
 
 def save(collection: str, record: dict) -> None:
     # keyring's macOS backend deletes the item before adding the new one, so a failed
-    # add would erase a working connection. Put the previous value back on failure.
+    # add can erase a working connection. Put the previous value back only when the
+    # failed write left nothing, so a store that kept it is not written a second time.
     previous = _operation("get_password", collection)
     try:
         _operation("set_password", collection, json.dumps(record))
     except CollectionError:
         if previous is not None:
             try:
-                _operation("set_password", collection, previous)
+                if _operation("get_password", collection) is None:
+                    _operation("set_password", collection, previous)
             except CollectionError:
                 pass
         raise
@@ -152,5 +158,10 @@ def blocked_error() -> CollectionError:
 
 def disconnect(collection: str) -> None:
     with change_lock(collection):
-        if _operation("get_password", collection) is not None:
+        # A store whose delete is idempotent is always asked: on Windows a leftover copy
+        # under another target is not visible to get_password but still has to go.
+        if (
+            getattr(_backend(), "idempotent_delete", False)
+            or _operation("get_password", collection) is not None
+        ):
             _operation("delete_password", collection)
