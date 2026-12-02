@@ -172,6 +172,9 @@ async def _child_main(cfg: dict, cmd_q, out_q) -> tuple[str, object]:
             hold["on"] = cmd[1]
             # Installed only now, so the probes above used the real primitive.
             _atomic.async_file_lock = _reporting_lock
+            # Captured, not echoed: the plan and summary lines carry ``✓`` and
+            # ``→``, which a cp1252 stdout (a spawned child on Windows CI)
+            # cannot encode. The capture is the MCP wrapper's own path.
             await _memory_migrate_run(
                 [Path(cfg["src"])],
                 cfg["from_scope"],
@@ -179,6 +182,8 @@ async def _child_main(cfg: dict, cmd_q, out_q) -> tuple[str, object]:
                 apply_=True,
                 yes=True,
                 confirm_project_shared=True,
+                stdout_buf=[],
+                stderr_buf=[],
             )
             break
     finally:
