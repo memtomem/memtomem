@@ -23,6 +23,7 @@ EXPECTED_NOTEBOOKS = (
     "04_multi_agent_mcp_memory.ipynb",
     "05_langgraph_memory_basics.ipynb",
     "06_langgraph_retrieval_memory.ipynb",
+    "07_langgraph_three_tier_memory.ipynb",
 )
 
 # The model-free beginner labs. Named rather than sliced off EXPECTED_NOTEBOOKS
@@ -30,8 +31,11 @@ EXPECTED_NOTEBOOKS = (
 BEGINNER_NOTEBOOKS = (
     "05_langgraph_memory_basics.ipynb",
     "06_langgraph_retrieval_memory.ipynb",
+    "07_langgraph_three_tier_memory.ipynb",
 )
 OPTIONAL_LLM_NOTEBOOK = "06_langgraph_retrieval_memory.ipynb"
+# The one beginner lab that also needs the separate langchain-memtomem package.
+ADAPTER_NOTEBOOK = "07_langgraph_three_tier_memory.ipynb"
 
 
 def _compile_cell(source: str) -> None:
@@ -193,6 +197,8 @@ def test_notebook_starts_with_embedding_backend_preflight(notebook: Path) -> Non
     if notebook.name in BEGINNER_NOTEBOOKS:
         modules = _preflight_modules(source, "memtomem[langgraph]")
         assert {"langgraph", "memtomem"} <= modules
+        if notebook.name == ADAPTER_NOTEBOOK:
+            assert "langchain_memtomem" in _preflight_modules(source, "langchain-memtomem")
         assert data["metadata"]["memtomem"]["profile"] == "minimal-langgraph"
         return
     modules = _preflight_modules(source, "memtomem[onnx]")
