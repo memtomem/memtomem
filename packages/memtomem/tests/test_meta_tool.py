@@ -9,6 +9,7 @@ from memtomem.server.tool_registry import ACTIONS
 from memtomem.server.tools import meta
 from memtomem.server.tools.meta import (
     _ALIASES,
+    _CATEGORY_SEE_ALSO,
     _RETIRED_CATEGORIES,
     _help,
     _normalize,
@@ -429,6 +430,26 @@ class TestActionHelpIsAdvertised:
         )
         assert "**consolidate**" not in result
 
+    @pytest.mark.parametrize(
+        ("sent", "canonical"),
+        [
+            ("Tags", "tags"),
+            (" tags ", "tags"),
+            ("Multi-Agent", "multi_agent"),
+            (" CONTEXT", "context"),
+        ],
+    )
+    async def test_a_category_selector_is_matched_like_an_action_name(self, sent, canonical):
+        """The same spelling rules as an action name (#3861): the page is the
+        canonical category's page, heading included."""
+        text = await mem_do("help", params={"category": sent})
+        assert text == await mem_do("help", params={"category": canonical})
+        assert text.startswith(f"## {canonical} (")
+
+    async def test_an_unknown_category_is_echoed_as_sent(self):
+        text = await mem_do("help", params={"category": " No-Such "})
+        assert text.startswith("Unknown category ' No-Such '. Available: ")
+
     async def test_action_selector_wins_over_category(self):
         both = await mem_do("help", params={"action": "dedup_scan", "category": "sessions"})
         assert both == await mem_do("help", params={"action": "dedup_scan"})
@@ -595,6 +616,12 @@ class TestRetiredCategories:
             assert f"{', '.join(actions)} in {call}" in text
         assert "<" not in text
 
+    @pytest.mark.parametrize("sent", [" Advanced ", "INGEST"])
+    async def test_a_retired_name_is_matched_like_an_action_name(self, sent):
+        text = await mem_do("help", params={"category": sent})
+        assert text == await mem_do("help", params={"category": _normalize(sent)})
+        assert text.startswith(f"'{_normalize(sent)}' is no longer a category")
+
     @pytest.mark.parametrize(
         ("old", "dest", "action"),
         [
@@ -643,3 +670,21 @@ class TestRetiredCategories:
         dispatched = await mem_do("ingest")
         assert dispatched.startswith("Error: invalid parameter for action 'ingest'")
         assert "'source'" in dispatched
+
+
+class TestCategorySeeAlso:
+    """A category page can point at an action registered elsewhere (#3839)."""
+
+    async def test_context_points_at_context_compose(self):
+        text = await mem_do("help", params={"category": "context"})
+        assert text.splitlines()[2] == (
+            "See also: context_compose (category: pinned) assembles Pinned Context; "
+            "the actions here detect agent configuration files and show their sync status."
+        )
+
+    @pytest.mark.parametrize("category", sorted(_CATEGORY_SEE_ALSO))
+    def test_every_pointer_crosses_to_a_registered_action(self, category):
+        target, _ = _CATEGORY_SEE_ALSO[category]
+        assert category in {info.category for info in ACTIONS.values()}
+        assert target in ACTIONS
+        assert ACTIONS[target].category != category
