@@ -80,6 +80,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   the `mem_update_coverage` tool and the tools each mode exposes are unchanged;
   `help` with `params={"category": "coverage"}` now shows it.
 
+- **The `mem_do` help categories `advanced` and `ingest` are split up (#3839).** `advanced` held
+  four unrelated groups: `config`, `embedding_reset`, `reset` and `version` are now in `admin`,
+  `export` and `import` in `data`, `conflict_check` in `analytics`, and `importance_scan` in
+  `maintenance`. `ingest` and `hermes_mirror_apply` join the other importers in `importers`.
+  Action and tool names, and the tools each mode exposes, are unchanged. `help` with either
+  old category name says where each of its actions went.
+
 ### Fixed
 
 - **`mm init` in a source checkout or project with no `.venv` names the `web` extra its Next
