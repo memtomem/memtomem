@@ -11,7 +11,7 @@ from memtomem.server.tools._id_access import caller_boundary
 
 @mcp.tool()
 @tool_handler
-@register("advanced")
+@register("maintenance")
 async def mem_importance_scan(
     namespace: str | None = None,
     ctx: CtxType = None,

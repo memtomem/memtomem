@@ -447,19 +447,25 @@ class FileWatcher:
 
         A start on the loop the event already belongs to keeps it, so a wake
         in flight across a same-loop restart lands where the new recheck
-        waits. On another loop a new event is made, carrying the old one's
-        state: a wake made while stopped (``reconfigure`` with no observer)
-        still cuts short the retry wait if the new recheck's first fetch
-        fails. ``is_set`` binds no loop, so reading the old event is safe. A
-        wake still queued on the old loop is lost with it; the lifecycle lock
-        requires that loop to be closed by now, and the key such a wake was for
-        was journaled first, so the new recheck's first read finds it.
+        waits. On another loop a new event is made, and it starts set. A wake
+        still queued on the old loop is lost with it (the lifecycle lock
+        requires that loop to be closed by now), and so is one a relink thread
+        sends there after it closed. Either was for a key journaled before
+        this start replaced the target, so a pass of the new recheck that
+        reads the store finds it, and the set event skips one interval wait
+        when the first pass fails (#3851). The cost is at most one extra pass
+        per start on a new loop.
+
+        The first start has no earlier loop and keeps the old event's state:
+        a wake made before it (``reconfigure`` with no observer) still cuts
+        short the retry wait. ``is_set`` binds no loop, so reading the old
+        event is safe.
         """
         target = self._recheck_wake_target
         if target is not None and target[0] is loop:
             return
         wakeup = asyncio.Event()
-        if self._recheck_wakeup.is_set():
+        if target is not None or self._recheck_wakeup.is_set():
             wakeup.set()
         self._recheck_wakeup = wakeup
         self._recheck_wake_target = (loop, wakeup)
@@ -838,12 +844,13 @@ class FileWatcher:
         started_on = asyncio.get_running_loop()
 
         def wake_recheck() -> None:
-            # The event current when the key was journaled, on its own loop
-            # (#3552). A check that outlives ``stop`` and a ``start`` on another
-            # loop wakes the recheck now running there; since the key was
-            # written first, a recheck whose first read came earlier is woken,
-            # and one that reads later sees the key. Read once: the pair is one
-            # attribute.
+            # The event current now, after the key was journaled, on its own
+            # loop (#3552). A check that outlives ``stop`` and a ``start`` on
+            # another loop wakes the recheck now running there; since the key
+            # was written first, a recheck whose first read came earlier is
+            # woken, and one that reads later sees the key. A wake this read
+            # sends to a loop that then closes is covered by the next start
+            # (``_wakeup_for_loop``). Read once: the pair is one attribute.
             target = self._recheck_wake_target
             loop, wakeup = target if target is not None else (started_on, self._recheck_wakeup)
             try:

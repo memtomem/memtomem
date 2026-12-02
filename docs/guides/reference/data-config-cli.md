@@ -454,7 +454,7 @@ all modes initialize storage and may create or initialize the database.
 
 ## CLI Reference
 
-The complete v0.7.15 top-level command catalog is grouped below. Run `mm
+The complete v0.7.16 top-level command catalog is grouped below. Run `mm
 <command> --help` for its subcommands and flags.
 
 | Area | Top-level commands |
@@ -530,6 +530,7 @@ it on, the reasons a session does not join, and stopping a daemon.
 mm init                                # preset picker; `--advanced` opens the full 10-step wizard (b: back, q: quit)
 mm mem init                            # opt this project into project-tier memory: creates .memtomem/memories.local/ and registers it (run from the project root; requires .git or pyproject.toml)
 mm mem init --scope project_shared --confirm-project-shared   # same for the shared tier (memories written there land in git-tracked files)
+mm mem init --dry-run                  # report the root, tier, registration and .gitignore state without writing (--json for one object)
 mm mem rescan --scope user             # read-only privacy re-scan of stored user-scope chunks (exit 1 on findings)
 mm mem rescan-files                    # read-only scan of historical imported/fetched/session files
 
@@ -558,7 +559,7 @@ mm reset --backup                      # snapshot the DB to <db>.pre-reset-<ts>.
 mm reset --force                       # bypass only the stale pid/web/DB-lock heuristics (not registry or barrier evidence)
 mm reset --json                        # emit a machine-readable ack instead of prose (also on mm add / mm purge)
 mm upgrade                             # uv-tool installs: on POSIX stop every MCP server and Web UI, reinstall, then recycle respawns
-mm upgrade --version 0.7.15 --dry-run  # preview an exact uv-tool reinstall (also: --grace, --extras, -y/--yes, --json)
+mm upgrade --version 0.7.16 --dry-run  # preview an exact uv-tool reinstall (also: --grace, --extras, -y/--yes, --json)
 # upgrade re-passes the extras in uv's tool receipt; if it is missing or unreadable, --dry-run shows "Extras: none detected" — pass --extras (e.g. all or onnx,web)
 # upgrade --json: dry runs add inventory_complete/warnings; a post-install partial failure adds cleanup_complete:false
 # upgrade refuses while a Web UI started through the memtomem-web entry point runs (it has no pid lock to stop it by); stop it first
@@ -788,6 +789,30 @@ mm shell                               # interactive REPL
 mm web                                 # launch Web UI (prod surface)
 mm web --dev                           # Web UI with opt-in maintainer pages
 ```
+
+`mm mem init --dry-run` reports the state it finds. It does not predict a later run, which checks
+everything again. It exits 0 whenever it prints a report, including one with a `refusal`, and 1 when
+the configuration cannot be read (`--json` then prints `{"error": ...}`). A script that asks before
+running the command should:
+
+1. Run `mm mem init --dry-run --json --scope <scope>`. Stop on a non-zero exit, output that is not
+   one JSON object, or a `refusal`. With `ready` true the tier directory, the marker and the registration are already in place.
+2. Show the report, including `project_root`, `tier_dir` and `config_path`, and ask. Ask for
+   `project_local` too, where `needs_confirmation` is always false.
+3. After a yes, run the dry run again in the same shell with the same scope, adding
+   `--confirm-project-shared` only if the answer authorized it. Stop on anything step 1 stops on, on
+   `needs_confirmation`, or if `scope`, `project_root`, `tier_dir` or `config_dir_resolved` changed.
+4. Run the same command without `--dry-run --json`.
+
+A field that was not looked at because of a `refusal` is `null`. `registered` is the membership a
+run decides on: the list saved in `config.json`, or, when none is saved there, the list `config.d`
+fragments and environment variables give. `ready` means the tier directory, the `.gitignore` marker
+and the registration are already in place. It does not check that the rest of the configuration is valid, or that the
+server uses the tier: `MEMTOMEM_INDEXING__PROJECT_MEMORY_DIRS` replaces the saved list there, so
+confirm with `mem_status`. `gitignore` set to `present` means the file contains the marker text, not
+that Git ignores the tier. A real run that gets as far as registration takes the config lock, so it
+creates `~/.memtomem/` and `~/.memtomem/.config.json.lock` when absent, even when the report said
+`ready`.
 
 Quality replay reports include additive `evaluation.status` and sorted
 `evaluation.reasons` (stable reason codes with affected-case counts). Reasons

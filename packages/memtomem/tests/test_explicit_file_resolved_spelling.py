@@ -92,13 +92,12 @@ def _real_a_local(p) -> Path:
     return p.a_local
 
 
-def _assert_refused(text: str, p, before, *, refusal: str | None = REFUSAL) -> None:
-    """``refusal=None`` accepts any of the bounded refusals, for a case whose
-    answer depends on the interpreter (a loop: 3.12 raises, 3.13 does not)."""
+def _assert_refused(text: str, p, before, *, refusal: str | tuple[str, ...] = REFUSAL) -> None:
+    """A tuple accepts any of its answers, for a case whose answer depends on the interpreter."""
     assert text.startswith("Error: "), text
     assert "nothing was written" in text, text
-    if refusal is not None:
-        assert refusal in text, text
+    answers = (refusal,) if isinstance(refusal, str) else refusal
+    assert any(answer in text for answer in answers), text
     assert str(p.root) not in text, text
     assert p.root.as_posix() not in text, text
     assert _snapshot(p.b_dot) == before
@@ -136,7 +135,6 @@ async def test_absolute_file_through_a_linked_tier_is_refused(
     out = await _add(ctx, str(projects.a_local / "x.md"), batch=batch, scope="project_local")
 
     _assert_refused(out, projects, before)
-    assert REFUSAL in out, out
 
 
 @pytest.mark.requires_symlinks
@@ -171,7 +169,6 @@ async def test_relative_file_through_a_link_below_a_regular_tier_is_refused(
     out = await _add(ctx, "sub/x.md", batch=batch, scope="project_local")
 
     _assert_refused(out, projects, before)
-    assert REFUSAL in out, out
 
 
 # ---------------------------------------------------------------------------
@@ -299,7 +296,7 @@ async def test_symlink_loop_on_the_path_is_refused_without_its_path(
 
     out = await _add(ctx, "loop/x.md", scope="project_local")
 
-    _assert_refused(out, projects, before, refusal=None)
+    _assert_refused(out, projects, before, refusal=(REFUSAL, "file= could not be resolved"))
 
 
 @pytest.mark.requires_symlinks
@@ -329,7 +326,6 @@ async def test_a_linked_parent_is_refused_when_resolution_returns_the_spelling(
     out = await _add(ctx, str(spelled), scope="project_local")
 
     _assert_refused(out, projects, before)
-    assert REFUSAL in out, out
 
 
 # ---------------------------------------------------------------------------
@@ -405,7 +401,10 @@ async def test_resolved_absolute_path_into_another_registered_tier_still_writes(
 
     assert out.startswith("Memory added to"), out
     assert target.is_file()
-    assert await comp.storage.list_chunks_by_source(target)
+    chunks = await comp.storage.list_chunks_by_source(target)
+    assert [(c.metadata.scope, c.metadata.project_root) for c in chunks] == [
+        ("project_local", projects.b.resolve())
+    ]
 
 
 @pytest.mark.asyncio
@@ -422,6 +421,33 @@ async def test_relative_file_under_a_real_subdirectory_still_writes(
     assert out.startswith("Memory added to"), out
     assert (a_local / "sub" / "x.md").is_file()
     assert await comp.storage.list_chunks_by_source(a_local / "sub" / "x.md")
+
+
+@pytest.mark.asyncio
+async def test_relative_file_goes_under_the_callers_project_override(
+    bm25_only_components, monkeypatch, projects
+):
+    """An internal caller's override picks the project, ahead of the context (A here)."""
+    comp, _ = bm25_only_components
+    a_local = _real_a_local(projects)
+    ctx = _ctx(comp, monkeypatch, projects, a_local)
+
+    out, _stats = await memory_crud._mem_add_core(
+        content="a note for project b",
+        title=None,
+        tags=None,
+        file="x.md",
+        namespace=None,
+        template=None,
+        ctx=ctx,
+        scope="project_local",
+        project_root_override=projects.b.resolve(),
+        event_type="add",
+    )
+
+    assert out.startswith("Memory added to"), out
+    assert (projects.b_local / "x.md").is_file()
+    assert _snapshot(a_local) == {}
 
 
 @pytest.mark.asyncio
@@ -469,8 +495,9 @@ async def test_unresolvable_file_is_refused_without_its_path(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("batch", [False, True], ids=["add", "batch"])
 async def test_a_configured_directory_that_fails_to_resolve_is_not_named(
-    bm25_only_components, monkeypatch, projects
+    bm25_only_components, monkeypatch, projects, batch
 ):
     """A registered directory swapped for a loop: 3.12's ``resolve()`` raises with its path.
 
@@ -489,12 +516,121 @@ async def test_a_configured_directory_that_fails_to_resolve_is_not_named(
     monkeypatch.setattr(Path, "resolve", _resolve)
     before = sorted(p.name for p in mem_dir.iterdir())
 
-    out = await _add(ctx, "note.md")
+    out = await _add(ctx, "note.md", batch=batch)
 
     assert out == (
         "Error: a configured memory directory could not be resolved; nothing was written."
     ), out
     assert sorted(p.name for p in mem_dir.iterdir()) == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("spelling", ["relative", "absolute"])
+@pytest.mark.parametrize("batch", [False, True], ids=["add", "batch"])
+async def test_a_project_context_that_fails_to_resolve_is_not_named(
+    bm25_only_components, monkeypatch, projects, batch, spelling
+):
+    """A project scope looks the context up before ``file=`` is validated (#3831).
+
+    The lookup is the real one, unlike ``_ctx``'s; the loop is injected, so the
+    run does not depend on the interpreter. Only the first ``resolve`` fails, and
+    validation, which resolves the same directories and would give the same
+    answer, must not be reached.
+    """
+    comp, _ = bm25_only_components
+    a_local = _real_a_local(projects)
+    looped = projects.b_dot / "looped"
+    comp.config.indexing.project_memory_dirs = [a_local, looped]
+    monkeypatch.chdir(projects.a)
+    ctx = StubCtx(AppContext.from_components(comp))
+    real_resolve = Path.resolve
+    failed: list[Path] = []
+
+    def _resolve(self, *args, **kwargs):
+        if self == looped and not failed:
+            failed.append(self)
+            raise RuntimeError(f"Symlink loop from '{self}'")
+        return real_resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", _resolve)
+    validated: list[str] = []
+    real_validate = memory_crud._validate_path
+
+    def _validate(path_str, *args, **kwargs):
+        validated.append(path_str)
+        return real_validate(path_str, *args, **kwargs)
+
+    monkeypatch.setattr(memory_crud, "_validate_path", _validate)
+    before_a = _snapshot(projects.a / ".memtomem")
+    before_b = _snapshot(projects.b_dot)
+
+    file = "x.md" if spelling == "relative" else str(a_local.resolve() / "x.md")
+    out = await _add(ctx, file, batch=batch, scope="project_local")
+
+    assert failed == [looped]
+    assert validated == []
+    _assert_refused(
+        out, projects, before_b, refusal="a configured memory directory could not be resolved"
+    )
+    assert _snapshot(projects.a / ".memtomem") == before_a
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch", [False, True], ids=["add", "batch"])
+async def test_a_directory_that_fails_to_resolve_at_classification_is_not_named(
+    bm25_only_components, monkeypatch, projects, batch
+):
+    """The target's tier is read after validation, from directories resolved again (#3831)."""
+    from memtomem import config as config_mod
+
+    comp, _ = bm25_only_components
+    a_local = _real_a_local(projects)
+    ctx = _ctx(comp, monkeypatch, projects, a_local)
+    failed: list[Path] = []
+
+    def _raise(dirs):
+        failed.append(projects.b_local)
+        raise RuntimeError(f"Symlink loop from '{projects.b_local}'")
+
+    monkeypatch.setattr(config_mod, "resolve_project_memory_dirs", _raise)
+    before_a = _snapshot(projects.a / ".memtomem")
+    before_b = _snapshot(projects.b_dot)
+
+    out = await _add(ctx, "x.md", batch=batch, scope="project_local")
+
+    assert failed == [projects.b_local]
+    _assert_refused(
+        out, projects, before_b, refusal="a configured memory directory could not be resolved"
+    )
+    assert _snapshot(projects.a / ".memtomem") == before_a
+
+
+@pytest.mark.requires_symlinks
+@pytest.mark.skipif(
+    sys.version_info >= (3, 13) or sys.platform == "win32",
+    reason="only POSIX 3.12's resolve() is known to raise on a loop",
+)
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch", [False, True], ids=["add", "batch"])
+async def test_a_looped_registration_is_not_named_by_a_project_scoped_add(
+    bm25_only_components, monkeypatch, projects, batch
+):
+    """#3831 with a real loop on disk and nothing injected."""
+    comp, _ = bm25_only_components
+    a_local = _real_a_local(projects)
+    looped = projects.b_dot / "looped"
+    looped.symlink_to("looped")
+    comp.config.indexing.project_memory_dirs = [a_local, looped]
+    monkeypatch.chdir(projects.a)
+    ctx = StubCtx(AppContext.from_components(comp))
+    before = _snapshot(projects.b_dot)
+
+    out = await _add(ctx, "x.md", batch=batch, scope="project_local")
+
+    _assert_refused(
+        out, projects, before, refusal="a configured memory directory could not be resolved"
+    )
+    assert _snapshot(a_local) == {}
 
 
 @pytest.mark.requires_symlinks

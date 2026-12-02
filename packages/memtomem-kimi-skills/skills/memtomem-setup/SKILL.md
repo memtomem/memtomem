@@ -51,7 +51,7 @@ the command cannot run, the user runs it.
    will run the command; if it no longer prints `<root>`, stop and give the command.
 
    ```bash
-   uvx --python 3.12 --from 'memtomem[onnx]==0.7.15' mm mem init --scope project_local
+   uvx --python 3.12 --from 'memtomem[onnx]==0.7.16' mm mem init --scope project_local
    ```
 
    A user who already has the CLI installed can run `mm mem init --scope project_local`

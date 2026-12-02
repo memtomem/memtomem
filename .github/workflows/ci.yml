@@ -484,6 +484,9 @@ jobs:
           /tmp/beginner-notebooks/bin/python tools/check_beginner_notebooks.py --notebook 06_langgraph_retrieval_memory.ipynb --json
           /tmp/beginner-notebooks/bin/python examples/onboarding/retry-policy/demo.py
           /tmp/beginner-notebooks/bin/python -m unittest discover -s examples/onboarding/retry-policy
+          # 05, 06 and the sample above ran without the adapter; 07 is the only lab that needs it.
+          uv pip install --python /tmp/beginner-notebooks/bin/python -e packages/langchain-memtomem
+          /tmp/beginner-notebooks/bin/python tools/check_beginner_notebooks.py --notebook 07_langgraph_three_tier_memory.ipynb --json
           # 00 and the Slateharbor sample need the code extra for tree-sitter.
           uv venv /tmp/first-user-notebook
           uv pip install --python /tmp/first-user-notebook/bin/python -e 'packages/memtomem[code]' nbclient ipykernel
@@ -493,7 +496,9 @@ jobs:
           /tmp/first-user-notebook/bin/python examples/onboarding/slateharbor/validate.py --json
       - name: Validate model-free workflow packages
         # Reuse the previous step's [code] venv. Two stores exercise isolation.
-        run: /tmp/first-user-notebook/bin/python examples/workflows/demo.py --validate
+        run: |
+          /tmp/first-user-notebook/bin/python examples/workflows/demo.py --validate
+          /tmp/first-user-notebook/bin/python examples/workflows/review_queue.py
 
   test-js:
     name: js-unit (vitest + jsdom)
