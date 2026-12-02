@@ -29,6 +29,7 @@ from memtomem.source_provenance import (
     UNMANAGED_SOURCE_DETAIL,
     UnmanagedSourceError,
     StaleSourceProvenanceError,
+    UnsupportedSourceError,
     excluded_after_write_notice,
     relinked_after_write_notice,
 )
@@ -506,6 +507,10 @@ async def edit_chunk(
             # A missing source stays visible under ``retain_missing_dirs``
             # (#2833). Raised at the pre-image read, before anything is written.
             raise HTTPException(status_code=409, detail=SOURCE_MISSING_DETAIL) from exc
+        except UnsupportedSourceError as exc:
+            # Raised at the pre-image read too: not a regular file, or past the
+            # index size limit (#3805). Nothing was written.
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ReadOnlySourceError as exc:
             # The gate above this ``try`` normally refuses first; this covers the
             # narrow window where the config was reloaded between the two (the
@@ -977,6 +982,8 @@ async def delete_chunk(
                         raise HTTPException(
                             status_code=409, detail=SOURCE_READ_ONLY_DETAIL
                         ) from exc
+                    if isinstance(exc, UnsupportedSourceError):
+                        raise HTTPException(status_code=409, detail=str(exc)) from exc
                     raise
                 preflight = await asyncio.to_thread(
                     index_engine.preflight_mutation,
