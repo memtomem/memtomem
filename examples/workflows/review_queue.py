@@ -118,7 +118,9 @@ async def read_back(lab):
 
 
 def check_queue(lab, ids):
-    queued = {row["id"]: row for row in json.loads(lab.run("review", "list"))}
+    rows = json.loads(lab.run("review", "list"))
+    queued = {row["id"]: row for row in rows}
+    check(len(rows) == len(ids), f"expected {len(ids)} rows, queue holds {rows}")
     check(queued.keys() == set(ids.values()), f"expected {ids}, queue holds {sorted(queued)}")
     for marker, candidate_id in ids.items():
         row = queued[candidate_id]
