@@ -212,18 +212,18 @@ Actions marked † have no individual tool at all and are reachable only through
 
 | Category | Default in `standard` mode | Actions |
 |----------|----------------------------|---------|
-| `advanced` | no | `config`, `conflict_check`, `embedding_reset`, `export`, `import`, `importance_scan`, `reset`, `version`† |
-| `analytics` | no | `activity`, `eval`, `quality_replay`, `reflect`, `reflect_save`, `search_feedback`, `search_history`, `search_suggest`, `timeline` |
+| `admin` | no | `config`, `embedding_reset`, `reset`, `version`† |
+| `analytics` | no | `activity`, `conflict_check`, `eval`, `quality_replay`, `reflect`, `reflect_save`, `search_feedback`, `search_history`, `search_suggest`, `timeline` |
 | `collections` | no | `collection_list`†, `collection_search`† |
 | `context` | no | `context_detect`, `context_diff` |
 | `coverage` | no | `update_coverage` |
 | `crud` | yes | `add_redaction_stats`, `batch_add`, `delete`, `edit` |
+| `data` | no | `export`, `import` |
 | `decisions` | no | `decision_record` |
 | `entity` | no | `entity_scan`, `entity_search` |
 | `formation` | no | `candidate_evidence`, `candidate_list`, `candidate_propose`, `candidate_recover`, `candidate_review`, `formation_scan` |
-| `importers` | no | `fetch`, `import_notion`, `import_obsidian` |
-| `ingest` | no | `hermes_mirror_apply`†, `ingest`† |
-| `maintenance` | no | `cleanup_orphans`, `consolidate`, `consolidate_apply`, `decay_expire`, `decay_scan`, `dedup_merge`, `dedup_remove`, `dedup_scan`, `watchdog` |
+| `importers` | no | `fetch`, `hermes_mirror_apply`†, `import_notion`, `import_obsidian`, `ingest`† |
+| `maintenance` | no | `cleanup_orphans`, `consolidate`, `consolidate_apply`, `decay_expire`, `decay_scan`, `dedup_merge`, `dedup_remove`, `dedup_scan`, `importance_scan`, `watchdog` |
 | `multi_agent` | no | `agent_register`, `agent_search`, `agent_share` |
 | `namespace` | yes | `ns_assign`, `ns_delete`, `ns_get`, `ns_list`, `ns_rename`, `ns_set`, `ns_update` |
 | `pinned` | no | `context_compose`, `pinned_delete`, `pinned_get`, `pinned_list`, `pinned_set` |
