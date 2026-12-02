@@ -1,8 +1,11 @@
 """Public CLI/MCP entry points, provider wire contracts and credential lifecycle."""
 
 import asyncio
+import errno
 import json
 import logging
+import threading
+import time
 from types import SimpleNamespace
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
@@ -10,6 +13,7 @@ from urllib.request import urlopen
 
 import httpx
 import httpx2
+import portalocker
 import pytest
 from click.testing import CliRunner
 
@@ -710,3 +714,200 @@ def test_token_shaped_values_are_not_echoed_as_scopes(monkeypatch, vault):
     credentials.replace("slack", {"access_token": "xoxp-test"})
     error = mcp_search("slack")["error"]
     assert "(granted: identify, chat:write)" in error and "xox" not in error
+
+
+@pytest.mark.parametrize("error", [TimeoutError("body"), OSError("body")])
+def test_errors_under_the_lock_are_not_lock_errors(vault, error):
+    with pytest.raises(type(error)) as caught:
+        with credentials.change_lock("slack"):
+            raise error
+    assert caught.value is error
+
+
+def test_failed_release_does_not_fail_a_finished_change(monkeypatch, vault, caplog):
+    def refused(*args):
+        raise portalocker.LockException("unlock refused")
+
+    credentials.replace("slack", {"access_token": "xoxp-test"})
+    monkeypatch.setattr(portalocker, "unlock", refused)
+    credentials.disconnect("slack")
+    assert vault == {}
+    assert "collection credential lock" in caplog.text
+
+
+def test_runtime_dir_timeout_is_not_reported_busy(monkeypatch, vault):
+    def unreachable():
+        raise OSError(errno.ETIMEDOUT, "timed out")
+
+    monkeypatch.setattr(credentials, "ensure_runtime_dir", unreachable)
+    with pytest.raises(CollectionError) as caught:
+        credentials.disconnect("slack")
+    assert caught.value.code == "runtime_unavailable"
+
+
+_WAIT_S = 10
+
+
+def test_held_lock_is_reported_busy(monkeypatch, vault, tmp_path):
+    monkeypatch.setattr(credentials, "_LOCK_TIMEOUT_S", 0.2)
+    held, release = threading.Event(), threading.Event()
+
+    # Another thread holds the lock and lets go on its own, so a contender that blocks
+    # instead of polling fails this test rather than hanging it.
+    def hold():
+        with portalocker.Lock(tmp_path / "collection-slack.lock", mode="a", timeout=1):
+            held.set()
+            release.wait(_WAIT_S)
+
+    holder = threading.Thread(target=hold, daemon=True)
+    holder.start()
+    try:
+        assert held.wait(_WAIT_S)
+        with pytest.raises(CollectionError) as caught:
+            credentials.disconnect("slack")
+    finally:
+        release.set()
+        holder.join(_WAIT_S)
+    assert caught.value.code == "busy"
+
+
+def test_refused_lock_is_not_reported_busy(monkeypatch, vault):
+    calls = []
+
+    def refused(*args):
+        calls.append(args)
+        # The shape portalocker's POSIX backend raises for a refused lock.
+        cause = OSError(errno.ENOLCK, "No locks available")
+        raise portalocker.LockException(cause, str(cause)) from cause
+
+    monkeypatch.setattr(portalocker, "lock", refused)
+    with pytest.raises(CollectionError) as caught:
+        credentials.disconnect("slack")
+    assert caught.value.code == "runtime_unavailable"
+    assert "in progress" not in str(caught.value)
+    assert len(calls) == 1
+
+
+def _overlap_refresh(monkeypatch, pause, second):
+    """Run a Notion refresh, pause it at *pause*, and run *second* meanwhile.
+
+    *pause* is "token" (inside the token request) or "save" (at the credential write): the
+    two ends of the section one lock must cover. *second* starts once the refresh is paused,
+    and the refresh is released only after *second* has met the held lock or finished.
+    Returns (token request count, refresh result, *second*'s result).
+    """
+    expired = {"access_token": "old", "expires_at": 1, "refresh_token": "one", "client_id": "c"}
+    credentials.replace("notion", expired)
+    paused, gate = threading.Event(), threading.Event()
+    b_contended, b_done = threading.Event(), threading.Event()
+    requests = []
+
+    def hold(point):
+        if point == pause and threading.current_thread().name == "first":
+            paused.set()
+            if not gate.wait(_WAIT_S):
+                raise AssertionError("the refresh was never released")
+
+    def token(request):
+        requests.append(request)
+        hold("token")
+        return httpx.Response(
+            200,
+            json={
+                "access_token": "new",
+                "token_type": "bearer",
+                "refresh_token": "two",
+                "expires_in": 3600,
+            },
+        )
+
+    client = httpx.Client
+    monkeypatch.setattr(
+        httpx, "Client", lambda **kwargs: client(transport=httpx.MockTransport(token), **kwargs)
+    )
+    real_save = credentials.save
+
+    def save(*args):
+        hold("save")
+        return real_save(*args)
+
+    monkeypatch.setattr(credentials, "save", save)
+    real_lock = portalocker.lock
+
+    def lock(*args):
+        try:
+            return real_lock(*args)
+        except portalocker.AlreadyLocked:
+            if threading.current_thread().name == "second":
+                b_contended.set()
+            raise
+
+    monkeypatch.setattr(portalocker, "lock", lock)
+    results, errors = {}, []
+
+    def run(name, fn, done=None):
+        try:
+            results[name] = fn()
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            if done is not None:
+                done.set()
+
+    first = threading.Thread(
+        target=run,
+        args=("first", lambda: notion_auth.usable_record(expired)),
+        name="first",
+        daemon=True,
+    )
+    other = threading.Thread(
+        target=run, args=("second", second, b_done), name="second", daemon=True
+    )
+    started = []
+    try:
+        first.start()
+        started.append(first)
+        assert paused.wait(_WAIT_S), "the refresh never reached its pause point"
+        other.start()
+        started.append(other)
+        deadline = time.monotonic() + _WAIT_S
+        while not (b_contended.is_set() or b_done.is_set()):
+            assert time.monotonic() < deadline, "the second call neither waited nor finished"
+            b_done.wait(0.01)
+    finally:
+        gate.set()
+        for thread in started:
+            thread.join(credentials._LOCK_TIMEOUT_S + _WAIT_S)
+        assert not any(thread.is_alive() for thread in started)
+    if errors:
+        raise errors[0]
+    assert b_contended.is_set(), "the second call was never held by the refresh's lock"
+    return len(requests), results["first"], results["second"]
+
+
+@pytest.mark.parametrize("pause", ["token", "save"])
+def test_overlapping_refreshes_send_one_token_request(monkeypatch, vault, pause):
+    expired = {"access_token": "old", "expires_at": 1, "refresh_token": "one", "client_id": "c"}
+    count, first, second = _overlap_refresh(
+        monkeypatch, pause, lambda: notion_auth.usable_record(expired)
+    )
+    assert count == 1
+    assert first["access_token"] == second["access_token"] == "new"
+    assert credentials.load("notion")["refresh_token"] == "two"
+
+
+@pytest.mark.parametrize("pause", ["token", "save"])
+def test_reconnect_during_a_refresh_is_kept(monkeypatch, vault, pause):
+    other = {"access_token": "reconnected", "refresh_token": "r", "client_id": "d"}
+    count, first, _ = _overlap_refresh(
+        monkeypatch, pause, lambda: credentials.replace("notion", other)
+    )
+    assert count == 1 and first["access_token"] == "new"
+    assert credentials.load("notion") == other
+
+
+@pytest.mark.parametrize("pause", ["token", "save"])
+def test_disconnect_during_a_refresh_is_kept(monkeypatch, vault, pause):
+    count, first, _ = _overlap_refresh(monkeypatch, pause, lambda: credentials.disconnect("notion"))
+    assert count == 1 and first["access_token"] == "new"
+    assert credentials.load("notion") is None
