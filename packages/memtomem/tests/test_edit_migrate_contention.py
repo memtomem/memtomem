@@ -50,12 +50,13 @@ What this does **not** prove, deliberately left to a follow-up issue:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import multiprocessing as mp
 import queue
 import threading
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
@@ -238,30 +239,95 @@ _CASES = [
 # ----------------------------------------------------------- parent helpers
 
 
-async def _next(out_q) -> tuple[str, object]:
-    try:
-        return await asyncio.to_thread(out_q.get, True, _WAIT_S)
-    except queue.Empty:
-        raise AssertionError("child sent nothing within the wait bound") from None
+@dataclass
+class _Contender:
+    """The child process running the migrate, and the two queues to it."""
 
+    process: object
+    cmd_q: object
+    out_q: object
+    msgs: list = field(default_factory=list)
+    done: bool = False
+    exitcode: int | None = None
 
-async def _until(out_q, kind: str, payload=None, seen: list | None = None) -> None:
-    """Read child messages until ``(kind, payload)``; fail on the child's error."""
-    while True:
-        msg = await _next(out_q)
-        if seen is not None:
-            seen.append(msg)
-        if msg[0] == "error":
-            raise AssertionError(f"child failed: {msg[1]}")
-        if msg[0] == kind and (payload is None or msg[1] == payload):
+    def send(self, cmd: tuple) -> None:
+        self.cmd_q.put(cmd)
+
+    def release_if_running(self) -> None:
+        """Let a migrate parked at its row update go on; no-op once it finished."""
+        if self.done or self.process.pid is None or not self.process.is_alive():
             return
+        with contextlib.suppress(OSError, ValueError):
+            self.cmd_q.put(("release",))
+
+    async def next(self) -> tuple[str, object]:
+        try:
+            msg = await asyncio.to_thread(self.out_q.get, True, _WAIT_S)
+        except queue.Empty:
+            last = self.msgs[-1] if self.msgs else None
+            raise AssertionError(
+                f"child sent nothing within the wait bound; last message: {last!r}"
+            ) from None
+        self.msgs.append(msg)
+        return msg
+
+    async def until(self, kind: str, payload=None) -> None:
+        """Read messages until ``(kind, payload)``; fail on the child's error."""
+        while True:
+            msg = await self.next()
+            if msg[0] == "error":
+                raise AssertionError(f"child failed: {msg[1]}")
+            if msg[0] == kind and (payload is None or msg[1] == payload):
+                if kind == "done":
+                    self.done = True
+                return
+
+    async def probe(self, lock_path: Path) -> str:
+        self.send(("probe", str(lock_path)))
+        msg = await self.next()
+        assert msg[0] == "probe", msg
+        return str(msg[1])
 
 
-async def _child_probe(cmd_q, out_q, lock_path: Path) -> str:
-    cmd_q.put(("probe", str(lock_path)))
-    msg = await _next(out_q)
-    assert msg[0] == "probe", msg
-    return str(msg[1])
+@asynccontextmanager
+async def _contender(cfg: dict):
+    """Start the child and wait until it is ready; always reap it on exit.
+
+    The exit does only process and queue work, synchronously, so neither a
+    cancelled test nor an edit left pending can keep the child from being
+    reaped: the child needs nothing from this event loop to exit.
+    """
+    cmd_q, out_q = _CTX.Queue(), _CTX.Queue()
+    contender = _Contender(_CTX.Process(target=_child, args=(cfg, cmd_q, out_q)), cmd_q, out_q)
+    try:
+        contender.process.start()
+        await contender.until("ready")
+        yield contender
+    finally:
+        try:
+            contender.release_if_running()
+            if contender.process.pid is not None:
+                _reap(contender.process)
+                contender.exitcode = contender.process.exitcode
+                if contender.exitcode is not None:
+                    contender.process.close()
+        finally:
+            for q in (cmd_q, out_q):
+                q.cancel_join_thread()
+                q.close()
+
+
+async def _settle(edit: asyncio.Task | None) -> None:
+    """Bring a pending edit to an end, bounded, and retrieve its outcome."""
+    if edit is None:
+        return
+    if not edit.done():
+        await asyncio.wait({edit}, timeout=10)
+    if not edit.done():
+        edit.cancel()
+        await asyncio.wait({edit}, timeout=10)
+    if edit.done() and not edit.cancelled():
+        edit.exception()  # retrieved, so a failure here is not reported twice
 
 
 async def _result(edit: asyncio.Task):
@@ -433,7 +499,6 @@ async def test_edit_races_a_real_memory_migrate(
                 json={"new_content": _EDITED, "confirm_project_shared": case.confirm},
             )
 
-    cmd_q, out_q = _CTX.Queue(), _CTX.Queue()
     cfg = {
         "db": str(comp.config.storage.sqlite_path),
         "user_dir": str(user_dir),
@@ -443,80 +508,65 @@ async def test_edit_races_a_real_memory_migrate(
         "from_scope": case.from_scope,
         "to_scope": case.to_scope,
     }
-    child = _CTX.Process(target=_child, args=(cfg, cmd_q, out_q))
     edit: asyncio.Task | None = None
-    child_msgs: list = []
     rewrite_finished = True
-    exitcode: int | None = None
-    try:
-        child.start()
-        await _until(out_q, "ready")
-        with caplog.at_level(logging.WARNING, logger="memtomem.privacy"):
-            if case.ordering == "edit_first":
-                edit = asyncio.create_task(_edit())
-                await _signal_or_finish(at_refetch, edit)
-                assert await _child_probe(cmd_q, out_q, src_sidecar) == "contended"
-                last_gate = go_refetch.set
-                if exp.written_tier is not None:
-                    go_refetch.set()
-                    reached = asyncio.ensure_future(asyncio.to_thread(at_rewrite.wait, _WAIT_S))
-                    await _signal_or_finish(reached, edit)
-                    assert at_rewrite.is_set(), "rewrite park not reached"
-                    assert await _child_probe(cmd_q, out_q, src_sidecar) == "contended"
-                    last_gate = go_rewrite.set
-                cmd_q.put(("migrate", False))
-                await _until(out_q, "acquiring", str(src_sidecar), child_msgs)
-                last_gate()
-                go_rewrite.set()
-                result = await _result(edit)
-            else:
-                cmd_q.put(("migrate", True))
-                await _until(out_q, "holding", None, child_msgs)
-                acquired = [m[1] for m in child_msgs if m[0] == "acquired"]
-                assert acquired == sorted([str(src_sidecar), str(tgt_sidecar)]), acquired
-                assert src.exists() is False and tgt.exists(), "migrate held before its move"
-                assert await _probe(src_sidecar) == "contended"
-                assert await _probe(tgt_sidecar) == "contended"
-                edit = asyncio.create_task(_edit())
-                if case.ordering == "migrate_first":
-                    await _signal_or_finish(at_l2, edit)
-                    cmd_q.put(("release",))
+    async with _contender(cfg) as contender:
+        try:
+            with caplog.at_level(logging.WARNING, logger="memtomem.privacy"):
+                if case.ordering == "edit_first":
+                    edit = asyncio.create_task(_edit())
+                    await _signal_or_finish(at_refetch, edit)
+                    assert await contender.probe(src_sidecar) == "contended"
+                    last_gate = go_refetch.set
+                    if exp.written_tier is not None:
+                        go_refetch.set()
+                        reached = asyncio.ensure_future(asyncio.to_thread(at_rewrite.wait, _WAIT_S))
+                        await _signal_or_finish(reached, edit)
+                        assert at_rewrite.is_set(), "rewrite park not reached"
+                        assert await contender.probe(src_sidecar) == "contended"
+                        last_gate = go_rewrite.set
+                    contender.send(("migrate", False))
+                    await contender.until("acquiring", str(src_sidecar))
+                    last_gate()
+                    go_rewrite.set()
                     result = await _result(edit)
                 else:
-                    result = await _result(edit)
-                    # The edit gave up on the real sidecar, at the patched
-                    # budget, while the child still held it.
-                    assert len(l2_calls) == 1, l2_calls
-                    path, budget, outcome = l2_calls[0]
-                    assert (path, budget) == (src, 0.5), l2_calls
-                    assert "(held by another process)" in outcome, l2_calls
-                    cmd_q.put(("release",))
-            lines = consent_lines(caplog)
-        await _until(out_q, "done", None, child_msgs)
-    finally:
-        # Every gate open and the child released first, so a pending edit can
-        # finish; then the edit is settled, then the child reaped off the loop.
-        go_refetch.set()
-        go_rewrite.set()
-        at_rewrite.set()  # frees a waiter thread a failed case left parked
-        if child.pid is not None:
-            cmd_q.put(("release",))
-        if edit is not None and not edit.done():
-            await asyncio.wait({edit}, timeout=10)
-            if not edit.done():
-                edit.cancel()
-                await asyncio.wait({edit}, timeout=10)
-        if rewrites:
-            rewrite_finished = await asyncio.to_thread(rewrite_done.wait, 10)
-        if child.pid is not None:
-            await asyncio.to_thread(_reap, child)
-            exitcode = child.exitcode
-            if exitcode is not None:
-                child.close()
-        cmd_q.close()
-        out_q.close()
+                    contender.send(("migrate", True))
+                    await contender.until("holding")
+                    acquired = [m[1] for m in contender.msgs if m[0] == "acquired"]
+                    assert acquired == sorted([str(src_sidecar), str(tgt_sidecar)]), acquired
+                    assert src.exists() is False and tgt.exists(), "migrate held before its move"
+                    assert await _probe(src_sidecar) == "contended"
+                    assert await _probe(tgt_sidecar) == "contended"
+                    edit = asyncio.create_task(_edit())
+                    if case.ordering == "migrate_first":
+                        await _signal_or_finish(at_l2, edit)
+                        contender.send(("release",))
+                        result = await _result(edit)
+                    else:
+                        result = await _result(edit)
+                        # The edit gave up on the real sidecar, at the patched
+                        # budget, while the child still held it.
+                        assert len(l2_calls) == 1, l2_calls
+                        path, budget, outcome = l2_calls[0]
+                        assert (path, budget) == (src, 0.5), l2_calls
+                        assert "(held by another process)" in outcome, l2_calls
+                        contender.send(("release",))
+                lines = consent_lines(caplog)
+            await contender.until("done")
+        finally:
+            # Everything the edit can wait on is opened (the parent's gates and
+            # a migrate parked at its row update), then the edit is settled.
+            # The child itself is reaped by ``_contender``'s exit.
+            go_refetch.set()
+            go_rewrite.set()
+            at_rewrite.set()  # frees a waiter thread a failed case left parked
+            contender.release_if_running()
+            await _settle(edit)
+            if rewrites:
+                rewrite_finished = await asyncio.to_thread(rewrite_done.wait, 10)
     assert rewrite_finished, "rewrite thread did not finish"
-    assert exitcode == 0, (exitcode, child_msgs)
+    assert contender.exitcode == 0, (contender.exitcode, contender.msgs)
 
     # --- the response
     _assert_response(case, exp, result, src, tgt)
