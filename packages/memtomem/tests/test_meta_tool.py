@@ -430,6 +430,26 @@ class TestActionHelpIsAdvertised:
         )
         assert "**consolidate**" not in result
 
+    @pytest.mark.parametrize(
+        ("sent", "canonical"),
+        [
+            ("Tags", "tags"),
+            (" tags ", "tags"),
+            ("Multi-Agent", "multi_agent"),
+            (" CONTEXT", "context"),
+        ],
+    )
+    async def test_a_category_selector_is_matched_like_an_action_name(self, sent, canonical):
+        """The same spelling rules as an action name (#3861): the page is the
+        canonical category's page, heading included."""
+        text = await mem_do("help", params={"category": sent})
+        assert text == await mem_do("help", params={"category": canonical})
+        assert text.startswith(f"## {canonical} (")
+
+    async def test_an_unknown_category_is_echoed_as_sent(self):
+        text = await mem_do("help", params={"category": " No-Such "})
+        assert text.startswith("Unknown category ' No-Such '. Available: ")
+
     async def test_action_selector_wins_over_category(self):
         both = await mem_do("help", params={"action": "dedup_scan", "category": "sessions"})
         assert both == await mem_do("help", params={"action": "dedup_scan"})
@@ -595,6 +615,12 @@ class TestRetiredCategories:
             call = f'mem_do(action="help", params={{"category": "{dest}"}})'
             assert f"{', '.join(actions)} in {call}" in text
         assert "<" not in text
+
+    @pytest.mark.parametrize("sent", [" Advanced ", "INGEST"])
+    async def test_a_retired_name_is_matched_like_an_action_name(self, sent):
+        text = await mem_do("help", params={"category": sent})
+        assert text == await mem_do("help", params={"category": _normalize(sent)})
+        assert text.startswith(f"'{_normalize(sent)}' is no longer a category")
 
     @pytest.mark.parametrize(
         ("old", "dest", "action"),

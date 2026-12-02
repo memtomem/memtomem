@@ -336,19 +336,21 @@ def _help(category: str | None = None, *, action: str | None = None) -> str:
         return "\n".join(lines)
 
     if category:
-        retired = _retired_category(category)
+        # Same spelling rules as an action name; an unknown one is echoed as sent.
+        name = _normalize(category)
+        retired = _retired_category(name)
         if retired:
             return retired
-        actions = {k: v for k, v in ACTIONS.items() if v.category == category}
+        actions = {k: v for k, v in ACTIONS.items() if v.category == name}
         if not actions:
             cats = sorted({v.category for v in ACTIONS.values()})
             return f"Unknown category '{category}'. Available: {', '.join(cats)}"
-        lines = [f"## {category} ({len(actions)} actions)\n"]
-        see_also = _CATEGORY_SEE_ALSO.get(category)
+        lines = [f"## {name} ({len(actions)} actions)\n"]
+        see_also = _CATEGORY_SEE_ALSO.get(name)
         if see_also:
             target, why = see_also
             lines.append(f"See also: {target} (category: {ACTIONS[target].category}) {why}.\n")
-        note = _CATEGORY_NOTES.get(category)
+        note = _CATEGORY_NOTES.get(name)
         if note:
             lines.append(note)
         for name, info in sorted(actions.items()):
