@@ -84,8 +84,8 @@ logger = logging.getLogger(__name__)
 # The JWT rule as it stood before GHSA-rr87-p3f8-qhxj. It tried a start after
 # every ``-`` in a run of segment characters, and each start scanned to the end
 # of the run, so ``eyJ-`` repeated cost quadratic time. ``_JWT_RULE`` replaces
-# it in ``DEFAULT_PATTERNS``; this text stays as the browser's copy (see
-# ``_JS_PATTERN_OVERRIDES``) and as the reference ``_jwt_old_start`` reproduces.
+# it in ``DEFAULT_PATTERNS``; this text stays as the reference ``_jwt_old_start``
+# reproduces and the tests compare both rules against.
 _JWT_RULE_OLD = (
     r"(?<![A-Za-z0-9_])eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
     r"(?<=[A-Za-z0-9_])(?![A-Za-z0-9_])"
@@ -101,6 +101,16 @@ _JWT_RULE_OLD = (
 _JWT_RULE = (
     r"(?<![A-Za-z0-9_])eyJ(?=[A-Za-z0-9_-]{8})[A-Za-z0-9_]*+"
     r"(?:-(?!eyJ[A-Za-z0-9_-]{8})[A-Za-z0-9_]*+)*+"
+    r"\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?<=[A-Za-z0-9_])(?![A-Za-z0-9_])"
+)
+# ``_JWT_RULE`` for the browser, which has no possessive quantifiers. Each
+# ``X*+`` is written ``(?=(X*))\N``: a lookahead is atomic in JavaScript, so
+# what it captured is never given back, and the backreference consumes exactly
+# that. The ``*+`` inside the repeated group needs no rewrite: nothing follows
+# the group inside its lookahead, so the first, greedy path is the one kept.
+_JWT_RULE_JS = (
+    r"(?<![A-Za-z0-9_])eyJ(?=[A-Za-z0-9_-]{8})(?=([A-Za-z0-9_]*))\1"
+    r"(?=((?:-(?!eyJ[A-Za-z0-9_-]{8})[A-Za-z0-9_]*)*))\2"
     r"\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?<=[A-Za-z0-9_])(?![A-Za-z0-9_])"
 )
 
@@ -561,9 +571,9 @@ def to_js_pattern(pat: str) -> tuple[str, str]:
 
 
 # The browser's copy of a pattern whose server form ``to_js_pattern`` rejects.
-# The JWT rule's linear form needs possessive quantifiers, so the browser keeps
-# the old rule: the same tokens.
-_JS_PATTERN_OVERRIDES: dict[str, str] = {_JWT_RULE: _JWT_RULE_OLD}
+# The JWT rule's linear form needs possessive quantifiers; the browser gets
+# ``_JWT_RULE_JS``, the same rule written without them (see its comment).
+_JS_PATTERN_OVERRIDES: dict[str, str] = {_JWT_RULE: _JWT_RULE_JS}
 
 # Pre-computed JS-shape view of ``DEFAULT_PATTERNS`` and a stable hash over
 # it. Both are computed once at import (the pattern tuple is immutable).

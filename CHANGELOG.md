@@ -27,6 +27,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   anything else; until then it is never read. A save refuses a primary target that names another
   user, and disconnect leaves such targets untouched. On every platform, a failed save writes the
   previous value back only when the store lost it. macOS still stores credentials through keyring.
+- **The Web UI's JWT check on a note being added no longer takes quadratic time (#3271).**
+  Before submitting, the compose view checks the text with the browser's copy of the secret
+  rules, and its JWT rule was still the quadratic one GHSA-rr87-p3f8-qhxj replaced on the
+  server. On `eyJ-` repeated to the 100,000-character limit that rule took about 3 seconds in
+  Node 24's engine, and the check runs on the tab's main thread. The browser now gets the
+  server's linear rule, written without possessive quantifiers, and finds the same tokens.
 
 - **A chunk edit or delete no longer waits on a source replaced by a named pipe, or rewrites one
   already past the size the indexer reads (#3805).** The four rewrites (`mem_edit`,
