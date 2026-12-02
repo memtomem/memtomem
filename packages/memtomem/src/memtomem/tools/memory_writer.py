@@ -1402,8 +1402,9 @@ def read_pre_image(file_path: Path, *, bounded: bool = True) -> PreImage:
     """Read *file_path*'s bytes and identity for a later rollback.
 
     The caller holds the source's locks, so the open must not wait and the read
-    must end (#3805). The open is non-blocking and the descriptor must be a
-    regular file. ``bounded`` also refuses a file past the size the indexer
+    must end (#3805). The open is non-blocking, so a named pipe at the path
+    does not wait for a writer (POSIX), and the descriptor must be a regular
+    file. ``bounded`` also refuses a file past the size the indexer
     stops at: the re-index after a rewrite would skip it, leaving the old
     chunks beside the new bytes. The size is checked on the descriptor, then
     again on what was read, since the file can grow in between. Both refusals

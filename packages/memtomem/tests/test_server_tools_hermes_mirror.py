@@ -25,7 +25,8 @@ from memtomem.server.tools.hermes_mirror import (
     render_mirror_markdown,
 )
 from memtomem.storage.mixins.hermes_mirror import MirrorEntry
-from test_pre_image_bounded_read import _release_a_blocked_reader
+from memtomem.tools import memory_writer
+from test_pre_image_bounded_read import _put_fifo, _read_after
 
 OWNER = "0123456789abcdef0123456789abcdef"
 
@@ -183,16 +184,17 @@ async def test_a_failure_after_the_commit_is_reported_as_not_rendered(mirror, mo
 
 
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="named pipes are POSIX")
-async def test_a_pipe_at_the_mirror_file_leaves_the_operation_accepted(mirror):
+async def test_a_pipe_at_the_mirror_file_leaves_the_operation_accepted(mirror, monkeypatch):
     """The refusal speaks of the file only: the operation is already stored (#3805)."""
     await mirror(op="add", content="First.", ts=1)
     file = _file(mirror)
-    file.unlink()
-    os.mkfifo(file)
+    reads, rescues, read = _read_after(_put_fifo)
+    monkeypatch.setattr(memory_writer, "read_pre_image", read)
 
-    with _release_a_blocked_reader(file) as rescues:
-        reply = json.loads(await mirror(op="add", content="Second.", ts=2))
+    reply = json.loads(await mirror(op="add", content="Second.", ts=2))
 
+    monkeypatch.undo()
+    assert reads == [file]
     assert rescues == []
     assert reply["changed"] is True and reply["accepted_revision"] == 2
     assert reply["rendered"] is False and reply["rendered_revision"] == 1

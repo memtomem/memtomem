@@ -121,6 +121,24 @@ async def _rows(comp, source):
 # ── the reader ───────────────────────────────────────────────────────────
 
 
+def test_the_refusals_name_a_repair_every_caller_can_take():
+    """Written out, not built from the constants: the wording is the contract.
+
+    No "remove what is there": a rewrite retried after that meets a missing
+    source, and a delete removes only the index row.
+    """
+    assert SOURCE_NOT_REGULAR_DETAIL == (
+        "source_not_regular: the source's path holds something other than a regular file (a "
+        "named pipe or a device), so it was neither read nor written. Put a regular file at "
+        "that path (the original, if there was one), then retry."
+    )
+    assert source_too_large_detail(10 * 1024 * 1024) == (
+        "source_too_large: the source file is larger than the indexer reads (max 10 MB), so it "
+        "cannot be rewritten from here and was left as it is. Split the file, reindex the "
+        "parts, then find the entry again."
+    )
+
+
 @needs_fifo
 @pytest.mark.parametrize("read", [read_pre_image, read_for_append])
 def test_a_fifo_is_refused_without_waiting(tmp_path, read):
@@ -191,7 +209,7 @@ def test_a_file_past_the_limit_is_refused_unread(tmp_path, monkeypatch):
     assert sizes == []
 
 
-def test_a_file_that_grows_after_the_size_check_is_read_one_byte_past_the_limit(
+def test_a_file_that_grows_after_the_size_check_is_refused_from_the_bytes_read(
     tmp_path, monkeypatch
 ):
     source = tmp_path / "a.md"
@@ -367,8 +385,8 @@ async def _append(comp, caller: str, source: Path):
 )
 async def test_an_append_to_a_fifo_is_refused(bm25_only_components, monkeypatch, caller):
     comp, mem_dir = bm25_only_components
-    source = mem_dir.resolve() / "a.md"
-    source.write_text(THREE, encoding="utf-8")
+    source = await surfaces._write_and_index(comp, mem_dir.resolve(), THREE)
+    rows = await _rows(comp, source)
     reads, rescued, read = _read_after(_put_fifo)
     monkeypatch.setattr(memory_writer, "read_pre_image", read)
 
@@ -380,4 +398,10 @@ async def test_an_append_to_a_fifo_is_refused(bm25_only_components, monkeypatch,
         assert text.endswith(f"Error: {SOURCE_NOT_REGULAR_DETAIL}"), text
     else:
         assert (status, text) == (409, SOURCE_NOT_REGULAR_DETAIL)
-    assert await comp.storage.list_chunks_by_source(reads[0]) == []
+    assert await _rows(comp, source) == rows
+    if caller.endswith("promote"):
+        # The promotion's day file is the one that was read; the entry stays unpromoted.
+        assert reads[0] != source
+        assert (await comp.storage.scratch_get("note"))["promoted"] is False
+    else:
+        assert reads[0] == source

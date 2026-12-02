@@ -36,8 +36,8 @@ SOURCE_MISSING_DETAIL = (
 
 SOURCE_NOT_REGULAR_DETAIL = (
     "source_not_regular: the source's path holds something other than a regular file (a named "
-    "pipe or a device), so it was neither read nor written. Put the file back at that path, or "
-    "remove what is there, then retry."
+    "pipe or a device), so it was neither read nor written. Put a regular file at that path (the "
+    "original, if there was one), then retry."
 )
 
 

@@ -66,7 +66,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 ### Fixed
 
 - **A chunk edit or delete no longer waits on a source replaced by a named pipe, or rewrites one
-  the indexer skips (#3805).** The four rewrites (`mem_edit`, `mem_delete`, and `PATCH` / `DELETE
+  already past the size the indexer reads (#3805).** The four rewrites (`mem_edit`, `mem_delete`, and `PATCH` / `DELETE
   /api/chunks/{id}`) read the source with a blocking open while holding its locks, so a named
   pipe at the path stopped that write and every later one to the source. The read is now
   non-blocking, and a path that opens as a pipe or a device is refused with `source_not_regular`
