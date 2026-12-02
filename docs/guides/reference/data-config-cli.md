@@ -528,8 +528,8 @@ it on, the reasons a session does not join, and stopping a daemon.
 ```bash
 # Setup
 mm init                                # preset picker; `--advanced` opens the full 10-step wizard (b: back, q: quit)
-mm mem init                            # opt this project into project-tier memory: creates .memtomem/memories.local/ and registers it (run from the project root; requires .git or pyproject.toml)
-mm mem init --scope project_shared --confirm-project-shared   # same for the shared tier (memories written there land in git-tracked files)
+mm mem init                            # opt this project into project-tier memory: creates .memtomem/memories.local/ and registers it (run from the project root; needs a .git, and refuses unless Git reports the directory as ignored)
+mm mem init --scope project_shared --confirm-project-shared   # same for the shared tier, which needs .git or pyproject.toml (memories written there land in git-tracked files)
 mm mem init --dry-run                  # report the root, tier, registration and .gitignore state without writing (--json for one object)
 mm mem rescan --scope user             # read-only privacy re-scan of stored user-scope chunks (exit 1 on findings)
 mm mem rescan-files                    # read-only scan of historical imported/fetched/session files
@@ -810,9 +810,11 @@ fragments and environment variables give. `ready` means the tier directory, the 
 and the registration are already in place. It does not check that the rest of the configuration is valid, or that the
 server uses the tier: `MEMTOMEM_INDEXING__PROJECT_MEMORY_DIRS` replaces the saved list there, so
 confirm with `mem_status`. `gitignore` set to `present` means the file contains the marker text, not
-that Git ignores the tier. A real run that gets as far as registration takes the config lock, so it
-creates `~/.memtomem/` and `~/.memtomem/.config.json.lock` when absent, even when the report said
-`ready`.
+that Git ignores the tier. A run for `project_local` asks Git that before it registers (`git
+check-ignore` on the tier directory) and stops when the answer is no, whatever the `.gitignore`
+holds; the dry run does not ask, so it can report `ready` for a project where a run stops for that
+reason. A real run that gets as far as registration takes the config lock, so it creates
+`~/.memtomem/` and `~/.memtomem/.config.json.lock` when absent, even when the report said `ready`.
 
 Quality replay reports include additive `evaluation.status` and sorted
 `evaluation.reasons` (stable reason codes with affected-case counts). Reasons

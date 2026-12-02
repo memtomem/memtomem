@@ -23,7 +23,9 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shutil
 import stat
+import subprocess
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from collections.abc import Iterator
@@ -123,6 +125,90 @@ def _gitignore_link_message() -> str:
         f"{ProjectEntryRelinked('.gitignore')} Aborting before registration so "
         "the project_local tier is never registered without git protection."
     )
+
+
+# The variables that name a repository for Git. A caller inside a Git hook has the hook's
+# repository in them; the question is about the project at the root, so they are dropped.
+_GIT_REPOSITORY_VARIABLES = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE")
+_GIT_CHECK_TIMEOUT_S = 20
+
+
+def _tier_not_ignored_message(root: Path, tier: str) -> str:
+    message = (
+        f"Git does not report {tier}/ under {root} as ignored, which the project_local tier "
+        "needs before it is registered, because files written there may then be staged. "
+        "Aborting before registration; this run did not change the registration, and the "
+        "tier directory may still be there. "
+        f"If `.memtomem/*.local/` is not in {root}/.gitignore, add it (a rule that only matches "
+        "files inside the directory does not count). If it is there, a file under the tier may "
+        "already be tracked or a later `!` rule may bring the directory back: from "
+        f"{root}, `git check-ignore -v -n -- {tier}` names the matching rule if there is one, "
+        f"and `git ls-files -- {tier}` lists tracked files."
+    )
+    named = [name for name in _GIT_REPOSITORY_VARIABLES if name in os.environ]
+    if named:
+        message += (
+            f" Run them with {', '.join(named)} unset: the check above was made without them."
+        )
+    return message
+
+
+def _git_unanswered_message(tier: str, cause: str) -> str:
+    return (
+        f"could not ask Git whether {tier}/ is ignored ({cause}). Aborting before registration "
+        "because Git's answer could not be obtained; this run did not change the registration."
+    )
+
+
+def _require_local_tier_ignored(root: Path) -> None:
+    """Abort unless Git reports the project_local tier directory under *root* as ignored.
+
+    The ``.gitignore`` marker comment says what ``mm`` wrote once, not what Git does now: a
+    file that lost the pattern lines under the comment, a later ``!`` rule, or a file of the
+    tier already in the index all leave the tier stageable. So the answer comes from
+    ``git check-ignore`` on the directory itself, which has to exist (the caller creates it
+    first) and is named without a trailing slash. An answer Git cannot give — no ``git``, a
+    ``.git`` it does not accept, a timeout — is a refusal too.
+
+    The caller's ``GIT_DIR``, ``GIT_WORK_TREE``, ``GIT_COMMON_DIR`` and ``GIT_INDEX_FILE``
+    are dropped; its other Git configuration, including settings injected through
+    ``GIT_CONFIG_COUNT``, is Git's view of the repository and stays.
+    """
+    tier = project_tier_dir("project_local", root).relative_to(root).as_posix()
+    git = shutil.which("git")
+    if git is None:
+        raise click.ClickException(_git_unanswered_message(tier, "git was not found on PATH"))
+    env = {k: v for k, v in os.environ.items() if k not in _GIT_REPOSITORY_VARIABLES}
+    try:
+        # The root goes to ``git -C``, not to ``cwd=``: ``which`` may return a relative path
+        # (a relative ``PATH`` entry), which only names the file it found from the current
+        # directory. With ``cwd=root`` it would name a file under the project instead.
+        result = subprocess.run(  # nosec B603
+            [git, "-C", str(root), "check-ignore", "--quiet", "--", tier],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=_GIT_CHECK_TIMEOUT_S,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise click.ClickException(
+            _git_unanswered_message(tier, f"no answer within {_GIT_CHECK_TIMEOUT_S} s")
+        ) from exc
+    except OSError as exc:
+        raise click.ClickException(
+            _git_unanswered_message(tier, f"{type(exc).__name__}: {exc}")
+        ) from exc
+    if result.returncode == 0:
+        return
+    if result.returncode == 1:
+        raise click.ClickException(_tier_not_ignored_message(root, tier))
+    cause = f"git exited with status {result.returncode}"
+    if result.stderr.strip():
+        cause += f": {result.stderr.strip()}"
+    raise click.ClickException(_git_unanswered_message(tier, cause))
 
 
 @dataclass
@@ -326,14 +412,19 @@ def init_cmd(scope: str, confirm_project_shared: bool, dry_run: bool, as_json: b
     first in a scratch directory. For ``project_local`` the ``.gitignore``
     guard block is established *before* registration; a failed
     ``.gitignore`` write aborts so the local tier is never registered
-    unprotected. Deliberately CLI-only: exposing registration over MCP
+    unprotected. Git is then asked (``git check-ignore``) whether the tier
+    directory is ignored, and a run where it is not aborts before
+    registration too, whatever the ``.gitignore`` says (a marker comment
+    without its patterns, a ``!`` rule, a file of the tier already tracked).
+    Deliberately CLI-only: exposing registration over MCP
     would let the same principal the gate blocks self-authorize (#1700).
 
     ``--dry-run`` reports the current state and writes nothing. A later run
     checks everything again; one that reaches registration takes the config
     lock, so it creates ``~/.memtomem/.config.json.lock`` when absent, even
     when the report says ready. The ``.gitignore`` line says whether the marker text is in the
-    file, not whether Git ignores the tier.
+    file, not whether Git ignores the tier, and the dry run does not ask Git: it can report
+    ready for a project where a run refuses for that reason.
     """
     if as_json and not dry_run:
         raise click.UsageError("--json requires --dry-run.")
@@ -407,6 +498,11 @@ def init_cmd(scope: str, confirm_project_shared: bool, dry_run: bool, as_json: b
     tier_dir.mkdir(parents=True, exist_ok=True)
     if created:
         click.secho(f"  Created {tier_dir}", fg="green")
+
+    # After the mkdir because Git is asked about the directory itself, and before the
+    # registration so a tier Git would let be staged is never registered.
+    if scope == "project_local":
+        _require_local_tier_ignored(root)
 
     try:
         newly_registered = register_project_memory_dir(tier_dir)

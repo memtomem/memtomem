@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+import shutil
+import subprocess
 import sys
 from collections.abc import Mapping
 from pathlib import Path
@@ -140,6 +143,34 @@ def set_home(monkeypatch: pytest.MonkeyPatch, path: Path | str) -> None:
     """
     monkeypatch.setenv("HOME", str(path))
     monkeypatch.setenv("USERPROFILE", str(path))
+
+
+def init_git_repo(monkeypatch: pytest.MonkeyPatch, root: Path) -> None:
+    """``git init`` *root* with Git's ambient state out of the way.
+
+    The user's and the system's Git config are replaced by empty files, the variables that
+    name a repository (``GIT_DIR`` and friends), inject configuration (``GIT_CONFIG_COUNT``,
+    ``GIT_CONFIG_PARAMETERS``) or name a template directory are removed, and the repository
+    is made without a template, so nothing outside the test shapes what Git says about the
+    repository at *root*. A test of an inherited variable sets it after this call. Skips when
+    Git is not installed.
+    """
+    if shutil.which("git") is None:
+        pytest.skip("git is not installed")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    for name in (
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_TEMPLATE_DIR",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    root.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q", "--template=", str(root)], check=True, timeout=60)
 
 
 def _settings_env_config() -> tuple[str, str]:

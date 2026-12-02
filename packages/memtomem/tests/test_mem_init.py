@@ -18,6 +18,8 @@ Pins the ADR-0011 opt-in contract:
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -26,6 +28,7 @@ import pytest
 from click.testing import CliRunner
 
 from memtomem import config as _cfg
+from memtomem.cli.context_cmd import _GITIGNORE_MARKER, _GITIGNORE_PATTERNS
 from memtomem.config import (
     Mem2MemConfig,
     load_config_d,
@@ -34,7 +37,7 @@ from memtomem.config import (
 )
 from memtomem.memory_scope import is_project_tier_registered
 
-from .helpers import set_home
+from .helpers import init_git_repo, set_home
 
 
 @pytest.fixture
@@ -57,6 +60,18 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return root
 
 
+@pytest.fixture
+def git_project(project: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """``project`` with a real ``git init`` in place of the empty ``.git`` marker.
+
+    For the project_local runs that get as far as the question to Git; every other
+    test keeps the marker, so what it checks does not depend on a Git executable.
+    """
+    shutil.rmtree(project / ".git")
+    init_git_repo(monkeypatch, project)
+    return project
+
+
 def _invoke(args: list[str], **kwargs):
     from memtomem.cli.mem_cmd import mem
 
@@ -75,7 +90,8 @@ def _loaded_config() -> Mem2MemConfig:
 # ---------------------------------------------------------------------------
 
 
-def test_init_project_local_creates_registers_and_gitignores(home: Path, project: Path) -> None:
+def test_init_project_local_creates_registers_and_gitignores(home: Path, git_project: Path) -> None:
+    project = git_project
     result = _invoke(["init"])
     assert result.exit_code == 0, result.output
 
@@ -107,7 +123,7 @@ def test_init_project_local_creates_registers_and_gitignores(home: Path, project
     assert "restart" not in result.output
 
 
-def test_init_is_idempotent(home: Path, project: Path) -> None:
+def test_init_is_idempotent(home: Path, git_project: Path) -> None:
     assert _invoke(["init"]).exit_code == 0
     rerun = _invoke(["init"])
     assert rerun.exit_code == 0
@@ -187,17 +203,267 @@ def test_init_project_shared_pyproject_only_allowed(home: Path, tmp_path, monkey
     assert is_project_tier_registered(tier, _loaded_config().indexing.project_memory_dirs)
 
 
-def test_init_resolves_write_surface_project_context(home: Path, project: Path) -> None:
+def test_init_resolves_write_surface_project_context(home: Path, git_project: Path) -> None:
     """The exact seam ``mem_add`` uses: after init, the cwd resolves to the
     project root via the registered dirs (no server restart needed for
     fresh-process CLI writes)."""
     from memtomem.server.tools.search import _resolve_project_context_from_dirs
 
+    project = git_project
     assert _invoke(["init"]).exit_code == 0
     cfg = _loaded_config()
     resolved = _resolve_project_context_from_dirs(cfg.indexing.project_memory_dirs)
     assert resolved is not None
     assert resolved == project.resolve()
+
+
+# ---------------------------------------------------------------------------
+# project_local: Git's answer decides "protected", not the marker comment (#3796)
+# ---------------------------------------------------------------------------
+
+_BLOCK = (_GITIGNORE_MARKER, *_GITIGNORE_PATTERNS)
+
+
+def _write_gitignore(root: Path, *lines: str) -> None:
+    (root / ".gitignore").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+# The two refusals the check can give. A test names the one it expects: a refusal for the
+# other reason (Git failed to run, say) must not satisfy a test about "not ignored".
+_NOT_IGNORED = "Git does not report"
+_UNANSWERED = "could not ask Git"
+
+
+def _assert_refused_before_registration(result, reason: str) -> None:
+    assert result.exit_code != 0, result.output
+    assert reason in result.output, result.output
+    assert "Aborting before registration" in result.output
+    assert _loaded_config().indexing.project_memory_dirs == []
+
+
+def _fake_git(monkeypatch: pytest.MonkeyPatch, *, returncode=0, stderr="", raises=None):
+    """Replace ``subprocess.run`` and return the ``(args, kwargs)`` of each call.
+
+    ``shutil.which`` answers with an absolute path too, so a run reaches the replaced
+    ``subprocess.run`` on a machine without Git; a test that wants another answer from
+    ``which`` sets it after this call.
+    """
+    calls: list[tuple[list[str], dict]] = []
+
+    def run(args, **kwargs):
+        calls.append((list(args), kwargs))
+        if raises is not None:
+            raise raises
+        return subprocess.CompletedProcess(args, returncode, "", stderr)
+
+    monkeypatch.setattr(
+        shutil, "which", lambda *_a, **_k: os.path.join(os.sep, "usr", "bin", "git")
+    )
+    monkeypatch.setattr(subprocess, "run", run)
+    return calls
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        pytest.param((_GITIGNORE_MARKER,), id="marker-comment-only"),
+        pytest.param((*_BLOCK, "!.memtomem/memories.local/"), id="directory-re-included"),
+        pytest.param((_GITIGNORE_MARKER, ".memtomem/memories.local/*"), id="files-only-rule"),
+    ],
+)
+def test_init_refuses_when_git_does_not_ignore_the_tier(
+    home: Path, git_project: Path, lines: tuple[str, ...]
+) -> None:
+    """The marker comment is not the guard: Git is asked about the tier directory."""
+    _write_gitignore(git_project, *lines)
+    before = (git_project / ".gitignore").read_bytes()
+
+    result = _invoke(["init"])
+
+    _assert_refused_before_registration(result, _NOT_IGNORED)
+    assert (git_project / ".gitignore").read_bytes() == before
+    assert ".memtomem/*.local/" in result.output
+    assert "git check-ignore -v -n -- .memtomem/memories.local" in result.output
+    # Nothing in the caller's environment changed the question, so the message does
+    # not tell the user to unset anything.
+    assert "GIT_DIR" not in result.output
+
+
+def test_init_refuses_when_a_file_under_the_tier_is_tracked(home: Path, git_project: Path) -> None:
+    _write_gitignore(git_project, *_BLOCK)
+    tier = git_project / ".memtomem" / "memories.local"
+    tier.mkdir(parents=True)
+    (tier / "note.md").write_text("x\n", encoding="utf-8")
+    subprocess.run(
+        ["git", "add", "-f", "--", ".memtomem/memories.local/note.md"],
+        cwd=git_project,
+        check=True,
+        timeout=60,
+    )
+
+    _assert_refused_before_registration(_invoke(["init"]), _NOT_IGNORED)
+
+
+def test_init_accepts_any_rule_that_ignores_the_tier(home: Path, git_project: Path) -> None:
+    """The marker comment is there, the pattern lines are not, and another line ignores
+    the tier: Git's answer is what counts, so the run registers and leaves the file alone."""
+    gitignore = git_project / ".gitignore"
+    gitignore.write_text(f"{_GITIGNORE_MARKER}\n.memtomem/\n", encoding="utf-8")
+    before = gitignore.read_bytes()
+
+    result = _invoke(["init"])
+
+    assert result.exit_code == 0, result.output
+    assert gitignore.read_bytes() == before
+    tier = git_project / ".memtomem" / "memories.local"
+    assert is_project_tier_registered(tier, _loaded_config().indexing.project_memory_dirs)
+
+
+def test_init_refused_rerun_keeps_the_registration_and_claims_no_directory_state(
+    home: Path, git_project: Path
+) -> None:
+    assert _invoke(["init"]).exit_code == 0
+    tier = git_project / ".memtomem" / "memories.local"
+    (tier / "note.md").write_text("x\n", encoding="utf-8")
+    _write_gitignore(git_project, _GITIGNORE_MARKER)
+    registered = _loaded_config().indexing.project_memory_dirs
+    assert len(registered) == 1
+
+    result = _invoke(["init"])
+
+    assert result.exit_code != 0, result.output
+    assert _NOT_IGNORED in result.output
+    assert "Aborting before registration" in result.output
+    assert "did not change the registration" in result.output
+    assert "created" not in result.output.lower()
+    assert "empty" not in result.output.lower()
+    assert _loaded_config().indexing.project_memory_dirs == registered
+
+
+def test_init_asks_about_the_repository_at_the_root_not_the_callers_git_variables(
+    home: Path, git_project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run started from a Git hook inherits ``GIT_DIR`` and ``GIT_WORK_TREE`` of the
+    repository that hook belongs to. Here that repository ignores the tier and the
+    project does not, so an answer taken from it would register the project."""
+    other = tmp_path / "other"
+    init_git_repo(monkeypatch, other)
+    _write_gitignore(other, *_BLOCK)
+    # Git answers for a directory that is not there as "not ignored", which would refuse
+    # the project whatever environment the check ran in.
+    (other / ".memtomem" / "memories.local").mkdir(parents=True)
+    _write_gitignore(git_project, _GITIGNORE_MARKER)
+    monkeypatch.setenv("GIT_DIR", str(other / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(other))
+
+    result = _invoke(["init"])
+
+    _assert_refused_before_registration(result, _NOT_IGNORED)
+    # The diagnostic commands run in the user's shell with those variables set, where
+    # they would answer for the other repository, so the message says to unset them.
+    assert "GIT_DIR" in result.output
+    assert "unset" in result.output
+
+
+def test_init_drops_the_four_repository_variables_and_keeps_the_rest_of_the_environment(
+    home: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only the variables that name a repository are dropped; configuration the caller
+    passed through ``GIT_CONFIG_*`` stays in Git's view (a documented limit)."""
+    kept = {"GIT_CONFIG_COUNT": "0", "MM_TEST_SENTINEL": "kept"}
+    dropped = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE")
+    calls = _fake_git(monkeypatch)
+    for name in dropped:
+        monkeypatch.setenv(name, "/nonexistent")
+    for name, value in kept.items():
+        monkeypatch.setenv(name, value)
+
+    assert _invoke(["init"]).exit_code == 0
+
+    env = calls[0][1]["env"]
+    assert [name for name in dropped if name in env] == []
+    assert {name: env.get(name) for name in kept} == kept
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
+def test_init_refuses_when_the_dot_git_directory_is_not_a_repository(
+    home: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # An empty ``.git`` is the marker but not a repository: Git cannot answer. The
+    # ceiling keeps Git from finding a repository above the test's temp directory.
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(project.parent.resolve()))
+    monkeypatch.setenv("LC_ALL", "C")  # the diagnosis below is Git's English text
+
+    result = _invoke(["init"])
+
+    _assert_refused_before_registration(result, _UNANSWERED)
+    assert "not a git repository" in result.output
+    assert "git was not found" not in result.output
+
+
+def test_init_refuses_when_git_is_not_installed(
+    home: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = _fake_git(monkeypatch)
+    monkeypatch.setattr(shutil, "which", lambda *_a, **_k: None)
+
+    result = _invoke(["init"])
+
+    _assert_refused_before_registration(result, _UNANSWERED)
+    assert "git was not found on PATH" in result.output
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    ("fake", "expected"),
+    [
+        pytest.param({"returncode": 2}, "status 2", id="no-diagnostic"),
+        pytest.param(
+            {"returncode": 128, "stderr": "fatal: dubious ownership\n"},
+            "fatal: dubious ownership",
+            id="git-error",
+        ),
+        pytest.param({"raises": subprocess.TimeoutExpired(["git"], 20)}, "no answer", id="timeout"),
+        pytest.param(
+            {"raises": PermissionError("denied")}, "PermissionError: denied", id="oserror"
+        ),
+    ],
+)
+def test_init_refuses_when_git_gives_no_answer(
+    home: Path, project: Path, monkeypatch: pytest.MonkeyPatch, fake: dict, expected: str
+) -> None:
+    _fake_git(monkeypatch, **fake)
+
+    result = _invoke(["init"])
+
+    _assert_refused_before_registration(result, _UNANSWERED)
+    assert expected in result.output
+
+
+def test_init_runs_the_git_that_which_found_and_hands_the_root_to_git_not_to_cwd(
+    home: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``shutil.which`` returns a relative path when ``PATH`` has a relative entry, and
+    that path only names the file it found from the directory it was found in. Run with
+    ``cwd`` set to the project it would name a file inside the project (measured: the
+    project's ``bin/git`` ran instead of the one that was found). So the executable is
+    passed on exactly as found, from the caller's directory, and the root goes to
+    ``git -C``."""
+    found = os.path.join("link", os.pardir, "bin", "git")
+    subdirectory = project / "sub"
+    subdirectory.mkdir()
+    monkeypatch.chdir(subdirectory)
+    calls = _fake_git(monkeypatch)
+    monkeypatch.setattr(shutil, "which", lambda *_a, **_k: found)
+
+    result = _invoke(["init"])
+
+    assert result.exit_code == 0, result.output
+    assert len(calls) == 1
+    args, kwargs = calls[0]
+    assert args[:2] == [found, "-C"]
+    assert Path(args[2]).resolve() == project.resolve()
+    assert "cwd" not in kwargs
 
 
 # ---------------------------------------------------------------------------
