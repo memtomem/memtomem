@@ -17,6 +17,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **`mm init` writes the shell's `UV_PROJECT_ENVIRONMENT` into its `uv run` registration
+  (#3524).** From a source checkout or a project, `mm init` checks extras in the environment
+  that variable names, but the MCP entry it wrote did not set it, so a client launched without
+  it ran the server in `<root>/.venv`. The Claude Code, `.mcp.json` and Kimi Code entries now
+  carry the value as given. A registration that Claude's preflight reuses on a rerun is not
+  rewritten. When `mm init` ran without the variable (or with it empty), a client that sets its
+  own value can select a different environment; a client that expands `${…}` in env values can
+  change the value; and a shell with a different value can run the `uv` commands `mm init`
+  prints against a different environment.
 - **On Windows, a live-collection credential is kept under one Credential Manager target, so
   an older token cannot come back (#3856).** When a credential was replaced, keyring's Windows
   backend copied the existing one to a second
