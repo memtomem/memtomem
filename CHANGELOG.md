@@ -27,6 +27,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   anything else; until then it is never read. A save refuses a primary target that names another
   user, and disconnect leaves such targets untouched. On every platform, a failed save writes the
   previous value back only when the store lost it. macOS still stores credentials through keyring.
+- **A transfer move whose rollback fails reports what is on disk after the failure (#3619).**
+  When a move failed and its rollback could not put the source back, the original error went
+  out unchanged: a destination collision answered the Web UI's 409 `destination_exists` ("remove
+  the existing entry first") and a Gate A block its own refusal, while the artifact sat in a
+  staging entry. Every such move is now a partial move (500 in the Web UI, an error in the CLI)
+  that says "Do NOT retry" and names each entry the transfer created by what one check of it
+  shows after the failure: the transfer's own entry, one that could not be verified, one that now
+  names someone else's entry, or one that is no longer there. On a cross-filesystem move it
+  names the destination staging copy as well. Removing the parked copy after a cross-filesystem
+  move no longer tells the operator to delete a path that a check after the failed removal
+  cannot show is ours, and a removal that stopped partway no longer reads as "left untouched". A
+  failed copy into staging keeps the partial copy as a place to inspect without calling it the
+  last copy of the artifact.
 
 - **A chunk edit or delete no longer waits on a source replaced by a named pipe, or rewrites one
   already past the size the indexer reads (#3805).** The four rewrites (`mem_edit`,

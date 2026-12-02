@@ -101,8 +101,10 @@ from memtomem.context.migrate import (
     ClaimState,
     EntryProbe,
     MigratePartialError,
+    ROLE_MOVED_INTO,
+    ROLE_STAGING_COPY,
     PathNamingClickException,
-    RestoreOutcome,
+    RollbackObservation,
     StagingClaim,
     StagingIdentityLostError,
     _detect_source_scope,
@@ -113,8 +115,9 @@ from memtomem.context.migrate import (
     _remove_runtime_fanout_for,
     _restore_source,
     _stage_copy_into,
+    _observed_clause,
     _stage_move,
-    identity_refusal_not_restored,
+    not_restored_error,
 )
 from memtomem.context.privacy_scan import raise_or_collect, scan_artifact_tree
 from memtomem.context.scope_resolver import ArtifactKind, canonical_artifact_dir
@@ -531,6 +534,22 @@ def _provenance_fields(
     return "not_carried", plan.reason, plan.reason_code
 
 
+class _RemovalStopped(Exception):
+    """A removal of the parked copy started, failed, and left a name we cannot vouch for (#3619).
+
+    Raised by :func:`_remove_entry` only, and caught by its one caller, which
+    words the partial move from :attr:`state` — the check made AFTER the
+    failure. A plain ``Exception`` on purpose: it is not an ``OSError``, so no
+    handler meant for filesystem errors can take it for one, and it never
+    leaves ``transfer_artifact``.
+    """
+
+    def __init__(self, state: ClaimState, error: OSError) -> None:
+        super().__init__(f"removal stopped ({error}); the entry is now {state.value}")
+        self.state = state
+        self.error = error
+
+
 def _remove_entry(entry: StagingClaim) -> None:
     """Remove one internal entry we created, STRICTLY — errors propagate.
 
@@ -553,19 +572,21 @@ def _remove_entry(entry: StagingClaim) -> None:
     otherwise reach ``shutil.rmtree``, which refuses a link. A flat canonical
     can itself be a symlink, and it is parked as a link.
 
-    An entry that is ALREADY GONE is a completed removal, not a failure. The
-    caller's goal is that the name is absent, and it is; reporting the move as
-    partial there would announce a source-side copy that does not exist and
-    skip the bookkeeping and fan-out cleanup a finished move owes. The
-    ``ENOENT`` is accepted only after LOOKING, so a removal that failed for
-    some other reason and left the entry behind is still reported.
-
     ONE :meth:`~memtomem.context.migrate.StagingClaim.check` decides, and only
     an entry shown to be ours is removed (#3608). Absent returns without
     touching anything; replaced or unverifiable refuses before any unlink. The
     predecessor guarded the identity check with ``os.path.lexists``, which
     calls an unreadable entry absent — so the check was skipped for exactly the
     entry it could not vouch for, and the removal went ahead by name.
+
+    **A removal that fails is judged by one check made after it** (#3619),
+    whatever the errno. Absent: the name is gone, which is all the caller
+    needs — the entry is not reported as a copy to delete. Ours: the original
+    error propagates, and the caller's removal advice holds, for what is left
+    of it. Replaced or unverifiable: :class:`_RemovalStopped`, because the
+    caller's text for a plain error tells the operator to delete a path this
+    check cannot vouch for. The predecessor looked again only after
+    ``ENOENT``, and then only for presence.
     """
     path = entry.path
     state = entry.check()
@@ -579,24 +600,20 @@ def _remove_entry(entry: StagingClaim) -> None:
             path.unlink()
             return
         shutil.rmtree(path)
-    except FileNotFoundError as exc:
-        after, after_error = _probe(path)
-        if after is EntryProbe.UNREADABLE:
-            # The removal started and stopped, and the entry can no longer be
-            # read: what is left there is unknown. It is not reported as a
-            # stale copy to delete — the generic partial-move text says so —
-            # but as an entry to inspect first (#3608).
-            raise StagingIdentityLostError(
-                "transfer staging cannot be verified: removing the pre-move copy "
-                f"stopped and the entry can no longer be read ({after_error}). "
-                f"Inspect it by hand. Staging: {path}",
-                cause="unverifiable",
-            ) from exc
-        if after is not EntryProbe.ABSENT:
+    except OSError as exc:
+        after = entry.check()
+        if after is ClaimState.ABSENT:
+            return
+        if after is ClaimState.OURS:
             raise
+        raise _RemovalStopped(after, exc) from exc
 
 
-def _log_rollback_survivors(src_path: Path, *candidates: StagingClaim) -> None:
+def _log_rollback_survivors(
+    src_path: Path,
+    observed: list[RollbackObservation],
+    *candidates: tuple[str, StagingClaim],
+) -> list[RollbackObservation]:
     """Name the pre-move copies that are ON DISK and ours, and only those.
 
     The rollback ladder preserves whatever it finds and never deletes what it
@@ -634,17 +651,27 @@ def _log_rollback_survivors(src_path: Path, *candidates: StagingClaim) -> None:
     the EXDEV path is deliberately holding a second copy at the destination,
     and one message listing what was observed beats two that each name a path
     and imply it is alone.
+
+    *observed* holds the checks the ladder already made — the one
+    ``_restore_source`` returned — and each *candidate* (``(role, claim)``)
+    is checked here only when its path is not among them, so this log and the
+    error raised from the returned list speak from the same check of every
+    entry (#3619).
     """
-    unique = {claim.path: claim for claim in candidates}.values()
-    states = [(claim.path, claim.check()) for claim in unique]
+    observations = list(observed)
+    for role, claim in candidates:
+        if all(o.path != claim.path for o in observations):
+            observations.append(RollbackObservation(role, claim.path, claim.check()))
+    states = [(o.path, o.state) for o in observations]
     survivors = [path for path, state in states if state is ClaimState.OURS]
     unverifiable = [path for path, state in states if state is ClaimState.UNVERIFIABLE]
     replaced = [path for path, state in states if state is ClaimState.REPLACED]
     if unverifiable:
         logger.error(
-            "transfer rollback: the pre-move bytes of %s were not restored; %s "
-            "could not be verified as this transfer's (file identity could not "
-            "be read) — it may still hold them; inspect it by hand.",
+            "transfer rollback: the pre-move bytes of %s were not restored by this "
+            "transfer; %s "
+            "could not be verified as the entry this transfer created — it may "
+            "still hold them; inspect it by hand.",
             src_path,
             ", ".join(str(path) for path in unverifiable),
         )
@@ -658,7 +685,8 @@ def _log_rollback_survivors(src_path: Path, *candidates: StagingClaim) -> None:
         )
     if survivors:
         logger.error(
-            "transfer rollback: the pre-move bytes of %s were not restored; "
+            "transfer rollback: the pre-move bytes of %s were not restored by this "
+            "transfer; "
             "%d surviving %s: %s — manual recovery required.",
             src_path,
             len(survivors),
@@ -672,6 +700,7 @@ def _log_rollback_survivors(src_path: Path, *candidates: StagingClaim) -> None:
             "path itself was not checked here — inspect it by hand.",
             src_path,
         )
+    return observations
 
 
 def _stage_copy(src: Path, dst_parent: Path, name_hint: str) -> StagingClaim:
@@ -929,8 +958,9 @@ def _partial_move_message(
         return (
             f"Migrate {kind}/{name}: canonical copied to {dst_path} but "
             f"failed to remove stale source at {stale_path} (errno={errno_}). "
-            f"The destination canonical and a source-side copy of the "
-            f"pre-move bytes now both exist on disk. {remove_clause}"
+            f"The destination canonical and what is left of a source-side "
+            f"copy of the pre-move bytes are on disk (the removal may have "
+            f"deleted part of it). {remove_clause}"
             f"Until then, do NOT run "
             f"`mm context sync --scope {src_scope}` — this move stopped "
             f"before clearing the source tier's runtime fan-out."
@@ -946,8 +976,9 @@ def _partial_move_message(
     return (
         f"Transfer {kind}/{name}: canonical copied to {dst_path} but "
         f"failed to remove stale source at {stale_path} (errno={errno_}). "
-        f"The destination canonical and a source-side copy of the "
-        f"pre-move bytes now both exist on disk. {remove_clause}"
+        f"The destination canonical and what is left of a source-side "
+        f"copy of the pre-move bytes are on disk (the removal may have "
+        f"deleted part of it). {remove_clause}"
         f"Until then, do NOT run `mm context sync --scope "
         f"{src_scope}` in the source project — this move stopped before "
         f"clearing the source tier's runtime fan-out."
@@ -1394,8 +1425,9 @@ def transfer_artifact(
                     _promote_move(claimed, dst_path)
                 except FileExistsError as exc:
                     # Same promote-window TOCTOU as the copy branch — typed
-                    # collision so the move rollback below runs and the caller
-                    # sees a 409 / clean CLI error (#1385 finding 3).
+                    # collision so the move rollback below runs and, once the
+                    # source is back, the caller sees a 409 / clean CLI error
+                    # (#1385 finding 3); when it is not, a partial move (#3619).
                     raise TransferCollisionError(
                         f"destination appeared during promote: {dst_path}."
                     ) from exc
@@ -1431,6 +1463,7 @@ def transfer_artifact(
                 # restore has actually succeeded.
                 restore_from = claimed if holding is None else holding
                 cleanup_staging = False
+                observed: list[RollbackObservation] = []
                 # Each probe below answers in three, not two: ``lexists`` calls
                 # an entry it cannot read absent, and the ladder then told the
                 # operator that bytes sitting on disk were gone (#3608).
@@ -1447,8 +1480,8 @@ def transfer_artifact(
                     # probe instead (#2327).
                     logger.error(
                         "transfer rollback: src %s reappeared during apply "
-                        "(another writer outside our lock); the pre-move bytes "
-                        "were not put back — manual reconciliation required.",
+                        "(another writer outside our lock); this transfer did not "
+                        "put the pre-move bytes back — manual reconciliation required.",
                         src_path,
                     )
                 elif at_src is EntryProbe.UNREADABLE:
@@ -1456,31 +1489,18 @@ def transfer_artifact(
                     # may hold another writer's entry, exactly like the arm
                     # above, and it is reported as what the probe saw.
                     logger.error(
-                        "transfer rollback: src %s could not be checked (%s); the "
-                        "pre-move bytes were not put back there — manual "
+                        "transfer rollback: src %s could not be checked (%s); this "
+                        "transfer did not put the pre-move bytes back there — manual "
                         "reconciliation required.",
                         src_path,
                         src_error,
-                    )
-                elif restore_from.check() is ClaimState.ABSENT:
-                    # The entry that held the pre-move bytes is gone too, so
-                    # there is no rename to attempt. Same-FS ends here with
-                    # nothing anywhere; EXDEV still has the destination-side
-                    # copy, which the survivor line names if it is really
-                    # there. An entry that could not be READ is not this arm:
-                    # ``check`` calls it unverifiable, and ``_restore_source``
-                    # names it as the place to look.
-                    logger.error(
-                        "transfer rollback: src %s is gone and so is the entry "
-                        "that held the pre-move bytes (%s) — nothing to rename "
-                        "back.",
-                        src_path,
-                        restore_from.path,
                     )
                 else:
                     # src is gone as expected; try the rename-back. Success
                     # means the bytes are home and any remaining copy is
                     # redundant; a refusal preserves everything and logs.
+                    # An entry that is itself gone is ``_restore_source``'s to
+                    # report, from the same check that decides it (#3619).
                     #
                     # ``lstat``, not ``exists``: a flat artifact that is
                     # itself a symlink is parked AS a link, and if its target
@@ -1494,75 +1514,47 @@ def transfer_artifact(
                     # it is still same-filesystem, since staging only exists
                     # because that rename succeeded (#2309/#2312). The EXDEV
                     # holding entry is a sibling of src and keeps the guard.
-                    outcome = _restore_source(
+                    held = _restore_source(
                         restore_from,
                         src_path,
                         allow_cross_parent=holding is None,
                     )
-                    cleanup_staging = outcome is RestoreOutcome.RESTORED
-                    # The entry the source was renamed into cannot be shown to
-                    # be ours, and the stage consumed the source by an atomic
-                    # rename on BOTH paths, so the artifact is not where the
-                    # user left it, and it is not anywhere we can vouch for.
-                    # That is a PARTIAL transfer, the state
-                    # ``MigratePartialError`` exists for and the one every
-                    # surface renders with its recovery text intact rather than
-                    # as a retryable conflict. Asked as an OUTCOME of the
-                    # restore rather than as a check before it, so the answer
-                    # cannot go stale between the two (#2314) — and the outcome
-                    # says which way ownership failed (#3608).
-                    if outcome is RestoreOutcome.IDENTITY_UNVERIFIABLE:
-                        # Not seen replaced: its identity could not be read, or
-                        # was never captured (#3545). The text names the entry
-                        # as the place to look, not as a stranger's.
-                        raise MigratePartialError(
-                            f"transfer left {kind}/{name} unaccounted for: "
-                            f"the move renamed the source into a transfer "
-                            f"entry, and the entry now at that path could "
-                            f"not be verified as this transfer's (its file "
-                            f"identity was not available), so it was "
-                            f"neither promoted nor rolled back. Do NOT "
-                            f"retry. Inspect that entry; if it holds the "
-                            f"artifact, reconcile anything now at the "
-                            f"canonical path and restore it there by hand. "
-                            f"Entry: {restore_from.path}. Canonical path: "
-                            f"{src_path}.",
-                            src_path=src_path,
-                            dst_path=dst_path,
-                        ) from exc
-                    if outcome is RestoreOutcome.IDENTITY_REPLACED:
-                        raise MigratePartialError(
-                            f"transfer left {kind}/{name} unaccounted for: the "
-                            f"move consumed the source and the entry holding "
-                            f"its bytes was replaced out of band, so it was "
-                            f"neither promoted nor rolled back. Do NOT retry — "
-                            f"look for the artifact in {restore_from.path.parent} "
-                            f"under a name it was renamed to, and restore it to "
-                            f"{src_path} by hand. The entry now at "
-                            f"{restore_from.path} belongs to whoever put it "
-                            f"there.",
-                            src_path=src_path,
-                            dst_path=dst_path,
-                        ) from exc
+                    if held is None:
+                        cleanup_staging = True
+                    else:
+                        observed.append(
+                            RollbackObservation(ROLE_MOVED_INTO, restore_from.path, held)
+                        )
 
                 if not cleanup_staging:
-                    # The bytes did not make it home on any of the arms. Both
-                    # copies we could still be holding are preserved, so name
-                    # the ones a probe actually finds — and let the count come
-                    # from that probe: the EXDEV path keeps a second copy at
-                    # the destination on purpose (#2313), and the holding entry
-                    # it names may itself be what went missing (#2327).
-                    _log_rollback_survivors(src_path, restore_from, claimed)
-                    if isinstance(exc, StagingIdentityLostError):
-                        # The refusal reads "this step was refused… then retry",
-                        # and every surface maps it to a retryable conflict.
-                        # The source is not home, so a retry would move
-                        # whatever now answers to the canonical path (#3608).
-                        raise identity_refusal_not_restored(
-                            f"{kind}/{name}", src_path, dst_path, (restore_from, claimed)
-                        ) from exc
+                    # The bytes did not make it home on any of the arms, and
+                    # the stage consumed the source by an atomic rename on BOTH
+                    # paths: whatever failed, a retry would act on whatever now
+                    # answers to the canonical path. That is a PARTIAL
+                    # transfer, the state ``MigratePartialError`` exists for and
+                    # the one every surface renders with its recovery text
+                    # intact rather than as the original, retryable error — a
+                    # collision's 409, a Gate A block (#3608, #3619). Both
+                    # copies we could still be holding are preserved, and the
+                    # report names each by one check of it: the one the restore
+                    # returned, and one more of any entry not yet asked — the
+                    # EXDEV path keeps a second copy at the destination on
+                    # purpose (#2313), and it can be the one intact copy.
+                    observations = _log_rollback_survivors(
+                        src_path,
+                        observed,
+                        (ROLE_MOVED_INTO, restore_from),
+                        (ROLE_STAGING_COPY, claimed),
+                    )
+                    raise not_restored_error(
+                        f"{kind}/{name}",
+                        src_path,
+                        dst_path,
+                        observations,
+                        identity_refusal=isinstance(exc, StagingIdentityLostError),
+                    ) from exc
 
-                if cleanup_staging and holding is not None:
+                if holding is not None:
                     # Same-FS restored staging itself, so there is nothing
                     # left to drop; only the EXDEV path still has a copy at
                     # the destination, now provably redundant — and "drop"
@@ -1602,9 +1594,8 @@ def transfer_artifact(
                             f"{kind}/{name} was moved to {dst_path}, but the "
                             f"pre-move copy could not be cleaned up: the entry "
                             f"at {holding.path} could not be verified as the one "
-                            f"this transfer parked (its file identity could not "
-                            f"be read), so this transfer could not confirm or "
-                            f"finish removing it. "
+                            f"this transfer parked, so this transfer could not "
+                            f"confirm or finish removing it. "
                             f"Verify {dst_path} holds the artifact you expect, "
                             f"then inspect {holding.path}: if it is the parked "
                             f"copy, remove it by hand. Fan-out cleanup has not "
@@ -1631,6 +1622,37 @@ def transfer_artifact(
                         src_path=holding.path,
                         dst_path=dst_path,
                     ) from exc
+                except _RemovalStopped as stopped:
+                    # The removal STARTED and failed, and the check made after
+                    # it does not show our entry (#3619). Unlike the refusal
+                    # above, something may already have been deleted, so
+                    # nothing here says the entry was left untouched; and since
+                    # the name no longer vouches for the parked copy, nothing
+                    # tells the operator to delete it.
+                    logger.error(
+                        "EXDEV cleanup: removing the pre-move copy %s stopped (%s), and %s.",
+                        holding.path,
+                        stopped.error,
+                        _observed_clause(holding.path, stopped.state),
+                    )
+                    if stopped.state is ClaimState.REPLACED:
+                        advice = (
+                            f"do NOT remove {holding.path}. The parked copy, possibly partly "
+                            f"removed, may be in {holding.path.parent} under "
+                            f"another name; remove that once you have found it"
+                        )
+                    else:
+                        advice = f"if {holding.path} is the parked copy, remove it by hand"
+                    raise MigratePartialError(
+                        f"{kind}/{name} was moved to {dst_path}, but removing the "
+                        f"pre-move copy did not finish ({stopped.error.strerror}), "
+                        f"and afterwards "
+                        f"{_observed_clause(holding.path, stopped.state)}. Verify "
+                        f"{dst_path} holds the artifact you expect, then {advice}. "
+                        f"Fan-out cleanup has not run.",
+                        src_path=holding.path,
+                        dst_path=dst_path,
+                    ) from stopped.error
                 except OSError as exc:
                     # Canonical is at dst but the pre-move copy survives.
                     # Rolling back dst would just restore the duplicate state
