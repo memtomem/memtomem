@@ -18,9 +18,14 @@ class WindowsVault:
     idempotent_delete = True
 
     def __init__(self, win32cred=None, pywintypes=None) -> None:
-        if win32cred is None or pywintypes is None:
-            import pywintypes
-            import win32cred
+        if win32cred is None:
+            import win32cred as native_cred
+
+            win32cred = native_cred
+        if pywintypes is None:
+            import pywintypes as native_types
+
+            pywintypes = native_types
         self._cred = win32cred
         self._error = pywintypes.error
 
