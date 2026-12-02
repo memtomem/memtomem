@@ -11,7 +11,7 @@ from memtomem.server.tool_registry import register
 
 @mcp.tool()
 @tool_handler
-@register("advanced")
+@register("analytics")
 async def mem_conflict_check(
     content: str,
     threshold: float = 0.75,
