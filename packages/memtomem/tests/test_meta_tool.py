@@ -20,6 +20,7 @@ class TestToolRegistry:
         categories = {info.category for info in ACTIONS.values()}
         expected = {
             "collections",
+            "coverage",
             "crud",
             "namespace",
             "tags",

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import difflib
 import json
+import os
+import stat
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -755,6 +757,51 @@ def _resolve_artifact_cli_scope(scope_flag: str | None) -> TargetScope:
 _GITIGNORE_MARKER = "# memtomem local artifacts (ADR-0011 project_local tier)"
 _GITIGNORE_PATTERNS: tuple[str, ...] = (".memtomem/*.local/", ".memtomem/.staging/")
 GITIGNORE_IS_LINK = "gitignore_is_link"
+
+
+def _read_regular_file_nofollow(path: Path) -> bytes | None:
+    """*path*'s bytes, or ``None`` when it is not a regular file. Never waits on a FIFO.
+
+    The descriptor is judged, not only the entry: a FIFO swapped in after the
+    ``lstat`` opens without blocking and is refused by ``fstat``. Windows has
+    neither ``O_NONBLOCK`` nor ``O_NOFOLLOW``, so there a link swapped in after
+    the ``lstat`` is followed.
+    """
+    if not stat.S_ISREG(os.lstat(path).st_mode):
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+    flags |= getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    try:
+        # Before ``fdopen``, which raises on a directory and leaves ``fd`` open.
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            return fh.read()
+    finally:
+        os.close(fd)
+
+
+def gitignore_marker_state(
+    project_root: Path,
+) -> Literal["present", "absent", "is_link", "not_regular", "unreadable"]:
+    """What ``.gitignore`` holds; see :func:`_read_regular_file_nofollow` for the read.
+
+    ``present`` means the file contains the marker text anywhere, the check
+    :func:`_append_gitignore_marker` makes. It is not Git's answer to whether
+    the tier is ignored.
+    """
+    if relinked_project_entry(project_root, Path(".gitignore"), judge_leaf=True) is not None:
+        return "is_link"
+    try:
+        data = _read_regular_file_nofollow(project_root / ".gitignore")
+        if data is None:
+            return "not_regular"
+        return "present" if _GITIGNORE_MARKER in data.decode("utf-8") else "absent"
+    except FileNotFoundError:
+        return "absent"
+    except (OSError, UnicodeDecodeError):
+        return "unreadable"
 
 
 def _append_gitignore_marker(project_root: Path) -> tuple[bool, str]:
