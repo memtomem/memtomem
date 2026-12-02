@@ -336,7 +336,10 @@ def _help(category: str | None = None, *, action: str | None = None) -> str:
         return "\n".join(lines)
 
     if category:
-        # Same spelling rules as an action name; an unknown one is echoed as sent.
+        # Same spelling rules and length limit as an action name; an unknown one
+        # within the limit is echoed as sent.
+        if len(category) > _MAX_NAME_LEN:
+            return f"Unknown category {_too_long(category)} {_LIST_ALL}"
         name = _normalize(category)
         retired = _retired_category(name)
         if retired:
