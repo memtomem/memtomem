@@ -204,6 +204,23 @@ def _timed_out_after_append(op: str, path: Path, appended: str) -> str:
     )
 
 
+class TimedOutAfterAppendError(IndexingError):
+    """``_mem_add_core``'s timeout after a durable append (#3621).
+
+    Its own type so a caller that tracks its write (formation approval) can
+    tell it from a failure that wrote nothing; ``detail`` restates it in the
+    caller's own operation name.
+    """
+
+    def __init__(self, op: str, path: Path, appended: str) -> None:
+        self.path = path
+        self.appended = appended
+        super().__init__(_timed_out_after_append(op, path, appended))
+
+    def detail(self, op: str) -> str:
+        return _timed_out_after_append(op, self.path, self.appended)
+
+
 def _validate_idempotency_key(key: str) -> str | None:
     """Return an ``Error: ...`` string for an invalid idempotency key, else None.
 
@@ -1627,9 +1644,7 @@ async def _mem_add_core(
                 if appended_durable:
                     # Raised, not returned: callers read ``stats is None`` as
                     # "nothing landed", and the entry did (#3621).
-                    raise IndexingError(
-                        _timed_out_after_append("mem_add", target, "the entry was")
-                    ) from exc
+                    raise TimedOutAfterAppendError("mem_add", target, "the entry was") from exc
                 return (
                     f"Error: {target} is locked by another process (migration in flight?); retry.",
                     None,

@@ -45,6 +45,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   re-index or later, with the entry already in the file, and a retry without an
   `idempotency_key` wrote it a second time. Such a timeout now says the entry was appended (for a
   batch, how many of its entries), that it may not be indexed, and not to repeat the write.
+  Approving a formation candidate (`mem_candidate_review`) that hits such a timeout quarantines
+  the candidate as `write_uncertain`, as it already did when the indexer refused the appended
+  entry, so it cannot be approved and appended again.
 
 ## [0.7.16] — 2026-12-02
 

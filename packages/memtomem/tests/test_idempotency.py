@@ -379,7 +379,7 @@ class TestTimeoutAfterAppend:
         must already count as after the append.
         """
         from memtomem.errors import IndexingError
-        from memtomem.server.tools.memory_crud import _mem_add_core
+        from memtomem.server.tools.memory_crud import TimedOutAfterAppendError, _mem_add_core
 
         comp, mem_dir = bm25_only_components
         ctx = StubCtx(AppContext.from_components(comp))
@@ -410,6 +410,8 @@ class TestTimeoutAfterAppend:
             )
 
         assert isinstance(excinfo.value.__cause__, TimeoutError)
+        # Its own type, which formation approval quarantines on.
+        assert isinstance(excinfo.value, TimedOutAfterAppendError)
         assert calls == 0
         assert _heading_count(target) == 1
 

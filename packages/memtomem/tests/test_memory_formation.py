@@ -1119,6 +1119,57 @@ async def test_mcp_approve_quarantines_an_append_the_indexer_refused(monkeypatch
 
 
 @pytest.mark.asyncio
+async def test_mcp_approve_quarantines_an_append_that_timed_out_after(monkeypatch):
+    """A timeout after the append (#3621) is quarantined like an indexer refusal.
+
+    Released instead, the candidate would be approvable again and appended a
+    second time; and the answer stays the JSON the tool gives for every other
+    outcome, not a bare ``Error:`` string.
+    """
+    from memtomem.server.tools.formation import mem_candidate_review
+    from memtomem.server.tools.memory_crud import TimedOutAfterAppendError
+
+    storage = SimpleNamespace(
+        get_memory_candidate=AsyncMock(
+            return_value={
+                "id": "candidate-1",
+                "status": "pending",
+                "destination": "memory",
+                "content": "Decision: appended once",
+                "kind": "decision",
+            }
+        ),
+        claim_memory_candidate=AsyncMock(return_value={"status": "writing"}),
+        release_memory_candidate=AsyncMock(),
+        finalize_memory_candidate=AsyncMock(),
+        mark_claimed_candidate_write_uncertain=AsyncMock(return_value=True),
+    )
+    app = SimpleNamespace(storage=storage, ensure_initialized=AsyncMock())
+    ctx = SimpleNamespace(request_context=SimpleNamespace(lifespan_context=app))
+    monkeypatch.setattr(
+        "memtomem.server.tools.memory_crud._mem_add_core",
+        AsyncMock(side_effect=TimedOutAfterAppendError("mem_add", Path("day.md"), "the entry was")),
+    )
+
+    result = json.loads(
+        await mem_candidate_review("candidate-1", "approve", reviewer="alice", ctx=ctx)
+    )
+
+    assert result["ok"] is False
+    assert result["status"] == "write_uncertain"
+    assert result["durable_write_persisted"] is True
+    # The whole sentence: it is read back by ``mm review`` too, so it names no command.
+    assert result["reason"] == (
+        f"approve: the entry was appended to {Path('day.md')}, but the write timed out "
+        "after that, so it may not be indexed. Do not repeat this write."
+    )
+    stored_reason = storage.mark_claimed_candidate_write_uncertain.await_args.kwargs["reason"]
+    assert stored_reason == result["reason"]
+    storage.release_memory_candidate.assert_not_awaited()
+    storage.finalize_memory_candidate.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_a_landed_write_whose_claim_was_recovered_is_still_quarantined(storage):
     """Recovery moved the claim back to ``pending`` while the append ran."""
     await storage.create_session("session", "agent", "default")
