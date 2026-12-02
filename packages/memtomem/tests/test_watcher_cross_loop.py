@@ -5,7 +5,8 @@ in ``__init__``, and an asyncio primitive binds to the first loop that waits on
 it. On the next loop the held recheck died on its first wait, and a contended
 lifecycle call raised. Each test here drives the public ``start`` / ``stop`` /
 ``reconfigure`` over a stub storage and a real observer on ``tmp_path``, each
-loop its own ``asyncio.run``. The start-time relink check, whose thread can
+loop its own ``asyncio.run``, except where a loop is closed by hand to drop a
+callback queued on it unrun. The start-time relink check, whose thread can
 outlive the loop that started it, must wake the recheck running now.
 """
 
@@ -331,3 +332,100 @@ def test_a_check_outliving_its_event_loop_wakes_the_recheck_on_the_next(stalled_
 
     asyncio.run(first_loop())
     asyncio.run(second_loop())
+
+
+class _LostWakeStore(_RelinkStore):
+    """A relink store that also serves the held recheck, with one-shot read failures."""
+
+    def __init__(self, key: Path) -> None:
+        super().__init__(key)
+        self.holds: list[Path] = []
+        self.fail_pending = False
+        self.fail_held = False
+
+    async def get_held_sources(self) -> list[Path]:
+        if self.fail_held:
+            self.fail_held = False
+            raise OSError("transient read failure")
+        return []
+
+    async def get_pending_source_checks(self) -> list[Path]:
+        if self.fail_pending:
+            self.fail_pending = False
+            raise OSError("transient read failure")
+        return list(self.journaled)
+
+    async def hold_source(self, path: Path, reason: str, *, as_stored: bool = False) -> bool:
+        self.holds.append(path)
+        return True
+
+
+def test_a_relink_wake_lost_with_the_old_loop_still_settles_its_key_on_the_next(
+    tmp_path, monkeypatch
+):
+    """A check journals its key and queues the wake on loop A after A stopped; A closes
+    before running it (#3851). On loop B the startup replay and the first held read fail,
+    and the retry still settles the key at once rather than after the recheck interval."""
+    key = tmp_path / "a.md"  # Not on disk: probed as missing, so a pending key is held.
+    scans: list[int] = []
+
+    def scan(keys):
+        scans.append(len(scans))
+        if len(scans) == 1:
+            yield key
+
+    monkeypatch.setattr(orphan_detect, "iter_relinked_leaf_keys", scan)
+    store = _LostWakeStore(key)
+    watcher = FileWatcher(SimpleNamespace(_storage=store), IndexingConfig(memory_dirs=[tmp_path]))
+
+    async def loop_a() -> None:
+        await watcher.start()
+        try:
+            assert await _until(lambda: watcher._relink_scan_thread is not None)
+        finally:
+            await watcher.stop()
+
+    first = asyncio.new_event_loop()
+    try:
+        first.run_until_complete(loop_a())
+        thread = watcher._relink_scan_thread
+        target = watcher._recheck_wake_target
+        assert thread is not None and target is not None and target[0] is first
+        old_event = target[1]
+        accepted = []
+        submit = first.call_soon_threadsafe
+
+        def recording(callback, *args, **kwargs):
+            handle = submit(callback, *args, **kwargs)
+            accepted.append(callback)
+            return handle
+
+        first.call_soon_threadsafe = recording
+        store.gate.set()  # The check journals its key and queues the wake on A.
+        thread.join(10)
+        assert not thread.is_alive()
+        assert store.journaled == [key]
+        assert accepted == [old_event.set]
+        assert not old_event.is_set()
+    finally:
+        store.gate.set()
+        if watcher._relink_scan_thread is not None:
+            watcher._relink_scan_thread.join(10)
+        first.close()  # Drops the queued wake unrun.
+
+    async def loop_b() -> None:
+        store.fail_pending = True  # The startup replay's read.
+        store.fail_held = True  # The recheck's first read.
+        await watcher.start()
+        try:
+            assert await _until(lambda: store.holds == [key])
+            assert await _until(lambda: watcher._relink_scan_thread is not thread)
+        finally:
+            await watcher.stop()
+
+    asyncio.run(loop_b())
+    second = watcher._relink_scan_thread
+    assert second is not None and second is not thread
+    second.join(10)
+    assert not second.is_alive()
+    assert len(scans) == 2  # B's own check ran and found nothing to wake for.
