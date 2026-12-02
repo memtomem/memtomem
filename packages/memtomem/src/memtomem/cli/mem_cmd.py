@@ -25,7 +25,7 @@ import json
 import os
 import shutil
 import stat
-import subprocess
+import subprocess  # nosec B404
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from collections.abc import Iterator
@@ -189,6 +189,7 @@ def _require_local_tier_ignored(root: Path) -> None:
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            encoding="utf-8",
             errors="replace",
             timeout=_GIT_CHECK_TIMEOUT_S,
             check=False,

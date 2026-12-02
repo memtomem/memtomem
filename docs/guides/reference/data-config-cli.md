@@ -811,10 +811,11 @@ and the registration are already in place. It does not check that the rest of th
 server uses the tier: `MEMTOMEM_INDEXING__PROJECT_MEMORY_DIRS` replaces the saved list there, so
 confirm with `mem_status`. `gitignore` set to `present` means the file contains the marker text, not
 that Git ignores the tier. A run for `project_local` asks Git that before it registers (`git
-check-ignore` on the tier directory) and stops when the answer is no, whatever the `.gitignore`
-holds; the dry run does not ask, so it can report `ready` for a project where a run stops for that
-reason. A real run that gets as far as registration takes the config lock, so it creates
-`~/.memtomem/` and `~/.memtomem/.config.json.lock` when absent, even when the report said `ready`.
+check-ignore` on the tier directory) and stops unless Git reports it ignored, whatever the
+`.gitignore` holds, including when Git cannot answer; the dry run does not ask, so it can report
+`ready` for a project where a run stops for that reason. A real run that gets as far as
+registration takes the config lock, so it creates `~/.memtomem/` and
+`~/.memtomem/.config.json.lock` when absent, even when the report said `ready`.
 
 Quality replay reports include additive `evaluation.status` and sorted
 `evaluation.reasons` (stable reason codes with affected-case counts). Reasons

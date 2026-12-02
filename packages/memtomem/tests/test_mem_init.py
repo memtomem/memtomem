@@ -365,6 +365,21 @@ def test_init_asks_about_the_repository_at_the_root_not_the_callers_git_variable
     assert "unset" in result.output
 
 
+def test_a_users_default_ignore_file_does_not_make_the_marker_only_project_ignored(
+    home: Path, git_project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Git reads ``$XDG_CONFIG_HOME/git/ignore`` when ``core.excludesFile`` is unset. A
+    developer whose file ignores ``.memtomem/`` must not turn the refusal below into a
+    success, so ``init_git_repo`` pins the repository's own ``core.excludesFile``."""
+    ignore = tmp_path / "xdg" / "git" / "ignore"
+    ignore.parent.mkdir(parents=True)
+    ignore.write_text(".memtomem/\n", encoding="utf-8")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    _write_gitignore(git_project, _GITIGNORE_MARKER)
+
+    _assert_refused_before_registration(_invoke(["init"]), _NOT_IGNORED)
+
+
 def test_init_drops_the_four_repository_variables_and_keeps_the_rest_of_the_environment(
     home: Path, project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
