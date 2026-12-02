@@ -54,7 +54,7 @@ the command cannot run, the user runs it.
    will run the command; if it no longer prints `<root>`, stop and give the command.
 
    ```bash
-   uvx --python 3.12 --from 'memtomem[onnx]==0.7.15' mm mem init --scope project_local
+   uvx --python 3.12 --from 'memtomem[onnx]==0.7.16' mm mem init --scope project_local
    ```
 
    A user who already has the CLI installed can run `mm mem init --scope project_local`
@@ -91,13 +91,13 @@ plugin does not put `mm` on the user's PATH — it registers an MCP server, not
 the CLI. So offer the pinned form, which works either way:
 
 ```bash
-uvx --python 3.12 --from "memtomem[all]==0.7.15" mm doctor --claude-mcp
+uvx --python 3.12 --from "memtomem[all]==0.7.16" mm doctor --claude-mcp
 ```
 
 This diagnostic runs in its own environment. It does not install dependencies
 into, or repair, the plugin server environment.
 Before installation, doctor compares manual registrations with the launch this
-release's plugin bundles (`memtomem[onnx]==0.7.15`). After installation, it reads
+release's plugin bundles (`memtomem[onnx]==0.7.16`). After installation, it reads
 the actual plugin manifest. Use `/mcp` to verify the session, and repeat the
 diagnostic after installation.
 

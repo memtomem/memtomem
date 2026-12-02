@@ -332,7 +332,7 @@ async def _write_draining(fn: Any, *args: Any) -> None:
 
 
 @tool_handler
-@register("ingest")
+@register("importers")
 async def mem_hermes_mirror_apply(
     owner: str,
     target: str,

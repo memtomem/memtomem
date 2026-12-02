@@ -18,7 +18,7 @@ from memtomem.server.tools._provenance import (
 
 @mcp.tool()
 @tool_handler
-@register("advanced")
+@register("data")
 async def mem_export(
     output_file: str,
     source_filter: str | None = None,
@@ -90,7 +90,7 @@ async def mem_export(
 
 @mcp.tool()
 @tool_handler
-@register("advanced")
+@register("data")
 async def mem_import(
     input_file: str,
     namespace: str | None = None,

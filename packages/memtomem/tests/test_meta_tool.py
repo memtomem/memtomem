@@ -7,7 +7,15 @@ from pydantic import ValidationError
 
 from memtomem.server.tool_registry import ACTIONS
 from memtomem.server.tools import meta
-from memtomem.server.tools.meta import _ALIASES, _help, _normalize, mem_do, resolve_action
+from memtomem.server.tools.meta import (
+    _ALIASES,
+    _CATEGORY_SEE_ALSO,
+    _RETIRED_CATEGORIES,
+    _help,
+    _normalize,
+    mem_do,
+    resolve_action,
+)
 from memtomem.server.tools.status_config import mem_version
 
 
@@ -20,6 +28,7 @@ class TestToolRegistry:
         categories = {info.category for info in ACTIONS.values()}
         expected = {
             "collections",
+            "coverage",
             "crud",
             "namespace",
             "tags",
@@ -32,9 +41,9 @@ class TestToolRegistry:
             "entity",
             "multi_agent",
             "importers",
-            "ingest",
             "procedures",
-            "advanced",
+            "admin",
+            "data",
             "context",
             "search",
             "schedule",
@@ -85,7 +94,10 @@ class TestHelpCatalog:
 
     def test_unknown_category(self):
         result = _help(category="nonexistent")
-        assert "Unknown category" in result
+        prefix = "Unknown category 'nonexistent'. Available: "
+        assert result.startswith(prefix)
+        live = sorted({info.category for info in ACTIONS.values()})
+        assert result.removeprefix(prefix).split(", ") == live
 
     def test_params_shown_in_detail(self):
         result = _help(category="crud")
@@ -213,7 +225,7 @@ class TestMemVersion:
     def test_version_registered(self):
         """version action should be in the ACTIONS registry."""
         assert "version" in ACTIONS
-        assert ACTIONS["version"].category == "advanced"
+        assert ACTIONS["version"].category == "admin"
 
     async def test_version_returns_valid_json(self):
         result = await mem_version()
@@ -569,3 +581,84 @@ class TestActionResolution:
 
     def test_every_registered_name_fits_the_limit(self):
         assert max(len(n) for n in (*ACTIONS, *_ALIASES)) <= meta._MAX_NAME_LEN
+
+
+class TestRetiredCategories:
+    """``advanced`` and ``ingest`` were split up (#3839); help names where each
+    of their actions went instead of answering "Unknown category"."""
+
+    @pytest.mark.parametrize("old", sorted(_RETIRED_CATEGORIES))
+    async def test_help_names_every_action_and_where_it_went(self, old):
+        text = await mem_do("help", params={"category": old})
+        assert text.startswith(f"'{old}' is no longer a category; its actions moved: ")
+        for dest, actions in _RETIRED_CATEGORIES[old].items():
+            call = f'mem_do(action="help", params={{"category": "{dest}"}})'
+            assert f"{', '.join(actions)} in {call}" in text
+        assert "<" not in text
+
+    @pytest.mark.parametrize(
+        ("old", "dest", "action"),
+        [
+            (old, dest, action)
+            for old, moved in _RETIRED_CATEGORIES.items()
+            for dest, actions in moved.items()
+            for action in actions
+        ],
+    )
+    def test_the_mapping_matches_the_registry(self, old, dest, action):
+        assert ACTIONS[action].category == dest
+
+    def test_the_mapping_is_the_planned_split(self):
+        """Written out here rather than derived from the mapping, so moving an
+        action to the wrong old name or destination fails."""
+        assert _RETIRED_CATEGORIES == {
+            "advanced": {
+                "admin": ["config", "embedding_reset", "reset", "version"],
+                "data": ["export", "import"],
+                "analytics": ["conflict_check"],
+                "maintenance": ["importance_scan"],
+            },
+            "ingest": {"importers": ["hermes_mirror_apply", "ingest"]},
+        }
+
+    def test_no_retired_category_is_live(self):
+        live = {info.category for info in ACTIONS.values()}
+        assert not live & set(_RETIRED_CATEGORIES)
+
+    async def test_an_unknown_action_named_after_one_is_told_where_it_went(self):
+        text = await mem_do("advanced")
+        assert text.startswith("Error: unknown action 'advanced'. 'advanced' is no longer")
+        assert (
+            'importance_scan in mem_do(action="help", params={"category": "maintenance"})' in text
+        )
+
+    async def test_ingest_is_still_an_action(self):
+        """``ingest`` names both the retired category and a live action: the
+        category help redirects, while the action keeps running and its help
+        shows the new category."""
+        category_help = await mem_do("help", params={"category": "ingest"})
+        assert 'in mem_do(action="help", params={"category": "importers"})' in category_help
+        action_help = await mem_do("help", params={"action": "ingest"})
+        assert action_help.splitlines()[0] == "## ingest (category: importers)"
+        assert "  - source: str" in action_help
+        dispatched = await mem_do("ingest")
+        assert dispatched.startswith("Error: invalid parameter for action 'ingest'")
+        assert "'source'" in dispatched
+
+
+class TestCategorySeeAlso:
+    """A category page can point at an action registered elsewhere (#3839)."""
+
+    async def test_context_points_at_context_compose(self):
+        text = await mem_do("help", params={"category": "context"})
+        assert text.splitlines()[2] == (
+            "See also: context_compose (category: pinned) assembles Pinned Context; "
+            "the actions here detect agent configuration files and show their sync status."
+        )
+
+    @pytest.mark.parametrize("category", sorted(_CATEGORY_SEE_ALSO))
+    def test_every_pointer_crosses_to_a_registered_action(self, category):
+        target, _ = _CATEGORY_SEE_ALSO[category]
+        assert category in {info.category for info in ACTIONS.values()}
+        assert target in ACTIONS
+        assert ACTIONS[target].category != category
