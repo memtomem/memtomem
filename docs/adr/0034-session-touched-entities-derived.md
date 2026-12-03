@@ -1,6 +1,6 @@
 # ADR-0034: Session-touched entities are derived from write provenance, not stored
 
-**Status:** Proposed (deferred pending trigger)
+**Status:** Accepted
 **Date:** 2026-08-23
 **Context:** Issue #2133 asks that a session record which entities it touched,
 so handover between sessions and between agents can be a query rather than a
@@ -69,7 +69,7 @@ it. The derivation is: take the session's `session_events` rows whose
 `metadata.provenance` equals `write-v1`, union their `chunk_ids`, join
 `chunk_entities`.
 
-Reuse `_collect_provenance_chunk_ids` (`server/tools/session.py`) as the id
+Reuse `collect_provenance_chunk_ids` (`session_provenance.py`) as the id
 source rather than re-implementing the filter. That function already encodes
 what "the session wrote" means for auto-summary, including rejecting the whole
 set when provenance is truncated or mismatched. Two answers to the same
@@ -99,16 +99,17 @@ one. It is explicitly not decided here.
 
 ### D3 — Surface: an existing one
 
-When this is implemented, it is exposed through a surface that already exists —
-not a new MCP tool. The registered tool count is pinned by a hard guard
+The view is exposed through the existing dev-mode web API. The registered
+tool count is pinned by a hard guard
 (`test_docs_guards.py` asserts exact totals for `_ALL_REGISTERED_TOOLS` and the
 documented table), so a new tool is a docs-and-count change before it is a
 feature — and the immediate precedent, #2132, added its read path as one
 optional parameter on an existing tool instead.
 
-Candidates in order: a sibling of the web route `GET /sessions/{id}/events`,
-then an optional parameter on `mem_session_list`. The choice is left to
-implementation time; the constraint — no new tool — is not.
+The route is `GET /api/sessions/{id}/entities`, a sibling of the session events
+route. It reads the session markers, events and currently visible entities
+from one SQLite snapshot. The [session guide](../guides/configuration.md#session-summary)
+describes the response.
 
 ### D4 — Staleness is inherited, deliberately
 
@@ -122,7 +123,7 @@ between going stale and being rewritten on every re-index.
 
 ## Deferral
 
-**Status stays *Proposed*. Trigger: entity coverage becomes automatic.**
+**Original deferral trigger: entity coverage becomes automatic.**
 
 Concretely — extraction runs as part of indexing, for every chunk, without
 anyone invoking a maintenance command, and re-indexing re-extracts rather than
@@ -143,8 +144,8 @@ so every chunk the indexer writes gets an extraction attempt and a re-index
 re-extracts rather than only cascading the old rows away. What #2145
 deliberately left open is the other half named above: stores written before it
 are not backfilled, so for those the answer still depends on someone having run
-`mem_entity_scan`. Status therefore stays *Proposed* — flipping it needs the
-backfill question decided, not just this note. The `set_chunk_entities` comment
+`mem_entity_scan`. At that point the status stayed *Proposed*, pending the
+backfill decision. The `set_chunk_entities` comment
 this ADR called out has been corrected in the same change.
 
 **The second half has now fired too.** Existing stores are backfilled
@@ -158,14 +159,8 @@ afterwards downgrades it to `stale`. That marker is a requirement on D1–D3's
 implementation, not a courtesy: the derived view must gate on `done` and
 return an explicit incomplete status for any other state, never a silently
 partial answer — a store whose owner opted out of extraction has a coverage
-gap this ADR's honesty contract obliges the view to disclose. Status stays
-*Proposed* only because D1–D3 themselves are not yet implemented; the trigger
-is met, and the status flips to *Accepted* with the change that ships the
-view.
-
-Until the trigger fires, implementing D1–D3 would ship a query that returns
-nothing on every default install — the failure mode #2133 itself predicted.
-After it fires, D1–D3 are a small read-path change with no schema cost.
+gap this ADR's honesty contract obliges the view to disclose. Both halves of the
+trigger are met and the derived view implements D1–D3.
 
 Note that #2145 landing is necessary but says nothing about ranking:
 `entity_boost.enabled` defaults to `false` and flipping it is a separate
@@ -249,7 +244,7 @@ its own issue rather than smuggled in under a word.
 
 ## References
 
-- Issue #2133 — this decision's subject; stays open as the tracking issue.
+- Issue #2133 — session-touched entities and implementation of D1–D3.
 - Issue #2145 — the precondition: extract entities at index time by default.
 - Issue #2134 — sibling, same derive-at-read-time stance in the formation layer.
 - Issue #2132 — sibling that stored a record instead; see Consequences for why.

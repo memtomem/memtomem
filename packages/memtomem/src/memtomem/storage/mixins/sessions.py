@@ -5,8 +5,14 @@ from __future__ import annotations
 import json
 import logging
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
+from memtomem.session_provenance import PROVENANCE_KIND, collect_provenance_chunk_ids
 from memtomem.storage.base import WRITER_WAIT_S
+from memtomem.storage.mixins.entities import ENTITY_BACKFILL_DONE, _ENTITY_BACKFILL_KEY
+from memtomem.storage.sqlite_helpers import read_snapshot
+from memtomem.storage.sqlite_scope import scope_context_sql
+from memtomem.storage.sqlite_visibility import VISIBLE_SOURCE_C
 
 logger = logging.getLogger(__name__)
 
@@ -404,6 +410,53 @@ class SessionMixin:
             }
             for r in rows
         ]
+
+    async def get_session_entities(
+        self, session_id: str, *, project_context_root: Path | None
+    ) -> tuple[list[dict], str | None]:
+        """Derive visible entities from recorded writes in one read snapshot (ADR-0034)."""
+        async with self._lease_txn_read_db() as db:
+            with read_snapshot(db):
+                row = db.execute(
+                    "SELECT metadata, (SELECT value FROM _memtomem_meta WHERE key = ?) "
+                    "FROM sessions WHERE id = ?",
+                    (_ENTITY_BACKFILL_KEY, session_id),
+                ).fetchone()
+                if row is None:
+                    raise KeyError(session_id)
+                if row[1] != ENTITY_BACKFILL_DONE:
+                    return [], "entity_backfill_incomplete"
+                metadata = decode_session_metadata(row[0])
+                if metadata.get("provenance") != PROVENANCE_KIND:
+                    return [], "unmarked_session"
+                if metadata.get("provenance_incomplete"):
+                    return [], "provenance_incomplete"
+
+                events = db.execute(
+                    "SELECT chunk_ids, metadata FROM session_events WHERE session_id = ?",
+                    (session_id,),
+                )
+                try:
+                    ids, reason = collect_provenance_chunk_ids(
+                        {"chunk_ids": json.loads(raw_ids), "metadata": json.loads(meta or "{}")}
+                        for raw_ids, meta in events
+                    )
+                except (ValueError, TypeError):
+                    return [], "malformed_event"
+                if reason or not ids:
+                    return [], reason
+
+                scope, params = scope_context_sql(None, project_context_root, column_alias="c.")
+                rows = db.execute(
+                    "SELECT e.entity_type, MIN(e.entity_value) FROM chunk_entities e "  # nosec B608
+                    "JOIN chunks c ON c.id = e.chunk_id "
+                    "WHERE e.chunk_id IN (SELECT value FROM json_each(?)) "
+                    f"AND {VISIBLE_SOURCE_C} AND {scope} "
+                    "GROUP BY e.entity_type, e.entity_value COLLATE NOCASE "
+                    "ORDER BY e.entity_type, e.entity_value COLLATE NOCASE",
+                    (json.dumps([str(cid) for cid in ids]), *params),
+                ).fetchall()
+                return [{"entity_type": kind, "entity_value": value} for kind, value in rows], None
 
     async def cleanup_old_sessions(self, max_age_days: int = 90) -> int:
         """Delete ended sessions older than max_age_days.

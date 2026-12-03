@@ -64,14 +64,13 @@ from memtomem.constants import (
     SUMMARY_PROVENANCE_MANUAL as SUMMARY_PROVENANCE_MANUAL,
 )
 from memtomem.server.tools.multi_agent import _resolve_agent_namespace
+from memtomem.session_provenance import PROVENANCE_KIND as PROVENANCE_KIND
 
 if TYPE_CHECKING:
     from memtomem.models import IndexingStats
     from memtomem.server.context import AppContext
 
 logger = logging.getLogger(__name__)
-
-PROVENANCE_KIND = "write-v1"
 
 # Cap on ids carried by a single event. ``chunk_ids`` is TEXT, so 10k
 # UUID strings (~370 KB) fits without a row-size problem, and a write
