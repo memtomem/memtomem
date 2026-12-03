@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from memtomem.models import InvalidFilterSyntaxError, NamespaceFilter
 from memtomem.server.tools.search import _resolve_project_context_from_dirs
 from memtomem.web.deps import get_config, get_storage
+from memtomem.web.namespace_param import NAMESPACE_EXACT_DESCRIPTION, namespace_argument
 from memtomem.web.schemas.core import chunk_to_out
 from memtomem.web.schemas import TimelineResponse
 
@@ -20,6 +21,7 @@ async def get_timeline(
     days: int = Query(30, ge=1, le=365),
     source: str | None = Query(None),
     namespace: str | None = Query(None, description="Namespace filter"),
+    namespace_exact: str | None = Query(None, description=NAMESPACE_EXACT_DESCRIPTION),
     limit: int = Query(200, ge=1, le=1000),
     storage=Depends(get_storage),
     config=Depends(get_config),
@@ -32,7 +34,7 @@ async def get_timeline(
     # problem: answer 422 like the other routes that parse ``namespace`` (#3288).
     try:
         ns_filter = NamespaceFilter.parse(
-            namespace or None,
+            namespace_argument(namespace, namespace_exact),
             system_prefixes=tuple(config.search.system_namespace_prefixes),
         )
     except InvalidFilterSyntaxError as exc:
