@@ -11,6 +11,7 @@ from memtomem.models import InvalidFilterSyntaxError, NamespaceFilter, ScopeFilt
 from memtomem.services.search_service import validate_scope_vocabulary
 from memtomem.web.deps import get_project_context_root, get_search_pipeline, get_storage
 from memtomem.web.frontmatter import leading_frontmatter_flags
+from memtomem.web.namespace_param import NAMESPACE_EXACT_DESCRIPTION, namespace_argument
 from memtomem.web.middleware.csrf import request_carries_csrf_token
 from memtomem.web.schemas.core import RetrievalStatsOut, to_result_out
 from memtomem.web.schemas.search import SearchResponse
@@ -33,6 +34,7 @@ async def search(
     created_before: datetime | None = Query(None),
     tag_filter: str | None = Query(None),
     namespace: str | None = Query(None),
+    namespace_exact: str | None = Query(None, description=NAMESPACE_EXACT_DESCRIPTION),
     scope: str | None = Query(
         None,
         description=(
@@ -81,8 +83,9 @@ async def search(
     # normalization has to happen before the parse. ``scope`` gets its own
     # normalization from the shared validator below; ``namespace`` is left
     # unstripped because its alphabet is open, so leading or trailing space
-    # could belong to a namespace someone actually indexed.
-    namespace = namespace or None
+    # could belong to a namespace someone actually indexed. ``namespace_exact``
+    # is one stored name, matched literally (#3280).
+    namespace_value = namespace_argument(namespace, namespace_exact)
 
     # Parse the namespace here rather than letting the pipeline do it: the
     # ``except Exception`` around the search call below turns anything raised
@@ -92,7 +95,7 @@ async def search(
     # spelling has to mean the same thing here, in ``mem_search`` and in
     # ``mm search``, and it returns the value the pipeline should receive.
     try:
-        NamespaceFilter.parse(namespace)
+        NamespaceFilter.parse(namespace_value)
         scope = validate_scope_vocabulary(scope)
         ScopeFilter.parse(scope)
     except InvalidFilterSyntaxError as exc:
@@ -126,7 +129,7 @@ async def search(
             created_from=created_from,
             created_before=created_before,
             tag_filter=tag_filter,
-            namespace=namespace,
+            namespace=namespace_value,
             scope=scope,
             context_window=context_window if context_window > 0 else None,
             project_context_root=project_context_root,
