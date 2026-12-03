@@ -1671,10 +1671,12 @@ In dev mode, `GET /api/sessions/{id}/entities` lists the distinct entity
 types and values currently indexed for visible chunks the session wrote.
 For example, a complete response can contain
 `{"session_id":"s1","status":"complete","reason":null,"entities":[{"entity_type":"person","entity_value":"Alice"}]}`.
-A tracked session with no writes returns `"entities":[]`. Deleting or
+A tracked session that ended with no writes returns `"entities":[]`. Deleting or
 re-indexing a written chunk can remove its entities from later responses.
 
-If entity backfill is unfinished or stale, or the session lacks complete
+An active session returns `"status":"incomplete"`, `"reason":"session_active"`,
+and `"entities":null` because writes can still be recording their events.
+If entity backfill is unfinished or stale, or an ended session lacks complete
 write provenance, the response has `"status":"incomplete"`, a reason, and
 `"entities":null`. An unknown session returns HTTP 404. This query works
 independently of automatic summaries and the LLM provider.

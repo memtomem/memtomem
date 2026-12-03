@@ -418,15 +418,19 @@ class SessionMixin:
         async with self._lease_txn_read_db() as db:
             with read_snapshot(db):
                 row = db.execute(
-                    "SELECT metadata, (SELECT value FROM _memtomem_meta WHERE key = ?) "
+                    "SELECT ended_at, metadata, (SELECT value FROM _memtomem_meta WHERE key = ?) "
                     "FROM sessions WHERE id = ?",
                     (_ENTITY_BACKFILL_KEY, session_id),
                 ).fetchone()
                 if row is None:
                     raise KeyError(session_id)
-                if row[1] != ENTITY_BACKFILL_DONE:
+                ended_at, raw_metadata, backfill_state = row
+                # A live write can commit its chunks before it records the session event.
+                if ended_at is None:
+                    return [], "session_active"
+                if backfill_state != ENTITY_BACKFILL_DONE:
                     return [], "entity_backfill_incomplete"
-                metadata = decode_session_metadata(row[0])
+                metadata = decode_session_metadata(raw_metadata)
                 if metadata.get("provenance") != PROVENANCE_KIND:
                     return [], "unmarked_session"
                 if metadata.get("provenance_incomplete"):

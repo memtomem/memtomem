@@ -24,7 +24,12 @@ async def client(components):
         yield client
 
 
-async def test_live_entities_from_visible_writes_only(client, storage, tmp_path):
+async def test_live_entities_from_visible_writes_only(client, components, tmp_path, monkeypatch):
+    project_root = tmp_path / "current"
+    project_root.mkdir()
+    monkeypatch.chdir(project_root)
+    components.config.indexing.project_memory_dirs = [project_root / ".memtomem" / "memories.local"]
+    storage = components.storage
     await storage.create_session(SESSION, "agent", "default", MARKED)
     await storage.entity_backfill_set_state("done")
     chunks = {}
@@ -33,15 +38,16 @@ async def test_live_entities_from_visible_writes_only(client, storage, tmp_path)
         ("second", "alice"),
         ("read", "Bob"),
         ("held", "Hidden"),
+        ("current", "Local"),
         ("foreign", "Private"),
         ("other-session", "Unrelated"),
     ]:
         chunk = make_chunk(source=source + ".md")
-        if source == "foreign":
+        if source in {"current", "foreign"}:
             chunk = replace(
                 chunk,
                 metadata=replace(
-                    chunk.metadata, scope="project_local", project_root=tmp_path / "other"
+                    chunk.metadata, scope="project_local", project_root=tmp_path / source
                 ),
             )
         await storage.upsert_chunks([chunk])
@@ -52,7 +58,9 @@ async def test_live_entities_from_visible_writes_only(client, storage, tmp_path)
         if source == "held":
             await storage.hold_source(chunk.metadata.source_file, "redaction_blocked")
 
-    written = [str(chunks[key].id) for key in ("first", "first", "second", "held", "foreign")]
+    written = [
+        str(chunks[key].id) for key in ("first", "first", "second", "held", "current", "foreign")
+    ]
     await storage.add_session_event(
         SESSION, "add", "", written, {**MARKED, "chunk_count": len(written)}
     )
@@ -69,7 +77,10 @@ async def test_live_entities_from_visible_writes_only(client, storage, tmp_path)
         "session_id": SESSION,
         "status": "complete",
         "reason": None,
-        "entities": [{"entity_type": "person", "entity_value": "Alice"}],
+        "entities": [
+            {"entity_type": "person", "entity_value": "Alice"},
+            {"entity_type": "person", "entity_value": "Local"},
+        ],
     }
 
     await storage.upsert_entities(
@@ -77,13 +88,15 @@ async def test_live_entities_from_visible_writes_only(client, storage, tmp_path)
     )
     await storage.delete_by_source(chunks["second"].metadata.source_file)
     assert (await client.get(URL)).json()["entities"] == [
-        {"entity_type": "tool", "entity_value": "SQLite"}
+        {"entity_type": "person", "entity_value": "Local"},
+        {"entity_type": "tool", "entity_value": "SQLite"},
     ]
 
 
 @pytest.mark.parametrize("state", [None, "17", "stale"])
 async def test_incomplete_backfill_prevents_even_an_empty_answer(client, storage, state):
     await storage.create_session(SESSION, "agent", "default", MARKED)
+    await storage.end_session(SESSION, None, {})
     if state is None:
         db = storage._get_db()
         db.execute("DELETE FROM _memtomem_meta WHERE key='entity_backfill_v1'")
@@ -125,6 +138,7 @@ async def test_incomplete_provenance_withholds_all_entities(
     )
     if event:
         await storage.add_session_event(SESSION, "add", "", *event)
+    await storage.end_session(SESSION, None, {})
     response = await client.get(URL)
     assert response.status_code == 200
     assert response.json() == {
@@ -135,11 +149,36 @@ async def test_incomplete_provenance_withholds_all_entities(
     }
 
 
+@pytest.mark.parametrize("event_recorded", [False, True], ids=["before-event", "after-event"])
+async def test_active_session_withholds_entities(client, storage, event_recorded):
+    await storage.create_session(SESSION, "agent", "default", MARKED)
+    await storage.entity_backfill_set_state("done")
+    chunk = make_chunk()
+    await storage.upsert_chunks([chunk])
+    await storage.upsert_entities(
+        str(chunk.id), [{"entity_type": "person", "entity_value": "Alice"}]
+    )
+    if event_recorded:
+        await storage.add_session_event(
+            SESSION, "add", "", [str(chunk.id)], {**MARKED, "chunk_count": 1}
+        )
+
+    response = await client.get(URL)
+    assert response.status_code == 200
+    assert response.json() == {
+        "session_id": SESSION,
+        "status": "incomplete",
+        "reason": "session_active",
+        "entities": None,
+    }
+
+
 async def test_marked_session_without_writes_and_unknown_session(client, storage):
     assert (await client.get(URL)).status_code == 404
     await storage.create_session(SESSION, "agent", "default", MARKED)
     await storage.entity_backfill_set_state("done")
     await storage.add_session_event(SESSION, "query", "", [str(uuid4())])
+    await storage.end_session(SESSION, None, {})
     assert (await client.get(URL)).json() == {
         "session_id": SESSION,
         "status": "complete",
@@ -161,6 +200,7 @@ async def test_backfill_gate_and_entities_share_a_snapshot(client, storage, monk
         SESSION, "add", "", [str(chunk.id)], {**MARKED, "chunk_count": 1}
     )
     await storage.entity_backfill_set_state("done")
+    await storage.end_session(SESSION, None, {})
     collect = sessions.collect_provenance_chunk_ids
 
     def change_coverage_after_gate(events):

@@ -87,11 +87,11 @@ events, `fallback` for the namespace/time-window path, `manual` for an
 author-supplied summary, and absent where the run made no claim at all
 (`docs/guides/configuration.md`, §Session Summary).
 
-The derived view inherits that honesty contract. It answers for a session whose
-provenance marker is present and complete; for any other session it declines to
-answer rather than widening into a namespace or time-window scan. A marked
-session with no write events is authoritatively empty — the same rule #1876
-established for summaries.
+The view reports `session_active` until the session ends because a write can
+commit its chunks before recording their IDs. An ended session needs a
+provenance marker and complete write events. A marked session that ended
+with no writes has an empty result, as #1876 established for summaries.
+The view never infers missing events from the namespace or time window.
 
 Widening "touched" to include reads is a different feature with a different
 cost, and it would need its own provenance marker rather than borrowing this
