@@ -5349,6 +5349,10 @@ function _setSourcesMobileDetail(active) {
   }
 }
 
+function _hasOpenSourceEditor() {
+  return !!qs('chunks-browser')?.querySelector('.chunk-card-edit-area');
+}
+
 // ── Memory-mode source tree ─────────────────────────────────────────
 // Renders the same ``sources-list`` container in two layers:
 //   1. ``<details class="source-vendor-group">`` per vendor
@@ -6289,16 +6293,18 @@ function _renderMemorySourceTree(sources, list) {
   const renderedSources = Array.from(list.querySelectorAll('.source-item'));
   const mobileDrilldown = window.matchMedia?.('(max-width: 760px)').matches;
   if (renderedSources.length && !list.querySelector('.source-item.active') && !mobileDrilldown) {
-    const browser = qs('chunks-browser');
     const currentPath = STATE.browsedSource;
-    const target = renderedSources.find(el => el.title === currentPath) || renderedSources[0];
-    if (target) {
-      target.classList.add('active');
-      // Reselecting the same source keeps its pending listing and open editors.
-      const keepBrowse = target.title === currentPath
-        && browser?.querySelector(':scope > .loading-panel, .chunk-card-edit-area');
-      if (!keepBrowse && typeof browseSource === 'function') browseSource(target.title);
+    const current = renderedSources.find(el => el.title === currentPath);
+    // A tree refresh can hide the file while its editor is still open.
+    if (currentPath && (_hasOpenSourceEditor() || STATE.browserRefreshPending === currentPath)) {
+      current?.classList.add('active');
+      return;
     }
+    const target = current || renderedSources[0];
+    target.classList.add('active');
+    // Keep an in-flight listing for the source we just reselected.
+    if (current && qs('chunks-browser')?.querySelector(':scope > .loading-panel')) return;
+    if (typeof browseSource === 'function') browseSource(target.title);
   }
 }
 
@@ -6656,6 +6662,10 @@ function _renderMemorySourceItem(s, maxChunks) {
     STATE.pendingActivateChunkSourcePath = '';
     document.querySelectorAll('.source-item').forEach(el => el.classList.remove('active'));
     item.classList.add('active');
+    if (s.path === STATE.browsedSource && _hasOpenSourceEditor()) {
+      _setSourcesMobileDetail(true);
+      return;
+    }
     browseSource(s.path, 100, true);
   });
   item.addEventListener('keydown', e => {
@@ -6940,7 +6950,7 @@ function _refreshBrowserAfterDetailWrite(sourcePath, chunkId) {
 function _flushBrowserRefresh() {
   const pending = STATE.browserRefreshPending;
   if (!pending) return;
-  if (qs('chunks-browser')?.querySelector('.chunk-card-edit-area')) {
+  if (_hasOpenSourceEditor()) {
     _showRefreshHeldNotice();
     return;
   }
