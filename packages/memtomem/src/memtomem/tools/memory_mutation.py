@@ -35,6 +35,7 @@ from memtomem.source_provenance import (
     SourceMissingError,
     StaleSourceProvenanceError,
     UnmanagedSourceError,
+    UnsupportedSourceError,
     relinked_after_write_notice,
 )
 from memtomem.tools.memory_writer import (
@@ -262,7 +263,9 @@ async def mutate_source_and_reindex(
         raise SourceMissingError(str(source_file)) from exc
     except OSError as exc:
         # A chunk stored read-only whose source cannot be read keeps the
-        # read-only refusal (#3793); a write still raises the error.
+        # read-only refusal (#3793); a write still raises the error, among them
+        # the ``UnsupportedSourceError`` of a path that is not a regular file
+        # or is past the index size limit (#3805).
         if mutate is None:
             raise StoredReadOnlyError() from exc
         raise
@@ -367,9 +370,15 @@ async def preflight_refusal(
     (:func:`appended_valve_text`), not to a later re-read. ``surface`` is the
     caller's, for the remedy the refusal names.
     """
-    from memtomem.tools.memory_writer import read_for_append
+    from memtomem.tools.memory_writer import JudgedSource, read_for_append
 
-    judged = await asyncio.to_thread(read_for_append, path)
+    try:
+        judged = await asyncio.to_thread(read_for_append, path)
+    except UnsupportedSourceError as exc:
+        # Nothing was read, so nothing was judged: the callers use ``judged``
+        # only when there is no refusal.
+        unread = JudgedSource(data=b"", identity=None, existed=True, source_path=path)
+        return f"Error: {exc}", unread
     preflight = await asyncio.to_thread(
         index_engine.preflight_mutation, path, judged.data, source_path=judged.source_path
     )

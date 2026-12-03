@@ -8738,6 +8738,9 @@ document.addEventListener('keydown', e => {
     return;
   }
 
+  // The shortcuts below use bare keys; leave modified keys to other handlers.
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+
   // A11Y-3.1: every non-Esc bare-key shortcut below (?, /, h, j/k, p, c)
   // is suspended while any modal is on screen. The one exception is ? as a
   // toggle-close when the shortcuts modal owns the top of the stack — the

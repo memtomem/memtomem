@@ -474,9 +474,11 @@ async def async_file_lock(lock_path: Path, *, timeout: float) -> AsyncIterator[N
     cross-process ``portalocker`` acquire polls ``LOCK_NB`` and yields with
     ``await asyncio.sleep`` between attempts, so a task waiting here (or another
     process holding the sidecar) can never freeze the loop that a suspended
-    lock-holder needs to make progress on. The whole acquisition is bounded by a
-    single ``timeout`` budget shared across both layers; on expiry it raises
-    ``TimeoutError`` having acquired nothing.
+    lock-holder needs to make progress on. The waiting is bounded by a single
+    ``timeout`` budget shared across both layers. A layer that is free is taken
+    even when the budget is already spent; a layer still being waited for when
+    it runs out raises ``TimeoutError``, and no lock is held when that reaches the caller
+    (the first layer may have been taken and released on the way).
 
     Two layers, released in reverse order:
 
@@ -762,11 +764,20 @@ async def _sidecar_lock(
     ``existing_only`` opens the lock file without creating it and without
     following a link. No file there is an answer, not an error: layer 1 alone
     is held and ``False`` is yielded.
+
+    ``timeout`` bounds the waiting, not the taking: a budget already spent
+    still takes each layer that is free, and a refusal names the layer it timed
+    out waiting for — "in-process contention" or "held by another process".
     """
     deadline = time.monotonic() + timeout
     intra = _intra_async_lock_for(lock_path)
     try:
-        await asyncio.wait_for(intra.acquire(), timeout=timeout)
+        # Not ``wait_for``: with a budget of zero or less it cancels the
+        # acquire before it starts, refusing a guard nobody holds (#3849). An
+        # uncontended ``acquire()`` returns without suspending, so this takes a
+        # free guard whatever is left of the budget.
+        async with asyncio.timeout(timeout):
+            await intra.acquire()
     except (asyncio.TimeoutError, TimeoutError):
         raise TimeoutError(
             f"could not acquire {lock_path} within {timeout:g}s (in-process contention)"
