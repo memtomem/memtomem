@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
@@ -1061,7 +1061,7 @@ async def test_mem_consolidate_apply_pins_summary_to_source_project(
     would tie the original ``proj_a`` chunks to a summary in a foreign
     project. The override pins the write target to the source chunks'
     persisted ``metadata.project_root`` so the summary lands beside
-    the originals.
+    the originals and the duplicate check uses the same project (#3629).
     """
     from memtomem.server.tools import consolidation
 
@@ -1081,10 +1081,13 @@ async def test_mem_consolidate_apply_pins_summary_to_source_project(
 
     # Server cwd resolves to proj_b — without the override this is the
     # project the summary would have been written into.
+    resolve_current_project = Mock(return_value=proj_b)
     monkeypatch.setattr(
         "memtomem.server.tools.search._resolve_project_context_root",
-        lambda app: proj_b,
+        resolve_current_project,
     )
+    duplicate_check = AsyncMock(return_value=[])
+    monkeypatch.setattr("memtomem.search.dedup.nearest_stored_neighbours", duplicate_check)
 
     chunks = [
         _fake_chunk(tier, src, "shared one"),
@@ -1096,7 +1099,7 @@ async def test_mem_consolidate_apply_pins_summary_to_source_project(
     ctx = StubCtx(app)
     out = await consolidation.mem_consolidate_apply(
         group_id=0,
-        summary="combined team rule",
+        summary="A combined team rule for all project contributors.",
         confirm_project_shared=tier == "project_shared",
         ctx=ctx,
     )
@@ -1106,6 +1109,9 @@ async def test_mem_consolidate_apply_pins_summary_to_source_project(
     assert str(proj_b_dir) not in out, f"summary leaked into proj_b tier (cross-project): {out}"
     # In its own file under the tier's ``consolidated/`` directory (#2802).
     assert str(proj_a_dir / "consolidated") in out, out
+    duplicate_check.assert_awaited_once()
+    assert duplicate_check.await_args.kwargs["project_context_root"] == proj_a
+    resolve_current_project.assert_not_called()
 
 
 @pytest.mark.asyncio
