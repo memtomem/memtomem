@@ -30,6 +30,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   anything else; until then it is never read. A save refuses a primary target that names another
   user, and disconnect leaves such targets untouched. On every platform, a failed save writes the
   previous value back only when the store lost it. macOS still stores credentials through keyring.
+- **The Web UI's Search, Timeline and Find Similar namespace dropdowns select the namespace
+  you picked (#3280).** A namespace stored before names with `,`, `*` or `!system` were
+  refused still lists there, and picking it was read as filter syntax: `a,b` searched `a` and
+  `b`, `proj*` every namespace starting with `proj`, and `a,b*` failed with an error. The UI
+  now sends the new `namespace_exact` query parameter, which `GET /api/search`,
+  `GET /api/timeline` and `GET /api/chunks/{id}/similar` match as one literal name;
+  `namespace` keeps its filter syntax, and non-empty values for both answer 422. A namespace
+  stored as exactly `!system` still cannot be selected by name (422, naming the rename that
+  frees it).
 
 - **A chunk edit or delete no longer waits on a source replaced by a named pipe, or rewrites one
   already past the size the indexer reads (#3805).** The four rewrites (`mem_edit`,

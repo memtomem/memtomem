@@ -62,6 +62,7 @@ from memtomem.web.deps import (
     get_storage,
 )
 from memtomem.web.frontmatter import chunk_opens_with_frontmatter, leading_frontmatter_flags
+from memtomem.web.namespace_param import NAMESPACE_EXACT_DESCRIPTION, namespace_argument
 from memtomem.web.routes._confirm import needs_confirmation_envelope
 from memtomem.web.routes._writer_wait import (
     WRITER_BUSY_NOTHING_CHANGED_DETAIL,
@@ -1215,6 +1216,7 @@ async def similar_chunks(
     namespace: str | None = Query(
         None, description="Namespace filter for the neighbours; omitted hides system namespaces"
     ),
+    namespace_exact: str | None = Query(None, description=NAMESPACE_EXACT_DESCRIPTION),
     storage=Depends(get_storage),
     embedder=Depends(get_embedder),
     config=Depends(get_config),
@@ -1230,7 +1232,7 @@ async def similar_chunks(
     # given it would be an exact namespace ``""`` that matches no row.
     try:
         ns_filter = NamespaceFilter.parse(
-            namespace or None,
+            namespace_argument(namespace, namespace_exact),
             system_prefixes=tuple(config.search.system_namespace_prefixes),
         )
     except InvalidFilterSyntaxError as exc:
