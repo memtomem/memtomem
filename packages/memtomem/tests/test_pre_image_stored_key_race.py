@@ -5,8 +5,10 @@ itself before a rewrite reads the source. A parent directory replaced by a
 symlink after that check used to be followed by the pre-image read, so the
 privacy preflight judged another file's bytes and held a file nobody asked
 about. The read now walks the key one component at a time without following a
-link (where the platform can), checks the resolution after it either way, and
-refuses before the preflight sees anything.
+link where the platform can. Where it cannot, the key is opened by path and the
+open descriptor is asked which file it holds before anything is read off it.
+Either way a read that cannot be bound to the key is refused before the
+preflight sees anything.
 
 Every surface test indexes both files clean, then gives the file behind the
 link a credential no tool scanned: a preflight that judges it refuses and holds
@@ -265,6 +267,49 @@ def test_read_by_handle_refuses_a_descriptor_holding_another_file(
 
     with pytest.raises(memory_writer.SourcePathChangedError):
         memory_writer.read_bound_pre_image(_key(note))
+
+
+def test_read_by_handle_refuses_a_name_differing_only_in_case(tmp_path: Path, monkeypatch) -> None:
+    """A case-sensitive directory can hold both names: case is never folded away."""
+    monkeypatch.setattr(memory_writer, "_WALKS", False, raising=False)
+    note = tmp_path / "note.md"
+    note.write_text("x\\n", encoding="utf-8")
+    key = _key(note)
+    monkeypatch.setattr(memory_writer, "_descriptor_path", lambda fd: str(key.parent / "NOTE.md"))
+
+    with pytest.raises(memory_writer.SourcePathChangedError):
+        memory_writer.read_bound_pre_image(key)
+
+
+def test_read_by_handle_takes_the_extended_length_prefix_off_either_side(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A handle reported with the extended-length prefix names the same file as the key."""
+    monkeypatch.setattr(memory_writer, "_WALKS", False, raising=False)
+    note = tmp_path / "note.md"
+    note.write_text("x\\n", encoding="utf-8")
+    key = _key(note)
+    monkeypatch.setattr(memory_writer, "_descriptor_path", lambda fd: "\\\\?\\" + str(key))
+
+    pre, _ = memory_writer.read_bound_pre_image(key)
+
+    assert pre.data == b"x\\n"
+
+
+@pytest.mark.parametrize(
+    ("left", "right", "same"),
+    [
+        ("\\\\?\\C:\\notes\\a.md", "C:\\notes\\a.md", True),
+        ("C:\\notes\\a.md", "\\\\?\\C:\\notes\\a.md", True),
+        ("\\\\?\\UNC\\srv\\share\\a.md", "\\\\srv\\share\\a.md", True),
+        ("\\\\srv\\share\\a.md", "\\\\?\\UNC\\srv\\share\\a.md", True),
+        ("C:\\Notes\\a.md", "C:\\notes\\a.md", False),
+        ("\\\\?\\UNC\\srv\\share\\a.md", "\\\\?\\C:\\srv\\share\\a.md", False),
+    ],
+)
+def test_path_form_compares_windows_shapes(left: str, right: str, same: bool) -> None:
+    """Written as strings, so every platform checks the Windows shapes."""
+    assert (memory_writer._path_form(left) == memory_writer._path_form(right)) is same
 
 
 def test_read_by_handle_refuses_when_the_descriptor_cannot_be_named(

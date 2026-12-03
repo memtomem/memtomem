@@ -1575,11 +1575,10 @@ def _read_by_handle(key: Path) -> PreImage:
     """:func:`read_bound_pre_image`'s read without a walk: by path, bound by the descriptor's path.
 
     The open follows whatever stands on the path, so the descriptor is asked
-    which file it holds, and that path must fold to ``key`` (case-folded where
-    the platform's paths are, ``os.path.normcase``) before the descriptor is
-    read or its type and size are judged. The answer comes from the open file,
-    not from another lookup of the path, so a link taken away after the open
-    does not change it.
+    which file it holds, and that path must equal ``key`` in
+    :func:`_path_form` before the descriptor is read or its type and size are
+    judged. The answer comes from the open file, not from another lookup of the
+    path, so a link taken away after the open does not change it.
     """
     with open(key, "rb", opener=_open_read_only) as f:
         held = _descriptor_path(f.fileno())
@@ -1592,15 +1591,33 @@ def _read_by_handle(key: Path) -> PreImage:
         return _pre_image_of(f, bounded=True)
 
 
+_EXTENDED_UNC = "\\\\?\\UNC\\"
+_EXTENDED = "\\\\?\\"
+
+
 def _path_form(path: str) -> str:
-    return os.path.normcase(fold_path_form(path))
+    """``path`` as :func:`_read_by_handle` compares it, the same way on both sides.
+
+    The Windows extended-length prefix is taken off (``\\\\?\\UNC\\server`` is
+    ``\\\\server``), since a stored key may carry it where the handle's path
+    does or the other way round. Case is kept: both sides come from the
+    filesystem's own lookup (a stored key is ``realpath``'s, which on Windows is
+    the same final-path call the handle's answer comes from), and a directory
+    can be case-sensitive, where two names differing only in case are two files.
+    The Unicode form is folded as stored keys fold it (:func:`fold_path_form`).
+    """
+    if path.startswith(_EXTENDED_UNC):
+        path = "\\\\" + path[len(_EXTENDED_UNC) :]
+    elif path.startswith(_EXTENDED):
+        path = path[len(_EXTENDED) :]
+    return fold_path_form(path)
 
 
 def _descriptor_path(fd: int) -> str | None:
     """The path of the file ``fd`` holds, as the platform reports it, or ``None``.
 
     Windows: ``GetFinalPathNameByHandleW`` on the descriptor's handle, the call
-    ``os.path.realpath`` makes on a path, without its extended-length prefix. macOS:
+    ``os.path.realpath`` makes on a path, as it reports it. macOS:
     ``fcntl(F_GETPATH)``. Linux: ``/proc/self/fd``. Any failure is ``None``.
     """
     try:
@@ -1632,12 +1649,8 @@ def _windows_handle_path(fd: int) -> str | None:
     n = get_final(msvcrt.get_osfhandle(fd), buf, size, 0)
     if n == 0 or n >= size:
         return None
-    path = buf.value
-    if path.startswith("\\\\?\\UNC\\"):
-        return "\\\\" + path[8:]
-    if path.startswith("\\\\?\\"):
-        return path[4:]
-    return path
+    # As reported, prefix and all: :func:`_path_form` treats both sides alike.
+    return buf.value
 
 
 def _read_by_walk(key: Path) -> PreImage:
