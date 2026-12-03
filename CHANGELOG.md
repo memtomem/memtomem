@@ -14,6 +14,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   `params={"category": "Tags"}`, `" tags "` and `"Multi-Agent"` now open the `tags` and
   `multi_agent` pages instead of answering `Unknown category`; surrounding space, case and `-`
   for `_` are ignored, for the retired `advanced` and `ingest` names too.
+- **A `mem_do` help category longer than 64 characters is refused without being echoed (#3870).**
+  An action name already was; an unknown category of any length came back whole in the reply.
+  As for an action name, the limit counts surrounding spaces.
 
 ### Fixed
 
@@ -36,6 +39,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   anything else; until then it is never read. A save refuses a primary target that names another
   user, and disconnect leaves such targets untouched. On every platform, a failed save writes the
   previous value back only when the store lost it. macOS still stores credentials through keyring.
+- **The Web UI's Search, Timeline and Find Similar namespace dropdowns select the namespace
+  you picked (#3280).** A namespace stored before names with `,`, `*` or `!system` were
+  refused still lists there, and picking it was read as filter syntax: `a,b` searched `a` and
+  `b`, `proj*` every namespace starting with `proj`, and `a,b*` failed with an error. The UI
+  now sends the new `namespace_exact` query parameter, which `GET /api/search`,
+  `GET /api/timeline` and `GET /api/chunks/{id}/similar` match as one literal name;
+  `namespace` keeps its filter syntax, and non-empty values for both answer 422. A namespace
+  stored as exactly `!system` still cannot be selected by name (422, naming the rename that
+  frees it).
 
 - **A chunk edit or delete no longer waits on a source replaced by a named pipe, or rewrites one
   already past the size the indexer reads (#3805).** The four rewrites (`mem_edit`,
@@ -48,6 +60,22 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   source past the 10 MB the indexer reads is refused for a rewrite with `source_too_large`: it
   used to be rewritten and reported as done while the re-index skipped the file, which left the
   old chunks searchable after an edit or an MCP delete.
+
+- **`mm mem init --scope project_local` confirms with Git that the tier directory is ignored
+  before it registers it (#3796).** It took the guard comment in `.gitignore` for the pattern
+  lines under it, so a file that kept the comment and lost the lines (a hand edit, a merge) counted
+  as protected, and `.memtomem/memories.local/` was registered while `git status` listed what was
+  written there. The command now runs `git check-ignore` on that directory after creating it and
+  stops before registration unless Git reports it ignored. That also stops a `!` rule that brings
+  the directory back, a rule that ignores only the files inside it, and a tier with a file already
+  tracked, and it stops when `git` is missing, does not accept the `.git`, fails, or does not
+  answer within 20 seconds. The answer is for the repository at the project root as Git sees it
+  from the caller's environment, at the time of the run. A run still appends the standard block
+  when the comment is missing, but it does not repair a file that has the comment without the
+  lines: the message names the line to add. A project registered that way earlier is refused on
+  its next run unless another rule ignores the directory, and its registration stays as it was.
+  `project_shared` is unchanged. `mm context init` and the transfer commands still judge by the
+  comment, and the `--dry-run` report does not ask Git, so it can say `ready` where a run stops.
 
 ## [0.7.16] — 2026-12-02
 

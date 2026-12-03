@@ -9391,31 +9391,23 @@ class TestNonInteractivePresetNotice:
         assert "--non-interactive" in result.stderr
         assert not (tmp_path / ".memtomem" / "config.json").exists()
 
-    def test_yes_and_non_interactive_have_diverged(
+    def test_bare_yes_on_a_terminal_saves_the_chosen_preset(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Successor to the deprecation-window parity pin, which asserted the
-        two spellings produced byte-identical config. Stage 3 is exactly the
-        removal of that equivalence, so pin the divergence directly: the
-        replacement flag still configures a store, the retired alias does
-        not."""
+        """#1631: a TTY user running `mm init -y` still chooses a preset."""
         from click.testing import CliRunner
 
         from memtomem.cli import cli
 
-        scripted = tmp_path / "non-interactive"
-        scripted.mkdir()
-        self._setup(scripted, monkeypatch)
-        result = CliRunner().invoke(cli, ["init", "--non-interactive", "--mcp", "skip"])
-        assert result.exit_code == 0, result.output
-        assert (scripted / ".memtomem" / "config.json").exists()
+        self._setup(tmp_path, monkeypatch)
+        monkeypatch.setattr("memtomem.cli.init_cmd._isatty", lambda: True)
 
-        legacy = tmp_path / "y"
-        legacy.mkdir()
-        self._setup(legacy, monkeypatch)
-        result = CliRunner().invoke(cli, ["init", "-y", "--mcp", "skip"])
-        assert result.exit_code == 2, result.output
-        assert not (legacy / ".memtomem" / "config.json").exists()
+        # Pick Korean, accept and create the default memory directory, then skip MCP.
+        result = CliRunner().invoke(cli, ["init", "-y"], input="3\n\ny\n3\n")
+
+        assert result.exit_code == 0, result.output
+        config = json.loads((tmp_path / ".memtomem" / "config.json").read_text(encoding="utf-8"))
+        assert config["search"]["tokenizer"] == "kiwipiepy"
 
     def test_usage_error_still_emits_the_note(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

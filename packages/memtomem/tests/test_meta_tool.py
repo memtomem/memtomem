@@ -602,6 +602,31 @@ class TestActionResolution:
     def test_every_registered_name_fits_the_limit(self):
         assert max(len(n) for n in (*ACTIONS, *_ALIASES)) <= meta._MAX_NAME_LEN
 
+    async def test_a_category_over_the_limit_is_refused_without_echoing_it(self):
+        """The same limit as an action name (#3870), so an unknown category of
+        any length does not come back whole."""
+        name = "x" * (meta._MAX_NAME_LEN + 1)
+        assert await mem_do("help", params={"category": name}) == (
+            f"Unknown category (name is {len(name)} characters; registered names are at most "
+            f"{meta._MAX_NAME_LEN}). Use action='help' to list all."
+        )
+        padded = " " * (meta._MAX_NAME_LEN + 1 - len("tags")) + "tags"
+        assert (await mem_do("help", params={"category": padded})).startswith(
+            f"Unknown category (name is {meta._MAX_NAME_LEN + 1} characters;"
+        )
+
+    async def test_a_category_at_the_limit_is_still_matched(self):
+        name = "x" * meta._MAX_NAME_LEN
+        assert (await mem_do("help", params={"category": name})).startswith(
+            f"Unknown category '{name}'. Available: "
+        )
+        padded = " " * (meta._MAX_NAME_LEN - len("tags")) + "tags"
+        assert (await mem_do("help", params={"category": padded})).startswith("## tags (")
+
+    def test_every_category_name_fits_the_limit(self):
+        names = {info.category for info in ACTIONS.values()} | set(_RETIRED_CATEGORIES)
+        assert max(len(n) for n in names) <= meta._MAX_NAME_LEN
+
 
 class TestRetiredCategories:
     """``advanced`` and ``ingest`` were split up (#3839); help names where each
