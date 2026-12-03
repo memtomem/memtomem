@@ -223,10 +223,10 @@ from memtomem.server.tools.policy import (
 # module docstring of ``server.tools.context``).
 from memtomem.server.tools.context import mem_context_detect, mem_context_diff
 from memtomem.server.tools.ingest import (
-    mem_ingest,  # no @mcp.tool; import triggers @register("ingest") for mem_do routing
+    mem_ingest,  # no @mcp.tool; import triggers @register("importers") for mem_do routing
 )
 from memtomem.server.tools.hermes_mirror import (
-    mem_hermes_mirror_apply,  # no @mcp.tool; import triggers @register("ingest")
+    mem_hermes_mirror_apply,  # no @mcp.tool; import triggers @register("importers")
 )
 from memtomem.server.tools.watchdog import mem_watchdog
 from memtomem.server.tools.schedule import (

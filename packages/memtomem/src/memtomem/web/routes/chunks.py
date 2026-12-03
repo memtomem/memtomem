@@ -29,6 +29,7 @@ from memtomem.source_provenance import (
     UNMANAGED_SOURCE_DETAIL,
     UnmanagedSourceError,
     StaleSourceProvenanceError,
+    UnsupportedSourceError,
     excluded_after_write_notice,
     relinked_after_write_notice,
 )
@@ -190,6 +191,7 @@ async def get_chunk_source(
         chunk_source_text,
         require_lf_line_breaks,
         source_text_hash,
+        stored_read_only_source_refusal,
     )
     from memtomem.indexing.redaction_exemption import indexer_text
     from memtomem.web.routes.sources import read_resolved_source, resolve_readable_source
@@ -206,8 +208,13 @@ async def get_chunk_source(
     meta = chunks[0].metadata
     if meta.redaction_count:
         raise HTTPException(status_code=409, detail="masked_projection_read_only")
-    if meta.source_read_only or index_engine.is_read_only_source(meta.source_file):
+    if index_engine.is_read_only_source(meta.source_file):
         raise HTTPException(status_code=409, detail=SOURCE_READ_ONLY_DETAIL)
+    # Answered without reading the file: the repair is named as a condition
+    # (#3807). A ``PATCH`` or ``DELETE`` that reaches the diagnosis reads the
+    # file and names the separator found.
+    if meta.source_read_only:
+        raise HTTPException(status_code=409, detail=stored_read_only_source_refusal())
     # This route serves the editor, and the edit of such a source is refused.
     if not index_engine.is_managed_source(meta.source_file, meta):
         raise HTTPException(status_code=409, detail=UNMANAGED_SOURCE_DETAIL)
@@ -500,6 +507,10 @@ async def edit_chunk(
             # A missing source stays visible under ``retain_missing_dirs``
             # (#2833). Raised at the pre-image read, before anything is written.
             raise HTTPException(status_code=409, detail=SOURCE_MISSING_DETAIL) from exc
+        except UnsupportedSourceError as exc:
+            # Raised at the pre-image read too: not a regular file, or past the
+            # index size limit (#3805). Nothing was written.
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ReadOnlySourceError as exc:
             # The gate above this ``try`` normally refuses first; this covers the
             # narrow window where the config was reloaded between the two (the
@@ -971,6 +982,8 @@ async def delete_chunk(
                         raise HTTPException(
                             status_code=409, detail=SOURCE_READ_ONLY_DETAIL
                         ) from exc
+                    if isinstance(exc, UnsupportedSourceError):
+                        raise HTTPException(status_code=409, detail=str(exc)) from exc
                     raise
                 preflight = await asyncio.to_thread(
                     index_engine.preflight_mutation,

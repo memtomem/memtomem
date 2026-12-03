@@ -167,19 +167,19 @@ grouped by task; all 95 are listed in
 | **Pinned Context** | `mem_pinned_list/get/set/delete`, `mem_context_compose` | Keep bounded instructions ahead of retrieved memory |
 | **Formation** | `mem_formation_scan`, `mem_candidate_propose/list/evidence/review/recover` | Submit and review proposed memories, weigh them against existing ones, and recover interrupted approvals |
 
-\* Exposed as an individual tool only under `MEMTOMEM_TOOL_MODE=full`. The actions stay reachable in `core` and `standard` mode through the dispatcher — `mem_do(action="config", params={...})`, `mem_do(action="embedding_reset", params={...})`, `mem_do(action="reset", params={...})` — and the CLI equivalents are `mm config`, `mm embedding-reset`, and `mm reset`.
+\* Exposed as an individual tool only under `MEMTOMEM_TOOL_MODE=full`, or when `MEMTOMEM_EXTRA_TOOLS` names it. The actions stay reachable in `core` and `standard` mode through the dispatcher — `mem_do(action="config", params={...})`, `mem_do(action="embedding_reset", params={...})`, `mem_do(action="reset", params={...})` — and the CLI equivalents are `mm config`, `mm embedding-reset`, and `mm reset`.
 
 ### `mem_do` action naming convention
 
 In **core** tool mode (default), most features are accessed through `mem_do(action="...")`. Action names follow these conventions:
 
-- **Namespace actions** use `ns_` prefix: `ns_list`, `ns_set`, `ns_assign`, `ns_rename`, `ns_delete`
+- **Namespace actions** use `ns_` prefix: `ns_list`, `ns_get`, `ns_set`, `ns_assign`, `ns_update`, `ns_rename`, `ns_delete`
 - **Session actions** use `session_` prefix: `session_start`, `session_end`, `session_list`
 - **Scratch (working memory)** uses `scratch_` prefix: `scratch_set`, `scratch_get`, `scratch_promote`
 - **Maintenance** uses descriptive names: `dedup_scan`, `decay_expire`, `cleanup_orphans`
 - **Analytics** uses short names: `eval`, `activity`, `timeline`, `reflect`
 
-Use `mem_do(action="help")` to see all available actions, `mem_do(action="help", params={"action": "dedup_scan"})` for one action's parameters, or `mem_do(action="help", params={"category": "sessions"})` for a whole category with its usage notes. Common aliases are supported (e.g. `health_report` → `eval`, `namespace_set` → `ns_set`).
+Use `mem_do(action="help")` to see all available actions, `mem_do(action="help", params={"action": "dedup_scan"})` for one action's parameters, or `mem_do(action="help", params={"category": "sessions"})` for a whole category with its usage notes. Common aliases are supported (e.g. `health_report` → `eval`, `namespace_set` → `ns_set`). Names match regardless of case, surrounding spaces or `-` for `_`, and a registered action name may carry an optional `mem_` prefix (`mem_tag_list` → `tag_list`). An unknown name says whether it is a core tool to call directly (`recall` → `mem_recall`) or a category to pass to help (`tags`), and otherwise suggests close action names when there are any. Names longer than 64 characters, counting any surrounding spaces and a `mem_` prefix, are refused without matching.
 
 `mem_do(action="version")` returns the server version, a capability map, and a secret-free `runtime_profile` (`schema_version: 1`) describing the configured retrieval runtime and locally detectable dependency availability. Collection reads configuration without initializing models or storage or running searches; it is not evidence that each retriever has returned results successfully.
 
@@ -199,6 +199,42 @@ terms without normalization. Its two-leg agreement interval is
 two unmodified positive-weight lists only, before rescue, rerank, decay or
 boosts; the `rrf` label alone does not certify those assumptions. Structured
 search rounds scores to four decimals, whereas compose carries raw scores.
+
+### `mem_do` actions by category
+
+Every registered action belongs to one category, and the category name is what
+`mem_do(action="help", params={"category": "<name>"})` takes. Categories marked
+**yes** are also exposed as individual `mem_<action>` tools in `standard` mode by
+default; `full` mode exposes every action that has a tool, and in `core` and
+`standard` mode `MEMTOMEM_EXTRA_TOOLS` can add tools by name (e.g. `mem_config`).
+Actions marked † have no individual tool at all and are reachable only through
+`mem_do`.
+
+| Category | Default in `standard` mode | Actions |
+|----------|----------------------------|---------|
+| `admin` | no | `config`, `embedding_reset`, `reset`, `version`† |
+| `analytics` | no | `activity`, `conflict_check`, `eval`, `quality_replay`, `reflect`, `reflect_save`, `search_feedback`, `search_history`, `search_suggest`, `timeline` |
+| `collections` | no | `collection_list`†, `collection_search`† |
+| `context` | no | `context_detect`, `context_diff` |
+| `coverage` | no | `update_coverage` |
+| `crud` | yes | `add_redaction_stats`, `batch_add`, `delete`, `edit` |
+| `data` | no | `export`, `import` |
+| `decisions` | no | `decision_record` |
+| `entity` | no | `entity_scan`, `entity_search` |
+| `formation` | no | `candidate_evidence`, `candidate_list`, `candidate_propose`, `candidate_recover`, `candidate_review`, `formation_scan` |
+| `importers` | no | `fetch`, `hermes_mirror_apply`†, `import_notion`, `import_obsidian`, `ingest`† |
+| `maintenance` | no | `cleanup_orphans`, `consolidate`, `consolidate_apply`, `decay_expire`, `decay_scan`, `dedup_merge`, `dedup_remove`, `dedup_scan`, `importance_scan`, `watchdog` |
+| `multi_agent` | no | `agent_register`, `agent_search`, `agent_share` |
+| `namespace` | yes | `ns_assign`, `ns_delete`, `ns_get`, `ns_list`, `ns_rename`, `ns_set`, `ns_update` |
+| `pinned` | no | `context_compose`, `pinned_delete`, `pinned_get`, `pinned_list`, `pinned_set` |
+| `policy` | no | `policy_add`, `policy_delete`, `policy_list`, `policy_run` |
+| `procedures` | no | `procedure_list`, `procedure_save` |
+| `relations` | yes | `link`, `related`, `unlink` |
+| `schedule` | yes | `schedule_delete`, `schedule_list`, `schedule_register`, `schedule_run_now` |
+| `scratch` | yes | `scratch_get`, `scratch_promote`, `scratch_set` |
+| `search` | no | `ask`, `expand`, `increment_access`† |
+| `sessions` | yes | `project_bind`, `session_end`, `session_list`, `session_start` |
+| `tags` | yes | `auto_tag`, `tag_delete`, `tag_list`, `tag_merge`, `tag_rename` |
 
 ### Context tool parameters
 

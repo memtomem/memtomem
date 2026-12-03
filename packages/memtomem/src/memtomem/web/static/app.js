@@ -4182,13 +4182,49 @@ function _mayOpenWithFrontmatter(chunk) {
     && (chunk.content || '').startsWith('---\n');
 }
 
-// Markdown of ``content``, with ``span`` (from ``_leadingFrontmatter``, or
-// null) as a metadata box above the rendered rest. Unsanitized: the caller
-// passes it through ``DOMPurify``.
+// What a rendered note may contain: reading markup only. A note is written by
+// whoever can put a file in a memory directory, and it renders inside the UI's
+// own document, so anything that can reach outside its root is dropped: ids and
+// names (a UI id it duplicates shadows ``getElementById``), ``data-*`` (the
+// document-wide ``data-action`` dispatcher), ``for`` / ``popovertarget`` /
+// ``commandfor`` (they activate a UI control by id), ``class`` (UI styles such
+// as a viewport overlay), ``<style>``, ``<form>`` and ``<button>``. ``input``
+// stays for the task-list checkboxes ``marked`` emits: with no ``form`` element
+// and no ``form`` attribute it has no form owner. Dropping ``class`` also drops
+// the ``language-*`` that ``marked`` puts on fenced code, so such a block loses
+// the Prism theme and renders like a fence with no language.
+const _NOTE_HTML_TAGS = [
+  'p', 'br', 'hr', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'a', 'img',
+  'b', 'i', 'em', 'strong', 'del', 's', 'ins', 'u', 'sub', 'sup', 'small', 'mark',
+  'kbd', 'code', 'pre', 'blockquote', 'q', 'cite', 'abbr', 'time', 'span', 'div',
+  'ul', 'ol', 'li', 'dl', 'dt', 'dd', 'table', 'caption', 'thead', 'tbody', 'tfoot',
+  'tr', 'th', 'td', 'colgroup', 'col', 'details', 'summary', 'figure', 'figcaption',
+  'input',
+];
+const _NOTE_HTML_ATTRS = [
+  'href', 'title', 'src', 'alt', 'start', 'reversed', 'align', 'checked', 'disabled',
+  'type', 'width', 'height', 'colspan', 'rowspan', 'span', 'open', 'lang', 'dir',
+  'cite', 'datetime',
+];
+
+// The only sanitizer for a note's rendered Markdown (GHSA-2522-j4wr-cx3x).
+function sanitizeNoteHtml(html) {
+  return DOMPurify.sanitize(html, {
+    ALLOWED_TAGS: _NOTE_HTML_TAGS,
+    ALLOWED_ATTR: _NOTE_HTML_ATTRS,
+    ALLOW_DATA_ATTR: false,
+    ALLOW_ARIA_ATTR: false,
+  });
+}
+
+// Sanitized HTML of ``content`` as Markdown, with ``span`` (from
+// ``_leadingFrontmatter``, or null) as a metadata box above the rendered rest.
+// The box is the UI's own markup around escaped text, so it is joined after
+// sanitizing: it keeps its class, and a note cannot forge one.
 function _markdownHtml(content, span) {
-  if (span === null) return marked.parse(content);
+  if (span === null) return sanitizeNoteHtml(marked.parse(content));
   return `<pre class="md-frontmatter"><code>${escapeHtml(span.replace(/\n$/, ''))}</code></pre>`
-    + marked.parse(content.slice(span.length));
+    + sanitizeNoteHtml(marked.parse(content.slice(span.length)));
 }
 
 // Indexed content alone cannot say whether it opens with the file's
@@ -4458,8 +4494,7 @@ function _setDetailMode(mode) {
     const isMarkdown = (lang === 'markdown' || _isMarkdownSource(STATE.detailViewSource));
     if (isMarkdown && typeof marked !== 'undefined') {
       codeView.className = 'detail-code-view md-preview';
-      codeView.innerHTML = DOMPurify.sanitize(
-        _markdownHtml(content, _detailFrontmatterSpan(content)));
+      codeView.innerHTML = _markdownHtml(content, _detailFrontmatterSpan(content));
     } else if (lang && lang !== 'markdown' && window.Prism && Prism.languages[lang]) {
       codeView.className = 'detail-code-view';
       codeView.innerHTML = `<pre><code class="language-${lang}">${Prism.highlight(content, Prism.languages[lang], lang)}</code></pre>`;
@@ -5314,6 +5349,10 @@ function _setSourcesMobileDetail(active) {
     const selected = layout.querySelector('.source-item.active');
     if (selected && typeof selected.focus === 'function') selected.focus();
   }
+}
+
+function _hasOpenSourceEditor() {
+  return !!qs('chunks-browser')?.querySelector('.chunk-card-edit-area');
 }
 
 // ── Memory-mode source tree ─────────────────────────────────────────
@@ -6256,16 +6295,18 @@ function _renderMemorySourceTree(sources, list) {
   const renderedSources = Array.from(list.querySelectorAll('.source-item'));
   const mobileDrilldown = window.matchMedia?.('(max-width: 760px)').matches;
   if (renderedSources.length && !list.querySelector('.source-item.active') && !mobileDrilldown) {
-    const browser = qs('chunks-browser');
     const currentPath = STATE.browsedSource;
-    const target = renderedSources.find(el => el.title === currentPath) || renderedSources[0];
-    if (target) {
-      target.classList.add('active');
-      // Reselecting the same source keeps its pending listing and open editors.
-      const keepBrowse = target.title === currentPath
-        && browser?.querySelector(':scope > .loading-panel, .chunk-card-edit-area');
-      if (!keepBrowse && typeof browseSource === 'function') browseSource(target.title);
+    const current = renderedSources.find(el => el.title === currentPath);
+    // A tree refresh can hide the file while its editor is still open.
+    if (currentPath && (_hasOpenSourceEditor() || STATE.browserRefreshPending === currentPath)) {
+      current?.classList.add('active');
+      return;
     }
+    const target = current || renderedSources[0];
+    target.classList.add('active');
+    // Keep an in-flight listing for the source we just reselected.
+    if (current && qs('chunks-browser')?.querySelector(':scope > .loading-panel')) return;
+    if (typeof browseSource === 'function') browseSource(target.title);
   }
 }
 
@@ -6623,6 +6664,10 @@ function _renderMemorySourceItem(s, maxChunks) {
     STATE.pendingActivateChunkSourcePath = '';
     document.querySelectorAll('.source-item').forEach(el => el.classList.remove('active'));
     item.classList.add('active');
+    if (s.path === STATE.browsedSource && _hasOpenSourceEditor()) {
+      _setSourcesMobileDetail(true);
+      return;
+    }
     browseSource(s.path, 100, true);
   });
   item.addEventListener('keydown', e => {
@@ -6907,7 +6952,7 @@ function _refreshBrowserAfterDetailWrite(sourcePath, chunkId) {
 function _flushBrowserRefresh() {
   const pending = STATE.browserRefreshPending;
   if (!pending) return;
-  if (qs('chunks-browser')?.querySelector('.chunk-card-edit-area')) {
+  if (_hasOpenSourceEditor()) {
     _showRefreshHeldNotice();
     return;
   }
@@ -8705,6 +8750,9 @@ document.addEventListener('keydown', e => {
     return;
   }
 
+  // The shortcuts below use bare keys; leave modified keys to other handlers.
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+
   // A11Y-3.1: every non-Esc bare-key shortcut below (?, /, h, j/k, p, c)
   // is suspended while any modal is on screen. The one exception is ? as a
   // toggle-close when the shortcuts modal owns the top of the stack — the
@@ -10031,6 +10079,10 @@ qs('group-toggle').addEventListener('click', () => {
 // =====================================================================
 
 document.addEventListener('click', (e) => {
+  // A click that starts inside a rendered note dispatches nothing, even when an
+  // action element contains the note (GHSA-2522-j4wr-cx3x). The sanitizer
+  // already strips ``data-*`` from notes; this holds if a render path skips it.
+  if (e.target.closest('[data-note-content]')) return;
   const el = e.target.closest('[data-action]');
   if (!el) return;
   const action = el.dataset.action;

@@ -1,4 +1,4 @@
-# memtomem 0.7.15 use cases
+# memtomem 0.7.16 use cases
 
 These runnable scenarios show where the current release is useful. Start with
 `mm init` and `mm status`, and use personal or synthetic data for evaluation.
@@ -112,6 +112,9 @@ approval rechecks privacy and atomically claims the candidate before writing.
 After an abnormal process termination, operators can inspect
 `mm review list --status writing` and run `mm review recover`; fresh claims are
 left untouched and every recovery is audit-recorded.
+
+The [review queue example](../../examples/workflows/review/README.md) (Korean) runs the
+propose, decide and search steps against a temporary store.
 
 ## Public evaluation corpus
 

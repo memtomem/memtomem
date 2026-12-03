@@ -7,7 +7,7 @@ import logging
 import os
 import stat
 from contextlib import AsyncExitStack, asynccontextmanager
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, cast
 from uuid import UUID
 
@@ -15,7 +15,7 @@ from memtomem.config import TargetScope
 from memtomem.constants import writable_namespace_arg
 from memtomem.errors import RetryableError, StorageError
 from memtomem.indexing.scope_guard import scope_held_notice
-from memtomem.memory_scope import NS_RETARGET_ATTEMPTS, MemoryScopeError
+from memtomem.memory_scope import NS_RETARGET_ATTEMPTS, MemoryScopeError, entry_is_link
 from memtomem.memory_scope import NS_RETARGET_EXHAUSTED_ERROR as _NS_RETARGET_EXHAUSTED
 from memtomem.server import mcp
 from memtomem.server.context import AppContext, CtxType, _get_app_initialized
@@ -44,6 +44,7 @@ from memtomem.source_provenance import (
     STALE_SOURCE_PROVENANCE_DETAIL,
     UNMANAGED_SOURCE_DETAIL,
     StaleSourceProvenanceError,
+    UnsupportedSourceError,
     excluded_after_write_notice,
     relinked_after_write_notice,
 )
@@ -684,11 +685,13 @@ async def _mutate_file_and_reindex(
         # A missing source stays visible under ``retain_missing_dirs`` (#2833);
         # nothing has been read or written yet.
         return None, f"Error: {SOURCE_MISSING_DETAIL}"
-    except OSError:
+    except OSError as exc:
         # A chunk stored read-only whose source cannot be read is refused as
         # it was before it was diagnosed (#3793); a write still raises.
         if mutate is None:
             return None, f"Error: {SOURCE_READ_ONLY_DETAIL}"
+        if isinstance(exc, UnsupportedSourceError):
+            return None, f"Error: {exc}"
         raise
     preflight = await asyncio.to_thread(
         app.index_engine.preflight_mutation, source_file, pre_image.data, source_path=source_path
@@ -841,6 +844,39 @@ async def _mutate_file_and_reindex(
         )
 
 
+_UNRESOLVED_SPELLING_ERROR = (
+    "Error: file= must be spelled as the path it resolves to, with no symbolic link, "
+    "junction or '..' on it; nothing was written. Spell the target directly."
+)
+_UNRESOLVABLE_FILE_ERROR = "Error: file= could not be resolved; nothing was written."
+_UNRESOLVABLE_ROOTS_ERROR = (
+    "Error: a configured memory directory could not be resolved; nothing was written."
+)
+
+
+def _same_spelling(spelled: PurePath, resolved: PurePath) -> bool:
+    """Whether ``resolved`` is ``spelled`` component for component, case kept.
+
+    ``PureWindowsPath`` equality folds case, so the parts are compared as
+    strings instead. Only a drive letter's case is let go: Windows answers it
+    either way and it names the same volume. A UNC drive (server and share) is
+    compared as spelled.
+    """
+
+    def drive(p: PurePath) -> str:
+        d = p.drive
+        return d.casefold() if len(d) == 2 and d[1] == ":" else d
+
+    def rest(p: PurePath) -> tuple[str, ...]:
+        return p.parts[1:] if p.anchor else p.parts
+
+    return (
+        drive(spelled) == drive(resolved)
+        and spelled.root == resolved.root
+        and rest(spelled) == rest(resolved)
+    )
+
+
 def _validate_path(
     path_str: str,
     memory_dirs: list,
@@ -848,6 +884,7 @@ def _validate_path(
     *,
     scope: TargetScope = "user",
     project_root: Path | None = None,
+    require_resolved_spelling: bool = False,
 ) -> tuple[Path | None, str | None]:
     """Validate and resolve a user-supplied path.
 
@@ -863,16 +900,49 @@ def _validate_path(
     historical behaviour for unmodified callers (e.g. ``mem_delete``
     which never accepts a scope kwarg).
 
+    ``require_resolved_spelling`` is for a path a write goes to (#3631): the
+    path must already be the one it resolves to — the base it is joined to,
+    which is resolved, plus ``path_str``, or ``path_str`` itself when absolute.
+    A link, junction or ``..`` anywhere on it is refused, wherever the link
+    sits and wherever it points: a link inside one project's checkout would
+    otherwise carry the write into another project's registered tier, and
+    deciding whose link it is takes the whole chain. ``~``, ``.`` components
+    and repeated separators are accepted (except exactly two leading ones on
+    POSIX, which name a different root), as is the drive letter's case on
+    Windows; nothing else is normalised. An error names no path: the
+    caller's spelling may lead into another project.
+
     Returns (resolved_path, None) on success, or (None, error_message)
     on failure.
     """
-    raw = Path(path_str).expanduser()
-    user_bases = [Path(d).expanduser().resolve() for d in memory_dirs]
-    project_bases = [Path(d).expanduser().resolve() for d in (project_memory_dirs or [])]
+    if require_resolved_spelling:
+        try:
+            raw = Path(path_str).expanduser()
+        except (OSError, RuntimeError, ValueError):
+            return None, _UNRESOLVABLE_FILE_ERROR
+        # ``name`` rather than ``parts``: ``/``, ``C:\`` and the drive-relative
+        # ``C:`` / ``C:.`` have parts but no name, and the last two joined to the
+        # base are the base itself.
+        if not raw.name:
+            return None, "Error: file= names no file; nothing was written."
+        if ".." in raw.parts:
+            return None, _UNRESOLVED_SPELLING_ERROR
+    else:
+        raw = Path(path_str).expanduser()
+    try:
+        user_bases = [Path(d).expanduser().resolve() for d in memory_dirs]
+        project_bases = [Path(d).expanduser().resolve() for d in (project_memory_dirs or [])]
+    except (OSError, RuntimeError, ValueError):
+        if not require_resolved_spelling:
+            raise
+        # A configured directory that became a symlink loop raises with its
+        # absolute path, which may be another project's.
+        return None, _UNRESOLVABLE_ROOTS_ERROR
     bases = user_bases + project_bases
 
+    spelled: Path
     if raw.is_absolute():
-        target = raw.resolve()
+        spelled = raw
     elif scope in ("project_shared", "project_local"):
         # ADR-0011 PR-D round 8 — explicit project-tier scope on a
         # relative path: resolve under the requested tier base instead
@@ -902,7 +972,7 @@ def _validate_path(
             base = resolve_project_tier_write_dir(scope, project_root)
         except MemoryScopeError as exc:
             return None, f"Error: {exc}"
-        target = (base / raw).resolve()
+        spelled = base / raw
     else:
         # Resolve relative paths against the first user-tier memory_dir.
         # Project-tier roots are absolute-only; mixing them in here would
@@ -911,12 +981,81 @@ def _validate_path(
             from memtomem.memory_scope import EMPTY_MEMORY_DIRS_ERROR
 
             return None, f"Error: {EMPTY_MEMORY_DIRS_ERROR}"
-        target = (user_bases[0] / raw).resolve()
+        spelled = user_bases[0] / raw
+
+    if require_resolved_spelling:
+        # Python 3.13's non-strict ``resolve()`` returns a symlink loop as
+        # spelled (3.12 raises), so equal spellings alone do not prove that no
+        # link was on the way: each entry of the result is asked as well, the
+        # result and its parents as they are (rebuilding a prefix from its
+        # parts can re-read a Windows ``a:b`` component as a drive). An entry
+        # that cannot be inspected counts as a link.
+        try:
+            target = spelled.resolve()
+            relinked = not _same_spelling(spelled, target) or any(
+                entry_is_link(entry) for entry in (target, *target.parents[:-1])
+            )
+        except (OSError, RuntimeError, ValueError):
+            return None, _UNRESOLVABLE_FILE_ERROR
+        if relinked:
+            return None, _UNRESOLVED_SPELLING_ERROR
+    else:
+        target = spelled.resolve()
 
     if not any(target.is_relative_to(b) for b in bases):
         return None, "Error: path is outside configured memory directories."
 
     return target, None
+
+
+def _judge_explicit_file(
+    app: AppContext,
+    file: str,
+    scope: TargetScope,
+    project_root_override: Path | None = None,
+) -> tuple[Path, TargetScope, Path | None] | str:
+    """Where an explicit ``file=`` is written, and the scope its tier gives it.
+
+    Returns ``(target, scope, project_root)``, the last two read from the target,
+    or an error message. The caller's ``scope`` picks the base of a relative path
+    (ADR-0011 PR-D round 8); for a project tier that base comes from
+    ``project_root_override``, else the project context, which is looked up first
+    for an absolute path too.
+
+    The unbound context lookup, and the classification of a project-shaped
+    target, resolve registered project directories themselves. Python 3.12 raises on one that became a
+    symlink loop, naming its absolute path, which may be another project's
+    (#3831), so the write is refused instead. It is not given a ``None`` context:
+    which project the caller is in is unknown then.
+    """
+    from memtomem.config import classify_scope
+    from memtomem.server.tools.search import _resolve_project_context_root
+
+    pmdirs = app.config.indexing.project_memory_dirs
+    project_root: Path | None = None
+    if scope in ("project_shared", "project_local"):
+        project_root = project_root_override
+        if project_root is None:
+            try:
+                project_root = _resolve_project_context_root(app)
+            except (OSError, RuntimeError, ValueError):
+                return _UNRESOLVABLE_ROOTS_ERROR
+    target, err = _validate_path(
+        file,
+        app.config.indexing.memory_dirs,
+        pmdirs,
+        scope=scope,
+        project_root=project_root,
+        require_resolved_spelling=True,
+    )
+    if err:
+        return err
+    assert target is not None
+    try:
+        inferred_scope, inferred_root = classify_scope(target, pmdirs)
+    except (OSError, RuntimeError, ValueError):
+        return _UNRESOLVABLE_ROOTS_ERROR
+    return target, cast(TargetScope, inferred_scope), inferred_root
 
 
 async def _mem_add_core(
@@ -1023,7 +1162,6 @@ async def _mem_add_core(
     from datetime import datetime, timezone
 
     from memtomem import privacy
-    from memtomem.config import classify_scope
     from memtomem.tools.memory_writer import append_entry
 
     app = await _get_app_initialized(ctx)
@@ -1063,35 +1201,11 @@ async def _mem_add_core(
     day_base: Path | None = None
     date_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     if file:
-        # ADR-0011 PR-D round 8: thread caller's explicit scope into the
-        # path validator so a relative ``file=`` under project-tier
-        # scope resolves to the project's ``.memtomem/...`` directory
-        # instead of the user-tier base. Project root for the relative
-        # branch comes from the override (used by consolidate-apply for
-        # cross-project summaries) or the server-cwd resolver.
-        validate_project_root: Path | None = None
-        if scope in ("project_shared", "project_local"):
-            from memtomem.server.tools.search import _resolve_project_context_root
-
-            validate_project_root = (
-                project_root_override
-                if project_root_override is not None
-                else _resolve_project_context_root(app)
-            )
-        target, err = _validate_path(
-            file,
-            mdirs,
-            pmdirs,
-            scope=scope,
-            project_root=validate_project_root,
-        )
-        if err:
-            return (err, None)
-        assert target is not None
-        inferred_scope, inferred_root = classify_scope(target, pmdirs)
-        inferred_scope = cast(TargetScope, inferred_scope)
-        effective_scope = inferred_scope
-        effective_project_root: Path | None = inferred_root
+        judged_file = _judge_explicit_file(app, file, scope, project_root_override)
+        if isinstance(judged_file, str):
+            return (judged_file, None)
+        effective_project_root: Path | None
+        target, effective_scope, effective_project_root = judged_file
     else:
         effective_scope = scope
         effective_project_root = None
@@ -1214,18 +1328,15 @@ async def _mem_add_core(
             except ConfigError as exc:
                 return (f"Error: {exc}", None)
         else:
-            # ADR-0011 PR-D review round 7: prefer the explicit
-            # ``project_root_override`` (set by ``mem_consolidate_apply``
-            # to the source chunks' persisted project_root) over the
-            # server-cwd fallback so cross-project summaries land in
-            # the source project's tier, not the server's project.
-            project_root: Path | None = _resolve_project_context_root(app)
-            if project_root_override is not None:
-                project_root = project_root_override
+            # ADR-0011 PR-D: keep the destination project for both the
+            # tier directory and the post-write duplicate check.
+            effective_project_root = project_root_override
+            if effective_project_root is None:
+                effective_project_root = _resolve_project_context_root(app)
             try:
                 # A linked tier is refused before the registration check,
                 # which would accept another project's tier it leads to (#3623).
-                base = resolve_project_tier_write_dir(effective_scope, project_root)
+                base = resolve_project_tier_write_dir(effective_scope, effective_project_root)
             except MemoryScopeError as exc:
                 return (f"Error: {exc}", None)
             # ADR-0011: refuse if the resolved tier directory is not
@@ -1623,8 +1734,9 @@ async def mem_add(
         content: The memory content to store
         title: Optional heading title for the entry
         tags: Optional tags for categorisation
-        file: Target .md filename (relative or absolute). If omitted, a
-              timestamped file is created in the first memory_dir.
+        file: Target .md filename (relative or absolute; no symlink or
+              ``..`` on it). If omitted, a timestamped file is created in
+              the first memory_dir.
         namespace: Assign indexed chunks to this namespace (default: config default)
         template: Use a built-in template (adr, meeting, debug, decision,
                   procedure). Content can be JSON with field values or plain text.
@@ -1926,8 +2038,8 @@ async def _source_missing_for_delete(
     on that, not on a stat: the file can come back after the acquire, and the
     row-only delete then writes no bytes to it (#2346). Otherwise only confirmed
     absence counts. A stat that fails another way, or finds something other
-    than a regular file, is refused: neither is an archive, and a FIFO there
-    would block the pre-image read.
+    than a regular file, is refused: neither is an archive. The pre-image read
+    refuses what is put there after this stat (#3805).
     """
     if not cross_process_held:
         return True, None
@@ -2365,6 +2477,8 @@ async def mem_batch_add(
         entries: List of {"key": "title", "value": "content", "tags": [...]}
         namespace: Namespace for all entries (default: config default)
         file: Target .md file.  If omitted, a timestamped file is created.
+              It must be spelled as the path it resolves to: no symbolic
+              link, junction or ``..`` on it.
         force_unsafe: When True, bypass the redaction guard for any flagged
                       entries. Each bypass is recorded per item with a
                       ``bypassed`` outcome and an audit line. It never
@@ -2399,7 +2513,6 @@ async def mem_batch_add(
     from datetime import datetime, timezone
 
     from memtomem import privacy
-    from memtomem.config import classify_scope
     from memtomem.tools.memory_writer import append_blocks, format_entry_block
 
     app = await _get_app_initialized(ctx)
@@ -2431,27 +2544,10 @@ async def mem_batch_add(
     day_base: Path | None = None
     date_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     if file:
-        # ADR-0011 PR-D round 8: relative ``file=`` under project-tier
-        # scope must resolve to the project's tier base, not the user
-        # tier — see ``_mem_add_core`` for the rationale.
-        validate_project_root: Path | None = None
-        if scope in ("project_shared", "project_local"):
-            from memtomem.server.tools.search import _resolve_project_context_root
-
-            validate_project_root = _resolve_project_context_root(app)
-        target, err = _validate_path(
-            file,
-            mdirs,
-            pmdirs,
-            scope=scope,
-            project_root=validate_project_root,
-        )
-        if err:
-            return err
-        assert target is not None
-        inferred_scope, _ = classify_scope(target, pmdirs)
-        inferred_scope = cast(TargetScope, inferred_scope)
-        effective_scope = inferred_scope
+        judged_file = _judge_explicit_file(app, file, scope)
+        if isinstance(judged_file, str):
+            return judged_file
+        target, effective_scope, _ = judged_file
     else:
         effective_scope = scope
 

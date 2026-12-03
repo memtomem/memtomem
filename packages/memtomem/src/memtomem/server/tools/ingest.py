@@ -13,7 +13,7 @@ _VALID_SOURCE_TYPES = frozenset({"claude", "gemini", "codex"})
 
 
 @tool_handler
-@register("ingest")
+@register("importers")
 async def mem_ingest(
     source: str,
     source_type: str = "claude",
