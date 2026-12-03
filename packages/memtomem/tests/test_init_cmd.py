@@ -11690,8 +11690,8 @@ class TestCheckoutPathsPrintedEscaped:
         home = tmp_path / "home"
         home.mkdir()
         set_home(monkeypatch, home)
-        # The checkout's environment exists and lacks fastembed. (One with no interpreter
-        # yet is not refused: the summary prints the sync line instead, #3523.)
+        # The checkout's environment exists and lacks fastembed. (One whose path is not
+        # there yet is not refused: the summary prints the sync line instead, #3523.)
         venv = tmp_path / "env"
         (venv / "bin").mkdir(parents=True)
         (venv / "bin" / "python").touch()
