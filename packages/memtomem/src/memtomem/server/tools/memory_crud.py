@@ -1328,18 +1328,15 @@ async def _mem_add_core(
             except ConfigError as exc:
                 return (f"Error: {exc}", None)
         else:
-            # ADR-0011 PR-D review round 7: prefer the explicit
-            # ``project_root_override`` (set by ``mem_consolidate_apply``
-            # to the source chunks' persisted project_root) over the
-            # server-cwd fallback so cross-project summaries land in
-            # the source project's tier, not the server's project.
-            project_root: Path | None = _resolve_project_context_root(app)
-            if project_root_override is not None:
-                project_root = project_root_override
+            # ADR-0011 PR-D: keep the destination project for both the
+            # tier directory and the post-write duplicate check.
+            effective_project_root = project_root_override
+            if effective_project_root is None:
+                effective_project_root = _resolve_project_context_root(app)
             try:
                 # A linked tier is refused before the registration check,
                 # which would accept another project's tier it leads to (#3623).
-                base = resolve_project_tier_write_dir(effective_scope, project_root)
+                base = resolve_project_tier_write_dir(effective_scope, effective_project_root)
             except MemoryScopeError as exc:
                 return (f"Error: {exc}", None)
             # ADR-0011: refuse if the resolved tier directory is not
