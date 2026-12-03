@@ -16,7 +16,8 @@ from memtomem.models import InvalidNamespaceFilterError, NamespaceFilter
 
 NAMESPACE_EXACT_DESCRIPTION = (
     "One stored namespace name, matched literally: no comma list, glob or '!system' "
-    "reading. Use instead of namespace, not with it"
+    "reading. A name stored as exactly '!system' cannot be selected this way and "
+    "answers 422. Use instead of namespace, not with it"
 )
 
 BOTH_GIVEN_DETAIL = (
