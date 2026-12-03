@@ -703,6 +703,17 @@ class TestAsyncFileLockClassification:
                 pytest.fail("body must not run when acquisition failed")
 
     @pytest.mark.asyncio
+    async def test_a_spent_budget_still_takes_a_free_lock(self, tmp_path: Path) -> None:
+        """The budget bounds the wait; a lock nobody holds needs none (#3849)."""
+        lock = _lock_path_for(tmp_path / "data.json")
+        entered = False
+
+        async with async_file_lock(lock, timeout=0.0):
+            entered = True
+
+        assert entered
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "unlock_exc",
         [
