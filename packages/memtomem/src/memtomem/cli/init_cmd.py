@@ -2646,7 +2646,7 @@ def _check_extras(state: dict) -> tuple[list[str], str | None]:
             "could not ask uv which environment `uv run --directory "
             f"{profile.cwd_install_dir}` uses: {profile.workspace_env_error}"
         )
-    if source:
+    if profile is not None and source:
         ws_py = _workspace_python(state)
         if ws_py is None:
             return [], (
