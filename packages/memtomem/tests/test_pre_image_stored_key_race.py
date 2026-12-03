@@ -329,7 +329,7 @@ def test_read_by_handle_never_looks_the_path_up_again(tmp_path: Path, monkeypatc
     """A second lookup can be answered by a directory put back in between: none is made."""
     monkeypatch.setattr(memory_writer, "_WALKS", False, raising=False)
     note = tmp_path / "note.md"
-    note.write_text("x\n", encoding="utf-8")
+    note.write_bytes(b"x\n")
     key = _key(note)
 
     def no_lookup(*_a, **_k):
@@ -457,7 +457,7 @@ def test_a_resolution_that_fails_after_a_walked_read_gives_the_key(
 ) -> None:
     """The walk proved every component, so the key itself is the path judged under."""
     note = tmp_path / "note.md"
-    note.write_text("x\n", encoding="utf-8")
+    note.write_bytes(b"x\n")
     key = _key(note)
 
     def fails(path):
@@ -478,7 +478,7 @@ def test_a_note_under_a_search_only_directory_reads(tmp_path: Path) -> None:
     inner = locked / "inner"
     inner.mkdir(parents=True)
     note = inner / "note.md"
-    note.write_text("x\n", encoding="utf-8")
+    note.write_bytes(b"x\n")
     key = _key(note)
     locked.chmod(stat.S_IXUSR)
     try:
