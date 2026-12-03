@@ -52,6 +52,22 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   used to be rewritten and reported as done while the re-index skipped the file, which left the
   old chunks searchable after an edit or an MCP delete.
 
+- **`mm mem init --scope project_local` confirms with Git that the tier directory is ignored
+  before it registers it (#3796).** It took the guard comment in `.gitignore` for the pattern
+  lines under it, so a file that kept the comment and lost the lines (a hand edit, a merge) counted
+  as protected, and `.memtomem/memories.local/` was registered while `git status` listed what was
+  written there. The command now runs `git check-ignore` on that directory after creating it and
+  stops before registration unless Git reports it ignored. That also stops a `!` rule that brings
+  the directory back, a rule that ignores only the files inside it, and a tier with a file already
+  tracked, and it stops when `git` is missing, does not accept the `.git`, fails, or does not
+  answer within 20 seconds. The answer is for the repository at the project root as Git sees it
+  from the caller's environment, at the time of the run. A run still appends the standard block
+  when the comment is missing, but it does not repair a file that has the comment without the
+  lines: the message names the line to add. A project registered that way earlier is refused on
+  its next run unless another rule ignores the directory, and its registration stays as it was.
+  `project_shared` is unchanged. `mm context init` and the transfer commands still judge by the
+  comment, and the `--dry-run` report does not ask Git, so it can say `ready` where a run stops.
+
 ## [0.7.16] — 2026-12-02
 
 A patch with one security advisory: a click in a note rendered in the Web UI could run the UI's
