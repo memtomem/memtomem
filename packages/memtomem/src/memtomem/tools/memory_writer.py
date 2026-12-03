@@ -10,6 +10,7 @@ import logging
 import os
 import re
 import stat
+import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -1516,7 +1517,8 @@ def read_bound_pre_image(key: Path) -> tuple[PreImage, Path]:
     that the key resolves to itself, but a parent directory replaced by a
     symlink after that check would be followed by an open by path, and the
     privacy preflight would judge, refuse and hold another file. So the read is
-    bound to the key itself:
+    bound to the key itself, never by looking the path up again after it (a
+    second lookup can be answered by a directory put back in between):
 
     - Where :data:`_WALKS`, the key is walked from its root one component at a
       time by descriptor, each opened ``O_NOFOLLOW`` without making anything
@@ -1524,92 +1526,118 @@ def read_bound_pre_image(key: Path) -> tuple[PreImage, Path]:
       one. The kernel resolves each name and refuses a link in the same
       operation, so a link put on the path before the open is refused whether
       or not it is taken away after. A stored key is a ``norm_path`` form, so a
-      link or a non-directory on it was not there when it was indexed.
-    - Otherwise (no ``dir_fd``, as on Windows; no search-only directory open;
-      a key that is not absolute) the key is opened by path, as
-      :func:`read_pre_image` opens it, and the file at the key after the
-      resolution below must have the identity the read's descriptor had
-      (:func:`_require_read_identity`), so a link put in before the open and
-      taken away before the resolution is refused too. Narrower than the walk
-      where the filesystem reports no identity: there only the spelling of the
-      resolution is checked, and such a link is not seen.
+      link or a non-directory on it was not there when it was indexed. The
+      key's resolution right after the read is the path returned, and it must
+      still fold to the key (:func:`_walked_resolution`).
+    - Otherwise (no ``dir_fd``, as on Windows; no search-only directory open)
+      the key is opened by path, and the path of the file the open descriptor
+      holds, asked of the descriptor itself (:func:`_descriptor_path`), must
+      fold to the key before anything is read off it, the size and file-type
+      refusals included (:func:`_read_by_handle`). Where the platform cannot
+      say, the read is refused: nothing else binds it.
 
     The checks :func:`read_pre_image` makes follow on the descriptor (a
-    regular file, the size bound), with its ``UnsupportedSourceError``. Then
-    the key is resolved, at once, as the path the preflight judges the bytes
-    under (it compares it with registered roots and manifest keys, so it is not
-    folded), and it must fold to the key, as ``stored_key_moved`` compares: a
-    link put in after the open is refused too. A resolution that raises
-    ``OSError`` gives the key itself after a walk, which proved every component
-    of it; after an open by path nothing else confirms what was read, so it is
-    refused. That refusal is a change for a source that opens but cannot be
-    resolved: it was rewritten before #3806 and is refused now, off the walk
-    only. Off the walk, a read refused as not a regular file or too large is
-    checked the same way before its refusal is raised: the file it describes
-    may be another one, behind a link that is still in place.
+    regular file, the size bound), with its ``UnsupportedSourceError``. A key
+    that is not absolute is refused: a stored key always is.
 
     Raises ``FileNotFoundError`` when a component or the leaf is missing, and
     :class:`SourcePathChangedError` when the read cannot be bound to the key.
     Call it as one worker-thread call, so the caller has no ``await`` between
     the read and the resolution.
     """
-    walked = _WALKS and key.is_absolute()
-    if walked:
+    if not key.is_absolute():
+        raise SourcePathChangedError(f"{key} is not an absolute path; nothing was written")
+    if _WALKS:
         pre = _read_by_walk(key)
-        return pre, _bound_resolution(key, walked=True)
-    try:
-        pre = read_pre_image(key)
-    except UnsupportedSourceError:
-        _bound_resolution(key, walked=False)
-        raise
-    resolved = _bound_resolution(key, walked=False)
-    _require_read_identity(key, pre)
-    return pre, resolved
+        return pre, _walked_resolution(key)
+    return _read_by_handle(key), key
 
 
-def _require_read_identity(key: Path, pre: PreImage) -> None:
-    """After an open by path: the file at ``key`` now is the file the read's descriptor was.
+def _walked_resolution(key: Path) -> Path:
+    """``key``'s resolution right after a walked read, or :class:`SourcePathChangedError`.
 
-    The resolution check compares only the path's spelling, so a directory
-    replaced by a link before the open and put back before the resolution
-    passes it while the bytes came from the link's target. That target is
-    another inode, and ``stat`` of the key now names the original one, so the
-    two identities differ. Where the filesystem reports no identity
-    (``st_ino == 0``, some FUSE/SMB mounts) only the spelling check stands, as
-    for :func:`_open_same_file`; a ``stat`` that fails is refused.
-    """
-    if pre.identity is None:
-        return
-    try:
-        info = os.stat(key)
-    except OSError as exc:
-        raise SourcePathChangedError(
-            f"{key} could not be looked at after it was read; nothing was written"
-        ) from exc
-    if (info.st_dev, info.st_ino) != pre.identity:
-        raise SourcePathChangedError(f"{key} is not the file that was read; nothing was written")
-
-
-def _bound_resolution(key: Path, *, walked: bool) -> Path:
-    """``key``'s resolution right after its read, or :class:`SourcePathChangedError`.
-
-    It must fold to ``key``, as ``stored_key_moved`` compares. A resolution
-    that raises ``OSError`` gives ``key`` itself after a walk, which proved
-    every component of it, and is refused after an open by path.
+    It must fold to ``key``, as ``stored_key_moved`` compares: the path the
+    preflight judges under is the one the walk read. A resolution that raises
+    ``OSError`` gives ``key`` itself, since the walk proved every component.
     """
     try:
         resolved = resolve_path(key)
-    except OSError as exc:
-        if walked:
-            return key
-        raise SourcePathChangedError(
-            f"{key} could not be resolved after it was read; nothing was written"
-        ) from exc
+    except OSError:
+        return key
     if fold_path_form(str(resolved)) != fold_path_form(str(key)):
         raise SourcePathChangedError(
             f"{key} resolves to {resolved} after it was read; nothing was written"
         )
     return resolved
+
+
+def _read_by_handle(key: Path) -> PreImage:
+    """:func:`read_bound_pre_image`'s read without a walk: by path, bound by the descriptor's path.
+
+    The open follows whatever stands on the path, so the descriptor is asked
+    which file it holds, and that path must fold to ``key`` (case-folded where
+    the platform's paths are, ``os.path.normcase``) before the descriptor is
+    read or its type and size are judged. The answer comes from the open file,
+    not from another lookup of the path, so a link taken away after the open
+    does not change it.
+    """
+    with open(key, "rb", opener=_open_read_only) as f:
+        held = _descriptor_path(f.fileno())
+        if held is None:
+            raise SourcePathChangedError(
+                f"{key}: the file that was opened could not be identified; nothing was written"
+            )
+        if _path_form(held) != _path_form(str(key)):
+            raise SourcePathChangedError(f"{key} opened {held}; nothing was written")
+        return _pre_image_of(f, bounded=True)
+
+
+def _path_form(path: str) -> str:
+    return os.path.normcase(fold_path_form(path))
+
+
+def _descriptor_path(fd: int) -> str | None:
+    """The path of the file ``fd`` holds, as the platform reports it, or ``None``.
+
+    Windows: ``GetFinalPathNameByHandleW`` on the descriptor's handle, the call
+    ``os.path.realpath`` makes on a path, without its extended-length prefix. macOS:
+    ``fcntl(F_GETPATH)``. Linux: ``/proc/self/fd``. Any failure is ``None``.
+    """
+    try:
+        if sys.platform == "win32":
+            return _windows_handle_path(fd)
+        if sys.platform == "darwin":
+            import fcntl
+
+            raw = fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024))
+            return os.fsdecode(raw.split(b"\0", 1)[0]) or None
+        return os.readlink(f"/proc/self/fd/{fd}")
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def _windows_handle_path(fd: int) -> str | None:
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    get_final = ctypes.windll.kernel32.GetFinalPathNameByHandleW
+    get_final.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
+    get_final.restype = wintypes.DWORD
+    size = 32768
+    buf = ctypes.create_unicode_buffer(size)
+    # 0: FILE_NAME_NORMALIZED | VOLUME_NAME_DOS, the form realpath gives.
+    n = get_final(msvcrt.get_osfhandle(fd), buf, size, 0)
+    if n == 0 or n >= size:
+        return None
+    path = buf.value
+    if path.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + path[8:]
+    if path.startswith("\\\\?\\"):
+        return path[4:]
+    return path
 
 
 def _read_by_walk(key: Path) -> PreImage:

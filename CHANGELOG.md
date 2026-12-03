@@ -46,14 +46,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   directory replaced by a symlink between the two was followed: the privacy check judged the
   other file's bytes, and a refusal held that file, or the note itself when the link was gone
   again by the time the path was resolved. The read now walks the stored path one directory at a
-  time without following a link, checks the path's resolution after the read, and refuses with
-  "could not verify that the path still names the indexed source" (409 on the web) before
-  anything is judged, held or written. On Windows, which has no descriptor-relative open (and on
-  a Python without `O_PATH` or `O_SEARCH`), the read follows the path; the checks after it then
-  also require the file at the stored path to be the one the read opened, which refuses a link
-  put in place and removed again before them. On a filesystem that reports no file identity
-  (some network and FUSE mounts) only the path check runs there, and such a link is not seen. A
-  source that opens but whose path cannot be resolved is now refused there rather than rewritten.
+  time without following a link and refuses with "could not verify that the path still names
+  the indexed source" (409 on the web) before anything is judged, held or written. On Windows,
+  which has no descriptor-relative open (and on a Python without `O_PATH` or `O_SEARCH`), the
+  read opens the path and then asks the open file which path it holds
+  (`GetFinalPathNameByHandleW` on Windows): a file reached through a link is refused even if the
+  link is gone by then. Where the platform cannot say which file it opened, the rewrite is
+  refused.
 
 ## [0.7.16] — 2026-12-02
 

@@ -197,29 +197,34 @@ async def test_a_directory_relinked_after_the_check_is_refused_unread(
 async def test_a_link_taken_away_before_the_resolution_is_still_refused(
     bm25_only_components, tmp_path: Path, monkeypatch, op: str, walks: bool
 ) -> None:
-    """The link stands only while the source is opened.
+    """The link stands only while the source is opened, and is gone before any check after it.
 
-    The walk refuses it at the open. Read by path, the resolution names the key
-    again, and only the identity of the file now at the key tells the two apart.
+    The walk refuses it at the open, so nothing after the open runs. Read by
+    path, the directory is put back before the descriptor is asked which file it
+    holds, as it would be before any later lookup of the path: the descriptor
+    still holds the link's target, and the read is refused.
     """
     comp, _ = bm25_only_components
-    if not walks and os.stat(tmp_path).st_ino == 0:
-        pytest.skip("this filesystem reports no identity, so only the spelling is checked")
     monkeypatch.setattr(memory_writer, "_WALKS", walks, raising=False)
     race, chunk_id = await _setup(comp, tmp_path, monkeypatch)
     note_rows = await _note_rows(comp, race)
-    real_resolve = memory_writer.resolve_path
 
-    def put_back_then_resolve(path):
-        if race.put_backs == 0 and race.topic.is_symlink():
-            race.put_back()
-        return real_resolve(path)
+    def put_back_first(real):
+        def call(*args, **kwargs):
+            if race.put_backs == 0 and race.topic.is_symlink():
+                race.put_back()
+            return real(*args, **kwargs)
 
-    monkeypatch.setattr(memory_writer, "resolve_path", put_back_then_resolve)
+        return call
+
+    for name in ("resolve_path", "_descriptor_path"):
+        monkeypatch.setattr(memory_writer, name, put_back_first(getattr(memory_writer, name)))
 
     text = await _rewrite(comp, op, chunk_id)
 
     assert race.swaps == 1
+    # The walk refuses at the open; the read by path got as far as the check.
+    assert race.put_backs == (0 if walks else 1)
     await _assert_refused_untouched(comp, race, text, note_rows)
 
 
@@ -248,40 +253,57 @@ def test_a_plain_read_gives_bytes_identity_and_the_key(tmp_path: Path) -> None:
     assert str(source_path) == str(key)
 
 
-def test_read_by_path_refuses_another_file_at_the_key(tmp_path: Path, monkeypatch) -> None:
-    """Off the walk, the file at the key after the read must be the one the read opened."""
-    monkeypatch.setattr(memory_writer, "_WALKS", False, raising=False)
-    note = tmp_path / "note.md"
-    note.write_text("x\n", encoding="utf-8")
-    key = _key(note)
-    monkeypatch.setattr(
-        memory_writer,
-        "read_pre_image",
-        lambda path: memory_writer.PreImage(data=b"x\n", identity=(-1, -1)),
-    )
-
-    with pytest.raises(memory_writer.SourcePathChangedError):
-        memory_writer.read_bound_pre_image(key)
-
-
-def test_read_by_path_without_an_identity_checks_the_spelling_only(
+def test_read_by_handle_refuses_a_descriptor_holding_another_file(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """``st_ino == 0`` filesystems: no identity to compare, so the spelling check stands alone."""
+    """Off the walk, the open descriptor's own path must name the key."""
+    monkeypatch.setattr(memory_writer, "_WALKS", False, raising=False)
+    note = tmp_path / "note.md"
+    note.write_text("x\n", encoding="utf-8")
+    other = _key(tmp_path) / "other.md"
+    monkeypatch.setattr(memory_writer, "_descriptor_path", lambda fd: str(other))
+
+    with pytest.raises(memory_writer.SourcePathChangedError):
+        memory_writer.read_bound_pre_image(_key(note))
+
+
+def test_read_by_handle_refuses_when_the_descriptor_cannot_be_named(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Where the platform cannot say which file it opened, nothing binds the read."""
+    monkeypatch.setattr(memory_writer, "_WALKS", False, raising=False)
+    note = tmp_path / "note.md"
+    note.write_text("x\n", encoding="utf-8")
+    monkeypatch.setattr(memory_writer, "_descriptor_path", lambda fd: None)
+
+    with pytest.raises(memory_writer.SourcePathChangedError):
+        memory_writer.read_bound_pre_image(_key(note))
+
+
+def test_read_by_handle_never_looks_the_path_up_again(tmp_path: Path, monkeypatch) -> None:
+    """A second lookup can be answered by a directory put back in between: none is made."""
     monkeypatch.setattr(memory_writer, "_WALKS", False, raising=False)
     note = tmp_path / "note.md"
     note.write_text("x\n", encoding="utf-8")
     key = _key(note)
-    monkeypatch.setattr(
-        memory_writer,
-        "read_pre_image",
-        lambda path: memory_writer.PreImage(data=b"x\n", identity=None),
-    )
+
+    def no_lookup(*_a, **_k):
+        raise AssertionError("the path was looked up again")
+
+    monkeypatch.setattr(memory_writer, "resolve_path", no_lookup)
 
     pre, source_path = memory_writer.read_bound_pre_image(key)
 
     assert pre.data == b"x\n"
-    assert str(source_path) == str(key)
+    assert source_path == key
+
+
+def test_a_key_that_is_not_absolute_is_refused(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    Path("note.md").write_text("x\n", encoding="utf-8")
+
+    with pytest.raises(memory_writer.SourcePathChangedError):
+        memory_writer.read_bound_pre_image(Path("note.md"))
 
 
 @BOTH_READERS
@@ -370,24 +392,25 @@ def test_an_oversized_file_behind_a_link_is_not_described(
         memory_writer.read_bound_pre_image(key)
 
 
-@BOTH_READERS
-def test_a_link_put_in_after_the_open_is_refused(tmp_path: Path, monkeypatch, walks) -> None:
-    """The resolution after the read must still name the key."""
-    monkeypatch.setattr(memory_writer, "_WALKS", walks, raising=False)
+@needs_walk
+def test_a_link_put_in_after_a_walked_read_is_refused(tmp_path: Path) -> None:
+    """The walk's resolution after the read, the path judged under, must still name the key."""
     note = tmp_path / "note.md"
     note.write_text("x\n", encoding="utf-8")
     elsewhere = tmp_path / "elsewhere.md"
     elsewhere.write_text("y\n", encoding="utf-8")
-    monkeypatch.setattr(memory_writer, "resolve_path", lambda path: elsewhere.resolve())
 
-    with pytest.raises(memory_writer.SourcePathChangedError):
-        memory_writer.read_bound_pre_image(_key(note))
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(memory_writer, "resolve_path", lambda path: elsewhere.resolve())
+        with pytest.raises(memory_writer.SourcePathChangedError):
+            memory_writer.read_bound_pre_image(_key(note))
 
 
-@BOTH_READERS
-def test_a_resolution_that_fails_after_the_read(tmp_path: Path, monkeypatch, walks) -> None:
-    """The walk proved the key, so the key stands; by path nothing confirms what was read."""
-    monkeypatch.setattr(memory_writer, "_WALKS", walks, raising=False)
+@needs_walk
+def test_a_resolution_that_fails_after_a_walked_read_gives_the_key(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """The walk proved every component, so the key itself is the path judged under."""
     note = tmp_path / "note.md"
     note.write_text("x\n", encoding="utf-8")
     key = _key(note)
@@ -397,13 +420,10 @@ def test_a_resolution_that_fails_after_the_read(tmp_path: Path, monkeypatch, wal
 
     monkeypatch.setattr(memory_writer, "resolve_path", fails)
 
-    if memory_writer._WALKS:
-        pre, source_path = memory_writer.read_bound_pre_image(key)
-        assert pre.data == b"x\n"
-        assert source_path == key
-    else:
-        with pytest.raises(memory_writer.SourcePathChangedError):
-            memory_writer.read_bound_pre_image(key)
+    pre, source_path = memory_writer.read_bound_pre_image(key)
+
+    assert pre.data == b"x\n"
+    assert source_path == key
 
 
 @needs_walk
