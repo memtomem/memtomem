@@ -162,7 +162,7 @@ deployments still require the protections above. Implementation is deferred.
    instructions, help counts, category and single-action help, aliases and
    spelling suggestions from their respective allowed sets. Show read/write
    in the action catalog using the registration metadata. Destructiveness
-   needs its own criterion. [Related help issue](https://github.com/memtomem/memtomem/issues/3862)
+   needs its own criterion. [Maintainer's note on help](https://github.com/memtomem/memtomem/issues/2135#issuecomment-7339376858)
 4. **Make permitted searches side-effect free.** Force the effective
    `record=False` server-side for every allowed search path, including
    `mem_search` and direct or dispatched `agent_search`. Use that effective
