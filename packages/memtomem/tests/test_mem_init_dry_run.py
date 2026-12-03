@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -22,7 +23,7 @@ from memtomem import privacy
 from memtomem.cli import cli, mem_cmd
 from memtomem.cli.context_cmd import _GITIGNORE_MARKER, gitignore_marker_state
 
-from .helpers import set_home
+from .helpers import init_git_repo, set_home
 
 SHARED = ("--scope", "project_shared")
 CONFIRMED = (*SHARED, "--confirm-project-shared")
@@ -44,6 +45,18 @@ def project(tmp_path: Path, home: Path, monkeypatch: pytest.MonkeyPatch) -> Path
     (root / ".git").mkdir(parents=True)
     monkeypatch.chdir(root)
     return root
+
+
+@pytest.fixture
+def git_project(project: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """``project`` with a real ``git init`` in place of the empty ``.git`` marker.
+
+    For the project_local runs that get as far as the question to Git. The reports and
+    the refusals before that keep the marker, so they do not depend on a Git executable.
+    """
+    shutil.rmtree(project / ".git")
+    init_git_repo(monkeypatch, project)
+    return project
 
 
 def _mm(*args: str) -> Result:
@@ -122,7 +135,7 @@ def test_subdirectory_reports_the_root_above_it(
     assert _dry_run(tmp_path)["project_root"] == str(Path.cwd().parent)
 
 
-def test_ready_after_a_real_run(tmp_path: Path, project: Path) -> None:
+def test_ready_after_a_real_run(tmp_path: Path, git_project: Path) -> None:
     assert _mm().exit_code == 0
     report = _dry_run(tmp_path)
     assert report["ready"] is True
@@ -131,7 +144,8 @@ def test_ready_after_a_real_run(tmp_path: Path, project: Path) -> None:
     assert report["gitignore"] == "present"
 
 
-def test_not_ready_without_the_marker(tmp_path: Path, project: Path) -> None:
+def test_not_ready_without_the_marker(tmp_path: Path, git_project: Path) -> None:
+    project = git_project
     assert _mm().exit_code == 0
     (project / ".gitignore").write_text("*.pyc\n", encoding="utf-8")
     report = _dry_run(tmp_path)
@@ -140,7 +154,8 @@ def test_not_ready_without_the_marker(tmp_path: Path, project: Path) -> None:
     assert report["ready"] is False
 
 
-def test_not_ready_without_the_directory(tmp_path: Path, project: Path) -> None:
+def test_not_ready_without_the_directory(tmp_path: Path, git_project: Path) -> None:
+    project = git_project
     assert _mm().exit_code == 0
     (project / ".memtomem" / "memories.local").rmdir()
     report = _dry_run(tmp_path)
@@ -149,7 +164,7 @@ def test_not_ready_without_the_directory(tmp_path: Path, project: Path) -> None:
     assert report["ready"] is False
 
 
-def test_not_ready_without_the_registration(tmp_path: Path, home: Path, project: Path) -> None:
+def test_not_ready_without_the_registration(tmp_path: Path, home: Path, git_project: Path) -> None:
     assert _mm().exit_code == 0
     _write_config(home, [])
     report = _dry_run(tmp_path)
@@ -425,7 +440,7 @@ def test_environment_counts_only_without_a_saved_list(
 
 
 def test_environment_override_does_not_change_ready(
-    tmp_path: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, git_project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """``ready`` is whether a run changes anything, not whether the tier is in use."""
     assert _mm().exit_code == 0
@@ -437,7 +452,7 @@ def test_environment_override_does_not_change_ready(
 
 
 def test_saved_list_is_reported_without_loading_the_rest(
-    tmp_path: Path, home: Path, project: Path
+    tmp_path: Path, home: Path, git_project: Path
 ) -> None:
     """A section key the loader cannot assign stops neither a run nor the report."""
     path = home / ".memtomem" / "config.json"
@@ -452,7 +467,7 @@ def test_saved_list_is_reported_without_loading_the_rest(
 
 @pytest.mark.parametrize("content", ["{", "[]"])
 def test_unreadable_config_is_an_error_not_a_report(
-    tmp_path: Path, home: Path, project: Path, content: str
+    tmp_path: Path, home: Path, git_project: Path, content: str
 ) -> None:
     path = home / ".memtomem" / "config.json"
     path.parent.mkdir()
