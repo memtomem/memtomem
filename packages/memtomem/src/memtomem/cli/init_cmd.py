@@ -609,12 +609,25 @@ def _runtime_profile() -> RuntimeProfile:
             # Only a path that is not there is an environment not created yet, the
             # case the summary answers with a sync line and the scripted run accepts
             # (#3523). Anything else that is not a directory — a file there, a file
-            # in its parent path, a path that cannot be read — is unknown: a sync line
-            # would be wrong, and the wizard's interpreter must not stand in for it.
+            # in its parent path, a symlink to a missing target, a path that cannot
+            # be read — is unknown: a sync line would be wrong, and the wizard's
+            # interpreter must not stand in for it. `uv sync` (0.12.17) stops with
+            # "File exists" on a dangling `.venv` link, so the entry itself is
+            # checked, not only what it points to.
             try:
                 mode = os.stat(env).st_mode
             except FileNotFoundError:
-                pass
+                try:
+                    link_mode = os.lstat(env).st_mode
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    workspace_env_error = f"{env} cannot be read ({exc.strerror or exc})"
+                else:
+                    if stat.S_ISLNK(link_mode):
+                        workspace_env_error = f"{env} is a symlink to a missing target"
+                    else:
+                        workspace_env_error = f"{env} changed while it was being checked"
             except OSError as exc:
                 workspace_env_error = f"{env} cannot be read ({exc.strerror or exc})"
             else:
@@ -2065,17 +2078,20 @@ def _inline_extra_installed(state: dict, module: str) -> bool | None:
 
 
 def _workspace_needs_sync(state: dict) -> bool:
-    """True iff source/project install detected and uv names an environment
-    that has no interpreter yet — a fresh clone / fresh worktree. The summary
-    shows a ``.venv not found`` sync line in this case (after the extras the
-    config and Next steps need, for a project, and for a source checkout whose
-    root does not show them requested) instead of a missing-extras warning that would
-    have probed the wrong interpreter. False when uv could not name the
-    environment: nothing says it is absent. False without a ``_profile``, which
-    is a local install.
+    """True iff source/project install detected and the environment uv names is
+    not there — a fresh clone / fresh worktree. The summary shows a ``.venv not
+    found`` sync line in this case (after the extras the config and Next steps
+    need, for a project, and for a source checkout whose root does not show them
+    requested) instead of a missing-extras warning that would have probed the
+    wrong interpreter. False when uv could not name the environment: nothing
+    says it is absent. False without a ``_profile``, which is a local install.
 
     ``mm init --non-interactive`` writes the config in this case rather than
-    refuse it, so that "init, then sync" scripts run (#3523)."""
+    refuse it, so that "init, then sync" scripts run (#3523). Only a path that
+    is not there counts (:func:`_runtime_profile` records anything else that is
+    not a directory as an error): an environment directory that exists without
+    an interpreter is not, so :func:`_check_extras` reports its extras as not
+    checked and the scripted run refuses a required one."""
     profile = state.get("_profile")
     if (
         profile is None
@@ -2083,7 +2099,7 @@ def _workspace_needs_sync(state: dict) -> bool:
         or profile.workspace_env_error is not None
     ):
         return False
-    return _workspace_python(state) is None
+    return profile.workspace_venv_path is None
 
 
 def _extra_hint_target(state: dict | None) -> Literal["workspace", "project", "uvx", "tool"]:

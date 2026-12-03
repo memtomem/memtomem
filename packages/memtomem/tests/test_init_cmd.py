@@ -2520,6 +2520,121 @@ class TestWorkspaceMemberProjectVenv:
         assert not (tmp_path / "mem").exists()
         assert not (tmp_path / ".memtomem" / "config.json").exists()
 
+    @pytest.mark.parametrize(
+        "bin_kind", ["empty-dir", "bin-is-a-file"], ids=["no-interpreter", "bin-is-a-file"]
+    )
+    def test_environment_directory_without_an_interpreter_is_not_unsynced(
+        self, bin_kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Only an environment path that is not there is "not created yet". A directory
+        that exists without an interpreter — empty, or with ``bin`` a regular file — is
+        not checked, and a required extra is refused before anything is written."""
+        from click import unstyle
+        from click.testing import CliRunner
+
+        from memtomem.cli import init_cmd
+
+        set_home(monkeypatch, tmp_path)
+        root = tmp_path / "mono"
+        member = self._member_layout(root)
+        (root / ".venv").mkdir()
+        if bin_kind == "bin-is-a-file":
+            (root / ".venv" / "bin").write_text("", encoding="utf-8")
+        monkeypatch.chdir(member)
+        _neutral_interpreter(monkeypatch, tmp_path)
+        self._uv_answers(monkeypatch, root, None)
+        self._wizard_must_not_answer(monkeypatch)
+
+        profile = init_cmd._runtime_profile()
+        assert profile.workspace_venv_path == root / ".venv"
+        assert profile.workspace_env_error is None
+        assert init_cmd._workspace_needs_sync({"_profile": profile}) is False
+
+        result = CliRunner().invoke(
+            init_cmd.init,
+            ["--non-interactive", "--provider", "onnx", "--memory-dir", str(tmp_path / "mem")],
+        )
+        assert result.exit_code != 0
+        assert (
+            "Error: Cannot check the extras `mm init --non-interactive` needs (onnx): "
+            f"the environment `uv run --directory {member}` uses has no interpreter yet."
+        ) in unstyle(result.output).splitlines()
+        assert not (tmp_path / "mem").exists()
+        assert not (tmp_path / ".memtomem" / "config.json").exists()
+
+    @pytest.mark.parametrize("via_env_var", [False, True], ids=["dot-venv", "uv-project-env"])
+    def test_dangling_environment_symlink_is_not_an_unsynced_environment(
+        self, via_env_var: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A symlink to a missing target occupies the path: ``uv sync`` stops on it with
+        "File exists" (uv 0.12.17), so it is unknown, not "not created yet"."""
+        from click import unstyle
+        from click.testing import CliRunner
+
+        from memtomem.cli import init_cmd
+
+        set_home(monkeypatch, tmp_path)
+        root = tmp_path / "mono"
+        member = self._member_layout(root)
+        env = root / ("envlink" if via_env_var else ".venv")
+        try:
+            env.symlink_to(tmp_path / "gone", target_is_directory=True)
+        except OSError as exc:  # Windows without the symlink privilege
+            pytest.skip(f"cannot create a symlink here: {exc}")
+        if via_env_var:
+            monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", "envlink")
+        else:
+            monkeypatch.delenv("UV_PROJECT_ENVIRONMENT", raising=False)
+        monkeypatch.chdir(member)
+        _neutral_interpreter(monkeypatch, tmp_path)
+        self._uv_answers(monkeypatch, root, None)
+        self._wizard_must_not_answer(monkeypatch)
+
+        reason = f"{env} is a symlink to a missing target"
+        profile = init_cmd._runtime_profile()
+        assert profile.workspace_env_error == reason
+        assert init_cmd._workspace_needs_sync({"_profile": profile}) is False
+
+        result = CliRunner().invoke(
+            init_cmd.init,
+            ["--non-interactive", "--provider", "onnx", "--memory-dir", str(tmp_path / "mem")],
+        )
+        assert result.exit_code != 0
+        assert (
+            "Error: Cannot check the extras `mm init --non-interactive` needs (onnx): "
+            f"could not ask uv which environment `uv run --directory {member}` uses: {reason}."
+        ) in unstyle(result.output).splitlines()
+        assert not (tmp_path / "mem").exists()
+        assert not (tmp_path / ".memtomem" / "config.json").exists()
+
+    def test_environment_created_between_the_two_checks_is_not_called_a_symlink(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``stat`` says absent, then ``lstat`` finds a directory: something created it
+        in between. Still unknown, and the reason does not call it a dangling link."""
+        from memtomem.cli import init_cmd
+
+        root = tmp_path / "mono"
+        member = self._member_layout(root)
+        env = root / ".venv"
+        env.mkdir()
+        monkeypatch.delenv("UV_PROJECT_ENVIRONMENT", raising=False)
+        monkeypatch.chdir(member)
+        _neutral_interpreter(monkeypatch, tmp_path)
+        self._uv_answers(monkeypatch, root, None)
+        real_stat = os.stat
+
+        def stat_before_creation(path: object, *args: object, **kwargs: object) -> object:
+            if Path(str(path)) == env:
+                raise FileNotFoundError(errno.ENOENT, "No such file or directory", str(path))
+            return real_stat(path, *args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(init_cmd.os, "stat", stat_before_creation)
+
+        profile = init_cmd._runtime_profile()
+        assert profile.workspace_env_error == f"{env} changed while it was being checked"
+        assert profile.workspace_venv_path is None
+
     @pytest.mark.skipif(
         sys.platform == "win32",
         reason="ENOTDIR for a path under a file is a POSIX answer; not measured on Windows",
@@ -11477,10 +11592,14 @@ class TestCheckoutPathsPrintedEscaped:
 
         set_home(monkeypatch, tmp_path)
         # A checkout interpreter that answers without one on disk: only onnx is missing.
+        # The profile models an existing environment directory with a working
+        # interpreter, as `_runtime_profile` records one (#3523).
         monkeypatch.setattr(init_cmd, "_workspace_python", lambda state: Path("python"))
         monkeypatch.setattr(init_cmd, "_probe_workspace_extras", lambda py: {"fastapi", "uvicorn"})
         state = _make_init_state(tmp_path)
-        state["_profile"] = self._profile(tmp_path, kind)
+        state["_profile"] = dataclasses.replace(
+            self._profile(tmp_path, kind), workspace_venv_path=tmp_path / "env"
+        )
         state["provider"] = "onnx"
         state["model"] = "bge-m3"
         state["dimension"] = 1024
