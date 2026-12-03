@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import multiprocessing
 import os
+import re
 import stat
 import sys
 import unicodedata
@@ -107,24 +108,33 @@ async def host_source(bm25_only_components, tmp_path):
     return comp, source
 
 
-async def _assert_waits(comp, operation: str, source: Path) -> None:
-    """The operation is turned away by a lock somebody else holds.
+async def _assert_waits(comp, operation: str, source: Path, *, held: Path) -> None:
+    """The operation is turned away by *held*, a lock somebody else holds.
 
     The budgets are short for this one call, so that a held lock is a quick
     refusal instead of a wait for the whole normal budget. Calls that are
     expected to succeed keep the normal budgets: a slow runner can spend 0.3 s
     before it reaches a lock nobody holds (#3841).
 
-    Which lock refused the call is not checked. When the budget is spent before
-    the second lock, the call is refused whether or not that lock is held, so
-    asserting which lock refused it would bring the flake back.
+    For ``index`` the refusal must name *held*: a lock reached after the budget
+    is spent is still taken when it is free (#3849), so only the held one can
+    refuse. ``assign`` and ``rename`` check their own budget before each lock
+    and give up without asking it once that is spent, so for them which lock
+    refused is not determined and only the refusal is checked.
     """
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(_atomic, "_MEMORY_SIDECAR_LOCK_BUDGET_S", 0.3)
         mp.setattr(namespace_management, "_NAMESPACE_MUTATION_BUDGET_S", 0.3)
         if operation == "index":
-            with pytest.raises(TimeoutError):
+            with pytest.raises(TimeoutError) as refused:
                 await comp.index_engine.index_file(source, ingress_guarded=True, force=True)
+            # The budget in the message is what was left when that lock was
+            # reached, which depends on the runner.
+            assert re.fullmatch(
+                re.escape(f"could not acquire {held} within ")
+                + r"\S+s \(held by another process\)",
+                str(refused.value),
+            ), str(refused.value)
         else:
             with pytest.raises(NamespaceMutationBusyError):
                 await _run(comp, operation, source)
@@ -301,7 +311,7 @@ async def test_an_existing_sidecar_held_elsewhere_turns_the_operation_away(host_
     inode = sidecar.stat().st_ino
 
     with _file_lock(sidecar):
-        await _assert_waits(comp, operation, source)
+        await _assert_waits(comp, operation, source, held=sidecar)
     await _run(comp, operation, source)
 
     assert sidecar.stat().st_ino == inode, "the sidecar is locked in place, never replaced"
@@ -317,7 +327,7 @@ async def test_the_detached_lock_held_elsewhere_turns_the_operation_away(host_so
     assert detached.is_file(), "the first index must have taken the detached lock"
 
     with _file_lock(detached):
-        await _assert_waits(comp, operation, source)
+        await _assert_waits(comp, operation, source, held=detached)
     await _run(comp, operation, source)
 
     assert _names(source.parent) == ["note.md"]
@@ -350,7 +360,7 @@ async def test_another_process_computes_the_same_detached_lock(host_source):
         assert ready_parent.poll(30), "child did not take the detached lock"
         assert ready_parent.recv() is True
 
-        await _assert_waits(comp, "index", source)
+        await _assert_waits(comp, "index", source, held=_atomic._detached_lock_path(source))
     finally:
         if process.is_alive():
             release_parent.send(True)
@@ -518,6 +528,39 @@ async def test_no_sidecar_yields_false_and_creates_none(tmp_path):
         assert held is False
 
     assert _names(tmp_path) == ["note.md"]
+
+
+@pytest.mark.parametrize("budget", [0.0, -1.0])
+async def test_a_spent_budget_takes_what_is_free_and_names_what_is_held(tmp_path, budget):
+    """A budget already spent still takes a free lock; a held one is named by its holder (#3849).
+
+    ``IndexEngine._locked_index`` hands this lock what the detached lock left
+    of the budget, which can be nothing.
+    """
+    source = tmp_path / "note.md"
+    source.write_text(BODY, encoding="utf-8")
+    sidecar = memory_lock_path(source)
+
+    async with async_existing_memory_file_lock(source, timeout=budget) as held:
+        assert held is False
+
+    guard = _atomic._intra_async_lock_for(sidecar)
+    await guard.acquire()
+    try:
+        with pytest.raises(TimeoutError, match=r"\(in-process contention\)"):
+            async with async_existing_memory_file_lock(source, timeout=budget):
+                pytest.fail("the guard is held in this process")
+    finally:
+        guard.release()
+
+    sidecar.touch()
+    async with async_existing_memory_file_lock(source, timeout=budget) as held:
+        assert held is True
+
+    with _file_lock(sidecar):
+        with pytest.raises(TimeoutError, match=r"\(held by another process\)"):
+            async with async_existing_memory_file_lock(source, timeout=budget):
+                pytest.fail("the sidecar is held through another descriptor")
 
 
 async def test_a_sidecar_that_is_not_a_regular_file_is_not_a_sidecar(tmp_path):

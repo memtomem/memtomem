@@ -547,6 +547,17 @@ class TestRerankCandidatePool:
 
         assert bm25_only != dense_only
 
+    def test_cache_key_tells_a_namespace_string_from_a_list(self):
+        # The string ``"['a,b']"`` parses as the comma list ``("['a'", "b']")``;
+        # the list ``["a,b"]`` is the one literal name ``a,b`` (#3280). The
+        # same key would serve one's results for the other.
+        pipeline = self._make_pipeline([], reranker=None, rerank_config=None)
+
+        as_string = pipeline._cache_key("q", 10, None, None, "['a,b']")
+        as_list = pipeline._cache_key("q", 10, None, None, ["a,b"])
+
+        assert as_string != as_list
+
     def test_legacy_top_k_migrates_to_min_pool_with_deprecation(self):
         """``{rerank.top_k: 30}`` in legacy configs must warn and forward to min_pool."""
         import warnings

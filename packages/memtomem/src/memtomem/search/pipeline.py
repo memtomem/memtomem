@@ -1033,8 +1033,10 @@ class SearchPipeline:
             if effective_rrf_weights is not None
             else tuple(self._config.rrf_weights)
         )
+        # ``!r``: the string ``"['a,b']"`` is a comma list and the list
+        # ``["a,b"]`` one literal name, and both print as ``['a,b']``.
         raw = (
-            f"{query}|{top_k}|{source_filter}|{tag_filter}|{namespace}"
+            f"{query}|{top_k}|{source_filter}|{tag_filter}|{namespace!r}"
             f"|bm25={self._config.enable_bm25}:{self._config.bm25_candidates}"
             f"|dense={self._config.enable_dense}:{self._config.dense_candidates}"
             f"|rrf_k={self._config.rrf_k}|w={cache_rrf_weights}"

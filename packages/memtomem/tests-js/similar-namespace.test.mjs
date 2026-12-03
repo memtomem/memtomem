@@ -5,7 +5,11 @@
  * is given, as a search does. So the panel must forward the Search tab's
  * ``#ns-filter`` value when one is selected (an operator browsing
  * ``agent-runtime:planner`` wants that agent's neighbours) and send no
- * ``namespace`` at all when the filter is "All Namespaces".
+ * namespace at all when the filter is "All Namespaces".
+ *
+ * #3280: the dropdown holds stored names, so the value goes out as
+ * ``namespace_exact`` (one literal name), never as ``namespace`` filter syntax
+ * that would read a legacy ``a,b`` as two namespaces.
  */
 
 import { describe, it, expect } from 'vitest';
@@ -55,8 +59,20 @@ describe('Find Similar — namespace (#3117)', () => {
     await clickFindSimilar(window);
 
     expect(requests).toHaveLength(1);
-    expect(requests[0].searchParams.get('namespace')).toBe('agent-runtime:planner');
+    expect(requests[0].searchParams.get('namespace_exact')).toBe('agent-runtime:planner');
+    expect(requests[0].searchParams.has('namespace')).toBe(false);
     expect(requests[0].searchParams.get('top_k')).toBe('5');
+  });
+
+  it('sends a stored name holding filter syntax as one literal name (#3280)', async () => {
+    const { window, requests } = await bootSimilar();
+    selectNamespace(window, 'a,b');
+
+    await clickFindSimilar(window);
+
+    expect(requests).toHaveLength(1);
+    expect(requests[0].searchParams.getAll('namespace_exact')).toEqual(['a,b']);
+    expect(requests[0].searchParams.has('namespace')).toBe(false);
   });
 
   it('sends no namespace when the filter is "All Namespaces"', async () => {
@@ -67,6 +83,7 @@ describe('Find Similar — namespace (#3117)', () => {
 
     expect(requests).toHaveLength(1);
     expect(requests[0].searchParams.has('namespace')).toBe(false);
+    expect(requests[0].searchParams.has('namespace_exact')).toBe(false);
     expect(requests[0].searchParams.get('top_k')).toBe('5');
   });
 });

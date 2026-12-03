@@ -36,7 +36,7 @@ from httpx import ASGITransport, AsyncClient
 
 from memtomem.web import hot_reload as _hot_reload
 from memtomem.web.app import create_app
-from .helpers import set_home
+from .helpers import init_git_repo, set_home
 
 
 # ---------------------------------------------------------------------------
@@ -318,7 +318,7 @@ async def test_mem_init_tier_reaches_running_web_on_config_read(
     app.state.file_watcher = watcher
 
     project = tmp_path / "proj"
-    (project / ".git").mkdir(parents=True)
+    init_git_repo(monkeypatch, project)
     monkeypatch.chdir(project)
     result = CliRunner().invoke(mem, ["init"])
     assert result.exit_code == 0, result.output

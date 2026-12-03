@@ -66,7 +66,8 @@ async function loadTimeline() {
 
   const params = new URLSearchParams({ days, limit });
   if (source) params.set('source', source);
-  if (ns) params.set('namespace', ns);
+  // A stored name from the dropdown, matched literally (#3280).
+  if (ns) params.set('namespace_exact', ns);
 
   hide(qs('tl-empty'));
   const list = qs('tl-list');
