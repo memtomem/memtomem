@@ -91,6 +91,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from memtomem.config import TargetScope
 from memtomem.memory_scope import ProjectEntryRelinked
 from memtomem.context.projects import ProjectScope, sync_skip_reason
+from memtomem.web.routes._artifact_common import UntargetedSyncRequest
 from memtomem.web.routes._errors import _classify_exception, _error, _redact_message
 from memtomem.web.routes._locks import _gateway_lock
 from memtomem.web.routes.context_agents import _sync_agents_core
@@ -322,6 +323,7 @@ async def sync_all_context(
             "artifact types individually on the user tier."
         ),
     ),
+    body: UntargetedSyncRequest | None = None,
 ) -> dict:
     """Run every per-type push phase under one gateway-lock window.
 
@@ -432,6 +434,7 @@ async def sync_all_projects_context(
             "project_shared is supported — same gates as /context/sync-all."
         ),
     ),
+    body: UntargetedSyncRequest | None = None,
 ) -> dict:
     """Run the five-phase push for every eligible discovered project.
 

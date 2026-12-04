@@ -117,7 +117,7 @@ def _canonical_skill_dir(
     return canonical_skills_root(project_root, scope=scope) / name
 
 
-def _user_sync_host_targets(project_root: Path) -> list[str]:
+def _user_sync_host_targets(project_root: Path, generators: list[str] | None) -> list[str]:
     """Pending user-tier fan-out destinations for the sync confirm gate.
 
     Upper bound on the confirmed sync's writes. Skill fan-out is keyed by
@@ -132,7 +132,9 @@ def _user_sync_host_targets(project_root: Path) -> list[str]:
     """
     targets: list[str] = []
     for skill_dir in list_canonical_skills(project_root, scope="user"):
-        for gen in SKILL_GENERATORS.values():
+        for key, gen in SKILL_GENERATORS.items():
+            if generators is not None and key not in generators:
+                continue
             dst = gen.target_dir(project_root, skill_dir.name, scope="user")
             if dst is not None:
                 targets.append(str(dst))
@@ -816,6 +818,7 @@ async def _sync_skills_core(
     *,
     surface: str = "web_context_skills_sync",
     force_unsafe: bool = False,
+    generators: list[str] | None = None,
 ) -> dict:
     """Lock-free skills sync core — the caller MUST hold ``_gateway_lock``.
 
@@ -853,6 +856,7 @@ async def _sync_skills_core(
             result = await asyncio.to_thread(
                 generate_all_skills,
                 project_root,
+                runtimes=generators,
                 scope=target_scope,
                 surface=surface,
                 force_unsafe=force_unsafe,
@@ -905,13 +909,16 @@ async def sync_skills(
         ),
     ),
 ) -> dict:
-    """Fan out canonical skills to all runtimes."""
+    """Fan out canonical skills to the selected runtimes, or all by default."""
     reject_project_local_write(target_scope, "Push skills")
+    generators = body.generator_names("skills") if body else None
     gate = host_write_gate(
         target_scope,
         body.allow_host_writes if body else False,
         action="Push skills",
-        host_targets=_user_sync_host_targets(project_root),
+        host_targets=_user_sync_host_targets(project_root, generators)
+        if target_scope == "user"
+        else [],
     )
     if gate is not None:
         return gate
@@ -920,7 +927,7 @@ async def sync_skills(
         async with asyncio.timeout(60):
             async with _gateway_lock:
                 return await _sync_skills_core(
-                    project_root, target_scope, force_unsafe=force_unsafe
+                    project_root, target_scope, force_unsafe=force_unsafe, generators=generators
                 )
     except TimeoutError:
         raise _error(503, "busy", "Skills push timed out — another sync may be in progress")
