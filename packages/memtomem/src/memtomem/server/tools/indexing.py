@@ -112,6 +112,10 @@ async def mem_index(
             # ticket is released after this, so a teardown waiting on it
             # cannot read the row before the flag lands.
             await mark_provenance_incomplete(app, provenance_session_id)
+            # Those chunks are durable too, so the cache rule below (#2141)
+            # holds on this path as well: a cached query would otherwise keep
+            # answering from before them.
+            app.search_pipeline.invalidate_cache()
             raise
 
         # #2141: the search result cache is keyed on the query and filters

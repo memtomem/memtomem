@@ -533,6 +533,17 @@ class TestCancelledRecursiveIndex:
             await asyncio.wait_for(asyncio.gather(a_committed.wait(), b_entered.wait()), 10)
             assert await app.storage.list_chunks_by_source((tree / "a.md").resolve())
 
+            # Counted from here on: file a is committed, so only the cancelled
+            # run's own handler can drop the cache now.
+            invalidated: list[None] = []
+            real_invalidate = app.search_pipeline.invalidate_cache
+
+            def counting_invalidate(*args, **kwargs):
+                invalidated.append(None)
+                return real_invalidate(*args, **kwargs)
+
+            monkeypatch.setattr(app.search_pipeline, "invalidate_cache", counting_invalidate)
+
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
@@ -545,6 +556,7 @@ class TestCancelledRecursiveIndex:
             engine._index_file_locked = real  # type: ignore[method-assign]
 
         assert tickets_at_flag and tickets_at_flag[0] >= 1
+        assert invalidated, "file a's chunks are durable; the cache must not outlive them"
         assert app._open_write_tickets == set()
         await _end(app)
         assert _at_end(app.storage, session_id)["provenance_incomplete"] is True
