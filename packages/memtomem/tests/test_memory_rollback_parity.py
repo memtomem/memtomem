@@ -36,7 +36,7 @@ _SITES = (
 )
 
 # The primitives the contract is expressed in.
-_READ = "read_pre_image"
+_READ = "read_bound_pre_image"
 _RESTORE = "restore_pre_image_quietly"
 
 # Bare writes that would put bytes on the source without the no-create,

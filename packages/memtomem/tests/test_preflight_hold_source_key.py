@@ -6,7 +6,8 @@ path last, after the preflight and the refusal's replay. A path replaced by a
 symlink to another indexed source in between held the link's target: the target
 was hidden, and the refused source's chunks stayed searchable.
 
-The key is now resolved with the read (``read_with_source_key``) and carried on
+The key is now resolved with the read (``read_for_append`` for an append,
+``read_bound_pre_image`` for a rewrite) and carried on
 the rejection. Each surface below runs through a different caller of
 ``preflight_mutation``. The relink is injected after the read and before the
 preflight, the window a key resolved by the preflight itself would still have.

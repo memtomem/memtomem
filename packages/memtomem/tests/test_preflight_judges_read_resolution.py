@@ -1,7 +1,8 @@
 """A memory tool's preflight judges the bytes under the path they were read from (#3191).
 
 A tool reads the file and resolves its path in one worker call
-(``read_with_source_key``), then hands both to ``IndexEngine.preflight_mutation``
+(``read_for_append`` for an append, ``read_bound_pre_image`` for a rewrite),
+then hands both to ``IndexEngine.preflight_mutation``
 in another. The preflight used to resolve the path again to choose the scope,
 the exemption and the masking manifest entry, so a path replaced by a symlink
 in between had the read's bytes judged under the link target's scope: a

@@ -41,11 +41,11 @@ from memtomem.source_provenance import (
 from memtomem.tools.memory_writer import (
     RestoreOutcome,
     SourceChangedError,
+    SourcePathChangedError,
     StoredReadOnlyError,
     WrittenSource,
     explain_read_only_span,
-    read_pre_image,
-    read_with_source_key,
+    read_bound_pre_image,
     restore_pre_image_quietly,
 )
 
@@ -255,12 +255,16 @@ async def mutate_source_and_reindex(
     if refusal is not None:
         raise MutationBlockedError(refusal)
     try:
-        pre_image, source_path = await asyncio.to_thread(
-            read_with_source_key, read_pre_image, source_file
-        )
+        pre_image, source_path = await asyncio.to_thread(read_bound_pre_image, source_file)
     except FileNotFoundError as exc:
         # Nothing read, nothing written (#2833).
         raise SourceMissingError(str(source_file)) from exc
+    except SourcePathChangedError as exc:
+        # A directory on the key's path replaced since ``rewrite_refusal``
+        # checked it: nothing it led to is judged or held (#3806).
+        from memtomem.indexing.scope_guard import path_changed_detail
+
+        raise MutationBlockedError(path_changed_detail(source_file.name, op="edit")) from exc
     except OSError as exc:
         # A chunk stored read-only whose source cannot be read keeps the
         # read-only refusal (#3793); a write still raises the error, among them
