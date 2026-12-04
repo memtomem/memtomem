@@ -1578,9 +1578,16 @@ def _read_by_handle(key: Path) -> PreImage:
     which file it holds, and that path must equal ``key`` in
     :func:`_path_form` before the descriptor is read or its type and size are
     judged. The answer comes from the open file, not from another lookup of the
-    path, so a link taken away after the open does not change it.
+    path, so a link taken away after the open does not change it. An open that
+    fails because a non-directory or a link loop stands on the path is the
+    same refusal as the walk's (:func:`_refuse_changed_path`).
     """
-    with open(key, "rb", opener=_open_read_only) as f:
+    try:
+        f = open(key, "rb", opener=_open_read_only)
+    except OSError as exc:
+        _refuse_changed_path(key, exc)
+        raise
+    with f:
         held = _descriptor_path(f.fileno())
         if held is None:
             raise SourcePathChangedError(
@@ -1604,7 +1611,11 @@ def _path_form(path: str) -> str:
     filesystem's own lookup (a stored key is ``realpath``'s, which on Windows is
     the same final-path call the handle's answer comes from), and a directory
     can be case-sensitive, where two names differing only in case are two files.
-    The Unicode form is folded as stored keys fold it (:func:`fold_path_form`).
+    The Unicode form is folded as stored keys fold it (:func:`fold_path_form`):
+    per platform, not per volume, so on macOS a mounted volume that keeps NFC
+    and NFD apart could hold a sibling that compares equal. Stored keys share
+    that limit, and on macOS this comparison is not reached on CPython 3.12+,
+    which has ``O_SEARCH`` and walks (:data:`_WALKS`).
     """
     if path.startswith(_EXTENDED_UNC):
         path = "\\\\" + path[len(_EXTENDED_UNC) :]

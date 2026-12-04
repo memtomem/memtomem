@@ -261,7 +261,7 @@ def test_read_by_handle_refuses_a_descriptor_holding_another_file(
     """Off the walk, the open descriptor's own path must name the key."""
     monkeypatch.setattr(memory_writer, "_WALKS", False, raising=False)
     note = tmp_path / "note.md"
-    note.write_text("x\n", encoding="utf-8")
+    note.write_bytes(b"x\n")
     other = _key(tmp_path) / "other.md"
     monkeypatch.setattr(memory_writer, "_descriptor_path", lambda fd: str(other))
 
@@ -273,7 +273,7 @@ def test_read_by_handle_refuses_a_name_differing_only_in_case(tmp_path: Path, mo
     """A case-sensitive directory can hold both names: case is never folded away."""
     monkeypatch.setattr(memory_writer, "_WALKS", False, raising=False)
     note = tmp_path / "note.md"
-    note.write_text("x\\n", encoding="utf-8")
+    note.write_bytes(b"x\n")
     key = _key(note)
     monkeypatch.setattr(memory_writer, "_descriptor_path", lambda fd: str(key.parent / "NOTE.md"))
 
@@ -287,13 +287,13 @@ def test_read_by_handle_takes_the_extended_length_prefix_off_either_side(
     """A handle reported with the extended-length prefix names the same file as the key."""
     monkeypatch.setattr(memory_writer, "_WALKS", False, raising=False)
     note = tmp_path / "note.md"
-    note.write_text("x\\n", encoding="utf-8")
+    note.write_bytes(b"x\n")
     key = _key(note)
     monkeypatch.setattr(memory_writer, "_descriptor_path", lambda fd: "\\\\?\\" + str(key))
 
     pre, _ = memory_writer.read_bound_pre_image(key)
 
-    assert pre.data == b"x\\n"
+    assert pre.data == b"x\n"
 
 
 @pytest.mark.parametrize(
@@ -318,7 +318,7 @@ def test_read_by_handle_refuses_when_the_descriptor_cannot_be_named(
     """Where the platform cannot say which file it opened, nothing binds the read."""
     monkeypatch.setattr(memory_writer, "_WALKS", False, raising=False)
     note = tmp_path / "note.md"
-    note.write_text("x\n", encoding="utf-8")
+    note.write_bytes(b"x\n")
     monkeypatch.setattr(memory_writer, "_descriptor_path", lambda fd: None)
 
     with pytest.raises(memory_writer.SourcePathChangedError):
@@ -345,7 +345,7 @@ def test_read_by_handle_never_looks_the_path_up_again(tmp_path: Path, monkeypatc
 
 def test_a_key_that_is_not_absolute_is_refused(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.chdir(tmp_path)
-    Path("note.md").write_text("x\n", encoding="utf-8")
+    Path("note.md").write_bytes(b"x\n")
 
     with pytest.raises(memory_writer.SourcePathChangedError):
         memory_writer.read_bound_pre_image(Path("note.md"))
@@ -382,10 +382,25 @@ def test_a_link_on_the_key_is_refused(tmp_path: Path, monkeypatch, walks, where)
         memory_writer.read_bound_pre_image(key)
 
 
-@needs_walk
-def test_a_file_where_a_directory_was_is_refused(tmp_path: Path) -> None:
+@pytest.mark.skipif(
+    os.name == "nt", reason="Windows answers a file on the path as a missing path (ENOENT)"
+)
+@BOTH_READERS
+def test_a_file_where_a_directory_was_is_refused(tmp_path: Path, monkeypatch, walks) -> None:
+    monkeypatch.setattr(memory_writer, "_WALKS", walks, raising=False)
     key = _key(tmp_path) / "d" / "note.md"
     key.parent.write_text("not a directory\n", encoding="utf-8")
+
+    with pytest.raises(memory_writer.SourcePathChangedError):
+        memory_writer.read_bound_pre_image(key)
+
+
+@needs_symlinks
+@BOTH_READERS
+def test_a_link_loop_on_the_path_is_refused(tmp_path: Path, monkeypatch, walks) -> None:
+    monkeypatch.setattr(memory_writer, "_WALKS", walks, raising=False)
+    key = _key(tmp_path) / "d" / "note.md"
+    key.parent.symlink_to(key.parent, target_is_directory=True)
 
     with pytest.raises(memory_writer.SourcePathChangedError):
         memory_writer.read_bound_pre_image(key)
@@ -441,7 +456,7 @@ def test_an_oversized_file_behind_a_link_is_not_described(
 def test_a_link_put_in_after_a_walked_read_is_refused(tmp_path: Path) -> None:
     """The walk's resolution after the read, the path judged under, must still name the key."""
     note = tmp_path / "note.md"
-    note.write_text("x\n", encoding="utf-8")
+    note.write_bytes(b"x\n")
     elsewhere = tmp_path / "elsewhere.md"
     elsewhere.write_text("y\n", encoding="utf-8")
 
