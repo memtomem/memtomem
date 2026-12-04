@@ -1390,7 +1390,9 @@ def transfer_artifact(
                 _discard_claimed_staging(claimed)
                 raise
         else:
-            claimed, holding = _stage_move(src_path, dst_path.parent, name_hint=name)
+            claimed, holding = _stage_move(
+                src_path, dst_path, name_hint=name, label=f"{kind}/{name}"
+            )
             staging = claimed.path
 
             try:

@@ -68,7 +68,9 @@ def test_stage_move_produces_an_internal_artifact_name(tmp_path: Path) -> None:
     src.mkdir()
     (src / "agent.md").write_text("---\nname: reviewer\n---\nbody\n", encoding="utf-8")
 
-    claimed, holding = _stage_move(src, tmp_path / "dest", name_hint="reviewer")
+    claimed, holding = _stage_move(
+        src, tmp_path / "dest" / src.name, name_hint="reviewer", label="agents/reviewer"
+    )
     staging = claimed.path
 
     assert staging.is_dir()
@@ -237,7 +239,7 @@ class TestStagingCollisionNeverClearsTheCollider:
         src = _src_tree(tmp_path)
 
         with pytest.raises(TransferStagingBusyError):
-            _stage_move(src, dst_parent, name_hint="reviewer")
+            _stage_move(src, dst_parent / src.name, name_hint="reviewer", label="agents/reviewer")
 
         assert _collider_state(planted) == before
         # The source is the other half: a stager that consumed src and THEN
@@ -262,7 +264,7 @@ class TestStagingCollisionNeverClearsTheCollider:
         src = _src_tree(tmp_path)
 
         with pytest.raises(TransferStagingBusyError):
-            _stage_move(src, dst_parent, name_hint="reviewer")
+            _stage_move(src, dst_parent / src.name, name_hint="reviewer", label="agents/reviewer")
 
         assert planted.is_symlink()
         assert _collider_state(planted) == before
@@ -286,7 +288,7 @@ class TestStagingCollisionNeverClearsTheCollider:
         src = make_src(tmp_path)
 
         with pytest.raises(TransferStagingBusyError):
-            _stage_move(src, dst_parent, name_hint="reviewer")
+            _stage_move(src, dst_parent / src.name, name_hint="reviewer", label="agents/reviewer")
 
         assert _collider_state(planted) == before
         assert src.exists()
@@ -318,7 +320,7 @@ class TestStagingCollisionNeverClearsTheCollider:
         src = blocker / "reviewer"
 
         with pytest.raises(OSError) as exc:
-            _stage_move(src, dst_parent, name_hint="reviewer")
+            _stage_move(src, dst_parent / src.name, name_hint="reviewer", label="agents/reviewer")
 
         assert not isinstance(exc.value, TransferStagingBusyError)
         assert list(dst_parent.iterdir()) == []
@@ -334,7 +336,9 @@ class TestStagingCollisionNeverClearsTheCollider:
         before = _collider_state(planted)
         src = _src_tree(tmp_path)
 
-        claimed, holding = _stage_move(src, dst_parent, name_hint="reviewer")
+        claimed, holding = _stage_move(
+            src, dst_parent / src.name, name_hint="reviewer", label="agents/reviewer"
+        )
         staging = claimed.path
 
         assert staging == _forced_staging_path(dst_parent, "reviewer", _FORCED_HEX[1])
@@ -413,7 +417,7 @@ class TestStagingCollisionNeverClearsTheCollider:
         src = _src_tree(tmp_path)
 
         with pytest.raises(TransferStagingBusyError) as exc:
-            _stage_move(src, dst_parent, name_hint="reviewer")
+            _stage_move(src, dst_parent / src.name, name_hint="reviewer", label="agents/reviewer")
 
         assert (_collider_state(first), _collider_state(second)) == states
         assert (src / "agent.md").read_text(encoding="utf-8") == "source"
@@ -444,7 +448,7 @@ class TestStagingCollisionNeverClearsTheCollider:
         src = _src_tree(tmp_path)
 
         with pytest.raises(TransferStagingBusyError):
-            _stage_move(src, dst_parent, name_hint="reviewer")
+            _stage_move(src, dst_parent / src.name, name_hint="reviewer", label="agents/reviewer")
 
         assert _collider_state(planted) == before
         assert (src / "agent.md").read_text(encoding="utf-8") == "source"
@@ -477,7 +481,9 @@ class TestStagingCollisionNeverClearsTheCollider:
         before = _collider_state(planted)
         src = _src_tree(tmp_path)
 
-        claimed, holding = _stage_move(src, dst_parent, name_hint="reviewer")
+        claimed, holding = _stage_move(
+            src, dst_parent / src.name, name_hint="reviewer", label="agents/reviewer"
+        )
         staging = claimed.path
 
         assert staging == _forced_staging_path(dst_parent, "reviewer", _FORCED_HEX[1])
@@ -524,7 +530,9 @@ class TestStagingCollisionNeverClearsTheCollider:
         src.parent.mkdir(parents=True)
         src.symlink_to(outside)
 
-        claimed, holding = _stage_move(src, dst_parent, name_hint="reviewer")
+        claimed, holding = _stage_move(
+            src, dst_parent / src.name, name_hint="reviewer", label="agents/reviewer"
+        )
         staging = claimed.path
 
         assert staging.is_symlink()
@@ -652,7 +660,9 @@ class TestStagingCollisionNeverClearsTheCollider:
         # so asking afterwards would compare a real answer with an absence.
         expected_kind = _link_target_is_directory(src)
 
-        claimed, holding = _stage_move(src, dst_parent, name_hint="reviewer")
+        claimed, holding = _stage_move(
+            src, dst_parent / src.name, name_hint="reviewer", label="agents/reviewer"
+        )
         staging = claimed.path
 
         assert staging.is_symlink()
@@ -700,7 +710,7 @@ class TestStagingCollisionNeverClearsTheCollider:
         # False to this question whatever the link was.
         expected_kind = _link_target_is_directory(src)
 
-        _stage_move(src, dst_parent, name_hint="reviewer")
+        _stage_move(src, dst_parent / src.name, name_hint="reviewer", label="agents/reviewer")
 
         assert seen == [expected_kind], seen
 
@@ -732,7 +742,7 @@ class TestStagingCollisionNeverClearsTheCollider:
         monkeypatch.setattr(Path, "is_junction", lambda self: self == src or real_is_junction(self))
 
         with pytest.raises(OSError):
-            _stage_move(src, dst_parent, name_hint="reviewer")
+            _stage_move(src, dst_parent / src.name, name_hint="reviewer", label="agents/reviewer")
 
         # Nothing was staged, and the source is untouched.
         assert list(dst_parent.iterdir()) == []
@@ -773,7 +783,7 @@ class TestStagingCollisionNeverClearsTheCollider:
         assert src.is_junction()
 
         with pytest.raises(OSError):
-            _stage_move(src, dst_parent, name_hint="reviewer")
+            _stage_move(src, dst_parent / src.name, name_hint="reviewer", label="agents/reviewer")
 
         # Nothing was materialized, and the junction itself is untouched.
         assert list(dst_parent.iterdir()) == []
@@ -798,7 +808,7 @@ class TestStagingCollisionNeverClearsTheCollider:
         src.symlink_to(outside)
 
         with pytest.raises(TransferStagingBusyError):
-            _stage_move(src, dst_parent, name_hint="reviewer")
+            _stage_move(src, dst_parent / src.name, name_hint="reviewer", label="agents/reviewer")
 
         assert _collider_state(planted) == before
         assert src.is_symlink()
@@ -3971,7 +3981,7 @@ class TestTheHoldingClaimIsExclusiveAndUnwinds:
         before = _collider_state(planted)
 
         with pytest.raises(TransferStagingBusyError):
-            _stage_move(src, dst_parent, name_hint="reviewer")
+            _stage_move(src, dst_parent / src.name, name_hint="reviewer", label="agents/reviewer")
 
         # Nothing was removed to make room, the source never moved, and the
         # destination store was not touched at all.
@@ -4013,7 +4023,7 @@ class TestTheHoldingClaimIsExclusiveAndUnwinds:
         monkeypatch.setattr(shutil_mod, "copytree" if shape == "dir" else "copy2", boom)
 
         with pytest.raises(OSError) as exc_info:
-            _stage_move(src, dst_parent, name_hint="reviewer")
+            _stage_move(src, dst_parent / src.name, name_hint="reviewer", label="agents/reviewer")
 
         # The original failure surfaces — not a rollback error dressed up as
         # the cause.
@@ -4040,7 +4050,7 @@ class TestTheHoldingClaimIsExclusiveAndUnwinds:
         before = _collider_state(planted)
 
         with pytest.raises(TransferStagingBusyError):
-            _stage_move(src, dst_parent, name_hint="reviewer")
+            _stage_move(src, dst_parent / src.name, name_hint="reviewer", label="agents/reviewer")
 
         assert (src / "agent.md").read_text(encoding="utf-8") == "source"
         assert not list(src.parent.glob(".migrate-*"))
@@ -4061,7 +4071,9 @@ class TestTheHoldingClaimIsExclusiveAndUnwinds:
         src = _src_tree(tmp_path)
         _exdev_always(monkeypatch)
 
-        claimed, holding = _stage_move(src, dst_parent, name_hint="reviewer")
+        claimed, holding = _stage_move(
+            src, dst_parent / src.name, name_hint="reviewer", label="agents/reviewer"
+        )
         staging = claimed.path
 
         # Simulating the crash: the caller never gets to promote or clean up.
@@ -4704,7 +4716,7 @@ def test_a_refused_junction_source_is_never_moved(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "is_junction", lambda self: self == src or real_is_junction(self))
 
     with pytest.raises(OSError) as exc_info:
-        _stage_move(src, dst_parent, name_hint="reviewer")
+        _stage_move(src, dst_parent / src.name, name_hint="reviewer", label="agents/reviewer")
 
     assert exc_info.value.errno == errno.EINVAL
     assert (src / "agent.md").read_text(encoding="utf-8") == "source"
@@ -4968,7 +4980,7 @@ def test_a_failed_copy_keeps_the_partial_when_the_holding_entry_is_gone(
     # Not restored, so the stage reports a partial move whose cause is the
     # fill's own error (#3619), naming the partial copy it kept.
     with pytest.raises(MigratePartialError) as exc_info:
-        _stage_move(src, dst_parent, name_hint="reviewer")
+        _stage_move(src, dst_parent / src.name, name_hint="reviewer", label="agents/reviewer")
 
     cause = exc_info.value.__cause__
     assert isinstance(cause, OSError) and cause.errno == errno.EIO, cause
@@ -5003,8 +5015,9 @@ def test_a_failed_copy_keeps_the_partial_when_the_holding_entry_is_gone(
 
 
 @pytest.mark.parametrize("discard", ["succeeds", "fails"])
+@pytest.mark.parametrize("shape", ["dir", "flat"])
 def test_a_failed_fill_whose_rename_back_fails_is_a_partial_move(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, discard: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shape: str, discard: str
 ) -> None:
     """#3619: the stage's own unwind reports a partial move, naming every entry it made.
 
@@ -5022,7 +5035,8 @@ def test_a_failed_fill_whose_rename_back_fails_is_a_partial_move(
 
     dst_parent = tmp_path / "dest"
     dst_parent.mkdir()
-    src = _src_tree(tmp_path)
+    src = _src_tree(tmp_path) if shape == "dir" else _src_file(tmp_path)
+    dst_path = dst_parent / src.name
     _exdev_always(monkeypatch)
     exdev_rename = migrate_mod.rename_no_replace
 
@@ -5032,19 +5046,25 @@ def test_a_failed_fill_whose_rename_back_fails_is_a_partial_move(
         return exdev_rename(a, b, **kwargs)
 
     def fill_fails(source, target, *args, **kwargs):
-        Path(target).mkdir(parents=True, exist_ok=True)
-        (Path(target) / "agent.md").write_text("partial", encoding="utf-8")
+        if shape == "dir":
+            Path(target).mkdir(parents=True, exist_ok=True)
+            (Path(target) / "agent.md").write_text("partial", encoding="utf-8")
+        else:
+            Path(target).write_text("partial", encoding="utf-8")
         raise OSError(errno.EIO, "injected fill failure")
 
     monkeypatch.setattr(migrate_mod, "rename_no_replace", rename)
-    monkeypatch.setattr(shutil_mod, "copytree", fill_fails)
+    monkeypatch.setattr(shutil_mod, "copytree" if shape == "dir" else "copy2", fill_fails)
     if discard == "fails":
         monkeypatch.setattr(migrate_mod, "_remove_staging_entry", lambda path: None)
 
     with pytest.raises(MigratePartialError) as exc_info:
-        _stage_move(src, dst_parent, name_hint="reviewer")
+        _stage_move(src, dst_path, name_hint="reviewer", label="agents/reviewer")
 
     message = str(exc_info.value)
+    assert exc_info.value.src_path == src
+    assert exc_info.value.dst_path == dst_path
+    assert message.startswith("transfer of agents/reviewer did not complete")
     assert "injected fill failure" in str(exc_info.value.__cause__)
     parked = list(src.parent.glob(".migrate-reviewer-*"))
     assert len(parked) == 1, parked
@@ -5141,7 +5161,7 @@ class TestTheHoldingEntryIsCarriedAsAnObject:
         # entry is not ours, so the artifact is unaccounted for. The refusal
         # itself is the cause, which is what names the guard that fired.
         with pytest.raises(MigratePartialError) as exc_info:
-            _stage_move(src, dst_parent, name_hint="reviewer")
+            _stage_move(src, dst_parent / src.name, name_hint="reviewer", label="agents/reviewer")
 
         cause = exc_info.value.__cause__ or exc_info.value.__context__
         assert isinstance(cause, StagingIdentityLostError), cause
@@ -5187,7 +5207,7 @@ class TestTheHoldingEntryIsCarriedAsAnObject:
         monkeypatch.setattr(shutil_mod, "copytree", fill_then_usurp)
 
         with pytest.raises(Exception):
-            _stage_move(src, dst_parent, name_hint="reviewer")
+            _stage_move(src, dst_parent / src.name, name_hint="reviewer", label="agents/reviewer")
 
         survivors = list(dst_parent.glob(".migrate-reviewer-*"))
         assert len(survivors) == 1, survivors
@@ -5227,7 +5247,7 @@ class TestTheHoldingEntryIsCarriedAsAnObject:
         monkeypatch.setattr(shutil_mod, "copytree", fail_after_usurp)
 
         with pytest.raises(MigratePartialError) as exc_info:
-            _stage_move(src, dst_parent, name_hint="reviewer")
+            _stage_move(src, dst_parent / src.name, name_hint="reviewer", label="agents/reviewer")
 
         assert "Do NOT retry" in exc_info.value.message
         assert not os.path.lexists(src), "the canonical name stays empty"
@@ -5325,7 +5345,7 @@ class TestAMoveAsksForTheSourceIdentityFirst:
         _zero_inodes(monkeypatch)
 
         with pytest.raises(StagingIdentityLostError, match="does not report file identity"):
-            _stage_move(src, dst_parent, name_hint="reviewer")
+            _stage_move(src, dst_parent / src.name, name_hint="reviewer", label="agents/reviewer")
 
         assert renames == [], "the source was renamed before the refusal"
         assert (src / "agent.md").read_text(encoding="utf-8") == "source"
@@ -5352,7 +5372,7 @@ class TestAMoveAsksForTheSourceIdentityFirst:
         monkeypatch.setattr(Path, "lstat", lstat)
 
         with pytest.raises(StagingIdentityLostError, match="could not be read"):
-            _stage_move(src, dst_parent, name_hint="reviewer")
+            _stage_move(src, dst_parent / src.name, name_hint="reviewer", label="agents/reviewer")
 
         assert len(probes) == 1, "the source is probed once, not re-read"
         assert renames == []
@@ -5378,7 +5398,7 @@ class TestAMoveAsksForTheSourceIdentityFirst:
         monkeypatch.setattr(Path, "lstat", lstat)
 
         with pytest.raises(OSError) as exc_info:
-            _stage_move(src, dst_parent, name_hint="reviewer")
+            _stage_move(src, dst_parent / src.name, name_hint="reviewer", label="agents/reviewer")
 
         assert exc_info.value is boom
         assert not isinstance(exc_info.value, StagingIdentityLostError)
@@ -5400,7 +5420,7 @@ class TestAMoveAsksForTheSourceIdentityFirst:
         renames = self._spy_renames(monkeypatch)
 
         with pytest.raises(FileNotFoundError):
-            _stage_move(src, dst_parent, name_hint="reviewer")
+            _stage_move(src, dst_parent / src.name, name_hint="reviewer", label="agents/reviewer")
 
         assert [r[0] for r in renames] == [src], renames
 
@@ -5415,7 +5435,9 @@ class TestAMoveAsksForTheSourceIdentityFirst:
         src.parent.mkdir()
         src.symlink_to(tmp_path / "no-such-target")
 
-        staged = _stage_move(src, dst_parent, name_hint="reviewer")
+        staged = _stage_move(
+            src, dst_parent / src.name, name_hint="reviewer", label="agents/reviewer"
+        )
 
         assert staged.holding is None
         assert staged.staging.path.is_symlink()
@@ -5439,7 +5461,7 @@ class TestAMoveAsksForTheSourceIdentityFirst:
         _zero_inodes(monkeypatch, only=lambda p: p == src)
 
         with pytest.raises(StagingIdentityLostError, match="does not report file identity"):
-            _stage_move(src, dst_parent, name_hint="reviewer")
+            _stage_move(src, dst_parent / src.name, name_hint="reviewer", label="agents/reviewer")
 
         assert renames == [], "the link was renamed before the refusal"
         assert src.is_symlink()
@@ -5470,7 +5492,7 @@ class TestAMoveAsksForTheSourceIdentityFirst:
         monkeypatch.setattr(migrate_mod, "_staging_identity", identity)
 
         with pytest.raises(MigratePartialError) as exc_info:
-            _stage_move(src, dst_parent, name_hint="reviewer")
+            _stage_move(src, dst_parent / src.name, name_hint="reviewer", label="agents/reviewer")
 
         message = str(exc_info.value)
         assert "replaced out of band" not in message
@@ -5794,7 +5816,7 @@ def test_stage_move_unwind_after_an_identity_refusal_is_a_partial_commit(
     monkeypatch.setattr(migrate_mod, "_stage_copy_into", fill_refuses)
 
     with pytest.raises(MigratePartialError) as exc_info:
-        _stage_move(src, dst_parent, "foo")
+        _stage_move(src, dst_parent / src.name, "foo", label="agents/foo")
 
     message = str(exc_info.value)
     assert "Do NOT retry" in message
@@ -5829,7 +5851,7 @@ def test_stage_move_unwind_that_restores_keeps_the_identity_refusal(
     monkeypatch.setattr(migrate_mod, "_stage_copy_into", fill_refuses)
 
     with pytest.raises(StagingIdentityLostError, match="injected"):
-        _stage_move(src, tmp_path / "dst-store", "foo")
+        _stage_move(src, tmp_path / "dst-store" / src.name, "foo", label="agents/foo")
 
     assert (src / "agent.md").read_text(encoding="utf-8") == "original\n"
     assert not [p for p in src.parent.iterdir() if p.name.startswith(".migrate-")]

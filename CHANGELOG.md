@@ -47,6 +47,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   scope, root, tier or config directory changed, and then runs the command, also when the
   report said `ready`. The Claude Code skill no longer pre-approves `pwd -P` and
   `test -e .git` and grants no Bash command; Claude Code's permission settings decide.
+- **The literal-boolean refusal no longer echoes a long parameter value (#3900).** It quotes
+  a value only while its repr fits 64 characters, so `got str 'false'` and `got int 1` read as
+  before; a longer string is described by its length (`got str of 100000 characters`), a list
+  or dict by its item count (`got list of 3 items`, which replaces the quoted list), and a
+  long integer as `int too long to quote`. The text of a `TypeError` raised inside a `mem_do`
+  action passes through unchanged up to 300 characters; a longer one is cut after the first
+  300 and ends in `… (<n> characters)`.
 
 ### Fixed
 
@@ -63,6 +70,26 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   after writing, now flag the session too. An automatic end from the CLI (`--auto-end-stale`, a
   cross-agent `--idempotent` resume) now ends only a row that is still open: a session its owner
   ended after the CLI picked it keeps the owner's summary and is no longer reported as auto-ended.
+
+- **The watcher no longer hides a source its reindex had just shown again (#3228).** After a
+  reindex, the watcher held a source whose journaled delete was still pending, and read that
+  on the read pool; a pool connection with another statement still open answered from before
+  the reindex released the row, and the source was held until the periodic recheck lifted it.
+  The pending row is now read under the writer lock, in the transaction that writes the hold.
+
+- **A cross-filesystem move whose copy into staging fails now names the artifact and its
+  destination in the partial-move error (#3906).** When the source could not be put back
+  either, the message said `transfer of <name>` (`<name>.md` for a flat file) instead of
+  `transfer of <kind>/<name>`, and the error's `dst_path` was the destination store rather
+  than the artifact's destination in it.
+
+- **Five more `uv tool install --python 3.12` commands, in four places, say what they need when
+  uv cannot download Python (#3902).** The automation bundle's README, Getting Started's
+  "Option A: From PyPI" (two commands), the CLI reference's install line and the README's
+  minimal install now say that the command needs a Python 3.12 uv can find or download. The
+  automation README gives the remedy itself, keeping the bundle's exact version; the others
+  point to the section that does.
+
 - **A chunk edit or delete that would take its source past the index size limit is refused
   (#3843).** The re-index after a rewrite skips a file over 10 MB, so an edit that pushed the
   file over it was written and reported done (`Re-indexed: 0 chunks`) while the old chunks
@@ -211,6 +238,22 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   that path that holds no interpreter — a directory without one, a file, a symlink to a missing
   target, or on macOS and Linux a path that runs through a file — is reported as not checked,
   and the scripted run refuses a config that needs one.
+- **Indexing decides whether a file is under a read-only root on the same resolution of its path
+  as the rest of the pass (#3306).** The chunker marks every chunk of a file under
+  `read_only_memory_dirs` read-only, and asked that by resolving the path it was handed again.
+  When `mem_index` indexes a directory, that path is the file as found in the walk, so a symlink
+  to a protected file, replaced by a symlink to a file outside every read-only root for the
+  length of that one step and then put back, had the protected file stored editable:
+  `source_read_only` off and a `source_span_hash` set, under its own key. Indexing a single file
+  under a read-only root did the same when a directory between the root and the file was
+  replaced that way. The chunker now matches the resolution the pass
+  took its key from, as given, and still asks the old question too, so a link inside a
+  read-only root that points out of it, handed over as found in a directory walk, stays
+  read-only. `mm memory doctor` and the budget audit
+  answer through the same code for the path they are given. Not covered: the configured
+  read-only roots are still resolved when they are matched, so replacing such a root itself, and
+  putting it back, inside that step is not seen; and a link inside a read-only root that points
+  out is protected only by the old question, which resolves its directory during the step.
 
 ## [0.7.16] — 2026-12-02
 

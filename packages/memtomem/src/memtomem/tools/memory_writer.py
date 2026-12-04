@@ -1612,9 +1612,16 @@ def _read_by_handle(key: Path) -> PreImage:
     which file it holds, and that path must equal ``key`` in
     :func:`_path_form` before the descriptor is read or its type and size are
     judged. The answer comes from the open file, not from another lookup of the
-    path, so a link taken away after the open does not change it.
+    path, so a link taken away after the open does not change it. An open that
+    fails because a non-directory or a link loop stands on the path is the
+    same refusal as the walk's (:func:`_refuse_changed_path`).
     """
-    with open(key, "rb", opener=_open_read_only) as f:
+    try:
+        f = open(key, "rb", opener=_open_read_only)
+    except OSError as exc:
+        _refuse_changed_path(key, exc)
+        raise
+    with f:
         held = _descriptor_path(f.fileno())
         if held is None:
             raise SourcePathChangedError(
@@ -1638,7 +1645,11 @@ def _path_form(path: str) -> str:
     filesystem's own lookup (a stored key is ``realpath``'s, which on Windows is
     the same final-path call the handle's answer comes from), and a directory
     can be case-sensitive, where two names differing only in case are two files.
-    The Unicode form is folded as stored keys fold it (:func:`fold_path_form`).
+    The Unicode form is folded as stored keys fold it (:func:`fold_path_form`):
+    per platform, not per volume, so on macOS a mounted volume that keeps NFC
+    and NFD apart could hold a sibling that compares equal. Stored keys share
+    that limit, and on macOS this comparison is not reached on CPython 3.12+,
+    which has ``O_SEARCH`` and walks (:data:`_WALKS`).
     """
     if path.startswith(_EXTENDED_UNC):
         path = "\\\\" + path[len(_EXTENDED_UNC) :]
@@ -1735,15 +1746,24 @@ _CHANGED_PATH = "{key}: a link or a non-directory stands on its path; nothing wa
 
 
 def _refuse_changed_path(key: Path, exc: OSError) -> None:
-    """Raise :class:`SourcePathChangedError` for a failed walk step whose errno says the path changed.
+    """Raise :class:`SourcePathChangedError` for a failed open whose errno says the path changed.
 
-    Judged by the errno alone, not by looking at the name afterwards: by then a
-    directory put back would answer as if nothing had happened. ``ELOOP`` (a
-    link, Linux) and ``ENOTDIR`` (a link, macOS; or a non-directory where a
-    directory was) are a path that changed. Anything else, ``ENOENT`` among
-    them, returns, for the caller to raise as it came.
+    For a walk step and for :func:`_read_by_handle`'s open by path. Judged by
+    the errno, not by looking at the name afterwards: by then a directory put
+    back would answer as if nothing had happened. ``ELOOP`` (a link, Linux; a
+    link loop) and ``ENOTDIR`` (a link, macOS; or a non-directory where a
+    directory was) are a path that changed. Windows answers a link loop with
+    ``EINVAL``, which it also gives for other things, so there the key or one of
+    its parents must also be a link or a directory junction (a reparse point
+    ``islink`` does not report): a link taken away before that look leaves the
+    error raised as it came, never read past. Anything else, ``ENOENT`` among
+    them, returns, for the caller to raise.
     """
-    if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+    if exc.errno in (errno.ELOOP, errno.ENOTDIR) or (
+        exc.errno == errno.EINVAL
+        and sys.platform == "win32"
+        and any(os.path.islink(p) or os.path.isjunction(p) for p in (key, *key.parents))
+    ):
         raise SourcePathChangedError(_CHANGED_PATH.format(key=key)) from exc
 
 
