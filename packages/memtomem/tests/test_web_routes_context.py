@@ -1203,6 +1203,20 @@ class TestDiffSkill:
 
 class TestSyncSkills:
     @pytest.mark.anyio
+    async def test_targeted_sync_preserves_unselected_copy(
+        self, client: AsyncClient, tmp_path: Path
+    ):
+        _make_skill(tmp_path, "demo", "# Updated\n")
+        untouched = _make_runtime_skill(tmp_path, ".gemini/skills", "demo", "# Local\n")
+        r = await client.post("/api/context/skills/sync", json={"runtimes": ["codex", "claude"]})
+        assert r.status_code == 200
+        assert {row["runtime"] for row in r.json()["generated"]} == {
+            "codex_skills",
+            "claude_skills",
+        }
+        assert (untouched / SKILL_MANIFEST).read_bytes() == b"# Local\n"
+
+    @pytest.mark.anyio
     async def test_sync(self, client: AsyncClient, tmp_path: Path):
         _make_skill(tmp_path, "fan-out", "# Ready\n")
         r = await client.post("/api/context/skills/sync")
@@ -1226,6 +1240,37 @@ class TestSyncSkills:
         # echoed so the UI can name the directory in the toast.
         assert any(s["reason_code"] == "no_canonical_root" for s in data["skipped"])
         assert data["canonical_root"] == ".memtomem/skills"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("kind", ["skills", "agents", "commands"])
+@pytest.mark.parametrize("runtimes", [[], ["claude", "typo"]])
+async def test_sync_rejects_invalid_runtime_selection(client: AsyncClient, kind, runtimes):
+    r = await client.post(f"/api/context/{kind}/sync", json={"runtimes": runtimes})
+    assert r.status_code == 422
+
+
+@pytest.mark.anyio
+async def test_known_runtime_with_no_generator_is_reported(client: AsyncClient, tmp_path: Path):
+    cmd = tmp_path / ".memtomem" / "commands" / "sample.md"
+    cmd.parent.mkdir(parents=True)
+    cmd.write_text("# Sample\n", encoding="utf-8")
+    r = await client.post("/api/context/commands/sync", json={"runtimes": ["codex"]})
+    assert r.status_code == 200
+    assert r.json()["generated"] == []
+    assert [(row["runtime"], row["reason_code"]) for row in r.json()["skipped"]] == [
+        ("codex_commands", "unknown_runtime")
+    ]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "route", ["settings/sync", "mcp-servers/sync", "sync-all", "sync-all-projects"]
+)
+async def test_untargeted_sync_rejects_runtime_filter(client: AsyncClient, route):
+    r = await client.post(f"/api/context/{route}", json={"runtimes": ["claude"]})
+    assert r.status_code == 422
+    assert "runtimes can only be selected" in r.text
 
 
 # ---------------------------------------------------------------------------
