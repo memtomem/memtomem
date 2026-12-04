@@ -829,7 +829,7 @@ async def test_an_unreadable_source_keeps_the_read_only_text(
         raise PermissionError(13, "Permission denied")
 
     for module in (memory_crud, memory_mutation, chunk_routes):
-        monkeypatch.setattr(module, "read_pre_image", _denied)
+        monkeypatch.setattr(module, "read_bound_pre_image", _denied)
     spies[0].reset_mock()
 
     ok, refusal, raw = await _run(comp, surface, op, a.id)
@@ -951,7 +951,7 @@ async def test_a_row_masked_under_the_lock_is_refused_before_any_read(
         raise AssertionError("the source was read")
 
     monkeypatch.setattr(chunk_routes, "_screened_chunk", _preflight)
-    monkeypatch.setattr(memory_mutation, "read_pre_image", _must_not_read)
+    monkeypatch.setattr(memory_mutation, "read_bound_pre_image", _must_not_read)
 
     ok, refusal, raw = await _run(comp, "web", "edit", a.id)
 

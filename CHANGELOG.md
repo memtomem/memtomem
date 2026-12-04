@@ -90,6 +90,20 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   used to be rewritten and reported as done while the re-index skipped the file, which left the
   old chunks searchable after an edit or an MCP delete.
 
+- **A chunk edit or delete reads only the file its stored path names, and no longer judges or
+  holds another file behind a directory replaced by a symlink (#3806).** The four rewrites
+  checked that the stored path still resolved to itself, then opened it by path. A parent
+  directory replaced by a symlink between the two was followed: the privacy check judged the
+  other file's bytes, and a refusal held that file, or the note itself when the link was gone
+  again by the time the path was resolved. The read now walks the stored path one directory at a
+  time without following a link and refuses with "could not verify that the path still names
+  the indexed source" (409 on the web) before anything is judged, held or written. On Windows,
+  which has no descriptor-relative open (and on a Python without `O_PATH` or `O_SEARCH`), the
+  read opens the path and then asks the open file which path it holds
+  (`GetFinalPathNameByHandleW` on Windows): a file reached through a link is refused even if the
+  link is gone by then. Where the platform cannot say which file it opened, the rewrite is
+  refused.
+
 - **`mm mem init --scope project_local` confirms with Git that the tier directory is ignored
   before it registers it (#3796).** It took the guard comment in `.gitignore` for the pattern
   lines under it, so a file that kept the comment and lost the lines (a hand edit, a merge) counted
