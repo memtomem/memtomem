@@ -1407,13 +1407,15 @@ class TestReplacedStagingIsNeitherRemovedNorPromoted:
     def test_a_vanished_move_staging_is_reported_not_shrugged_off(
         self, two_projects, monkeypatch, caplog
     ):
-        """``ENOENT`` stays ``ENOENT``, but the rollback must not read as clean.
+        """The rollback must not read as clean, and the ``ENOENT`` is not the report.
 
         The same-fs stage consumed the source, so if the staging entry is gone
         by the time the promote runs, the artifact's only copy left this
         process's sight. Nothing can be moved and nothing can be deleted — the
         one thing the rollback owes is saying so, because a silent
         "nothing to do" is indistinguishable from a clean rollback in the log.
+        Since #3619 it says so in the raised error too: a partial move, with the
+        ``ENOENT`` as its cause, rather than the bare ``ENOENT``.
         """
         import logging as _logging
         import shutil as _shutil
@@ -1436,7 +1438,7 @@ class TestReplacedStagingIsNeitherRemovedNorPromoted:
         monkeypatch.setattr(transfer_mod, "scan_artifact_tree", scan_then_vanish)
         caplog.set_level(_logging.ERROR, logger="memtomem.context.transfer")
 
-        with pytest.raises(OSError) as exc_info:
+        with pytest.raises(MigratePartialError) as exc_info:
             transfer_artifact(
                 "agents",
                 "foo",
@@ -1448,8 +1450,10 @@ class TestReplacedStagingIsNeitherRemovedNorPromoted:
                 apply_=True,
             )
 
-        assert exc_info.value.errno == errno.ENOENT
-        assert not isinstance(exc_info.value, FileExistsError)
+        cause = exc_info.value.__cause__
+        assert isinstance(cause, OSError) and cause.errno == errno.ENOENT, cause
+        assert not isinstance(cause, FileExistsError)
+        assert "is no longer there" in str(exc_info.value)
         assert not src_dir.exists()
         # The ladder says so out loud. #2313 restated this arm and its
         # wording; what this cell pins is that the state is REPORTED at all —
@@ -1756,7 +1760,9 @@ def test_rollback_refuses_an_occupied_src_and_keeps_staging(
     did not create while consuming the only copy of the source bytes.
 
     Staging is preserved on every refusal, and the ERROR says the source
-    is occupied rather than advising ``mv`` onto somebody else's entry.
+    is occupied rather than advising ``mv`` onto somebody else's entry. The
+    Gate A block is not the answer either (#3619): the source was not put back,
+    so the move is partial, and the error names staging as this transfer's.
     """
     import logging as _logging
 
@@ -1782,7 +1788,7 @@ def test_rollback_refuses_an_occupied_src_and_keeps_staging(
     caplog.set_level(_logging.ERROR, logger="memtomem.context.migrate")
 
     # Gate A blocks the shared landing, which is what sends us to rollback.
-    with pytest.raises(PrivacyBlockedError):
+    with pytest.raises(MigratePartialError) as exc_info:
         transfer_artifact(
             "agents",
             "foo",
@@ -1802,6 +1808,8 @@ def test_rollback_refuses_an_occupied_src_and_keeps_staging(
     assert len(surviving) == 1, surviving
     assert (surviving[0] / "agent.md").read_text(encoding="utf-8") == _AGENT_BODY_CLEAN
     assert not (dst_root / "foo").exists()
+    assert isinstance(exc_info.value.__cause__, PrivacyBlockedError)
+    assert f"{surviving[0]} is the entry this transfer created" in str(exc_info.value)
 
     messages = [r.getMessage() for r in caplog.records]
     assert any(
@@ -2704,7 +2712,11 @@ class TestRollbackIdentityGaps:
         assert any("could not be verified" in m and str(staged[0]) in m for m in messages)
 
     def test_an_unreadable_source_is_not_renamed_onto(self, two_projects, monkeypatch, caplog):
-        """A source path the ladder cannot read may be occupied; nothing is put there."""
+        """A source path the ladder cannot read may be occupied; nothing is put there.
+
+        And the move is reported partial (#3619): staging still holds the bytes,
+        so the injected failure is the cause, not the answer.
+        """
         import logging as _logging
 
         import memtomem.context.transfer as transfer_mod
@@ -2724,7 +2736,7 @@ class TestRollbackIdentityGaps:
         monkeypatch.setattr(transfer_mod, "_promote_move", promote_fails)
         caplog.set_level(_logging.ERROR)
 
-        with pytest.raises(OSError, match="injected promote failure"):
+        with pytest.raises(MigratePartialError) as exc_info:
             self._move(two_projects)
 
         faults.denied.clear()
@@ -2734,6 +2746,8 @@ class TestRollbackIdentityGaps:
         assert len(staged) == 1, staged
         assert (staged[0] / "agent.md").read_text(encoding="utf-8") == _AGENT_BODY_CLEAN
         assert any("could not be checked" in m and str(src_dir) in m for m in messages)
+        assert "injected promote failure" in str(exc_info.value.__cause__)
+        assert f"{staged[0]} is the entry this transfer created" in str(exc_info.value)
 
     def test_a_recreated_source_with_unverifiable_staging_is_a_partial_commit(
         self, two_projects, monkeypatch
@@ -2844,11 +2858,13 @@ def test_a_removal_that_stops_on_an_unreadable_entry_is_not_reported_done(
     ``os.path.lexists`` calls an unreadable entry absent, so a removal that
     stopped half-way on an entry it could no longer read was reported as a
     completed one — and the move as finished, with the parked copy on disk.
+    Since #3619 the check after the failure is the claim's own, for every
+    errno, and its state travels to the caller with the original error.
     """
     from helpers import LstatFaults
 
     import memtomem.context.transfer as transfer_mod
-    from memtomem.context.migrate import StagingClaim, StagingIdentityLostError
+    from memtomem.context.migrate import ClaimState, StagingClaim
 
     entry = tmp_path / ".migrate-foo-1-aa.tmp"
     entry.mkdir()
@@ -2862,10 +2878,12 @@ def test_a_removal_that_stops_on_an_unreadable_entry_is_not_reported_done(
 
     monkeypatch.setattr(transfer_mod.shutil, "rmtree", rmtree_stops)
 
-    with pytest.raises(StagingIdentityLostError, match="cannot be verified"):
+    with pytest.raises(transfer_mod._RemovalStopped) as exc_info:
         transfer_mod._remove_entry(claim)
 
     faults.denied.clear()
+    assert exc_info.value.state is ClaimState.UNVERIFIABLE
+    assert isinstance(exc_info.value.error, FileNotFoundError)
     assert (entry / "agent.md").read_text(encoding="utf-8") == "parked\n"
 
 
@@ -2894,7 +2912,7 @@ def test_an_empty_staging_set_with_an_occupied_source_is_not_called_unrecoverabl
     monkeypatch.setattr(transfer_mod, "_promote_move", promote_fails_after_a_hand_restore)
     caplog.set_level(_logging.ERROR)
 
-    with pytest.raises(OSError, match="injected promote failure"):
+    with pytest.raises(MigratePartialError) as exc_info:
         transfer_artifact(
             "agents",
             "foo",
@@ -2910,6 +2928,15 @@ def test_an_empty_staging_set_with_an_occupied_source_is_not_called_unrecoverabl
     assert manifest.read_text(encoding="utf-8") == _AGENT_BODY_CLEAN
     assert not any("nothing left to recover" in m for m in messages), messages
     assert any("no transfer staging copy of them was found" in m for m in messages), messages
+    # The logs speak for this transfer only: the artifact is home here.
+    assert not any("pre-move bytes were not put back" in m for m in messages), messages
+    # Partial, because nothing this transfer saw shows the source home (#3619);
+    # but worded so it stays true when, as here, the artifact IS home: the
+    # restore is unconfirmed, not denied.
+    message = str(exc_info.value)
+    assert "could not confirm that the source was restored" in message
+    assert "was not put back" not in message
+    assert "may or may not be the artifact" in message
 
 
 def test_a_source_restored_by_hand_during_the_rename_back_is_not_called_unrecoverable(
@@ -2949,7 +2976,7 @@ def test_a_source_restored_by_hand_during_the_rename_back_is_not_called_unrecove
     monkeypatch.setattr(transfer_mod, "_promote_move", promote_fails)
     caplog.set_level(_logging.ERROR)
 
-    with pytest.raises(OSError, match="injected promote failure"):
+    with pytest.raises(MigratePartialError) as exc_info:
         transfer_artifact(
             "agents",
             "foo",
@@ -2965,3 +2992,357 @@ def test_a_source_restored_by_hand_during_the_rename_back_is_not_called_unrecove
     assert manifest.read_text(encoding="utf-8") == _AGENT_BODY_CLEAN
     assert not any("nothing left to recover" in m for m in messages), messages
     assert any("no transfer staging copy of them was found" in m for m in messages), messages
+    # The logs speak for this transfer only: the artifact is home here.
+    assert not any("pre-move bytes were not put back" in m for m in messages), messages
+    # Partial, because nothing this transfer saw shows the source home (#3619);
+    # but worded so it stays true when, as here, the artifact IS home: the
+    # restore is unconfirmed, not denied.
+    message = str(exc_info.value)
+    assert "could not confirm that the source was restored" in message
+    assert "was not put back" not in message
+    assert "may or may not be the artifact" in message
+
+
+class TestPostFailureObservation:
+    """#3619: a failed step reports what a probe shows after it, not before it.
+
+    #3608 made the rollback judge each entry from one ``lstat`` and act only on
+    an entry shown to be ours. What it left is the same shape one step later:
+    a removal or rename-back that FAILS, and a report worded from what was true
+    before the failure — removal advice for an entry that is no longer ours, a
+    retry-shaped collision while the artifact is parked, a staging copy left
+    unnamed.
+    """
+
+    @staticmethod
+    def _move(two_projects):
+        return transfer_artifact(
+            "agents",
+            "foo",
+            src_project_root=two_projects["a"],
+            from_scope="project_shared",
+            dst_project_root=two_projects["b"],
+            to_scope="project_shared",
+            mode="move",
+            apply_=True,
+        )
+
+    @staticmethod
+    def _holding_rmtree(monkeypatch, src_store: Path, after_first_child) -> None:
+        """Make the EXDEV cleanup's ``rmtree`` delete one child, then fail.
+
+        *after_first_child* runs between the two, on the holding path, so a
+        cell decides what the entry is by the time the removal stops.
+        """
+        real_rmtree = shutil.rmtree
+
+        def rmtree(path, *args, **kwargs):
+            path = Path(path)
+            if path.parent != src_store or not path.name.startswith(".migrate-"):
+                return real_rmtree(path, *args, **kwargs)
+            next(path.iterdir()).unlink()
+            after_first_child(path)
+            raise PermissionError(errno.EACCES, "Permission denied (injected)", str(path))
+
+        monkeypatch.setattr(shutil, "rmtree", rmtree)
+
+    # ── item 1: a removal that stops is worded from what is there after it ──
+
+    def test_a_removal_that_stops_on_an_unreadable_entry_gives_no_removal_advice(
+        self, two_projects, monkeypatch
+    ):
+        from helpers import LstatFaults
+
+        manifest = _write_canonical(
+            two_projects, "agents", "project_shared", "a", "foo", _AGENT_BODY_CLEAN
+        )
+        src_store = manifest.parent.parent
+        TestRollbackIdentityGaps._exdev(monkeypatch)
+        faults = LstatFaults(monkeypatch)
+        self._holding_rmtree(monkeypatch, src_store, faults.denied.add)
+
+        with pytest.raises(MigratePartialError) as exc_info:
+            self._move(two_projects)
+
+        faults.denied.clear()
+        message = str(exc_info.value)
+        parked = list(src_store.glob(".migrate-*"))
+        assert len(parked) == 1, parked
+        assert f"Remove {parked[0]} manually" not in message
+        assert "did not finish" in message
+        assert "could not be verified" in message
+        # The removal advice names the entry it is about, never the destination
+        # named just before it, which holds the artifact.
+        assert f"if {parked[0]} is the parked copy, remove it by hand" in message
+        assert "remove it by hand" not in message.split(str(parked[0]), 1)[0]
+
+    def test_a_removal_that_stops_on_a_replaced_entry_gives_no_removal_advice(
+        self, two_projects, monkeypatch
+    ):
+        manifest = _write_canonical(
+            two_projects, "agents", "project_shared", "a", "foo", _AGENT_BODY_CLEAN
+        )
+        src_store = manifest.parent.parent
+        aside = src_store / "renamed-aside"
+        TestRollbackIdentityGaps._exdev(monkeypatch)
+
+        def replace(path: Path) -> None:
+            path.rename(aside)
+            path.mkdir()
+            (path / "stranger.md").write_text("stranger\n", encoding="utf-8")
+
+        self._holding_rmtree(monkeypatch, src_store, replace)
+
+        with pytest.raises(MigratePartialError) as exc_info:
+            self._move(two_projects)
+
+        message = str(exc_info.value)
+        parked = list(src_store.glob(".migrate-*"))
+        assert len(parked) == 1, parked
+        assert (parked[0] / "stranger.md").read_text(encoding="utf-8") == "stranger\n"
+        assert f"Remove {parked[0]} manually" not in message
+        assert "left untouched" not in message
+        assert "did not finish" in message
+        assert f"do NOT remove {parked[0]}." in message
+
+    def test_a_removal_that_stops_on_our_entry_says_part_of_it_may_be_gone(
+        self, two_projects, monkeypatch
+    ):
+        manifest = _write_canonical(
+            two_projects, "agents", "project_shared", "a", "foo", _AGENT_BODY_CLEAN
+        )
+        src_store = manifest.parent.parent
+        TestRollbackIdentityGaps._exdev(monkeypatch)
+        self._holding_rmtree(monkeypatch, src_store, lambda path: None)
+
+        with pytest.raises(MigratePartialError) as exc_info:
+            self._move(two_projects)
+
+        message = str(exc_info.value)
+        parked = list(src_store.glob(".migrate-*"))
+        assert len(parked) == 1, parked
+        assert f"Remove {parked[0]} manually" in message
+        assert "may have deleted part of it" in message
+
+    def test_a_removal_that_stops_after_the_entry_is_gone_completes_the_move(
+        self, two_projects, monkeypatch
+    ):
+        manifest = _write_canonical(
+            two_projects, "agents", "project_shared", "a", "foo", _AGENT_BODY_CLEAN
+        )
+        src_store = manifest.parent.parent
+        dst_root = _canonical_root(two_projects, "agents", "project_shared", "b")
+        real_rmtree = shutil.rmtree
+        TestRollbackIdentityGaps._exdev(monkeypatch)
+        self._holding_rmtree(monkeypatch, src_store, real_rmtree)
+
+        self._move(two_projects)
+
+        assert not list(src_store.glob(".migrate-*"))
+        assert (dst_root / "foo" / "agent.md").read_text(encoding="utf-8") == _AGENT_BODY_CLEAN
+
+    # ── items 2 and 3: a rollback that did not restore is a partial move ──
+
+    @staticmethod
+    def _rename_back_fails(monkeypatch, src_dir: Path, before=None) -> None:
+        import memtomem.context.migrate as migrate_mod
+
+        real_rename = migrate_mod.rename_no_replace
+
+        def rename(a, b, **kwargs):
+            if Path(b) == src_dir:
+                if before is not None:
+                    before(Path(a))
+                raise OSError(errno.EIO, "injected rename-back failure", str(a))
+            return real_rename(a, b, **kwargs)
+
+        monkeypatch.setattr(migrate_mod, "rename_no_replace", rename)
+
+    @staticmethod
+    def _collision(monkeypatch) -> None:
+        import memtomem.context.transfer as transfer_mod
+
+        def promote_collides(claim, dst):
+            raise FileExistsError(f"destination already exists: {dst}")
+
+        monkeypatch.setattr(transfer_mod, "_promote_move", promote_collides)
+
+    def test_a_collision_with_a_failed_rename_back_is_a_partial_move(
+        self, two_projects, monkeypatch
+    ):
+        manifest = _write_canonical(
+            two_projects, "agents", "project_shared", "a", "foo", _AGENT_BODY_CLEAN
+        )
+        dst_root = _canonical_root(two_projects, "agents", "project_shared", "b")
+        self._collision(monkeypatch)
+        self._rename_back_fails(monkeypatch, manifest.parent)
+
+        with pytest.raises(MigratePartialError) as exc_info:
+            self._move(two_projects)
+
+        message = str(exc_info.value)
+        staged = list(dst_root.glob(".migrate-*"))
+        assert len(staged) == 1, staged
+        assert (staged[0] / "agent.md").read_text(encoding="utf-8") == _AGENT_BODY_CLEAN
+        assert "Do NOT retry" in message
+        assert f"{staged[0]} is the entry this transfer created" in message
+
+    def test_a_rename_back_that_fails_on_an_unreadable_entry_says_so_once(
+        self, two_projects, monkeypatch, caplog
+    ):
+        """The entry is checked ONCE after the failed rename, and both reports use it.
+
+        The denial is one-shot: a second check would read the entry as ours, so
+        an implementation that probes again — for the survivor log, or for the
+        raised text — words one of them differently, or calls the entry a
+        surviving copy, and fails here.
+        """
+        import logging as _logging
+
+        manifest = _write_canonical(
+            two_projects, "agents", "project_shared", "a", "foo", _AGENT_BODY_CLEAN
+        )
+        dst_root = _canonical_root(two_projects, "agents", "project_shared", "b")
+        real_lstat = Path.lstat
+        armed: list[Path] = []
+        checks: list[Path] = []
+
+        def lstat(path, *args, **kwargs):
+            if armed and Path(path) == armed[0]:
+                checks.append(Path(path))
+                if len(checks) == 1:
+                    raise PermissionError(errno.EACCES, "Permission denied (injected)", str(path))
+            return real_lstat(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "lstat", lstat)
+        self._collision(monkeypatch)
+        self._rename_back_fails(monkeypatch, manifest.parent, armed.append)
+        caplog.set_level(_logging.ERROR)
+
+        with pytest.raises(MigratePartialError) as exc_info:
+            self._move(two_projects)
+
+        message = str(exc_info.value)
+        messages = [r.getMessage() for r in caplog.records]
+        staged = list(dst_root.glob(".migrate-*"))
+        assert len(staged) == 1, staged
+        assert armed == [staged[0]], armed
+        # One check after the failure, shared by the log and the error.
+        assert len(checks) == 1, checks
+        assert f"{staged[0]} could not be verified" in message
+        assert any(
+            "rename-back failed" in m and str(staged[0]) in m and "could not be verified" in m
+            for m in messages
+        ), messages
+        assert not any("surviving copy" in m for m in messages), messages
+        assert not any("preserved at" in m for m in messages), messages
+
+    def test_a_lost_staging_entry_with_an_occupied_destination_is_a_partial_move(
+        self, two_projects, monkeypatch
+    ):
+        """Nothing of ours is left, and the collision is still not retry-shaped."""
+        import memtomem.context.transfer as transfer_mod
+
+        manifest = _write_canonical(
+            two_projects, "agents", "project_shared", "a", "foo", _AGENT_BODY_CLEAN
+        )
+
+        def staging_lost_then_collides(claim, dst):
+            shutil.rmtree(claim.path)
+            raise FileExistsError(f"destination already exists: {dst}")
+
+        monkeypatch.setattr(transfer_mod, "_promote_move", staging_lost_then_collides)
+
+        with pytest.raises(MigratePartialError) as exc_info:
+            self._move(two_projects)
+
+        message = str(exc_info.value)
+        assert "Do NOT retry" in message
+        assert "is no longer there" in message
+        assert str(manifest.parent) in message
+
+    # ── item 5: on EXDEV, the destination staging copy is named ──
+
+    @pytest.mark.parametrize("fault", ["zeroed", "replaced"])
+    def test_exdev_rollback_names_the_destination_staging_copy(
+        self, two_projects, monkeypatch, fault
+    ):
+        import memtomem.context.transfer as transfer_mod
+        from helpers import LstatFaults
+
+        manifest = _write_canonical(
+            two_projects, "agents", "project_shared", "a", "foo", _AGENT_BODY_CLEAN
+        )
+        src_store = manifest.parent.parent
+        dst_root = _canonical_root(two_projects, "agents", "project_shared", "b")
+        TestRollbackIdentityGaps._exdev(monkeypatch)
+        faults = LstatFaults(monkeypatch)
+
+        def promote_fails(claim, dst):
+            for holding in src_store.glob(".migrate-*"):
+                if fault == "zeroed":
+                    faults.zeroed.add(holding)
+                else:
+                    holding.rename(src_store / "renamed-aside")
+                    holding.mkdir()
+            raise OSError(errno.EIO, "injected promote failure")
+
+        monkeypatch.setattr(transfer_mod, "_promote_move", promote_fails)
+
+        with pytest.raises(MigratePartialError) as exc_info:
+            self._move(two_projects)
+
+        faults.zeroed.clear()
+        message = str(exc_info.value)
+        staged = list(dst_root.glob(".migrate-*"))
+        assert len(staged) == 1, staged
+        assert (staged[0] / "agent.md").read_text(encoding="utf-8") == _AGENT_BODY_CLEAN
+        assert f"{staged[0]} is the entry this transfer created" in message
+        # The known copy leads, before the holding entry that cannot be used.
+        parked = list(src_store.glob(".migrate-*"))
+        assert len(parked) == 1, parked
+        assert message.index(str(staged[0])) < message.index(str(parked[0]))
+
+    # ── item 4: a failed EXDEV fill names the partial copy it kept ──
+
+    @pytest.mark.parametrize("fault", ["denied", "renamed"])
+    def test_a_failed_exdev_fill_names_the_partial_copy(
+        self, two_projects, monkeypatch, caplog, fault
+    ):
+        import logging as _logging
+
+        from helpers import LstatFaults
+
+        manifest = _write_canonical(
+            two_projects, "agents", "project_shared", "a", "foo", _AGENT_BODY_CLEAN
+        )
+        src_store = manifest.parent.parent
+        dst_root = _canonical_root(two_projects, "agents", "project_shared", "b")
+        TestRollbackIdentityGaps._exdev(monkeypatch)
+        faults = LstatFaults(monkeypatch)
+        real_copytree = shutil.copytree
+
+        def fill_fails(source, target, *args, **kwargs):
+            real_copytree(source, target, *args, **kwargs)
+            if fault == "denied":
+                faults.denied.add(Path(source))
+            else:
+                Path(source).rename(src_store / "renamed-aside")
+            raise OSError(errno.EIO, "injected fill failure")
+
+        monkeypatch.setattr(shutil, "copytree", fill_fails)
+        caplog.set_level(_logging.ERROR)
+
+        with pytest.raises(MigratePartialError) as exc_info:
+            self._move(two_projects)
+
+        faults.denied.clear()
+        message = str(exc_info.value)
+        messages = [r.getMessage() for r in caplog.records]
+        staged = list(dst_root.glob(".migrate-*"))
+        assert len(staged) == 1, staged
+        assert str(staged[0]) in message
+        assert not any("only thing left" in m for m in messages), messages
+        assert not any("gone or is no longer" in m for m in messages), messages
+        if fault == "denied":
+            assert any("could not be verified" in m and str(staged[0]) in m for m in messages)

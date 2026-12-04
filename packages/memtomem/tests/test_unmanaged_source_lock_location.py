@@ -116,11 +116,11 @@ async def _assert_waits(comp, operation: str, source: Path, *, held: Path) -> No
     expected to succeed keep the normal budgets: a slow runner can spend 0.3 s
     before it reaches a lock nobody holds (#3841).
 
-    For ``index`` the refusal must name *held*: a lock reached after the budget
-    is spent is still taken when it is free (#3849), so only the held one can
-    refuse. ``assign`` and ``rename`` check their own budget before each lock
-    and give up without asking it once that is spent, so for them which lock
-    refused is not determined and only the refusal is checked.
+    The refusal must name *held*: a lock reached after the budget is spent is
+    still taken when it is free (#3849), and ``assign`` and ``rename`` ask
+    every lock of their first attempt whatever is left of theirs (#3883), so
+    only the held one can refuse. For them it is the cause of the
+    ``NamespaceMutationBusyError``.
     """
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(_atomic, "_MEMORY_SIDECAR_LOCK_BUDGET_S", 0.3)
@@ -128,16 +128,18 @@ async def _assert_waits(comp, operation: str, source: Path, *, held: Path) -> No
         if operation == "index":
             with pytest.raises(TimeoutError) as refused:
                 await comp.index_engine.index_file(source, ingress_guarded=True, force=True)
-            # The budget in the message is what was left when that lock was
-            # reached, which depends on the runner.
-            assert re.fullmatch(
-                re.escape(f"could not acquire {held} within ")
-                + r"\S+s \(held by another process\)",
-                str(refused.value),
-            ), str(refused.value)
+            timeout = refused.value
         else:
-            with pytest.raises(NamespaceMutationBusyError):
+            with pytest.raises(NamespaceMutationBusyError) as busy:
                 await _run(comp, operation, source)
+            timeout = busy.value.__cause__
+            assert isinstance(timeout, TimeoutError), repr(timeout)
+        # The budget in the message is what was left when that lock was
+        # reached, which depends on the runner.
+        assert re.fullmatch(
+            re.escape(f"could not acquire {held} within ") + r"\S+s \(held by another process\)",
+            str(timeout),
+        ), str(timeout)
 
 
 # --- the source's directory is left alone -----------------------------------
