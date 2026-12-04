@@ -20,7 +20,12 @@ from typing import Any
 from memtomem.chunking.bounded import TokenBudget
 from memtomem.config_signature import build_fresh_config
 from memtomem.indexing.budget_audit import audit
-from memtomem.indexing.engine import IndexEngine
+from memtomem.indexing.engine import (
+    IndexEngine,
+    _read_source_bytes,
+    _SourceNotRegular,
+    _SourceTooLarge,
+)
 from memtomem.indexing.privacy_projection import POLICY_VERSION
 from memtomem.models import Chunk
 
@@ -46,7 +51,17 @@ def digest(value: Any) -> str:
 
 
 def source_hash(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    """SHA-256 of the source's bytes, read as an index pass reads them (#3844).
+
+    ``ValueError`` when what opens is not a regular file, or holds more than the
+    index size limit; a path that does not open or read raises its ``OSError``.
+    Opening it does not wait on a pipe.
+    """
+    try:
+        data = _read_source_bytes(path)
+    except (_SourceNotRegular, _SourceTooLarge) as exc:
+        raise ValueError(f"{path.name}: not a regular file within the index size limit") from exc
+    return hashlib.sha256(data).hexdigest()
 
 
 def state_hash(db: sqlite3.Connection, source: Path) -> str:
