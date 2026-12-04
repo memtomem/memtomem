@@ -412,6 +412,9 @@ def test_setup_project_initializes_the_tier_only_through_mm_mem_init() -> None:
             "the first report, stop: give both values and the command.",
             # A dry run reports state; it does not predict the run, so `ready` never skips it.
             "Run the command from that same working directory, also when the report said `ready`:",
+            # The installed-CLI alternative is bound to the same directory as the dry run too.
+            "A user who already has the CLI installed can run `mm mem init --scope "
+            "project_local` from that same working directory instead.",
             "Do not retry it and do not work around it.",
             "`Already initialized: … Nothing to do.`",
             "Look for a `Project sources` row that, with a leading `~` expanded, is `<tier>`",

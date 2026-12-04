@@ -63,7 +63,7 @@ the command cannot run, the user runs it.
    ```
 
    A user who already has the CLI installed can run `mm mem init --scope project_local` from
-   the repository folder instead.
+   that same working directory instead.
 5. If `uvx` is not available, the call is refused, or the command exits non-zero, stop: give
    the command for the user's terminal, and its output when it ran. Do not retry it and do
    not work around it.
