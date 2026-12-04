@@ -1952,8 +1952,14 @@ def _log_refused_restore(exc: OSError, entry: StagingClaim, src: Path) -> ClaimS
     return held
 
 
-def _stage_move(src: Path, dst_parent: Path, name_hint: str) -> StagedMove:
-    """Move *src* into a staging entry under *dst_parent*.
+def _stage_move(src: Path, dst_path: Path, name_hint: str, *, label: str) -> StagedMove:
+    """Move *src* into a staging entry beside *dst_path*.
+
+    *dst_path* is the artifact's destination, which this function does not
+    create: staging lands in its parent, the destination store. *label* is the
+    ``kind/name`` the caller's own errors use. Both go into the partial-move
+    error the unwind below raises, so a failed fill reports the same
+    destination and artifact as the caller's rollback ladder does (#3906).
 
     Returns :class:`StagedMove`. The source is consumed by an ATOMIC RENAME on
     both paths, which is the property the caller's cleanup rests on: on the
@@ -2008,6 +2014,7 @@ def _stage_move(src: Path, dst_parent: Path, name_hint: str) -> StagedMove:
     commit. :func:`_refuse_an_unverifiable_source` refuses before either rename.
     """
     _refuse_an_unverifiable_source(src)
+    dst_parent = dst_path.parent
     dst_parent.mkdir(parents=True, exist_ok=True)
     try:
         staging = _claim_transfer_staging(
@@ -2067,9 +2074,9 @@ def _stage_move(src: Path, dst_parent: Path, name_hint: str) -> StagedMove:
                 RollbackObservation(ROLE_PARTIAL_COPY, claim.path, claim.check()) for claim in made
             ]
             raise not_restored_error(
-                src.name,
+                label,
                 src,
-                dst_parent,
+                dst_path,
                 observations,
                 identity_refusal=isinstance(exc, StagingIdentityLostError),
             ) from exc

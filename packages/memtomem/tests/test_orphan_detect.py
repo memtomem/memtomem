@@ -10,6 +10,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from helpers import session_span
+
 from memtomem.storage.orphan_detect import (
     OrphanGroup,
     OrphanScanResult,
@@ -165,6 +167,8 @@ class TestInteractiveToolSkipsBrake:
             return app
 
         monkeypatch.setattr(dedup_decay, "_get_app_initialized", _fake_app)
+        # A ``MagicMock`` app has no session state for the span to register in.
+        monkeypatch.setattr(dedup_decay, "untracked_write", session_span())
 
         preview = await dedup_decay.mem_cleanup_orphans(dry_run=False, ctx=None)
         assert "confirm_purge=True" in preview
@@ -222,9 +226,7 @@ class TestInteractiveToolSkipsBrake:
             return app
 
         monkeypatch.setattr(dedup_decay, "_get_app_initialized", fake_app)
-        monkeypatch.setattr(
-            dedup_decay, "capture_session_for_untracked_write", AsyncMock(return_value=None)
-        )
+        monkeypatch.setattr(dedup_decay, "untracked_write", session_span())
         out = await dedup_decay.mem_cleanup_orphans(dry_run=False, confirm_purge=True, ctx=None)
         assert "Recovered or unavailable: 1" in out
         app.storage.delete_by_source.assert_not_awaited()
@@ -310,9 +312,7 @@ class TestCleanupOrphansUnder:
         scan = OrphanScanResult(9, 3, list(self.orphans))
         monkeypatch.setattr(dedup_decay, "scan_orphans", AsyncMock(return_value=scan))
         monkeypatch.setattr(dedup_decay, "source_state", lambda _path: "missing")
-        monkeypatch.setattr(
-            dedup_decay, "capture_session_for_untracked_write", AsyncMock(return_value=None)
-        )
+        monkeypatch.setattr(dedup_decay, "untracked_write", session_span())
         monkeypatch.setattr(dedup_decay, "flag_untracked_write", AsyncMock())
         app = SimpleNamespace(
             storage=MagicMock(delete_by_source=AsyncMock(return_value=2)),

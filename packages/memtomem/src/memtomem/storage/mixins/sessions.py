@@ -75,7 +75,14 @@ class SessionMixin:
             )
             self._commit_if_standalone(db)
 
-    async def end_session(self, session_id: str, summary: str | None, metadata: dict) -> None:
+    async def end_session(
+        self,
+        session_id: str,
+        summary: str | None,
+        metadata: dict,
+        *,
+        bypasses_drain: bool = False,
+    ) -> bool:
         """Close a session, **merging** ``metadata`` into the stored document.
 
         The merge is shallow: top-level keys in ``metadata`` replace their
@@ -106,6 +113,25 @@ class SessionMixin:
         enclosing transaction supplies the atomicity and this method must
         neither begin nor commit: committing here would prematurely flush
         the caller's earlier work and put it beyond rollback.
+
+        ``bypasses_drain`` is for a caller that ends a session without
+        draining the writes of the process that owns it — the CLI's automatic
+        ends (``--auto-end-stale``, a cross-agent ``--idempotent`` resume),
+        which close sessions another process may own. A write the owner
+        has committed may still be missing its provenance event, so a row
+        carrying the ``PROVENANCE_KIND`` marker is ended with
+        ``provenance_incomplete`` set. The marker is read from the stored row
+        inside this transaction and the flag lands in the same ``UPDATE`` as
+        ``ended_at``, so no reader sees the row ended and unflagged (#3895). An
+        unmarked row is ended exactly as without the flag.
+
+        Such a caller also ends only a row that is still open, judged in the
+        same transaction: it chose the row by an earlier read, and the owner
+        may have drained and ended it since. Re-ending that row would replace
+        the owner's summary and mark a complete session incomplete.
+
+        Returns whether a row was ended — ``False`` for a missing row, and for
+        an already-ended one when ``bypasses_drain`` is set.
         """
         db = self._get_db()
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -113,7 +139,13 @@ class SessionMixin:
         if owns_transaction:
             db.execute("BEGIN IMMEDIATE")
         try:
-            row = db.execute("SELECT metadata FROM sessions WHERE id = ?", (session_id,)).fetchone()
+            row = db.execute(
+                "SELECT metadata, ended_at FROM sessions WHERE id = ?", (session_id,)
+            ).fetchone()
+            if bypasses_drain and (row is None or row[1] is not None):
+                if owns_transaction:
+                    db.execute("COMMIT")
+                return False
             stored = decode_session_metadata(row[0] if row else None)
             # ``summary`` and ``summary_provenance`` are a pair: this write
             # replaces the summary column wholesale, so a marker left over
@@ -126,7 +158,9 @@ class SessionMixin:
             # summary. See ``finalize_session_summary``.
             stored.pop("summary_provenance", None)
             merged = {**stored, **metadata}
-            db.execute(
+            if bypasses_drain and stored.get("provenance") == PROVENANCE_KIND:
+                merged["provenance_incomplete"] = True
+            cursor = db.execute(
                 "UPDATE sessions SET ended_at = ?, summary = ?, metadata = ? WHERE id = ?",
                 (now, summary, json.dumps(merged), session_id),
             )
@@ -139,6 +173,7 @@ class SessionMixin:
             if owns_transaction:
                 db.rollback()
             raise
+        return cursor.rowcount > 0
 
     async def finalize_session_summary(self, session_id: str, summary: str, patch: dict) -> bool:
         """Commit an auto-generated ``summary`` and its ``patch`` in one write.

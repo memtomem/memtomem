@@ -1,0 +1,61 @@
+{
+  "schema": 1,
+  "episode": 5,
+  "source_sha256": "7c3b12db18d52d011780295898215dc900bac8ab89dc97a8a62888c30869aa3f",
+  "title": "같은 필체",
+  "logline": "서연이 편지의 필체가 어머니의 가계부와 같다는 것을 알아챈다.",
+  "summary": "서연은 다락에서 어머니 이정희의 상자를 열어 가계부를 꺼내고, 편지의 필체가 어머니의 것과 같다는 것을 확인한다. 이 사실은 도윤에게도 말하지 않기로 한다. 선착장 매표소의 새 직원 오미란은 매일 새벽 첫 배 전에 우산 쓴 여자가 등대 길로 올라간다고 말해 준다.",
+  "story_time": "비 그친 오후부터 저녁",
+  "pov": "seoyeon",
+  "cast": [
+    "seoyeon",
+    "miran",
+    "doyun"
+  ],
+  "new_cast": [
+    {
+      "id": "miran",
+      "name": "오미란",
+      "aliases": [
+        "미란"
+      ]
+    }
+  ],
+  "facts": [
+    {
+      "text": "편지의 필체가 어머니 이정희의 가계부 글씨와 같다. 받침을 길게 끄는 버릇까지 같다.",
+      "knowers": [
+        "seoyeon"
+      ],
+      "mode": "belief"
+    },
+    {
+      "text": "매일 새벽 첫 배 전에 우산 쓴 여자가 등대 길로 올라간다.",
+      "knowers": [
+        "miran",
+        "seoyeon"
+      ],
+      "mode": "claim"
+    }
+  ],
+  "character_updates": {
+    "seoyeon": {
+      "location": "선착장",
+      "learned": [
+        "편지의 필체가 어머니의 것과 같다"
+      ]
+    },
+    "miran": {
+      "status": "alive",
+      "location": "선착장 매표소"
+    }
+  },
+  "threads": [
+    {
+      "id": "t-letter",
+      "op": "advance",
+      "note": "필체가 어머니 이정희와 같다"
+    }
+  ],
+  "ending": "저녁, 선착장. 서연은 도윤에게 열쇠와 편지 이야기를 하지 않고 첫 배 시간만 묻는다."
+}

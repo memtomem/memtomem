@@ -1751,6 +1751,7 @@ class TestRuntimeProfile:
         assert profile.cwd_install_type == "pypi"
         assert profile.cwd_install_dir is None
         assert profile.workspace_venv_path is None
+        assert profile.workspace_env_unusable is False
 
     def test_project_install_via_optional_dependencies(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -2505,6 +2506,7 @@ class TestWorkspaceMemberProjectVenv:
 
         profile = init_cmd._runtime_profile()
         assert profile.workspace_env_error == f"{root / '.venv'} is not a directory"
+        assert profile.workspace_env_unusable is True
         assert init_cmd._workspace_needs_sync({"_profile": profile}) is False
 
         result = CliRunner().invoke(
@@ -2514,7 +2516,7 @@ class TestWorkspaceMemberProjectVenv:
         assert result.exit_code != 0
         assert (
             "Error: Cannot check the extras `mm init --non-interactive` needs (onnx): "
-            f"could not ask uv which environment `uv run --directory {member}` uses: "
+            f"the environment `uv run --directory {member}` uses is not usable: "
             f"{root / '.venv'} is not a directory."
         ) in unstyle(result.output).splitlines()
         assert not (tmp_path / "mem").exists()
@@ -2593,6 +2595,7 @@ class TestWorkspaceMemberProjectVenv:
         reason = f"{env} is a symlink to a missing target"
         profile = init_cmd._runtime_profile()
         assert profile.workspace_env_error == reason
+        assert profile.workspace_env_unusable is True
         assert init_cmd._workspace_needs_sync({"_profile": profile}) is False
 
         result = CliRunner().invoke(
@@ -2602,7 +2605,7 @@ class TestWorkspaceMemberProjectVenv:
         assert result.exit_code != 0
         assert (
             "Error: Cannot check the extras `mm init --non-interactive` needs (onnx): "
-            f"could not ask uv which environment `uv run --directory {member}` uses: {reason}."
+            f"the environment `uv run --directory {member}` uses is not usable: {reason}."
         ) in unstyle(result.output).splitlines()
         assert not (tmp_path / "mem").exists()
         assert not (tmp_path / ".memtomem" / "config.json").exists()
@@ -2634,6 +2637,12 @@ class TestWorkspaceMemberProjectVenv:
         profile = init_cmd._runtime_profile()
         assert profile.workspace_env_error == f"{env} changed while it was being checked"
         assert profile.workspace_venv_path is None
+        assert profile.workspace_env_unusable is True
+        assert init_cmd._check_extras({"_profile": profile, "provider": "onnx"}) == (
+            [],
+            f"the environment `uv run --directory {member}` uses is not usable: "
+            f"{env} changed while it was being checked",
+        )
 
     @pytest.mark.skipif(
         sys.platform == "win32",
@@ -2663,6 +2672,7 @@ class TestWorkspaceMemberProjectVenv:
         reason = f"{env} cannot be read ({os.strerror(errno.ENOTDIR)})"
         profile = init_cmd._runtime_profile()
         assert profile.workspace_env_error == reason
+        assert profile.workspace_env_unusable is True
         assert init_cmd._workspace_needs_sync({"_profile": profile}) is False
 
         result = CliRunner().invoke(
@@ -2672,7 +2682,7 @@ class TestWorkspaceMemberProjectVenv:
         assert result.exit_code != 0
         assert (
             "Error: Cannot check the extras `mm init --non-interactive` needs (onnx): "
-            f"could not ask uv which environment `uv run --directory {member}` uses: {reason}."
+            f"the environment `uv run --directory {member}` uses is not usable: {reason}."
         ) in unstyle(result.output).splitlines()
         assert not (tmp_path / "mem").exists()
         assert not (tmp_path / ".memtomem" / "config.json").exists()
@@ -2695,6 +2705,7 @@ class TestWorkspaceMemberProjectVenv:
         profile = init_cmd._runtime_profile()
         assert profile.workspace_venv_path is None
         assert profile.workspace_env_error == "uv is not on PATH"
+        assert profile.workspace_env_unusable is False
         assert profile.runtime_matches_workspace is False
         state = {"_profile": profile, "provider": "onnx"}
         assert init_cmd._workspace_needs_sync(state) is False
@@ -2848,7 +2859,13 @@ class TestWorkspaceMemberProjectVenv:
         profile = init_cmd._runtime_profile()
         assert profile.workspace_venv_path is None
         assert profile.workspace_env_error == f"{root / '.venv'} cannot be read (Permission denied)"
+        assert profile.workspace_env_unusable is True
         assert init_cmd._workspace_needs_sync({"_profile": profile}) is False
+        assert init_cmd._check_extras({"_profile": profile, "provider": "onnx"}) == (
+            [],
+            f"the environment `uv run --directory {member}` uses is not usable: "
+            f"{root / '.venv'} cannot be read (Permission denied)",
+        )
 
     def test_interpreter_that_cannot_be_checked_is_probed_not_called_absent(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio.events
+import contextlib
 import inspect
 import os
 import sys
@@ -909,3 +910,30 @@ def _e5_tokenizer_file(tmp_path_factory) -> str:
         except (HfHubHTTPError, LocalEntryNotFoundError, OSError, httpx.TransportError) as exc:
             pytest.skip(f"pinned E5 tokenizer unavailable: {type(exc).__name__}: {exc}")
     return str(path)
+
+
+@pytest.fixture
+def accept_any_recorded_process(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Let a test stop a made-up pid: the process-generation gate accepts any pid (#3490).
+
+    Stop paths signal a pid only while the OS reports the start token its pid file
+    recorded. Tests that exercise the stop machinery with invented pids and payloads
+    without a token opt in with ``pytestmark = pytest.mark.usefixtures(...)``; the gate
+    itself is tested against real processes in ``test_signal_generation_gate.py`` and
+    ``test_process_birth.py``, which never use this.
+    """
+    from memtomem import _process_birth
+
+    class _Accepted:
+        def __init__(self, pid: int) -> None:
+            self.pid = pid
+
+        def still_recorded(self) -> bool:
+            return True
+
+    @contextlib.contextmanager
+    def accept(pid, _birth):
+        yield _Accepted(pid) if pid is not None else None
+
+    monkeypatch.setattr(_process_birth, "is_recorded_process", lambda pid, _birth: pid is not None)
+    monkeypatch.setattr(_process_birth, "pinned_process", accept)

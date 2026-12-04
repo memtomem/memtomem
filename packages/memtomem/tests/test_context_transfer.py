@@ -1925,6 +1925,69 @@ def test_exdev_fallback_cross_project_move(two_projects, monkeypatch):
     assert not src_manifest.parent.exists()
 
 
+@pytest.mark.parametrize("fail_at", ["fill", "promote"])
+@pytest.mark.parametrize("shape", ["dir", "flat"])
+def test_exdev_unrestored_move_names_the_artifact_destination(
+    two_projects, monkeypatch, shape, fail_at
+):
+    """#3906: a failed fill and a failed promote report the same partial move.
+
+    Both leave the source parked with the rename-back refused. A failed fill is
+    reported by ``_stage_move``'s own unwind, a failed promote by the transfer
+    rollback ladder; each report must name the artifact as ``kind/name`` and
+    carry the artifact's destination, not the destination store.
+    """
+    from memtomem.context import migrate as migrate_mod
+    from memtomem.context import transfer as transfer_mod
+
+    leaf = "foo" if shape == "dir" else "foo.md"
+    if shape == "dir":
+        src = _write_canonical(
+            two_projects, "agents", "project_shared", "a", "foo", _AGENT_BODY_CLEAN
+        ).parent
+    else:
+        src_store = _canonical_root(two_projects, "agents", "project_shared", "a")
+        src_store.mkdir(parents=True)
+        src = src_store / leaf
+        src.write_text(_AGENT_BODY_CLEAN, encoding="utf-8")
+    dst = _canonical_root(two_projects, "agents", "project_shared", "b") / leaf
+    injected = OSError(errno.EIO, f"injected {fail_at} failure")
+    real_rename = migrate_mod.rename_no_replace
+
+    def rename(a, b, **kwargs):
+        if Path(a).parent != Path(b).parent:
+            raise OSError(errno.EXDEV, "Invalid cross-device link", str(a))
+        if Path(b) == src:
+            raise OSError(errno.EIO, "injected rename-back failure", str(a))
+        return real_rename(a, b, **kwargs)
+
+    def fail(*args, **kwargs):
+        raise injected
+
+    monkeypatch.setattr(migrate_mod, "rename_no_replace", rename)
+    if fail_at == "fill":
+        monkeypatch.setattr(migrate_mod, "_stage_copy_into", fail)
+    else:
+        monkeypatch.setattr(transfer_mod, "_promote_move", fail)
+
+    with pytest.raises(MigratePartialError) as exc_info:
+        transfer_artifact(
+            "agents",
+            "foo",
+            src_project_root=two_projects["a"],
+            from_scope="project_shared",
+            dst_project_root=two_projects["b"],
+            to_scope="project_shared",
+            mode="move",
+            apply_=True,
+        )
+
+    assert exc_info.value.__cause__ is injected
+    assert exc_info.value.src_path == src
+    assert exc_info.value.dst_path == dst
+    assert exc_info.value.message.startswith("transfer of agents/foo did not complete")
+
+
 def test_exdev_src_cleanup_failure_cross_root_partial_error(two_projects, monkeypatch):
     """Cross-root partial move raises with root-qualified remediation wording."""
     from memtomem.context import migrate as migrate_mod

@@ -5,6 +5,22 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Added
+
+- **A serial-novel continuity kit example (`examples/serial-novel/`).**
+  `novel.py`, a single standard-library file, keeps a long serial coherent
+  when an agent drafts the next episode on a schedule, for example from a
+  Hermes Agent cron job. Approved episodes in `canon/` are the source of
+  truth; the only memory a model writes is one validated JSON record per
+  approved episode, and character cards and the plot-thread ledger are
+  rebuilt from those records. A memtomem store private to each novel indexes
+  approved text and records so older details can be recalled; without
+  memtomem the kit ranks records from the files alone. Each `next` run emits
+  exactly one task (error, record extraction or draft) or a no-op line that
+  lets Hermes skip the model call. Several novels run as separate folders and
+  jobs. The example includes a synthetic eight-episode sample, ten retrieval
+  cases and tests, which are skipped on Windows because the kit uses `fcntl`.
+
 ### Changed
 
 - **`mem_do` help for the `context` category points at `context_compose` (#3839).** The name
@@ -31,6 +47,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   scope, root, tier or config directory changed, and then runs the command, also when the
   report said `ready`. The Claude Code skill no longer pre-approves `pwd -P` and
   `test -e .git` and grants no Bash command; Claude Code's permission settings decide.
+- **The literal-boolean refusal no longer echoes a long parameter value (#3900).** It quotes
+  a value only while its repr fits 64 characters, so `got str 'false'` and `got int 1` read as
+  before; a longer string is described by its length (`got str of 100000 characters`), a list
+  or dict by its item count (`got list of 3 items`, which replaces the quoted list), and a
+  long integer as `int too long to quote`. The text of a `TypeError` raised inside a `mem_do`
+  action passes through unchanged up to 300 characters; a longer one is cut after the first
+  300 and ends in `… (<n> characters)`.
 
 ### Fixed
 
@@ -44,6 +67,79 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   chunks, held out of search; one that grew past the limit gets the `file too large` error. A
   later check that opens a non-regular file or one past the limit makes the pass retryable,
   and the migration refuses either.
+
+- **Three paths no longer end a session looking complete while one of its writes is unrecorded
+  (#3895).** A session started by `mem_session_start` is marked as recording its writes, and its
+  summary badge reads it as complete unless `provenance_incomplete` is set. These paths could end
+  it unflagged with a write missing: `mm session start --auto-end-stale` (or a cross-agent
+  `--idempotent` resume) closed it from another process without waiting for its writes; an end
+  during an operation that changes the session's chunks without recording them (an import, a
+  dedup, decay, orphan or `mem_delete`/`mem_ns_delete` delete, a merging `mem_ns_assign`, an edit,
+  a Hermes mirror render) got the operation's flag only afterwards; and a `mem_index` cancelled
+  between files recorded nothing for the files it had already indexed. Each now sets the flag no
+  later than the end itself. A flag write that failed, and an untracked operation that failed
+  after writing, now flag the session too. An automatic end from the CLI (`--auto-end-stale`, a
+  cross-agent `--idempotent` resume) now ends only a row that is still open: a session its owner
+  ended after the CLI picked it keeps the owner's summary and is no longer reported as auto-ended.
+
+- **The watcher no longer hides a source its reindex had just shown again (#3228).** After a
+  reindex, the watcher held a source whose journaled delete was still pending, and read that
+  on the read pool; a pool connection with another statement still open answered from before
+  the reindex released the row, and the source was held until the periodic recheck lifted it.
+  The pending row is now read under the writer lock, in the transaction that writes the hold.
+
+- **A cross-filesystem move whose copy into staging fails now names the artifact and its
+  destination in the partial-move error (#3906).** When the source could not be put back
+  either, the message said `transfer of <name>` (`<name>.md` for a flat file) instead of
+  `transfer of <kind>/<name>`, and the error's `dst_path` was the destination store rather
+  than the artifact's destination in it.
+
+- **Five more `uv tool install --python 3.12` commands, in four places, say what they need when
+  uv cannot download Python (#3902).** The automation bundle's README, Getting Started's
+  "Option A: From PyPI" (two commands), the CLI reference's install line and the README's
+  minimal install now say that the command needs a Python 3.12 uv can find or download. The
+  automation README gives the remedy itself, keeping the bundle's exact version; the others
+  point to the section that does.
+
+- **A chunk edit or delete that would take its source past the index size limit is refused
+  (#3843).** The re-index after a rewrite skips a file over 10 MB, so an edit that pushed the
+  file over it was written and reported done (`Re-indexed: 0 chunks`) while the old chunks
+  stayed searchable. The rewrite now reads the source at most one byte past the limit and
+  checks the result's size before writing; either refusal (`source_too_large`) writes nothing.
+  The file may have grown since the pre-image was read, so a refusal does not restore that
+  pre-image over another writer's bytes; the web edit and delete answer 409. An append to a file
+  already past the limit is unchanged.
+- **A Notion or Obsidian import keeps going when indexing one file raises (#3185).** Only a
+  redaction refusal or a policy restamp used to be caught: any other exception — a write race
+  the engine asks to retry, a sidecar wait that ran out — ended the call early with only that
+  error, leaving the files indexed before it untagged, the session unflagged and the files after
+  it unindexed. The file is now listed under `Written, indexing not confirmed` with the message the
+  tool would have shown, the import finishes, and a retryable failure says to re-index that file
+  with `mem_index` (importing again would rewrite it from the source).
+- **`mm init` no longer says it could not ask uv when the environment path is what is wrong
+  (#3905).** In a source checkout or a project, when uv named the workspace root but the
+  environment path was not a directory, was a symlink to a missing target, could not be read, or
+  changed while it was being checked, the extras were reported as not checked behind "could not
+  ask uv which environment …". The message now says the environment `uv run --directory <dir>`
+  uses is not usable, followed by the same reason. When uv itself could not be asked, the message
+  is unchanged. In both cases the extras stay not checked, and `mm init --non-interactive` still
+  refuses a config that needs a required one.
+- **`mm web stop`, `mm daemon stop` and `mm upgrade` check, right before each signal, that the
+  OS still reports the pid as the process that recorded it (#3490).** A held pid-file lock
+  does not say the pid in the file is the holder's: a new holder that has locked but not yet
+  rewritten the file leaves its predecessor's pid, and a probe briefly locking a stale file
+  looks like a holder. Each writer (the server, a shared daemon, `mm web`) now records a
+  per-OS process start token as the pid file's fourth line and in `web.json`; before every
+  signal, and again before escalating to `SIGKILL` or `taskkill /F`, the stop compares it with
+  what the OS reports for that pid, and sends nothing when they differ or cannot be read. On
+  Windows the process handle opened for that check is held until the stop ends, so the pid
+  cannot be reused meanwhile; on Linux and macOS a pid reused between the check and the signal
+  remains a narrow window. A process started by an earlier memtomem has no token and is
+  refused: stop it through your operating system's tools, or restart it once. The check holds
+  only when the stopping command is this version or later; an older `mm upgrade` reads the
+  first three lines as before. Linux, macOS and Windows have a reader; elsewhere nothing is
+  signalled.
+
 - **Two more `--python 3.12` install commands say what they need when uv cannot download
   Python (#3505).** The PyPI page's Quick Start (`uv tool install --python 3.12
   'memtomem[all]'`) and the Claude Code guide's automation install (`uv tool install --python
@@ -168,6 +264,22 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   that path that holds no interpreter — a directory without one, a file, a symlink to a missing
   target, or on macOS and Linux a path that runs through a file — is reported as not checked,
   and the scripted run refuses a config that needs one.
+- **Indexing decides whether a file is under a read-only root on the same resolution of its path
+  as the rest of the pass (#3306).** The chunker marks every chunk of a file under
+  `read_only_memory_dirs` read-only, and asked that by resolving the path it was handed again.
+  When `mem_index` indexes a directory, that path is the file as found in the walk, so a symlink
+  to a protected file, replaced by a symlink to a file outside every read-only root for the
+  length of that one step and then put back, had the protected file stored editable:
+  `source_read_only` off and a `source_span_hash` set, under its own key. Indexing a single file
+  under a read-only root did the same when a directory between the root and the file was
+  replaced that way. The chunker now matches the resolution the pass
+  took its key from, as given, and still asks the old question too, so a link inside a
+  read-only root that points out of it, handed over as found in a directory walk, stays
+  read-only. `mm memory doctor` and the budget audit
+  answer through the same code for the path they are given. Not covered: the configured
+  read-only roots are still resolved when they are matched, so replacing such a root itself, and
+  putting it back, inside that step is not seen; and a link inside a read-only root that points
+  out is protected only by the old question, which resolves its directory during the step.
 
 ## [0.7.16] — 2026-12-02
 

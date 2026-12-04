@@ -803,13 +803,18 @@ def _claim_store_pid_file(
         )
     else:
         _sigterm_cleanup_targets.append(pid_file)
+        from memtomem._process_birth import process_birth
+
+        # Read before the truncate, so the file stays empty no longer than the write.
+        birth = process_birth(os.getpid()) or ""
         _lock_fp.seek(0)
         _lock_fp.truncate()
         # Keep the pid on the first line for old readers. The blank second
         # line is the optional Web-UI port slot understood by
         # ``cli._liveness._parse_pid_payload``; the third line records this
-        # process generation's UTC start time.
-        _lock_fp.write(f"{os.getpid()}\n\n{process_started}\n")
+        # process generation's UTC start time, and the fourth the OS start
+        # token a stop path checks before it signals this pid (#3490).
+        _lock_fp.write(f"{os.getpid()}\n\n{process_started}\n{birth}\n")
         _lock_fp.flush()
 
         # Composite cleanup — single atexit registration, platform-aware order

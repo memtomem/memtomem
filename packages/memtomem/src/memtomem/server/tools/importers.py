@@ -2,24 +2,27 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from memtomem.constants import writable_namespace_arg
-from memtomem.errors import ConfigError, EmbeddingPolicyChangedError
+from memtomem.errors import ConfigError, EmbeddingPolicyChangedError, RetryableError
 from memtomem.memory_scope import require_user_base
 from memtomem.server import mcp
 from memtomem.server.client_paths import resolve_client_path
 from memtomem.server.context import AppContext, CtxType, _get_app_initialized
-from memtomem.server.error_handler import tool_handler
+from memtomem.server.error_handler import public_error_text, tool_handler
 from memtomem.server.helpers import _check_embedding_mismatch
 from memtomem.server.tool_registry import register
 from memtomem.server.tools._provenance import (
-    capture_session_for_untracked_write,
     flag_untracked_write,
+    untracked_write,
 )
 from memtomem.storage.base import WRITER_WAIT_S
 from memtomem.storage.sqlite_helpers import leaf_names_own_key, norm_path, own_leaf_key
+
+logger = logging.getLogger(__name__)
 
 
 def _mismatch_refusal(app: object, label: str) -> str | None:
@@ -47,6 +50,11 @@ class _NotIndexed:
     # say nothing reliable about visibility (a repeated read-error hold reports
     # no change while its rows stay hidden), so the result makes no claim.
     hidden: bool = False
+    # The engine classed the failure as one a retry can clear.
+    retryable: bool = False
+    # The engine raised instead of returning, so whether this file's rows
+    # committed before the exception is not known.
+    uncertain: bool = False
 
 
 @dataclass
@@ -97,6 +105,14 @@ async def _index_imported(
     engine raise ``EmbeddingPolicyChangedError`` for the file being written and
     refuse every later one, so the loop records it and goes on; the files
     indexed before it are still tagged and flagged below.
+
+    Any other exception from the engine (a write race it asks to retry, a
+    sidecar wait that ran out, a fault) is recorded the same way, so the files
+    after it are still indexed and this function's finalization still runs.
+    The engine raised rather than returned, so the file's rows may or may not
+    have committed: the entry is marked ``uncertain`` and counted as a change
+    for the session's provenance. Its reason is the text ``tool_handler`` would
+    have shown, so a private diagnostic stays in the log.
     """
     from memtomem.indexing.engine import PrivacyRejection
 
@@ -122,7 +138,21 @@ async def _index_imported(
             mutated = mutated or bool(exc.held)
             continue
         except EmbeddingPolicyChangedError as exc:
-            outcome.not_indexed.append(_NotIndexed(_display_name(f, output_dir), str(exc)))
+            outcome.not_indexed.append(
+                _NotIndexed(_display_name(f, output_dir), public_error_text(exc))
+            )
+            continue
+        except Exception as exc:
+            logger.warning("Indexing imported file %s failed", f, exc_info=True)
+            mutated = True
+            outcome.not_indexed.append(
+                _NotIndexed(
+                    _display_name(f, output_dir),
+                    public_error_text(exc),
+                    retryable=isinstance(exc, RetryableError | TimeoutError),
+                    uncertain=True,
+                )
+            )
             continue
         mutated = mutated or stats.mutated
         if stats.relinked_files:
@@ -139,7 +169,12 @@ async def _index_imported(
                 else "not indexed (unreadable, missing, or no longer a regular file)"
             )
             outcome.not_indexed.append(
-                _NotIndexed(_display_name(f, output_dir), reason, hidden=stats.scope_held)
+                _NotIndexed(
+                    _display_name(f, output_dir),
+                    reason,
+                    hidden=stats.scope_held,
+                    retryable=bool(stats.retryable_errors),
+                )
             )
             continue
         indexed_files.append(f)
@@ -189,6 +224,21 @@ async def _add_tags(app: AppContext, source: Path, added: set[str]) -> None:
         await app.storage.update_chunk_metadata(chunks)
 
 
+def _entry_lines(items: list[_NotIndexed], shown: set[int]) -> list[str]:
+    """The lines of the entries in *items* that are *shown* (by ``id``), then the rest's count."""
+    lines = []
+    for item in sorted(items, key=lambda item: not item.retryable):
+        if id(item) not in shown:
+            continue
+        retry = " (retryable)" if item.retryable else ""
+        note = " — previous chunks hidden from search" if item.hidden else ""
+        lines.append(f"  - {item.name}: {item.reason}{retry}{note}")
+    omitted = sum(id(item) not in shown for item in items)
+    if omitted:
+        lines.append(f"  - … and {omitted} more")
+    return lines
+
+
 def _render_import(
     label: str,
     outcome: _ImportIndexOutcome,
@@ -203,11 +253,26 @@ def _render_import(
     namespace: str,
     output_dir: Path,
 ) -> str:
-    missed = outcome.not_indexed
-    if missed:
+    missed = [item for item in outcome.not_indexed if not item.uncertain]
+    unconfirmed = [item for item in outcome.not_indexed if item.uncertain]
+    # One cap over both lists, retryable entries first, so a file the caller
+    # can act on is never the one left out.
+    by_retry = sorted(outcome.not_indexed, key=lambda item: not item.retryable)
+    shown = {id(item) for item in by_retry[:_NOT_INDEXED_SHOWN]}
+    if missed and unconfirmed:
+        header = (
+            f"{label} import incomplete: {len(missed)} of {imported} written file(s) "
+            f"were not indexed; indexing of {len(unconfirmed)} could not be confirmed."
+        )
+    elif missed:
         header = (
             f"{label} import incomplete: {len(missed)} of {imported} written file(s) "
             f"were not indexed."
+        )
+    elif unconfirmed:
+        header = (
+            f"{label} import incomplete: indexing of {len(unconfirmed)} of {imported} "
+            f"written file(s) could not be confirmed."
         )
     else:
         header = f"{label} import complete:"
@@ -218,14 +283,27 @@ def _render_import(
     ]
     if missed:
         lines.append(f"- Written but not indexed: {len(missed)}")
-        for item in missed[:_NOT_INDEXED_SHOWN]:
-            note = " — previous chunks hidden from search" if item.hidden else ""
-            lines.append(f"  - {item.name}: {item.reason}{note}")
-        if len(missed) > _NOT_INDEXED_SHOWN:
-            lines.append(f"  - … and {len(missed) - _NOT_INDEXED_SHOWN} more")
+        lines += _entry_lines(missed, shown)
         lines.append(
             "  Chunks from an earlier import of these files were not replaced; "
             "depending on the reason they may still be searchable."
+        )
+    if unconfirmed:
+        lines.append(f"- Written, indexing not confirmed: {len(unconfirmed)}")
+        lines += _entry_lines(unconfirmed, shown)
+        lines.append(
+            "  The index may or may not hold the new chunks of these files; "
+            "re-indexing a file settles it."
+        )
+    retryable = sum(item.retryable for item in outcome.not_indexed)
+    if retryable:
+        # Not "import again": that rewrites the file from the source and would
+        # erase the change that made the engine ask for a retry.
+        lines.append(
+            f"- Retryable: {retryable} — re-index each file marked (retryable) with "
+            f'mem_index(path="{output_dir}/<file>", namespace="{namespace}"). Importing '
+            f"again would rewrite it from the {source_noun}, and mem_index does not "
+            "re-apply this import's tags."
         )
     if outcome.summary_failed:
         lines.append(f"- Indexed, AI summary not refreshed: {outcome.summary_failed}")
@@ -282,75 +360,75 @@ async def mem_import_notion(
     # summarizing them would describe someone else's notes as this
     # session's output. But it does change the session's chunk set, so
     # the session must stop claiming its provenance is the whole story.
-    # Captured before the import's awaits so a session that ends midway
-    # still gets the flag.
-    provenance_session_id = await capture_session_for_untracked_write(app)
-    export_path = resolve_client_path(app, path)
+    # Spanned from before the import's awaits, so a session that ends midway
+    # still gets the flag (#3895).
+    async with untracked_write(app) as provenance_session_id:
+        export_path = resolve_client_path(app, path)
 
-    if not export_path.exists():
-        return f"Error: Path not found: {export_path}"
+        if not export_path.exists():
+            return f"Error: Path not found: {export_path}"
 
-    try:
-        memory_dir = require_user_base(
-            app.config.indexing.memory_dirs, app.config.indexing.project_memory_dirs
+        try:
+            memory_dir = require_user_base(
+                app.config.indexing.memory_dirs, app.config.indexing.project_memory_dirs
+            )
+        except ConfigError as exc:
+            return f"Error: {exc}"
+        output_dir = memory_dir / "_imported" / "notion"
+
+        from memtomem.config import classify_scope
+
+        scope, _ = classify_scope(output_dir, app.config.indexing.project_memory_dirs)
+        blocked_paths: list[str] = []
+        excluded_paths: list[str] = []
+        symlink_paths: list[str] = []
+        read_only_paths: list[str] = []
+        source_symlink_paths: list[str] = []
+        written_text: dict[Path, str] = {}
+        imported = await import_notion(
+            export_path,
+            output_dir,
+            force_unsafe=force_unsafe,
+            scope=scope,
+            blocked_paths=blocked_paths,
+            index_guard=app.index_engine,
+            excluded_paths=excluded_paths,
+            symlink_paths=symlink_paths,
+            read_only_paths=read_only_paths,
+            source_symlink_paths=source_symlink_paths,
+            written_text=written_text,
         )
-    except ConfigError as exc:
-        return f"Error: {exc}"
-    output_dir = memory_dir / "_imported" / "notion"
 
-    from memtomem.config import classify_scope
+        # Refusals first: an import that also hit the redaction guard must still say
+        # that some targets were refused for a different reason (#2488).
+        if not imported and (
+            excluded_paths or symlink_paths or read_only_paths or source_symlink_paths
+        ):
+            return (
+                f"Notion import wrote nothing: {len(excluded_paths)} target(s) excluded from "
+                f"indexing, {len(symlink_paths)} target(s) are symbolic links, "
+                f"{len(read_only_paths)} target(s) under a read-only index root, "
+                f"{len(source_symlink_paths)} source file(s) are symbolic links or outside "
+                f"the export, "
+                f"{len(blocked_paths)} file(s) blocked by the redaction guard."
+            )
+        if not imported and blocked_paths:
+            return f"Notion import blocked by redaction guard: {len(blocked_paths)} file(s)."
+        if not imported:
+            return "No markdown files found in the Notion export."
 
-    scope, _ = classify_scope(output_dir, app.config.indexing.project_memory_dirs)
-    blocked_paths: list[str] = []
-    excluded_paths: list[str] = []
-    symlink_paths: list[str] = []
-    read_only_paths: list[str] = []
-    source_symlink_paths: list[str] = []
-    written_text: dict[Path, str] = {}
-    imported = await import_notion(
-        export_path,
-        output_dir,
-        force_unsafe=force_unsafe,
-        scope=scope,
-        blocked_paths=blocked_paths,
-        index_guard=app.index_engine,
-        excluded_paths=excluded_paths,
-        symlink_paths=symlink_paths,
-        read_only_paths=read_only_paths,
-        source_symlink_paths=source_symlink_paths,
-        written_text=written_text,
-    )
-
-    # Refusals first: an import that also hit the redaction guard must still say
-    # that some targets were refused for a different reason (#2488).
-    if not imported and (
-        excluded_paths or symlink_paths or read_only_paths or source_symlink_paths
-    ):
-        return (
-            f"Notion import wrote nothing: {len(excluded_paths)} target(s) excluded from "
-            f"indexing, {len(symlink_paths)} target(s) are symbolic links, "
-            f"{len(read_only_paths)} target(s) under a read-only index root, "
-            f"{len(source_symlink_paths)} source file(s) are symbolic links or outside "
-            f"the export, "
-            f"{len(blocked_paths)} file(s) blocked by the redaction guard."
+        effective_ns = namespace or "notion"
+        outcome = await _index_imported(
+            app,
+            imported,
+            output_dir=output_dir,
+            namespace=effective_ns,
+            source_tag="notion",
+            tags=tags,
+            force_unsafe=force_unsafe,
+            written_text=written_text,
+            provenance_session_id=provenance_session_id,
         )
-    if not imported and blocked_paths:
-        return f"Notion import blocked by redaction guard: {len(blocked_paths)} file(s)."
-    if not imported:
-        return "No markdown files found in the Notion export."
-
-    effective_ns = namespace or "notion"
-    outcome = await _index_imported(
-        app,
-        imported,
-        output_dir=output_dir,
-        namespace=effective_ns,
-        source_tag="notion",
-        tags=tags,
-        force_unsafe=force_unsafe,
-        written_text=written_text,
-        provenance_session_id=provenance_session_id,
-    )
     return _render_import(
         "Notion",
         outcome,
@@ -403,75 +481,75 @@ async def mem_import_obsidian(
     # summarizing them would describe someone else's notes as this
     # session's output. But it does change the session's chunk set, so
     # the session must stop claiming its provenance is the whole story.
-    # Captured before the import's awaits so a session that ends midway
-    # still gets the flag.
-    provenance_session_id = await capture_session_for_untracked_write(app)
-    vault = resolve_client_path(app, vault_path)
+    # Spanned from before the import's awaits, so a session that ends midway
+    # still gets the flag (#3895).
+    async with untracked_write(app) as provenance_session_id:
+        vault = resolve_client_path(app, vault_path)
 
-    if not vault.exists() or not vault.is_dir():
-        return f"Error: Obsidian vault not found: {vault}"
+        if not vault.exists() or not vault.is_dir():
+            return f"Error: Obsidian vault not found: {vault}"
 
-    try:
-        memory_dir = require_user_base(
-            app.config.indexing.memory_dirs, app.config.indexing.project_memory_dirs
+        try:
+            memory_dir = require_user_base(
+                app.config.indexing.memory_dirs, app.config.indexing.project_memory_dirs
+            )
+        except ConfigError as exc:
+            return f"Error: {exc}"
+        output_dir = memory_dir / "_imported" / "obsidian"
+
+        from memtomem.config import classify_scope
+
+        scope, _ = classify_scope(output_dir, app.config.indexing.project_memory_dirs)
+        blocked_paths: list[str] = []
+        excluded_paths: list[str] = []
+        symlink_paths: list[str] = []
+        read_only_paths: list[str] = []
+        source_symlink_paths: list[str] = []
+        written_text: dict[Path, str] = {}
+        imported = await import_obsidian(
+            vault,
+            output_dir,
+            force_unsafe=force_unsafe,
+            scope=scope,
+            blocked_paths=blocked_paths,
+            index_guard=app.index_engine,
+            excluded_paths=excluded_paths,
+            symlink_paths=symlink_paths,
+            read_only_paths=read_only_paths,
+            source_symlink_paths=source_symlink_paths,
+            written_text=written_text,
         )
-    except ConfigError as exc:
-        return f"Error: {exc}"
-    output_dir = memory_dir / "_imported" / "obsidian"
 
-    from memtomem.config import classify_scope
+        # Refusals first: an import that also hit the redaction guard must still say
+        # that some targets were refused for a different reason (#2488).
+        if not imported and (
+            excluded_paths or symlink_paths or read_only_paths or source_symlink_paths
+        ):
+            return (
+                f"Obsidian import wrote nothing: {len(excluded_paths)} target(s) excluded from "
+                f"indexing, {len(symlink_paths)} target(s) are symbolic links, "
+                f"{len(read_only_paths)} target(s) under a read-only index root, "
+                f"{len(source_symlink_paths)} source file(s) are symbolic links or outside "
+                f"the vault, "
+                f"{len(blocked_paths)} file(s) blocked by the redaction guard."
+            )
+        if not imported and blocked_paths:
+            return f"Obsidian import blocked by redaction guard: {len(blocked_paths)} file(s)."
+        if not imported:
+            return "No markdown files found in the Obsidian vault."
 
-    scope, _ = classify_scope(output_dir, app.config.indexing.project_memory_dirs)
-    blocked_paths: list[str] = []
-    excluded_paths: list[str] = []
-    symlink_paths: list[str] = []
-    read_only_paths: list[str] = []
-    source_symlink_paths: list[str] = []
-    written_text: dict[Path, str] = {}
-    imported = await import_obsidian(
-        vault,
-        output_dir,
-        force_unsafe=force_unsafe,
-        scope=scope,
-        blocked_paths=blocked_paths,
-        index_guard=app.index_engine,
-        excluded_paths=excluded_paths,
-        symlink_paths=symlink_paths,
-        read_only_paths=read_only_paths,
-        source_symlink_paths=source_symlink_paths,
-        written_text=written_text,
-    )
-
-    # Refusals first: an import that also hit the redaction guard must still say
-    # that some targets were refused for a different reason (#2488).
-    if not imported and (
-        excluded_paths or symlink_paths or read_only_paths or source_symlink_paths
-    ):
-        return (
-            f"Obsidian import wrote nothing: {len(excluded_paths)} target(s) excluded from "
-            f"indexing, {len(symlink_paths)} target(s) are symbolic links, "
-            f"{len(read_only_paths)} target(s) under a read-only index root, "
-            f"{len(source_symlink_paths)} source file(s) are symbolic links or outside "
-            f"the vault, "
-            f"{len(blocked_paths)} file(s) blocked by the redaction guard."
+        effective_ns = namespace or "obsidian"
+        outcome = await _index_imported(
+            app,
+            imported,
+            output_dir=output_dir,
+            namespace=effective_ns,
+            source_tag="obsidian",
+            tags=tags,
+            force_unsafe=force_unsafe,
+            written_text=written_text,
+            provenance_session_id=provenance_session_id,
         )
-    if not imported and blocked_paths:
-        return f"Obsidian import blocked by redaction guard: {len(blocked_paths)} file(s)."
-    if not imported:
-        return "No markdown files found in the Obsidian vault."
-
-    effective_ns = namespace or "obsidian"
-    outcome = await _index_imported(
-        app,
-        imported,
-        output_dir=output_dir,
-        namespace=effective_ns,
-        source_tag="obsidian",
-        tags=tags,
-        force_unsafe=force_unsafe,
-        written_text=written_text,
-        provenance_session_id=provenance_session_id,
-    )
     return _render_import(
         "Obsidian",
         outcome,
