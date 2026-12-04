@@ -2841,6 +2841,9 @@ def test_core_version_is_single_sourced_across_automation_assets() -> None:
         assert tomllib.load(handle)["project"]["version"] == version
     guide = (_ROOT / "docs/guides/integrations/claude-code.md").read_text(encoding="utf-8")
     assert f"memtomem[onnx]=={version}" in guide
+    # The other-Python remedy keeps the pin; the closing backtick rejects a longer version.
+    hooks = guide.split("\n## Hooks Automation Setup\n", 1)[1].split("\n## ", 1)[0]
+    assert f"`uv tool install --python 3.13 memtomem=={version}`" in hooks
     dispatcher = _DISPATCHER.read_text(encoding="utf-8")
     match = re.search(r'^CORE_VERSION = "([^"]+)"$', dispatcher, re.MULTILINE)
     assert match and match.group(1) == version

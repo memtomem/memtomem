@@ -2411,6 +2411,11 @@ class TestPython312CommandsSayWhatTheyNeed:
             "## Install",
             (_PY312_NEEDS, "/docs/guides/plugin-quickstart.md#2-shared-setup-"),
         ),
+        (
+            "packages/memtomem/README.md",
+            "## Quick Start",
+            (_PY312_NEEDS, _PY312_OFFLINE, _PY312_INSTALL, *_PY313_REMEDY),
+        ),
         # The "No install" registration sits in the collapsed install options under § 5.
         (
             "README.md",
@@ -2445,6 +2450,13 @@ class TestPython312CommandsSayWhatTheyNeed:
         (
             "docs/guides/integrations/claude-code.md",
             "#### Add via command (`local` / `user`)",
+            (_PY312_NEEDS, _PY312_INSTALL, *_PY313_REMEDY),
+        ),
+        # The remedy's exact version pin is checked against the contract in
+        # test_plugin_assets.py, beside the guide's other pins.
+        (
+            "docs/guides/integrations/claude-code.md",
+            "## Hooks Automation Setup",
             (_PY312_NEEDS, _PY312_INSTALL, *_PY313_REMEDY),
         ),
         (

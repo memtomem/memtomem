@@ -188,7 +188,7 @@ async def test_a_pipe_at_the_mirror_file_leaves_the_operation_accepted(mirror, m
     """The refusal speaks of the file only: the operation is already stored (#3805)."""
     await mirror(op="add", content="First.", ts=1)
     file = _file(mirror)
-    reads, rescues, read = _read_after(_put_fifo)
+    reads, rescues, read = _read_after(_put_fifo, memory_writer.read_pre_image)
     monkeypatch.setattr(memory_writer, "read_pre_image", read)
 
     reply = json.loads(await mirror(op="add", content="Second.", ts=2))

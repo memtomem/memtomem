@@ -341,6 +341,16 @@ That command installs no extras. If your store uses a local ONNX model (the
 or `'memtomem[all]==0.7.16'` instead; a base-only `mm` reports the missing
 ONNX dependencies rather than indexing.
 
+The command needs a Python 3.12 that uv can find or download. Where uv may not
+download Python on its own (`python-downloads = "never"` or `"manual"`), or is
+offline, and no Python 3.12 is installed, it stops with
+`No interpreter found for Python 3.12`. Then install a Python 3.12 first
+(`uv python install 3.12` downloads one under `"manual"`, not under
+`"never"`), or install with the Python you have, such as
+`uv tool install --python 3.13 memtomem==0.7.16` with your version in place
+of `3.13`. Keep the exact version the command above pins either way: the
+dispatcher checks the `mm` version at session start.
+
 Already have memtomem installed as a uv tool? Run `mm upgrade --version 0.7.16`
 instead of reinstalling; the
 [CLI reference](../reference/data-config-cli.md#cli-reference) covers what it

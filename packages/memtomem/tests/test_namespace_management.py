@@ -44,6 +44,21 @@ def _candidate(source: Path, namespace: str = "old") -> NamespaceChunkCandidate:
     )
 
 
+class _FakeClock:
+    """Replaces the coordinator's own ``time`` binding, not ``time.monotonic``.
+
+    ``_atomic`` and the event loop read the shared ``time`` module; patching
+    the function there would move their clocks too.
+    """
+
+    def __init__(self, monkeypatch) -> None:
+        self.now = 1000.0
+        monkeypatch.setattr(namespace_management, "time", self)
+
+    def monotonic(self) -> float:
+        return self.now
+
+
 class TestNamespaceCoordinator:
     async def test_retargets_new_sources_then_acquires_the_sorted_lock_set(
         self, tmp_path: Path, monkeypatch
@@ -126,6 +141,111 @@ class TestNamespaceCoordinator:
 
         storage.rename_namespace.assert_not_awaited()
         assert storage.list_namespace_chunk_candidates.await_count == 4
+
+    async def test_a_free_sidecar_reached_after_the_budget_is_taken(
+        self, tmp_path: Path, monkeypatch
+    ):
+        """The budget runs out holding the first lock; the free second one is still asked."""
+        clock = _FakeClock(monkeypatch)
+        candidates = [_candidate(tmp_path / "a.md"), _candidate(tmp_path / "b.md")]
+        storage = AsyncMock()
+        storage.list_namespace_chunk_candidates = AsyncMock(side_effect=[candidates, candidates])
+        expected = NamespaceRenameResult(2, False, False)
+        storage.rename_namespace = AsyncMock(return_value=expected)
+        timeouts: list[float] = []
+
+        @asynccontextmanager
+        async def fake_lock(_lock_path: Path, *, timeout: float):
+            timeouts.append(timeout)
+            clock.now += namespace_management._NAMESPACE_MUTATION_BUDGET_S + 1
+            yield
+
+        monkeypatch.setattr(namespace_management, "async_file_lock", fake_lock)
+
+        result = await namespace_management.rename_namespace(
+            storage, "old", "new", is_managed_source=_managed
+        )
+
+        assert result is expected
+        assert timeouts == [namespace_management._NAMESPACE_MUTATION_BUDGET_S, 0.0]
+
+    async def test_a_budget_spent_before_the_first_attempt_still_asks_every_lock(
+        self, tmp_path: Path, monkeypatch
+    ):
+        """An unmanaged source: the detached lock and the existing sidecar each get 0.0."""
+        clock = _FakeClock(monkeypatch)
+        candidate = _candidate(tmp_path / "a.md")
+
+        async def slow_load(**_kwargs):
+            clock.now += namespace_management._NAMESPACE_MUTATION_BUDGET_S + 1
+            return [candidate]
+
+        storage = AsyncMock()
+        storage.list_namespace_chunk_candidates = AsyncMock(side_effect=slow_load)
+        expected = NamespaceRenameResult(1, False, False)
+        storage.rename_namespace = AsyncMock(return_value=expected)
+        detached_timeouts: list[float] = []
+        existing_timeouts: list[float] = []
+
+        def recording(into: list[float]):
+            @asynccontextmanager
+            async def fake_lock(_path: Path, *, timeout: float):
+                into.append(timeout)
+                yield
+
+            return fake_lock
+
+        monkeypatch.setattr(
+            namespace_management, "async_detached_source_lock", recording(detached_timeouts)
+        )
+        monkeypatch.setattr(
+            namespace_management, "async_existing_memory_file_lock", recording(existing_timeouts)
+        )
+
+        result = await namespace_management.rename_namespace(
+            storage, "old", "new", is_managed_source=lambda _p: False
+        )
+
+        assert result is expected
+        assert detached_timeouts == [0.0]
+        assert existing_timeouts == [0.0]
+
+    async def test_a_retarget_is_not_started_once_the_budget_is_spent(
+        self, tmp_path: Path, monkeypatch
+    ):
+        """Not the attempt cap: a new source seen after the deadline ends the mutation."""
+        clock = _FakeClock(monkeypatch)
+        candidate_a = _candidate(tmp_path / "a.md")
+        candidate_b = _candidate(tmp_path / "b.md")
+        loads = 0
+
+        async def load(**_kwargs):
+            nonlocal loads
+            loads += 1
+            if loads == 2:
+                clock.now += namespace_management._NAMESPACE_MUTATION_BUDGET_S + 1
+            return [candidate_a] if loads == 1 else [candidate_a, candidate_b]
+
+        storage = AsyncMock()
+        storage.list_namespace_chunk_candidates = AsyncMock(side_effect=load)
+        storage.rename_namespace = AsyncMock(return_value=NamespaceRenameResult(2, False, False))
+        entered: list[Path] = []
+
+        @asynccontextmanager
+        async def fake_lock(lock_path: Path, *, timeout: float):
+            entered.append(lock_path)
+            yield
+
+        monkeypatch.setattr(namespace_management, "async_file_lock", fake_lock)
+
+        with pytest.raises(NamespaceMutationBusyError):
+            await namespace_management.rename_namespace(
+                storage, "old", "new", is_managed_source=_managed
+            )
+
+        assert loads == 2
+        assert entered == [_lock_path_for(candidate_a.source_file.resolve())]
+        storage.rename_namespace.assert_not_awaited()
 
     async def test_missing_source_parent_is_not_recreated_for_a_sidecar(
         self, tmp_path: Path, monkeypatch
