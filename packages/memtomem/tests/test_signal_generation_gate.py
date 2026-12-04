@@ -664,3 +664,52 @@ def test_web_stop_when_not_running_reads_no_sidecar(
 
     assert result.exit_code == 0, result.output
     assert result.output == "not running\n"
+
+
+# ── a holder that exits on its own before the gate is already stopped ───
+
+
+def _exited_holder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _liveness.ServerState:
+    """A holder seen live by the inventory that has since exited: its lock is released and
+    its pid is gone, so the gate cannot verify it, and nothing is left to stop."""
+    from memtomem._process_birth import process_birth
+
+    runtime = _isolate_runtime(monkeypatch, tmp_path)
+    child = subprocess.Popen([sys.executable, "-c", "pass"])
+    birth_while_running = process_birth(child.pid) or "exited-holder:1"
+    child.wait(timeout=30)
+    path = runtime / "server-0123456789abcdef.pid"
+    path.write_text(_payload_for(child.pid, birth_while_running), encoding="utf-8")
+    return _runtime_state(child.pid, birth_while_running, path)
+
+
+def test_upgrade_stop_treats_a_holder_that_exited_on_its_own_as_stopped(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    gone = _exited_holder(tmp_path, monkeypatch)
+    sent, _runs = _record_signals(monkeypatch)
+
+    killed, removed, problems, _servers, _web = upgrade_cmd._stop_process_snapshot(
+        [gone], _NOT_RUNNING, grace=0
+    )
+
+    assert sent == [] and killed == []
+    assert problems == []
+    assert removed == [gone.pid_file]
+
+
+@posix_only
+def test_daemon_stop_treats_a_daemon_that_exited_on_its_own_as_stopped(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    gone = _exited_holder(tmp_path, monkeypatch)
+    monkeypatch.setattr(daemon_cmd, "_store_pid_states", lambda _pid: [])
+    sent, _runs = _record_signals(monkeypatch)
+
+    error = daemon_cmd._stop_one(
+        _liveness.DaemonState(name="team", state=gone, socket_path=tmp_path / "team.sock"),
+        grace=0,
+    )
+
+    assert sent == []
+    assert error is None

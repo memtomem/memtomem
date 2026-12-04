@@ -166,7 +166,11 @@ def _stop_one(daemon: DaemonState, grace: float) -> str | None:
     if problem is not None:
         return problem
     _killed, error = _terminate_pid(
-        pid, state.birth, grace, recorded_in=f"daemon {daemon.name!r}'s {_group_files(group)}"
+        pid,
+        state.birth,
+        grace,
+        recorded_in=f"daemon {daemon.name!r}'s {_group_files(group)}",
+        holders=group,
     )
     if error is not None:
         return error

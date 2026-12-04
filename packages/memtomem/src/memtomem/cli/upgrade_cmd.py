@@ -454,7 +454,12 @@ def _reprobe_process_state(state: ServerState) -> ServerState:
 
 
 def _terminate_pid(
-    pid: int | None, birth: str | None, grace: float, *, recorded_in: str
+    pid: int | None,
+    birth: str | None,
+    grace: float,
+    *,
+    recorded_in: str,
+    holders: list[ServerState] | None = None,
 ) -> tuple[list[int], str | None]:
     """SIGTERM *pid*, escalate to SIGKILL after ``grace`` seconds; ``(killed, error)``.
 
@@ -464,18 +469,32 @@ def _terminate_pid(
 
     Neither signal is sent unless the OS still reports *birth*, the start token
     the pid file's writer recorded, for *pid* (#3490). *recorded_in* names the
-    file(s) for that refusal.
+    file(s) for that refusal. When the check fails because the process exited on
+    its own since the inventory, there is nothing left to stop: if every lock in
+    *holders* is released when probed again, this returns no error, as a
+    ``ProcessLookupError`` on the signal itself always did.
     """
     killed: list[int] = []
     if pid is None:
         return killed, None
     with _process_birth.pinned_process(pid, birth) as target:
         if target is None:
+            if holders and _all_released(holders):
+                return killed, None
             return killed, (
                 f"{_unverified_generation_detail(pid, recorded_in)}. No signal was sent; "
                 "retry, or stop the process manually."
             )
         return _signal_verified(pid, grace, target)
+
+
+def _all_released(holders: list[ServerState]) -> bool:
+    """Whether every lock in *holders* is free now, as far as a fresh probe can tell."""
+    for holder in holders:
+        recheck = _reprobe_process_state(holder)
+        if recheck.alive or recheck.probe_error is not None:
+            return False
+    return True
 
 
 def _signal_verified(
@@ -603,7 +622,9 @@ def _stop_server(
     ``state.alive`` is False.
     """
     recorded_in = _format_path(state.pid_file) if state.pid_file is not None else "its pid file"
-    killed, error = _terminate_pid(state.pid, state.birth, grace, recorded_in=recorded_in)
+    killed, error = _terminate_pid(
+        state.pid, state.birth, grace, recorded_in=recorded_in, holders=[state]
+    )
     if error is not None:
         return killed, [], state, error
     removed, recheck, error = _retire_pid_file(
@@ -694,7 +715,9 @@ def _stop_process_snapshot(
             continue
         # One signal per process, then each of its lock files (#3381). A group
         # that passed records one start token, so its first file speaks for all.
-        stopped, error = _terminate_pid(pid, group[0].birth, grace, recorded_in=_group_files(group))
+        stopped, error = _terminate_pid(
+            pid, group[0].birth, grace, recorded_in=_group_files(group), holders=group
+        )
         killed.extend(stopped)
         if error is not None:
             problems.append(error)
