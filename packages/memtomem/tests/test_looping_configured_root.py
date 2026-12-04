@@ -260,12 +260,23 @@ async def test_the_watcher_starts_on_the_healthy_root_and_picks_up_a_repaired_lo
         assert [Path(e.watch.path) for e in watcher._observer.emitters] == [mem_dir.resolve()]
         assert watcher._watch_root_ids[resolve_path(loop)] is None
 
+        # Reconfigured while the loop is still there: a healthy root added
+        # beside it is watched, and the loop is still remembered as absent.
+        extra = tmp_path / "extra"
+        extra.mkdir()
+        config.memory_dirs = [mem_dir, loop, extra]
+        await watcher.reconfigure(config)
+
+        watched = sorted(Path(e.watch.path) for e in watcher._observer.emitters)
+        assert watched == sorted([mem_dir.resolve(), extra.resolve()])
+        assert watcher._watch_root_ids[resolve_path(loop)] is None
+
         _repair(loop, kind)
         await watcher.reconfigure(config)
         await watcher.reconfigure(config)
 
         watched = sorted(Path(e.watch.path) for e in watcher._observer.emitters)
-        assert watched == sorted([mem_dir.resolve(), loop.resolve()])
+        assert watched == sorted([mem_dir.resolve(), extra.resolve(), loop.resolve()])
         live = loop / "live.md"
         live.write_text("# Live\n\nwritten after the repair\n", encoding="utf-8")
         assert await _wait_for_index(comp, live, "written after the repair")
@@ -321,3 +332,39 @@ async def test_status_reports_a_looping_root(bm25_only_components, tmp_path, kin
     assert f"  - {resolve_path(loop)}" in out.splitlines(), out
     if field == "read_only_memory_dirs":
         assert "Read-only roots: 1" in out.splitlines(), out
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", LOOP_KINDS)
+async def test_a_queued_source_that_became_a_loop_stays_queued_and_indexes_once_repaired(
+    bm25_only_components, tmp_path, kind
+):
+    """The debounce drain retries a looping source instead of dropping it as skipped."""
+    from memtomem.cli.indexing import _make_indexer
+    from memtomem.indexing import debounce
+
+    comp, mem_dir = bm25_only_components
+    source = mem_dir / "queued.md"
+    _make_loop(source, kind)
+    queue_file = tmp_path / "debounce.json"
+    debounce.enqueue(str(source), now=100.0, queue_file=queue_file)
+
+    first = await debounce.drain_all(indexer=_make_indexer(comp), queue_file=queue_file)
+
+    assert first.skipped == []
+    assert first.dropped == []
+    assert [path for path, _message in first.retryable_errors] == [str(source)]
+    assert first.remaining == 1
+
+    source.unlink()
+    if kind == "chained":
+        (source.parent / f"{source.name}-broken").unlink()
+    source.write_text("# Queued\n\nindexed after the repair\n", encoding="utf-8")
+
+    second = await debounce.drain_all(indexer=_make_indexer(comp), queue_file=queue_file)
+
+    assert second.errors == []
+    assert second.indexed == [str(source)]
+    assert second.remaining == 0
+    chunks = await comp.storage.list_chunks_by_source(source)
+    assert any("indexed after the repair" in c.content for c in chunks)

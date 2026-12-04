@@ -236,9 +236,11 @@ class IndexRoots:
 
     A computation that raises caches nothing and propagates its own exception,
     so the next file asks again and raises afresh. That is what keeps the
-    secret denylist fail-closed: an unusable root fails every file that reaches
-    it, exactly as it did before the memo, and no failure is stored, replayed or
-    read back as "not excluded". Nothing is computed at construction, so a walk
+    secret denylist fail-closed: a root whose resolution raises (an ``OSError``)
+    fails every file that reaches it, exactly as it did before the memo, and no
+    failure is stored, replayed or read back as "not excluded". A root that is a
+    symlink loop does not raise: it resolves as on 3.13+ and is remembered like
+    any other answer (#2843). Nothing is computed at construction, so a walk
     that reaches no candidate file never touches a root at all.
 
     The lifetime is one walk, like :data:`WorktreeMemo`: a root whose symlink is

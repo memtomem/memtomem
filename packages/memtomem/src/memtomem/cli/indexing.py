@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json as _json
+import os
 from collections import Counter
 from pathlib import Path
 
@@ -477,6 +479,15 @@ class _IndexingStatsError(RuntimeError):
         self.retryable = retryable
 
 
+def _is_link_loop(path: Path) -> bool:
+    """True when following ``path`` fails with ``ELOOP``."""
+    try:
+        os.stat(path)
+    except OSError as exc:
+        return exc.errno == errno.ELOOP
+    return False
+
+
 def _make_indexer(comp):
     """Return an awaitable that indexes a single absolute path with the
     queue entry's namespace/force. Closes over the bootstrapped components
@@ -494,6 +505,12 @@ def _make_indexer(comp):
 
     async def _do(path_str: str, namespace: str | None, force: bool) -> str:
         target = resolve_path(Path(path_str).expanduser())
+        if _is_link_loop(target):
+            # A queued source that became a symlink loop may be repaired, so it
+            # stays queued within the retry budget rather than leaving as
+            # "skipped" (#2843). Before ``resolve_path``, 3.12 raised here and
+            # the drain retained it the same way.
+            raise _IndexingStatsError("the source is a symbolic link loop", retryable=True)
         existed_as_file = target.is_file()
         if target.is_dir():
             stats = await comp.index_engine.index_path(
