@@ -534,6 +534,7 @@ async def _run_share(chunk_id: str, target: str, force_unsafe: bool = False) -> 
                     preflight_refusal,
                     refuse_changed_append,
                 )
+                from memtomem.source_provenance import AppendTooLargeError
                 from memtomem.tools.memory_writer import SourceChangedError
 
                 # The re-index after the append judges the whole file: refuse a
@@ -564,6 +565,9 @@ async def _run_share(chunk_id: str, target: str, force_unsafe: bool = False) -> 
                         comp.index_engine, path, judged, op="mm agent share"
                     )
                     raise click.ClickException(refusal.removeprefix("Error: ")) from exc
+                except AppendTooLargeError as exc:
+                    # Nothing was written, and no copy was created (#3916).
+                    raise click.ClickException(str(exc)) from exc
                 try:
                     stats = await comp.index_engine.index_file(
                         path,

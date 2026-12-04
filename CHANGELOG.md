@@ -117,8 +117,21 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   stayed searchable. The rewrite now reads the source at most one byte past the limit and
   checks the result's size before writing; either refusal (`source_too_large`) writes nothing.
   The file may have grown since the pre-image was read, so a refusal does not restore that
-  pre-image over another writer's bytes; the web edit and delete answer 409. An append to a file
-  already past the limit is unchanged.
+  pre-image over another writer's bytes; the web edit and delete answer 409.
+- **An entry appended to a source past the index size limit is refused (#3916).** The re-index
+  skips a file over 10 MB, so `mem_add` to such a file wrote the entry and indexed nothing
+  (`Entry chunks: unknown (this write did not index the file)`), and every later entry in that
+  file was unsearchable too. The appends — `mem_add`, `mem_batch_add`, `mem_scratch_promote`,
+  the web add and scratch promote, `mm add`, `mm review` approve, the shell's `add` and the
+  LangGraph store — now refuse (`source_too_large`) a file already past the limit, or an entry
+  that would take it past, and write nothing; the web answers 409. The size is checked on the
+  file the append opens, right before it writes; `mem_add` and `mem_batch_add` also refuse a
+  file their preflight read already past the limit, before taking an idempotency claim.
+  `mm agent share` refuses a copy that would itself be past the limit and creates no file. A
+  day file past 10 MB takes no more entries until it is small enough for one: split it, and
+  reindex the parts so what they hold is searchable. An add
+  to a file whose content the privacy guard blocks is still refused and held as before, not
+  answered with the size refusal.
 - **A Notion or Obsidian import keeps going when indexing one file raises (#3185).** Only a
   redaction refusal or a policy restamp used to be caught: any other exception — a write race
   the engine asks to retry, a sidecar wait that ran out — ended the call early with only that

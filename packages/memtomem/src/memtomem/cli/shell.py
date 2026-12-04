@@ -273,6 +273,7 @@ async def _cmd_add(comp, args: list[str]) -> None:
         preflight_refusal,
         refuse_changed_append,
     )
+    from memtomem.source_provenance import AppendTooLargeError
     from memtomem.tools.memory_writer import SourceChangedError
 
     # Held across the preflight, the append and the re-index, like every other
@@ -293,6 +294,10 @@ async def _cmd_add(comp, args: list[str]) -> None:
                 refusal = await refuse_changed_append(comp.index_engine, target, judged, op="add")
                 comp.search_pipeline.invalidate_cache()
                 click.secho(refusal.removeprefix("Error: "), fg="red")
+                return
+            except AppendTooLargeError as exc:
+                # Nothing was written, and the file is the one judged (#3916).
+                click.secho(str(exc), fg="red")
                 return
             try:
                 stats = await comp.index_engine.index_file(
