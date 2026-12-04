@@ -49,27 +49,46 @@ async function _ctxRunSync(type, { btn, canonicalCount, noFanout, onComplete }) 
     // the scope/tier above so the confirm describes the same (project, tier) the
     // POST writes to (Codex review).
     btnLoading(btn, true);
-    let impact = null;
+    let items = null;
     try {
       const pr = await fetch(_ctxWithTargetScope(`/api/context/${type}`, pinnedScopeOpts));
       if (pr.ok) {
         const data = await pr.json();
-        if (Array.isArray(data?.[type])) impact = _ctxSyncImpact(data[type]);
+        if (Array.isArray(data?.[type])) items = data[type];
       }
     } catch {
       /* best-effort impact preview */
     } finally {
       btnLoading(btn, false);
     }
-    let message = t('settings.ctx.confirm_sync', {
-      type: _ctxTypeName(type),
-      count: canonicalCount,
-    });
-    if (impact) message += ' ' + _ctxSyncImpactMessage(impact);
+    let runtimes = null; // Per push, including both confirmation retries.
+    function preview() {
+      const impact = items && _ctxSyncImpact(items, runtimes);
+      let message = t(runtimes ? 'settings.ctx.confirm_sync_selected' : 'settings.ctx.confirm_sync', {
+        type: _ctxTypeName(type), count: canonicalCount,
+      });
+      if (impact) message += ' ' + _ctxSyncImpactMessage(impact);
+      return { message, warningText: _ctxSyncOverwriteWarning(impact) };
+    }
+    let choiceGroup = null;
+    if (['skills', 'agents', 'commands'].includes(type)) {
+      // Commands currently have generators for Claude and Gemini only.
+      const targets = type === 'commands' ? ['claude', 'gemini'] : Object.keys(_CTX_RUNTIME_LABEL);
+      choiceGroup = {
+        label: t('settings.ctx.runtimes_label'),
+        options: targets.map(id => [id, _ctxRuntimeLabel(id)]),
+        preview(selected) {
+          runtimes = selected.length === targets.length ? null : selected;
+          return selected.length ? preview() : {
+            message: t('settings.ctx.sync_select_runtime'), warningText: '',
+          };
+        },
+      };
+    }
     const ok = await showConfirm({
       title: t('settings.ctx.sync'),
-      message,
-      warningText: _ctxSyncOverwriteWarning(impact),
+      ...preview(),
+      choiceGroup,
       confirmText: t('settings.ctx.sync'),
       danger: false,
     });
@@ -77,14 +96,13 @@ async function _ctxRunSync(type, { btn, canonicalCount, noFanout, onComplete }) 
     btnLoading(btn, true);
     try {
       const headers = { 'Content-Type': 'application/json' };
+      const targets = runtimes ? { runtimes } : null;
       const syncOnce = (extra) => csrfFetch(
         _ctxWithTargetScope(`/api/context/${type}/sync`, pinnedScopeOpts),
         {
           method: 'POST',
           headers,
-          // No-body POST stays the project-tier wire shape; the body only
-          // appears on the #1263 confirmed user-tier leg.
-          ...(extra ? { body: JSON.stringify(extra) } : {}),
+          ...(targets || extra ? { body: JSON.stringify({ ...targets, ...extra }) } : {}),
         },
       );
       let r = await syncOnce(null);

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 import struct
 import sys
 import unicodedata
@@ -11,10 +12,24 @@ import json
 from datetime import datetime, timezone
 from fnmatch import fnmatch
 from functools import lru_cache
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
+from contextlib import contextmanager
 from pathlib import Path, PurePath
 
 from memtomem.models import NamespaceFilter, has_namespace_prefix
+
+
+@contextmanager
+def read_snapshot(db: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    # The leased connection cannot be reused while the deferred read snapshot is open.
+    owned = not db.in_transaction
+    if owned:
+        db.execute("BEGIN")
+    try:
+        yield db
+    finally:
+        if owned:
+            db.rollback()
 
 
 def serialize_f32(vector: list[float]) -> bytes:

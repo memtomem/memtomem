@@ -257,6 +257,7 @@ def test_inline_sync_button_focusable_and_opens_confirm(page, mm_web_url: str) -
     sync.click()
     page.locator("#confirm-modal").wait_for(state="visible", timeout=3_000)
     assert (page.locator("#confirm-title").text_content() or "").strip() == "Push"
+    assert page.get_by_role("checkbox", name="Codex", exact=True).is_checked()
     page.locator("#confirm-cancel-btn").click()
 
 

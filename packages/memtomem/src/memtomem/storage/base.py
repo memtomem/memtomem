@@ -614,6 +614,10 @@ class StorageBackend(Protocol):
     ) -> list[dict]: ...
     async def get_session_events(self, session_id: str) -> list[dict]: ...
 
+    async def get_session_entities(
+        self, session_id: str, *, project_context_root: Path | None
+    ) -> tuple[list[dict], str | None]: ...
+
     # Working memory (scratchpad)
     async def scratch_set(
         self, key: str, value: str, session_id: str | None = None, expires_at: str | None = None

@@ -129,7 +129,9 @@ def _resolve_existing(
     return name, spec.resolve_canonical(project_root, name, scope=scope)
 
 
-def user_sync_host_targets(spec: AtomicKindSpec, project_root: Path) -> list[str]:
+def user_sync_host_targets(
+    spec: AtomicKindSpec, project_root: Path, generators: list[str] | None
+) -> list[str]:
     """Pending user-tier fan-out destinations for the sync confirm gate.
 
     Upper bound on the confirmed sync's writes, resolved from the PARSED
@@ -148,7 +150,9 @@ def user_sync_host_targets(spec: AtomicKindSpec, project_root: Path) -> list[str
             parsed = spec.parse_text(text, source=path, layout=layout)
         except (OSError, spec.parse_error):
             continue  # the engine skips these too
-        for gen in spec.generators().values():
+        for key, gen in spec.generators().items():
+            if generators is not None and key not in generators:
+                continue
             dst = gen.target_file(project_root, parsed.name, scope="user")
             if dst is not None:
                 targets.add(str(dst))
@@ -833,6 +837,7 @@ async def sync_core(
     on_drop: str = "warn",
     surface: str | None = None,
     force_unsafe: bool = False,
+    generators: list[str] | None = None,
 ) -> dict:
     """Lock-free atomic-kind sync core — the caller MUST hold ``_gateway_lock``.
 
@@ -853,6 +858,7 @@ async def sync_core(
     try:
         result = spec.generate_all(
             project_root,
+            runtimes=generators,
             on_drop=on_drop,
             scope=target_scope,
             surface=surface if surface is not None else spec.sync_surface,
@@ -906,11 +912,14 @@ async def sync_artifacts(
 ) -> dict:
     reject_project_local_write(target_scope, f"Push {spec.kind_plural}")
     on_drop = body.on_drop if body else "warn"
+    generators = body.generator_names(spec.kind_plural) if body else None
     gate = host_write_gate(
         target_scope,
         body.allow_host_writes if body else False,
         action=f"Push {spec.kind_plural}",
-        host_targets=user_sync_host_targets(spec, project_root),
+        host_targets=user_sync_host_targets(spec, project_root, generators)
+        if target_scope == "user"
+        else [],
     )
     if gate is not None:
         return gate
@@ -919,7 +928,12 @@ async def sync_artifacts(
         async with asyncio.timeout(60):
             async with _gateway_lock:
                 return await sync_core(
-                    spec, project_root, target_scope, on_drop=on_drop, force_unsafe=force_unsafe
+                    spec,
+                    project_root,
+                    target_scope,
+                    on_drop=on_drop,
+                    force_unsafe=force_unsafe,
+                    generators=generators,
                 )
     except TimeoutError:
         raise _error(

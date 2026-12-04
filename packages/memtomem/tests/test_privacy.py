@@ -541,13 +541,13 @@ class TestJsPatternTranslation:
         assert privacy.JS_PATTERNS == derived
 
     def test_only_the_jwt_rule_has_a_js_copy(self):
-        # The browser keeps the old JWT rule: the linear-time server rule
-        # uses possessive quantifiers, which JS lacks. No other pattern may
-        # drift into an override unnoticed.
-        assert privacy._JS_PATTERN_OVERRIDES == {privacy._JWT_RULE: privacy._JWT_RULE_OLD}
+        # The linear-time server JWT rule uses possessive quantifiers, which
+        # JS lacks, so the browser gets a copy written without them (#3271).
+        # No other pattern may drift into an override unnoticed.
+        assert privacy._JS_PATTERN_OVERRIDES == {privacy._JWT_RULE: privacy._JWT_RULE_JS}
         assert privacy._JWT_RULE in privacy.DEFAULT_PATTERNS
         idx = privacy.DEFAULT_PATTERNS.index(privacy._JWT_RULE)
-        assert privacy.JS_PATTERNS[idx] == {"pattern": privacy._JWT_RULE_OLD, "flags": ""}
+        assert privacy.JS_PATTERNS[idx] == {"pattern": privacy._JWT_RULE_JS, "flags": ""}
         with pytest.raises(ValueError, match="possessive quantifier"):
             privacy.to_js_pattern(privacy._JWT_RULE)
 
