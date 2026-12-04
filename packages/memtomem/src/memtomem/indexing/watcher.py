@@ -821,8 +821,9 @@ class FileWatcher:
         it. A later start that finds the thread still alive waits for it to
         finish rather than queue another behind it, then checks afresh. A key
         in a Unicode form from before keys were folded is skipped: indexing
-        releases under the folded key, so a hold under the unfolded one would
-        never lift (#2907).
+        releases only under the folded key, so no index pass would lift a hold
+        under the unfolded one (#2907). Opening the store moved every such key
+        it could to the folded key (#2926).
         """
         from memtomem.storage.orphan_detect import iter_relinked_leaf_keys, orphan_candidate_sources
 

@@ -50,6 +50,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **On macOS, a source stored under a path spelling from before Unicode folding moves to the
+  folded spelling when the store opens (#2926, #2907).** A re-index looks a file up by the
+  folded (NFC) key, so rows written earlier under an NFD spelling were not found: a changed file
+  was stored again while its old content stayed searchable, and a hold on the old spelling was
+  never released. Such a source now keeps its chunks, namespaces, scopes, links and holds under
+  the folded key, and the next index continues it. A source already stored under both
+  spellings, or one whose move would change which chunks search hides, is left as it is, with
+  a warning that counts it.
 - **Two more `--python 3.12` install commands say what they need when uv cannot download
   Python (#3505).** The PyPI page's Quick Start (`uv tool install --python 3.12
   'memtomem[all]'`) and the Claude Code guide's automation install (`uv tool install --python

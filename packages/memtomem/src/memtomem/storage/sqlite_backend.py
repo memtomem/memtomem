@@ -72,6 +72,7 @@ from memtomem.storage.orphan_gc import (
     find_orphan_project_roots,
     sweep_orphan_project_root,
 )
+from memtomem.storage.legacy_source_keys import rekey_legacy_source_keys
 from memtomem.storage.sqlite_meta import MetaManager
 from memtomem.storage.sqlite_namespace import NamespaceOps
 from memtomem.storage.sqlite_scope import scope_context_sql
@@ -513,6 +514,10 @@ class SqliteBackend(
                 ).fetchone()
                 is not None
             )
+            # Every open, not once: keys written unfolded later (by a build
+            # from before folding, or on a platform that does not fold) are
+            # moved the next time this one opens the store (#2926).
+            rekey_legacy_source_keys(self._db)
         except (EmbeddingDimensionMismatchError, SchemaDowngradeError):
             self._discard_partial_connections()
             raise

@@ -1,0 +1,236 @@
+"""Move sources stored under a key from before Unicode folding to the folded key (#2926).
+
+Where keys fold Unicode forms (macOS, :func:`sqlite_helpers.fold_path_form`),
+every writer stores the folded key, and a re-index looks a file up by it. Rows
+written before folding keep the spelling they were written under: an NFD name,
+or a path whose components mix forms. A re-index does not find them, so a
+changed file was written again under the folded key while the old rows stayed
+searchable, and a hold placed under the old spelling was never released,
+because every release names the folded key (#2907).
+
+Opening the store moves such a source to the folded key. Only rows, holds,
+pending checks, receipts and cached summaries change their key: chunk ids,
+namespaces, scopes and links stay as they are, so the source is the same
+source under another spelling of its path.
+
+A source moves only when nothing else answers to the folded key. A source
+already split across both spellings, or stored under two legacy spellings, is
+left as it is: which set of rows is current cannot be read from the store, and
+moving one set next to the other would merge them. Those are counted in a
+warning, without their paths.
+
+A policy summary (``<key>`` + :data:`CONSOLIDATED_SUFFIX`) is hidden through
+its parent's hold, whether or not the parent has chunks. A key and every key
+that adds the suffix to it therefore move together or not at all. That
+grouping is a prediction of what the visibility SQL compares, so it is not
+trusted on its own: each family moves inside a savepoint, and the move is
+kept only if the chunks that ranked search and reads by id would hide are
+the same rows afterwards. Any other parent relation that SQL draws (a
+policy-origin key that does not end in the suffix, which an import can
+write) undoes the move instead of exposing or hiding a row.
+"""
+
+from __future__ import annotations
+
+import logging
+import sqlite3
+from collections import defaultdict
+from dataclasses import dataclass
+
+from memtomem.models import CONSOLIDATED_SUFFIX
+from memtomem.storage import sqlite_helpers
+from memtomem.storage.sqlite_source_holds_ops import SourceHoldOps
+from memtomem.storage.sqlite_visibility import NOT_WITHHELD_CHUNKS, VISIBLE_SOURCE_CHUNKS
+
+logger = logging.getLogger(__name__)
+
+# Tables that key one source's state by its path string, beside ``chunks``.
+_KEYED_TABLES = ("held_sources", "pending_source_checks", "source_index_receipts")
+
+# ``_memtomem_meta`` key prefixes of a source's cached summaries
+# (``SqliteBackend._move_ai_summary_cache`` moves the same two).
+_CACHE_PREFIXES = ("ai_summary:", "chunk_descriptions:ai_summary:")
+
+# The predicates the reads use, unchanged, so a move is judged by what they
+# would see. Ranked search applies both; a read by id applies only the second.
+# They are compared one by one: a row both hide can lose only the second, and
+# a combined set would not notice that the read by id now returns it.
+_HIDDEN_FROM_SEARCH = f"SELECT rowid FROM chunks WHERE NOT ({VISIBLE_SOURCE_CHUNKS})"
+_WITHHELD_BY_ID = f"SELECT rowid FROM chunks WHERE NOT ({NOT_WITHHELD_CHUNKS})"
+
+_Hidden = tuple[frozenset[int], frozenset[int]]
+
+
+@dataclass(frozen=True)
+class RekeyResult:
+    moved: int
+    left: int
+
+
+def _root(key: str) -> str:
+    """``key`` without every trailing :data:`CONSOLIDATED_SUFFIX`.
+
+    A key ending in the suffix is a policy summary whose visibility follows the
+    key without it, and that key can itself be a summary, so the whole chain
+    shares one root and moves as one family.
+    """
+    while key.endswith(CONSOLIDATED_SUFFIX):
+        key = key[: -len(CONSOLIDATED_SUFFIX)]
+    return key
+
+
+def _lock_contended(exc: sqlite3.OperationalError) -> bool:
+    primary = getattr(exc, "sqlite_errorcode", 0) & 0xFF
+    return primary in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+
+
+def _legacy_chunk_keys(db: sqlite3.Connection) -> list[str]:
+    fold = sqlite_helpers.fold_path_form
+    return [
+        row[0]
+        for row in db.execute("SELECT DISTINCT source_file FROM chunks")
+        if fold(row[0]) != row[0]
+    ]
+
+
+def _keys_with_state(db: sqlite3.Connection) -> set[str]:
+    """Every source key the store holds anything under."""
+    keys = {row[0] for row in db.execute("SELECT DISTINCT source_file FROM chunks")}
+    for table in _KEYED_TABLES:
+        keys.update(row[0] for row in db.execute(f"SELECT source_file FROM {table}"))  # nosec B608
+    for prefix in _CACHE_PREFIXES:
+        rows = db.execute(
+            "SELECT key FROM _memtomem_meta WHERE substr(key, 1, ?) = ?", (len(prefix), prefix)
+        )
+        keys.update(row[0][len(prefix) :] for row in rows)
+    return keys
+
+
+def _hidden(db: sqlite3.Connection) -> _Hidden:
+    return (
+        frozenset(row[0] for row in db.execute(_HIDDEN_FROM_SEARCH)),
+        frozenset(row[0] for row in db.execute(_WITHHELD_BY_ID)),
+    )
+
+
+def _moves_keep_hidden(db: sqlite3.Connection, families: list[list[str]], hidden: _Hidden) -> bool:
+    """Move ``families``, and keep the moves only if the same rows stay hidden."""
+    db.execute("SAVEPOINT legacy_source_keys")
+    try:
+        for family in families:
+            for key in family:
+                _move(db, key, sqlite_helpers.fold_path_form(key))
+        kept = _hidden(db) == hidden
+        if not kept:
+            db.execute("ROLLBACK TO legacy_source_keys")
+    finally:
+        db.execute("RELEASE legacy_source_keys")
+    return kept
+
+
+def _moves_that_keep_hidden(
+    db: sqlite3.Connection, families: list[list[str]], hidden: _Hidden
+) -> list[list[str]]:
+    """Move as many of ``families`` as change nothing hidden; return those moved.
+
+    A batch that changes something is halved and each half tried against the
+    same snapshot, so one family that must stay costs about two reads per
+    halving instead of one per family. Moves kept earlier changed nothing, so
+    the snapshot still describes the store when the next half is tried.
+    """
+    if not families or _moves_keep_hidden(db, families, hidden):
+        return families
+    if len(families) == 1:
+        return []
+    half = len(families) // 2
+    return _moves_that_keep_hidden(db, families[:half], hidden) + _moves_that_keep_hidden(
+        db, families[half:], hidden
+    )
+
+
+def _move(db: sqlite3.Connection, old: str, new: str) -> None:
+    """Re-key everything stored under ``old`` to ``new``, which holds nothing."""
+    changed = 0
+    # FTS first, while the rows still carry ``old``.
+    db.execute(
+        "UPDATE chunks_fts SET source_file=? "
+        "WHERE rowid IN (SELECT rowid FROM chunks WHERE source_file=?)",
+        (sqlite_helpers.fts_source_text(new), old),
+    )
+    changed += db.execute(
+        "UPDATE chunks SET source_file=? WHERE source_file=?", (new, old)
+    ).rowcount
+    for table in _KEYED_TABLES:
+        changed += db.execute(
+            f"UPDATE {table} SET source_file=? WHERE source_file=?",  # nosec B608
+            (new, old),
+        ).rowcount
+    for prefix in _CACHE_PREFIXES:
+        changed += db.execute(
+            "UPDATE _memtomem_meta SET key=? WHERE key=?", (prefix + new, prefix + old)
+        ).rowcount
+    if changed:
+        # Both keys advance: a release prepared against either spelling before
+        # the move cannot lift a hold placed after it. The old key's row is
+        # kept, so its generation never repeats.
+        SourceHoldOps._bump_source_visibility(db, old)
+        SourceHoldOps._bump_source_visibility(db, new)
+
+
+def rekey_legacy_source_keys(db: sqlite3.Connection) -> RekeyResult:
+    """Move each source stored only under a legacy spelling to its folded key.
+
+    Runs on the writer connection when the store opens, with no transaction of
+    its own open. Does nothing where keys do not fold. The scan before the lock
+    only decides whether there is work; with work, everything is read again
+    under ``BEGIN IMMEDIATE`` and the moves commit together or not at all.
+    """
+    if not sqlite_helpers.FOLDS_UNICODE_FORMS or not _legacy_chunk_keys(db):
+        return RekeyResult(0, 0)
+    fold = sqlite_helpers.fold_path_form
+    try:
+        db.execute("BEGIN IMMEDIATE")
+    except sqlite3.OperationalError as exc:
+        # Only another writer is a reason to start without moving; any other
+        # failure (I/O, a corrupt file) is the store failing to open.
+        if not _lock_contended(exc):
+            raise
+        logger.warning(
+            "Did not move sources stored under a legacy key to the folded key: %s; "
+            "the next start tries again",
+            exc,
+        )
+        return RekeyResult(0, 0)
+    try:
+        # One family per folded root: every key with state whose root folds
+        # alike, whatever its spelling. It moves only when all of them share
+        # one legacy root spelling, so nothing answers to the folded spelling
+        # yet and every summary keeps the parent it is judged by.
+        families: defaultdict[str, set[str]] = defaultdict(set)
+        for key in _keys_with_state(db):
+            families[fold(_root(key))].add(key)
+        candidates = [
+            sorted(families[folded_root])
+            for folded_root in sorted({fold(_root(key)) for key in _legacy_chunk_keys(db)})
+        ]
+        movable = [family for family in candidates if len({_root(k) for k in family}) == 1]
+        left = len(candidates) - len(movable)
+        if movable:
+            kept = _moves_that_keep_hidden(db, movable, _hidden(db))
+            left += len(movable) - len(kept)
+            movable = kept
+        moved = len(movable)
+        db.execute("COMMIT")
+    except BaseException:
+        db.rollback()
+        raise
+    if moved:
+        logger.info("Moved %d source(s) from a legacy key to the folded key", moved)
+    if left:
+        logger.warning(
+            "%d source(s) stored under a legacy key, from before Unicode folding, were left "
+            "as they are: another spelling of the same path also holds rows or state, or "
+            "moving them would change which chunks are hidden (#2926)",
+            left,
+        )
+    return RekeyResult(moved, left)
