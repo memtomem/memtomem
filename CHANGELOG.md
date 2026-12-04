@@ -17,9 +17,20 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 - **A `mem_do` help category longer than 64 characters is refused without being echoed (#3870).**
   An action name already was; an unknown category of any length came back whole in the reply.
   As for an action name, the limit counts surrounding spaces.
+- **`mem_do` no longer echoes an unknown parameter name longer than 64 characters (#3871).**
+  Dispatch describes such a name by its length, and help's list of unknown keys shows at most
+  five, each over 64 characters by its length, and ends with `and N more` when more than five
+  are unknown. One or two ordinary typos read as before.
 
 ### Fixed
 
+- **Two more `--python 3.12` install commands say what they need when uv cannot download
+  Python (#3505).** The PyPI page's Quick Start (`uv tool install --python 3.12
+  'memtomem[all]'`) and the Claude Code guide's automation install (`uv tool install --python
+  3.12 memtomem==<version>`) now say, as the guides #3498 covered do, that the command needs a
+  Python 3.12 uv can find or download, and what to do otherwise: install a Python 3.12 first,
+  or install with the Python you have. The automation remedy keeps the bundle's exact version,
+  which the dispatcher checks at session start.
 - **`mm init` writes the shell's `UV_PROJECT_ENVIRONMENT` into its `uv run` registration
   (#3524).** From a source checkout or a project, `mm init` checks extras in the environment
   that variable names, but the MCP entry it wrote did not set it, so a client launched without
@@ -29,6 +40,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   own value can select a different environment; a client that expands `${…}` in env values can
   change the value; and a shell with a different value can run the `uv` commands `mm init`
   prints against a different environment.
+- **A namespace rename or assign whose budget runs out between locks still takes the next lock
+  when it is free (#3883).** It used to give up without asking and report the namespace as
+  busy although nobody held the lock; it now asks each lock it reaches, without waiting once
+  the budget is spent, as indexing already did (#3849).
 - **On Windows, a live-collection credential is kept under one Credential Manager target, so
   an older token cannot come back (#3856).** When a credential was replaced, keyring's Windows
   backend copied the existing one to a second
