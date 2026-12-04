@@ -406,6 +406,42 @@ def test_a_link_loop_on_the_path_is_refused(tmp_path: Path, monkeypatch, walks) 
         memory_writer.read_bound_pre_image(key)
 
 
+def _windows_open_answers_einval(monkeypatch) -> None:
+    """The read by path as Windows answers a link loop: ``EINVAL``, not ``ELOOP``."""
+    monkeypatch.setattr(memory_writer, "_WALKS", False, raising=False)
+    monkeypatch.setattr(memory_writer, "sys", types.SimpleNamespace(platform="win32"))
+
+    def einval(*_a, **_k):
+        raise OSError(errno.EINVAL, "The parameter is incorrect")
+
+    monkeypatch.setattr(memory_writer, "open", einval, raising=False)
+
+
+@needs_symlinks
+def test_a_windows_einval_through_a_link_is_refused(tmp_path: Path, monkeypatch) -> None:
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    key = _key(tmp_path) / "d" / "note.md"
+    key.parent.symlink_to(elsewhere, target_is_directory=True)
+    _windows_open_answers_einval(monkeypatch)
+
+    with pytest.raises(memory_writer.SourcePathChangedError):
+        memory_writer.read_bound_pre_image(key)
+
+
+def test_a_windows_einval_with_no_link_is_raised_as_it_came(tmp_path: Path, monkeypatch) -> None:
+    """``EINVAL`` has other causes there: without a link on the path it is not a path change."""
+    key = _key(tmp_path) / "d" / "note.md"
+    key.parent.mkdir()
+    _windows_open_answers_einval(monkeypatch)
+
+    with pytest.raises(OSError) as raised:
+        memory_writer.read_bound_pre_image(key)
+
+    assert raised.value.errno == errno.EINVAL
+    assert not isinstance(raised.value, memory_writer.SourcePathChangedError)
+
+
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="named pipes are POSIX")
 @BOTH_READERS
 def test_a_pipe_keeps_its_refusal_without_waiting(tmp_path: Path, monkeypatch, walks) -> None:

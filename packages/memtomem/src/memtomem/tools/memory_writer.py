@@ -1712,15 +1712,23 @@ _CHANGED_PATH = "{key}: a link or a non-directory stands on its path; nothing wa
 
 
 def _refuse_changed_path(key: Path, exc: OSError) -> None:
-    """Raise :class:`SourcePathChangedError` for a failed walk step whose errno says the path changed.
+    """Raise :class:`SourcePathChangedError` for a failed open whose errno says the path changed.
 
-    Judged by the errno alone, not by looking at the name afterwards: by then a
-    directory put back would answer as if nothing had happened. ``ELOOP`` (a
-    link, Linux) and ``ENOTDIR`` (a link, macOS; or a non-directory where a
-    directory was) are a path that changed. Anything else, ``ENOENT`` among
-    them, returns, for the caller to raise as it came.
+    For a walk step and for :func:`_read_by_handle`'s open by path. Judged by
+    the errno, not by looking at the name afterwards: by then a directory put
+    back would answer as if nothing had happened. ``ELOOP`` (a link, Linux; a
+    link loop) and ``ENOTDIR`` (a link, macOS; or a non-directory where a
+    directory was) are a path that changed. Windows answers a link loop with
+    ``EINVAL``, which it also gives for other things, so there the key or one of
+    its parents must also be a link, as :func:`_open_existing` requires: a link
+    taken away before that look leaves the error raised as it came, never read
+    past. Anything else, ``ENOENT`` among them, returns, for the caller to raise.
     """
-    if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+    if exc.errno in (errno.ELOOP, errno.ENOTDIR) or (
+        exc.errno == errno.EINVAL
+        and sys.platform == "win32"
+        and any(os.path.islink(p) for p in (key, *key.parents))
+    ):
         raise SourcePathChangedError(_CHANGED_PATH.format(key=key)) from exc
 
 
