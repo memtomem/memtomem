@@ -17,7 +17,7 @@ another link that loops (whose resolution leaves the configured spelling).
 Not covered: a looping ``project_memory_dirs`` entry reached through the
 project-context lookup or the registration check of ``classify_scope``. Those
 judge scope, and a loop that resolves away from its ``.memtomem`` spelling
-would drop the registration there, so they are left raising.
+would drop the registration there, so on Python 3.12 they still raise.
 """
 
 from __future__ import annotations
@@ -102,6 +102,29 @@ def test_a_looping_root_does_not_make_a_healthy_file_excluded_or_raise(tmp_path,
     assert _path_is_excluded(note, [notes, loop], _build_exclude_spec([])) is False
 
 
+@pytest.mark.parametrize("kind", LOOP_KINDS)
+@pytest.mark.parametrize("order", ["loop-last", "loop-first"])
+def test_a_secret_beside_a_looping_root_stays_excluded(tmp_path, kind, order):
+    """The built-in denylist is matched on the absolute key, which a loop does not remove.
+
+    The exclusion gate once answered "not excluded" for a root it could not
+    resolve, and a readable ``id_rsa.md`` under a healthy root was indexed.
+    A looping root now adds no key of its own; the file's own keys remain.
+    """
+    from memtomem.indexing.engine import IndexRoots
+
+    notes, loop = tmp_path / "notes", tmp_path / "looproot"
+    notes.mkdir()
+    _make_loop(loop, kind)
+    roots = [notes, loop] if order == "loop-last" else [loop, notes]
+    spec = _build_exclude_spec([])
+    for name, excluded in (("id_rsa.md", True), ("creds.pem", True), ("a.md", False)):
+        path = notes / name
+        path.write_text("x\n", encoding="utf-8")
+        assert _path_is_excluded(path, roots, spec) is excluded, name
+        assert _path_is_excluded(path, IndexRoots(roots), spec) is excluded, name
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", LOOP_KINDS)
 @pytest.mark.parametrize("field", ["memory_dirs", "project_memory_dirs", "read_only_memory_dirs"])
@@ -172,7 +195,7 @@ def test_doctor_reports_the_loop_as_missing_and_diagnoses_the_healthy_dir(
     looped = dirs[str(resolve_path(loop))]
     assert looped["exists"] is False
     assert looped["disk_indexable"] == 0
-    assert {f["check"] for f in looped["findings"]} <= {"index_missing"}
+    assert {(f["check"], f["severity"]) for f in looped["findings"]} == {("index_missing", "warn")}
     assert dirs[str(healthy)]["exists"] is True
     assert dirs[str(healthy)]["disk_indexable"] == 1
 

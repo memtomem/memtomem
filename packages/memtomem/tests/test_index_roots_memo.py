@@ -265,7 +265,9 @@ def test_a_provider_file_short_circuits_before_an_unresolvable_root(
     poisoned = tree["missing"]
     roots = [tree["memory"], poisoned]
     memo = IndexRoots(roots)
-    with _resolve_raises_for(monkeypatch, poisoned, _chained):
+    # ``_denied``, not ``_chained``: the key layer absorbs 3.12's loop error
+    # since #2843, so only an ``OSError`` still proves the short circuit.
+    with _resolve_raises_for(monkeypatch, poisoned, _denied):
         assert _path_is_excluded(tree["memory"] / "MEMORY.md", roots, spec) is True
         assert _path_is_excluded(tree["memory"] / "MEMORY.md", memo, spec) is True
 

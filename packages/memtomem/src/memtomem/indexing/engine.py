@@ -482,10 +482,13 @@ def _path_is_excluded(
     every exception, is the same as for the plain list of those roots.
     """
     # A resolution failure here raises rather than answering. "Not excluded"
-    # would be fail-open for the secret denylist: an unrelated configured root
-    # with a symlink loop made a readable ``id_rsa.md`` indexable (measured).
-    # Batch callers that must survive one bad stored row — purge, budget audit
-    # — catch per source instead.
+    # would be fail-open for the secret denylist: once, an unrelated configured
+    # root that failed to resolve made a readable ``id_rsa.md`` indexable
+    # (measured). A root that cannot be read (``OSError``) still raises. A root
+    # that is a symlink loop is not a failure since #2843: it resolves, as on
+    # 3.13+, to a path no file is under, adds no key, and the file's own
+    # absolute key still meets the denylist. Batch callers that must survive
+    # one bad stored row — purge, budget audit — catch per source instead.
     owning = resolve_owning_memory_dir(file_path, memory_dirs)
     if owning is not None and Path(file_path).name in index_excluded_filenames(
         categorize_memory_dir(owning)
