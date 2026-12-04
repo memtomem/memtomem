@@ -398,6 +398,26 @@ class TestAFlagWriteThatFails:
         assert _at_end(app.storage, session_id)["provenance_incomplete"] is True
 
     @pytest.mark.asyncio
+    async def test_a_flag_that_fails_after_the_end_is_not_kept(self, session_app, monkeypatch):
+        """The end already flagged the row for the import still running; once no
+        end of that session can follow, a later refused flag has nowhere to go
+        and must not stay pending for the life of the process."""
+        app = session_app
+        session_id = await _start(app)
+        fake = _BlockedImport()
+        task = _import_task(app, monkeypatch, fake)
+        try:
+            await _entered(fake.entered)
+            await _end(app)
+            refused = self._refuse_flag_writes(app, monkeypatch)
+        finally:
+            await _settle(task, fake.release)
+
+        assert refused == [1]
+        assert _at_end(app.storage, session_id)["provenance_incomplete"] is True
+        assert session_id not in app._provenance_flag_pending
+
+    @pytest.mark.asyncio
     async def test_a_failed_superseding_end_keeps_the_pending_flag(self, session_app, monkeypatch):
         from memtomem.server.tools.session import mem_session_start
 

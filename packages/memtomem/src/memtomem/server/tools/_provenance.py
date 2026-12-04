@@ -180,14 +180,19 @@ async def mark_provenance_incomplete(app: AppContext, session_id: str | None) ->
     leaves the session in ``_provenance_flag_pending``, which this process's
     own teardown folds into the ending row (:func:`provenance_gap_at_end`).
     Swallowing the failure alone would let that end report the session
-    complete.
+    complete. Only while such a teardown can still come: the session is the
+    open one, or its end is in progress. Past that, the ending row already
+    accounts for this write — a mutation still running was registered, and a
+    tracked write was drained or the drain timed out — and a bit kept for a
+    session no end will read would stay for the life of the process.
     """
     if session_id is None:
         return
     try:
         await app.storage.update_session_metadata(session_id, {"provenance_incomplete": True})
     except Exception:
-        app._provenance_flag_pending.add(session_id)
+        if session_id == app.current_session_id or session_id in app._ending_session_ids:
+            app._provenance_flag_pending.add(session_id)
         logger.error("provenance_flag_write_failed session_id=%s", session_id, exc_info=True)
 
 
@@ -205,11 +210,12 @@ def provenance_gap_at_end(app: AppContext, session_id: str) -> bool:
     )
 
 
-def provenance_gap_recorded(app: AppContext, session_id: str) -> None:
-    """Forget a pending flag once an end write has carried it.
+def drop_pending_flag(app: AppContext, session_id: str) -> None:
+    """Forget a session's pending flag once no end of it can still read it.
 
-    Called only after the end write returned: a failed end leaves the session
-    open, and the next end must still see the bit.
+    Called after an end write returned, and when a teardown releases its claim
+    with the session no longer open. Never after a failed end that leaves the
+    session open: the next end must still see the bit.
     """
     app._provenance_flag_pending.discard(session_id)
 
