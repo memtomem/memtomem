@@ -453,11 +453,17 @@ class RuntimeProfile:
       environment's interpreter? If True the user is running ``uv run mm``
       from the workspace; if False the wizard's interpreter and the workspace
       environment are different envs.
-    - ``workspace_env_error`` — for a source/project install whose environment
-      uv could not report, why, with what to do about it; ``None`` otherwise.
-      When set, ``workspace_venv_path`` is ``None`` and nothing stands in for
-      the unknown environment: not ``<cwd_install_dir>/.venv`` and not the
-      wizard's interpreter.
+    - ``workspace_env_error`` — for a source/project install, why its
+      environment cannot be used: uv could not report it, or the environment
+      path for the workspace root uv named is not usable
+      (``workspace_env_unusable`` tells which); ``None`` otherwise. When set,
+      ``workspace_venv_path`` is ``None`` and nothing stands in for that
+      environment: not ``<cwd_install_dir>/.venv`` and not the wizard's
+      interpreter.
+    - ``workspace_env_unusable`` — True when uv named the workspace root and
+      ``workspace_env_error`` is about the environment path; False when uv could
+      not report one, and when there is no error. It only selects the wording:
+      both kinds leave the extras not checked (#3905).
     - ``uv_project_environment`` — for a source/project install, the non-empty
       ``UV_PROJECT_ENVIRONMENT`` value the wizard's environment held, as given
       (``workspace_venv_path`` is derived from it); ``None`` otherwise. The
@@ -472,6 +478,7 @@ class RuntimeProfile:
     runtime_matches_workspace: bool
     workspace_env_error: str | None = None
     uv_project_environment: str | None = None
+    workspace_env_unusable: bool = False
 
 
 # ``uv workspace dir`` reads manifests only: it runs no build backend, needs no
@@ -607,6 +614,7 @@ def _runtime_profile() -> RuntimeProfile:
     runtime_interpreter = Path(sys.executable)
     workspace_venv_path: Path | None = None
     workspace_env_error: str | None = None
+    workspace_env_unusable = False
     uv_project_environment: str | None = None
     if cwd_install_dir is not None:
         # Read once: the extras check and the registration use this one value.
@@ -643,6 +651,9 @@ def _runtime_profile() -> RuntimeProfile:
                     workspace_venv_path = env
                 else:
                     workspace_env_error = f"{env} is not a directory"
+        # ``_uv_workspace_root`` returns no error with a root, so an error beside
+        # one is about the environment path.
+        workspace_env_unusable = root is not None and workspace_env_error is not None
 
     # The interpreter's own directory against the environment's ``bin`` /
     # ``Scripts``, both normalized; the interpreter's final symlink is not
@@ -666,6 +677,7 @@ def _runtime_profile() -> RuntimeProfile:
         runtime_matches_workspace=runtime_matches_workspace,
         workspace_env_error=workspace_env_error,
         uv_project_environment=uv_project_environment,
+        workspace_env_unusable=workspace_env_unusable,
     )
 
 
@@ -2629,8 +2641,8 @@ def _check_extras(state: dict) -> tuple[list[str], str | None]:
 
     Source/project install: probes the interpreter of the environment
     ``uv run --directory <dir>`` uses — the one ``Next steps`` will actually
-    run. When uv could not name that environment, the environment has no
-    interpreter yet, or its interpreter could not be probed, the extras are
+    run. When uv could not name that environment, its path is not usable, it has
+    no interpreter yet, or its interpreter could not be probed, the extras are
     unchecked: no other interpreter stands in (#3523). Callers branch on
     :func:`_workspace_needs_sync` first, which shows a ``.venv`` not found sync
     line in place of this check.
@@ -2651,10 +2663,13 @@ def _check_extras(state: dict) -> tuple[list[str], str | None]:
     profile = state.get("_profile")
     source = profile is not None and profile.cwd_install_type in ("source", "project")
     if profile is not None and source and profile.workspace_env_error is not None:
-        return [], (
-            "could not ask uv which environment `uv run --directory "
-            f"{profile.cwd_install_dir}` uses: {profile.workspace_env_error}"
+        environment = f"`uv run --directory {profile.cwd_install_dir}` uses"
+        failed = (
+            f"the environment {environment} is not usable"
+            if profile.workspace_env_unusable
+            else f"could not ask uv which environment {environment}"
         )
+        return [], f"{failed}: {profile.workspace_env_error}"
     if profile is not None and source:
         ws_py = _workspace_python(state)
         if ws_py is None:

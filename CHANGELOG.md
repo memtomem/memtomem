@@ -5,6 +5,22 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Added
+
+- **A serial-novel continuity kit example (`examples/serial-novel/`).**
+  `novel.py`, a single standard-library file, keeps a long serial coherent
+  when an agent drafts the next episode on a schedule, for example from a
+  Hermes Agent cron job. Approved episodes in `canon/` are the source of
+  truth; the only memory a model writes is one validated JSON record per
+  approved episode, and character cards and the plot-thread ledger are
+  rebuilt from those records. A memtomem store private to each novel indexes
+  approved text and records so older details can be recalled; without
+  memtomem the kit ranks records from the files alone. Each `next` run emits
+  exactly one task (error, record extraction or draft) or a no-op line that
+  lets Hermes skip the model call. Several novels run as separate folders and
+  jobs. The example includes a synthetic eight-episode sample, ten retrieval
+  cases and tests, which are skipped on Windows because the kit uses `fcntl`.
+
 ### Changed
 
 - **`mem_do` help for the `context` category points at `context_compose` (#3839).** The name
@@ -34,6 +50,21 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **A Notion or Obsidian import keeps going when indexing one file raises (#3185).** Only a
+  redaction refusal or a policy restamp used to be caught: any other exception — a write race
+  the engine asks to retry, a sidecar wait that ran out — ended the call early with only that
+  error, leaving the files indexed before it untagged, the session unflagged and the files after
+  it unindexed. The file is now listed under `Written, indexing not confirmed` with the message the
+  tool would have shown, the import finishes, and a retryable failure says to re-index that file
+  with `mem_index` (importing again would rewrite it from the source).
+- **`mm init` no longer says it could not ask uv when the environment path is what is wrong
+  (#3905).** In a source checkout or a project, when uv named the workspace root but the
+  environment path was not a directory, was a symlink to a missing target, could not be read, or
+  changed while it was being checked, the extras were reported as not checked behind "could not
+  ask uv which environment …". The message now says the environment `uv run --directory <dir>`
+  uses is not usable, followed by the same reason. When uv itself could not be asked, the message
+  is unchanged. In both cases the extras stay not checked, and `mm init --non-interactive` still
+  refuses a config that needs a required one.
 - **`mm web stop`, `mm daemon stop` and `mm upgrade` check, right before each signal, that the
   OS still reports the pid as the process that recorded it (#3490).** A held pid-file lock
   does not say the pid in the file is the holder's: a new holder that has locked but not yet
