@@ -8,11 +8,11 @@ mcp_extras = ["onnx"]
 extra_tools = ["mem_update_coverage"]
 
 [plugins]
-claude_version = "0.5.53"
-codex_version = "0.3.51"
+claude_version = "0.5.54"
+codex_version = "0.3.52"
 automation_version = "0.3.30"
-opencode_version = "0.3.46"
-kimi_version = "0.2.39"
+opencode_version = "0.3.47"
+kimi_version = "0.2.40"
 hermes_version = "0.1.32"
 hermes_memory_version = "0.2.2"
 antigravity_version = "0.2.29"
@@ -125,10 +125,9 @@ title = "Set up memtomem"
 description = "Set up and verify a first memtomem memory source, or initialize this repository's project memory tier. Use for onboarding, choosing an index path, confirming that search works, or making project memory ready with `project`."
 user_scope_description = "Set up and verify a first memtomem memory source. Use for onboarding, choosing an index path, or confirming that search works."
 tools = ["mem_status", "mem_index", "mem_search"]
-# Exact commands: the project tier step reads the working directory and whether it holds
-# `.git`, the same rule `mm mem init` uses to pick its root. `mm mem init` itself is not
-# granted, so Claude's permission prompt asks as well as the workflow.
-claude_host_tools = ["Bash(pwd -P)", "Bash(test -e .git)"]
+# No Bash grant: the skill pre-approves neither the pinned `mm mem init` dry run nor the run,
+# so the host's own permission settings decide, as well as the workflow's question. `uvx`
+# resolves and runs packages before the dry run's no-write guarantee starts (#3797).
 effect = "mixed"
 implicit = false
 argument_hint = "[path|project]"

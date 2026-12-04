@@ -21,6 +21,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   Dispatch describes such a name by its length, and help's list of unknown keys shows at most
   five, each over 64 characters by its length, and ends with `and N more` when more than five
   are unknown. One or two ordinary typos read as before.
+- **`setup project` asks on the root and tier `mm mem init --dry-run` reports (#3797).**
+  `/memtomem:setup project` (Codex and Kimi `memtomem-setup project`, OpenCode
+  `/memtomem-setup project`) worked out the root itself from the working directory and whether
+  it held `.git`, so it ran only from the repository's top folder and restated a rule the CLI
+  owns. It now runs the pinned `mm mem init --dry-run --json --scope project_local`, stops on a
+  refusal or an unexpected report, shows the root, tier and current state, says what a run may
+  change whatever that state is, and asks. After a yes it runs the dry run again, stops if the
+  scope, root, tier or config directory changed, and then runs the command, also when the
+  report said `ready`. The Claude Code skill no longer pre-approves `pwd -P` and
+  `test -e .git` and grants no Bash command; Claude Code's permission settings decide.
 
 ### Fixed
 
@@ -128,6 +138,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   Approving a formation candidate (`mem_candidate_review`) that hits such a timeout quarantines
   the candidate as `write_uncertain`, as it already did when the indexer refused the appended
   entry, so it cannot be approved and appended again.
+
+- **`mm init --non-interactive` in a checkout whose environment has no interpreter no longer
+  asks its own interpreter for the extras (#3523).** In a source checkout or a project where uv
+  names an environment that has no interpreter, `--provider onnx` or `--tokenizer kiwipiepy`
+  was refused or let through by whether the `mm` running the wizard had fastembed or
+  kiwipiepy, which is not the environment the configured commands run in. When the
+  environment's path is not there yet, the config is now written and the summary prints the
+  sync to run, after the extras the config needs (for a project always; for a source checkout
+  unless its root already shows them requested), so "init, then sync" scripts work, and the
+  wizard's ONNX and Korean steps stop saying the scripted run would refuse. Anything else at
+  that path that holds no interpreter — a directory without one, a file, a symlink to a missing
+  target, or on macOS and Linux a path that runs through a file — is reported as not checked,
+  and the scripted run refuses a config that needs one.
 
 ## [0.7.16] — 2026-12-02
 

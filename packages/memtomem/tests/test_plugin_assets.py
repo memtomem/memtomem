@@ -318,18 +318,27 @@ def test_claude_setup_skill_carries_the_registration_check(workflow: str) -> Non
     assert sidecar.is_file(), "Claude-only appendix moved; update the renderer sidecar path"
 
 
-def _fenced_lines(text: str) -> list[str]:
-    """Stripped lines inside ``` fences, list-item indentation removed."""
-    fenced: list[str] = []
-    inside = False
-    for line in text.splitlines():
+def _fenced_blocks(text: str) -> list[tuple[int, list[str]]]:
+    """Each ``` block as (offset of its opening fence, its stripped lines).
+
+    Only a bare ``` closes a block, as in Markdown, so a stray ```bash inside a block does not
+    end it early; an unclosed block fails rather than running to the end of the text.
+    """
+    blocks: list[tuple[int, list[str]]] = []
+    offset = 0
+    current: list[str] | None = None
+    for line in text.splitlines(keepends=True):
         stripped = line.strip()
-        if stripped.startswith("```"):
-            inside = not inside
-            continue
-        if inside:
-            fenced.append(stripped)
-    return fenced
+        if current is None and stripped.startswith("```"):
+            current = []
+            blocks.append((offset, current))
+        elif current is not None and stripped == "```":
+            current = None
+        elif current is not None:
+            current.append(stripped)
+        offset += len(line)
+    assert current is None, "unclosed ``` block"
+    return blocks
 
 
 def test_setup_project_initializes_the_tier_only_through_mm_mem_init() -> None:
@@ -338,16 +347,17 @@ def test_setup_project_initializes_the_tier_only_through_mm_mem_init() -> None:
     Without a command to run, an agent asked to set up project memory created the tier
     directory and appended to ``~/.memtomem/config.json`` itself, skipping the ``.gitignore``
     guard that ``mm mem init`` writes first. Every project-render surface must carry the
-    command as one fenced line pinned to this release, the rule against doing the work by
-    hand, the consent gate, and the no-path rule (the root is never substituted into a shell
-    command). The user renders, whose hosts have no project, must not gain any of it.
+    pinned dry run and the pinned run as the only fenced commands, the rule against doing the
+    work by hand, and the consent gate. The root is the one the CLI's own dry run reports
+    (#3797), never one the workflow derives or substitutes into a shell command. The user
+    renders, whose hosts have no project, must not gain any of it.
     """
     contract = _contract()
     version = contract["core"]["version"]
     setup = next(row for row in contract["workflows"] if row["id"] == "setup")
-    pinned = (
-        f"uvx --python 3.12 --from 'memtomem[onnx]=={version}' mm mem init --scope project_local"
-    )
+    launcher = f"uvx --python 3.12 --from 'memtomem[onnx]=={version}'"
+    pinned = f"{launcher} mm mem init --scope project_local"
+    dry_run = f"{launcher} mm mem init --dry-run --json --scope project_local"
     rendered = _renderer().expected_files()  # type: ignore[attr-defined]
     opencode = _opencode_commands(rendered[_ROOT / "packages/opencode-memtomem/src/generated.ts"])
     project_surfaces = {
@@ -361,35 +371,53 @@ def test_setup_project_initializes_the_tier_only_through_mm_mem_init() -> None:
         head = text.index("## Project memory tier")
         tail = text.find("\n## ", head + 1)
         section = text[head:] if tail == -1 else text[head:tail]
-        # The section's only executed form is the pinned command, alone in its block: no
-        # `cd`, no substituted root, no second command beside it.
-        assert _fenced_lines(section) == [pinned], label
+        # The section's only executed forms are the pinned dry run and the pinned run, each
+        # alone in its own block: no `cd`, no substituted root, no other command beside them.
+        blocks = _fenced_blocks(section)
+        assert [lines for _, lines in blocks] == [[dry_run], [pinned]], label
+        dry_run_at, run_at = (offset for offset, _ in blocks)
         flat_section = " ".join(section.split())
         for phrase in (
             "Only `mm mem init` creates and registers this tier.",
             "Never create `.memtomem/` or anything in it, never edit `.gitignore` or "
             "`~/.memtomem/config.json`, and never register the tier through an MCP tool call",
             "not when a step below fails, is refused, or goes unanswered",
-            # The root is the rule `mm mem init` applies, not Git's answer (#3788 review:
-            # `GIT_DIR`/`GIT_WORK_TREE` made Git name a directory the CLI does not use).
-            "the command runs only in a directory that itself holds `.git`",
-            "Run `pwd -P` and `test -e .git`: the directory `pwd -P` printed is `<root>` when "
-            "`test -e .git` exits 0.",
-            "Git is not asked",
-            "When `test -e .git` exits non-zero, do not change directory: stop",
-            "appends memtomem's block to `<root>/.gitignore`",
+            # The root and tier are the dry run's answer (#3797), not a rule restated here
+            # (#3788 review: Git's answer and the workflow's restatement both drifted).
+            "Count the output lines that parse as a JSON object",
+            "Stop if the command exits non-zero or that count is not exactly one.",
+            "When the report's `refusal` is not `null`, stop and report the refusal's `reason` "
+            "and `message` as printed; otherwise stop if `project_root` or `tier_dir` is "
+            "missing.",
+            # A stop names where the dry run ran: in a monorepo, the enclosing Git root is a
+            # different project from a nested one the dry run refused.
+            "When you stop, give the user the command in step 4 and the directory the dry run "
+            "ran in; a run from another directory acts on that directory's project, so it starts "
+            "again with a dry run there.",
+            "`<root>` is the report's `project_root` and `<tier>` its `tier_dir`.",
+            # The disclosure does not shrink when the report says `ready`: the second dry run
+            # does not compare the fields that decide what a run writes.
+            "Tell the user what the command may change, whatever the report says",
+            "appends memtomem's block to `<root>/.gitignore` when the block is missing",
             "~/.memtomem/config.json`, which every project on this machine shares",
-            "After the yes, run `pwd -P` once more in the shell that will run the command; if it "
-            "no longer prints `<root>`, stop and give the command.",
+            "creates `~/.memtomem/` and its lock file when absent",
             "Then ask whether to run it, and wait for the reply.",
             "Run it only on a yes to that question; the request that started this workflow is "
             "not that answer.",
             "In a non-interactive context (a subagent or scripted run with nobody to ask), or "
             "when the user declines or does not answer, do not run it: stop and give the command.",
+            "After the yes, run the same dry-run command again from the same working directory "
+            "and check its report as in step 1.",
+            "If its `scope`, `project_root`, `tier_dir` or `config_dir_resolved` differs from "
+            "the first report, stop: give both values and the command.",
+            # A dry run reports state; it does not predict the run, so `ready` never skips it.
+            "Run the command from that same working directory, also when the report said `ready`:",
+            # The installed-CLI alternative is bound to the same directory as the dry run too.
+            "A user who already has the CLI installed can run `mm mem init --scope "
+            "project_local` from that same working directory instead.",
             "Do not retry it and do not work around it.",
             "`Already initialized: … Nothing to do.`",
-            "Look for a `Project sources` row that, with a leading `~` expanded, is "
-            "`<root>/.memtomem/memories.local`",
+            "Look for a `Project sources` row that, with a leading `~` expanded, is `<tier>`",
             "The tier is ready for this session when that row is there and `Project root:`",
             "with a leading `~` expanded and without a trailing ` (bound)`, is `<root>`.",
             "the row is there but `Project root:` names another directory (give both paths)",
@@ -398,14 +426,22 @@ def test_setup_project_initializes_the_tier_only_through_mm_mem_init() -> None:
             assert phrase in flat_section, (label, phrase)
         # Disclosure, then the question, then the command, then the status check: an agent
         # that runs first and explains afterwards has not asked.
-        post_status = re.search(r"Then call `(memtomem_)?mem_status`", flat_section)
-        assert post_status is not None, label
         assert "git rev-parse" not in flat_section, label
+        assert "pwd -P" not in flat_section, label
+
+        def at(pattern: str) -> int:
+            # The raw section, so the fence offsets compare; prose may wrap at any space.
+            found = re.search(r"\s+".join(pattern.split()), section)
+            assert found is not None, (label, pattern)
+            return found.start()
+
         positions = [
-            flat_section.index("Tell the user what the command may change"),
-            flat_section.index("Then ask whether to run it"),
-            flat_section.index(pinned),
-            post_status.start(),
+            dry_run_at,
+            at("Tell the user what the command may change"),
+            at("Then ask whether to run it"),
+            at("After the yes, run the same dry-run command again"),
+            run_at,
+            at(r"Then call `(memtomem_)?mem_status`"),
         ]
         assert positions == sorted(positions), (label, positions)
         flat = " ".join(text.split())
@@ -2788,9 +2824,6 @@ async def test_harvest_codex_lookup_selects_codex_memory_through_real_retrieval(
 # an exact command, which Claude matches as written with nothing appended (#3579).
 _GIT_INSPECT_GRANTS = ["Bash(git rev-parse:*)", "Bash(git status:*)"]
 _CLAUDE_BASH_GRANTS: dict[str, list[str]] = {
-    # Two exact read-only commands. `mm mem init` stays behind Claude's own permission
-    # prompt, so the user is asked by the host as well as by the workflow (#3788).
-    "setup": ["Bash(pwd -P)", "Bash(test -e .git)"],
     "handoff": _GIT_INSPECT_GRANTS,
     "brief": _GIT_INSPECT_GRANTS,
     "harvest": [

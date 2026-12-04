@@ -2106,6 +2106,13 @@ function activateTab(tabName, opts = {}) {
   // Tab-specific loads
   if (tabName === 'home') { STATE.homeStale = false; loadDashboard(); renderPinnedSection(); }
   if (tabName === 'sources') {
+    // The desktop tree reselects the open file on render. Mobile keeps its
+    // drill-down pane, so refresh stale cards here unless a jump will browse.
+    if (STATE.sourcesBrowserStale && STATE.browsedSource && !STATE.pendingActivatePath
+        && window.matchMedia?.('(max-width: 760px)').matches
+        && panel?.querySelector('.sources-layout.mobile-detail')) {
+      _requestBrowserRefresh(STATE.browsedSource);
+    }
     STATE.sourcesBrowserStale = false;
     // Single Sources panel: pull memory-dirs status + indexed sources
     // in one round trip. Vendor grouping is the only classification
@@ -6683,6 +6690,16 @@ function _renderMemorySourceItem(s, maxChunks) {
   return item;
 }
 
+function _sourcesMobileBackButton() {
+  const back = document.createElement('button');
+  back.type = 'button';
+  back.className = 'sources-mobile-back btn-ghost';
+  back.dataset.i18n = 'sources.back_to_list';
+  back.textContent = t('sources.back_to_list');
+  back.addEventListener('click', () => _setSourcesMobileDetail(false));
+  return back;
+}
+
 async function browseSource(path, limit = 100, enterMobileDetail = false) {
   const gen = ++_browseGen;
   STATE.browsedSource = path;
@@ -6690,6 +6707,7 @@ async function browseSource(path, limit = 100, enterMobileDetail = false) {
   // This browse fetches the source afresh: a held refresh is satisfied by it,
   // or belongs to a source no longer shown.
   STATE.browserRefreshPending = null;
+  STATE.sourcesBrowserStale = false;
   const browser = qs('chunks-browser');
   panelLoading(browser);
   try {
@@ -6702,14 +6720,11 @@ async function browseSource(path, limit = 100, enterMobileDetail = false) {
     const header = document.createElement('div');
     header.className = 'chunks-browser-header';
     header.innerHTML = `
-      <button type="button" class="sources-mobile-back btn-ghost" data-i18n="sources.back_to_list">${escapeHtml(t('sources.back_to_list'))}</button>
       <span class="file-path">${escapeHtml(path)}</span>
       <span class="badge badge-blue">${escapeHtml(t(data.total === 1 ? 'home.source_chunks_one' : 'home.source_chunks_other', { count: data.total }))}</span>
       <span class="chunks-browser-info">${escapeHtml(t('chunks.shown_of_total', { shown: data.chunks.length, total: data.total }))}</span>
     `;
-    header.querySelector('.sources-mobile-back')?.addEventListener('click', () => {
-      _setSourcesMobileDetail(false);
-    });
+    header.prepend(_sourcesMobileBackButton());
     if (data.chunks.length < data.total) {
       const loadAllBtn = document.createElement('button');
       loadAllBtn.className = 'btn-ghost btn-xs chunks-load-all-btn';
@@ -6922,6 +6937,9 @@ async function browseSource(path, limit = 100, enterMobileDetail = false) {
   } catch (err) {
     if (gen !== _browseGen) return;
     browser.innerHTML = `<div class="empty-state"><p>Error: ${escapeHtml(err.message)}</p></div>`;
+    if (browser.closest('.sources-layout.mobile-detail')) {
+      browser.prepend(_sourcesMobileBackButton());
+    }
   }
 }
 
