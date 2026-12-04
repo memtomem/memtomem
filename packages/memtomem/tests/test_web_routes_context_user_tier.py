@@ -134,6 +134,34 @@ def _make_user_agent(home: Path, name: str, content: str = _AGENT_CONTENT) -> Pa
 
 class TestUserTierSync:
     @pytest.mark.anyio
+    @pytest.mark.parametrize(
+        ("kind", "seed", "name"),
+        [
+            ("skills", _make_user_skill, "uskill"),
+            ("agents", _make_user_agent, "uagent"),
+            ("commands", _make_user_command, "ucmd"),
+        ],
+    )
+    async def test_targeted_push_discloses_and_writes_only_selected_hosts(
+        self, client: AsyncClient, home: Path, kind, seed, name
+    ):
+        seed(home, name)
+        path = f"/api/context/{kind}/sync?target_scope=user"
+        body = {"runtimes": ["claude", "claude"]}
+        dst = home / ".claude" / kind / (name if kind == "skills" else f"{name}.md")
+
+        preview = await client.post(path, json=body)
+        assert preview.status_code == 200
+        assert preview.json()["host_targets"] == [str(dst)]
+        assert not dst.exists()
+
+        applied = await client.post(path, json={**body, "allow_host_writes": True})
+        assert applied.status_code == 200
+        assert [row["runtime"] for row in applied.json()["generated"]] == [f"claude_{kind}"]
+        assert dst.exists()
+        assert not (home / ".gemini" / kind).exists()
+
+    @pytest.mark.anyio
     async def test_no_flag_returns_envelope_literal_and_never_calls_engine(
         self, client: AsyncClient, home: Path, monkeypatch: pytest.MonkeyPatch
     ):
@@ -184,6 +212,7 @@ class TestUserTierSync:
                 {
                     "scope": "user",
                     "surface": "web_context_skills_sync",
+                    "runtimes": None,
                     "force_unsafe": False,
                 },
             )  # type: ignore[attr-defined]
@@ -253,6 +282,7 @@ class TestUserTierSync:
                 "on_drop": "warn",
                 "scope": "user",
                 "surface": "web_context_agents_sync",
+                "runtimes": None,
                 "force_unsafe": False,
             }
         ]
@@ -261,6 +291,7 @@ class TestUserTierSync:
                 "on_drop": "warn",
                 "scope": "user",
                 "surface": "web_context_commands_sync",
+                "runtimes": None,
                 "force_unsafe": False,
             }
         ]

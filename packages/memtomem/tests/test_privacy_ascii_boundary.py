@@ -131,7 +131,7 @@ def test_the_set_differs_from_the_one_before_3298_only_in_how_boundaries_are_spe
     assert len(_REWRITTEN) == 10
 
 
-def test_the_browsers_jwt_rule_differs_from_the_one_sent_before_only_in_its_boundaries():
+def test_the_old_jwt_rule_differs_from_the_browsers_before_3298_only_in_its_boundaries():
     assert _with_word_boundaries(privacy._JWT_RULE_OLD) == _BROWSER_JWT_RULE_WITH_WORD_BOUNDARIES
 
 
@@ -143,7 +143,7 @@ def test_a_rewritten_rule_matches_what_an_ascii_word_boundary_matches(index):
         assert _spans(rule, text) == _spans(reference, text), repr(text)
 
 
-def test_the_browsers_jwt_rule_matches_what_an_ascii_word_boundary_matches():
+def test_the_old_jwt_rule_matches_what_an_ascii_word_boundary_matches():
     rule = re.compile(privacy._JWT_RULE_OLD)
     reference = re.compile(_BROWSER_JWT_RULE_WITH_WORD_BOUNDARIES.replace(r"\b", r"(?a:\b)"))
     for text in _texts(_JWT_INDEX, _NEIGHBOURS):

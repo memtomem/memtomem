@@ -11,15 +11,22 @@ process so a regression fails instead of hanging the suite.
 ``scan()`` reports the old rule's match starts too: the new rule may begin a
 match at a later ``eyJ`` in the same run, and ``scan()`` moves it back, so
 redaction and the audit commands see the same spans as before.
+
+The browser gets ``privacy._JWT_RULE_JS``, the new rule without possessive
+quantifiers (#3271). Here it must give the new rule's spans; how it runs in V8
+is ``tests-js/privacy-jwt-rule.test.mjs``, which reads the entry the server
+sends from a fixture this file pins.
 """
 
 from __future__ import annotations
 
+import json
 import random
 import re
 import subprocess
 import sys
 import textwrap
+from pathlib import Path
 
 import pytest
 
@@ -27,6 +34,7 @@ from memtomem import privacy
 
 OLD_JWT_RULE = re.compile(privacy._JWT_RULE_OLD)
 NEW_JWT_RULE = re.compile(privacy._JWT_RULE)
+BROWSER_JWT_RULE = re.compile(privacy._JWT_RULE_JS)
 JWT_INDEX = privacy.DEFAULT_PATTERNS.index(privacy._JWT_RULE)
 
 _ALPHABET = [*"ab9_-.", "eyJ", "-eyJ", "eyJAAAAAAAA", " ", "AAAAAAAA", "é", "\n", "가", "--"]
@@ -47,6 +55,8 @@ STRUCTURED = [
     "éeyJAAAAAAAA-eyJBBBBBBBB.CCCCCCCC.DDDDDDDD",
     "ab-eyJAAAAAAAA-eyJBBBBBBBB.CCCCCCCC.DDDDDDDD",
     "eyJAAAAAAAA.BBBBBBBB.CCCCCCCC-eyJAAAAAAAA-eyJBBBBBBBB.CCCCCCCC.DDDDDDDD",
+    # The first segment is only hyphens: the first captured run is empty.
+    "eyJ--------.BBBBBBBB.CCCCCCCC",
     "eyJ-" * 20,
     "eyJ-" * 20 + "AAAAAAAA.BBBBBBBB.CCCCCCCC",
     "hdr.eyJAAAAAAAA.BBBBBBBB.CCCCCCCC.extra",
@@ -76,6 +86,25 @@ def test_the_rule_alone_gives_the_same_answer_count_and_ends():
 def test_scan_reports_the_old_rules_spans():
     for text in _strings():
         assert _jwt_spans(text) == [m.span() for m in OLD_JWT_RULE.finditer(text)], repr(text)
+
+
+def test_the_browsers_copy_gives_the_rules_spans():
+    for text in _strings():
+        expected = [m.span() for m in NEW_JWT_RULE.finditer(text)]
+        assert [m.span() for m in BROWSER_JWT_RULE.finditer(text)] == expected, repr(text)
+
+
+def test_the_browsers_copy_is_what_the_server_sends():
+    assert privacy.JS_PATTERNS[JWT_INDEX] == {"pattern": privacy._JWT_RULE_JS, "flags": ""}
+
+
+def test_the_js_fixture_holds_the_live_rules():
+    # Regenerate with the two values below if this fails after a rule change.
+    fixture = Path(__file__).parents[1] / "tests-js/fixtures/privacy-jwt-rules.json"
+    assert json.loads(fixture.read_text(encoding="utf-8")) == {
+        "browser": privacy.JS_PATTERNS[JWT_INDEX],
+        "old": privacy._JWT_RULE_OLD,
+    }
 
 
 def test_a_later_start_in_the_same_run_is_moved_back():

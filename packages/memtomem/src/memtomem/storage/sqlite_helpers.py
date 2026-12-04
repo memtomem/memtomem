@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 import struct
 import sys
 import unicodedata
@@ -11,10 +12,24 @@ import json
 from datetime import datetime, timezone
 from fnmatch import fnmatch
 from functools import lru_cache
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
+from contextlib import contextmanager
 from pathlib import Path, PurePath
 
 from memtomem.models import NamespaceFilter, has_namespace_prefix
+
+
+@contextmanager
+def read_snapshot(db: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    # The leased connection cannot be reused while the deferred read snapshot is open.
+    owned = not db.in_transaction
+    if owned:
+        db.execute("BEGIN")
+    try:
+        yield db
+    finally:
+        if owned:
+            db.rollback()
 
 
 def serialize_f32(vector: list[float]) -> bytes:
@@ -381,7 +396,9 @@ def _identity_match(
     return False
 
 
-def is_under_any_root(target: str | Path, roots: Iterable[str | Path]) -> bool:
+def is_under_any_root(
+    target: str | Path, roots: Iterable[str | Path], *, resolved: bool = False
+) -> bool:
     """Whether ``target`` lies under any directory in ``roots``.
 
     The single containment rule for read-only index roots. It lives beside
@@ -433,17 +450,27 @@ def is_under_any_root(target: str | Path, roots: Iterable[str | Path]) -> bool:
     not refused. The same spelling still is. This is narrower than the probe
     this replaced, which guessed the answer from a neighbouring directory --
     and guessed it by writing into one.
+
+    ``resolved=True`` says ``target`` already is one resolution of the path,
+    taken by the caller when it read the file, and it is matched as given: one
+    spelling, no second resolution of the full path, so a path changed since
+    that resolution is not followed (#3306). The roots are matched as above,
+    and the identity check still looks up the target's spelling cut at a root's
+    depth.
     """
     if not roots:
         return False
+    if resolved:
+        given = (fold_path_form(str(target)),)
+        return any(_spellings_under_root(given, root) for root in roots)
     path = Path(target).expanduser()
-    resolved = norm_path(path)
+    full = norm_path(path)
     # ``norm_path`` would resolve the leaf too, which is exactly what this
     # second spelling must not do.
     entry = norm_path(path.parent).rstrip(os.sep) + os.sep + path.name
     # For a path with no symlink in it the two spellings are identical, which is
     # the common case; checking it twice doubles the stat calls per root.
-    spellings = (resolved,) if entry == resolved else (resolved, entry)
+    spellings = (full,) if entry == full else (full, entry)
     return any(_spellings_under_root(spellings, root) for root in roots)
 
 

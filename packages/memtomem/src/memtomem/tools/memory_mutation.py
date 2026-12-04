@@ -32,6 +32,7 @@ from memtomem.source_provenance import (
     EXCLUDED_AFTER_APPEND_NOTICE,
     ExcludedSourceError,
     ReadOnlySourceError,
+    RewriteTooLargeError,
     SourceMissingError,
     StaleSourceProvenanceError,
     UnmanagedSourceError,
@@ -314,6 +315,10 @@ async def mutate_source_and_reindex(
         if isinstance(exc, StaleSourceProvenanceError) and not mutation_completed:
             # No byte was written. In particular, do not reindex here: doing
             # so could erase the stale row and bless an unrelated replacement.
+            raise
+        if isinstance(exc, RewriteTooLargeError) and not mutation_completed:
+            # Refused at the rewrite's own read or before its write (#3843).
+            # Restoring the pre-image would overwrite whatever grew the file.
             raise
         if isinstance(exc, SourceChangedError) and not mutation_completed:
             # The write refused before putting a byte on disk (#2367), so there

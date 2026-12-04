@@ -1,0 +1,7 @@
+# memtomem 예제용 합성 소설. 인물·장소는 모두 지어낸 것이다.
+[novel]
+slug = "misty"
+title = "물안개 등대"
+
+[numbering]
+width = 4

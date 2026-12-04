@@ -1,0 +1,75 @@
+{
+  "description": "물안개 등대 샘플(8화)의 회수 과제. 작품 전용 저장소를 minimal 프로필(BM25)로 색인한 뒤 각 질의를 mm search 로 검색해, 기대 출처의 한 청크 안에 모든 조각이 있어야 통과한다. 경로는 작품 폴더 기준이다.",
+  "cases": [
+    {
+      "id": "key-drawer",
+      "query": "은색 열쇠 서랍",
+      "source_filter": "/memory/episodes/",
+      "expected": [{"source": "memory/episodes/ep-0001.md", "text": ["등대 1층 맨 아래 서랍", "숫자 7"]}],
+      "human_expectation": "열쇠를 처음 찾은 곳과 숫자 7을 1화 기록에서 회수한다."
+    },
+    {
+      "id": "wrist-injury",
+      "query": "손목 다쳤다",
+      "source_filter": "/memory/episodes/",
+      "expected": [{"source": "memory/episodes/ep-0002.md", "text": ["왼쪽 손목을 다쳤다"]}],
+      "human_expectation": "도윤의 부상이 왼쪽 손목임을 2화 기록에서 회수한다."
+    },
+    {
+      "id": "letter-verbatim",
+      "query": "일곱 번째 계단 잃어버린",
+      "source_filter": "/canon/",
+      "expected": [{"source": "canon/ep-0003.md", "text": ["일곱 번째 계단 아래, 네가 잃어버린 것이 있다."]}],
+      "human_expectation": "편지 문장을 확정 원고에서 그대로 회수한다."
+    },
+    {
+      "id": "full-moon-promise",
+      "query": "보름달 자정 방파제",
+      "source_filter": "/memory/episodes/",
+      "expected": [{"source": "memory/episodes/ep-0004.md", "text": ["보름달 뜨는 밤 자정에 방파제 끝"]}],
+      "human_expectation": "약속의 시각과 장소를 4화 기록에서 회수한다."
+    },
+    {
+      "id": "handwriting-belief",
+      "query": "필체 가계부",
+      "source_filter": "/memory/episodes/",
+      "expected": [{"source": "memory/episodes/ep-0005.md", "text": ["[윤서연]", "가계부 글씨와 같다", "(믿음)"]}],
+      "human_expectation": "필체 일치는 서연만 아는 믿음으로 기록돼 있다."
+    },
+    {
+      "id": "new-cast-miran",
+      "query": "오미란 매표소",
+      "source_filter": "/memory/episodes/",
+      "expected": [{"source": "memory/episodes/ep-0005.md", "text": ["오미란", "선착장 매표소"]}],
+      "human_expectation": "5화에 새로 등록된 인물과 위치를 회수한다."
+    },
+    {
+      "id": "key-moved",
+      "query": "외투 안주머니",
+      "source_filter": "/memory/episodes/",
+      "expected": [{"source": "memory/episodes/ep-0006.md", "text": ["외투 안주머니에 있다"]}],
+      "human_expectation": "열쇠의 현재 위치가 6화에서 외투 안주머니로 바뀌었다."
+    },
+    {
+      "id": "reader-only",
+      "query": "배를 띄웠고",
+      "source_filter": "/memory/episodes/",
+      "expected": [{"source": "memory/episodes/ep-0007.md", "text": ["[독자, 강만석]", "배를 띄웠고"]}],
+      "human_expectation": "만석의 비밀은 독자와 만석만 안다."
+    },
+    {
+      "id": "closed-thread",
+      "query": "편지를 보낸 사람",
+      "source_filter": "/memory/episodes/",
+      "expected": [{"source": "memory/episodes/ep-0008.md", "text": ["닫힘", "편지를 보낸 사람"]}],
+      "human_expectation": "편지 떡밥이 8화에서 닫혔다."
+    },
+    {
+      "id": "days-to-full-moon",
+      "query": "보름까지 엿새",
+      "source_filter": "/memory/episodes/",
+      "expected": [{"source": "memory/episodes/ep-0006.md", "text": ["보름까지 엿새"]}],
+      "human_expectation": "6화가 끝날 때 보름까지 엿새가 남았다."
+    }
+  ]
+}
