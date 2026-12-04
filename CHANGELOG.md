@@ -40,6 +40,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   own value can select a different environment; a client that expands `${…}` in env values can
   change the value; and a shell with a different value can run the `uv` commands `mm init`
   prints against a different environment.
+- **A namespace rename or assign whose budget runs out between locks still takes the next lock
+  when it is free (#3883).** It used to give up without asking and report the namespace as
+  busy although nobody held the lock; it now asks each lock it reaches, without waiting once
+  the budget is spent, as indexing already did (#3849).
 - **On Windows, a live-collection credential is kept under one Credential Manager target, so
   an older token cannot come back (#3856).** When a credential was replaced, keyring's Windows
   backend copied the existing one to a second
