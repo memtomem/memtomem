@@ -129,6 +129,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   the candidate as `write_uncertain`, as it already did when the indexer refused the appended
   entry, so it cannot be approved and appended again.
 
+- **`mm init --non-interactive` in a checkout whose environment has no interpreter no longer
+  asks its own interpreter for the extras (#3523).** In a source checkout or a project where uv
+  names an environment that has no interpreter, `--provider onnx` or `--tokenizer kiwipiepy`
+  was refused or let through by whether the `mm` running the wizard had fastembed or
+  kiwipiepy, which is not the environment the configured commands run in. When the
+  environment's path is not there yet, the config is now written and the summary prints the
+  sync to run, after the extras the config needs (for a project always; for a source checkout
+  unless its root already shows them requested), so "init, then sync" scripts work, and the
+  wizard's ONNX and Korean steps stop saying the scripted run would refuse. Anything else at
+  that path that holds no interpreter — a directory without one, a file, a symlink to a missing
+  target, or on macOS and Linux a path that runs through a file — is reported as not checked,
+  and the scripted run refuses a config that needs one.
+
 ## [0.7.16] — 2026-12-02
 
 A patch with one security advisory: a click in a note rendered in the Web UI could run the UI's
