@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, Query
 
-from memtomem.web.deps import get_storage
+from memtomem.web.deps import get_project_context_root, get_storage
 from memtomem.web.routes._writer_wait import WRITER_BUSY_READ_DETAIL, writer_busy_as_503
 from memtomem.web.schemas.sessions import (
+    SessionEntitiesResponse,
+    SessionEntityOut,
     SessionEventsResponse,
     SessionEventOut,
     SessionOut,
@@ -46,3 +48,21 @@ async def get_session_events(
         events = await storage.get_session_events(session_id)
     out = [SessionEventOut(**e) for e in events]
     return SessionEventsResponse(session_id=session_id, events=out, total=len(out))
+
+
+@router.get("/{session_id:path}/entities", response_model=SessionEntitiesResponse)
+async def get_session_entities(
+    session_id: str,
+    storage=Depends(get_storage),
+    project_context_root=Depends(get_project_context_root),
+) -> SessionEntitiesResponse:
+    """List the visible entities currently indexed for chunks this session wrote."""
+    rows, reason = await storage.get_session_entities(
+        session_id, project_context_root=project_context_root
+    )
+    return SessionEntitiesResponse(
+        session_id=session_id,
+        status="incomplete" if reason else "complete",
+        reason=reason,
+        entities=None if reason else [SessionEntityOut(**row) for row in rows],
+    )

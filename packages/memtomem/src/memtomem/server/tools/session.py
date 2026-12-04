@@ -29,6 +29,7 @@ from memtomem.server.tools._provenance import (
     SUMMARY_PROVENANCE_FALLBACK,
     SUMMARY_PROVENANCE_MANUAL,
 )
+from memtomem.session_provenance import collect_provenance_chunk_ids
 from memtomem.summarization import SessionTooLargeError, summarize_session
 
 logger = logging.getLogger(__name__)
@@ -663,7 +664,7 @@ async def _maybe_auto_summarize(
     chunks: list
     use_provenance = provenance_enabled and not provenance_incomplete
     if use_provenance:
-        chunk_ids, invalid_reason = _collect_provenance_chunk_ids(events)
+        chunk_ids, invalid_reason = collect_provenance_chunk_ids(events)
         if invalid_reason is not None:
             logger.warning(
                 "auto_summary_provenance_fallback session_id=%s reason=%s",
@@ -764,53 +765,6 @@ async def _maybe_auto_summarize(
         return None, "empty output", [], None
     provenance = SUMMARY_PROVENANCE_EXACT if use_provenance else SUMMARY_PROVENANCE_FALLBACK
     return summary, None, chunks, provenance
-
-
-def _collect_provenance_chunk_ids(events: list[dict]) -> tuple[list[UUID], str | None]:
-    """Return the distinct ids from marked write-provenance events.
-
-    ``session_events.chunk_ids`` is shared with query/read events, so the
-    event marker — not a non-empty id list — is the authority. ``None`` is
-    not used for the empty case: a marked session with zero write events
-    authoritatively wrote nothing and must not widen into the legacy
-    namespace/time-window scan.
-
-    The failure reason is a fixed diagnostic token. Raw event values may
-    be caller supplied and can be secret-shaped, so they are never copied
-    into logs.
-    """
-    chunk_ids: list[UUID] = []
-    seen: set[UUID] = set()
-
-    for event in events:
-        metadata = event.get("metadata")
-        if not isinstance(metadata, dict) or metadata.get("provenance") != PROVENANCE_KIND:
-            continue
-
-        raw_ids = event.get("chunk_ids")
-        chunk_count = metadata.get("chunk_count")
-        if (
-            not isinstance(raw_ids, list)
-            or not isinstance(chunk_count, int)
-            or isinstance(chunk_count, bool)
-            or chunk_count < 0
-        ):
-            return [], "malformed_event"
-        if metadata.get("truncated") or chunk_count != len(raw_ids):
-            return [], "incomplete_event"
-
-        for raw_id in raw_ids:
-            if not isinstance(raw_id, str):
-                return [], "malformed_chunk_id"
-            try:
-                chunk_id = UUID(raw_id)
-            except ValueError:
-                return [], "malformed_chunk_id"
-            if chunk_id not in seen:
-                seen.add(chunk_id)
-                chunk_ids.append(chunk_id)
-
-    return chunk_ids, None
 
 
 class _SummaryArchive(NamedTuple):
