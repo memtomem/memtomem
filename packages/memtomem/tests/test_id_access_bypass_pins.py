@@ -24,7 +24,7 @@ import pytest
 
 from memtomem.models import Chunk, ChunkMetadata
 
-from helpers import fake_context_windows
+from helpers import fake_context_windows, session_span
 
 pytestmark = pytest.mark.asyncio
 
@@ -179,9 +179,7 @@ class TestMaintenanceTierStaysWholeStore:
         app = MagicMock()
         app.dedup_scanner.merge = AsyncMock(return_value=1)
         monkeypatch.setattr(dedup_decay, "_get_app_initialized", AsyncMock(return_value=app))
-        monkeypatch.setattr(
-            dedup_decay, "capture_session_for_untracked_write", AsyncMock(return_value=None)
-        )
+        monkeypatch.setattr(dedup_decay, "untracked_write", session_span())
         monkeypatch.setattr(dedup_decay, "flag_untracked_write", AsyncMock(return_value=None))
 
         result = await dedup_decay.mem_dedup_merge(
