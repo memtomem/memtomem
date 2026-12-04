@@ -2851,6 +2851,7 @@ def test_core_version_is_single_sourced_across_automation_assets() -> None:
         encoding="utf-8"
     )
     assert f"memtomem=={version}" in readme
+    assert f"`uv tool install --python 3.13 memtomem=={version}`" in readme
 
 
 @pytest.fixture

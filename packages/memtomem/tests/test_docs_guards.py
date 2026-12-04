@@ -2416,16 +2416,15 @@ class TestPython312CommandsSayWhatTheyNeed:
             "## Quick Start",
             (_PY312_NEEDS, _PY312_OFFLINE, _PY312_INSTALL, *_PY313_REMEDY),
         ),
-        # The "No install" registration sits in the collapsed install options under § 5.
-        (
-            "README.md",
-            "### 5. Open the Web UI (optional)",
-            (_PY312_NEEDS, "(#1-install)", "(docs/guides/mcp-clients.md#1-claude-code)"),
-        ),
         (
             "docs/guides/getting-started.md",
             "## Quickstart",
             (_PY312_NEEDS, _PY312_INSTALL, *_PY313_REMEDY),
+        ),
+        (
+            "docs/guides/getting-started.md",
+            "### Option A: From PyPI (recommended for most users)",
+            (_PY312_NEEDS, "(#prerequisites)"),
         ),
         (
             "docs/guides/getting-started.md",
@@ -2457,6 +2456,14 @@ class TestPython312CommandsSayWhatTheyNeed:
         (
             "docs/guides/integrations/claude-code.md",
             "## Hooks Automation Setup",
+            (_PY312_NEEDS, _PY312_INSTALL, *_PY313_REMEDY),
+        ),
+        # The automation bundle's own README, the same install as the guide's section above;
+        # its remedy pin is checked in test_plugin_assets.py too. It ships inside the plugin,
+        # so it states the remedy rather than linking to a guide section.
+        (
+            "packages/memtomem-claude-automation-plugin/README.md",
+            "# memtomem Automation for Claude Code",
             (_PY312_NEEDS, _PY312_INSTALL, *_PY313_REMEDY),
         ),
         (
@@ -2519,6 +2526,86 @@ class TestPython312CommandsSayWhatTheyNeed:
         prose = _unwrapped(section).casefold()  # a phrase may open a sentence
         missing = [phrase for phrase in phrases if phrase.casefold() not in prose]
         assert not missing, f"{path} {heading!r} lacks {missing}"
+
+    # Two options share the README's collapsed "Other install options" under § 5, so a row on
+    # that heading would let one option's note stand in for the other's. Each option is
+    # checked from its own marker to the next one instead.
+    # (start marker, end marker, whether the end marker is unique, launcher, phrases). The end
+    # is the first marker after the start; `</details>` also closes later blocks.
+    _README_SLICES = (
+        (
+            '<a id="minimal-install"></a>',
+            "**Project-scoped**",
+            True,
+            "uv tool install",
+            (_PY312_NEEDS, "(#1-install)"),
+        ),
+        (
+            "**No install**",
+            "</details>",
+            False,
+            "uvx",
+            (_PY312_NEEDS, "(#1-install)", "(docs/guides/mcp-clients.md#1-claude-code)"),
+        ),
+    )
+
+    @pytest.mark.parametrize(
+        ("start", "end", "end_unique", "launcher", "phrases"),
+        _README_SLICES,
+        ids=["minimal", "no-install"],
+    )
+    def test_readme_install_option_states_requirement(
+        self, start: str, end: str, end_unique: bool, launcher: str, phrases: tuple[str, ...]
+    ) -> None:
+        readme = _read(_REPO_ROOT / "README.md")
+        assert readme.count(start) == 1, start
+        if end_unique:
+            assert readme.count(end) == 1, end
+        begin = readme.index(start)
+        stop = readme.find(end, begin)
+        assert stop != -1, end
+        option = readme[begin:stop]
+        assert any(
+            _PYTHON_312.search(unit) and launcher in unit
+            for _, unit in _markdown_code_units(option)
+        ), f"README {start!r} teaches no `{launcher} --python 3.12` command"
+        prose = _unwrapped(option).casefold()
+        missing = [phrase for phrase in phrases if phrase.casefold() not in prose]
+        assert not missing, f"README {start!r} lacks {missing}"
+
+    def test_getting_started_option_a_note_counts_its_commands(self) -> None:
+        # The note says "Both `--python 3.12` installs in this section"; the row above only
+        # needs one such command to exist.
+        section = _heading_section(
+            _read(_GUIDES / "getting-started.md"),
+            "### Option A: From PyPI (recommended for most users)",
+        )
+        installs = [
+            unit
+            for _, unit in _markdown_code_units(section)
+            if _PYTHON_312.search(unit) and "uv tool install" in unit
+        ]
+        assert len(installs) == 2, installs
+        assert "Both `--python 3.12` installs in this section" in _unwrapped(section)
+
+    def test_cli_reference_install_line_states_requirement(self) -> None:
+        """The CLI reference's install line sits in a section hundreds of lines long, so the
+        note is pinned to the paragraph that holds the command."""
+        from markdown_it import MarkdownIt
+
+        tokens = MarkdownIt("commonmark").parse(_read(_GUIDES / "reference" / "data-config-cli.md"))
+        paragraphs = [
+            inline
+            for opening, inline in zip(tokens, tokens[1:])
+            if opening.type == "paragraph_open" and "Install the CLI:" in inline.content
+        ]
+        assert len(paragraphs) == 1, len(paragraphs)
+        [paragraph] = paragraphs
+        spans = [child.content for child in paragraph.children or [] if child.type == "code_inline"]
+        assert "uv tool install --python 3.12 'memtomem[all]'" in spans, spans
+        prose = _unwrapped(paragraph.content)
+        assert _PY312_NEEDS in prose, prose
+        assert "(../getting-started.md#prerequisites)" in prose, prose
 
     def test_getting_started_prerequisite_names_python_312(self) -> None:
         section = _heading_section(_read(_GUIDES / "getting-started.md"), "## Prerequisites")
