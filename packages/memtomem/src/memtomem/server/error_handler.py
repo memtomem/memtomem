@@ -35,6 +35,20 @@ _KNOWN_EXCEPTIONS = (
 )
 
 
+def public_error_text(exc: Exception) -> str:
+    """The text :func:`tool_handler` shows a caller for ``exc``, without its prefix.
+
+    ``public_message`` stands in for ``str(exc)`` when a ``Mem2MemError`` has
+    one; a type that is neither retryable, permanent nor known is wrapped as
+    an internal error naming its class. For a tool that reports a failure
+    inside its own reply instead of letting it reach the decorator.
+    """
+    msg = exc.public_message if isinstance(exc, Mem2MemError) and exc.public_message else str(exc)
+    if isinstance(exc, (RetryableError, PermanentError, *_KNOWN_EXCEPTIONS)):
+        return msg
+    return f"internal error ({type(exc).__name__}: {msg})"
+
+
 def tool_handler(fn):
     """Wrap an async tool function with standardised error handling.
 
@@ -48,17 +62,11 @@ def tool_handler(fn):
             return await fn(*args, **kwargs)
         except Exception as exc:
             logger.error("%s failed: %s", fn.__name__, exc, exc_info=True)
-            msg = (
-                exc.public_message
-                if isinstance(exc, Mem2MemError) and exc.public_message
-                else str(exc)
-            )
+            text = public_error_text(exc)
             if isinstance(exc, RetryableError):
-                return f"Error (retryable): {msg}"
+                return f"Error (retryable): {text}"
             if isinstance(exc, PermanentError):
-                return f"Error (permanent): {msg}"
-            if isinstance(exc, _KNOWN_EXCEPTIONS):
-                return f"Error: {msg}"
-            return f"Error: internal error ({type(exc).__name__}: {msg})"
+                return f"Error (permanent): {text}"
+            return f"Error: {text}"
 
     return wrapper
