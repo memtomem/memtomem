@@ -16,8 +16,8 @@ from memtomem.server.error_handler import public_error_text, tool_handler
 from memtomem.server.helpers import _check_embedding_mismatch
 from memtomem.server.tool_registry import register
 from memtomem.server.tools._provenance import (
-    capture_session_for_untracked_write,
     flag_untracked_write,
+    untracked_write,
 )
 from memtomem.storage.base import WRITER_WAIT_S
 from memtomem.storage.sqlite_helpers import leaf_names_own_key, norm_path, own_leaf_key
@@ -360,75 +360,75 @@ async def mem_import_notion(
     # summarizing them would describe someone else's notes as this
     # session's output. But it does change the session's chunk set, so
     # the session must stop claiming its provenance is the whole story.
-    # Captured before the import's awaits so a session that ends midway
-    # still gets the flag.
-    provenance_session_id = await capture_session_for_untracked_write(app)
-    export_path = resolve_client_path(app, path)
+    # Spanned from before the import's awaits, so a session that ends midway
+    # still gets the flag (#3895).
+    async with untracked_write(app) as provenance_session_id:
+        export_path = resolve_client_path(app, path)
 
-    if not export_path.exists():
-        return f"Error: Path not found: {export_path}"
+        if not export_path.exists():
+            return f"Error: Path not found: {export_path}"
 
-    try:
-        memory_dir = require_user_base(
-            app.config.indexing.memory_dirs, app.config.indexing.project_memory_dirs
+        try:
+            memory_dir = require_user_base(
+                app.config.indexing.memory_dirs, app.config.indexing.project_memory_dirs
+            )
+        except ConfigError as exc:
+            return f"Error: {exc}"
+        output_dir = memory_dir / "_imported" / "notion"
+
+        from memtomem.config import classify_scope
+
+        scope, _ = classify_scope(output_dir, app.config.indexing.project_memory_dirs)
+        blocked_paths: list[str] = []
+        excluded_paths: list[str] = []
+        symlink_paths: list[str] = []
+        read_only_paths: list[str] = []
+        source_symlink_paths: list[str] = []
+        written_text: dict[Path, str] = {}
+        imported = await import_notion(
+            export_path,
+            output_dir,
+            force_unsafe=force_unsafe,
+            scope=scope,
+            blocked_paths=blocked_paths,
+            index_guard=app.index_engine,
+            excluded_paths=excluded_paths,
+            symlink_paths=symlink_paths,
+            read_only_paths=read_only_paths,
+            source_symlink_paths=source_symlink_paths,
+            written_text=written_text,
         )
-    except ConfigError as exc:
-        return f"Error: {exc}"
-    output_dir = memory_dir / "_imported" / "notion"
 
-    from memtomem.config import classify_scope
+        # Refusals first: an import that also hit the redaction guard must still say
+        # that some targets were refused for a different reason (#2488).
+        if not imported and (
+            excluded_paths or symlink_paths or read_only_paths or source_symlink_paths
+        ):
+            return (
+                f"Notion import wrote nothing: {len(excluded_paths)} target(s) excluded from "
+                f"indexing, {len(symlink_paths)} target(s) are symbolic links, "
+                f"{len(read_only_paths)} target(s) under a read-only index root, "
+                f"{len(source_symlink_paths)} source file(s) are symbolic links or outside "
+                f"the export, "
+                f"{len(blocked_paths)} file(s) blocked by the redaction guard."
+            )
+        if not imported and blocked_paths:
+            return f"Notion import blocked by redaction guard: {len(blocked_paths)} file(s)."
+        if not imported:
+            return "No markdown files found in the Notion export."
 
-    scope, _ = classify_scope(output_dir, app.config.indexing.project_memory_dirs)
-    blocked_paths: list[str] = []
-    excluded_paths: list[str] = []
-    symlink_paths: list[str] = []
-    read_only_paths: list[str] = []
-    source_symlink_paths: list[str] = []
-    written_text: dict[Path, str] = {}
-    imported = await import_notion(
-        export_path,
-        output_dir,
-        force_unsafe=force_unsafe,
-        scope=scope,
-        blocked_paths=blocked_paths,
-        index_guard=app.index_engine,
-        excluded_paths=excluded_paths,
-        symlink_paths=symlink_paths,
-        read_only_paths=read_only_paths,
-        source_symlink_paths=source_symlink_paths,
-        written_text=written_text,
-    )
-
-    # Refusals first: an import that also hit the redaction guard must still say
-    # that some targets were refused for a different reason (#2488).
-    if not imported and (
-        excluded_paths or symlink_paths or read_only_paths or source_symlink_paths
-    ):
-        return (
-            f"Notion import wrote nothing: {len(excluded_paths)} target(s) excluded from "
-            f"indexing, {len(symlink_paths)} target(s) are symbolic links, "
-            f"{len(read_only_paths)} target(s) under a read-only index root, "
-            f"{len(source_symlink_paths)} source file(s) are symbolic links or outside "
-            f"the export, "
-            f"{len(blocked_paths)} file(s) blocked by the redaction guard."
+        effective_ns = namespace or "notion"
+        outcome = await _index_imported(
+            app,
+            imported,
+            output_dir=output_dir,
+            namespace=effective_ns,
+            source_tag="notion",
+            tags=tags,
+            force_unsafe=force_unsafe,
+            written_text=written_text,
+            provenance_session_id=provenance_session_id,
         )
-    if not imported and blocked_paths:
-        return f"Notion import blocked by redaction guard: {len(blocked_paths)} file(s)."
-    if not imported:
-        return "No markdown files found in the Notion export."
-
-    effective_ns = namespace or "notion"
-    outcome = await _index_imported(
-        app,
-        imported,
-        output_dir=output_dir,
-        namespace=effective_ns,
-        source_tag="notion",
-        tags=tags,
-        force_unsafe=force_unsafe,
-        written_text=written_text,
-        provenance_session_id=provenance_session_id,
-    )
     return _render_import(
         "Notion",
         outcome,
@@ -481,75 +481,75 @@ async def mem_import_obsidian(
     # summarizing them would describe someone else's notes as this
     # session's output. But it does change the session's chunk set, so
     # the session must stop claiming its provenance is the whole story.
-    # Captured before the import's awaits so a session that ends midway
-    # still gets the flag.
-    provenance_session_id = await capture_session_for_untracked_write(app)
-    vault = resolve_client_path(app, vault_path)
+    # Spanned from before the import's awaits, so a session that ends midway
+    # still gets the flag (#3895).
+    async with untracked_write(app) as provenance_session_id:
+        vault = resolve_client_path(app, vault_path)
 
-    if not vault.exists() or not vault.is_dir():
-        return f"Error: Obsidian vault not found: {vault}"
+        if not vault.exists() or not vault.is_dir():
+            return f"Error: Obsidian vault not found: {vault}"
 
-    try:
-        memory_dir = require_user_base(
-            app.config.indexing.memory_dirs, app.config.indexing.project_memory_dirs
+        try:
+            memory_dir = require_user_base(
+                app.config.indexing.memory_dirs, app.config.indexing.project_memory_dirs
+            )
+        except ConfigError as exc:
+            return f"Error: {exc}"
+        output_dir = memory_dir / "_imported" / "obsidian"
+
+        from memtomem.config import classify_scope
+
+        scope, _ = classify_scope(output_dir, app.config.indexing.project_memory_dirs)
+        blocked_paths: list[str] = []
+        excluded_paths: list[str] = []
+        symlink_paths: list[str] = []
+        read_only_paths: list[str] = []
+        source_symlink_paths: list[str] = []
+        written_text: dict[Path, str] = {}
+        imported = await import_obsidian(
+            vault,
+            output_dir,
+            force_unsafe=force_unsafe,
+            scope=scope,
+            blocked_paths=blocked_paths,
+            index_guard=app.index_engine,
+            excluded_paths=excluded_paths,
+            symlink_paths=symlink_paths,
+            read_only_paths=read_only_paths,
+            source_symlink_paths=source_symlink_paths,
+            written_text=written_text,
         )
-    except ConfigError as exc:
-        return f"Error: {exc}"
-    output_dir = memory_dir / "_imported" / "obsidian"
 
-    from memtomem.config import classify_scope
+        # Refusals first: an import that also hit the redaction guard must still say
+        # that some targets were refused for a different reason (#2488).
+        if not imported and (
+            excluded_paths or symlink_paths or read_only_paths or source_symlink_paths
+        ):
+            return (
+                f"Obsidian import wrote nothing: {len(excluded_paths)} target(s) excluded from "
+                f"indexing, {len(symlink_paths)} target(s) are symbolic links, "
+                f"{len(read_only_paths)} target(s) under a read-only index root, "
+                f"{len(source_symlink_paths)} source file(s) are symbolic links or outside "
+                f"the vault, "
+                f"{len(blocked_paths)} file(s) blocked by the redaction guard."
+            )
+        if not imported and blocked_paths:
+            return f"Obsidian import blocked by redaction guard: {len(blocked_paths)} file(s)."
+        if not imported:
+            return "No markdown files found in the Obsidian vault."
 
-    scope, _ = classify_scope(output_dir, app.config.indexing.project_memory_dirs)
-    blocked_paths: list[str] = []
-    excluded_paths: list[str] = []
-    symlink_paths: list[str] = []
-    read_only_paths: list[str] = []
-    source_symlink_paths: list[str] = []
-    written_text: dict[Path, str] = {}
-    imported = await import_obsidian(
-        vault,
-        output_dir,
-        force_unsafe=force_unsafe,
-        scope=scope,
-        blocked_paths=blocked_paths,
-        index_guard=app.index_engine,
-        excluded_paths=excluded_paths,
-        symlink_paths=symlink_paths,
-        read_only_paths=read_only_paths,
-        source_symlink_paths=source_symlink_paths,
-        written_text=written_text,
-    )
-
-    # Refusals first: an import that also hit the redaction guard must still say
-    # that some targets were refused for a different reason (#2488).
-    if not imported and (
-        excluded_paths or symlink_paths or read_only_paths or source_symlink_paths
-    ):
-        return (
-            f"Obsidian import wrote nothing: {len(excluded_paths)} target(s) excluded from "
-            f"indexing, {len(symlink_paths)} target(s) are symbolic links, "
-            f"{len(read_only_paths)} target(s) under a read-only index root, "
-            f"{len(source_symlink_paths)} source file(s) are symbolic links or outside "
-            f"the vault, "
-            f"{len(blocked_paths)} file(s) blocked by the redaction guard."
+        effective_ns = namespace or "obsidian"
+        outcome = await _index_imported(
+            app,
+            imported,
+            output_dir=output_dir,
+            namespace=effective_ns,
+            source_tag="obsidian",
+            tags=tags,
+            force_unsafe=force_unsafe,
+            written_text=written_text,
+            provenance_session_id=provenance_session_id,
         )
-    if not imported and blocked_paths:
-        return f"Obsidian import blocked by redaction guard: {len(blocked_paths)} file(s)."
-    if not imported:
-        return "No markdown files found in the Obsidian vault."
-
-    effective_ns = namespace or "obsidian"
-    outcome = await _index_imported(
-        app,
-        imported,
-        output_dir=output_dir,
-        namespace=effective_ns,
-        source_tag="obsidian",
-        tags=tags,
-        force_unsafe=force_unsafe,
-        written_text=written_text,
-        provenance_session_id=provenance_session_id,
-    )
     return _render_import(
         "Obsidian",
         outcome,

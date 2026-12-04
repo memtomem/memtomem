@@ -17,7 +17,7 @@ from uuid import uuid4
 
 import pytest
 
-from helpers import StubCtx
+from helpers import StubCtx, session_span
 from memtomem.config import IndexingConfig
 from memtomem.indexing.watcher import FileWatcher
 from memtomem.models import CONSOLIDATED_SUFFIX, ORIGIN_CONSOLIDATION_POLICY, Chunk, ChunkMetadata
@@ -304,9 +304,7 @@ async def test_purge_neither_lists_nor_deletes_a_retained_source(env, monkeypatc
         return app
 
     monkeypatch.setattr(dedup_decay, "_get_app_initialized", fake_app)
-    monkeypatch.setattr(
-        dedup_decay, "capture_session_for_untracked_write", AsyncMock(return_value=None)
-    )
+    monkeypatch.setattr(dedup_decay, "untracked_write", session_span())
 
     out = await dedup_decay.mem_cleanup_orphans(dry_run=False, confirm_purge=True, ctx=None)
 
@@ -777,9 +775,7 @@ async def test_purge_of_a_relinked_source_keeps_the_archive_it_points_at(env, mo
         yield comp
 
     monkeypatch.setattr(dedup_decay, "_get_app_initialized", fake_app)
-    monkeypatch.setattr(
-        dedup_decay, "capture_session_for_untracked_write", AsyncMock(return_value=None)
-    )
+    monkeypatch.setattr(dedup_decay, "untracked_write", session_span())
     monkeypatch.setattr(_bootstrap, "cli_components", components)
 
     out = await dedup_decay.mem_cleanup_orphans(dry_run=False, confirm_purge=True, ctx=None)
@@ -804,9 +800,7 @@ async def test_a_confirmed_purge_also_reports_what_it_kept(env, tmp_path, monkey
         return app
 
     monkeypatch.setattr(dedup_decay, "_get_app_initialized", fake_app)
-    monkeypatch.setattr(
-        dedup_decay, "capture_session_for_untracked_write", AsyncMock(return_value=None)
-    )
+    monkeypatch.setattr(dedup_decay, "untracked_write", session_span())
 
     out = await dedup_decay.mem_cleanup_orphans(dry_run=False, confirm_purge=True, ctx=None)
 

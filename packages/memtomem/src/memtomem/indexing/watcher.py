@@ -1847,12 +1847,14 @@ class FileWatcher:
             # Unsupported, excluded, unreadable and failed files may return
             # without releasing a journaled delete. Keep them hidden and let
             # the periodic held-source probe retry after the source recovers.
+            # Whether the delete is still pending is read on the writer, in the
+            # transaction that holds: a pool snapshot can predate the release
+            # this reindex just committed (#3228).
             storage = getattr(self._engine, "_storage", None)
-            if storage is not None and hasattr(type(storage), "is_source_pending"):
+            if storage is not None and hasattr(type(storage), "hold_pending_source"):
                 try:
-                    if await storage.is_source_pending(file_path):
-                        if await storage.hold_source(file_path, "watch_reindex_unresolved"):
-                            self._recheck_wakeup.set()
+                    if await storage.hold_pending_source(file_path, "watch_reindex_unresolved"):
+                        self._recheck_wakeup.set()
                 except Exception:
                     logger.exception("Could not settle watcher check after reindex: %s", file_path)
         return None if relink_settled else file_path

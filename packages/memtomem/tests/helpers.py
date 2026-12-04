@@ -347,6 +347,21 @@ def poison_click_prompts(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     return calls
 
 
+def session_span(session_id: str | None = None):
+    """Stand-in for ``_provenance.untracked_write`` that yields ``session_id``.
+
+    For tests that drive an untracked-mutation tool against a stub app with no
+    session state: the span registers nothing and flags nothing.
+    """
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def span(app, *, admit: bool = True):
+        yield session_id if admit else None
+
+    return span
+
+
 class StubCtx:
     """Minimal stand-in for MCP ``Context`` so MCP tools can be invoked
     directly from tests without a live FastMCP session.

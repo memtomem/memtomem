@@ -833,6 +833,8 @@ Ordinary non-exhaustive search is not equivalent evaluation evidence. This
 reporting change does not alter experiment command output or exit policy.
 
 Install the CLI: `uv tool install --python 3.12 'memtomem[all]'` (PyPI) or `uv run mm ...` (source).
+The PyPI install needs a Python 3.12 that uv can find or download;
+[Getting Started](../getting-started.md#prerequisites) says what to do where it cannot.
 All commands support `-h` and `--help`.
 
 ---
