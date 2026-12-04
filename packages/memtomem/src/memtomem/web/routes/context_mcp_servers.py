@@ -29,7 +29,7 @@ from memtomem.context.mcp_servers import (
     parse_mcp_server_text,
     scan_mcp_server_text,
 )
-from memtomem.web.routes._artifact_common import mtime_conflict_response
+from memtomem.web.routes._artifact_common import UntargetedSyncRequest, mtime_conflict_response
 from memtomem.web.routes._errors import _error
 from memtomem.web.routes._locks import _gateway_lock
 from memtomem.web.routes._sync_phase import SyncPhaseError
@@ -530,6 +530,7 @@ async def sync_mcp_servers(
         "project_shared",
         description="Canonical-residency tier to fan out. Only project_shared is supported in v1.",
     ),
+    body: UntargetedSyncRequest | None = None,
 ) -> dict:
     _reject_non_shared_write(target_scope, "Push MCP servers")
     try:

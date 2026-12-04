@@ -52,6 +52,7 @@ from memtomem.context.settings_doctor import (
     detect_duplicate_tiers,
     find_unscanned_settings_files,
 )
+from memtomem.web.routes._artifact_common import UntargetedSyncRequest
 from memtomem.web.routes._confirm import needs_confirmation_envelope
 from memtomem.web.routes._errors import _error
 from memtomem.web.routes._locks import _gateway_lock
@@ -662,7 +663,7 @@ def _settings_sync_report(project_root: Path, target_scope: TargetScope) -> dict
     return payload
 
 
-class ApplySettingsSyncRequest(BaseModel):
+class ApplySettingsSyncRequest(UntargetedSyncRequest):
     """Body for ``POST /settings-sync``.
 
     ``allow_host_writes`` mirrors :func:`generate_all_settings`. The default
