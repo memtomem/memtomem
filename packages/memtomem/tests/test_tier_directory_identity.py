@@ -73,6 +73,22 @@ def _resolve(target: Path, memory_dirs, project_memory_dirs):
     return resolve_target_scope(target, list(memory_dirs), list(project_memory_dirs))
 
 
+def _assert_alias_is_gated_as_shared(alias: Path, canonical: Path, memory_dirs, pmdirs) -> None:
+    """An alias of a shared tier is gated as shared or refused; never passed as user.
+
+    Where ``resolve()`` keeps the alias spelling (macOS), the gate and the
+    indexer would disagree, so the write is refused. Where it returns the
+    spelling on disk (Windows reads it back from the filesystem), both read the
+    canonical path, and the answer is the shared tier itself.
+    """
+    if alias.resolve().parts == canonical.resolve().parts:
+        assert _resolve(alias, memory_dirs, pmdirs) == "project_shared"
+        return
+    with pytest.raises(Exception) as exc_info:
+        _resolve(alias, memory_dirs, pmdirs)
+    assert _raised(exc_info) == "TierWouldNotRoundTrip"
+
+
 def test_a_shared_tier_nested_in_a_local_tier_is_refused(tmp_path):
     mem = tmp_path / "mem"
     local = mem / "proj" / ".memtomem" / "memories.local"
@@ -104,10 +120,7 @@ def test_a_case_alias_of_a_registered_tier_is_refused(tmp_path):
     shared.mkdir(parents=True)
     alias = mem / "proj" / ".MEMTOMEM" / "MEMORIES" / "notes.md"
 
-    with pytest.raises(Exception) as exc_info:
-        _resolve(alias, [mem], [shared])
-
-    assert _raised(exc_info) == "TierWouldNotRoundTrip"
+    _assert_alias_is_gated_as_shared(alias, shared / "notes.md", [mem], [shared])
 
 
 def test_a_unicode_alias_of_a_registered_tier_is_refused(tmp_path):
@@ -118,10 +131,7 @@ def test_a_unicode_alias_of_a_registered_tier_is_refused(tmp_path):
     shared.mkdir(parents=True)
     alias = mem / NFD_NAME / ".memtomem" / "memories" / "notes.md"
 
-    with pytest.raises(Exception) as exc_info:
-        _resolve(alias, [mem], [shared])
-
-    assert _raised(exc_info) == "TierWouldNotRoundTrip"
+    _assert_alias_is_gated_as_shared(alias, shared / "notes.md", [mem], [shared])
 
 
 def test_an_alias_of_a_tier_not_created_yet_is_refused(tmp_path):
@@ -773,8 +783,10 @@ def test_owning_refuses_two_tiers_proven_at_one_directory(tmp_path, monkeypatch,
     """Both orders: a registry that lists them the other way must not change the answer."""
     from memtomem import memory_scope
 
+    # Neither directory is created: ``_same_directory`` is replaced below, and
+    # on Windows ``resolve()`` would read an existing ``MEMORIES`` back as
+    # ``memories``, leaving one registration rather than two.
     shared = tmp_path / "proj" / ".memtomem" / "memories"
-    shared.mkdir(parents=True)
     registered_alias = tmp_path / "proj" / ".memtomem" / "MEMORIES"
     monkeypatch.setattr(
         memory_scope,
