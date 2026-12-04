@@ -57,6 +57,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **A transaction no longer holds the writer while it waits for a free reader (#2863).** When
+  all pooled read connections were in use, a read made inside `storage.transaction()` waited
+  for one to come free while its task still owned the writer, so every other transaction in
+  the process was refused or spent its wait on an idle owner. Consolidation, `mem_import` and
+  indexing reach such a read when they write chunks with entity extraction turned off (the
+  entity-backfill marker check). The owning task now reads on a connection of its own,
+  opened for that read and closed after it. It still sees only committed rows, as a pooled
+  reader does; other tasks queue for the pool as before.
+
 - **On macOS, a source stored under a path spelling from before Unicode folding moves to the
   folded spelling when the store opens (#2926, #2907).** A re-index looks a file up by the
   folded (NFC) key, so rows written earlier under an NFD spelling were not found: a changed file

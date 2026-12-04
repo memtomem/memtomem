@@ -873,6 +873,14 @@ class SqliteBackend(
         ``deadline_ms``) bounds only the wait for a free connection: past it the
         lease raises ``SearchDeadlineExceeded`` having acquired nothing. A read
         that already holds a connection is never cut short by it.
+
+        The task that owns ``transaction()`` never waits for a pooled reader
+        (#2863). Waiting would hold the writer while the owner sits idle, so
+        every other ``transaction()`` is refused or spends its wait on it.
+        When the pool is exhausted, the owner reads on a private connection
+        opened for this lease and closed after it, as the sync lease does. It
+        still reads committed rows only, as a pooled reader would. Its release
+        wakes no waiter, since it frees no pooled reader.
         """
         if getattr(self, "_closing", False):
             raise StorageError("Database is closing")
@@ -897,6 +905,7 @@ class SqliteBackend(
             return
 
         conn: sqlite3.Connection | None = None
+        private = False
         while conn is None:
             if getattr(self, "_closing", False):
                 raise StorageError("Database is closing")
@@ -925,7 +934,11 @@ class SqliteBackend(
                         self._in_use_readers.add(id(candidate))
                         conn = candidate
                         break
-            if conn is None:
+            if conn is None and self._in_transaction:
+                # Opened without an await, so the owner never suspends here.
+                conn = self._open_read_connection()
+                private = True
+            elif conn is None:
                 loop = asyncio.get_running_loop()
                 waiter: asyncio.Future[None] = loop.create_future()
                 self._reader_waiters.append(waiter)
@@ -951,10 +964,19 @@ class SqliteBackend(
             self._check_schema_current(conn)
             yield conn
         finally:
-            with self._read_pool_lock:
-                self._in_use_readers.discard(id(conn))
-            self._decrement_active_readers()
-            self._notify_reader_waiters()
+            if private:
+                # Both caches key by ``id(conn)``, which a later connection can reuse.
+                try:
+                    self._schema_checked_at.pop(id(conn), None)
+                    self._vec_count_cache.pop(id(conn), None)
+                    conn.close()
+                finally:
+                    self._decrement_active_readers()
+            else:
+                with self._read_pool_lock:
+                    self._in_use_readers.discard(id(conn))
+                self._decrement_active_readers()
+                self._notify_reader_waiters()
 
     @staticmethod
     async def _await_reader_until(waiter: asyncio.Future[None], deadline: float) -> None:
