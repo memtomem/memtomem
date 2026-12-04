@@ -218,6 +218,15 @@ def _cleanup_web_files(pid_file: Path, lock_fp: object | None) -> None:
     # attributed, and ``mm web`` itself never deletes it).
     with contextlib.suppress(OSError):
         info_file.unlink(missing_ok=True)
+    if lock_fp is not None:
+        # Empty the pid file while the lock is still held. On Windows it is closed
+        # before it can be deleted, and a replacement can lock it in between; a probe
+        # that read this exiting process's pid and start token then would find a live
+        # process that matches them, and signal it instead of the holder (#3490).
+        with contextlib.suppress(OSError, ValueError):
+            lock_fp.seek(0)  # type: ignore[attr-defined]
+            lock_fp.truncate()  # type: ignore[attr-defined]
+            lock_fp.flush()  # type: ignore[attr-defined]
     if os.name == "nt":
         # NTFS refuses to delete a file with an open handle, so close first. A
         # replacement that opens ``web.pid`` in between keeps it: the delete
@@ -733,8 +742,6 @@ def _web_stop() -> None:
             f"the unsafe runtime/pid entry at {scrub_text(str(tracked_path))} "
             "and retry."
         )
-    metadata = _read_web_metadata(state.pid_file)
-    pid = state.pid if state.pid is not None else metadata.pid
     if not state.alive:
         if state.pid_file is not None:
             _stop_remove_stale_pid_file(state.pid_file)
@@ -748,10 +755,6 @@ def _web_stop() -> None:
             "The Web UI pid file changed while it was being checked (a Web UI may have "
             "just started). No signal was sent; retry in a moment."
         )
-    if pid is None:
-        raise click.ClickException(
-            f"Web UI appears to be running, but the pid is unreadable. Inspect {_web_pid_file()}."
-        )
     if state.pid is None and not _stop_reads_pid_from_sidecar():
         # POSIX reads the pid from the locked file itself. A held lock with no
         # readable pid in it may be a Web UI that has locked but not yet written,
@@ -761,10 +764,18 @@ def _web_stop() -> None:
             f"Web UI holds {_shown(state.pid_file)}, but that file did not yield a "
             "readable pid. No signal was sent; retry in a moment."
         )
-    birth = state.birth
-    if state.pid is None:
+    pid, birth = state.pid, state.birth
+    if pid is None:
         # Windows cannot read a locked pid file, so the pid comes from the
-        # sidecar, which may be a predecessor's: require registry proof.
+        # sidecar, which may be a predecessor's: require registry proof. It is
+        # read only here, once: a stale one is never parsed by a stop that
+        # does not need it.
+        metadata = _read_web_metadata(state.pid_file)
+        if metadata.pid is None:
+            raise click.ClickException(
+                "Web UI appears to be running, but the pid is unreadable. "
+                f"Inspect {_web_pid_file()}."
+            )
         pid, birth = _sidecar_target(state, metadata)
 
     from memtomem import _process_birth

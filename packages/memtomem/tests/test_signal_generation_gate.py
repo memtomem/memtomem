@@ -541,7 +541,10 @@ def test_daemon_stop_names_a_lock_that_changed_while_checked(tmp_path: Path) -> 
 @pytest.mark.parametrize(
     ("recheck", "expected"),
     [
-        (_liveness.ServerState(alive=True, pid=4242, pid_file=None), "is held by pid 4242"),
+        (
+            _liveness.ServerState(alive=True, pid=4242, pid_file=None),
+            "is still locked after the stop, and records pid 4242",
+        ),
         (
             _liveness.ServerState(alive=True, pid=None, pid_file=None, payload_changed=True),
             "payload differed between two reads",
@@ -596,3 +599,68 @@ def test_web_identity_reads_no_sidecar_for_a_state_that_cannot_use_it(
 
     monkeypatch.setattr(web_cmd, "_read_web_metadata", must_not_read)
     assert web_cmd.verified_web_identity(state) is None
+
+
+# ── a Web UI's exit leaves no pid for a probe to find ───────────────────
+
+
+def test_web_exit_empties_its_pid_file_before_it_lets_go(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """On Windows the exit closes ``web.pid`` before it can delete it, and a replacement
+    can lock it in between; a probe that reads the exiting Web UI's bytes would find a
+    live pid whose start token still matches. The exit empties the file first."""
+    from memtomem._pid_lock import lock_pid_file
+
+    runtime = _isolate_runtime(monkeypatch, tmp_path)
+    pid_file = runtime / "web.pid"
+    lock_fp = lock_pid_file(pid_file, label="test", timeout_s=0)
+    assert lock_fp is not None
+    web_cmd._write_web_metadata(pid_file, lock_fp, pid=os.getpid(), port=18080, started=_STARTED)
+    # A handle opened while the Web UI ran, as a probe or a replacement holds one.
+    with open(pid_file, "rb") as reader:
+        web_cmd._cleanup_web_files(pid_file, lock_fp)
+        reader.seek(0)
+        assert reader.read() == b""
+
+
+def _sidecar_must_not_be_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    def must_not_read(_path: Path | None = None) -> web_cmd._WebMetadata:
+        raise AssertionError("web.json read when the stop did not need it")
+
+    monkeypatch.setattr(web_cmd, "_read_web_metadata", must_not_read)
+
+
+@posix_only
+def test_web_stop_with_a_pid_in_the_locked_file_reads_no_sidecar(
+    live_helper: subprocess.Popen[bytes], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A stale ``web.json`` (a nested one raises ``RecursionError``) must not stop a
+    stop that has its pid and start token from ``web.pid``."""
+    from memtomem._process_birth import process_birth
+
+    runtime = _isolate_runtime(monkeypatch, tmp_path)
+    pid_file = runtime / "web.pid"
+    birth = process_birth(live_helper.pid)
+    assert birth
+    pid_file.write_text(_payload_for(live_helper.pid, birth), encoding="utf-8")
+    _sidecar_must_not_be_read(monkeypatch)
+    sent, _runs = _record_signals(monkeypatch)
+
+    with _held(pid_file):
+        result = CliRunner().invoke(web, ["stop"])
+
+    assert (live_helper.pid, signal.SIGTERM) in sent, result.output
+
+
+def test_web_stop_when_not_running_reads_no_sidecar(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    runtime = _isolate_runtime(monkeypatch, tmp_path)
+    (runtime / "web.json").write_text("[" * 3000 + "]" * 3000, encoding="utf-8")
+    _sidecar_must_not_be_read(monkeypatch)
+
+    result = CliRunner().invoke(web, ["stop"])
+
+    assert result.exit_code == 0, result.output
+    assert result.output == "not running\n"

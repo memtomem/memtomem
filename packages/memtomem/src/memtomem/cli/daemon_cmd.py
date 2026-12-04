@@ -183,7 +183,7 @@ def _stop_one(daemon: DaemonState, grace: float) -> str | None:
 def _held_by(recheck: ServerState) -> str:
     """Who holds the lifetime lock after a stop, in words when the pid is not known."""
     if recheck.pid is not None:
-        return f"is held by pid {recheck.pid} after the stop"
+        return f"is still locked after the stop, and records pid {recheck.pid}"
     if recheck.payload_changed:
         return (
             "is held after the stop, by a holder whose pid could not be confirmed: the "

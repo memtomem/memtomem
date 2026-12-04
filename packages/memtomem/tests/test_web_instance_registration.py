@@ -132,8 +132,8 @@ class TestWebMetadataIdentity:
     @pytest.mark.parametrize(
         ("platform", "expected"),
         [
-            ("posix", ["unlink web.json", "unlink web.pid", "close"]),
-            ("nt", ["unlink web.json", "close", "unlink web.pid"]),
+            ("posix", ["unlink web.json", "empty web.pid", "unlink web.pid", "close"]),
+            ("nt", ["unlink web.json", "empty web.pid", "close", "unlink web.pid"]),
         ],
     )
     def test_cleanup_unlinks_the_sidecar_while_the_lock_is_held(
@@ -143,7 +143,9 @@ class TestWebMetadataIdentity:
         platform: once released, a replacement can lock ``web.pid`` and write
         its own sidecar, which this exit must not delete (#2574, #2610).
         Windows must close before deleting ``web.pid`` (NTFS refuses to delete
-        an open file); POSIX deletes it while still holding the lock."""
+        an open file); POSIX deletes it while still holding the lock. Either way
+        ``web.pid`` is emptied while the lock is held, so a probe never finds the
+        exiting process's pid in it (#3490)."""
         pid_file = tmp_path / "web.pid"
         pid_file.write_text("", encoding="utf-8")
         (tmp_path / "web.json").write_text("{}", encoding="utf-8")
@@ -155,6 +157,15 @@ class TestWebMetadataIdentity:
             real_unlink(self, missing_ok=missing_ok)
 
         class FakeLock:
+            def seek(self, _offset: int) -> None:
+                pass
+
+            def truncate(self) -> None:
+                order.append("empty web.pid")
+
+            def flush(self) -> None:
+                pass
+
             def close(self) -> None:
                 order.append("close")
 
