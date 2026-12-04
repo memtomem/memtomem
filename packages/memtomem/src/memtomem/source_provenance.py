@@ -50,6 +50,15 @@ def source_too_large_detail(limit: int) -> str:
     )
 
 
+def rewrite_too_large_detail(limit: int) -> str:
+    """The refusal for an edit whose result would pass ``limit``; the source itself fits."""
+    return (
+        "source_too_large: this change would make the source file larger than the indexer "
+        f"reads (max {limit // 1024 // 1024} MB), so nothing was written. A shorter change "
+        "can be made; to add more, split the file first and reindex the parts."
+    )
+
+
 class UnsupportedSourceError(OSError):
     """A source read refused for what the path holds; the message is the caller-facing detail.
 
@@ -57,6 +66,15 @@ class UnsupportedSourceError(OSError):
     knows the broad class treats it as a source that cannot be read; built
     with a single argument because ``OSError`` remaps a two-argument call to
     another class.
+    """
+
+
+class RewriteTooLargeError(UnsupportedSourceError):
+    """A rewrite refused at its own read or before its write: the size limit, nothing written.
+
+    Raised inside the rewrite, after the pre-image was read, so the callers'
+    rollback must not restore that pre-image: the file may have grown since,
+    and restoring would overwrite what another writer added.
     """
 
 

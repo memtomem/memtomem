@@ -57,6 +57,21 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **A chunk edit or delete that would take its source past the index size limit is refused
+  (#3843).** The re-index after a rewrite skips a file over 10 MB, so an edit that pushed the
+  file over it was written and reported done (`Re-indexed: 0 chunks`) while the old chunks
+  stayed searchable. The rewrite now reads the source at most one byte past the limit and
+  checks the result's size before writing; either refusal (`source_too_large`) writes nothing.
+  The file may have grown since the pre-image was read, so a refusal does not restore that
+  pre-image over another writer's bytes; the web edit and delete answer 409. An append to a file
+  already past the limit is unchanged.
+- **A Notion or Obsidian import keeps going when indexing one file raises (#3185).** Only a
+  redaction refusal or a policy restamp used to be caught: any other exception — a write race
+  the engine asks to retry, a sidecar wait that ran out — ended the call early with only that
+  error, leaving the files indexed before it untagged, the session unflagged and the files after
+  it unindexed. The file is now listed under `Written, indexing not confirmed` with the message the
+  tool would have shown, the import finishes, and a retryable failure says to re-index that file
+  with `mem_index` (importing again would rewrite it from the source).
 - **`mm init` no longer says it could not ask uv when the environment path is what is wrong
   (#3905).** In a source checkout or a project, when uv named the workspace root but the
   environment path was not a directory, was a symlink to a missing target, could not be read, or
