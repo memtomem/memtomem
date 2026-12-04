@@ -598,7 +598,9 @@ class TestSessionStartIdempotent:
         return SimpleNamespace(
             storage=SimpleNamespace(
                 create_session=AsyncMock(return_value=None),
-                end_session=AsyncMock(return_value=None),
+                # ``True``: the row was still open and was ended (see
+                # ``end_session(bypasses_drain=True)``).
+                end_session=AsyncMock(return_value=True),
                 get_session=AsyncMock(return_value=current_row),
                 find_stale_active_sessions=AsyncMock(return_value=list(stale or [])),
             )

@@ -135,6 +135,60 @@ class TestEndThatBypassesTheDrain:
         assert _at_end(storage, "owned-elsewhere")["provenance_incomplete"] is True
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("path", ["stale", "cross_agent"])
+    async def test_a_row_its_owner_closed_meanwhile_is_left_as_the_owner_ended_it(
+        self, components, monkeypatch, path
+    ):
+        """The CLI picks an open row, then the owner drains and ends it before
+        the CLI's own end lands. The owner's end is complete; re-ending would
+        overwrite its summary and now also mark it incomplete."""
+        from datetime import timedelta
+
+        from memtomem.cli import session_cmd
+
+        storage = components.storage
+        _watch_ends(storage)
+        await _marked(storage, "owner-ends-first", started_at=ANCIENT)
+
+        async def owner_ends(rows):
+            await storage.end_session("owner-ends-first", "owner summary", {"event_counts": {}})
+            return rows
+
+        if path == "stale":
+            real_find = storage.find_stale_active_sessions
+
+            async def find_then_owner_ends(*args, **kwargs):
+                return await owner_ends(await real_find(*args, **kwargs))
+
+            monkeypatch.setattr(storage, "find_stale_active_sessions", find_then_owner_ends)
+            _patch_cli(monkeypatch, components, current=None)
+            _, _, auto_ended = await session_cmd._start(
+                "claude-code",
+                None,
+                None,
+                stale_cutoff=timedelta(hours=24),
+                stale_label="24h",
+                as_json=True,
+            )
+        else:
+            real_get = storage.get_session
+
+            async def get_then_owner_ends(*args, **kwargs):
+                return await owner_ends(await real_get(*args, **kwargs))
+
+            monkeypatch.setattr(storage, "get_session", get_then_owner_ends)
+            _patch_cli(monkeypatch, components, current="owner-ends-first")
+            _, _, auto_ended = await session_cmd._start(
+                "codex", None, None, idempotent=True, as_json=True
+            )
+
+        assert "owner-ends-first" not in auto_ended
+        row = await storage.get_session("owner-ends-first")
+        assert row["summary"] == "owner summary"
+        assert "provenance_incomplete" not in row["metadata"]
+        assert "auto_ended" not in row["metadata"]
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("command", ["end", "wrap"])
     async def test_a_state_file_end_flags_a_marked_session(self, components, monkeypatch, command):
         """Nothing checks that the CLI created the id its state file names."""
@@ -585,9 +639,11 @@ class TestCancelledRecursiveIndex:
 # ── no untracked surface outside the registration ────────────────────────
 
 
-def test_no_tool_captures_an_untracked_session_by_hand():
-    """Every untracked mutation reads its session through ``untracked_write``,
-    which registers it for the end to see. A bare capture would not."""
+def test_no_tool_calls_the_removed_capture_helper():
+    """``capture_session_for_untracked_write`` read the session without
+    registering it; ``untracked_write`` replaced it. This checks only that no
+    tool module names the old helper again — a tool that read
+    ``app.current_session_id`` by hand would pass it."""
     import memtomem.server.tools as tools_pkg
 
     tools_dir = Path(tools_pkg.__file__).parent

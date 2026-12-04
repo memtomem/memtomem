@@ -44,7 +44,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   mirror render) got the operation's flag only afterwards; and a `mem_index` cancelled between
   files recorded nothing for the files it had already indexed. Each now sets the flag no later
   than the end itself. A flag write that failed, and an untracked operation that failed after
-  writing, now flag the session too.
+  writing, now flag the session too. An automatic end from the CLI (`--auto-end-stale`, a
+  cross-agent `--idempotent` resume) now ends only a row that is still open: a session its owner
+  ended after the CLI picked it keeps the owner's summary and is no longer reported as auto-ended.
 - **Two more `--python 3.12` install commands say what they need when uv cannot download
   Python (#3505).** The PyPI page's Quick Start (`uv tool install --python 3.12
   'memtomem[all]'`) and the Claude Code guide's automation install (`uv tool install --python

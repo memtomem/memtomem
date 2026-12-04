@@ -260,13 +260,15 @@ async def _start(
             )
             for row in stale_rows:
                 # This process cannot drain the owner's writes, so a marked row
-                # is ended flagged incomplete (#3895).
-                await comp.storage.end_session(
+                # is ended flagged incomplete (#3895) — and only if it is still
+                # open: the owner may have ended it since it was selected.
+                if not await comp.storage.end_session(
                     row["id"],
                     f"auto-ended after {stale_label} inactivity",
                     {"auto_ended": True, "reason": "stale"},
                     bypasses_drain=True,
-                )
+                ):
+                    continue
                 auto_ended.append(row["id"])
                 n_stale += 1
             if len(stale_rows) >= _STALE_CLEANUP_BATCH:
@@ -294,14 +296,14 @@ async def _start(
                         # Cross-agent collision: end the old session here and
                         # leave session_id=None so the create branch below
                         # mints a fresh ID and rewrites the state file.
-                        await comp.storage.end_session(
+                        if await comp.storage.end_session(
                             current,
                             f"auto-ended on cross-agent resume to {agent_id}",
                             {"auto_ended": True, "reason": "cross_agent"},
                             bypasses_drain=True,
-                        )
-                        auto_ended.append(current)
-                        n_cross_agent += 1
+                        ):
+                            auto_ended.append(current)
+                            n_cross_agent += 1
 
         if session_id is None:
             session_id = str(uuid.uuid4())
