@@ -57,6 +57,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **Five more `uv tool install --python 3.12` commands, in four places, say what they need when
+  uv cannot download Python (#3902).** The automation bundle's README, Getting Started's
+  "Option A: From PyPI" (two commands), the CLI reference's install line and the README's
+  minimal install now say that the command needs a Python 3.12 uv can find or download. The
+  automation README gives the remedy itself, keeping the bundle's exact version; the others
+  point to the section that does.
+
 - **A chunk edit or delete that would take its source past the index size limit is refused
   (#3843).** The re-index after a rewrite skips a file over 10 MB, so an edit that pushed the
   file over it was written and reported done (`Re-indexed: 0 chunks`) while the old chunks
