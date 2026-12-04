@@ -28,6 +28,7 @@ from memtomem.source_provenance import (
     ReadOnlySourceError,
     UNMANAGED_SOURCE_DETAIL,
     UnmanagedSourceError,
+    RewriteTooLargeError,
     StaleSourceProvenanceError,
     UnsupportedSourceError,
     excluded_after_write_notice,
@@ -510,7 +511,9 @@ async def edit_chunk(
             raise HTTPException(status_code=409, detail=SOURCE_MISSING_DETAIL) from exc
         except UnsupportedSourceError as exc:
             # Raised at the pre-image read too: not a regular file, or past the
-            # index size limit (#3805). Nothing was written.
+            # index size limit (#3805). Also by the rewrite itself, when the file
+            # grew past that limit since, or the edit would take it past it
+            # (#3843). Nothing was written in either case.
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ReadOnlySourceError as exc:
             # The gate above this ``try`` normally refuses first; this covers the
@@ -1081,6 +1084,12 @@ async def delete_chunk(
                     raise HTTPException(
                         status_code=409, detail=STALE_SOURCE_PROVENANCE_DETAIL
                     ) from exc
+                except RewriteTooLargeError as exc:
+                    # Ahead of the ``OSError`` arm below, whose 503 invites a
+                    # retry that meets the same file. Raised inside the rewrite
+                    # before a byte was written (#3843).
+                    mutation_attempted = False
+                    raise HTTPException(status_code=409, detail=str(exc)) from exc
                 except ValueError as exc:
                     logger.warning("Stale line provenance for chunk %s: %s", chunk_id, exc)
                     raise HTTPException(
