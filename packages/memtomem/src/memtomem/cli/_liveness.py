@@ -308,6 +308,11 @@ class ServerState:
     # withheld, and no other source (``web.json``) may supply a pid to signal
     # or attribute for this state; a fresh probe can.
     payload_changed: bool = False
+    # The writer's :func:`memtomem._process_birth.process_birth` token, the payload's
+    # fourth line (#3490). ``None`` when the payload has none (an older writer) or
+    # it is withheld with the pid. A stop path signals ``pid`` only when the OS still
+    # reports this token for it.
+    birth: str | None = None
 
 
 def _merge_probe_warnings(*warnings: str | None) -> str | None:
@@ -368,6 +373,15 @@ def _parse_pid_payload(text: str) -> tuple[int | None, int | None, str | None]:
     return pid, port, started
 
 
+def _parse_pid_birth(text: str) -> str | None:
+    """The payload's fourth line: the writer's process start token (#3490), if any.
+
+    Kept out of :func:`_parse_pid_payload`, whose three fields older readers share.
+    """
+    lines = [line.strip() for line in text.splitlines()]
+    return lines[3] if len(lines) > 3 and lines[3] else None
+
+
 def probe_pid_file(pid_file: Path) -> ServerState:
     """Probe a single pid file via ``portalocker``.
 
@@ -404,7 +418,10 @@ def probe_pid_file(pid_file: Path) -> ServerState:
     :func:`memtomem._pid_lock.lock_pid_file` returns) leaves its
     predecessor's bytes for both reads. And the contention may be another
     short-lived locker, a concurrent probe or :func:`unlink_stale_pid_file`,
-    on a stale file nobody owns.
+    on a stale file nobody owns. So ``pid`` is a candidate, not a target: a
+    stop path signals it only when the OS still reports the payload's start
+    token (``birth``) for it, through
+    :func:`memtomem._process_birth.pinned_process` (#3490).
     """
     try:
         opened = _open_verified_regular(pid_file, writable=True)
@@ -422,6 +439,7 @@ def probe_pid_file(pid_file: Path) -> ServerState:
     pid: int | None = None
     port: int | None = None
     started: str | None = None
+    birth: str | None = None
     try:
         try:
             payload = _read_bounded_fd(fd)
@@ -429,9 +447,12 @@ def probe_pid_file(pid_file: Path) -> ServerState:
             payload = None
         if payload is not None:
             try:
-                pid, port, started = _parse_pid_payload(payload.decode("utf-8"))
+                text = payload.decode("utf-8")
             except UnicodeDecodeError:
                 pass
+            else:
+                pid, port, started = _parse_pid_payload(text)
+                birth = _parse_pid_birth(text)
 
         # portalocker's Windows backend locks from the current file offset and
         # requires a writable handle. Reset after the bounded metadata read,
@@ -472,6 +493,7 @@ def probe_pid_file(pid_file: Path) -> ServerState:
                 port=port,
                 started=started,
                 probe_error=_exception_detail(exc),
+                birth=birth,
             )
 
         payload_changed = False
@@ -509,10 +531,13 @@ def probe_pid_file(pid_file: Path) -> ServerState:
                 pid_file=pid_file,
                 port=port,
                 started=started,
+                birth=birth,
             )
         portalocker.unlock(fp)
         lock_owned = False
-        return ServerState(alive=False, pid=pid, pid_file=pid_file, port=port, started=started)
+        return ServerState(
+            alive=False, pid=pid, pid_file=pid_file, port=port, started=started, birth=birth
+        )
     finally:
         if lock_owned:
             with contextlib.suppress(Exception):

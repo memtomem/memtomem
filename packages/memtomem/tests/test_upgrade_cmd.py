@@ -15,6 +15,10 @@ from memtomem.cli import cli
 from memtomem.cli import upgrade_cmd
 from memtomem.cli._liveness import ServerState
 
+# These tests stop invented pids; the generation gate itself is tested in
+# test_signal_generation_gate.py (#3490).
+pytestmark = pytest.mark.usefixtures("accept_any_recorded_process")
+
 
 @pytest.fixture
 def force_tty(monkeypatch):
@@ -1832,6 +1836,8 @@ def test_dry_run_skips_db_probe(monkeypatch, tmp_path, fake_uv, force_tty):
 # ── one termination per process (#3381) ──────────────────────────────────────
 
 _STAMP = "2026-11-16T00:00:00+00:00"
+# One process's start token: every lock file of that process records the same one.
+_BIRTH = "test:444-generation"
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only: stops by signal")
@@ -1843,10 +1849,10 @@ def test_a_daemon_holding_two_lock_files_is_signalled_once(
     lifetime = tmp_path / "server-daemon-t.pid"
     store_pid = tmp_path / "server-aaaaaaaaaaaaaaaa.pid"
     for path in (lifetime, store_pid):
-        path.write_text(f"444\n\n{_STAMP}\n")
+        path.write_text(f"444\n\n{_STAMP}\n{_BIRTH}\n")
     states = [
-        ServerState(alive=True, pid=444, pid_file=store_pid, started=_STAMP),
-        ServerState(alive=True, pid=444, pid_file=lifetime, started=_STAMP),
+        ServerState(alive=True, pid=444, pid_file=store_pid, started=_STAMP, birth=_BIRTH),
+        ServerState(alive=True, pid=444, pid_file=lifetime, started=_STAMP, birth=_BIRTH),
     ]
     _patch_liveness(monkeypatch, states)
     sent: list[tuple[int, int]] = []
@@ -1900,8 +1906,8 @@ def test_the_dry_run_plans_one_stop_for_a_daemon_holding_two_lock_files(
     lifetime = tmp_path / "server-daemon-t.pid"
     store_pid = tmp_path / "server-aaaaaaaaaaaaaaaa.pid"
     states = [
-        ServerState(alive=True, pid=444, pid_file=store_pid, started=_STAMP),
-        ServerState(alive=True, pid=444, pid_file=lifetime, started=_STAMP),
+        ServerState(alive=True, pid=444, pid_file=store_pid, started=_STAMP, birth=_BIRTH),
+        ServerState(alive=True, pid=444, pid_file=lifetime, started=_STAMP, birth=_BIRTH),
     ]
     _patch_liveness(monkeypatch, states)
 
@@ -1916,6 +1922,24 @@ def test_the_dry_run_plans_one_stop_for_a_daemon_holding_two_lock_files(
     assert result.exit_code == 0, result.output
     assert result.output.count("Stop running server (pid 444") == 1
     assert result.output.count("Remove stale") == 2
+
+
+@pytest.mark.parametrize("second_birth", ["test:another-generation", None], ids=["other", "none"])
+def test_the_dry_run_reports_lock_files_that_disagree_on_the_start_token(
+    monkeypatch, tmp_path, fake_uv, force_tty, second_birth
+):
+    """Same pid, same start stamp, different start token (#3490): not one process."""
+    first = tmp_path / "server-daemon-t.pid"
+    second = tmp_path / "server-aaaaaaaaaaaaaaaa.pid"
+    states = [
+        ServerState(alive=True, pid=444, pid_file=first, started=_STAMP, birth=_BIRTH),
+        ServerState(alive=True, pid=444, pid_file=second, started=_STAMP, birth=second_birth),
+    ]
+    _patch_liveness(monkeypatch, states)
+    result = CliRunner().invoke(cli, ["upgrade", "--dry-run", "--json"])
+    assert result.exit_code == 1, result.output
+    payload = json.loads(result.stdout)
+    assert "do not record the same process start token" in payload["error"]
 
 
 def test_the_dry_run_reports_lock_files_that_disagree_on_one_pid(
@@ -1943,10 +1967,12 @@ def test_a_failed_lock_file_cleanup_stops_or_continues_by_the_flag(
     lifetime = tmp_path / "server-daemon-t.pid"
     store_pid = tmp_path / "server-aaaaaaaaaaaaaaaa.pid"
     states = [
-        ServerState(alive=True, pid=444, pid_file=store_pid, started=_STAMP),
-        ServerState(alive=True, pid=444, pid_file=lifetime, started=_STAMP),
+        ServerState(alive=True, pid=444, pid_file=store_pid, started=_STAMP, birth=_BIRTH),
+        ServerState(alive=True, pid=444, pid_file=lifetime, started=_STAMP, birth=_BIRTH),
     ]
-    monkeypatch.setattr(upgrade_cmd, "_terminate_pid", lambda pid, grace: ([pid], None))
+    monkeypatch.setattr(
+        upgrade_cmd, "_terminate_pid", lambda pid, _birth, _grace, **_kw: ([pid], None)
+    )
     retired: list[Path] = []
 
     def retire(state, pid, *, warnings_to_stderr=False):

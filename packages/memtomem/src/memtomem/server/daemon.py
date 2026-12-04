@@ -771,9 +771,13 @@ def _lock_lifetime(path: Path, targets: list[Any], process_started: str) -> Any:
 
     # Enrolled before the payload is written, so a failed write still removes it.
     atexit.register(_cleanup)
+    from memtomem._process_birth import process_birth
+
+    # The server pid file's layout, start token included (#3490).
+    birth = process_birth(os.getpid()) or ""
     fp.seek(0)
     fp.truncate()
-    fp.write(f"{os.getpid()}\n\n{process_started}\n")
+    fp.write(f"{os.getpid()}\n\n{process_started}\n{birth}\n")
     fp.flush()
     return fp
 

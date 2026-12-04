@@ -37,6 +37,7 @@ from typing import NoReturn
 
 import click
 
+from memtomem import _process_birth
 from memtomem._instance_registry import BarrierTimeout, RegistrySnapshot, snapshot_all_instances
 from memtomem._process_probe import probe_pid
 from memtomem._runtime_paths import legacy_server_pid_path
@@ -270,6 +271,37 @@ def _registry_inventory_problems(
     return problems
 
 
+def _unverified_generations(
+    server_states: list[ServerState], web_state: ServerState
+) -> list[tuple[str, ServerState]]:
+    """Signalable holders whose pid the OS does not confirm as the recorded process (#3490).
+
+    A held lock does not say the pid in the file is the holder's: a new owner that has
+    not rewritten the file yet leaves its predecessor's pid, and a probe holding a stale
+    file's lock for a moment looks like an owner. Only the direct stop targets are
+    checked: the shared legacy alias carries no signalable pid by design.
+    """
+    candidates = [("memtomem-server", state) for state in _upgrade_server_stops(server_states)]
+    candidates.append(("web UI", web_state))
+    return [
+        (label, state)
+        for label, state in candidates
+        if state.alive
+        and state.probe_error is None
+        and state.pid is not None
+        and not _process_birth.is_recorded_process(state.pid, state.birth)
+    ]
+
+
+def _unverified_generation_detail(pid: int | None, recorded_in: str) -> str:
+    return (
+        f"pid {pid} could not be verified as the process generation recorded in "
+        f"{recorded_in} (it may have exited, its pid may have been reused, a new holder "
+        "may not have written its pid yet, the OS may have refused the query, or an older "
+        "memtomem wrote the file)"
+    )
+
+
 def _complete_inventory_problems(
     server_states: list[ServerState],
     web_state: ServerState,
@@ -280,6 +312,11 @@ def _complete_inventory_problems(
     """Combine pid-lock and registry evidence into one mutation gate."""
     problems = _inventory_problems(server_states, web_state)
     problems.extend(_registry_inventory_problems(registry, server_states, web_state))
+    for label, state in _unverified_generations(server_states, web_state):
+        path = _format_path(state.pid_file) if state.pid_file is not None else "its pid file"
+        problems.append(
+            f"{label}: {_unverified_generation_detail(state.pid, path)}; it would not be signalled"
+        )
     # The stop loop refuses these groups; the plan and the dry run refuse them too.
     for pid, group in _group_by_pid(_upgrade_server_stops(server_states)):
         if (problem := _group_generation_problem(pid, group)) is not None:
@@ -309,6 +346,10 @@ def _has_startup_gap(server_states: list[ServerState], web_state: ServerState) -
     ):
         return True
     if web_state.alive and web_state.probe_error is None and web_state.pid is None:
+        return True
+    # A new holder that has locked but not yet rewritten its file still shows its
+    # predecessor's pid, which fails the generation check until it writes (#3490).
+    if _unverified_generations(server_states, web_state):
         return True
 
     has_shared_alias = any(state.legacy_lock_mode == "shared" for state in server_states)
@@ -412,49 +453,69 @@ def _reprobe_process_state(state: ServerState) -> ServerState:
     return probe_pid_file(state.pid_file)
 
 
-def _terminate_pid(pid: int | None, grace: float) -> tuple[list[int], str | None]:
+def _terminate_pid(
+    pid: int | None, birth: str | None, grace: float, *, recorded_in: str
+) -> tuple[list[int], str | None]:
     """SIGTERM *pid*, escalate to SIGKILL after ``grace`` seconds; ``(killed, error)``.
 
     One call per process: a process that holds several lock files (a shared
     daemon holds its lifetime lock and its store's pid lock, #3381) is
     signalled once, and :func:`_retire_pid_file` then cleans each file.
+
+    Neither signal is sent unless the OS still reports *birth*, the start token
+    the pid file's writer recorded, for *pid* (#3490). *recorded_in* names the
+    file(s) for that refusal.
     """
     killed: list[int] = []
-    if pid is not None:
+    if pid is None:
+        return killed, None
+    with _process_birth.pinned_process(pid, birth) as target:
+        if target is None:
+            return killed, (
+                f"{_unverified_generation_detail(pid, recorded_in)}. No signal was sent; "
+                "retry, or stop the process manually."
+            )
+        return _signal_verified(pid, grace, target)
+
+
+def _signal_verified(
+    pid: int, grace: float, target: _process_birth.PinnedProcess
+) -> tuple[list[int], str | None]:
+    """The signals of :func:`_terminate_pid`, once *target* has vouched for *pid*."""
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        # Already gone between probe and kill.
+        return [], None
+    except PermissionError as exc:
+        return [], f"cannot signal pid {pid}: {exc}. Stop the process manually and retry."
+
+    # Poll for exit. server's ``_install_sigterm_handler`` (#439)
+    # unlinks its own pid file on a clean SIGTERM, so the file may
+    # vanish before grace expires — that's fine.
+    # The two collapses of the tri-state differ, which is why this reads
+    # the probe directly rather than through a boolean helper (#2234).
+    # Waiting: stop early only on positive evidence the process is gone —
+    # "unknown" keeps polling until the grace period expires, which costs
+    # time and nothing else.
+    deadline = time.monotonic() + grace
+    while time.monotonic() < deadline:
+        if probe_pid(pid) == "dead":
+            break
+        time.sleep(0.1)
+    # Escalating: SIGKILL only on positive evidence it is still alive, and still
+    # the generation the pid file recorded: the pid may have been reused while it
+    # was waited on (#3490). "unknown" must not become a signal sent to a pid we
+    # cannot vouch for.
+    if probe_pid(pid) == "alive" and target.still_recorded():
         try:
-            os.kill(pid, signal.SIGTERM)
-            killed.append(pid)
+            os.kill(pid, signal.SIGKILL)
         except ProcessLookupError:
-            # Already gone between probe and kill.
-            pid = None
-        except PermissionError as exc:
-            return killed, f"cannot signal pid {pid}: {exc}. Stop the process manually and retry."
-
-        # Poll for exit. server's ``_install_sigterm_handler`` (#439)
-        # unlinks its own pid file on a clean SIGTERM, so the file may
-        # vanish before grace expires — that's fine.
-        # The two collapses of the tri-state differ, which is why this reads
-        # the probe directly rather than through a boolean helper (#2234).
-        # Waiting: stop early only on positive evidence the process is gone —
-        # "unknown" keeps polling until the grace period expires, which costs
-        # time and nothing else.
-        deadline = time.monotonic() + grace
-        while pid is not None and time.monotonic() < deadline:
-            if probe_pid(pid) == "dead":
-                break
-            time.sleep(0.1)
-        # Escalating: SIGKILL only on positive evidence it is still alive.
-        # "unknown" must not become a signal sent to a pid we cannot vouch for.
-        if pid is not None and probe_pid(pid) == "alive":
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            # Brief settle so the kernel actually reaps it before we
-            # try to unlink the lock file.
-            time.sleep(0.5)
-
-    return killed, None
+            pass
+        # Brief settle so the kernel actually reaps it before we
+        # try to unlink the lock file.
+        time.sleep(0.5)
+    return [pid], None
 
 
 def _retire_pid_file(
@@ -541,7 +602,8 @@ def _stop_server(
     JSON callers. Caller is responsible for skipping this on Windows / when
     ``state.alive`` is False.
     """
-    killed, error = _terminate_pid(state.pid, grace)
+    recorded_in = _format_path(state.pid_file) if state.pid_file is not None else "its pid file"
+    killed, error = _terminate_pid(state.pid, state.birth, grace, recorded_in=recorded_in)
     if error is not None:
         return killed, [], state, error
     removed, recheck, error = _retire_pid_file(
@@ -575,12 +637,22 @@ def _group_generation_problem(pid: int, group: list[ServerState]) -> str | None:
         return None
     stamps = [_started_at(state) for state in group]
     if any(stamp is None for stamp in stamps) or len(set(stamps)) != 1:
-        files = ", ".join(_format_path(state.pid_file) for state in group if state.pid_file)
         return (
-            f"pid {pid} holds several lock files ({files}) that do not record the same "
-            "start time; not stopping it. Stop the process manually and retry."
+            f"pid {pid} holds several lock files ({_group_files(group)}) that do not record "
+            "the same start time; not stopping it. Stop the process manually and retry."
+        )
+    births = {state.birth for state in group}
+    if None in births or len(births) != 1:
+        return (
+            f"pid {pid} holds several lock files ({_group_files(group)}) that do not record "
+            "the same process start token; not stopping it. Stop the process manually and "
+            "retry."
         )
     return None
+
+
+def _group_files(group: list[ServerState]) -> str:
+    return ", ".join(_format_path(state.pid_file) for state in group if state.pid_file)
 
 
 def _stop_process_snapshot(
@@ -620,8 +692,9 @@ def _stop_process_snapshot(
             if not continue_on_error:
                 break
             continue
-        # One signal per process, then each of its lock files (#3381).
-        stopped, error = _terminate_pid(pid, grace)
+        # One signal per process, then each of its lock files (#3381). A group
+        # that passed records one start token, so its first file speaks for all.
+        stopped, error = _terminate_pid(pid, group[0].birth, grace, recorded_in=_group_files(group))
         killed.extend(stopped)
         if error is not None:
             problems.append(error)

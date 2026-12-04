@@ -34,6 +34,22 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **`mm web stop`, `mm daemon stop` and `mm upgrade` check, right before each signal, that the
+  OS still reports the pid as the process that recorded it (#3490).** A held pid-file lock
+  does not say the pid in the file is the holder's: a new holder that has locked but not yet
+  rewritten the file leaves its predecessor's pid, and a probe briefly locking a stale file
+  looks like a holder. Each writer (the server, a shared daemon, `mm web`) now records a
+  per-OS process start token as the pid file's fourth line and in `web.json`; before every
+  signal, and again before escalating to `SIGKILL` or `taskkill /F`, the stop compares it with
+  what the OS reports for that pid, and sends nothing when they differ or cannot be read. On
+  Windows the process handle opened for that check is held until the stop ends, so the pid
+  cannot be reused meanwhile; on Linux and macOS a pid reused between the check and the signal
+  remains a narrow window. A process started by an earlier memtomem has no token and is
+  refused: stop it through your operating system's tools, or restart it once. The check holds
+  only when the stopping command is this version or later; an older `mm upgrade` reads the
+  first three lines as before. Linux, macOS and Windows have a reader; elsewhere nothing is
+  signalled.
+
 - **Two more `--python 3.12` install commands say what they need when uv cannot download
   Python (#3505).** The PyPI page's Quick Start (`uv tool install --python 3.12
   'memtomem[all]'`) and the Claude Code guide's automation install (`uv tool install --python
