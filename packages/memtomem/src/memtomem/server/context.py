@@ -315,6 +315,16 @@ class AppContext:
     # handle is nulled only when the phase completes. Guarded by
     # ``_session_lock``.
     _ending_session_ids: set[str] = field(default_factory=set, init=False, repr=False)
+    # Untracked mutations (``_provenance.untracked_write``) still running, per
+    # session they captured. Registered in the same ``_session_lock`` span as
+    # the capture, so before any claim; an end that finds its session here
+    # flags the row itself, since the mutation's own flag would land after
+    # ``ended_at`` (#3895).
+    _untracked_in_flight: dict[str, int] = field(default_factory=dict, init=False, repr=False)
+    # Sessions whose ``provenance_incomplete`` write failed
+    # (``_provenance.mark_provenance_incomplete``). This process's next end of
+    # the session puts the flag on the ending row instead.
+    _provenance_flag_pending: set[str] = field(default_factory=set, init=False, repr=False)
 
     # Serializes a whole session *transition* — start (including the inline
     # auto-end of a superseded session) and end. Distinct from

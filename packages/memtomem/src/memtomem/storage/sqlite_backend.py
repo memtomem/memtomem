@@ -2753,6 +2753,16 @@ class SqliteBackend(
         assert self._holds is not None
         return await self._holds.hold_source(source_file, reason, as_stored=as_stored)
 
+    async def hold_pending_source(self, source_file: Path, reason: str) -> bool:
+        """Hold a source only while its journaled delete is still pending (#3228).
+
+        Takes a filesystem path, normalised as :meth:`hold_source` does. The
+        pending row is read under the writer lock in the transaction that
+        holds, never on a pool snapshot that may predate its release.
+        """
+        assert self._holds is not None
+        return await self._holds.hold_source(source_file, reason, if_pending=True)
+
     async def release_source_hold(
         self,
         source_file: Path,

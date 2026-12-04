@@ -25,10 +25,10 @@ from memtomem.server.tool_registry import register
 from memtomem.server.tools._id_access import caller_boundary, in_boundary
 from memtomem.server.tools._provenance import (
     capture_session_and_namespace,
-    capture_session_for_untracked_write,
     flag_untracked_write,
     mark_provenance_incomplete,
     record_write_provenance,
+    untracked_write,
 )
 from memtomem.server.validation import MAX_CONTENT_LENGTH, MAX_IDEMPOTENCY_KEY_LENGTH
 from memtomem.storage.base import WRITER_WAIT_S
@@ -43,6 +43,7 @@ from memtomem.source_provenance import (
     SOURCE_READ_ONLY_DETAIL,
     STALE_SOURCE_PROVENANCE_DETAIL,
     UNMANAGED_SOURCE_DETAIL,
+    RewriteTooLargeError,
     StaleSourceProvenanceError,
     UnsupportedSourceError,
     excluded_after_write_notice,
@@ -705,178 +706,191 @@ async def _mutate_file_and_reindex(
     # locks, so a caller that reaches this function another way still refuses.
     if not app.index_engine.is_managed_source(source_file, stored):
         return None, f"Error: {UNMANAGED_SOURCE_DETAIL}"
-    # Before the awaits below, not after: a session that ends during the
+    # Spanned from before the awaits below: a session that ends during the
     # re-index would otherwise lose the flag, and one that starts would
     # inherit a mutation that happened in its predecessor.
-    provenance_session_id = await capture_session_for_untracked_write(app)
-    try:
-        pre_image, source_path = await asyncio.to_thread(read_bound_pre_image, source_file)
-    except FileNotFoundError:
-        # A missing source stays visible under ``retain_missing_dirs`` (#2833);
-        # nothing has been read or written yet.
-        return None, f"Error: {SOURCE_MISSING_DETAIL}"
-    except SourcePathChangedError:
-        # A directory on the key's path replaced since ``rewrite_refusal``
-        # checked it: nothing it led to is judged or held (#3806). Ahead of the
-        # read-only arm, as ``rewrite_refusal`` answers a relink ahead of it.
-        return None, f"Error: {path_changed_detail(source_file.name, op=f'mem_{op}')}"
-    except OSError as exc:
-        # A chunk stored read-only whose source cannot be read is refused as
-        # it was before it was diagnosed (#3793); a write still raises.
-        if mutate is None:
-            return None, f"Error: {SOURCE_READ_ONLY_DETAIL}"
-        if isinstance(exc, UnsupportedSourceError):
-            return None, f"Error: {exc}"
-        raise
-    preflight = await asyncio.to_thread(
-        app.index_engine.preflight_mutation, source_file, pre_image.data, source_path=source_path
-    )
-    if preflight.rejection is not None:
-        rejection = await app.index_engine.refuse_mutation(source_file, preflight)
-        app.search_pipeline.invalidate_cache()
-        return None, rejection.mutation_detail(f"mem_{op}", outcome="not_written", surface="mcp")
-    if preflight.relinked:
-        await app.index_engine.hold_relinked_mutation(source_file, preflight)
-    blocker = preflight.blocker(f"mem_{op}", source_file.name, needs_valve=force_unsafe)
-    if blocker is not None:
-        return None, blocker
-    if mutate is None:
+    async with untracked_write(app) as provenance_session_id:
         try:
-            await asyncio.to_thread(explain_read_only_span, pre_image.data)
-        except NonLfLineBreakError as exc:
-            return None, f"Error: {non_lf_line_break_refusal(exc.separators, exc.line)}"
-        except StoredReadOnlyError:
-            return None, f"Error: {SOURCE_READ_ONLY_DETAIL}"
-        raise AssertionError("explain_read_only_span returned")
-    mutation_completed = False
-    try:
-        written = await asyncio.to_thread(mutate, pre_image)
-        mutation_completed = True
-        # The valve covers this edit only: bound to the judged file plus the
-        # edit, and not forwarded when the rewrite read something else.
-        valve_text = rewrite_valve_text(pre_image.data, written) if force_unsafe else None
-        # The exclusion check above ran before several awaits, and
-        # ``exclude_patterns`` is runtime-mutable: one installed since would
-        # make the engine skip the file and leave the pre-edit chunks beside
-        # the new bytes. The purge judges it again under the locks (#3163).
-        # A path that stopped holding the rewritten file since the write,
-        # which the caller's relinked-key refusal (#2923) could not see, is
-        # held rather than indexed as this edit (#3172). The engine reads the
-        # file the rewrite went through, by identity, or nothing (#3320).
-        stats = await app.index_engine.index_file(
-            source_file,
-            ingress_guarded=True,
-            force_unsafe=valve_text is not None,
-            valve_text=valve_text,
-            lock_held=True,
-            purge_if_excluded=True,
-            written_source=WrittenSource(source_path, pre_image.identity),
-        )
-        app.search_pipeline.invalidate_cache()
-        await flag_untracked_write(app, provenance_session_id)
-        return stats, None
-    except Exception as exc:
-        if isinstance(exc, EditBaseMismatchError) and not mutation_completed:
-            # Refused inside the rewrite, before a byte was written and after
-            # every gate in front of it: hand back what the span holds, so one
-            # retry against the source text can succeed.
-            return None, edit_base_mismatch_message(exc)
-        if isinstance(exc, OpenFenceEditError) and not mutation_completed:
-            # Refused inside the rewrite before a byte was written (#3633, #3669).
-            refusal = open_fence_delete_refusal if op == "delete" else open_fence_edit_refusal
-            return None, f"Error: {refusal(exc.run)}"
-        if isinstance(exc, NonLfLineBreakError) and not mutation_completed:
-            # Ahead of its base class: a reindex alone cannot clear it (#3713).
-            return None, f"Error: {non_lf_line_break_refusal(exc.separators, exc.line)}"
-        if isinstance(exc, StaleSourceProvenanceError) and not mutation_completed:
-            # No byte was written. In particular, do not reindex here: doing
-            # so could erase the stale row and bless an unrelated replacement.
-            return None, f"Error: {STALE_SOURCE_PROVENANCE_DETAIL}"
-        if isinstance(exc, SourceChangedError) and not mutation_completed:
-            # The write refused before putting a byte on disk (#2367), so there
-            # is nothing of ours to undo — and restoring anyway would be the
-            # resurrection the refusal exists to prevent: where the filesystem
-            # cannot answer identity the restore proceeds on existence alone,
-            # so a file that reappeared in between would be overwritten with
-            # the pre-image of a write that never happened.
-            # Both halves of the condition are load-bearing. The type says
-            # a write refused; the completion flag says it was *this* span's
-            # write. This handler also covers the re-index (and, on the MCP
-            # twin, the cache and provenance work after it), so a
-            # ``SourceChangedError`` surfacing from a later stage names a
-            # mutation that already landed and must still be rolled back.
-            outcome = exc.outcome
-        else:
-            outcome = await asyncio.to_thread(restore_pre_image_quietly, source_file, pre_image)
-        if isinstance(exc, PrivacyRejection):
-            # The result of this write may not be indexed. The pre-image passed
-            # the preflight and its chunks are the ones in the store, so there
-            # is nothing to re-index: doing so would only lift the hold the
-            # refusal just placed while ``exc.held`` still reported it.
-            # Worded as the web twin words it (``mutate_source_and_reindex``):
-            # what the restore did, what the hold did, and the remedy.
-            from memtomem.tools.memory_mutation import outcome_after_restore
-
-            app.search_pipeline.invalidate_cache()
-            return None, exc.mutation_detail(
-                f"mem_{op}", outcome=outcome_after_restore(outcome), surface="mcp"
-            )
-        reconciled = True
-        held = False
-        try:
-            rollback_stats = await app.index_engine.index_file(
-                source_file, ingress_guarded=True, lock_held=True
-            )
-        except Exception:
-            reconciled = False
-            logger.warning("Rollback re-index also failed", exc_info=True)
-        else:
-            # A re-index that returns is not a re-index that reconciled. It
-            # reports per-file trouble in ``stats.errors`` instead of raising,
-            # so reading only the exception would call an oversized or
-            # unreadable replacement a clean reconcile.
-            reconciled = not rollback_stats.errors
-        if outcome is RestoreOutcome.source_removed and reconciled:
-            # A clean return is not proof of a purge. Missing sources now keep
-            # their chunks under a visibility hold; verify whether rows were
-            # removed or held before telling the caller what happened.
-            try:
-                rows = await app.storage.list_chunks_by_source(source_file.resolve())
-                if rows:
-                    held = await app.storage.is_source_held(source_file)
-                    reconciled = held
-            except Exception:
-                # This check runs inside the rollback handler, so it lives under
-                # the same rule as the restore beside it (#2347): a cleanup step
-                # that fails must not become the exception the caller sees, and
-                # must not skip the cache invalidation below. An unanswerable
-                # question is reported as unreconciled rather than as a purge.
-                reconciled = False
-                logger.warning("Rollback index check failed for %s", source_file, exc_info=True)
-        app.search_pipeline.invalidate_cache()
-        logger.error(
-            "mem_%s rollback after indexing failure (restore: %s): %s",
-            op,
-            outcome,
-            exc,
-            exc_info=True,
-        )
-        if outcome is RestoreOutcome.restored and isinstance(exc, RetryableError):
-            # Rolled back cleanly, and the cause was transient — re-raise so
-            # ``tool_handler`` labels it ``Error (retryable):``. Flattening it
-            # into the generic string here would tell the caller a transient
-            # store failure was a permanent one, and a retry is exactly the
-            # right response to it.
-            #
-            # Gated on the outcome (#2347): "retryable" is a claim that the
-            # pre-state is back. Where the source was removed, replaced, or the
-            # restore failed, a retry answers something unrelated — "not found",
-            # or #2346's degraded refusal — and the caller never learns what
-            # actually happened to its file. Those say so in the result string.
+            pre_image, source_path = await asyncio.to_thread(read_bound_pre_image, source_file)
+        except FileNotFoundError:
+            # A missing source stays visible under ``retain_missing_dirs`` (#2833);
+            # nothing has been read or written yet.
+            return None, f"Error: {SOURCE_MISSING_DETAIL}"
+        except SourcePathChangedError:
+            # A directory on the key's path replaced since ``rewrite_refusal``
+            # checked it: nothing it led to is judged or held (#3806). Ahead of the
+            # read-only arm, as ``rewrite_refusal`` answers a relink ahead of it.
+            return None, f"Error: {path_changed_detail(source_file.name, op=f'mem_{op}')}"
+        except OSError as exc:
+            # A chunk stored read-only whose source cannot be read is refused as
+            # it was before it was diagnosed (#3793); a write still raises.
+            if mutate is None:
+                return None, f"Error: {SOURCE_READ_ONLY_DETAIL}"
+            if isinstance(exc, UnsupportedSourceError):
+                return None, f"Error: {exc}"
             raise
-        return None, _rollback_error(
-            op, source_file, exc, outcome, reconciled=reconciled, held=held
+        preflight = await asyncio.to_thread(
+            app.index_engine.preflight_mutation,
+            source_file,
+            pre_image.data,
+            source_path=source_path,
         )
+        if preflight.rejection is not None:
+            rejection = await app.index_engine.refuse_mutation(source_file, preflight)
+            app.search_pipeline.invalidate_cache()
+            return None, rejection.mutation_detail(
+                f"mem_{op}", outcome="not_written", surface="mcp"
+            )
+        if preflight.relinked:
+            await app.index_engine.hold_relinked_mutation(source_file, preflight)
+        blocker = preflight.blocker(f"mem_{op}", source_file.name, needs_valve=force_unsafe)
+        if blocker is not None:
+            return None, blocker
+        if mutate is None:
+            try:
+                await asyncio.to_thread(explain_read_only_span, pre_image.data)
+            except NonLfLineBreakError as exc:
+                return None, f"Error: {non_lf_line_break_refusal(exc.separators, exc.line)}"
+            except StoredReadOnlyError:
+                return None, f"Error: {SOURCE_READ_ONLY_DETAIL}"
+            raise AssertionError("explain_read_only_span returned")
+        mutation_completed = False
+        try:
+            written = await asyncio.to_thread(mutate, pre_image)
+            mutation_completed = True
+            # The valve covers this edit only: bound to the judged file plus the
+            # edit, and not forwarded when the rewrite read something else.
+            valve_text = rewrite_valve_text(pre_image.data, written) if force_unsafe else None
+            # The exclusion check above ran before several awaits, and
+            # ``exclude_patterns`` is runtime-mutable: one installed since would
+            # make the engine skip the file and leave the pre-edit chunks beside
+            # the new bytes. The purge judges it again under the locks (#3163).
+            # A path that stopped holding the rewritten file since the write,
+            # which the caller's relinked-key refusal (#2923) could not see, is
+            # held rather than indexed as this edit (#3172). The engine reads the
+            # file the rewrite went through, by identity, or nothing (#3320).
+            stats = await app.index_engine.index_file(
+                source_file,
+                ingress_guarded=True,
+                force_unsafe=valve_text is not None,
+                valve_text=valve_text,
+                lock_held=True,
+                purge_if_excluded=True,
+                written_source=WrittenSource(source_path, pre_image.identity),
+            )
+            app.search_pipeline.invalidate_cache()
+            await flag_untracked_write(app, provenance_session_id)
+            return stats, None
+        except Exception as exc:
+            if isinstance(exc, EditBaseMismatchError) and not mutation_completed:
+                # Refused inside the rewrite, before a byte was written and after
+                # every gate in front of it: hand back what the span holds, so one
+                # retry against the source text can succeed.
+                return None, edit_base_mismatch_message(exc)
+            if isinstance(exc, OpenFenceEditError) and not mutation_completed:
+                # Refused inside the rewrite before a byte was written (#3633, #3669).
+                refusal = open_fence_delete_refusal if op == "delete" else open_fence_edit_refusal
+                return None, f"Error: {refusal(exc.run)}"
+            if isinstance(exc, NonLfLineBreakError) and not mutation_completed:
+                # Ahead of its base class: a reindex alone cannot clear it (#3713).
+                return None, f"Error: {non_lf_line_break_refusal(exc.separators, exc.line)}"
+            if isinstance(exc, StaleSourceProvenanceError) and not mutation_completed:
+                # No byte was written. In particular, do not reindex here: doing
+                # so could erase the stale row and bless an unrelated replacement.
+                return None, f"Error: {STALE_SOURCE_PROVENANCE_DETAIL}"
+            if isinstance(exc, RewriteTooLargeError) and not mutation_completed:
+                # Refused at the rewrite's own read or before its write (#3843).
+                # Restoring the pre-image would overwrite whatever grew the file.
+                return None, f"Error: {exc}"
+            if isinstance(exc, SourceChangedError) and not mutation_completed:
+                # The write refused before putting a byte on disk (#2367), so there
+                # is nothing of ours to undo — and restoring anyway would be the
+                # resurrection the refusal exists to prevent: where the filesystem
+                # cannot answer identity the restore proceeds on existence alone,
+                # so a file that reappeared in between would be overwritten with
+                # the pre-image of a write that never happened.
+                # Both halves of the condition are load-bearing. The type says
+                # a write refused; the completion flag says it was *this* span's
+                # write. This handler also covers the re-index (and, on the MCP
+                # twin, the cache and provenance work after it), so a
+                # ``SourceChangedError`` surfacing from a later stage names a
+                # mutation that already landed and must still be rolled back.
+                outcome = exc.outcome
+            else:
+                outcome = await asyncio.to_thread(restore_pre_image_quietly, source_file, pre_image)
+            # Past the refusals above, this span's write may have landed and been
+            # partly indexed, and every arm below answers with a reply rather than
+            # a raise: flag before the reply hides the failure from the span (#3895).
+            await flag_untracked_write(app, provenance_session_id)
+            if isinstance(exc, PrivacyRejection):
+                # The result of this write may not be indexed. The pre-image passed
+                # the preflight and its chunks are the ones in the store, so there
+                # is nothing to re-index: doing so would only lift the hold the
+                # refusal just placed while ``exc.held`` still reported it.
+                # Worded as the web twin words it (``mutate_source_and_reindex``):
+                # what the restore did, what the hold did, and the remedy.
+                from memtomem.tools.memory_mutation import outcome_after_restore
+
+                app.search_pipeline.invalidate_cache()
+                return None, exc.mutation_detail(
+                    f"mem_{op}", outcome=outcome_after_restore(outcome), surface="mcp"
+                )
+            reconciled = True
+            held = False
+            try:
+                rollback_stats = await app.index_engine.index_file(
+                    source_file, ingress_guarded=True, lock_held=True
+                )
+            except Exception:
+                reconciled = False
+                logger.warning("Rollback re-index also failed", exc_info=True)
+            else:
+                # A re-index that returns is not a re-index that reconciled. It
+                # reports per-file trouble in ``stats.errors`` instead of raising,
+                # so reading only the exception would call an oversized or
+                # unreadable replacement a clean reconcile.
+                reconciled = not rollback_stats.errors
+            if outcome is RestoreOutcome.source_removed and reconciled:
+                # A clean return is not proof of a purge. Missing sources now keep
+                # their chunks under a visibility hold; verify whether rows were
+                # removed or held before telling the caller what happened.
+                try:
+                    rows = await app.storage.list_chunks_by_source(source_file.resolve())
+                    if rows:
+                        held = await app.storage.is_source_held(source_file)
+                        reconciled = held
+                except Exception:
+                    # This check runs inside the rollback handler, so it lives under
+                    # the same rule as the restore beside it (#2347): a cleanup step
+                    # that fails must not become the exception the caller sees, and
+                    # must not skip the cache invalidation below. An unanswerable
+                    # question is reported as unreconciled rather than as a purge.
+                    reconciled = False
+                    logger.warning("Rollback index check failed for %s", source_file, exc_info=True)
+            app.search_pipeline.invalidate_cache()
+            logger.error(
+                "mem_%s rollback after indexing failure (restore: %s): %s",
+                op,
+                outcome,
+                exc,
+                exc_info=True,
+            )
+            if outcome is RestoreOutcome.restored and isinstance(exc, RetryableError):
+                # Rolled back cleanly, and the cause was transient — re-raise so
+                # ``tool_handler`` labels it ``Error (retryable):``. Flattening it
+                # into the generic string here would tell the caller a transient
+                # store failure was a permanent one, and a retry is exactly the
+                # right response to it.
+                #
+                # Gated on the outcome (#2347): "retryable" is a claim that the
+                # pre-state is back. Where the source was removed, replaced, or the
+                # restore failed, a retry answers something unrelated — "not found",
+                # or #2346's degraded refusal — and the caller never learns what
+                # actually happened to its file. Those say so in the result string.
+                raise
+            return None, _rollback_error(
+                op, source_file, exc, outcome, reconciled=reconciled, held=held
+            )
 
 
 _UNRESOLVED_SPELLING_ERROR = (
@@ -2125,30 +2139,32 @@ async def _delete_row_of_missing_source(
     on the web route: they protect bytes and a re-index, and there is neither.
     """
     source_file = chunk.metadata.source_file
-    provenance_session_id = await capture_session_for_untracked_write(app)
-    async with _gated_delete_transaction(app):
-        fresh = await app.storage.get_chunk(chunk.id, exclude_withheld=True, read_writer=True)
-        # Resolved here, not before the wait: a project tier unregistered
-        # meanwhile puts the caller outside a project its row still names.
-        if fresh is None or not in_boundary(fresh, caller_boundary(app)):
-            return f"Error: chunk {chunk_id} not found."
-        if str(fresh.metadata.source_file) != str(source_file):
-            raise RetryableError(
-                f"chunk {chunk_id} moved to another source file while it was deleted; "
-                "nothing was deleted. Retry."
+    async with untracked_write(app) as provenance_session_id:
+        async with _gated_delete_transaction(app):
+            fresh = await app.storage.get_chunk(chunk.id, exclude_withheld=True, read_writer=True)
+            # Resolved here, not before the wait: a project tier unregistered
+            # meanwhile puts the caller outside a project its row still names.
+            if fresh is None or not in_boundary(fresh, caller_boundary(app)):
+                return f"Error: chunk {chunk_id} not found."
+            if str(fresh.metadata.source_file) != str(source_file):
+                raise RetryableError(
+                    f"chunk {chunk_id} moved to another source file while it was deleted; "
+                    "nothing was deleted. Retry."
+                )
+            if app.index_engine.is_read_only_source(source_file):
+                return f"Error: {SOURCE_READ_ONLY_DETAIL}"
+            if not app.index_engine.is_managed_source(source_file, fresh.metadata):
+                return f"Error: {UNMANAGED_SOURCE_DETAIL}"
+            refusal = _gate_b_refusal(
+                fresh.metadata, chunk_id, confirm_project_shared, surface=surface
             )
-        if app.index_engine.is_read_only_source(source_file):
-            return f"Error: {SOURCE_READ_ONLY_DETAIL}"
-        if not app.index_engine.is_managed_source(source_file, fresh.metadata):
-            return f"Error: {UNMANAGED_SOURCE_DETAIL}"
-        refusal = _gate_b_refusal(fresh.metadata, chunk_id, confirm_project_shared, surface=surface)
-        if refusal is not None:
-            return refusal
-        deleted = await app.storage.delete_chunks([chunk.id], finalize_emptied=True)
-    if not deleted:
-        return f"Error: chunk {chunk_id} not found."
-    app.search_pipeline.invalidate_cache()
-    await flag_untracked_write(app, provenance_session_id)
+            if refusal is not None:
+                return refusal
+            deleted = await app.storage.delete_chunks([chunk.id], finalize_emptied=True)
+        if not deleted:
+            return f"Error: chunk {chunk_id} not found."
+        app.search_pipeline.invalidate_cache()
+        await flag_untracked_write(app, provenance_session_id)
     return (
         f"Memory deleted from the index: chunk {chunk_id}\n"
         f"- Source file {source_file} was missing and was left untouched"
@@ -2285,13 +2301,9 @@ async def mem_delete(
     from memtomem import privacy
 
     app = await _get_app_initialized(ctx)
-    # Captured before the branches below rather than inside them: each
-    # awaits before it knows how much it deleted, and the flag has to
-    # name the session that was live when the delete was issued. The
-    # chunk_id branch captures its own inside ``_mutate_file_and_reindex``.
-    provenance_session_id = await capture_session_for_untracked_write(app)
-
     if chunk_id:
+        # Spans its own session capture where the chunk is mutated
+        # (``_mutate_file_and_reindex`` / ``_delete_chunk``).
         try:
             uid = UUID(chunk_id)
         except (ValueError, TypeError):
@@ -2306,172 +2318,176 @@ async def mem_delete(
             explain_read_only=True,
         )
 
-    if source_file:
-        # ``source_file`` usually names a stored key, as ``mem_list`` prints it
-        # or relative to the first memory dir as ``_validate_path`` reads it.
-        # The key is matched as a string, never by resolving the request, and
-        # is probed and deleted as stored (#2835): resolving would follow a
-        # source that has become a symlink to another source's rows, and fold
-        # a legacy NFD key to an NFC one with no rows. One that now resolves
-        # to another file is refused before it is resolved: ``_validate_path``
-        # and the locks below would act on the target, deleting its rows and
-        # creating a sidecar beside it.
-        from memtomem.storage.sqlite_helpers import norm_path, stored_key_moved
+    # Spanned around the bulk branches rather than inside them: each awaits
+    # before it knows how much it deleted, and the flag has to name the
+    # session that was live when the delete was issued (#3895).
+    async with untracked_write(app) as provenance_session_id:
+        if source_file:
+            # ``source_file`` usually names a stored key, as ``mem_list`` prints it
+            # or relative to the first memory dir as ``_validate_path`` reads it.
+            # The key is matched as a string, never by resolving the request, and
+            # is probed and deleted as stored (#2835): resolving would follow a
+            # source that has become a symlink to another source's rows, and fold
+            # a legacy NFD key to an NFC one with no rows. One that now resolves
+            # to another file is refused before it is resolved: ``_validate_path``
+            # and the locks below would act on the target, deleting its rows and
+            # creating a sidecar beside it.
+            from memtomem.storage.sqlite_helpers import norm_path, stored_key_moved
 
-        raw = Path(source_file).expanduser()
-        user_dirs = app.config.indexing.memory_dirs
-        stored_key: Path | None = None
-        if raw.is_absolute():
-            stored_key = await app.storage.find_source_key(str(raw))
-        elif user_dirs:
-            # Joined to the dir as configured first. A key there that has
-            # moved is refused below; resolving the dir instead would follow a
-            # root that became a symlink to another root's key. Only when
-            # nothing is stored under the configured spelling is the resolved
-            # dir tried, for a root configured through a symlink.
-            configured = Path(user_dirs[0]).expanduser()
-            stored_key = await app.storage.find_source_key(str(configured / raw))
-            if stored_key is None:
-                base = await asyncio.to_thread(norm_path, configured)
-                stored_key = await app.storage.find_source_key(str(Path(base) / raw))
-        if stored_key is not None and await asyncio.to_thread(stored_key_moved, str(stored_key)):
-            return (
-                f"Error: {source_file} now resolves to another file (it became a symlink "
-                "after it was indexed), so its rows cannot be deleted by path here. "
-                "Delete it from the Sources tab of the web UI (mm web)."
-            )
-        sf_path, sf_err = _validate_path(
-            str(stored_key) if stored_key is not None else source_file,
-            app.config.indexing.memory_dirs,
-            app.config.indexing.project_memory_dirs,
-        )
-        if sf_err:
-            return sf_err
-        assert sf_path is not None
-        if stored_key is None:
-            return (
-                f"Error: {source_file} is not an indexed source file. Pass the path "
-                "mem_list shows; other spellings of it are not resolved."
-            )
-        # Same per-file lock as the chunk branch (issue #1570) plus the
-        # cross-process sidecar (#1587): without both locks, a concurrent
-        # incremental ``index_file`` — in this process or another — can land
-        # after this delete and re-upsert the whole file, silently
-        # resurrecting the rows just removed. The Gate-B scope probe runs under
-        # the locks too, and in one writer transaction with the delete, so it
-        # sees the state the delete acts on (#3202).
-        #
-        # L2 through ``async_memory_file_lock`` (#2346): ``_validate_path``
-        # resolves and range-checks ``source_file`` but never stats it, so
-        # "clean up the rows for the file I deleted" reaches here with the
-        # parent directory gone. This branch removes no bytes — it is a pure
-        # index delete — so taking the sidecar would both recreate the removed
-        # directory and, where the directory is simply not there (an unmounted
-        # store), fail a delete that needs no file at all. An unwritable parent
-        # still fails — that is permissions, not absence.
-        from memtomem.context._atomic import (
-            _CRUD_SIDECAR_LOCK_BUDGET_S,
-            async_memory_file_lock,
-        )
-
-        try:
-            async with (
-                app.get_memory_file_lock(sf_path),
-                async_memory_file_lock(sf_path, timeout=_CRUD_SIDECAR_LOCK_BUDGET_S),
+            raw = Path(source_file).expanduser()
+            user_dirs = app.config.indexing.memory_dirs
+            stored_key: Path | None = None
+            if raw.is_absolute():
+                stored_key = await app.storage.find_source_key(str(raw))
+            elif user_dirs:
+                # Joined to the dir as configured first. A key there that has
+                # moved is refused below; resolving the dir instead would follow a
+                # root that became a symlink to another root's key. Only when
+                # nothing is stored under the configured spelling is the resolved
+                # dir tried, for a root configured through a symlink.
+                configured = Path(user_dirs[0]).expanduser()
+                stored_key = await app.storage.find_source_key(str(configured / raw))
+                if stored_key is None:
+                    base = await asyncio.to_thread(norm_path, configured)
+                    stored_key = await app.storage.find_source_key(str(Path(base) / raw))
+            if stored_key is not None and await asyncio.to_thread(
+                stored_key_moved, str(stored_key)
             ):
-                # No ``cross_process_held`` gate here, unlike the chunk branch:
-                # this branch writes no bytes (#2346's rule is about the file,
-                # not the rows). If the directory returned after the degrade,
-                # the worst case is rows removed for a file that is back, which
-                # the next index of that file restores.
+                return (
+                    f"Error: {source_file} now resolves to another file (it became a symlink "
+                    "after it was indexed), so its rows cannot be deleted by path here. "
+                    "Delete it from the Sources tab of the web UI (mm web)."
+                )
+            sf_path, sf_err = _validate_path(
+                str(stored_key) if stored_key is not None else source_file,
+                app.config.indexing.memory_dirs,
+                app.config.indexing.project_memory_dirs,
+            )
+            if sf_err:
+                return sf_err
+            assert sf_path is not None
+            if stored_key is None:
+                return (
+                    f"Error: {source_file} is not an indexed source file. Pass the path "
+                    "mem_list shows; other spellings of it are not resolved."
+                )
+            # Same per-file lock as the chunk branch (issue #1570) plus the
+            # cross-process sidecar (#1587): without both locks, a concurrent
+            # incremental ``index_file`` — in this process or another — can land
+            # after this delete and re-upsert the whole file, silently
+            # resurrecting the rows just removed. The Gate-B scope probe runs under
+            # the locks too, and in one writer transaction with the delete, so it
+            # sees the state the delete acts on (#3202).
+            #
+            # L2 through ``async_memory_file_lock`` (#2346): ``_validate_path``
+            # resolves and range-checks ``source_file`` but never stats it, so
+            # "clean up the rows for the file I deleted" reaches here with the
+            # parent directory gone. This branch removes no bytes — it is a pure
+            # index delete — so taking the sidecar would both recreate the removed
+            # directory and, where the directory is simply not there (an unmounted
+            # store), fail a delete that needs no file at all. An unwritable parent
+            # still fails — that is permissions, not absence.
+            from memtomem.context._atomic import (
+                _CRUD_SIDECAR_LOCK_BUDGET_S,
+                async_memory_file_lock,
+            )
+
+            try:
+                async with (
+                    app.get_memory_file_lock(sf_path),
+                    async_memory_file_lock(sf_path, timeout=_CRUD_SIDECAR_LOCK_BUDGET_S),
+                ):
+                    # No ``cross_process_held`` gate here, unlike the chunk branch:
+                    # this branch writes no bytes (#2346's rule is about the file,
+                    # not the rows). If the directory returned after the degrade,
+                    # the worst case is rows removed for a file that is back, which
+                    # the next index of that file restores.
+                    async with _gated_delete_transaction(app):
+                        scopes = await app.storage.list_scopes_by_source(stored_key, as_stored=True)
+                        if "project_shared" in scopes and not confirm_project_shared:
+                            logger.info(
+                                "mem_delete rejected bulk project_shared source without confirmation",
+                                extra={"source_file": str(sf_path), "scopes": sorted(scopes)},
+                            )
+                            return (
+                                "Error: source_file delete would remove scope='project_shared' chunks; "
+                                "pass confirm_project_shared=True to proceed. Bulk source deletes are "
+                                "all-or-nothing; use chunk_id for per-chunk control."
+                            )
+                        # Same predicate as the gate — a source holding no
+                        # project_shared chunks needed no consent.
+                        if "project_shared" in scopes:
+                            privacy.emit_project_shared_confirmation(
+                                surface="mem_delete",
+                                mechanism="param",
+                                action="delete",
+                                audit_context={"source_file": sf_path.name, "scopes": len(scopes)},
+                            )
+                        deleted = await app.storage.delete_by_source(stored_key, as_stored=True)
+            except TimeoutError:
+                return f"Error: {source_file} is locked by another process (migration in flight?); retry."
+            app.search_pipeline.invalidate_cache()
+            if deleted:
+                # A bulk delete removes chunks an earlier provenance event may
+                # still name, so the session's record no longer describes its
+                # own chunk set.
+                await flag_untracked_write(app, provenance_session_id)
+            return f"Removed {deleted} chunks from index for {source_file}"
+
+        if namespace:
+            # Lock every source file currently holding chunks in the namespace
+            # (issue #1570): a concurrent locked CRUD span on any of those files
+            # would otherwise re-upsert it after this delete and resurrect its
+            # rows. Keys are acquired in sorted order, so two multi-lock deletes
+            # cannot deadlock each other, and every other CRUD path holds at most
+            # one of these locks without acquiring more — no cycle is possible.
+            # A file that gains namespace chunks after this snapshot is not
+            # locked (same point-in-time semantics the unlocked delete had).
+            #
+            # This branch stays L1-only (no L2 sidecar) by design (#1587): it is a
+            # DB-only bulk delete over N files with no file read/rewrite, and taking
+            # N sidecars would add a shared-deadline multi-resource acquire for a
+            # race whose only cross-process outcome — a concurrent add re-inserting
+            # rows for a file that still exists on disk — is coherent
+            # file-is-source-of-truth behavior, not corruption.
+            sources = await app.storage.list_sources_by_namespace(namespace)
+            lock_keys = sorted({AppContext.memory_file_lock_key(p) for p in sources})
+            async with AsyncExitStack() as stack:
+                for lock_key in lock_keys:
+                    await stack.enter_async_context(app.get_memory_file_lock(lock_key))
+                # ADR-0011 PR-D Gate B on bulk namespace delete. project_shared
+                # memories can sit in the default namespace alongside user
+                # memories, so the namespace string alone does not imply the
+                # trust tier — probe the persisted scope set (under the locks and
+                # in one writer transaction with the delete, so the gate sees the
+                # state the delete acts on, #3202).
                 async with _gated_delete_transaction(app):
-                    scopes = await app.storage.list_scopes_by_source(stored_key, as_stored=True)
-                    if "project_shared" in scopes and not confirm_project_shared:
+                    ns_scopes = await app.storage.list_scopes_by_namespace(namespace)
+                    if "project_shared" in ns_scopes and not confirm_project_shared:
                         logger.info(
-                            "mem_delete rejected bulk project_shared source without confirmation",
-                            extra={"source_file": str(sf_path), "scopes": sorted(scopes)},
+                            "mem_delete rejected bulk project_shared namespace without confirmation",
+                            extra={"namespace": namespace, "scopes": sorted(ns_scopes)},
                         )
                         return (
-                            "Error: source_file delete would remove scope='project_shared' chunks; "
-                            "pass confirm_project_shared=True to proceed. Bulk source deletes are "
-                            "all-or-nothing; use chunk_id for per-chunk control."
+                            f"Error: namespace='{namespace}' delete would remove "
+                            "scope='project_shared' chunks; pass confirm_project_shared=True "
+                            "to proceed. Bulk namespace deletes are all-or-nothing; use "
+                            "chunk_id for per-chunk control."
                         )
-                    # Same predicate as the gate — a source holding no
+                    # Same predicate as the gate — a namespace holding no
                     # project_shared chunks needed no consent.
-                    if "project_shared" in scopes:
+                    if "project_shared" in ns_scopes:
                         privacy.emit_project_shared_confirmation(
                             surface="mem_delete",
                             mechanism="param",
                             action="delete",
-                            audit_context={"source_file": sf_path.name, "scopes": len(scopes)},
+                            audit_context={"namespace": namespace, "scopes": len(ns_scopes)},
                         )
-                    deleted = await app.storage.delete_by_source(stored_key, as_stored=True)
-        except TimeoutError:
-            return (
-                f"Error: {source_file} is locked by another process (migration in flight?); retry."
-            )
-        app.search_pipeline.invalidate_cache()
-        if deleted:
-            # A bulk delete removes chunks an earlier provenance event may
-            # still name, so the session's record no longer describes its
-            # own chunk set.
-            await flag_untracked_write(app, provenance_session_id)
-        return f"Removed {deleted} chunks from index for {source_file}"
-
-    if namespace:
-        # Lock every source file currently holding chunks in the namespace
-        # (issue #1570): a concurrent locked CRUD span on any of those files
-        # would otherwise re-upsert it after this delete and resurrect its
-        # rows. Keys are acquired in sorted order, so two multi-lock deletes
-        # cannot deadlock each other, and every other CRUD path holds at most
-        # one of these locks without acquiring more — no cycle is possible.
-        # A file that gains namespace chunks after this snapshot is not
-        # locked (same point-in-time semantics the unlocked delete had).
-        #
-        # This branch stays L1-only (no L2 sidecar) by design (#1587): it is a
-        # DB-only bulk delete over N files with no file read/rewrite, and taking
-        # N sidecars would add a shared-deadline multi-resource acquire for a
-        # race whose only cross-process outcome — a concurrent add re-inserting
-        # rows for a file that still exists on disk — is coherent
-        # file-is-source-of-truth behavior, not corruption.
-        sources = await app.storage.list_sources_by_namespace(namespace)
-        lock_keys = sorted({AppContext.memory_file_lock_key(p) for p in sources})
-        async with AsyncExitStack() as stack:
-            for lock_key in lock_keys:
-                await stack.enter_async_context(app.get_memory_file_lock(lock_key))
-            # ADR-0011 PR-D Gate B on bulk namespace delete. project_shared
-            # memories can sit in the default namespace alongside user
-            # memories, so the namespace string alone does not imply the
-            # trust tier — probe the persisted scope set (under the locks and
-            # in one writer transaction with the delete, so the gate sees the
-            # state the delete acts on, #3202).
-            async with _gated_delete_transaction(app):
-                ns_scopes = await app.storage.list_scopes_by_namespace(namespace)
-                if "project_shared" in ns_scopes and not confirm_project_shared:
-                    logger.info(
-                        "mem_delete rejected bulk project_shared namespace without confirmation",
-                        extra={"namespace": namespace, "scopes": sorted(ns_scopes)},
-                    )
-                    return (
-                        f"Error: namespace='{namespace}' delete would remove "
-                        "scope='project_shared' chunks; pass confirm_project_shared=True "
-                        "to proceed. Bulk namespace deletes are all-or-nothing; use "
-                        "chunk_id for per-chunk control."
-                    )
-                # Same predicate as the gate — a namespace holding no
-                # project_shared chunks needed no consent.
-                if "project_shared" in ns_scopes:
-                    privacy.emit_project_shared_confirmation(
-                        surface="mem_delete",
-                        mechanism="param",
-                        action="delete",
-                        audit_context={"namespace": namespace, "scopes": len(ns_scopes)},
-                    )
-                deleted = await app.storage.delete_by_namespace(namespace)
-        app.search_pipeline.invalidate_cache()
-        if deleted:
-            await flag_untracked_write(app, provenance_session_id)
-        return f"Removed {deleted} chunks from namespace '{namespace}'"
+                    deleted = await app.storage.delete_by_namespace(namespace)
+            app.search_pipeline.invalidate_cache()
+            if deleted:
+                await flag_untracked_write(app, provenance_session_id)
+            return f"Removed {deleted} chunks from namespace '{namespace}'"
 
     return "Provide chunk_id, source_file, or namespace."
 

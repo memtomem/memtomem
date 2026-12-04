@@ -22,6 +22,10 @@ from memtomem.cli import web as web_cmd
 from memtomem.cli._liveness import ServerState, _parse_pid_payload
 from memtomem.cli.web import _missing_web_deps, _web_install_hint, web
 
+# These tests stop invented pids; the generation gate itself is tested in
+# test_signal_generation_gate.py (#3490).
+pytestmark = pytest.mark.usefixtures("accept_any_recorded_process")
+
 
 def test_missing_web_deps_returns_none_when_installed() -> None:
     """In the test env, fastapi + uvicorn are installed (via `[all]`)."""

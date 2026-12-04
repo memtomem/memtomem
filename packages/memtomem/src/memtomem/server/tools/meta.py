@@ -115,7 +115,9 @@ async def mem_do(
     try:
         return await info.fn(**kwargs)
     except TypeError as exc:
-        return _bad_parameter(exc)
+        # A tool body's own text can carry whatever it was given, so it is cut;
+        # the binding errors above are already bounded by the name limit.
+        return _bad_parameter(_cut_detail(str(exc)))
 
 
 #: Narrative that does not fit in a one-line action description and must not
@@ -257,6 +259,16 @@ def _too_long(action: str) -> str:
 
 #: How many unknown parameter names an error lists before counting the rest.
 _MAX_LISTED_NAMES = 5
+
+#: How much of a tool body's ``TypeError`` text an error passes on.
+_MAX_ERROR_DETAIL = 300
+
+
+def _cut_detail(text: str) -> str:
+    """*text* up to ``_MAX_ERROR_DETAIL`` characters, then its length."""
+    if len(text) <= _MAX_ERROR_DETAIL:
+        return text
+    return f"{text[:_MAX_ERROR_DETAIL]}… ({len(text)} characters)"
 
 
 def _list_names(names: list[str]) -> str:

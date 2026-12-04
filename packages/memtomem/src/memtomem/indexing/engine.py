@@ -1091,6 +1091,7 @@ class IndexEngine:
         *,
         exempt: bool = False,
         projection: IndexProjection | None = None,
+        decision_path: Path | None = None,
     ) -> list[Chunk]:
         """Chunk ``content`` exactly as indexing would, post-processing included.
 
@@ -1128,14 +1129,28 @@ class IndexEngine:
         projection even for content it then lets through verbatim. A caller
         with no gate answer (the doctor, the budget audit) leaves it out, and
         it is looked up from one resolution of ``file_path``.
+
+        ``decision_path`` is that one resolution (:func:`_decision_path`), the
+        one ``_index_file`` took its key from. Whether the file lies under a
+        read-only root is decided on it as given, so a path below a root,
+        changed for the length of this call, does not make a protected file's
+        chunks editable (#3306); the configured roots themselves are still
+        resolved when matched. The lookup on ``file_path`` as handed over is
+        asked as well, and either one answering yes makes every chunk
+        read-only: it is the one that sees a link inside a read-only root that
+        points out of it. Left out, ``decision_path`` is taken here from
+        ``file_path``, so a caller that hands over the same spelling the indexer
+        was handed, with the filesystem as it was then, gets the same answer.
         """
         from memtomem.indexing.privacy_projection import IndexProjection
 
+        if decision_path is None:
+            decision_path = _decision_path(file_path)
         original_content = content
         if exempt:
             projection = IndexProjection(content, content)
         elif projection is None:
-            _, _, _, projection = self._gate_inputs(_decision_path(file_path), content)
+            _, _, _, projection = self._gate_inputs(decision_path, content)
         content = projection.content
         chunks = self._chunk_projected_content(file_path, content)
         if projection.redaction_count:
@@ -1186,7 +1201,9 @@ class IndexEngine:
         shared_lines: set[int] = set()
         # Hoisted out of the per-chunk loop: the answer is a property of the
         # file, not of any one chunk, and it costs a path resolve per root.
-        under_read_only_root = self.is_read_only_source(file_path)
+        under_read_only_root = _is_under_any_root(
+            decision_path, self._config.read_only_memory_dirs, resolved=True
+        ) or self.is_read_only_source(file_path)
         furthest_end = 0
         furthest_index = -1
         ranges = sorted(
@@ -1632,7 +1649,8 @@ class IndexEngine:
 
         Two callers, deliberately: :meth:`chunk_content` stamps
         ``source_read_only`` on new chunks (so the existing per-chunk gates
-        cover them), and the mutation surfaces consult this directly, which is
+        cover them; it also matches the pass's own resolution of the path
+        against the same roots, #3306), and the mutation surfaces consult this directly, which is
         what protects a source indexed *before* its root was declared
         read-only — those chunks still carry ``source_read_only=0`` and would
         otherwise stay writable until a re-index.
@@ -2912,7 +2930,8 @@ class IndexEngine:
         # One resolution of the path just read, taken before any ``await``. It
         # gives both this pass's key for the source (what ``norm_path`` returns,
         # fallback included) and the path the gate judges under, so those two
-        # cannot name different files (#3290). The reads and writes below
+        # cannot name different files (#3290), and the chunker decides whether
+        # the file is under a read-only root on it (#3306). The reads and writes below
         # either use the key as stored or are checked against it by
         # ``_require_same_source``: resolved again after an ``await``, a path
         # relinked meanwhile names another source (#3173, #3180). Not covered:
@@ -3207,7 +3226,11 @@ class IndexEngine:
                 }
         index_started = time.monotonic()
         new_chunks = self.chunk_content(
-            file_path, content, exempt=masking_exempt, projection=projection
+            file_path,
+            content,
+            exempt=masking_exempt,
+            projection=projection,
+            decision_path=decision_path,
         )
         chunk_ms = (time.monotonic() - index_started) * 1000
 

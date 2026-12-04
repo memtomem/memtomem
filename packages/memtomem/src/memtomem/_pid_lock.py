@@ -26,7 +26,10 @@ made that wrong:
 The open mode is ``"a+"``, never ``"w"``: truncating before the lock would
 zero a live owner's pid file, and the Windows ``msvcrt.locking`` backend
 needs a writable handle. The caller truncates and writes only after this
-returns a handle.
+returns a handle, so until it has written, the file still holds the previous
+owner's payload. That is why every writer also records its process
+start token (:mod:`memtomem._process_birth`) and stop paths check it before
+signalling the pid (#3490).
 
 Leaf module: it imports only :mod:`memtomem._lock_errors`, so the server's
 startup path does not import the CLI package.

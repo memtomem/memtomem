@@ -256,6 +256,7 @@ class StorageBackend(Protocol):
     async def hold_source(
         self, source_file: Path, reason: str, *, as_stored: bool = False
     ) -> bool: ...
+    async def hold_pending_source(self, source_file: Path, reason: str) -> bool: ...
     async def release_source_hold(
         self,
         source_file: Path,
@@ -592,7 +593,14 @@ class StorageBackend(Protocol):
     async def create_session(
         self, session_id: str, agent_id: str, namespace: str, metadata: dict | None = None
     ) -> None: ...
-    async def end_session(self, session_id: str, summary: str | None, metadata: dict) -> None: ...
+    async def end_session(
+        self,
+        session_id: str,
+        summary: str | None,
+        metadata: dict,
+        *,
+        bypasses_drain: bool = False,
+    ) -> bool: ...
     async def finalize_session_summary(
         self, session_id: str, summary: str, patch: dict
     ) -> bool: ...

@@ -28,6 +28,8 @@ from memtomem.server.tools._provenance import (
     SUMMARY_PROVENANCE_EXACT,
     SUMMARY_PROVENANCE_FALLBACK,
     SUMMARY_PROVENANCE_MANUAL,
+    provenance_gap_at_end,
+    drop_pending_flag,
 )
 from memtomem.session_provenance import collect_provenance_chunk_ids
 from memtomem.summarization import SessionTooLargeError, summarize_session
@@ -72,10 +74,13 @@ async def _end_active_session_inline(
         event_counts[e["event_type"]] = event_counts.get(e["event_type"], 0) + 1
 
     end_metadata: dict[str, object] = {"event_counts": event_counts, "auto_ended": True}
-    if not drained:
+    # Right before the end write, with no await in between: see
+    # ``provenance_gap_at_end``.
+    if not drained or provenance_gap_at_end(app, session_id):
         end_metadata["provenance_incomplete"] = True
 
     await app.storage.end_session(session_id, f"[auto-ended: {reason}]", end_metadata)
+    drop_pending_flag(app, session_id)
     await app.storage.scratch_cleanup(session_id)
     logger.warning(
         "mem_session_start auto-ended previous session %s (%s events) — %s",
@@ -250,6 +255,11 @@ async def mem_session_start(
             if superseded_id:
                 async with app._session_lock:
                     app._ending_session_ids.discard(superseded_id)
+                    # Ended and replaced: a flag that failed after its end write
+                    # has no end left to read it. Still open after a failed end:
+                    # the next end must see it.
+                    if app.current_session_id != superseded_id:
+                        drop_pending_flag(app, superseded_id)
 
     lines = [f"Session started: {session_id}"]
     if auto_end_notice:
@@ -415,6 +425,9 @@ async def mem_session_end(
             if app.current_session_id == session_id:
                 app.current_session_id = None
                 app.current_agent_id = None
+            # No end of this session follows in this process (a failed phase is
+            # not retried), so a flag that failed late has nowhere to go.
+            drop_pending_flag(app, session_id)
 
 
 async def _end_session_phase(
@@ -478,7 +491,13 @@ async def _end_session_phase(
         else:
             end_metadata["summary_provenance"] = SUMMARY_PROVENANCE_MANUAL
 
+    # An untracked mutation of this session still running, or a flag write for
+    # it that failed, would otherwise leave this row ended and unflagged
+    # (#3895). Read right before the end write, with no await in between.
+    if provenance_gap_at_end(app, session_id):
+        end_metadata["provenance_incomplete"] = True
     await app.storage.end_session(session_id, row_summary, end_metadata)
+    drop_pending_flag(app, session_id)
 
     # Read the final row after end_session merged ``end_metadata``. In
     # particular, a drain timeout writes ``provenance_incomplete`` above;
