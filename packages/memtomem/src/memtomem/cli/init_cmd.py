@@ -457,7 +457,12 @@ class RuntimeProfile:
       uv could not report, why, with what to do about it; ``None`` otherwise.
       When set, ``workspace_venv_path`` is ``None`` and nothing stands in for
       the unknown environment: not ``<cwd_install_dir>/.venv`` and not the
-      wizard's interpreter."""
+      wizard's interpreter.
+    - ``uv_project_environment`` — for a source/project install, the non-empty
+      ``UV_PROJECT_ENVIRONMENT`` value the wizard's environment held, as given
+      (``workspace_venv_path`` is derived from it); ``None`` otherwise. The
+      ``uv run`` registration carries it so the MCP client's server runs in the
+      environment the extras were checked in (#3524)."""
 
     cwd_install_type: CwdInstallType
     cwd_install_dir: Path | None
@@ -466,6 +471,7 @@ class RuntimeProfile:
     mm_binary_origin: MmBinaryOrigin
     runtime_matches_workspace: bool
     workspace_env_error: str | None = None
+    uv_project_environment: str | None = None
 
 
 # ``uv workspace dir`` reads manifests only: it runs no build backend, needs no
@@ -538,15 +544,14 @@ def _uv_workspace_root(directory: Path) -> tuple[Path | None, str | None]:
     return Path(line), None
 
 
-def _uv_project_environment(root: Path) -> Path:
+def _uv_project_environment(root: Path, override: str | None) -> Path:
     """The environment uv uses for the workspace at *root*.
 
-    ``UV_PROJECT_ENVIRONMENT`` when set and non-empty (a relative value is
-    joined to *root*, an absolute one used as given, ``~`` not expanded),
+    *override* is ``UV_PROJECT_ENVIRONMENT``: when non-empty, a relative value
+    is joined to *root*, an absolute one used as given, ``~`` not expanded;
     else ``<root>/.venv`` — uv's rule in 0.11.16 and 0.12.17. With the
     ``centralized-project-envs`` preview, ``<root>/.venv`` is a symlink to
     the cached environment and resolves to the same interpreter."""
-    override = os.environ.get("UV_PROJECT_ENVIRONMENT")
     if override:
         env = Path(override)
         return env if env.is_absolute() else root / env
@@ -602,16 +607,42 @@ def _runtime_profile() -> RuntimeProfile:
     runtime_interpreter = Path(sys.executable)
     workspace_venv_path: Path | None = None
     workspace_env_error: str | None = None
+    uv_project_environment: str | None = None
     if cwd_install_dir is not None:
+        # Read once: the extras check and the registration use this one value.
+        uv_project_environment = os.environ.get("UV_PROJECT_ENVIRONMENT") or None
         root, workspace_env_error = _uv_workspace_root(cwd_install_dir)
         if root is not None:
-            env = _uv_project_environment(root)
+            env = _uv_project_environment(root, uv_project_environment)
+            # Only a path that is not there is an environment not created yet, the
+            # case the summary answers with a sync line and the scripted run accepts
+            # (#3523). Anything else that is not a directory — a file there, a file
+            # in its parent path, a symlink to a missing target, a path that cannot
+            # be read — is unknown: a sync line would be wrong, and the wizard's
+            # interpreter must not stand in for it. `uv sync` (0.12.17) stops with
+            # "File exists" on a dangling `.venv` link, so the entry itself is
+            # checked, not only what it points to.
             try:
-                workspace_venv_path = env if _path_exists(env) else None
+                mode = os.stat(env).st_mode
+            except FileNotFoundError:
+                try:
+                    link_mode = os.lstat(env).st_mode
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    workspace_env_error = f"{env} cannot be read ({exc.strerror or exc})"
+                else:
+                    if stat.S_ISLNK(link_mode):
+                        workspace_env_error = f"{env} is a symlink to a missing target"
+                    else:
+                        workspace_env_error = f"{env} changed while it was being checked"
             except OSError as exc:
-                # Not absent: a sync line would be wrong, and the wizard's
-                # interpreter must not stand in for it.
                 workspace_env_error = f"{env} cannot be read ({exc.strerror or exc})"
+            else:
+                if stat.S_ISDIR(mode):
+                    workspace_venv_path = env
+                else:
+                    workspace_env_error = f"{env} is not a directory"
 
     # The interpreter's own directory against the environment's ``bin`` /
     # ``Scripts``, both normalized; the interpreter's final symlink is not
@@ -634,6 +665,7 @@ def _runtime_profile() -> RuntimeProfile:
         mm_binary_origin=mm_binary_origin,
         runtime_matches_workspace=runtime_matches_workspace,
         workspace_env_error=workspace_env_error,
+        uv_project_environment=uv_project_environment,
     )
 
 
@@ -772,7 +804,8 @@ def _step_embedding(state: dict) -> None:
             checkout = _extra_hint_target(state) in ("workspace", "project")
             lead = "To enable it" if checkout else "Get it with"
             click.echo(f"  {lead}: {_extra_install_hint(['onnx'], state)}")
-            click.echo(_y_refuse_hint("--provider onnx", "onnx"))
+            if not _workspace_needs_sync(state):
+                click.echo(_y_refuse_hint("--provider onnx", "onnx"))
             click.echo()
             state.setdefault("_extras_warned_inline", set()).add("onnx")
 
@@ -1374,7 +1407,8 @@ def _step_language(state: dict) -> None:
             click.secho("  kiwipiepy is installed.", fg="green")
         elif installed is False:
             click.secho("  kiwipiepy not installed.", fg="yellow")
-            click.echo(_y_refuse_hint("--tokenizer kiwipiepy", "korean"))
+            if not _workspace_needs_sync(state):
+                click.echo(_y_refuse_hint("--tokenizer kiwipiepy", "korean"))
     state["tokenizer"] = tokenizer
     click.echo()
 
@@ -1993,9 +2027,8 @@ def _probe_workspace_extras(py: Path) -> set[str] | None:
 
 def _inproc_have_extras() -> tuple[bool, bool]:
     """Return ``(have_fastembed, have_web)`` via :func:`_have_module` /
-    :func:`memtomem.cli.web._missing_web_deps`. Used when not a
-    source/project install, or when a source/project install's environment
-    has not been created yet (:func:`_workspace_needs_sync`).
+    :func:`memtomem.cli.web._missing_web_deps`. Used only when not a
+    source/project install: a checkout's environment is probed, never this one.
 
     Phase 3 (#363): both call sites now use ``find_spec`` semantics under
     the hood — ``_have_module`` directly, and ``_missing_web_deps`` after
@@ -2012,8 +2045,8 @@ def _onnx_preset_will_work(state: dict) -> bool:
     """True only when the ``onnx`` extra is known to be importable where memtomem will run.
 
     Decides what pressing Enter at the preset picker selects, so unknown counts as
-    missing: unlike :func:`_collect_missing_extras`, a workspace whose interpreter
-    is absent or cannot be probed does not fall back to the running interpreter."""
+    missing: a workspace whose interpreter is absent or cannot be probed answers
+    ``False``, where :func:`_check_extras` reports the extras as not checked."""
     profile = state.get("_profile")
     if profile is None or profile.cwd_install_type not in ("source", "project"):
         return _have_module("fastembed")
@@ -2054,17 +2087,28 @@ def _inline_extra_installed(state: dict, module: str) -> bool | None:
 
 
 def _workspace_needs_sync(state: dict) -> bool:
-    """True iff source/project install detected and uv names an environment
-    that has no interpreter yet — a fresh clone / fresh worktree. The summary
-    shows a ``.venv not found`` sync line in this case (after the extras the
-    config and Next steps need, for a project, and for a source checkout whose
-    root does not show them requested) instead of a missing-extras warning that would
-    have probed the wrong interpreter. False when uv could not name the
-    environment: nothing says it is absent."""
-    profile = state["_profile"]
-    if profile.cwd_install_type == "pypi" or profile.workspace_env_error is not None:
+    """True iff source/project install detected and the environment uv names is
+    not there — a fresh clone / fresh worktree. The summary shows a ``.venv not
+    found`` sync line in this case (after the extras the config and Next steps
+    need, for a project, and for a source checkout whose root does not show them
+    requested) instead of a missing-extras warning that would have probed the
+    wrong interpreter. False when uv could not name the environment: nothing
+    says it is absent. False without a ``_profile``, which is a local install.
+
+    ``mm init --non-interactive`` writes the config in this case rather than
+    refuse it, so that "init, then sync" scripts run (#3523). Only a path that
+    is not there counts (:func:`_runtime_profile` records anything else that is
+    not a directory as an error): an environment directory that exists without
+    an interpreter is not, so :func:`_check_extras` reports its extras as not
+    checked and the scripted run refuses a required one."""
+    profile = state.get("_profile")
+    if (
+        profile is None
+        or profile.cwd_install_type == "pypi"
+        or profile.workspace_env_error is not None
+    ):
         return False
-    return _workspace_python(state) is None
+    return profile.workspace_venv_path is None
 
 
 def _extra_hint_target(state: dict | None) -> Literal["workspace", "project", "uvx", "tool"]:
@@ -2585,11 +2629,11 @@ def _check_extras(state: dict) -> tuple[list[str], str | None]:
 
     Source/project install: probes the interpreter of the environment
     ``uv run --directory <dir>`` uses — the one ``Next steps`` will actually
-    run. When uv could not name that environment, or its interpreter could
-    not be probed, the extras are unchecked: no other interpreter stands in.
-    If uv names an environment that does not exist yet, the summary shows a
-    ``.venv not found`` sync line instead and this falls back to the wizard's
-    interpreter (only the ``--non-interactive`` gate reads it then).
+    run. When uv could not name that environment, the environment has no
+    interpreter yet, or its interpreter could not be probed, the extras are
+    unchecked: no other interpreter stands in (#3523). Callers branch on
+    :func:`_workspace_needs_sync` first, which shows a ``.venv`` not found sync
+    line in place of this check.
 
     Everything else (PyPI / ``uv tool install``) uses in-process
     ``find_spec`` as before — it matches the ``mm`` binary the wizard is
@@ -2611,9 +2655,13 @@ def _check_extras(state: dict) -> tuple[list[str], str | None]:
             "could not ask uv which environment `uv run --directory "
             f"{profile.cwd_install_dir}` uses: {profile.workspace_env_error}"
         )
-    ws_py = _workspace_python(state) if source else None
-
-    if source and ws_py is not None:
+    if profile is not None and source:
+        ws_py = _workspace_python(state)
+        if ws_py is None:
+            return [], (
+                f"the environment `uv run --directory {profile.cwd_install_dir}` uses "
+                "has no interpreter yet"
+            )
         importable = _probe_workspace_extras(ws_py)
         if importable is None:
             return [], f"running {ws_py} to list its installed extras failed"
@@ -3091,11 +3139,13 @@ def _write_config_and_summary(
     # load_config_overrides(), never from the registration's env: a setting
     # written here as a plain string once crashed the server
     # (MEMTOMEM_INDEXING__MEMORY_DIRS is a list[Path] that pydantic-settings
-    # parses as a JSON array). The env carries only what the server reads
-    # before any config is loaded — MEMTOMEM_EXTRA_TOOLS, a plain
-    # comma-separated string read at import time — so the `harvest` workflow's
-    # tool is exposed here as it is under the plugins' bundled launch.
-    mcp_env = _mcp_registration_env()
+    # parses as a JSON array). The env carries only what is read before any
+    # config is loaded — MEMTOMEM_EXTRA_TOOLS, a plain comma-separated string
+    # the server reads at import time, so the `harvest` workflow's tool is
+    # exposed here as it is under the plugins' bundled launch; and, for a
+    # `uv run` registration, the UV_PROJECT_ENVIRONMENT uv reads before the
+    # server starts.
+    mcp_env = _mcp_registration_env(profile)
     wrote_registration = False
 
     # MCP integration
@@ -3411,16 +3461,28 @@ def _merge_mcp_server_entry(mcp_path: Path, server_entry: dict) -> None:
     atomic_write_text(target, json.dumps(existing, indent=2), mode=mode)
 
 
-def _mcp_registration_env() -> dict[str, str]:
+def _mcp_registration_env(profile: RuntimeProfile) -> dict[str, str]:
     """Env written into every registration `mm init` creates.
 
-    Only ``MEMTOMEM_EXTRA_TOOLS``, from the plugins' launch contract
+    ``MEMTOMEM_EXTRA_TOOLS``, from the plugins' launch contract
     (``contract.toml [core] extra_tools``) so the two cannot drift. The rest of
     that launch env stays out: ``MEMTOMEM_TOOL_MODE=core`` would override a
     mode the client's environment sets, and ``ORT_DISABLE_TELEMETRY`` is
     already defaulted by ``memtomem/__init__.py``.
+
+    A ``uv run --directory`` registration (source checkout or project) also
+    carries the ``UV_PROJECT_ENVIRONMENT`` the wizard's environment set, as
+    given: it chose the environment the extras were checked in, and a client
+    launched without it would run the server in ``<root>/.venv`` (#3524). uv
+    resolves a relative value against the workspace root, not the client's
+    cwd (uv 0.12.17, measured). The other registrations do not get it: a
+    persistent install names its interpreter, and ``uvx --isolated`` runs in
+    a tool environment, not a project's.
     """
-    return {"MEMTOMEM_EXTRA_TOOLS": LAUNCH_ENV["MEMTOMEM_EXTRA_TOOLS"]}
+    env = {"MEMTOMEM_EXTRA_TOOLS": LAUNCH_ENV["MEMTOMEM_EXTRA_TOOLS"]}
+    if profile.cwd_install_type in ("source", "project") and profile.uv_project_environment:
+        env["UV_PROJECT_ENVIRONMENT"] = profile.uv_project_environment
+    return env
 
 
 def _mcp_server_entry(server_cmd: str, server_args: list[str], mcp_env: dict[str, str]) -> dict:
@@ -4011,7 +4073,16 @@ def init(
         # Gate runs BEFORE any disk side effect (memory_dir mkdir, config
         # write) so a refused -y leaves the filesystem untouched. The earlier
         # mkdir-then-gate ordering left ``~/memories`` behind on rejected runs.
-        missing, unchecked = _check_extras(state)
+        #
+        # A checkout whose environment uv names but has not created yet has nothing
+        # to check: the config is written, and the summary prints the sync line,
+        # preceded by the extras the config needs (always for a project; for a
+        # source checkout when its root does not show them requested). Refusing
+        # here would block "init, then sync" scripts in every fresh checkout (#3523).
+        missing: list[str] = []
+        unchecked: str | None = None
+        if not _workspace_needs_sync(state):
+            missing, unchecked = _check_extras(state)
         if unchecked is not None:
             # Not checked is not "installed": refuse a config that needs a
             # required extra nobody could verify. One that needs none passes.

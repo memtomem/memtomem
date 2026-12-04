@@ -2106,6 +2106,13 @@ function activateTab(tabName, opts = {}) {
   // Tab-specific loads
   if (tabName === 'home') { STATE.homeStale = false; loadDashboard(); renderPinnedSection(); }
   if (tabName === 'sources') {
+    // The desktop tree reselects the open file on render. Mobile keeps its
+    // drill-down pane, so refresh stale cards here unless a jump will browse.
+    if (STATE.sourcesBrowserStale && STATE.browsedSource && !STATE.pendingActivatePath
+        && window.matchMedia?.('(max-width: 760px)').matches
+        && panel?.querySelector('.sources-layout.mobile-detail')) {
+      _requestBrowserRefresh(STATE.browsedSource);
+    }
     STATE.sourcesBrowserStale = false;
     // Single Sources panel: pull memory-dirs status + indexed sources
     // in one round trip. Vendor grouping is the only classification
@@ -3374,7 +3381,9 @@ function _buildSearchParams(topK) {
   const params = new URLSearchParams({ top_k: topK });
   if (q) params.set('q', q);
   if (tf) params.set('tag_filter', tf);
-  if (nsFilter) params.set('namespace', nsFilter);
+  // The dropdown holds stored names, some from before the write gate refused
+  // ',', '*' and '!system': send it as a name, not as filter syntax (#3280).
+  if (nsFilter) params.set('namespace_exact', nsFilter);
   // Scope is a filter, never an axis: an empty value means "let the server
   // apply the ADR-0011 default merge", which is not the same as "user".
   const scopeFilter = qs('scope-filter')?.value || '';
@@ -3687,7 +3696,7 @@ function _buildResultItem(r) {
   const fnameEl = body.querySelector('.result-filename');
   if (fnameEl) {
     fnameEl.style.cursor = 'pointer';
-    fnameEl.title = 'View full source file';
+    fnameEl.title = t('search.view_source_title');
     fnameEl.addEventListener('click', e => {
       e.stopPropagation();
       openSourcePreview(r.chunk.source_file, r.chunk.start_line, r.chunk.end_line);
@@ -3744,13 +3753,15 @@ function _buildResultItem(r) {
     // Toggle button — below everything
     const toggleBtn = document.createElement('button');
     toggleBtn.className = 'context-toggle-btn';
-    toggleBtn.textContent = `Context (${bLen}+${aLen})`;
+    toggleBtn.textContent = t('search.context_show', { before: bLen, after: aLen });
     toggleBtn.addEventListener('click', e => {
       e.stopPropagation();
       const showing = ctxBefore ? !ctxBefore.hidden : !ctxAfter?.hidden;
       if (ctxBefore) ctxBefore.hidden = showing;
       if (ctxAfter) ctxAfter.hidden = showing;
-      toggleBtn.textContent = showing ? `Context (${bLen}+${aLen})` : 'Hide context';
+      toggleBtn.textContent = showing
+        ? t('search.context_show', { before: bLen, after: aLen })
+        : t('search.context_hide');
     });
     body.appendChild(toggleBtn);
   }
@@ -3786,7 +3797,7 @@ function _attachResultTagRow(chunkId, liveTagsArr, bodyEl) {
     const label = document.createElement('span');
     label.className = 'result-tag-label';
     label.textContent = tag;
-    label.title = `Filter by "${tag}"`;
+    label.title = t('search.tag_filter_named', { tag });
     label.addEventListener('click', e => {
       e.stopPropagation();
       qs('tag-filter').value = tag;
@@ -3889,7 +3900,7 @@ function renderResults(results, retrievalStats, { keepDetail = false } = {}) {
   if (retrievalStats) {
     const s = retrievalStats;
     const bm25Warn = s.bm25_error
-      ? `<span class="badge badge-yellow retrieval-warning" title="${escapeHtml(s.bm25_error)}" role="status" aria-label="Keyword search degraded: ${escapeHtml(s.bm25_error)}">Keyword degraded</span>`
+      ? `<span class="badge badge-yellow retrieval-warning" title="${escapeAttr(s.bm25_error)}" role="status" aria-label="${escapeAttr(t('search.keyword_degraded_aria', { error: s.bm25_error }))}">${escapeHtml(t('search.keyword_degraded'))}</span>`
       : '';
     // Funnel help-tip prose is single-sourced from the glossary so it localizes
     // and the BM25/Dense/RRF jargon lives in one place (the glossary), not as a
@@ -5349,6 +5360,10 @@ function _setSourcesMobileDetail(active) {
   }
 }
 
+function _hasOpenSourceEditor() {
+  return !!qs('chunks-browser')?.querySelector('.chunk-card-edit-area');
+}
+
 // ── Memory-mode source tree ─────────────────────────────────────────
 // Renders the same ``sources-list`` container in two layers:
 //   1. ``<details class="source-vendor-group">`` per vendor
@@ -6289,16 +6304,18 @@ function _renderMemorySourceTree(sources, list) {
   const renderedSources = Array.from(list.querySelectorAll('.source-item'));
   const mobileDrilldown = window.matchMedia?.('(max-width: 760px)').matches;
   if (renderedSources.length && !list.querySelector('.source-item.active') && !mobileDrilldown) {
-    const browser = qs('chunks-browser');
     const currentPath = STATE.browsedSource;
-    const target = renderedSources.find(el => el.title === currentPath) || renderedSources[0];
-    if (target) {
-      target.classList.add('active');
-      // Reselecting the same source keeps its pending listing and open editors.
-      const keepBrowse = target.title === currentPath
-        && browser?.querySelector(':scope > .loading-panel, .chunk-card-edit-area');
-      if (!keepBrowse && typeof browseSource === 'function') browseSource(target.title);
+    const current = renderedSources.find(el => el.title === currentPath);
+    // A tree refresh can hide the file while its editor is still open.
+    if (currentPath && (_hasOpenSourceEditor() || STATE.browserRefreshPending === currentPath)) {
+      current?.classList.add('active');
+      return;
     }
+    const target = current || renderedSources[0];
+    target.classList.add('active');
+    // Keep an in-flight listing for the source we just reselected.
+    if (current && qs('chunks-browser')?.querySelector(':scope > .loading-panel')) return;
+    if (typeof browseSource === 'function') browseSource(target.title);
   }
 }
 
@@ -6656,6 +6673,10 @@ function _renderMemorySourceItem(s, maxChunks) {
     STATE.pendingActivateChunkSourcePath = '';
     document.querySelectorAll('.source-item').forEach(el => el.classList.remove('active'));
     item.classList.add('active');
+    if (s.path === STATE.browsedSource && _hasOpenSourceEditor()) {
+      _setSourcesMobileDetail(true);
+      return;
+    }
     browseSource(s.path, 100, true);
   });
   item.addEventListener('keydown', e => {
@@ -6669,6 +6690,16 @@ function _renderMemorySourceItem(s, maxChunks) {
   return item;
 }
 
+function _sourcesMobileBackButton() {
+  const back = document.createElement('button');
+  back.type = 'button';
+  back.className = 'sources-mobile-back btn-ghost';
+  back.dataset.i18n = 'sources.back_to_list';
+  back.textContent = t('sources.back_to_list');
+  back.addEventListener('click', () => _setSourcesMobileDetail(false));
+  return back;
+}
+
 async function browseSource(path, limit = 100, enterMobileDetail = false) {
   const gen = ++_browseGen;
   STATE.browsedSource = path;
@@ -6676,6 +6707,7 @@ async function browseSource(path, limit = 100, enterMobileDetail = false) {
   // This browse fetches the source afresh: a held refresh is satisfied by it,
   // or belongs to a source no longer shown.
   STATE.browserRefreshPending = null;
+  STATE.sourcesBrowserStale = false;
   const browser = qs('chunks-browser');
   panelLoading(browser);
   try {
@@ -6688,14 +6720,11 @@ async function browseSource(path, limit = 100, enterMobileDetail = false) {
     const header = document.createElement('div');
     header.className = 'chunks-browser-header';
     header.innerHTML = `
-      <button type="button" class="sources-mobile-back btn-ghost" data-i18n="sources.back_to_list">${escapeHtml(t('sources.back_to_list'))}</button>
       <span class="file-path">${escapeHtml(path)}</span>
       <span class="badge badge-blue">${escapeHtml(t(data.total === 1 ? 'home.source_chunks_one' : 'home.source_chunks_other', { count: data.total }))}</span>
       <span class="chunks-browser-info">${escapeHtml(t('chunks.shown_of_total', { shown: data.chunks.length, total: data.total }))}</span>
     `;
-    header.querySelector('.sources-mobile-back')?.addEventListener('click', () => {
-      _setSourcesMobileDetail(false);
-    });
+    header.prepend(_sourcesMobileBackButton());
     if (data.chunks.length < data.total) {
       const loadAllBtn = document.createElement('button');
       loadAllBtn.className = 'btn-ghost btn-xs chunks-load-all-btn';
@@ -6908,6 +6937,9 @@ async function browseSource(path, limit = 100, enterMobileDetail = false) {
   } catch (err) {
     if (gen !== _browseGen) return;
     browser.innerHTML = `<div class="empty-state"><p>Error: ${escapeHtml(err.message)}</p></div>`;
+    if (browser.closest('.sources-layout.mobile-detail')) {
+      browser.prepend(_sourcesMobileBackButton());
+    }
   }
 }
 
@@ -6940,7 +6972,7 @@ function _refreshBrowserAfterDetailWrite(sourcePath, chunkId) {
 function _flushBrowserRefresh() {
   const pending = STATE.browserRefreshPending;
   if (!pending) return;
-  if (qs('chunks-browser')?.querySelector('.chunk-card-edit-area')) {
+  if (_hasOpenSourceEditor()) {
     _showRefreshHeldNotice();
     return;
   }
@@ -8349,7 +8381,7 @@ async function findSimilar() {
     // hides the system namespaces, as a search does.
     const params = new URLSearchParams({ top_k: 5 });
     const nsFilter = qs('ns-filter')?.value;
-    if (nsFilter) params.set('namespace', nsFilter);
+    if (nsFilter) params.set('namespace_exact', nsFilter);
     const data = await api('GET', `/api/chunks/${STATE.selectedChunkId}/similar?${params}`);
     if (!data.results.length) {
       list.innerHTML = '<div class="empty-state" style="height:60px"><p>No similar chunks found</p></div>';
@@ -8737,6 +8769,9 @@ document.addEventListener('keydown', e => {
     if (qs('detail-view') && !qs('detail-view').hidden) { clearDetail(); return; }
     return;
   }
+
+  // The shortcuts below use bare keys; leave modified keys to other handlers.
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
 
   // A11Y-3.1: every non-Esc bare-key shortcut below (?, /, h, j/k, p, c)
   // is suspended while any modal is on screen. The one exception is ? as a
@@ -9548,14 +9583,14 @@ async function openSourcePreview(sourcePath, highlightStart, highlightEnd) {
 
   title.textContent = basename(sourcePath);
   title.title = sourcePath;
-  info.textContent = 'Loading…';
+  info.textContent = t('common.loading');
   panelLoading(body);
   openSourcePreviewModal();
 
   try {
     const data = await api('GET', `/api/sources/content?path=${encodeURIComponent(sourcePath)}`);
     const lines = data.content.split('\n');
-    info.textContent = `${lines.length} lines · ${formatBytes(data.size)}`;
+    info.textContent = t('search.preview_info', { lines: lines.length, size: formatBytes(data.size) });
 
     const table = document.createElement('table');
     lines.forEach((line, i) => {
@@ -9600,7 +9635,6 @@ qs('source-preview-modal').addEventListener('click', e => {
 
 // Make d-file clickable to open source preview
 qs('d-file').style.cursor = 'pointer';
-qs('d-file').title = 'Click to view full source file';
 qs('d-file').addEventListener('click', () => {
   const path = qs('d-file').textContent;
   if (!path) return;

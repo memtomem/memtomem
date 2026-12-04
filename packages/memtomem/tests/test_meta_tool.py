@@ -1,5 +1,6 @@
 """Tests for mem_do meta-tool and tool_registry."""
 
+import inspect
 import json
 
 import pytest
@@ -601,6 +602,100 @@ class TestActionResolution:
 
     def test_every_registered_name_fits_the_limit(self):
         assert max(len(n) for n in (*ACTIONS, *_ALIASES)) <= meta._MAX_NAME_LEN
+
+    async def test_a_category_over_the_limit_is_refused_without_echoing_it(self):
+        """The same limit as an action name (#3870), so an unknown category of
+        any length does not come back whole."""
+        name = "x" * (meta._MAX_NAME_LEN + 1)
+        assert await mem_do("help", params={"category": name}) == (
+            f"Unknown category (name is {len(name)} characters; registered names are at most "
+            f"{meta._MAX_NAME_LEN}). Use action='help' to list all."
+        )
+        padded = " " * (meta._MAX_NAME_LEN + 1 - len("tags")) + "tags"
+        assert (await mem_do("help", params={"category": padded})).startswith(
+            f"Unknown category (name is {meta._MAX_NAME_LEN + 1} characters;"
+        )
+
+    async def test_a_category_at_the_limit_is_still_matched(self):
+        name = "x" * meta._MAX_NAME_LEN
+        assert (await mem_do("help", params={"category": name})).startswith(
+            f"Unknown category '{name}'. Available: "
+        )
+        padded = " " * (meta._MAX_NAME_LEN - len("tags")) + "tags"
+        assert (await mem_do("help", params={"category": padded})).startswith("## tags (")
+
+    def test_every_category_name_fits_the_limit(self):
+        names = {info.category for info in ACTIONS.values()} | set(_RETIRED_CATEGORIES)
+        assert max(len(n) for n in names) <= meta._MAX_NAME_LEN
+
+
+class TestParameterNamesAreBounded:
+    """An unknown parameter name is echoed only within ``_MAX_NAME_LEN``, and help
+    lists at most ``_MAX_LISTED_NAMES`` of them (#3871)."""
+
+    _HELP = "Error: help takes only 'action' or 'category', not "
+    _LIST_ALL = " Use action='help' to list all."
+
+    @staticmethod
+    def _dispatch_refusal(length: int) -> str:
+        return (
+            "Error: invalid parameter for action 'tag_list' — a parameter name is "
+            f"{length} characters; registered names are at most {meta._MAX_NAME_LEN}. "
+            'Use action=\'help\' with params={"action": "tag_list"} for its parameters.'
+        )
+
+    async def test_help_describes_a_key_over_the_limit_by_its_length(self):
+        name = "k" * (meta._MAX_NAME_LEN + 1)
+        assert await mem_do("help", params={name: 1}) == (
+            f"{self._HELP}<a name of {len(name)} characters>.{self._LIST_ALL}"
+        )
+
+    async def test_help_lists_a_key_at_the_limit_as_sent(self):
+        name = "k" * meta._MAX_NAME_LEN
+        assert await mem_do("help", params={name: 1}) == f"{self._HELP}{name}.{self._LIST_ALL}"
+
+    async def test_help_lists_at_most_five_unknown_keys(self):
+        keys = {f"k{i:02d}": 1 for i in reversed(range(20))}
+        assert await mem_do("help", params=keys) == (
+            f"{self._HELP}k00, k01, k02, k03, k04 and 15 more.{self._LIST_ALL}"
+        )
+
+    async def test_help_lists_exactly_five_unknown_keys_whole(self):
+        keys = dict.fromkeys(["e", "d", "c", "b", "a"], 1)
+        assert await mem_do("help", params=keys) == f"{self._HELP}a, b, c, d, e.{self._LIST_ALL}"
+
+    async def test_dispatch_refuses_a_key_over_the_limit_without_echoing_it(self):
+        name = "z" * (meta._MAX_NAME_LEN + 1)
+        assert await mem_do("tag_list", params={name: 1}) == self._dispatch_refusal(len(name))
+
+    async def test_dispatch_reports_the_longest_key_wherever_it_is(self):
+        """Not the first oversized key, and not the first unexpected one."""
+        params = {"a": 1, "b" * 65: 1, "c" * 90: 1}
+        assert await mem_do("tag_list", params=params) == self._dispatch_refusal(90)
+
+    async def test_dispatch_binds_a_key_at_the_limit_as_before(self):
+        name = "z" * meta._MAX_NAME_LEN
+        assert await mem_do("tag_list", params={name: 1}) == (
+            "Error: invalid parameter for action 'tag_list' — got an unexpected keyword "
+            f"argument '{name}'. "
+            'Use action=\'help\' with params={"action": "tag_list"} for its parameters.'
+        )
+
+    async def test_dispatch_leaves_a_non_string_key_to_binding(self):
+        """Only a string key is measured; MCP sends no other kind, but a
+        direct caller keeps the binding error it had."""
+        assert await mem_do("tag_list", params={1: "x"}) == (
+            "Error: invalid parameter for action 'tag_list' — keywords must be strings. "
+            'Use action=\'help\' with params={"action": "tag_list"} for its parameters.'
+        )
+
+    @pytest.mark.parametrize("action", sorted(ACTIONS))
+    def test_no_action_takes_a_name_the_length_refusal_would_hide(self, action):
+        """Dispatch refuses a key over the limit before binding, which is safe
+        only while no action accepts arbitrary keywords or a longer name."""
+        parameters = inspect.signature(ACTIONS[action].fn).parameters.values()
+        assert not [p.name for p in parameters if p.kind is p.VAR_KEYWORD]
+        assert all(len(p.name) <= meta._MAX_NAME_LEN for p in parameters)
 
 
 class TestRetiredCategories:

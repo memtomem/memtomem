@@ -14,9 +14,36 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   `params={"category": "Tags"}`, `" tags "` and `"Multi-Agent"` now open the `tags` and
   `multi_agent` pages instead of answering `Unknown category`; surrounding space, case and `-`
   for `_` are ignored, for the retired `advanced` and `ingest` names too.
+- **A `mem_do` help category longer than 64 characters is refused without being echoed (#3870).**
+  An action name already was; an unknown category of any length came back whole in the reply.
+  As for an action name, the limit counts surrounding spaces.
+- **`mem_do` no longer echoes an unknown parameter name longer than 64 characters (#3871).**
+  Dispatch describes such a name by its length, and help's list of unknown keys shows at most
+  five, each over 64 characters by its length, and ends with `and N more` when more than five
+  are unknown. One or two ordinary typos read as before.
 
 ### Fixed
 
+- **Two more `--python 3.12` install commands say what they need when uv cannot download
+  Python (#3505).** The PyPI page's Quick Start (`uv tool install --python 3.12
+  'memtomem[all]'`) and the Claude Code guide's automation install (`uv tool install --python
+  3.12 memtomem==<version>`) now say, as the guides #3498 covered do, that the command needs a
+  Python 3.12 uv can find or download, and what to do otherwise: install a Python 3.12 first,
+  or install with the Python you have. The automation remedy keeps the bundle's exact version,
+  which the dispatcher checks at session start.
+- **`mm init` writes the shell's `UV_PROJECT_ENVIRONMENT` into its `uv run` registration
+  (#3524).** From a source checkout or a project, `mm init` checks extras in the environment
+  that variable names, but the MCP entry it wrote did not set it, so a client launched without
+  it ran the server in `<root>/.venv`. The Claude Code, `.mcp.json` and Kimi Code entries now
+  carry the value as given. A registration that Claude's preflight reuses on a rerun is not
+  rewritten. When `mm init` ran without the variable (or with it empty), a client that sets its
+  own value can select a different environment; a client that expands `${…}` in env values can
+  change the value; and a shell with a different value can run the `uv` commands `mm init`
+  prints against a different environment.
+- **A namespace rename or assign whose budget runs out between locks still takes the next lock
+  when it is free (#3883).** It used to give up without asking and report the namespace as
+  busy although nobody held the lock; it now asks each lock it reaches, without waiting once
+  the budget is spent, as indexing already did (#3849).
 - **On Windows, a live-collection credential is kept under one Credential Manager target, so
   an older token cannot come back (#3856).** When a credential was replaced, keyring's Windows
   backend copied the existing one to a second
@@ -27,6 +54,30 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   anything else; until then it is never read. A save refuses a primary target that names another
   user, and disconnect leaves such targets untouched. On every platform, a failed save writes the
   previous value back only when the store lost it. macOS still stores credentials through keyring.
+- **The Web UI's Search, Timeline and Find Similar namespace dropdowns select the namespace
+  you picked (#3280).** A namespace stored before names with `,`, `*` or `!system` were
+  refused still lists there, and picking it was read as filter syntax: `a,b` searched `a` and
+  `b`, `proj*` every namespace starting with `proj`, and `a,b*` failed with an error. The UI
+  now sends the new `namespace_exact` query parameter, which `GET /api/search`,
+  `GET /api/timeline` and `GET /api/chunks/{id}/similar` match as one literal name;
+  `namespace` keeps its filter syntax, and non-empty values for both answer 422. A namespace
+  stored as exactly `!system` still cannot be selected by name (422, naming the rename that
+  frees it).
+
+- **A transfer move whose rollback fails reports what is on disk after the failure (#3619).**
+  When a move failed and its rollback could not put the source back, the original error went
+  out unchanged: a destination collision answered the Web UI's 409 `destination_exists` ("remove
+  the existing entry first") and a Gate A block its own refusal, while the artifact sat in a
+  staging entry. Every such move is now a partial move (500 in the Web UI, an error in the CLI)
+  that says "Do NOT retry" and names each entry the transfer created by what one check of it
+  shows after the failure: the transfer's own entry, one that could not be verified, one that now
+  names someone else's entry, or one that is no longer there. On a cross-filesystem move it
+  names the destination staging copy as well. Removing the parked copy after a cross-filesystem
+  move no longer tells the operator to delete a path that a check after the failed removal
+  cannot show is ours, and a removal that stopped partway no longer reads as "left untouched". A
+  failed copy into staging keeps the partial copy as a place to inspect without calling it the
+  last copy of the artifact.
+
 - **The Web UI's JWT check on a note being added no longer takes quadratic time (#3271).**
   Before submitting, the compose view checks the text with the browser's copy of the secret
   rules, and its JWT rule was still the quadratic one GHSA-rr87-p3f8-qhxj replaced on the
@@ -45,6 +96,58 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   source past the 10 MB the indexer reads is refused for a rewrite with `source_too_large`: it
   used to be rewritten and reported as done while the re-index skipped the file, which left the
   old chunks searchable after an edit or an MCP delete.
+
+- **A chunk edit or delete reads only the file its stored path names, and no longer judges or
+  holds another file behind a directory replaced by a symlink (#3806).** The four rewrites
+  checked that the stored path still resolved to itself, then opened it by path. A parent
+  directory replaced by a symlink between the two was followed: the privacy check judged the
+  other file's bytes, and a refusal held that file, or the note itself when the link was gone
+  again by the time the path was resolved. The read now walks the stored path one directory at a
+  time without following a link and refuses with "could not verify that the path still names
+  the indexed source" (409 on the web) before anything is judged, held or written. On Windows,
+  which has no descriptor-relative open (and on a Python without `O_PATH` or `O_SEARCH`), the
+  read opens the path and then asks the open file which path it holds
+  (`GetFinalPathNameByHandleW` on Windows): a file reached through a link is refused even if the
+  link is gone by then. Where the platform cannot say which file it opened, the rewrite is
+  refused.
+
+- **`mm mem init --scope project_local` confirms with Git that the tier directory is ignored
+  before it registers it (#3796).** It took the guard comment in `.gitignore` for the pattern
+  lines under it, so a file that kept the comment and lost the lines (a hand edit, a merge) counted
+  as protected, and `.memtomem/memories.local/` was registered while `git status` listed what was
+  written there. The command now runs `git check-ignore` on that directory after creating it and
+  stops before registration unless Git reports it ignored. That also stops a `!` rule that brings
+  the directory back, a rule that ignores only the files inside it, and a tier with a file already
+  tracked, and it stops when `git` is missing, does not accept the `.git`, fails, or does not
+  answer within 20 seconds. The answer is for the repository at the project root as Git sees it
+  from the caller's environment, at the time of the run. A run still appends the standard block
+  when the comment is missing, but it does not repair a file that has the comment without the
+  lines: the message names the line to add. A project registered that way earlier is refused on
+  its next run unless another rule ignores the directory, and its registration stays as it was.
+  `project_shared` is unchanged. `mm context init` and the transfer commands still judge by the
+  comment, and the `--dry-run` report does not ask Git, so it can say `ready` where a run stops.
+
+- **`mem_add` and `mem_batch_add` no longer answer a timeout after the append with "locked by
+  another process; retry" (#3621).** That text was also returned when the timeout came from the
+  re-index or later, with the entry already in the file, and a retry without an
+  `idempotency_key` wrote it a second time. Such a timeout now says the entry was appended (for a
+  batch, how many of its entries), that it may not be indexed, and not to repeat the write.
+  Approving a formation candidate (`mem_candidate_review`) that hits such a timeout quarantines
+  the candidate as `write_uncertain`, as it already did when the indexer refused the appended
+  entry, so it cannot be approved and appended again.
+
+- **`mm init --non-interactive` in a checkout whose environment has no interpreter no longer
+  asks its own interpreter for the extras (#3523).** In a source checkout or a project where uv
+  names an environment that has no interpreter, `--provider onnx` or `--tokenizer kiwipiepy`
+  was refused or let through by whether the `mm` running the wizard had fastembed or
+  kiwipiepy, which is not the environment the configured commands run in. When the
+  environment's path is not there yet, the config is now written and the summary prints the
+  sync to run, after the extras the config needs (for a project always; for a source checkout
+  unless its root already shows them requested), so "init, then sync" scripts work, and the
+  wizard's ONNX and Korean steps stop saying the scripted run would refuse. Anything else at
+  that path that holds no interpreter — a directory without one, a file, a symlink to a missing
+  target, or on macOS and Linux a path that runs through a file — is reported as not checked,
+  and the scripted run refuses a config that needs one.
 
 ## [0.7.16] — 2026-12-02
 
