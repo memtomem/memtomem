@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "episode": 2,
+  "source_sha256": "01f9af96fc2e5fd877111667f92c021cb195e45541693c5f9b8bbf621c053f11",
+  "title": "방파제의 물안개",
+  "logline": "도윤이 방파제에서 미끄러져 왼쪽 손목을 다친다.",
+  "summary": "연락선 정비공 한도윤은 방파제 끝에 선 서연을 부르려다 이끼를 밟고 넘어져 왼쪽 손목을 다친다. 서연은 도윤의 집에서 얼음찜질을 해 주고, 도윤은 당분간 연락선 정비를 못 하게 된다. 서연은 열쇠 이야기를 아직 꺼내지 않는다.",
+  "story_time": "같은 날 저녁부터 밤",
+  "pov": "doyun",
+  "cast": [
+    "doyun",
+    "seoyeon"
+  ],
+  "facts": [
+    {
+      "text": "도윤이 방파제에서 미끄러져 왼쪽 손목을 다쳤다. 당분간 연락선 정비를 못 한다.",
+      "knowers": [
+        "doyun",
+        "seoyeon"
+      ],
+      "mode": "fact"
+    }
+  ],
+  "character_updates": {
+    "doyun": {
+      "status": "alive",
+      "location": "선착장 뒤 도윤의 집",
+      "condition": "왼쪽 손목 부상(부어 있음)"
+    }
+  },
+  "threads": [],
+  "ending": "밤, 도윤의 집. 서연은 열쇠를 만지작거리지만 도윤에게 말하지 않는다."
+}
