@@ -1,0 +1,671 @@
+"""Paths that ended a session with ``write-v1`` intact while a write was missing (#3895).
+
+A marked session's provenance is complete unless ``provenance_incomplete``
+says otherwise, and a reader trusts that for an ended session. Each test here
+reads the row *as it was when ``ended_at`` was first set*: a temporary trigger
+on the writer connection copies ``NEW.metadata`` at the NULL-to-value
+transition, so a flag that lands only after the end does not count.
+"""
+
+from __future__ import annotations
+
+import ast
+import asyncio
+import json
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+import pytest
+
+from helpers import StubCtx
+from memtomem.server.context import AppContext
+from memtomem.errors import TransactionOwnedError
+from memtomem.server.tools._provenance import PROVENANCE_KIND
+
+# ── observation ──────────────────────────────────────────────────────────
+
+
+def _watch_ends(storage) -> None:
+    """Copy each session's metadata at the moment its ``ended_at`` is set."""
+    db = storage._get_db()
+    db.execute("CREATE TEMP TABLE IF NOT EXISTS ended_copy (id TEXT, metadata TEXT)")
+    db.execute(
+        "CREATE TEMP TRIGGER IF NOT EXISTS copy_at_end AFTER UPDATE OF ended_at ON main.sessions"
+        " WHEN OLD.ended_at IS NULL AND NEW.ended_at IS NOT NULL"
+        " BEGIN INSERT INTO ended_copy VALUES (NEW.id, NEW.metadata); END"
+    )
+    db.commit()
+
+
+def _at_end(storage, session_id: str) -> dict:
+    """The row's metadata as the ending ``UPDATE`` wrote it."""
+    rows = (
+        storage._get_db()
+        .execute("SELECT metadata FROM ended_copy WHERE id = ?", (session_id,))
+        .fetchall()
+    )
+    assert len(rows) == 1, f"session {session_id} ended {len(rows)} times"
+    return json.loads(rows[0][0])
+
+
+async def _marked(storage, session_id: str, *, started_at: str | None = None) -> None:
+    await storage.create_session(session_id, "planner", "default", {"provenance": PROVENANCE_KIND})
+    if started_at is not None:
+        db = storage._get_db()
+        db.execute("UPDATE sessions SET started_at = ? WHERE id = ?", (started_at, session_id))
+        db.commit()
+
+
+async def _unmarked(storage, session_id: str, *, started_at: str | None = None) -> None:
+    await storage.create_session(session_id, "planner", "default", {})
+    if started_at is not None:
+        db = storage._get_db()
+        db.execute("UPDATE sessions SET started_at = ? WHERE id = ?", (started_at, session_id))
+        db.commit()
+
+
+ANCIENT = "2020-01-01T00:00:00+00:00"
+
+
+# ── path 1: an end that bypasses the owner's drain ───────────────────────
+
+
+class TestEndThatBypassesTheDrain:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("marked", "bypasses", "flagged"),
+        [(True, True, True), (False, True, False), (True, False, False)],
+    )
+    async def test_the_flag_is_in_the_ending_update(self, components, marked, bypasses, flagged):
+        storage = components.storage
+        _watch_ends(storage)
+        await (_marked if marked else _unmarked)(storage, "s1")
+
+        await storage.end_session("s1", None, {"auto_ended": True}, bypasses_drain=bypasses)
+
+        assert bool(_at_end(storage, "s1").get("provenance_incomplete")) is flagged
+
+    @pytest.mark.asyncio
+    async def test_auto_end_stale_flags_a_marked_session_and_only_that(
+        self, bm25_only_components, monkeypatch
+    ):
+        """A long-running MCP session has committed a chunk whose event it has
+        not written yet; ``--auto-end-stale`` closes it from another process."""
+        from datetime import timedelta
+
+        from memtomem.cli import session_cmd
+
+        comp, mem_dir = bm25_only_components
+        storage = comp.storage
+        _watch_ends(storage)
+        await _marked(storage, "mcp-session", started_at=ANCIENT)
+        await _unmarked(storage, "cli-session", started_at=ANCIENT)
+        # The owner's write, committed with no event yet: what the end cannot see.
+        note = Path(mem_dir) / "owner-write.md"
+        note.write_text("# Owner\n\ncommitted before its event\n", encoding="utf-8")
+        await comp.index_engine.index_file(note)
+        assert await storage.list_chunks_by_source(note.resolve())
+        assert await storage.get_session_events("mcp-session") == []
+        _patch_cli(monkeypatch, comp, current=None)
+
+        _, _, auto_ended = await session_cmd._start(
+            "claude-code",
+            None,
+            None,
+            stale_cutoff=timedelta(hours=24),
+            stale_label="24h",
+            as_json=True,
+        )
+
+        assert set(auto_ended) == {"mcp-session", "cli-session"}
+        assert _at_end(storage, "mcp-session")["provenance_incomplete"] is True
+        assert "provenance_incomplete" not in _at_end(storage, "cli-session")
+
+    @pytest.mark.asyncio
+    async def test_cross_agent_resume_flags_a_marked_session(self, components, monkeypatch):
+        from memtomem.cli import session_cmd
+
+        storage = components.storage
+        _watch_ends(storage)
+        await _marked(storage, "owned-elsewhere")
+        _patch_cli(monkeypatch, components, current="owned-elsewhere")
+
+        await session_cmd._start("codex", None, None, idempotent=True, as_json=True)
+
+        assert _at_end(storage, "owned-elsewhere")["provenance_incomplete"] is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("path", ["stale", "cross_agent"])
+    async def test_a_row_its_owner_closed_meanwhile_is_left_as_the_owner_ended_it(
+        self, components, monkeypatch, path
+    ):
+        """The CLI picks an open row, then the owner drains and ends it before
+        the CLI's own end lands. The owner's end is complete; re-ending would
+        overwrite its summary and now also mark it incomplete."""
+        from datetime import timedelta
+
+        from memtomem.cli import session_cmd
+
+        storage = components.storage
+        _watch_ends(storage)
+        await _marked(storage, "owner-ends-first", started_at=ANCIENT)
+
+        async def owner_ends(rows):
+            await storage.end_session("owner-ends-first", "owner summary", {"event_counts": {}})
+            return rows
+
+        if path == "stale":
+            real_find = storage.find_stale_active_sessions
+
+            async def find_then_owner_ends(*args, **kwargs):
+                return await owner_ends(await real_find(*args, **kwargs))
+
+            monkeypatch.setattr(storage, "find_stale_active_sessions", find_then_owner_ends)
+            _patch_cli(monkeypatch, components, current=None)
+            _, _, auto_ended = await session_cmd._start(
+                "claude-code",
+                None,
+                None,
+                stale_cutoff=timedelta(hours=24),
+                stale_label="24h",
+                as_json=True,
+            )
+        else:
+            real_get = storage.get_session
+
+            async def get_then_owner_ends(*args, **kwargs):
+                return await owner_ends(await real_get(*args, **kwargs))
+
+            monkeypatch.setattr(storage, "get_session", get_then_owner_ends)
+            _patch_cli(monkeypatch, components, current="owner-ends-first")
+            _, _, auto_ended = await session_cmd._start(
+                "codex", None, None, idempotent=True, as_json=True
+            )
+
+        assert "owner-ends-first" not in auto_ended
+        row = await storage.get_session("owner-ends-first")
+        assert row["summary"] == "owner summary"
+        assert "provenance_incomplete" not in row["metadata"]
+        assert "auto_ended" not in row["metadata"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("command", ["end", "wrap"])
+    async def test_a_cli_session_closed_as_stale_still_takes_its_own_end(
+        self, components, monkeypatch, capsys, command
+    ):
+        """``mm session end`` and ``mm session wrap`` end the session the CLI
+        itself created. When stale cleanup closed it first — a long-running
+        wrapped command, say — their own end still lands: the summary they
+        report, and the wrapper's exit code, are what the row keeps."""
+        from memtomem.cli import session_cmd
+
+        storage = components.storage
+        await _unmarked(storage, "cli-owned")
+        assert await storage.end_session(
+            "cli-owned", "auto-ended after 24h inactivity", {}, bypasses_drain=True
+        )
+        _patch_cli(monkeypatch, components, current="cli-owned")
+        monkeypatch.setattr(session_cmd, "_clear_current_session", lambda: None)
+
+        if command == "end":
+            await session_cmd._end("cli-owned", "my own summary", False, as_json=True)
+            reported = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+            row = await storage.get_session("cli-owned")
+            assert reported["ok"] is True
+            assert row["summary"] == reported["summary"] == "my own summary"
+        else:
+            await session_cmd._wrap_end("cli-owned", "Command: sleep. Exit code: 3", 3)
+            row = await storage.get_session("cli-owned")
+            assert row["summary"] == "Command: sleep. Exit code: 3"
+            assert row["metadata"]["exit_code"] == 3
+
+
+def _patch_cli(monkeypatch, components, *, current: str | None) -> None:
+    @asynccontextmanager
+    async def fake():
+        yield components
+
+    monkeypatch.setattr("memtomem.cli._bootstrap.cli_components", fake)
+    monkeypatch.setattr("memtomem.cli.session_cmd._read_current_session", lambda: current)
+    monkeypatch.setattr("memtomem.cli.session_cmd._write_current_session", lambda _id: None)
+
+
+# ── path 2: untracked mutations ──────────────────────────────────────────
+
+
+class _BlockedImport:
+    """Stand-in for ``import_chunks`` that stops until released."""
+
+    def __init__(self, imported: int = 1):
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+        self.imported = imported
+
+    async def __call__(self, *args, **kwargs):
+        from memtomem.tools.export_import import ImportStats
+
+        self.entered.set()
+        await self.release.wait()
+        return ImportStats(
+            total_chunks=self.imported,
+            imported_chunks=self.imported,
+            skipped_chunks=0,
+            failed_chunks=0,
+        )
+
+
+@pytest.fixture
+async def session_app(bm25_only_components, tmp_path):
+    comp, _ = bm25_only_components
+    app = AppContext.from_components(comp)
+    _watch_ends(app.storage)
+    bundle = tmp_path / "bundle.json"
+    bundle.write_text("{}", encoding="utf-8")
+    app._test_bundle = bundle  # type: ignore[attr-defined]
+    return app
+
+
+async def _start(app) -> str:
+    from memtomem.server.tools.session import mem_session_start
+
+    await mem_session_start(agent_id="planner", ctx=StubCtx(app))  # type: ignore[arg-type]
+    return app.current_session_id
+
+
+async def _end(app) -> str:
+    from memtomem.server.tools.session import mem_session_end
+
+    return await mem_session_end(ctx=StubCtx(app))  # type: ignore[arg-type]
+
+
+async def _entered(event: asyncio.Event) -> None:
+    """Wait for a stand-in to be reached, but not forever: a tool that returns
+    early would otherwise hang the test instead of failing it."""
+    await asyncio.wait_for(event.wait(), timeout=10)
+
+
+async def _settle(task: asyncio.Task, release: asyncio.Event) -> None:
+    """Release a stand-in and make sure its task is finished, whatever the test did."""
+    release.set()
+    if not task.done():
+        await asyncio.wait({task}, timeout=10)
+    if not task.done():
+        task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+
+
+def _import_task(app, monkeypatch, fake) -> asyncio.Task:
+    from memtomem.server.tools.export_import import mem_import
+
+    monkeypatch.setattr("memtomem.tools.export_import.import_chunks", fake)
+    return asyncio.create_task(
+        mem_import(input_file=str(app._test_bundle), ctx=StubCtx(app))  # type: ignore[arg-type]
+    )
+
+
+class TestUntrackedMutationAcrossAnEnd:
+    @pytest.mark.asyncio
+    async def test_a_session_ended_during_an_import_is_flagged_when_it_ends(
+        self, session_app, monkeypatch
+    ):
+        app = session_app
+        session_id = await _start(app)
+        fake = _BlockedImport()
+        task = _import_task(app, monkeypatch, fake)
+        try:
+            await _entered(fake.entered)
+            await _end(app)
+        finally:
+            await _settle(task, fake.release)
+        assert not isinstance(task.exception(), BaseException)
+
+        assert _at_end(app.storage, session_id)["provenance_incomplete"] is True
+
+    @pytest.mark.asyncio
+    async def test_a_cancelled_import_flags_the_session_it_captured(self, session_app, monkeypatch):
+        """The import's flag sits on its success path; a cancellation after
+        a commit never reached it."""
+        app = session_app
+        session_id = await _start(app)
+        fake = _BlockedImport()
+        task = _import_task(app, monkeypatch, fake)
+        try:
+            await _entered(fake.entered)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            await _settle(task, fake.release)
+
+        # Flagged by the span itself, and no longer registered: otherwise the
+        # end below would flag it from a leaked registration and hide this.
+        row = await app.storage.get_session(session_id)
+        assert row["metadata"]["provenance_incomplete"] is True
+        assert session_id not in app._untracked_in_flight
+
+        await _end(app)
+        assert _at_end(app.storage, session_id)["provenance_incomplete"] is True
+
+    @pytest.mark.asyncio
+    async def test_a_successor_ends_clean_while_its_predecessors_import_runs(
+        self, session_app, monkeypatch
+    ):
+        """The import belongs to the session it captured, not to whichever
+        session is open when it finishes."""
+        app = session_app
+        first = await _start(app)
+        fake = _BlockedImport()
+        task = _import_task(app, monkeypatch, fake)
+        try:
+            await _entered(fake.entered)
+            second = await _start(app)
+            await _end(app)
+        finally:
+            await _settle(task, fake.release)
+
+        assert _at_end(app.storage, first)["provenance_incomplete"] is True
+        assert "provenance_incomplete" not in _at_end(app.storage, second)
+
+    @pytest.mark.asyncio
+    async def test_a_dry_run_merge_across_an_end_flags_nothing(self, session_app, monkeypatch):
+        """A preview writes nothing, however long it runs."""
+        from memtomem.server.tools.dedup_decay import mem_dedup_merge
+
+        app = session_app
+        session_id = await _start(app)
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def slow_preview(keep, delete, dry_run):
+            assert dry_run is True
+            entered.set()
+            await release.wait()
+            return 1
+
+        monkeypatch.setattr(app.dedup_scanner, "merge", slow_preview)
+        task = asyncio.create_task(
+            mem_dedup_merge(
+                keep_id="00000000-0000-0000-0000-000000000001",
+                delete_ids=["00000000-0000-0000-0000-000000000002"],
+                dry_run=True,
+                ctx=StubCtx(app),  # type: ignore[arg-type]
+            )
+        )
+        try:
+            await _entered(entered)
+            await asyncio.wait_for(_end(app), timeout=5)
+        finally:
+            await _settle(task, release)
+
+        assert "provenance_incomplete" not in _at_end(app.storage, session_id)
+
+    @pytest.mark.asyncio
+    async def test_an_assignment_without_merge_across_an_end_flags_nothing(
+        self, session_app, monkeypatch
+    ):
+        """Without ``merge`` an assignment keeps every chunk id, so a session
+        that ends while it runs has lost nothing."""
+        from memtomem.server.tools import namespace as namespace_tools
+        from memtomem.storage.base import NamespaceAssignResult
+
+        app = session_app
+        session_id = await _start(app)
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def slow_assign(*args, merge, **kwargs):
+            assert merge is False
+            entered.set()
+            await release.wait()
+            return NamespaceAssignResult(chunks_moved=1)
+
+        monkeypatch.setattr(namespace_tools.namespace_management, "assign_namespace", slow_assign)
+        task = asyncio.create_task(
+            namespace_tools.mem_ns_assign(
+                namespace="target-ns",
+                old_namespace="source-ns",
+                ctx=StubCtx(app),  # type: ignore[arg-type]
+            )
+        )
+        try:
+            await _entered(entered)
+            await _end(app)
+        finally:
+            await _settle(task, release)
+
+        assert "provenance_incomplete" not in _at_end(app.storage, session_id)
+
+
+class TestAFlagWriteThatFails:
+    @staticmethod
+    def _refuse_flag_writes(app, monkeypatch, times: int = 1) -> list[int]:
+        real = app.storage.update_session_metadata
+        refused = [0]
+
+        async def refused_once(session_id, patch):
+            if "provenance_incomplete" in patch and refused[0] < times:
+                refused[0] += 1
+                raise TransactionOwnedError("held by another task")
+            return await real(session_id, patch)
+
+        monkeypatch.setattr(app.storage, "update_session_metadata", refused_once)
+        return refused
+
+    @pytest.mark.asyncio
+    async def test_a_refused_flag_still_reaches_the_ending_row(self, session_app, monkeypatch):
+        app = session_app
+        session_id = await _start(app)
+        refused = self._refuse_flag_writes(app, monkeypatch)
+        fake = _BlockedImport()
+        fake.release.set()
+        await _import_task(app, monkeypatch, fake)
+        assert refused == [1]
+
+        await _end(app)
+
+        assert _at_end(app.storage, session_id)["provenance_incomplete"] is True
+
+    @pytest.mark.asyncio
+    async def test_a_flag_that_fails_after_the_end_is_not_kept(self, session_app, monkeypatch):
+        """The end already flagged the row for the import still running; once no
+        end of that session can follow, a later refused flag has nowhere to go
+        and must not stay pending for the life of the process."""
+        app = session_app
+        session_id = await _start(app)
+        fake = _BlockedImport()
+        task = _import_task(app, monkeypatch, fake)
+        try:
+            await _entered(fake.entered)
+            await _end(app)
+            refused = self._refuse_flag_writes(app, monkeypatch)
+        finally:
+            await _settle(task, fake.release)
+
+        assert refused == [1]
+        assert _at_end(app.storage, session_id)["provenance_incomplete"] is True
+        assert session_id not in app._provenance_flag_pending
+
+    @pytest.mark.asyncio
+    async def test_a_failed_superseding_end_keeps_the_pending_flag(self, session_app, monkeypatch):
+        from memtomem.server.tools.session import mem_session_start
+
+        app = session_app
+        session_id = await _start(app)
+        self._refuse_flag_writes(app, monkeypatch)
+        fake = _BlockedImport()
+        fake.release.set()
+        await _import_task(app, monkeypatch, fake)
+
+        real_end = app.storage.end_session
+        calls = [0]
+
+        async def end_fails_once(*args, **kwargs):
+            calls[0] += 1
+            if calls[0] == 1:
+                raise RuntimeError("disk full")
+            return await real_end(*args, **kwargs)
+
+        monkeypatch.setattr(app.storage, "end_session", end_fails_once)
+        reply = await mem_session_start(agent_id="other", ctx=StubCtx(app))  # type: ignore[arg-type]
+        assert "disk full" in reply
+        assert app.current_session_id == session_id
+
+        await _end(app)
+
+        assert _at_end(app.storage, session_id)["provenance_incomplete"] is True
+
+
+class TestPostWriteFailuresTurnedIntoReplies:
+    @pytest.mark.asyncio
+    async def test_an_edit_rolled_back_after_its_write_flags_the_session(
+        self, session_app, monkeypatch
+    ):
+        from memtomem.server.tools.memory_crud import mem_add, mem_edit
+
+        app = session_app
+        session_id = await _start(app)
+        await mem_add(content="text to be edited", ctx=StubCtx(app))  # type: ignore[arg-type]
+        events = await app.storage.get_session_events(session_id)
+        chunk_id = events[0]["chunk_ids"][0]
+
+        async def boom(*args, **kwargs):
+            raise RuntimeError("indexer exploded")
+
+        monkeypatch.setattr(app.index_engine, "index_file", boom)
+        reply = await mem_edit(
+            chunk_id=chunk_id,
+            new_content="edited text",
+            ctx=StubCtx(app),  # type: ignore[arg-type]
+        )
+        assert reply.startswith("Error"), reply
+
+        row = await app.storage.get_session(session_id)
+        assert row["metadata"]["provenance_incomplete"] is True
+
+    @pytest.mark.asyncio
+    async def test_a_mirror_render_that_fails_after_its_write_flags_the_session(
+        self, session_app, monkeypatch
+    ):
+        from memtomem.server.tools.hermes_mirror import mem_hermes_mirror_apply
+
+        app = session_app
+        session_id = await _start(app)
+
+        async def broken(*args, **kwargs):
+            raise OSError("disk went away")
+
+        monkeypatch.setattr(app.index_engine, "index_file", broken)
+        reply = json.loads(
+            await mem_hermes_mirror_apply(
+                owner="0123456789abcdef0123456789abcdef",
+                target="memory",
+                op="add",
+                content="Durable anyway.",
+                ts=1,
+                ctx=StubCtx(app),  # type: ignore[arg-type]
+            )
+        )
+        assert reply["applied"] is True and reply["rendered"] is False
+
+        row = await app.storage.get_session(session_id)
+        assert row["metadata"]["provenance_incomplete"] is True
+
+
+# ── path 3: a cancelled recursive mem_index ──────────────────────────────
+
+
+class TestCancelledRecursiveIndex:
+    @pytest.mark.asyncio
+    async def test_a_cancel_between_files_flags_before_the_ticket_is_released(
+        self, bm25_only_components, tmp_path, monkeypatch
+    ):
+        from memtomem.server.tools import _provenance, indexing
+        from memtomem.server.tools.indexing import mem_index
+
+        comp, _ = bm25_only_components
+        app = AppContext.from_components(comp)
+        _watch_ends(app.storage)
+        session_id = await _start(app)
+
+        tree = tmp_path / "tree"
+        tree.mkdir()
+        (tree / "a.md").write_text("# A\n\nfirst file body\n", encoding="utf-8")
+        (tree / "b.md").write_text("# B\n\nsecond file body\n", encoding="utf-8")
+
+        engine = app.index_engine
+        real = engine._index_file_locked
+        a_committed, b_entered = asyncio.Event(), asyncio.Event()
+
+        async def per_file(fp, *args, **kwargs):
+            if Path(fp).name == "b.md":
+                b_entered.set()
+                await asyncio.Event().wait()
+            result = await real(fp, *args, **kwargs)
+            a_committed.set()
+            return result
+
+        engine._index_file_locked = per_file  # type: ignore[method-assign]
+
+        tickets_at_flag: list[int] = []
+        real_mark = _provenance.mark_provenance_incomplete
+
+        async def watching_mark(app_, sid):
+            tickets_at_flag.append(len(app_._open_write_tickets))
+            await real_mark(app_, sid)
+
+        monkeypatch.setattr(indexing, "mark_provenance_incomplete", watching_mark, raising=False)
+        task = asyncio.create_task(
+            mem_index(path=str(tree), recursive=True, ctx=StubCtx(app))  # type: ignore[arg-type]
+        )
+        try:
+            await asyncio.wait_for(asyncio.gather(a_committed.wait(), b_entered.wait()), 10)
+            assert await app.storage.list_chunks_by_source((tree / "a.md").resolve())
+
+            # Counted from here on: file a is committed, so only the cancelled
+            # run's own handler can drop the cache now.
+            invalidated: list[None] = []
+            real_invalidate = app.search_pipeline.invalidate_cache
+
+            def counting_invalidate(*args, **kwargs):
+                invalidated.append(None)
+                return real_invalidate(*args, **kwargs)
+
+            monkeypatch.setattr(app.search_pipeline, "invalidate_cache", counting_invalidate)
+
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            # File b's stand-in waits on an event nobody sets: whatever failed
+            # above, the run is cancelled and finished before the method goes back.
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            engine._index_file_locked = real  # type: ignore[method-assign]
+
+        assert tickets_at_flag and tickets_at_flag[0] >= 1
+        assert invalidated, "file a's chunks are durable; the cache must not outlive them"
+        assert app._open_write_tickets == set()
+        await _end(app)
+        assert _at_end(app.storage, session_id)["provenance_incomplete"] is True
+
+
+# ── no untracked surface outside the registration ────────────────────────
+
+
+def test_no_tool_calls_the_removed_capture_helper():
+    """``capture_session_for_untracked_write`` read the session without
+    registering it; ``untracked_write`` replaced it. This checks only that no
+    tool module names the old helper again — a tool that read
+    ``app.current_session_id`` by hand would pass it."""
+    import memtomem.server.tools as tools_pkg
+
+    tools_dir = Path(tools_pkg.__file__).parent
+    offenders = []
+    for path in sorted(tools_dir.glob("*.py")):
+        if path.name == "_provenance.py":
+            continue
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Name) and node.id == "capture_session_for_untracked_write":
+                offenders.append(f"{path.name}:{node.lineno}")
+            if isinstance(node, ast.alias) and node.name == "capture_session_for_untracked_write":
+                offenders.append(f"{path.name}:import")
+    assert offenders == []

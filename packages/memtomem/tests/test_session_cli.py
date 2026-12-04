@@ -598,7 +598,9 @@ class TestSessionStartIdempotent:
         return SimpleNamespace(
             storage=SimpleNamespace(
                 create_session=AsyncMock(return_value=None),
-                end_session=AsyncMock(return_value=None),
+                # ``True``: the row was still open and was ended (see
+                # ``end_session(bypasses_drain=True)``).
+                end_session=AsyncMock(return_value=True),
                 get_session=AsyncMock(return_value=current_row),
                 find_stale_active_sessions=AsyncMock(return_value=list(stale or [])),
             )
@@ -698,6 +700,7 @@ class TestSessionStartIdempotent:
             stale_id,
             "auto-ended after 24h inactivity",
             {"auto_ended": True, "reason": "stale"},
+            bypasses_drain=True,
         )
         comp.storage.find_stale_active_sessions.assert_awaited_once()
         cutoff_arg = comp.storage.find_stale_active_sessions.await_args.args[0]

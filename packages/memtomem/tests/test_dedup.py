@@ -13,6 +13,8 @@ from uuid import UUID, uuid4
 
 import pytest
 
+from helpers import session_span
+
 from memtomem.models import (
     ORIGIN_CONSOLIDATION_POLICY,
     Chunk,
@@ -1765,7 +1767,7 @@ class TestMcpMergeInvalidation:
         async def _no_provenance(*_args, **_kwargs):
             return None
 
-        monkeypatch.setattr(dedup_decay, "capture_session_for_untracked_write", _no_provenance)
+        monkeypatch.setattr(dedup_decay, "untracked_write", session_span())
         monkeypatch.setattr(dedup_decay, "flag_untracked_write", _no_provenance)
         return dedup_decay
 

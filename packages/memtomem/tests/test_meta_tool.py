@@ -664,6 +664,17 @@ class TestParameterNamesAreBounded:
         keys = dict.fromkeys(["e", "d", "c", "b", "a"], 1)
         assert await mem_do("help", params=keys) == f"{self._HELP}a, b, c, d, e.{self._LIST_ALL}"
 
+    async def test_help_mixes_short_keys_with_an_oversized_one(self):
+        """A long key hides itself, not the ordinary typos beside it (#3901): a
+        single placeholder for the whole list, or a list that stops at the first
+        long key, would read as if the short keys were long too. Inserted out of
+        order, so the reply also pins that every key is sorted before it is
+        described."""
+        long_name = "k" * (meta._MAX_NAME_LEN + 1)
+        assert await mem_do("help", params={"zeta": 1, "acton": 1, long_name: 1}) == (
+            f"{self._HELP}acton, <a name of {len(long_name)} characters>, zeta.{self._LIST_ALL}"
+        )
+
     async def test_dispatch_refuses_a_key_over_the_limit_without_echoing_it(self):
         name = "z" * (meta._MAX_NAME_LEN + 1)
         assert await mem_do("tag_list", params={name: 1}) == self._dispatch_refusal(len(name))
@@ -696,6 +707,163 @@ class TestParameterNamesAreBounded:
         parameters = inspect.signature(ACTIONS[action].fn).parameters.values()
         assert not [p.name for p in parameters if p.kind is p.VAR_KEYWORD]
         assert all(len(p.name) <= meta._MAX_NAME_LEN for p in parameters)
+
+
+def _nested_singleton(depth: int) -> list:
+    value: list = []
+    for _ in range(depth):
+        value = [value]
+    return value
+
+
+class TestParameterValuesAreBounded:
+    """The literal-boolean refusal quotes a value only while its repr fits
+    ``_MAX_QUOTED_VALUE``; anything longer, and every container, is described
+    without its content (#3900)."""
+
+    _REFUSAL = "error: include_shared must be a literal boolean (true/false), got "
+
+    @pytest.mark.parametrize(
+        ("value", "shown"),
+        [
+            ("false", "str 'false'"),
+            ("yes", "str 'yes'"),
+            (0, "int 0"),
+            (1, "int 1"),
+            (None, "NoneType None"),
+            (1.5, "float 1.5"),
+            ("v" * 62, f"str '{'v' * 62}'"),
+            ("v" * 63, "str of 63 characters"),
+            ("\n" * 32, "str of 32 characters"),
+            ("v" * 100_000, "str of 100000 characters"),
+            (10**63, f"int {10**63}"),
+            (-(10**63), "int too long to quote"),
+            (10**69, "int too long to quote"),
+            (10**5000, "int too long to quote"),
+            ([False], "list of 1 item"),
+            (list(range(10_000)), "list of 10000 items"),
+            ({f"k{i}": i for i in range(5_000)}, "dict of 5000 items"),
+            ([10**5000], "list of 1 item"),
+            (_nested_singleton(1_000), "list of 1 item"),
+            ({"k": "v" * 10**6}, "dict of 1 item"),
+        ],
+        ids=lambda v: v[:30] if isinstance(v, str) else type(v).__name__,
+    )
+    async def test_mem_do_refusal_shows_the_value_within_the_bound(self, value, shown):
+        reply = await mem_do("agent_search", params={"include_shared": value})
+        assert reply == f"{self._REFUSAL}{shown}"
+
+    def test_a_value_of_any_other_type_is_named_by_its_type_alone(self):
+        from memtomem.server.tools._validation import describe_value
+
+        assert describe_value(object()) == "object"
+
+    def test_a_subclass_of_a_builtin_is_named_by_its_type_alone(self):
+        """Only exact built-in types are measured or quoted. A subclass, which
+        only a direct Python caller can pass, may format or measure itself in
+        any way, so none of its methods is called."""
+        from memtomem.server.tools._validation import describe_value
+
+        class _RaisingStr(str):
+            def __repr__(self) -> str:
+                raise AssertionError("repr was computed")
+
+        class _LongFloat(float):
+            def __repr__(self) -> str:
+                return "f" * 100_000
+
+        class _RaisingList(list):
+            def __len__(self) -> int:
+                raise AssertionError("len was computed")
+
+        class _LongInt(int):
+            def __repr__(self) -> str:
+                return "9" * 100_000
+
+        assert describe_value(_RaisingStr("false")) == "_RaisingStr"
+        assert describe_value(_RaisingStr("v" * 100)) == "_RaisingStr"
+        assert describe_value(_LongFloat(1.5)) == "_LongFloat"
+        assert describe_value(_RaisingList([1])) == "_RaisingList"
+        assert describe_value(_LongInt(1)) == "_LongInt"
+
+    def test_a_bool_is_quoted_and_a_tuple_counted(self):
+        """Neither reaches ``mem_do`` from JSON as an invalid value, but a
+        direct caller can pass either."""
+        from memtomem.server.tools._validation import describe_value
+
+        assert describe_value(True) == "bool True"
+        assert describe_value((1, 2)) == "tuple of 2 items"
+
+    def test_strict_bool_raises_its_own_error_for_a_subclass_whose_repr_raises(self):
+        from memtomem.server.tools._validation import strict_bool
+
+        class _RaisingStr(str):
+            def __repr__(self) -> str:
+                raise AssertionError("repr was computed")
+
+        with pytest.raises(ValueError) as excinfo:
+            strict_bool(_RaisingStr("false"), "merge")
+        assert str(excinfo.value) == (
+            "merge must be a literal boolean (true/false), got _RaisingStr — a stringified "
+            "boolean is refused because 'false' would read as true."
+        )
+
+    @pytest.mark.parametrize(
+        ("value", "shown"),
+        [("false", "str 'false'"), ("v" * 100_000, "str of 100000 characters")],
+        ids=["short", "long"],
+    )
+    def test_strict_bool_shows_the_value_within_the_bound(self, value, shown):
+        from memtomem.server.tools._validation import strict_bool
+
+        with pytest.raises(ValueError) as excinfo:
+            strict_bool(value, "merge")
+        assert str(excinfo.value) == (
+            f"merge must be a literal boolean (true/false), got {shown} — a stringified "
+            "boolean is refused because 'false' would read as true."
+        )
+
+
+class TestToolBodyTypeErrorIsBounded:
+    """A ``TypeError`` raised inside a tool body reaches the caller through
+    ``_bad_parameter``; its text is cut after 300 characters (#3900)."""
+
+    _HINT = 'Use action=\'help\' with params={"action": "tag_list"} for its parameters.'
+
+    @staticmethod
+    async def _dispatch_raising(monkeypatch, text: str) -> str:
+        import dataclasses
+
+        async def _boom(ctx=None):
+            raise TypeError(text)
+
+        monkeypatch.setitem(ACTIONS, "tag_list", dataclasses.replace(ACTIONS["tag_list"], fn=_boom))
+        return await mem_do("tag_list", params={})
+
+    async def test_a_detail_at_the_limit_reads_whole(self, monkeypatch):
+        text = "x" * 300
+        assert await self._dispatch_raising(monkeypatch, text) == (
+            f"Error: invalid parameter for action 'tag_list' — {text}. {self._HINT}"
+        )
+
+    @pytest.mark.parametrize("length", [301, 10_000])
+    async def test_a_longer_detail_is_cut_and_measured(self, monkeypatch, length):
+        # Distinct ends, so a cut that kept the tail would not match.
+        text = "a" + "x" * (length - 2) + "z"
+        assert await self._dispatch_raising(monkeypatch, text) == (
+            f"Error: invalid parameter for action 'tag_list' — {'a' + 'x' * 299}"
+            f"… ({length} characters). {self._HINT}"
+        )
+
+    async def test_a_binding_error_is_not_cut(self):
+        """The cap is on the tool-body path only: a 64-character key of
+        zero-width spaces passes the name limit and ``Signature.bind`` quotes it
+        as escapes, a reply already bounded by that limit."""
+        key = "\u200b" * meta._MAX_NAME_LEN
+        assert await mem_do("tag_list", params={key: 1}) == (
+            "Error: invalid parameter for action 'tag_list' — got an unexpected keyword "
+            f"argument {key!r}. {self._HINT}"
+        )
 
 
 class TestRetiredCategories:

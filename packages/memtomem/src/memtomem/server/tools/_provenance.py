@@ -35,9 +35,11 @@ consumers untouched.
 "this session records provenance" — *not* "this provenance is
 complete". Completeness is decided by ``provenance_incomplete`` alone,
 which is set on truncation, on a failed event write, when the write
-outran session teardown, and by the mutation surfaces below. A consumer
-that trusts the marker without checking the flag will present a partial
-input set as the whole story.
+outran session teardown, by the mutation surfaces below, and by any end
+that could not account for every write (#3895): an end from another
+process, an end while an untracked mutation is still running, and an end
+after a flag write that failed. A consumer that trusts the marker without
+checking the flag will present a partial input set as the whole story.
 
 ``mem_edit`` and ``mem_delete`` record no event and instead set the flag
 unconditionally. They do produce ``new_chunk_ids``, but an edit
@@ -52,7 +54,10 @@ would read as fact.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
+from collections.abc import AsyncIterator
 from typing import TYPE_CHECKING, Any
 
 # Defined in ``memtomem.constants`` — non-server writers (the CLI's
@@ -170,13 +175,49 @@ async def mark_provenance_incomplete(app: AppContext, session_id: str | None) ->
     state where a consumer can be actively *wrong* rather than merely
     conservative, because the session still claims to record provenance
     while nothing says the record is short.
+
+    A write that fails — the writer connection is owned by another task, say —
+    leaves the session in ``_provenance_flag_pending``, which this process's
+    own teardown folds into the ending row (:func:`provenance_gap_at_end`).
+    Swallowing the failure alone would let that end report the session
+    complete. Only while such a teardown can still come: the session is the
+    open one, or its end is in progress. Past that, the ending row already
+    accounts for this write — a mutation still running was registered, and a
+    tracked write was drained or the drain timed out — and a bit kept for a
+    session no end will read would stay for the life of the process.
     """
     if session_id is None:
         return
     try:
         await app.storage.update_session_metadata(session_id, {"provenance_incomplete": True})
     except Exception:
+        if session_id == app.current_session_id or session_id in app._ending_session_ids:
+            app._provenance_flag_pending.add(session_id)
         logger.error("provenance_flag_write_failed session_id=%s", session_id, exc_info=True)
+
+
+def provenance_gap_at_end(app: AppContext, session_id: str) -> bool:
+    """Whether the session's ending row must carry ``provenance_incomplete``.
+
+    True while an untracked mutation that captured the session is still
+    running (:func:`untracked_write`), or when a flag write for it failed.
+    Read by the owning teardowns right before their end write, with no await
+    in between, so an untracked mutation is either still registered here or
+    has already landed its flag (or its pending bit) before the read.
+    """
+    return session_id in app._provenance_flag_pending or bool(
+        app._untracked_in_flight.get(session_id)
+    )
+
+
+def drop_pending_flag(app: AppContext, session_id: str) -> None:
+    """Forget a session's pending flag once no end of it can still read it.
+
+    Called after an end write returned, and when a teardown releases its claim
+    with the session no longer open. Never after a failed end that leaves the
+    session open: the next end must still see the bit.
+    """
+    app._provenance_flag_pending.discard(session_id)
 
 
 def written_chunk_ids(stats: IndexingStats) -> tuple[Any, ...]:
@@ -267,24 +308,64 @@ async def record_write_provenance(
         await mark_provenance_incomplete(app, session_id)
 
 
-async def capture_session_for_untracked_write(app: AppContext) -> str | None:
-    """Read the active session id before an operation that changes the
-    session's inputs without recording them.
+@contextlib.asynccontextmanager
+async def untracked_write(app: AppContext, *, admit: bool = True) -> AsyncIterator[str | None]:
+    """Span an operation that changes the session's inputs without recording
+    them, yielding the session it belongs to.
 
-    Read *before* the operation's awaits, not after: reading afterwards
-    would let a session that ended meanwhile lose the flag entirely, or a
-    session that started meanwhile inherit the previous one's mutation.
-    That is the same attribution mistake this issue exists to fix, so it
-    must not be reintroduced by the code fixing it.
+    The session is read *before* the operation's awaits, not after: reading
+    afterwards would let a session that ended meanwhile lose the flag
+    entirely, or a session that started meanwhile inherit the previous one's
+    mutation.
 
     As with tracked writes, a claimed session is sealed. A mutation that
-    reaches this capture point after teardown claimed the session belongs
-    outside that session's historical input set and must not race a late
-    ``provenance_incomplete`` patch against an already-persisted summary.
+    reaches this point after teardown claimed the session belongs outside
+    that session's historical input set and is attributed to no session.
+
+    The captured session is registered in ``_untracked_in_flight`` for the
+    whole span, in the same ``_session_lock`` acquisition as the read, and
+    so before any claim of it. An end of that session in this process reads
+    the registration right before its end write
+    (:func:`provenance_gap_at_end`): an operation still running then is one
+    whose flag would land after ``ended_at``, so the end sets the flag
+    itself (#3895). Nothing waits. A long import would outlast any drain
+    budget, and a drain waits on every earlier write, so admitting these
+    operations to it would time out — and flag — sessions they never
+    captured.
+
+    An exception or cancellation out of the span flags the captured session
+    before it is unregistered: the operation may have committed part of its
+    work before failing. A refusal raised before anything was written is
+    flagged too — conservative, never wrong.
+
+    ``admit=False`` is for a call that cannot invalidate a chunk id an event
+    records — a dry run, or ``mem_ns_assign`` without ``merge``, which moves
+    chunks but keeps their ids. It yields ``None``, registers nothing and
+    flags nothing.
     """
+    if not admit:
+        yield None
+        return
     async with app._session_lock:
         session_id = app.current_session_id
-        return None if session_id in app._ending_session_ids else session_id
+        if session_id in app._ending_session_ids:
+            session_id = None
+        if session_id is not None:
+            app._untracked_in_flight[session_id] = app._untracked_in_flight.get(session_id, 0) + 1
+    try:
+        yield session_id
+    except (Exception, asyncio.CancelledError):
+        await mark_provenance_incomplete(app, session_id)
+        raise
+    finally:
+        # Synchronous on purpose: no await, so a second cancellation cannot
+        # skip it and leave the session counted as busy forever.
+        if session_id is not None:
+            remaining = app._untracked_in_flight.get(session_id, 0) - 1
+            if remaining > 0:
+                app._untracked_in_flight[session_id] = remaining
+            else:
+                app._untracked_in_flight.pop(session_id, None)
 
 
 async def flag_untracked_write(app: AppContext, session_id: str | None) -> None:
@@ -306,8 +387,8 @@ async def flag_untracked_write(app: AppContext, session_id: str | None) -> None:
     so a partial record would read as a complete one. The flag makes the
     gap visible without pretending to describe it.
 
-    No write gauge on these paths on purpose: they write no session
-    *event*, and the flag lands correctly even on an already-ended row,
-    so there is nothing for session teardown to snapshot around.
+    Call it inside the :func:`untracked_write` span that captured
+    ``session_id``. The span, not this call, is what keeps an end of the
+    session from being observed unflagged while the operation runs.
     """
     await mark_provenance_incomplete(app, session_id)

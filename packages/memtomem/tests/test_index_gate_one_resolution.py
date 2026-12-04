@@ -230,12 +230,13 @@ async def test_the_path_is_resolved_once_between_the_read_and_the_guard(
     else:
         leaf, _ = _masked_file_and_manifest(comp, mem_dir, tmp_path)
     counting = {"on": False, "resolved": 0, "at_guard": None}
-    real_read, real_resolve, real_guard = Path.read_text, Path.resolve, privacy.enforce_write_guard
+    real_read = engine_mod._read_source_bytes
+    real_resolve, real_guard = Path.resolve, privacy.enforce_write_guard
 
-    def read_text(self, *args, **kwargs):
-        if self.name == leaf.name:
+    def read(source):
+        if source.name == leaf.name:
             counting.update(on=True, resolved=0)
-        return real_read(self, *args, **kwargs)
+        return real_read(source)
 
     def resolve(self, *args, **kwargs):
         if counting["on"] and self.name == leaf.name:
@@ -247,7 +248,7 @@ async def test_the_path_is_resolved_once_between_the_read_and_the_guard(
             counting.update(on=False, at_guard=counting["resolved"])
         return real_guard(*args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_text", read_text)
+    monkeypatch.setattr(engine_mod, "_read_source_bytes", read)
     monkeypatch.setattr(Path, "resolve", resolve)
     monkeypatch.setattr(privacy, "enforce_write_guard", guard)
 

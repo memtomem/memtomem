@@ -17,7 +17,7 @@ from uuid import uuid4
 
 import pytest
 
-from helpers import StubCtx
+from helpers import StubCtx, session_span
 from memtomem.config import IndexingConfig
 from memtomem.indexing.watcher import FileWatcher
 from memtomem.models import CONSOLIDATED_SUFFIX, ORIGIN_CONSOLIDATION_POLICY, Chunk, ChunkMetadata
@@ -304,9 +304,7 @@ async def test_purge_neither_lists_nor_deletes_a_retained_source(env, monkeypatc
         return app
 
     monkeypatch.setattr(dedup_decay, "_get_app_initialized", fake_app)
-    monkeypatch.setattr(
-        dedup_decay, "capture_session_for_untracked_write", AsyncMock(return_value=None)
-    )
+    monkeypatch.setattr(dedup_decay, "untracked_write", session_span())
 
     out = await dedup_decay.mem_cleanup_orphans(dry_run=False, confirm_purge=True, ctx=None)
 
@@ -777,9 +775,7 @@ async def test_purge_of_a_relinked_source_keeps_the_archive_it_points_at(env, mo
         yield comp
 
     monkeypatch.setattr(dedup_decay, "_get_app_initialized", fake_app)
-    monkeypatch.setattr(
-        dedup_decay, "capture_session_for_untracked_write", AsyncMock(return_value=None)
-    )
+    monkeypatch.setattr(dedup_decay, "untracked_write", session_span())
     monkeypatch.setattr(_bootstrap, "cli_components", components)
 
     out = await dedup_decay.mem_cleanup_orphans(dry_run=False, confirm_purge=True, ctx=None)
@@ -804,9 +800,7 @@ async def test_a_confirmed_purge_also_reports_what_it_kept(env, tmp_path, monkey
         return app
 
     monkeypatch.setattr(dedup_decay, "_get_app_initialized", fake_app)
-    monkeypatch.setattr(
-        dedup_decay, "capture_session_for_untracked_write", AsyncMock(return_value=None)
-    )
+    monkeypatch.setattr(dedup_decay, "untracked_write", session_span())
 
     out = await dedup_decay.mem_cleanup_orphans(dry_run=False, confirm_purge=True, ctx=None)
 
@@ -835,20 +829,26 @@ async def test_the_engine_judges_and_releases_one_normalized_key(env, monkeypatc
 
 async def test_a_read_that_finds_a_directory_is_held_not_archived(env, monkeypatch):
     """The read-race branch: the stat saw a file, the read found a directory."""
+    from memtomem.indexing import engine as engine_mod
+
     comp, mem_dir = env
     path = await _indexed(comp, mem_dir / "a.md")
-    real_read_text = Path.read_text
+    real_read = engine_mod._read_source_bytes
+    swapped: list[Path] = []
 
-    def read_text(self, *args, **kwargs):
-        if self == path:
-            raise IsADirectoryError(21, "Is a directory", str(self))
-        return real_read_text(self, *args, **kwargs)
+    def read(source):
+        if source == path:
+            path.unlink()
+            path.mkdir()
+            swapped.append(source)
+        return real_read(source)
 
-    monkeypatch.setattr(Path, "read_text", read_text)
+    monkeypatch.setattr(engine_mod, "_read_source_bytes", read)
     path.write_text(BODY + "changed\n", encoding="utf-8")  # defeat the receipt hit
 
     await comp.index_engine.index_file(path)
 
+    assert swapped
     assert await comp.storage.is_source_held(Path(norm_path(path)))
 
 

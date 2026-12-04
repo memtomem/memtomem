@@ -54,6 +54,8 @@ class _WebMetadata:
     port: int | None = None
     started: str | None = None
     procid: str | None = None
+    # The writer's OS start token (#3490); ``None`` from a Web UI that predates it.
+    birth: str | None = None
 
 
 def _missing_web_deps() -> str | None:
@@ -96,7 +98,11 @@ def _default_web_log_path() -> Path:
 def _write_web_metadata(
     pid_path: Path, pid_file: object, *, pid: int, port: int, started: str
 ) -> None:
-    payload = f"{pid}\n{port}\n{started}\n"
+    from memtomem._process_birth import process_birth
+
+    # The OS start token ``mm web stop`` checks before it signals this pid (#3490).
+    birth = process_birth(pid) or ""
+    payload = f"{pid}\n{port}\n{started}\n{birth}\n"
     pid_file.seek(0)  # type: ignore[attr-defined]
     pid_file.truncate()  # type: ignore[attr-defined]
     pid_file.write(payload)  # type: ignore[attr-defined]
@@ -110,7 +116,13 @@ def _write_web_metadata(
     # publishes from this same process (#2574), so ``mm upgrade`` and
     # ``mem_status`` can tell the Web UI's registration from a server's
     # without trusting a pid alone. An extra key: older readers ignore it.
-    info_payload = {"pid": pid, "port": port, "started": started, "procid": current_process_id()}
+    info_payload = {
+        "pid": pid,
+        "port": port,
+        "started": started,
+        "procid": current_process_id(),
+        "birth": birth or None,
+    }
     info_file.write_text(json.dumps(info_payload, sort_keys=True) + "\n", encoding="utf-8")
 
 
@@ -135,11 +147,13 @@ def _read_web_metadata(pid_file: Path | None = None) -> _WebMetadata:
     pid = data.get("pid")
     port = data.get("port")
     procid = data.get("procid")
+    birth = data.get("birth")
     return _WebMetadata(
         pid=pid if isinstance(pid, int) else None,
         port=port if isinstance(port, int) else None,
         started=data.get("started") if isinstance(data.get("started"), str) else None,
         procid=procid if _is_procid(procid) else None,
+        birth=birth if isinstance(birth, str) and birth else None,
     )
 
 
@@ -164,14 +178,29 @@ def verified_web_identity(state: ServerState) -> tuple[int, str] | None:
     A probe that saw the payload change (``payload_changed``) withholds its
     pid, so the sidecar cannot be checked against it and is not used (#3423).
     """
-    if (
-        not state.alive
-        or state.probe_error is not None
-        or state.pid_file is None
-        or state.payload_changed
-    ):
+    if not _identity_eligible(state):
         return None
-    metadata = _read_web_metadata(state.pid_file)
+    # Read only for a state that could use it: a stale sidecar is not parsed at all.
+    return _web_identity_from(state, _read_web_metadata(state.pid_file))
+
+
+def _identity_eligible(state: ServerState) -> bool:
+    return (
+        state.alive
+        and state.probe_error is None
+        and state.pid_file is not None
+        and not state.payload_changed
+    )
+
+
+def _web_identity_from(state: ServerState, metadata: _WebMetadata) -> tuple[int, str] | None:
+    """:func:`verified_web_identity` for a ``web.json`` record the caller already read.
+
+    ``mm web stop`` reads the sidecar once and takes both the identity and the start
+    token from that one record, so they cannot come from two different writers.
+    """
+    if not _identity_eligible(state):
+        return None
     # ``type() is int``: JSON ``true`` parses as a ``bool``, an ``int`` equal to 1.
     if type(metadata.pid) is not int or metadata.pid <= 0 or metadata.procid is None:
         return None
@@ -189,6 +218,15 @@ def _cleanup_web_files(pid_file: Path, lock_fp: object | None) -> None:
     # attributed, and ``mm web`` itself never deletes it).
     with contextlib.suppress(OSError):
         info_file.unlink(missing_ok=True)
+    if lock_fp is not None:
+        # Empty the pid file while the lock is still held. On Windows it is closed
+        # before it can be deleted, and a replacement can lock it in between; a probe
+        # that read this exiting process's pid and start token then would find a live
+        # process that matches them, and signal it instead of the holder (#3490).
+        with contextlib.suppress(OSError, ValueError):
+            lock_fp.seek(0)  # type: ignore[attr-defined]
+            lock_fp.truncate()  # type: ignore[attr-defined]
+            lock_fp.flush()  # type: ignore[attr-defined]
     if os.name == "nt":
         # NTFS refuses to delete a file with an open handle, so close first. A
         # replacement that opens ``web.pid`` in between keeps it: the delete
@@ -633,21 +671,23 @@ def _registry_confirms(identity: tuple[int, str], snapshot: RegistrySnapshot) ->
     return identity in live
 
 
-def _sidecar_pid_to_signal(state: ServerState) -> int:
-    """Return the sidecar's pid only when the instance registry confirms it.
+def _sidecar_target(state: ServerState, metadata: _WebMetadata) -> tuple[int, str | None]:
+    """Return ``(pid, birth)`` from *metadata* only when the instance registry confirms it.
 
     ``web.json`` may be a previous Web UI's: a new one locks ``web.pid``
     before it rewrites the sidecar, and ``mm web`` never deletes the sidecar
     by path (#2610). Its pid may since have been reused by another process, so
-    it is signalled only when a live registry sentinel carries the same
-    ``(pid, procid)``, the proof :func:`verified_web_identity` asks for.
+    it is used only when a live registry sentinel carries the same
+    ``(pid, procid)``, the proof :func:`verified_web_identity` asks for. That
+    proof is not enough on its own (a concurrent registry scan can make a dead
+    sentinel read as live, #3490), so the caller still checks the start token.
     """
     from memtomem._instance_registry import snapshot_all_instances
 
-    identity = verified_web_identity(state)
+    identity = _web_identity_from(state, metadata)
     snapshot = snapshot_all_instances()
     if identity is not None and snapshot.complete and _registry_confirms(identity, snapshot):
-        return identity[0]
+        return identity[0], metadata.birth
     if not snapshot.complete:
         reason = "the instance registry could not be read completely"
     else:
@@ -702,8 +742,6 @@ def _web_stop() -> None:
             f"the unsafe runtime/pid entry at {scrub_text(str(tracked_path))} "
             "and retry."
         )
-    metadata = _read_web_metadata(state.pid_file)
-    pid = state.pid if state.pid is not None else metadata.pid
     if not state.alive:
         if state.pid_file is not None:
             _stop_remove_stale_pid_file(state.pid_file)
@@ -717,47 +755,72 @@ def _web_stop() -> None:
             "The Web UI pid file changed while it was being checked (a Web UI may have "
             "just started). No signal was sent; retry in a moment."
         )
-    if pid is None:
-        raise click.ClickException(
-            f"Web UI appears to be running, but the pid is unreadable. Inspect {_web_pid_file()}."
-        )
     if state.pid is None and not _stop_reads_pid_from_sidecar():
         # POSIX reads the pid from the locked file itself. A held lock with no
-        # pid in it is a Web UI that has locked but not yet written its pid, and
-        # ``web.json`` may still be a killed predecessor's (#2587): its pid
+        # readable pid in it may be a Web UI that has locked but not yet written,
+        # and ``web.json`` may still be a killed predecessor's (#2587): its pid
         # could now be anyone's, so do not signal it.
         raise click.ClickException(
-            "Web UI holds its pid file but has not recorded its pid yet (it may be "
-            "starting). No signal was sent; retry in a moment."
+            f"Web UI holds {_shown(state.pid_file)}, but that file did not yield a "
+            "readable pid. No signal was sent; retry in a moment."
         )
-    if state.pid is None:
+    pid, birth = state.pid, state.birth
+    if pid is None:
         # Windows cannot read a locked pid file, so the pid comes from the
-        # sidecar, which may be a predecessor's: require registry proof.
-        pid = _sidecar_pid_to_signal(state)
+        # sidecar, which may be a predecessor's: require registry proof. It is
+        # read only here, once: a stale one is never parsed by a stop that
+        # does not need it.
+        metadata = _read_web_metadata(state.pid_file)
+        if metadata.pid is None:
+            raise click.ClickException(
+                "Web UI appears to be running, but the pid is unreadable. "
+                f"Inspect {_web_pid_file()}."
+            )
+        pid, birth = _sidecar_target(state, metadata)
 
-    if os.name == "nt":
-        try:
-            os.kill(pid, signal.CTRL_BREAK_EVENT)  # type: ignore[attr-defined]
-        except OSError:
-            pass
-        if not _wait_for_pid_file_release(10):
-            subprocess.run(["taskkill", "/F", "/PID", str(pid), "/T"], check=False)
-            _wait_for_pid_file_release(2)
-    else:
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        except PermissionError as exc:
-            raise click.ClickException(f"cannot signal pid {pid}: {exc}") from exc
-        # ``== "alive"``, not ``!= "dead"``: this gates a SIGKILL, and the
-        # probe's third answer means "could not tell". Escalating on it would
-        # signal a pid we have no evidence is still the process we started —
-        # and on a recycled pid, someone else's (#2234). Failing to kill is
-        # reported honestly by the liveness re-check below.
-        if not _wait_for_pid_file_release(10) and probe_pid(pid) == "alive":
-            os.kill(pid, signal.SIGKILL)
-            _wait_for_pid_file_release(2)
+    from memtomem import _process_birth
+
+    # Whichever file supplied the pid, it is signalled only while the OS still
+    # reports the start token its writer recorded (#3490): a held lock does not
+    # say the recorded pid is the holder's.
+    with _process_birth.pinned_process(pid, birth) as target:
+        if target is None:
+            raise click.ClickException(
+                f"Web UI holds its pid file, but pid {pid} could not be verified as the "
+                "process that recorded it (it may have exited, its pid may have been "
+                "reused, a new Web UI may not have written its pid yet, or an older "
+                "memtomem wrote the file). No signal was sent; retry in a moment, or "
+                "stop it through your operating system's process tools."
+            )
+        if os.name == "nt":
+            try:
+                os.kill(pid, signal.CTRL_BREAK_EVENT)  # type: ignore[attr-defined]
+            except OSError:
+                pass
+            # The handle ``pinned_process`` holds keeps the pid from being reused
+            # until the block ends, and ``still_recorded`` asks that same handle.
+            if not _wait_for_pid_file_release(10) and target.still_recorded():
+                subprocess.run(["taskkill", "/F", "/PID", str(pid), "/T"], check=False)
+                _wait_for_pid_file_release(2)
+        else:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            except PermissionError as exc:
+                raise click.ClickException(f"cannot signal pid {pid}: {exc}") from exc
+            # ``== "alive"``, not ``!= "dead"``: this gates a SIGKILL, and the
+            # probe's third answer means "could not tell". Escalating on it would
+            # signal a pid we have no evidence is still the process we started —
+            # and on a recycled pid, someone else's (#2234). Failing to kill is
+            # reported honestly by the liveness re-check below.
+            if (
+                not _wait_for_pid_file_release(10)
+                and probe_pid(pid) == "alive"
+                and target.still_recorded()
+            ):
+                os.kill(pid, signal.SIGKILL)
+                _wait_for_pid_file_release(2)
 
     final_state = check_web_liveness()
     if not final_state.alive:

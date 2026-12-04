@@ -1185,7 +1185,15 @@ def test_a_transient_holder_of_the_lifetime_lock_delays_the_daemon_without_endin
         releaser.join()
     try:
         assert targets == [path]
-        assert path.read_text().startswith(f"{os.getpid()}\n")
+        from memtomem._process_birth import process_birth
+
+        # The server pid file's layout: the start token is the fourth line (#3490).
+        assert path.read_text().splitlines() == [
+            str(os.getpid()),
+            "",
+            "2026-11-16T00:00:00+00:00",
+            process_birth(os.getpid()),
+        ]
     finally:
         fp.close()
 
