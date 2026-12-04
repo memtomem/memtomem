@@ -39,7 +39,6 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   on the read pool; a pool connection with another statement still open answered from before
   the reindex released the row, and the source was held until the periodic recheck lifted it.
   The pending row is now read under the writer lock, in the transaction that writes the hold.
-
 - **Two more `--python 3.12` install commands say what they need when uv cannot download
   Python (#3505).** The PyPI page's Quick Start (`uv tool install --python 3.12
   'memtomem[all]'`) and the Claude Code guide's automation install (`uv tool install --python
