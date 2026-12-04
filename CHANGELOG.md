@@ -34,6 +34,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **A cross-filesystem move whose copy into staging fails now names the artifact and its
+  destination in the partial-move error (#3906).** When the source could not be put back
+  either, the message said `transfer of <name>` (`<name>.md` for a flat file) instead of
+  `transfer of <kind>/<name>`, and the error's `dst_path` was the destination store rather
+  than the artifact's destination in it.
 - **Two more `--python 3.12` install commands say what they need when uv cannot download
   Python (#3505).** The PyPI page's Quick Start (`uv tool install --python 3.12
   'memtomem[all]'`) and the Claude Code guide's automation install (`uv tool install --python
