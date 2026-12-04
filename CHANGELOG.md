@@ -34,15 +34,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
-- **A session no longer ends looking complete while one of its writes is unrecorded (#3895).**
-  A session started by `mem_session_start` is marked as recording its writes, and its summary
-  badge reads it as complete unless `provenance_incomplete` is set. Three paths could end it
-  unflagged with a write missing: `mm session start --auto-end-stale` (and the CLI's other
-  session ends) closed it from another process without waiting for its writes; an end during
-  an import, a dedup or decay delete, a namespace move or an edit got the operation's flag only
+- **A session no longer ends looking complete while one of its writes is unrecorded (#3895).** A
+  session started by `mem_session_start` is marked as recording its writes, and its summary badge
+  reads it as complete unless `provenance_incomplete` is set. Three paths could end it unflagged
+  with a write missing: `mm session start --auto-end-stale` (and the CLI's other session ends)
+  closed it from another process without waiting for its writes; an end during an import, a dedup
+  or decay delete, a namespace delete or merge, or an edit got the operation's flag only
   afterwards; and a `mem_index` cancelled between files recorded nothing for the files it had
-  already indexed. Each now sets the flag no later than the end itself. A flag write that
-  failed, and an untracked operation that failed after writing, now flag the session too.
+  already indexed. Each now sets the flag no later than the end itself. A flag write that failed,
+  and an untracked operation that failed after writing, now flag the session too.
 - **Two more `--python 3.12` install commands say what they need when uv cannot download
   Python (#3505).** The PyPI page's Quick Start (`uv tool install --python 3.12
   'memtomem[all]'`) and the Claude Code guide's automation install (`uv tool install --python
