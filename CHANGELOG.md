@@ -57,6 +57,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **The watcher no longer hides a source its reindex had just shown again (#3228).** After a
+  reindex, the watcher held a source whose journaled delete was still pending, and read that
+  on the read pool; a pool connection with another statement still open answered from before
+  the reindex released the row, and the source was held until the periodic recheck lifted it.
+  The pending row is now read under the writer lock, in the transaction that writes the hold.
+
 - **A cross-filesystem move whose copy into staging fails now names the artifact and its
   destination in the partial-move error (#3906).** When the source could not be put back
   either, the message said `transfer of <name>` (`<name>.md` for a flat file) instead of

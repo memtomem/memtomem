@@ -256,6 +256,7 @@ class StorageBackend(Protocol):
     async def hold_source(
         self, source_file: Path, reason: str, *, as_stored: bool = False
     ) -> bool: ...
+    async def hold_pending_source(self, source_file: Path, reason: str) -> bool: ...
     async def release_source_hold(
         self,
         source_file: Path,
