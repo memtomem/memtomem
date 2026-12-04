@@ -129,11 +129,65 @@ def test_section_sync_confirm_shows_impact_and_overwrite_warning(page, mm_web_ur
     warning = page.locator("#confirm-warning")
     assert warning.is_visible(), "overwrite warning line must be visible"
     assert "1" in (warning.text_content() or "")
+    page.get_by_role("checkbox", name="Codex", exact=True).uncheck()
+    assert "create 1" in page.locator("#confirm-message").inner_text()
+    assert "overwrite 0" in page.locator("#confirm-message").inner_text()
+    assert warning.is_hidden()
     page.locator("#confirm-cancel-btn").click()
     # Symmetric negative: the warning resets when the dialog closes (cleanup
     # discipline shared with the extra-option row).
     page.wait_for_selector("#confirm-modal", state="hidden", timeout=2_000)
     assert page.locator("#confirm-warning").is_hidden()
+
+
+def test_push_runtime_selection_survives_retries_then_resets(page, mm_web_url: str) -> None:
+    install_default_stubs(page)
+    _stub_skills_list(page)
+    replies = iter(
+        [
+            {
+                "status": "needs_confirmation",
+                "confirm": "allow_host_writes",
+                "host_targets": ["example"],
+            },
+            {"skipped": [{"runtime": "alpha", "reason_code": "privacy_blocked"}]},
+            {"generated": []},
+            {"generated": []},
+        ]
+    )
+    page.route("**/api/context/skills/sync**", lambda route: route.fulfill(json=next(replies)))
+    page.goto(mm_web_url)
+    _open_skills_list(page)
+    push = page.locator("#settings-ctx-skills .ctx-sync-btn")
+    page.locator("#ctx-control-bar .ctx-tier-filter button[data-scope='user']").click()
+    push.click()
+    choices = page.get_by_role("group", name="Runtimes")
+    for name in ("Claude Code", "Antigravity", "Codex", "Kimi"):
+        choices.get_by_role("checkbox", name=name, exact=True).uncheck()
+    ok = page.locator("#confirm-ok-btn")
+    assert ok.is_disabled()
+    choices.get_by_role("checkbox", name="Claude Code").check()
+    choices.get_by_role("checkbox", name="Codex").check()
+    for flags in (
+        {},
+        {"allow_host_writes": True},
+        {"allow_host_writes": True, "force_unsafe_sync": True},
+    ):
+        with page.expect_request(
+            lambda req: "/skills/sync" in req.url and req.method == "POST"
+        ) as post:
+            ok.click()
+        assert "target_scope=user" in post.value.url
+        assert post.value.post_data_json == {"runtimes": ["claude", "codex"], **flags}
+
+    page.locator("#ctx-control-bar .ctx-tier-filter button[data-scope='project_shared']").click()
+    push.click()
+    assert choices.get_by_role("checkbox", name="Kimi").is_checked()
+    with page.expect_request(
+        lambda req: "/skills/sync" in req.url and req.method == "POST"
+    ) as post:
+        ok.click()
+    assert post.value.post_data is None
 
 
 def test_import_confirm_names_destination_and_dry_run_preview(page, mm_web_url: str) -> None:

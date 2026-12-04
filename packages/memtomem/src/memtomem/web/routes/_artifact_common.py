@@ -19,10 +19,15 @@ them into one ``ImportRequest`` component; sharing the class keeps that name.
 from __future__ import annotations
 
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from memtomem.config import TargetScope
-from memtomem.context._runtime_targets import KNOWN_RUNTIMES, runtime_fanout_root
+from memtomem.context._runtime_targets import (
+    KNOWN_RUNTIMES,
+    FanoutRuntime,
+    fanout_generator_names,
+    runtime_fanout_root,
+)
 from memtomem.context._sync_atomic import ON_DROP_LEVELS
 from memtomem.context.privacy_scan import FileScan, format_scan_block_message
 from memtomem.context.scope_resolver import ArtifactKind
@@ -191,7 +196,23 @@ class ImportRequest(BaseModel):
     force_unsafe_import: bool = False
 
 
+class UntargetedSyncRequest(BaseModel):
+    """Reject a runtime restriction on a push that would otherwise write every target."""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_runtimes(cls, data: object) -> object:
+        if isinstance(data, dict) and data.get("runtimes") is not None:
+            raise ValueError("runtimes can only be selected for skills, agents, and commands")
+        return data
+
+
 class HostWriteSyncRequest(BaseModel):
+    runtimes: list[FanoutRuntime] | None = Field(
+        default=None,
+        min_length=1,
+        description="Restrict this push to the selected runtimes. Omit to push to all runtimes.",
+    )
     # #1263 host-write opt-in for target_scope=user (see ArtifactCreateRequest).
     allow_host_writes: bool = False
     # Gate A bypass valve for fan-out — the sync-side mirror of
@@ -201,6 +222,9 @@ class HostWriteSyncRequest(BaseModel):
     # outright and ``project_shared`` hard-refuses regardless of this flag
     # (ADR-0011 §5 — the engine's Gate A is authoritative).
     force_unsafe_sync: bool = False
+
+    def generator_names(self, kind: ArtifactKind) -> list[str] | None:
+        return fanout_generator_names(kind, self.runtimes) if self.runtimes is not None else None
 
 
 class AtomicSyncRequest(HostWriteSyncRequest):

@@ -5,6 +5,22 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Added
+
+- **A serial-novel continuity kit example (`examples/serial-novel/`).**
+  `novel.py`, a single standard-library file, keeps a long serial coherent
+  when an agent drafts the next episode on a schedule, for example from a
+  Hermes Agent cron job. Approved episodes in `canon/` are the source of
+  truth; the only memory a model writes is one validated JSON record per
+  approved episode, and character cards and the plot-thread ledger are
+  rebuilt from those records. A memtomem store private to each novel indexes
+  approved text and records so older details can be recalled; without
+  memtomem the kit ranks records from the files alone. Each `next` run emits
+  exactly one task (error, record extraction or draft) or a no-op line that
+  lets Hermes skip the model call. Several novels run as separate folders and
+  jobs. The example includes a synthetic eight-episode sample, ten retrieval
+  cases and tests, which are skipped on Windows because the kit uses `fcntl`.
+
 ### Changed
 
 - **`mem_do` help for the `context` category points at `context_compose` (#3839).** The name
@@ -31,8 +47,39 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   scope, root, tier or config directory changed, and then runs the command, also when the
   report said `ready`. The Claude Code skill no longer pre-approves `pwd -P` and
   `test -e .git` and grants no Bash command; Claude Code's permission settings decide.
+- **The literal-boolean refusal no longer echoes a long parameter value (#3900).** It quotes
+  a value only while its repr fits 64 characters, so `got str 'false'` and `got int 1` read as
+  before; a longer string is described by its length (`got str of 100000 characters`), a list
+  or dict by its item count (`got list of 3 items`, which replaces the quoted list), and a
+  long integer as `int too long to quote`. The text of a `TypeError` raised inside a `mem_do`
+  action passes through unchanged up to 300 characters; a longer one is cut after the first
+  300 and ends in `… (<n> characters)`.
 
 ### Fixed
+
+- **A chunk edit or delete that would take its source past the index size limit is refused
+  (#3843).** The re-index after a rewrite skips a file over 10 MB, so an edit that pushed the
+  file over it was written and reported done (`Re-indexed: 0 chunks`) while the old chunks
+  stayed searchable. The rewrite now reads the source at most one byte past the limit and
+  checks the result's size before writing; either refusal (`source_too_large`) writes nothing.
+  The file may have grown since the pre-image was read, so a refusal does not restore that
+  pre-image over another writer's bytes; the web edit and delete answer 409. An append to a file
+  already past the limit is unchanged.
+- **A Notion or Obsidian import keeps going when indexing one file raises (#3185).** Only a
+  redaction refusal or a policy restamp used to be caught: any other exception — a write race
+  the engine asks to retry, a sidecar wait that ran out — ended the call early with only that
+  error, leaving the files indexed before it untagged, the session unflagged and the files after
+  it unindexed. The file is now listed under `Written, indexing not confirmed` with the message the
+  tool would have shown, the import finishes, and a retryable failure says to re-index that file
+  with `mem_index` (importing again would rewrite it from the source).
+- **`mm init` no longer says it could not ask uv when the environment path is what is wrong
+  (#3905).** In a source checkout or a project, when uv named the workspace root but the
+  environment path was not a directory, was a symlink to a missing target, could not be read, or
+  changed while it was being checked, the extras were reported as not checked behind "could not
+  ask uv which environment …". The message now says the environment `uv run --directory <dir>`
+  uses is not usable, followed by the same reason. When uv itself could not be asked, the message
+  is unchanged. In both cases the extras stay not checked, and `mm init --non-interactive` still
+  refuses a config that needs a required one.
 
 - **Two more `--python 3.12` install commands say what they need when uv cannot download
   Python (#3505).** The PyPI page's Quick Start (`uv tool install --python 3.12
@@ -87,6 +134,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   cannot show is ours, and a removal that stopped partway no longer reads as "left untouched". A
   failed copy into staging keeps the partial copy as a place to inspect without calling it the
   last copy of the artifact.
+
+- **The Web UI's JWT check on a note being added no longer takes quadratic time (#3271).**
+  Before submitting, the compose view checks the text with the browser's copy of the secret
+  rules, and its JWT rule was still the quadratic one GHSA-rr87-p3f8-qhxj replaced on the
+  server. On `eyJ-` repeated to the 100,000-character limit that rule took about 3 seconds in
+  Node 24's engine, and the check runs on the tab's main thread. The browser now gets the
+  server's linear rule, written without possessive quantifiers, and finds the same tokens.
 
 - **A chunk edit or delete no longer waits on a source replaced by a named pipe, or rewrites one
   already past the size the indexer reads (#3805).** The four rewrites (`mem_edit`,

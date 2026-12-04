@@ -1,0 +1,25 @@
+{
+  "files": {
+    ".gitignore": "7542a847d7d8b74ca7ef9df7e8cf5bafd148f30fafaf369aa9052411bc0d34d9",
+    "bible.md": "4a6e67c50a584ca847885faef21bfeb4835d75923e267bcf430e323a2f54b501",
+    "cast.toml": "33d1c93afdaf4487547be60f3648f6323884ab1bea2dff365fb8f38c9f6b7b8b",
+    "next.md": "7da306ac5f57f7749a9334daa9d77d8951160e858deff76336a7b31d30ad2699",
+    "novel.toml": "a5be6348a0068ae9bc022727d51802a08abcafe2ffc184c4180da7a64ec309de",
+    "canon/ep-0001.md": "7ba4969a2b2cf09d0ef881adf6b68743119dcddaf67288f3ed61f6c5112724b9",
+    "canon/ep-0002.md": "01f9af96fc2e5fd877111667f92c021cb195e45541693c5f9b8bbf621c053f11",
+    "canon/ep-0003.md": "0927f739be0f87634689d5b00df69bb2d1870481845490edeb22465c4dd5cdc9",
+    "canon/ep-0004.md": "dbfabb1b4a366298f56650a58b101d1df6d657ccccf0e107d875fb664d114cca",
+    "canon/ep-0005.md": "7c3b12db18d52d011780295898215dc900bac8ab89dc97a8a62888c30869aa3f",
+    "canon/ep-0006.md": "53e4276b285003a4d37c66ce40bdeda1b4717319a64e14e2f1b63abd2a1a579b",
+    "canon/ep-0007.md": "e279d06af106b32334b45b700ec44f8b951b1b45088c1742456a370cd8e37ddb",
+    "canon/ep-0008.md": "985ce3c879848286b9a37b6e942014aeacb38781c264b242af3700189fff0c97",
+    "memory/records/ep-0001.json": "99ac57f02be96cdc14bed96de2e099df0924acca612caac5d862d9941740713f",
+    "memory/records/ep-0002.json": "36b03b082f9387326da48c92910bbbee024f133e11699fb5d5f7b376522f58a6",
+    "memory/records/ep-0003.json": "4d614531935866d149cb4b20acd69f39f8534c8a1e59afd30d4804d743fbcefb",
+    "memory/records/ep-0004.json": "0ef7d6dcca59ed14a6332e19e03736ef7bd0b3e514e1d16a2914dcdb26469da1",
+    "memory/records/ep-0005.json": "af51230074625afdcd24646513b97b3c74e807bba1e57607595d0e25fba74d33",
+    "memory/records/ep-0006.json": "6e29ce2830a7a88b1befa7133b102f225f075b5dca0adf0d4ad2f29a4e5783dd",
+    "memory/records/ep-0007.json": "65975af5997619b9b34bde74aa2c846f9baf141650aa62c3f4919c5de0ee3d0d",
+    "memory/records/ep-0008.json": "0f3bdfd3a0d337dfd4fcda69cec9c20f591971b4f89ce2a32f1cf5a36ac72467"
+  }
+}

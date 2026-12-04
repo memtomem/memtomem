@@ -15,6 +15,8 @@ from typing import Any, Callable, Coroutine, Union, get_args, get_origin, get_ty
 
 from pydantic import StrictBool
 
+from memtomem.server.tools._validation import describe_value
+
 ActionFn = Callable[..., Coroutine[Any, Any, str]]
 
 
@@ -78,8 +80,7 @@ def validate_action_params(info: ActionInfo, params: dict[str, Any]) -> dict[str
         annotation = hints.get(name, parameter.annotation)
         if _contains_boolean(annotation) and value is not True and value is not False:
             raise ValueError(
-                f"{name} must be a literal boolean (true/false), got "
-                f"{type(value).__name__} {value!r}"
+                f"{name} must be a literal boolean (true/false), got {describe_value(value)}"
             )
     signature.bind(**call_params)
     return call_params

@@ -12,19 +12,20 @@ Requires Python 3.12+ and `uv` (workspace-managed monorepo).
 ```bash
 uv pip install -e "packages/memtomem[all]"             # install deps
 uv run pytest -m "not ollama"                          # tests (CI filter)
-uv run ruff check packages/memtomem/src packages/memtomem/tests packages/langchain-memtomem/src packages/langchain-memtomem/tests packages/memtomem-hermes-memory/*.py tools examples/onboarding/slateharbor/*.py examples/workflows/*.py && \
+uv run ruff check packages/memtomem/src packages/memtomem/tests packages/langchain-memtomem/src packages/langchain-memtomem/tests packages/memtomem-hermes-memory/*.py tools examples/onboarding/slateharbor/*.py examples/workflows/*.py examples/serial-novel/*.py && \
     uv run ruff format --check \
-    packages/memtomem/src packages/memtomem/tests packages/langchain-memtomem/src packages/langchain-memtomem/tests packages/memtomem-hermes-memory/*.py tools examples/onboarding/slateharbor/*.py examples/workflows/*.py   # lint (required)
+    packages/memtomem/src packages/memtomem/tests packages/langchain-memtomem/src packages/langchain-memtomem/tests packages/memtomem-hermes-memory/*.py tools examples/onboarding/slateharbor/*.py examples/workflows/*.py examples/serial-novel/*.py   # lint (required)
 uv run mypy packages/memtomem/src packages/langchain-memtomem/src   # typecheck (advisory)
 ```
 
 The `ollama` marker auto-skips when Ollama isn't running; CI always uses
 `-m "not ollama"`. `ruff` and tests must pass to merge; `mypy` is advisory.
 Lint covers `tests/`, `tools/`, the Hermes memory provider
-(`packages/memtomem-hermes-memory/*.py`), the Slateharbor sample's tooling and the workflow
-runner (`examples/onboarding/slateharbor/*.py` and `examples/workflows/*.py`).
-The two example globs stop at their tooling directories, excluding Slateharbor's 150 generated
-corpus files and the workflow package's hand-authored sample documents.
+(`packages/memtomem-hermes-memory/*.py`), the Slateharbor sample's tooling, the workflow
+runner and the serial-novel kit (`examples/onboarding/slateharbor/*.py`,
+`examples/workflows/*.py` and `examples/serial-novel/*.py`). The three example globs stop at
+their tooling directories, excluding Slateharbor's 150 generated corpus files and the
+hand-authored sample documents of the workflow packages and the kit.
 Linting only `src/` can pass locally and still fail CI
 (`.github/workflows/ci.yml`). `test_docs_guards.py` pins these paths to the
 workflow, so changing one means changing `CLAUDE.md` and `CONTRIBUTING.md` too.
