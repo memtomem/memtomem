@@ -128,6 +128,7 @@ At either trigger the answer is **full OAuth 2.1 resource-server support**
 (RFC 9728 PRM + RFC 8707, delegating to a real authorization server) — never
 a static token. A tracker row records this deferral; #1485 is the closing
 record for the docs/banner work.
+Per-connection capability tiers also depend on this OAuth revisit ([ADR-0046](0046-read-only-mcp-capability-tier.md)).
 
 ## Alternatives considered
 
@@ -143,6 +144,7 @@ record for the docs/banner work.
 
 ## References
 
+- [#2135](https://github.com/memtomem/memtomem/issues/2135) tracks the read-only MCP capability tier.
 - Issue [#1485](https://github.com/memtomem/memtomem/issues/1485) — decision
   thread and the maintainer comment this ADR records.
 - ADR-0006 — `--allow-remote-ui` bind-gate precedent and revisit-trigger
