@@ -24,6 +24,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **Two more `--python 3.12` install commands say what they need when uv cannot download
+  Python (#3505).** The PyPI page's Quick Start (`uv tool install --python 3.12
+  'memtomem[all]'`) and the Claude Code guide's automation install (`uv tool install --python
+  3.12 memtomem==<version>`) now say, as the guides #3498 covered do, that the command needs a
+  Python 3.12 uv can find or download, and what to do otherwise: install a Python 3.12 first,
+  or install with the Python you have. The automation remedy keeps the bundle's exact version,
+  which the dispatcher checks at session start.
 - **`mm init` writes the shell's `UV_PROJECT_ENVIRONMENT` into its `uv run` registration
   (#3524).** From a source checkout or a project, `mm init` checks extras in the environment
   that variable names, but the MCP entry it wrote did not set it, so a client launched without
