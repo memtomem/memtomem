@@ -835,20 +835,26 @@ async def test_the_engine_judges_and_releases_one_normalized_key(env, monkeypatc
 
 async def test_a_read_that_finds_a_directory_is_held_not_archived(env, monkeypatch):
     """The read-race branch: the stat saw a file, the read found a directory."""
+    from memtomem.indexing import engine as engine_mod
+
     comp, mem_dir = env
     path = await _indexed(comp, mem_dir / "a.md")
-    real_read_text = Path.read_text
+    real_read = engine_mod._read_source_bytes
+    swapped: list[Path] = []
 
-    def read_text(self, *args, **kwargs):
-        if self == path:
-            raise IsADirectoryError(21, "Is a directory", str(self))
-        return real_read_text(self, *args, **kwargs)
+    def read(source):
+        if source == path:
+            path.unlink()
+            path.mkdir()
+            swapped.append(source)
+        return real_read(source)
 
-    monkeypatch.setattr(Path, "read_text", read_text)
+    monkeypatch.setattr(engine_mod, "_read_source_bytes", read)
     path.write_text(BODY + "changed\n", encoding="utf-8")  # defeat the receipt hit
 
     await comp.index_engine.index_file(path)
 
+    assert swapped
     assert await comp.storage.is_source_held(Path(norm_path(path)))
 
 

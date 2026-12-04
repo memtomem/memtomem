@@ -34,6 +34,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **Indexing a file reads it without waiting on a named pipe, and no further than the size
+  limit (#3844).** A source replaced by a pipe after the size check made the read wait for a
+  writer, and a file grown past the limit in between was read whole; the later checks that the
+  source still holds the indexed text read by path the same way, as did the source checks of
+  the budget migration (`python -m memtomem.indexing.budget_migration`). All of these now
+  open without blocking and stop one byte past the limit. A source that stops being a regular
+  file just before the read, also by becoming a link to something that is not one, keeps its
+  chunks, held out of search; one that grew past the limit gets the `file too large` error. A
+  later check that opens a non-regular file or one past the limit makes the pass retryable,
+  and the migration refuses either.
 - **Two more `--python 3.12` install commands say what they need when uv cannot download
   Python (#3505).** The PyPI page's Quick Start (`uv tool install --python 3.12
   'memtomem[all]'`) and the Claude Code guide's automation install (`uv tool install --python
