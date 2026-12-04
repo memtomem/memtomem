@@ -20,6 +20,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **`mm init` writes the shell's `UV_PROJECT_ENVIRONMENT` into its `uv run` registration
+  (#3524).** From a source checkout or a project, `mm init` checks extras in the environment
+  that variable names, but the MCP entry it wrote did not set it, so a client launched without
+  it ran the server in `<root>/.venv`. The Claude Code, `.mcp.json` and Kimi Code entries now
+  carry the value as given. A registration that Claude's preflight reuses on a rerun is not
+  rewritten. When `mm init` ran without the variable (or with it empty), a client that sets its
+  own value can select a different environment; a client that expands `${…}` in env values can
+  change the value; and a shell with a different value can run the `uv` commands `mm init`
+  prints against a different environment.
 - **On Windows, a live-collection credential is kept under one Credential Manager target, so
   an older token cannot come back (#3856).** When a credential was replaced, keyring's Windows
   backend copied the existing one to a second
@@ -81,6 +90,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   its next run unless another rule ignores the directory, and its registration stays as it was.
   `project_shared` is unchanged. `mm context init` and the transfer commands still judge by the
   comment, and the `--dry-run` report does not ask Git, so it can say `ready` where a run stops.
+
+- **`mem_add` and `mem_batch_add` no longer answer a timeout after the append with "locked by
+  another process; retry" (#3621).** That text was also returned when the timeout came from the
+  re-index or later, with the entry already in the file, and a retry without an
+  `idempotency_key` wrote it a second time. Such a timeout now says the entry was appended (for a
+  batch, how many of its entries), that it may not be indexed, and not to repeat the write.
+  Approving a formation candidate (`mem_candidate_review`) that hits such a timeout quarantines
+  the candidate as `write_uncertain`, as it already did when the indexer refused the appended
+  entry, so it cannot be approved and appended again.
 
 ## [0.7.16] — 2026-12-02
 
