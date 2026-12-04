@@ -21,6 +21,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   Dispatch describes such a name by its length, and help's list of unknown keys shows at most
   five, each over 64 characters by its length, and ends with `and N more` when more than five
   are unknown. One or two ordinary typos read as before.
+- **The literal-boolean refusal no longer echoes a long parameter value (#3900).** It quotes
+  a value only while its repr fits 64 characters, so `got str 'false'` and `got int 1` read as
+  before; a longer string is described by its length (`got str of 100000 characters`), a list
+  or dict by its item count (`got list of 3 items`, which replaces the quoted list), and a
+  long integer as `int too long to quote`. The text of a `TypeError` raised inside a `mem_do`
+  action passes through unchanged up to 300 characters; a longer one is cut after the first
+  300 and ends in `… (<n> characters)`.
 
 ### Fixed
 

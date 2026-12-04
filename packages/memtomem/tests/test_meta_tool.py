@@ -698,6 +698,122 @@ class TestParameterNamesAreBounded:
         assert all(len(p.name) <= meta._MAX_NAME_LEN for p in parameters)
 
 
+def _nested_singleton(depth: int) -> list:
+    value: list = []
+    for _ in range(depth):
+        value = [value]
+    return value
+
+
+class TestParameterValuesAreBounded:
+    """The literal-boolean refusal quotes a value only while its repr fits
+    ``_MAX_QUOTED_VALUE``; anything longer, and every container, is described
+    without its content (#3900)."""
+
+    _REFUSAL = "error: include_shared must be a literal boolean (true/false), got "
+
+    @pytest.mark.parametrize(
+        ("value", "shown"),
+        [
+            ("false", "str 'false'"),
+            ("yes", "str 'yes'"),
+            (0, "int 0"),
+            (1, "int 1"),
+            (None, "NoneType None"),
+            (1.5, "float 1.5"),
+            ("v" * 62, f"str '{'v' * 62}'"),
+            ("v" * 63, "str of 63 characters"),
+            ("\n" * 32, "str of 32 characters"),
+            ("v" * 100_000, "str of 100000 characters"),
+            (10**63, f"int {10**63}"),
+            (-(10**63), "int too long to quote"),
+            (10**69, "int too long to quote"),
+            (10**5000, "int too long to quote"),
+            ([False], "list of 1 item"),
+            (list(range(10_000)), "list of 10000 items"),
+            ({f"k{i}": i for i in range(5_000)}, "dict of 5000 items"),
+            ([10**5000], "list of 1 item"),
+            (_nested_singleton(1_000), "list of 1 item"),
+            ({"k": "v" * 10**6}, "dict of 1 item"),
+        ],
+        ids=lambda v: v[:30] if isinstance(v, str) else type(v).__name__,
+    )
+    async def test_mem_do_refusal_shows_the_value_within_the_bound(self, value, shown):
+        reply = await mem_do("agent_search", params={"include_shared": value})
+        assert reply == f"{self._REFUSAL}{shown}"
+
+    def test_a_long_string_is_described_without_computing_its_repr(self):
+        from memtomem.server.tools._validation import describe_value
+
+        class _NoRepr(str):
+            def __repr__(self) -> str:
+                raise AssertionError("repr was computed")
+
+        assert describe_value(_NoRepr("v" * 100)) == "_NoRepr of 100 characters"
+
+    def test_a_value_of_any_other_type_is_named_by_its_type_alone(self):
+        from memtomem.server.tools._validation import describe_value
+
+        assert describe_value(object()) == "object"
+
+    @pytest.mark.parametrize(
+        ("value", "shown"),
+        [("false", "str 'false'"), ("v" * 100_000, "str of 100000 characters")],
+        ids=["short", "long"],
+    )
+    def test_strict_bool_shows_the_value_within_the_bound(self, value, shown):
+        from memtomem.server.tools._validation import strict_bool
+
+        with pytest.raises(ValueError) as excinfo:
+            strict_bool(value, "merge")
+        assert str(excinfo.value) == (
+            f"merge must be a literal boolean (true/false), got {shown} — a stringified "
+            "boolean is refused because 'false' would read as true."
+        )
+
+
+class TestToolBodyTypeErrorIsBounded:
+    """A ``TypeError`` raised inside a tool body reaches the caller through
+    ``_bad_parameter``; its text is cut after 300 characters (#3900)."""
+
+    _HINT = 'Use action=\'help\' with params={"action": "tag_list"} for its parameters.'
+
+    @staticmethod
+    async def _dispatch_raising(monkeypatch, text: str) -> str:
+        import dataclasses
+
+        async def _boom(ctx=None):
+            raise TypeError(text)
+
+        monkeypatch.setitem(ACTIONS, "tag_list", dataclasses.replace(ACTIONS["tag_list"], fn=_boom))
+        return await mem_do("tag_list", params={})
+
+    async def test_a_detail_at_the_limit_reads_whole(self, monkeypatch):
+        text = "x" * 300
+        assert await self._dispatch_raising(monkeypatch, text) == (
+            f"Error: invalid parameter for action 'tag_list' — {text}. {self._HINT}"
+        )
+
+    @pytest.mark.parametrize("length", [301, 10_000])
+    async def test_a_longer_detail_is_cut_and_measured(self, monkeypatch, length):
+        # Distinct ends, so a cut that kept the tail would not match.
+        text = "a" + "x" * (length - 2) + "z"
+        assert await self._dispatch_raising(monkeypatch, text) == (
+            f"Error: invalid parameter for action 'tag_list' — {'a' + 'x' * 299}"
+            f"… ({length} characters). {self._HINT}"
+        )
+
+    async def test_a_binding_error_is_not_cut(self):
+        """The cap is on the tool-body path only: a 64-character key of
+        zero-width spaces passes the name limit and ``Signature.bind`` quotes it
+        as escapes, a reply already bounded by that limit."""
+        key = "\u200b" * meta._MAX_NAME_LEN
+        assert await mem_do("tag_list", params={key: 1}) == (
+            "Error: invalid parameter for action 'tag_list' — got an unexpected keyword "
+            f"argument {key!r}. {self._HINT}"
+        )
+
+
 class TestRetiredCategories:
     """``advanced`` and ``ingest`` were split up (#3839); help names where each
     of their actions went instead of answering "Unknown category"."""
