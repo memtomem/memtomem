@@ -4245,7 +4245,8 @@ class IndexEngine:
         for the other two answers.
 
         ``source_path`` is the path ``pre_image`` was read from, resolved with
-        the read (``memory_writer.read_with_source_key``). The bytes are judged
+        the read (``memory_writer.read_for_append`` for an append,
+        ``memory_writer.read_bound_pre_image`` for a rewrite). The bytes are judged
         under it, and a refusal holds its stored key: resolved here or later, a
         path replaced by a symlink after the read would judge the bytes under
         the link target's scope (#3191) and hold the target, leaving the refused

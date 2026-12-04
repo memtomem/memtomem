@@ -83,15 +83,18 @@ def _before_the_rewrite_read(monkeypatch, act) -> tuple[list[Path], list[int]]:
     After every gate, and after the ``stat`` the two deletes make, so the read
     itself is what meets the change.
     """
-    reads, rescued, read = _read_after(act)
+    reads, rescued, read = _read_after(act, memory_writer.read_bound_pre_image)
     for module in (memory_crud, memory_mutation, chunk_routes):
-        monkeypatch.setattr(module, "read_pre_image", read)
+        monkeypatch.setattr(module, "read_bound_pre_image", read)
     return reads, rescued
 
 
-def _read_after(act):
-    """``(reads, rescues, read)``: a ``read_pre_image`` that runs *act(path)* first."""
-    real = memory_writer.read_pre_image
+def _read_after(act, real):
+    """``(reads, rescues, read)``: the reader *real* (a rewrite's or an append's), *act(path)* first.
+
+    Passed in rather than looked up, so a rewrite test runs the rewrite's own
+    reader and cannot pass by raising out of another one (#3806).
+    """
     reads: list[Path] = []
     rescued: list[int] = []
 
@@ -387,7 +390,7 @@ async def test_an_append_to_a_fifo_is_refused(bm25_only_components, monkeypatch,
     comp, mem_dir = bm25_only_components
     source = await surfaces._write_and_index(comp, mem_dir.resolve(), THREE)
     rows = await _rows(comp, source)
-    reads, rescued, read = _read_after(_put_fifo)
+    reads, rescued, read = _read_after(_put_fifo, memory_writer.read_pre_image)
     monkeypatch.setattr(memory_writer, "read_pre_image", read)
 
     status, text = await _append(comp, caller, source)

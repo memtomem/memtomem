@@ -113,6 +113,14 @@ async def _coordinated_mutation(
     with no ``await`` before its write, so that wait covers the write too. A
     wait that runs out is reported as ``NamespaceMutationBusyError``, like a
     lock that stays busy: it comes before anything is written.
+
+    The deadline bounds waiting for a file lock and starting a retarget, not
+    taking a lock that is free. The first attempt starts even once it is spent,
+    and each lock gets what is left of it, or no wait at all (#3883), as the
+    ``context._atomic`` lock helpers take a free lock on a spent budget (#3849).
+    When a lock stays held, its timeout, naming the lock, is chained to the
+    busy error; a retarget refused by the deadline has no cause. Storage waits
+    have bounds of their own.
     """
     deadline = time.monotonic() + _NAMESPACE_MUTATION_BUDGET_S
     try:
@@ -120,8 +128,8 @@ async def _coordinated_mutation(
     except TransactionOwnedError as exc:
         raise _busy_error() from exc
 
-    for _attempt in range(_MAX_RETARGET_ATTEMPTS):
-        if deadline - time.monotonic() <= 0:
+    for attempt in range(_MAX_RETARGET_ATTEMPTS):
+        if attempt > 0 and deadline - time.monotonic() <= 0:
             break
         planned_sources = _lockable_sources(candidates)
         # Asked per directory: the sources are resolved, a file is under a root
@@ -137,16 +145,12 @@ async def _coordinated_mutation(
         try:
             async with AsyncExitStack() as stack:
                 for key in sorted(detached):
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise TimeoutError
+                    remaining = max(deadline - time.monotonic(), 0.0)
                     await stack.enter_async_context(
                         async_detached_source_lock(detached[key], timeout=remaining)
                     )
                 for src in sorted(planned_sources, key=_sidecar_order):
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise TimeoutError
+                    remaining = max(deadline - time.monotonic(), 0.0)
                     if src in unmanaged:
                         await stack.enter_async_context(
                             async_existing_memory_file_lock(src, timeout=remaining)

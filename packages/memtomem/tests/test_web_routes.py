@@ -8029,7 +8029,7 @@ class TestChunkCrudCrossProcessLock:
 
     # --- #2367: the forward write refuses a source changed mid-span ----------
     #
-    # The sabotage is hooked on ``read_pre_image`` (PATCH) / ``remove_lines``
+    # The sabotage is hooked on ``read_bound_pre_image`` (PATCH) / ``remove_lines``
     # (DELETE, which holds no pre-image) so the production write itself is
     # untouched and the refusal under test is the helper's own. Only the source
     # file is removed or swapped — never the directory, which holds the span's
@@ -8039,14 +8039,14 @@ class TestChunkCrudCrossProcessLock:
     def _sabotage_after_pre_image(monkeypatch, sabotage):
         from memtomem.tools import memory_mutation
 
-        real_read = memory_mutation.read_pre_image
+        real_read = memory_mutation.read_bound_pre_image
 
         def read_then_sabotage(path):
-            pre = real_read(path)
+            read = real_read(path)
             sabotage(path)
-            return pre
+            return read
 
-        monkeypatch.setattr(memory_mutation, "read_pre_image", read_then_sabotage)
+        monkeypatch.setattr(memory_mutation, "read_bound_pre_image", read_then_sabotage)
 
     @staticmethod
     def _stranger_over(path: Path) -> str:
