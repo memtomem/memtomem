@@ -13,8 +13,12 @@ differs, or cannot be read, is not signalled.
 payload — not that it still holds the lock. It is a practical identity, not a proof:
 
 - Linux: ``starttime`` in ``/proc/<pid>/stat`` counts clock ticks since boot, qualified by
-  ``boot_id`` and the pid namespace. Two processes collide only with the same pid in the
-  same namespace started in the same clock tick, a residual limitation.
+  ``boot_id``, the target's pid namespace, and the namespace in which the pid number was
+  read (the caller's own). A writer reads its own pid, so both namespaces are its own; a
+  host that reads a container writer's pid number names a different process and a
+  different reading namespace, so it never matches. Two processes collide only with the
+  same pid, read in the same namespace, started in the same clock tick, a residual
+  limitation.
 - macOS: ``p_uniqueid`` is a 64-bit counter the kernel never reuses within a boot,
   qualified by the boot session's UUID (``kern.bootsessionuuid``, an identifier, not
   ``kern.boottime``, which is a clock reading).
@@ -123,13 +127,16 @@ def _linux_birth(pid: int, proc: Path) -> str | None:
     ticks = _linux_start_ticks(proc, pid)
     if ticks is None:
         return None
+    # The namespace the pid number is read in: the same number names another process
+    # in another namespace, which may share the target's namespace and start tick.
+    reading = os.readlink(proc / "self" / "ns" / "pid")
     namespace = os.readlink(proc / str(pid) / "ns" / "pid")
     boot_id = (proc / "sys" / "kernel" / "random" / "boot_id").read_text(encoding="ascii")
     # Read starttime again: the namespace link must belong to the process whose
     # start time the token carries, not to one that took the pid in between.
     if _linux_start_ticks(proc, pid) != ticks:
         return None
-    return f"linux:{namespace}:{boot_id.strip()}:{ticks}"
+    return f"linux:{reading}:{namespace}:{boot_id.strip()}:{ticks}"
 
 
 # ── macOS ───────────────────────────────────────────────────────────────

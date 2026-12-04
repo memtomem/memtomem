@@ -573,3 +573,26 @@ def test_web_stop_says_the_locked_file_gave_no_pid(
     assert sent == []
     assert result.exit_code == 1
     assert "that file did not yield a readable pid. No signal was sent" in result.output
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        _liveness.ServerState(alive=False, pid=None, pid_file=Path("web.pid")),
+        _liveness.ServerState(alive=True, pid=None, pid_file=Path("web.pid"), probe_error="x"),
+        _liveness.ServerState(alive=True, pid=None, pid_file=None),
+        _liveness.ServerState(alive=True, pid=None, pid_file=Path("web.pid"), payload_changed=True),
+    ],
+    ids=["stale", "probe-error", "no-file", "payload-changed"],
+)
+def test_web_identity_reads_no_sidecar_for_a_state_that_cannot_use_it(
+    monkeypatch: pytest.MonkeyPatch, state: _liveness.ServerState
+) -> None:
+    """``mm upgrade``'s inventory and ``mem_status`` ask for every state; a stale
+    ``web.json`` must not be parsed (a nested one raises ``RecursionError``)."""
+
+    def must_not_read(_path: Path | None = None) -> web_cmd._WebMetadata:
+        raise AssertionError("web.json read for an ineligible state")
+
+    monkeypatch.setattr(web_cmd, "_read_web_metadata", must_not_read)
+    assert web_cmd.verified_web_identity(state) is None

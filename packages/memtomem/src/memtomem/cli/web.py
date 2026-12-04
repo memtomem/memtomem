@@ -178,9 +178,19 @@ def verified_web_identity(state: ServerState) -> tuple[int, str] | None:
     A probe that saw the payload change (``payload_changed``) withholds its
     pid, so the sidecar cannot be checked against it and is not used (#3423).
     """
-    if state.pid_file is None:
+    if not _identity_eligible(state):
         return None
+    # Read only for a state that could use it: a stale sidecar is not parsed at all.
     return _web_identity_from(state, _read_web_metadata(state.pid_file))
+
+
+def _identity_eligible(state: ServerState) -> bool:
+    return (
+        state.alive
+        and state.probe_error is None
+        and state.pid_file is not None
+        and not state.payload_changed
+    )
 
 
 def _web_identity_from(state: ServerState, metadata: _WebMetadata) -> tuple[int, str] | None:
@@ -189,12 +199,7 @@ def _web_identity_from(state: ServerState, metadata: _WebMetadata) -> tuple[int,
     ``mm web stop`` reads the sidecar once and takes both the identity and the start
     token from that one record, so they cannot come from two different writers.
     """
-    if (
-        not state.alive
-        or state.probe_error is not None
-        or state.pid_file is None
-        or state.payload_changed
-    ):
+    if not _identity_eligible(state):
         return None
     # ``type() is int``: JSON ``true`` parses as a ``bool``, an ``int`` equal to 1.
     if type(metadata.pid) is not int or metadata.pid <= 0 or metadata.procid is None:

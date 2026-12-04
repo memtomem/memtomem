@@ -39,7 +39,9 @@ def test_a_live_child_has_its_own_token() -> None:
     try:
         token = process_birth(child.pid)
         assert token
-        assert token != process_birth(os.getpid())
+        # A token is compared together with its pid; two pids may share a start tick.
+        assert process_birth(child.pid) == token
+        assert _process_birth.is_recorded_process(child.pid, token)
     finally:
         child.kill()
         child.wait(timeout=30)
@@ -99,12 +101,18 @@ def _fake_proc(
     state: str = "S",
     ticks: int = 4242,
     namespace: str = "pid:[4026531836]",
+    reading: str | None = None,
     nspid: str | None = None,
 ) -> Path:
     proc = root / "proc"
     (proc / "self").mkdir(parents=True, exist_ok=True)
     nspid_line = f"NSpid:\t{nspid if nspid is not None else os.getpid()}\n" if nspid != "" else ""
     (proc / "self" / "status").write_text(f"Name:\tpytest\n{nspid_line}Uid:\t0\n")
+    (proc / "self" / "ns").mkdir(exist_ok=True)
+    own = proc / "self" / "ns" / "pid"
+    if own.is_symlink():
+        own.unlink()
+    own.symlink_to(reading if reading is not None else namespace)
     entry = proc / str(pid)
     (entry / "ns").mkdir(parents=True, exist_ok=True)
     # Fields 4..21 are filler; starttime is field 22.
@@ -127,7 +135,7 @@ requires_symlinks = pytest.mark.requires_symlinks
 def test_linux_token_counts_fields_from_the_last_parenthesis(tmp_path: Path) -> None:
     proc = _fake_proc(tmp_path, pid=31337, comm="a) b (c", ticks=987654)
     assert _process_birth._linux_birth(31337, proc) == (
-        "linux:pid:[4026531836]:0b5e0000-0000-4000-8000-000000000001:987654"
+        "linux:pid:[4026531836]:pid:[4026531836]:0b5e0000-0000-4000-8000-000000000001:987654"
     )
 
 
@@ -161,6 +169,21 @@ def test_linux_token_names_the_pid_namespace(tmp_path: Path) -> None:
         31337, _fake_proc(tmp_path / "b", pid=31337, namespace="pid:[4026532000]")
     )
     assert here and there and here != there
+
+
+@requires_symlinks
+def test_linux_token_names_the_namespace_the_pid_was_read_in(tmp_path: Path) -> None:
+    """A container writer records its pid N; on a host sharing the runtime dir, pid N is
+    another process of that container, which can share its namespace and start tick."""
+    container = "pid:[4026532000]"
+    writer = _process_birth._linux_birth(
+        31337, _fake_proc(tmp_path / "in", pid=31337, namespace=container)
+    )
+    host = _process_birth._linux_birth(
+        31337,
+        _fake_proc(tmp_path / "host", pid=31337, namespace=container, reading="pid:[4026531836]"),
+    )
+    assert writer and host and writer != host
 
 
 @requires_symlinks
