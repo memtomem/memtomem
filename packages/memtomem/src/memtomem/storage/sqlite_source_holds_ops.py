@@ -116,7 +116,14 @@ class SourceHoldOps:
             cls._bump_source_visibility(db, source)
         return changed
 
-    async def hold_source(self, source_file: Path, reason: str, *, as_stored: bool = False) -> bool:
+    async def hold_source(
+        self,
+        source_file: Path,
+        reason: str,
+        *,
+        as_stored: bool = False,
+        if_pending: bool = False,
+    ) -> bool:
         """Hide existing source chunks without destroying them (#2498).
 
         A ``redaction_blocked`` hold keeps its reason when any other reason
@@ -129,6 +136,14 @@ class SourceHoldOps:
 
         ``as_stored`` holds the key exactly as given, for a caller that read it
         from the store: resolving it again would hold a symlink's target (#2835).
+
+        ``if_pending`` holds only while a journaled delete is still pending,
+        and returns ``False`` without writing otherwise. The pending row is read
+        on the writer under ``BEGIN IMMEDIATE``, in the transaction that writes
+        the hold, so a release committed by this process or another one cannot
+        fall between the check and the hold (#3228). An absent row is answered
+        before the lock: this runs after every watcher reindex, and a delete
+        journaled after that read comes with its own event.
         """
         if as_stored:
             source = str(source_file)
@@ -140,22 +155,30 @@ class SourceHoldOps:
         if db.in_transaction and not self._in_transaction:
             raise TransactionOwnedError("hold_source refused an unowned transaction")
         now = utc_stamp(datetime.now(timezone.utc))
-        existing = db.execute(
-            "SELECT reason FROM held_sources WHERE source_file=?", (source,)
-        ).fetchone()
-        if existing is not None and (
-            existing[0] == reason or _hold_rank(existing[0]) > _hold_rank(reason)
-        ):
-            pending = db.execute(
-                "SELECT 1 FROM pending_source_checks WHERE source_file=?", (source,)
-            ).fetchone()
-            if pending is None:
+        pending_sql = "SELECT 1 FROM pending_source_checks WHERE source_file=?"
+        if if_pending:
+            if db.execute(pending_sql, (source,)).fetchone() is None:
                 return False
-        with self._write_guard(db):
-            indexed = db.execute(
-                "SELECT 1 FROM chunks WHERE source_file=? LIMIT 1", (source,)
+        else:
+            existing = db.execute(
+                "SELECT reason FROM held_sources WHERE source_file=?", (source,)
             ).fetchone()
-            if not indexed:
+            if existing is not None and (
+                existing[0] == reason or _hold_rank(existing[0]) > _hold_rank(reason)
+            ):
+                if db.execute(pending_sql, (source,)).fetchone() is None:
+                    return False
+        with self._write_guard(db):
+            released = False
+            if if_pending:
+                if not self._in_transaction:
+                    db.execute("BEGIN IMMEDIATE")
+                released = db.execute(pending_sql, (source,)).fetchone() is None
+            if released:
+                changed = False
+            elif not db.execute(
+                "SELECT 1 FROM chunks WHERE source_file=? LIMIT 1", (source,)
+            ).fetchone():
                 changed = self._clear_source_visibility(db, source)
             else:
                 inserted = db.execute(
@@ -380,7 +403,9 @@ class SourceHoldOps:
     async def is_source_pending(self, source_file: Path) -> bool:
         """Take a filesystem path and normalise it as ``hold_source`` keys rows.
 
-        Unlike :meth:`is_source_held`, whose callers pass stored paths.
+        Unlike :meth:`is_source_held`, whose callers pass stored paths. It reads
+        the pool, whose snapshot can predate a release; a hold decided on it is
+        ``hold_source(..., if_pending=True)`` instead (#3228).
         """
         async with self._lease_read_db() as db:
             return (

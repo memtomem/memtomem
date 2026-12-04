@@ -21,8 +21,8 @@ from memtomem.server.error_handler import tool_handler
 from memtomem.server.tool_registry import register
 from memtomem.server.tools._id_access import caller_boundary, in_boundary
 from memtomem.server.tools._provenance import (
-    capture_session_for_untracked_write,
     flag_untracked_write,
+    untracked_write,
 )
 from memtomem.storage.orphan_detect import RetainRule, group_orphans, scan_orphans, source_state
 from memtomem.storage.sqlite_backend import SqliteBackend
@@ -396,27 +396,28 @@ async def mem_dedup_merge(
         return f"Invalid UUID: {exc}"
 
     # Same reason as ``mem_cleanup_orphans``: a merged-away chunk may be
-    # one an earlier provenance event still names.
-    provenance_session_id = await capture_session_for_untracked_write(app)
-    try:
-        would_or_did = await app.dedup_scanner.merge(keep_uuid, delete_uuids, dry_run=dry_run)
-    except (Exception, asyncio.CancelledError):
-        # ``merge`` commits the kept chunk's merged tags and the deletes
-        # together, so a failed apply normally leaves nothing written. The
-        # invalidation stays anyway (#2157): it costs a cache rebuild and does
-        # not depend on where the failure happened. A dry run writes nothing
-        # however it ends.
-        if not dry_run:
-            app.search_pipeline.invalidate_cache()
-        raise
-    if dry_run:
-        return (
-            f"Merge preview (dry-run): {would_or_did} chunks would be deleted, "
-            f"keep_id={keep_id}\n(no changes -- re-run with dry_run=False to apply)"
-        )
-    app.search_pipeline.invalidate_cache()
-    if would_or_did:
-        await flag_untracked_write(app, provenance_session_id)
+    # one an earlier provenance event still names. A preview writes nothing,
+    # so it is not spanned: an end overlapping it has nothing to flag.
+    async with untracked_write(app, admit=not dry_run) as provenance_session_id:
+        try:
+            would_or_did = await app.dedup_scanner.merge(keep_uuid, delete_uuids, dry_run=dry_run)
+        except (Exception, asyncio.CancelledError):
+            # ``merge`` commits the kept chunk's merged tags and the deletes
+            # together, so a failed apply normally leaves nothing written. The
+            # invalidation stays anyway (#2157): it costs a cache rebuild and
+            # does not depend on where the failure happened. A dry run writes
+            # nothing however it ends.
+            if not dry_run:
+                app.search_pipeline.invalidate_cache()
+            raise
+        if dry_run:
+            return (
+                f"Merge preview (dry-run): {would_or_did} chunks would be deleted, "
+                f"keep_id={keep_id}\n(no changes -- re-run with dry_run=False to apply)"
+            )
+        app.search_pipeline.invalidate_cache()
+        if would_or_did:
+            await flag_untracked_write(app, provenance_session_id)
     return f"Merge complete: {would_or_did} chunks deleted, keep_id={keep_id}"
 
 
@@ -680,13 +681,14 @@ async def mem_decay_expire(
     from memtomem.search.decay import expire_chunks
 
     app = await _get_app_initialized(ctx)
-    provenance_session_id = await capture_session_for_untracked_write(app)
-    stats = await expire_chunks(
-        app.storage, max_age_days=max_age_days, dry_run=dry_run, source_filter=source_filter
-    )
-    if not dry_run and stats.deleted_chunks > 0:
-        app.search_pipeline.invalidate_cache()
-        await flag_untracked_write(app, provenance_session_id)
+    # A preview writes nothing, so it is not spanned (see ``mem_dedup_merge``).
+    async with untracked_write(app, admit=not dry_run) as provenance_session_id:
+        stats = await expire_chunks(
+            app.storage, max_age_days=max_age_days, dry_run=dry_run, source_filter=source_filter
+        )
+        if not dry_run and stats.deleted_chunks > 0:
+            app.search_pipeline.invalidate_cache()
+            await flag_untracked_write(app, provenance_session_id)
     mode = " (dry-run)" if dry_run else ""
     return (
         f"Memory expiry{mode}:\n"
@@ -792,19 +794,19 @@ async def mem_cleanup_orphans(
 
     # Same reason as ``mem_ns_delete``: a reaped chunk may be one an
     # earlier provenance event named.
-    provenance_session_id = await capture_session_for_untracked_write(app)
-    total_deleted = 0
-    skipped = 0
-    for sf in orphaned:
-        if await asyncio.to_thread(source_state, sf) != "missing":
-            skipped += 1
-            continue
-        deleted = await app.storage.delete_by_source(sf, as_stored=True)
-        total_deleted += deleted
+    async with untracked_write(app) as provenance_session_id:
+        total_deleted = 0
+        skipped = 0
+        for sf in orphaned:
+            if await asyncio.to_thread(source_state, sf) != "missing":
+                skipped += 1
+                continue
+            deleted = await app.storage.delete_by_source(sf, as_stored=True)
+            total_deleted += deleted
 
-    if total_deleted > 0:
-        app.search_pipeline.invalidate_cache()
-        await flag_untracked_write(app, provenance_session_id)
+        if total_deleted > 0:
+            app.search_pipeline.invalidate_cache()
+            await flag_untracked_write(app, provenance_session_id)
 
     message = (
         f"Cleanup complete:\n- Orphaned files: {len(orphaned)}"

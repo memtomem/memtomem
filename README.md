@@ -176,6 +176,8 @@ mm web stop           # stop the tracked Web UI process
 ```bash
 uv tool install --python 3.12 memtomem   # no extras — no local ONNX model, Web UI or Korean tokenizer until you add them; Ollama/OpenAI embeddings still work
 ```
+Like the main install, this needs a Python 3.12 that uv can find or download ([1. Install](#1-install) says what to do where it cannot).
+
 Opt in later per feature: `uv tool install --reinstall 'memtomem[onnx,web]'` (see the [extras table](docs/guides/getting-started.md#optional-extras)). List every extra you want to keep, because `--reinstall` replaces the whole set. A plain `mm upgrade` keeps the extras it detects from the current install, but an explicit `mm upgrade --extras` list must name the complete set too.
 
 **Project-scoped** (per-project isolation):

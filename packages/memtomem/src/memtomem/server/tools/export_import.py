@@ -11,8 +11,8 @@ from memtomem.server.error_handler import tool_handler
 from memtomem.server.helpers import _check_embedding_mismatch
 from memtomem.server.tool_registry import register
 from memtomem.server.tools._provenance import (
-    capture_session_for_untracked_write,
     flag_untracked_write,
+    untracked_write,
 )
 
 
@@ -151,51 +151,50 @@ async def mem_import(
     # someone else's notes and summarizing them would describe them as
     # this session's output. It does change the session's chunk set, so
     # the session stops claiming its provenance is the whole story.
-    # Captured before the import's awaits so a session that ends midway
-    # through still gets the flag.
-    provenance_session_id = await capture_session_for_untracked_write(app)
+    # Spanned from before the import's awaits, so a session that ends
+    # midway still gets the flag (#3895).
+    async with untracked_write(app) as provenance_session_id:
+        # Resolved, intentionally unrestricted (ADR-0006 Axis F/G): the import trust
+        # boundary is the F.3 redaction gate below, not this path.
+        source = resolve_client_path(app, input_file)
 
-    # Resolved, intentionally unrestricted (ADR-0006 Axis F/G): the import trust
-    # boundary is the F.3 redaction gate below, not this path.
-    source = resolve_client_path(app, input_file)
+        if not source.exists():
+            return f"File not found: {source}"
 
-    if not source.exists():
-        return f"File not found: {source}"
-
-    try:
-        # Embeds every record in the bundle, so it holds the generation for the
-        # whole import — a revert must not close the embedder underneath it
-        # (#2180/#2199).
-        with hold_app_generation(app):
-            stats = await import_chunks(
-                app.storage,
-                app.embedder,
-                source,
-                namespace=namespace,
-                on_conflict=on_conflict,  # type: ignore[arg-type]
-                preserve_ids=preserve_ids,
-                force_unsafe=force_unsafe,
-                surface="mem_import",
-                extract_entities=app.config.indexing.extract_entities,
-                indexing_config=app.config.indexing,
-                project_root_map=project_root_map,
-                confirm_project_shared=confirm_project_shared,
-                path_base=client_cwd_of(app),
+        try:
+            # Embeds every record in the bundle, so it holds the generation for the
+            # whole import — a revert must not close the embedder underneath it
+            # (#2180/#2199).
+            with hold_app_generation(app):
+                stats = await import_chunks(
+                    app.storage,
+                    app.embedder,
+                    source,
+                    namespace=namespace,
+                    on_conflict=on_conflict,  # type: ignore[arg-type]
+                    preserve_ids=preserve_ids,
+                    force_unsafe=force_unsafe,
+                    surface="mem_import",
+                    extract_entities=app.config.indexing.extract_entities,
+                    indexing_config=app.config.indexing,
+                    project_root_map=project_root_map,
+                    confirm_project_shared=confirm_project_shared,
+                    path_base=client_cwd_of(app),
+                )
+        except ImportPrivacyError as exc:
+            if exc.shared_blocked:
+                return f"Error: {exc}"
+            return (
+                f"Error: {exc.blocked_records} bundle record(s) match privacy "
+                "pattern(s); import rejected. Retry with force_unsafe=True to "
+                "bypass (audit-logged)."
             )
-    except ImportPrivacyError as exc:
-        if exc.shared_blocked:
+
+        except ValueError as exc:
             return f"Error: {exc}"
-        return (
-            f"Error: {exc.blocked_records} bundle record(s) match privacy "
-            "pattern(s); import rejected. Retry with force_unsafe=True to "
-            "bypass (audit-logged)."
-        )
 
-    except ValueError as exc:
-        return f"Error: {exc}"
-
-    if stats.imported_chunks or stats.updated_chunks:
-        await flag_untracked_write(app, provenance_session_id)
+        if stats.imported_chunks or stats.updated_chunks:
+            await flag_untracked_write(app, provenance_session_id)
 
     return (
         f"Import complete ({on_conflict=}, {preserve_ids=}):\n"

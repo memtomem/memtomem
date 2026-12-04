@@ -1,3 +1,4 @@
+import os
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -7,7 +8,9 @@ from _subprocess_env import subprocess_env
 
 from memtomem.config import Mem2MemConfig
 from memtomem.indexing import budget_migration as migration
+from memtomem.indexing import engine as engine_mod
 from memtomem.models import Chunk, ChunkMetadata
+from test_pre_image_bounded_read import _release_a_blocked_reader, needs_fifo
 
 
 @pytest.fixture
@@ -88,6 +91,57 @@ async def test_receipt_failure_rolls_back_chunk_replacement(storage, reviewed, m
         await engine.index_file(source, force=True, path_scope="explicit")
     assert migration.state_hash(storage._get_db(), source) == before
     assert storage._get_meta(engine.receipt_key(source)) is None
+
+
+@needs_fifo
+@pytest.mark.asyncio
+@pytest.mark.parametrize("when", ["before-the-pass", "before-the-receipt"])
+async def test_a_pipe_at_the_source_is_refused_without_waiting(
+    storage, reviewed, monkeypatch, when
+):
+    """The migration's own source checks run under the source lock too (#3844)."""
+    engine, source, old, manifest = reviewed
+    before = migration.state_hash(storage._get_db(), source)
+    guards: list = []
+    rescues: list[list[int]] = []
+
+    def put_pipe() -> None:
+        source.unlink()
+        os.mkfifo(source)
+        guards.append(_release_a_blocked_reader(source))
+        rescues.append(guards[-1].__enter__())
+
+    if when == "before-the-pass":
+        put_pipe()
+    else:
+        record = engine._record_source_commit
+
+        async def swapped(path):
+            put_pipe()
+            await record(path)
+
+        monkeypatch.setattr(engine, "_record_source_commit", swapped)
+
+    try:
+        with pytest.raises(ValueError):
+            await engine.index_file(source, force=True, path_scope="explicit")
+    finally:
+        for guard in guards:
+            guard.__exit__(None, None, None)
+
+    assert len(rescues) == 1
+    assert rescues[0] == []
+    assert migration.state_hash(storage._get_db(), source) == before
+    assert storage._get_meta(engine.receipt_key(source)) is None
+
+
+def test_a_source_past_the_index_limit_is_not_hashed(tmp_path, monkeypatch):
+    source = tmp_path / "source.md"
+    source.write_bytes(b"x" * 65)
+    monkeypatch.setattr(engine_mod, "_MAX_INDEX_FILE_BYTES", 64)
+
+    with pytest.raises(ValueError, match="index size limit"):
+        migration.source_hash(source)
 
 
 def test_ambiguous_metadata_is_not_flattened():

@@ -13,8 +13,8 @@ from memtomem.server.context import CtxType, _get_app_initialized
 from memtomem.server.error_handler import tool_handler
 from memtomem.server.tool_registry import register
 from memtomem.server.tools._provenance import (
-    capture_session_for_untracked_write,
     flag_untracked_write,
+    untracked_write,
 )
 from memtomem.server.tools._validation import strict_bool
 from memtomem.services import namespace_management
@@ -63,10 +63,10 @@ async def mem_ns_delete(
     app = await _get_app_initialized(ctx)
     # Removing chunks an earlier provenance event still names leaves the
     # session's record describing a chunk set that no longer exists.
-    provenance_session_id = await capture_session_for_untracked_write(app)
-    deleted = await app.storage.delete_by_namespace(namespace)
-    if deleted:
-        await flag_untracked_write(app, provenance_session_id)
+    async with untracked_write(app) as provenance_session_id:
+        deleted = await app.storage.delete_by_namespace(namespace)
+        if deleted:
+            await flag_untracked_write(app, provenance_session_id)
     return f"Deleted {deleted} chunks from namespace '{namespace}'"
 
 
@@ -309,28 +309,30 @@ async def mem_ns_assign(
     merge = strict_bool(merge, "merge")
     app = await _get_app_initialized(ctx)
     # ``merge=True`` can remove source chunk ids that an earlier provenance
-    # event still names. Capture before the storage await so a session switch
-    # cannot attribute that dangling id to the wrong session.
-    provenance_session_id = await capture_session_for_untracked_write(app)
-    try:
-        result = await namespace_management.assign_namespace(
-            app.storage,
-            namespace,
-            is_managed_source=app.index_engine.is_managed_source,
-            source_filter=source_filter,
-            old_namespace=old_namespace,
-            merge=merge,
-        )
-    except NamespaceConflictError as exc:
-        if exc.reason_code == "chunk_overlap":
-            raise NamespaceConflictError(
-                f"{exc}. Pass merge=True to consolidate deliberately — existing target "
-                "copies are kept and redundant selected copies are dropped",
-                reason_code=exc.reason_code,
-            ) from exc
-        raise
-    if result.duplicates_dropped:
-        await flag_untracked_write(app, provenance_session_id)
+    # event still names. Spanned from before the storage await so a session
+    # switch cannot attribute that dangling id to the wrong session. Without
+    # ``merge`` every chunk keeps its id, so nothing is spanned: an end that
+    # overlaps it has nothing to flag.
+    async with untracked_write(app, admit=merge) as provenance_session_id:
+        try:
+            result = await namespace_management.assign_namespace(
+                app.storage,
+                namespace,
+                is_managed_source=app.index_engine.is_managed_source,
+                source_filter=source_filter,
+                old_namespace=old_namespace,
+                merge=merge,
+            )
+        except NamespaceConflictError as exc:
+            if exc.reason_code == "chunk_overlap":
+                raise NamespaceConflictError(
+                    f"{exc}. Pass merge=True to consolidate deliberately — existing target "
+                    "copies are kept and redundant selected copies are dropped",
+                    reason_code=exc.reason_code,
+                ) from exc
+            raise
+        if result.duplicates_dropped:
+            await flag_untracked_write(app, provenance_session_id)
     filters = []
     if source_filter:
         filters.append(f"source={source_filter!r}")

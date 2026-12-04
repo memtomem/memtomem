@@ -2883,7 +2883,10 @@ def test_core_version_is_single_sourced_across_automation_assets() -> None:
     readme = (_ROOT / "packages/memtomem-claude-automation-plugin/README.md").read_text(
         encoding="utf-8"
     )
-    assert f"memtomem=={version}" in readme
+    # The install command is matched as a whole line: the 3.13 remedy also contains
+    # `memtomem=={version}`, so a bare substring would pass with a stale pin on the command.
+    assert f"uv tool install --python 3.12 memtomem=={version}" in readme.splitlines()
+    assert f"`uv tool install --python 3.13 memtomem=={version}`" in readme
 
 
 @pytest.fixture

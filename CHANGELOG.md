@@ -57,6 +57,60 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **On macOS, a source stored under a path spelling from before Unicode folding moves to the
+  folded spelling when the store opens (#2926, #2907).** A re-index looks a file up by the
+  folded (NFC) key, so rows written earlier under an NFD spelling were not found: a changed file
+  was stored again while its old content stayed searchable, and a hold on the old spelling was
+  never released. Such a source now keeps its chunks, namespaces, scopes, links and holds under
+  the folded key, and the next index continues it. A source already stored under both
+  spellings, or one whose move would change which chunks search hides, is left as it is, with
+  a warning that counts it.
+
+- **Indexing a file reads it without waiting on a named pipe, and no further than the size
+  limit (#3844).** A source replaced by a pipe after the size check made the read wait for a
+  writer, and a file grown past the limit in between was read whole; the later checks that the
+  source still holds the indexed text read by path the same way, as did the source checks of
+  the budget migration (`python -m memtomem.indexing.budget_migration`). All of these now
+  open without blocking and stop one byte past the limit. A source that stops being a regular
+  file just before the read, also by becoming a link to something that is not one, keeps its
+  chunks, held out of search; one that grew past the limit gets the `file too large` error. A
+  later check that opens a non-regular file or one past the limit makes the pass retryable,
+  and the migration refuses either.
+
+
+- **Three paths no longer end a session looking complete while one of its writes is unrecorded
+  (#3895).** A session started by `mem_session_start` is marked as recording its writes, and its
+  summary badge reads it as complete unless `provenance_incomplete` is set. These paths could end
+  it unflagged with a write missing: `mm session start --auto-end-stale` (or a cross-agent
+  `--idempotent` resume) closed it from another process without waiting for its writes; an end
+  during an operation that changes the session's chunks without recording them (an import, a
+  dedup, decay, orphan or `mem_delete`/`mem_ns_delete` delete, a merging `mem_ns_assign`, an edit,
+  a Hermes mirror render) got the operation's flag only afterwards; and a `mem_index` cancelled
+  between files recorded nothing for the files it had already indexed. Each now sets the flag no
+  later than the end itself. A flag write that failed, and an untracked operation that failed
+  after writing, now flag the session too. An automatic end from the CLI (`--auto-end-stale`, a
+  cross-agent `--idempotent` resume) now ends only a row that is still open: a session its owner
+  ended after the CLI picked it keeps the owner's summary and is no longer reported as auto-ended.
+
+- **The watcher no longer hides a source its reindex had just shown again (#3228).** After a
+  reindex, the watcher held a source whose journaled delete was still pending, and read that
+  on the read pool; a pool connection with another statement still open answered from before
+  the reindex released the row, and the source was held until the periodic recheck lifted it.
+  The pending row is now read under the writer lock, in the transaction that writes the hold.
+
+- **A cross-filesystem move whose copy into staging fails now names the artifact and its
+  destination in the partial-move error (#3906).** When the source could not be put back
+  either, the message said `transfer of <name>` (`<name>.md` for a flat file) instead of
+  `transfer of <kind>/<name>`, and the error's `dst_path` was the destination store rather
+  than the artifact's destination in it.
+
+- **Five more `uv tool install --python 3.12` commands, in four places, say what they need when
+  uv cannot download Python (#3902).** The automation bundle's README, Getting Started's
+  "Option A: From PyPI" (two commands), the CLI reference's install line and the README's
+  minimal install now say that the command needs a Python 3.12 uv can find or download. The
+  automation README gives the remedy itself, keeping the bundle's exact version; the others
+  point to the section that does.
+
 - **A chunk edit or delete that would take its source past the index size limit is refused
   (#3843).** The re-index after a rewrite skips a file over 10 MB, so an edit that pushed the
   file over it was written and reported done (`Re-indexed: 0 chunks`) while the old chunks
@@ -80,6 +134,21 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   uses is not usable, followed by the same reason. When uv itself could not be asked, the message
   is unchanged. In both cases the extras stay not checked, and `mm init --non-interactive` still
   refuses a config that needs a required one.
+- **`mm web stop`, `mm daemon stop` and `mm upgrade` check, right before each signal, that the
+  OS still reports the pid as the process that recorded it (#3490).** A held pid-file lock
+  does not say the pid in the file is the holder's: a new holder that has locked but not yet
+  rewritten the file leaves its predecessor's pid, and a probe briefly locking a stale file
+  looks like a holder. Each writer (the server, a shared daemon, `mm web`) now records a
+  per-OS process start token as the pid file's fourth line and in `web.json`; before every
+  signal, and again before escalating to `SIGKILL` or `taskkill /F`, the stop compares it with
+  what the OS reports for that pid, and sends nothing when they differ or cannot be read. On
+  Windows the process handle opened for that check is held until the stop ends, so the pid
+  cannot be reused meanwhile; on Linux and macOS a pid reused between the check and the signal
+  remains a narrow window. A process started by an earlier memtomem has no token and is
+  refused: stop it through your operating system's tools, or restart it once. The check holds
+  only when the stopping command is this version or later; an older `mm upgrade` reads the
+  first three lines as before. Linux, macOS and Windows have a reader; elsewhere nothing is
+  signalled.
 
 - **Two more `--python 3.12` install commands say what they need when uv cannot download
   Python (#3505).** The PyPI page's Quick Start (`uv tool install --python 3.12
@@ -205,6 +274,22 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   that path that holds no interpreter — a directory without one, a file, a symlink to a missing
   target, or on macOS and Linux a path that runs through a file — is reported as not checked,
   and the scripted run refuses a config that needs one.
+- **Indexing decides whether a file is under a read-only root on the same resolution of its path
+  as the rest of the pass (#3306).** The chunker marks every chunk of a file under
+  `read_only_memory_dirs` read-only, and asked that by resolving the path it was handed again.
+  When `mem_index` indexes a directory, that path is the file as found in the walk, so a symlink
+  to a protected file, replaced by a symlink to a file outside every read-only root for the
+  length of that one step and then put back, had the protected file stored editable:
+  `source_read_only` off and a `source_span_hash` set, under its own key. Indexing a single file
+  under a read-only root did the same when a directory between the root and the file was
+  replaced that way. The chunker now matches the resolution the pass
+  took its key from, as given, and still asks the old question too, so a link inside a
+  read-only root that points out of it, handed over as found in a directory walk, stays
+  read-only. `mm memory doctor` and the budget audit
+  answer through the same code for the path they are given. Not covered: the configured
+  read-only roots are still resolved when they are matched, so replacing such a root itself, and
+  putting it back, inside that step is not seen; and a link inside a read-only root that points
+  out is protected only by the old question, which resolves its directory during the step.
 
 ## [0.7.16] — 2026-12-02
 

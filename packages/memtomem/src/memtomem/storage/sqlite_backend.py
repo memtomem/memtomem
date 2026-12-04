@@ -72,6 +72,7 @@ from memtomem.storage.orphan_gc import (
     find_orphan_project_roots,
     sweep_orphan_project_root,
 )
+from memtomem.storage.legacy_source_keys import rekey_legacy_source_keys
 from memtomem.storage.sqlite_meta import MetaManager
 from memtomem.storage.sqlite_namespace import NamespaceOps
 from memtomem.storage.sqlite_scope import scope_context_sql
@@ -513,6 +514,10 @@ class SqliteBackend(
                 ).fetchone()
                 is not None
             )
+            # Every open, not once: keys written unfolded later (by a build
+            # from before folding, or on a platform that does not fold) are
+            # moved the next time this one opens the store (#2926).
+            rekey_legacy_source_keys(self._db)
         except (EmbeddingDimensionMismatchError, SchemaDowngradeError):
             self._discard_partial_connections()
             raise
@@ -2747,6 +2752,16 @@ class SqliteBackend(
     async def hold_source(self, source_file: Path, reason: str, *, as_stored: bool = False) -> bool:
         assert self._holds is not None
         return await self._holds.hold_source(source_file, reason, as_stored=as_stored)
+
+    async def hold_pending_source(self, source_file: Path, reason: str) -> bool:
+        """Hold a source only while its journaled delete is still pending (#3228).
+
+        Takes a filesystem path, normalised as :meth:`hold_source` does. The
+        pending row is read under the writer lock in the transaction that
+        holds, never on a pool snapshot that may predate its release.
+        """
+        assert self._holds is not None
+        return await self._holds.hold_source(source_file, reason, if_pending=True)
 
     async def release_source_hold(
         self,

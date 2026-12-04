@@ -97,6 +97,10 @@ uv tool install --python 3.12 'memtomem[all]'   # or: pipx install 'memtomem[all
 mm --version
 ```
 
+Both `--python 3.12` installs in this section need a Python 3.12 that uv can
+find or download; [Prerequisites](#prerequisites) says what to do where uv
+cannot download one.
+
 `[all]` includes every bundle below. For an install without optional downloads
 (keyword search until you configure Ollama or OpenAI):
 
