@@ -158,6 +158,22 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   that path that holds no interpreter — a directory without one, a file, a symlink to a missing
   target, or on macOS and Linux a path that runs through a file — is reported as not checked,
   and the scripted run refuses a config that needs one.
+- **Indexing decides whether a file is under a read-only root on the same resolution of its path
+  as the rest of the pass (#3306).** The chunker marks every chunk of a file under
+  `read_only_memory_dirs` read-only, and asked that by resolving the path it was handed again.
+  When `mem_index` indexes a directory, that path is the file as found in the walk, so a symlink
+  to a protected file, replaced by a symlink to a file outside every read-only root for the
+  length of that one step and then put back, had the protected file stored editable:
+  `source_read_only` off and a `source_span_hash` set, under its own key. Indexing a single file
+  under a read-only root did the same when a directory between the root and the file was
+  replaced that way. The chunker now matches the resolution the pass
+  took its key from, as given, and still asks the old question too, so a link inside a
+  read-only root that points out of it, handed over as found in a directory walk, stays
+  read-only. `mm memory doctor` and the budget audit
+  answer through the same code for the path they are given. Not covered: the configured
+  read-only roots are still resolved when they are matched, so replacing such a root itself, and
+  putting it back, inside that step is not seen; and a link inside a read-only root that points
+  out is protected only by the old question, which resolves its directory during the step.
 
 ## [0.7.16] — 2026-12-02
 
