@@ -34,6 +34,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **A Notion or Obsidian import keeps going when indexing one file raises (#3185).** Only a
+  redaction refusal or a policy restamp used to be caught: any other exception — a write race
+  the engine asks to retry, a sidecar wait that ran out — ended the call early with only that
+  error, leaving the files indexed before it untagged, the session unflagged and the files after
+  it unindexed. The file is now listed under `Written, indexing not confirmed` with the message the
+  tool would have shown, the import finishes, and a retryable failure says to re-index that file
+  with `mem_index` (importing again would rewrite it from the source).
 - **Two more `--python 3.12` install commands say what they need when uv cannot download
   Python (#3505).** The PyPI page's Quick Start (`uv tool install --python 3.12
   'memtomem[all]'`) and the Claude Code guide's automation install (`uv tool install --python
