@@ -1,0 +1,52 @@
+{
+  "schema": 1,
+  "episode": 7,
+  "source_sha256": "e279d06af106b32334b45b700ec44f8b951b1b45088c1742456a370cd8e37ddb",
+  "title": "만석의 침묵",
+  "logline": "보름달 밤, 만석이 열쇠는 서연의 어머니가 맡긴 것이라고 밝힌다.",
+  "summary": "만석은 항해 일지에서 열두 해 전 가을의 기록을 다시 본다. 보름달 밤 자정, 방파제 끝에서 만석은 서연에게 은색 열쇠가 어머니가 맡긴 것이며 서연이 찾으면 계단을 열게 하라고 했다고 말한다.",
+  "story_time": "보름달 밤, 자정 무렵",
+  "pov": "mansuk",
+  "cast": [
+    "mansuk",
+    "seoyeon"
+  ],
+  "facts": [
+    {
+      "text": "열두 해 전 가을 밤, 만석이 정희의 부탁으로 배를 띄웠고 정희는 돌아오지 않았다. 만석은 이를 아무에게도 말하지 않았다.",
+      "knowers": [
+        "reader",
+        "mansuk"
+      ],
+      "mode": "fact"
+    },
+    {
+      "text": "은색 열쇠는 정희가 만석에게 맡긴 것이며, 서연이 찾으면 계단을 열게 하라는 부탁이 있었다.",
+      "knowers": [
+        "seoyeon",
+        "mansuk"
+      ],
+      "mode": "claim"
+    }
+  ],
+  "character_updates": {
+    "mansuk": {
+      "location": "방파제 끝",
+      "condition": "오래 숨긴 일로 지쳐 있음"
+    },
+    "seoyeon": {
+      "location": "방파제 끝",
+      "learned": [
+        "열쇠는 어머니가 만석에게 맡긴 것"
+      ]
+    }
+  },
+  "threads": [
+    {
+      "id": "t-promise",
+      "op": "advance",
+      "note": "약속 장소에서 만석이 열쇠의 출처를 밝힘"
+    }
+  ],
+  "ending": "자정 무렵, 방파제 끝. 만석의 고백에 서연이 숨을 들이켜고 무적 소리가 울린다."
+}

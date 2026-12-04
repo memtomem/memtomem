@@ -1,0 +1,20 @@
+# 등장인물 등록부. 이름과 별칭은 원고에 쓰이는 그대로 적는다.
+[[cast]]
+id = "seoyeon"
+name = "윤서연"
+aliases = ["서연"]
+
+[[cast]]
+id = "doyun"
+name = "한도윤"
+aliases = ["도윤"]
+
+[[cast]]
+id = "mansuk"
+name = "강만석"
+aliases = ["만석"]
+
+[[cast]]
+id = "jeonghui"
+name = "이정희"
+aliases = ["정희"]

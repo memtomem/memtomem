@@ -5,6 +5,22 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Added
+
+- **A serial-novel continuity kit example (`examples/serial-novel/`).**
+  `novel.py`, a single standard-library file, keeps a long serial coherent
+  when an agent drafts the next episode on a schedule, for example from a
+  Hermes Agent cron job. Approved episodes in `canon/` are the source of
+  truth; the only memory a model writes is one validated JSON record per
+  approved episode, and character cards and the plot-thread ledger are
+  rebuilt from those records. A memtomem store private to each novel indexes
+  approved text and records so older details can be recalled; without
+  memtomem the kit ranks records from the files alone. Each `next` run emits
+  exactly one task (error, record extraction or draft) or a no-op line that
+  lets Hermes skip the model call. Several novels run as separate folders and
+  jobs. The example includes a synthetic eight-episode sample, ten retrieval
+  cases and tests, which are skipped on Windows because the kit uses `fcntl`.
+
 ### Changed
 
 - **`mem_do` help for the `context` category points at `context_compose` (#3839).** The name
