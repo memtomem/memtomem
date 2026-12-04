@@ -95,6 +95,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   failed copy into staging keeps the partial copy as a place to inspect without calling it the
   last copy of the artifact.
 
+- **The Web UI's JWT check on a note being added no longer takes quadratic time (#3271).**
+  Before submitting, the compose view checks the text with the browser's copy of the secret
+  rules, and its JWT rule was still the quadratic one GHSA-rr87-p3f8-qhxj replaced on the
+  server. On `eyJ-` repeated to the 100,000-character limit that rule took about 3 seconds in
+  Node 24's engine, and the check runs on the tab's main thread. The browser now gets the
+  server's linear rule, written without possessive quantifiers, and finds the same tokens.
+
 - **A chunk edit or delete no longer waits on a source replaced by a named pipe, or rewrites one
   already past the size the indexer reads (#3805).** The four rewrites (`mem_edit`,
   `mem_delete`, and `PATCH` / `DELETE /api/chunks/{id}`) read the source with a blocking open

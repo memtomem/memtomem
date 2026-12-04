@@ -1538,7 +1538,7 @@ class TestSessionSummaryPhaseB:
         assert not components.llm.calls
 
     def test_provenance_id_collection_ignores_queries_and_deduplicates(self):
-        from memtomem.server.tools.session import _collect_provenance_chunk_ids
+        from memtomem.session_provenance import collect_provenance_chunk_ids
 
         chunk_id = make_chunk().id
         events = [
@@ -1556,13 +1556,13 @@ class TestSessionSummaryPhaseB:
             },
         ]
 
-        ids, reason = _collect_provenance_chunk_ids(events)
+        ids, reason = collect_provenance_chunk_ids(events)
 
         assert ids == [chunk_id]
         assert reason is None
 
     def test_provenance_id_collection_rejects_truncated_event(self):
-        from memtomem.server.tools.session import _collect_provenance_chunk_ids
+        from memtomem.session_provenance import collect_provenance_chunk_ids
 
         event = {
             "metadata": {
@@ -1573,7 +1573,7 @@ class TestSessionSummaryPhaseB:
             "chunk_ids": [str(make_chunk().id)],
         }
 
-        ids, reason = _collect_provenance_chunk_ids([event])
+        ids, reason = collect_provenance_chunk_ids([event])
 
         assert ids == []
         assert reason == "incomplete_event"
