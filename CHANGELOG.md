@@ -50,6 +50,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   own value can select a different environment; a client that expands `${…}` in env values can
   change the value; and a shell with a different value can run the `uv` commands `mm init`
   prints against a different environment.
+- **A namespace rename or assign whose budget runs out between locks still takes the next lock
+  when it is free (#3883).** It used to give up without asking and report the namespace as
+  busy although nobody held the lock; it now asks each lock it reaches, without waiting once
+  the budget is spent, as indexing already did (#3849).
 - **On Windows, a live-collection credential is kept under one Credential Manager target, so
   an older token cannot come back (#3856).** When a credential was replaced, keyring's Windows
   backend copied the existing one to a second
@@ -96,6 +100,20 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   used to be rewritten and reported as done while the re-index skipped the file, which left the
   old chunks searchable after an edit or an MCP delete.
 
+- **A chunk edit or delete reads only the file its stored path names, and no longer judges or
+  holds another file behind a directory replaced by a symlink (#3806).** The four rewrites
+  checked that the stored path still resolved to itself, then opened it by path. A parent
+  directory replaced by a symlink between the two was followed: the privacy check judged the
+  other file's bytes, and a refusal held that file, or the note itself when the link was gone
+  again by the time the path was resolved. The read now walks the stored path one directory at a
+  time without following a link and refuses with "could not verify that the path still names
+  the indexed source" (409 on the web) before anything is judged, held or written. On Windows,
+  which has no descriptor-relative open (and on a Python without `O_PATH` or `O_SEARCH`), the
+  read opens the path and then asks the open file which path it holds
+  (`GetFinalPathNameByHandleW` on Windows): a file reached through a link is refused even if the
+  link is gone by then. Where the platform cannot say which file it opened, the rewrite is
+  refused.
+
 - **`mm mem init --scope project_local` confirms with Git that the tier directory is ignored
   before it registers it (#3796).** It took the guard comment in `.gitignore` for the pattern
   lines under it, so a file that kept the comment and lost the lines (a hand edit, a merge) counted
@@ -120,6 +138,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   Approving a formation candidate (`mem_candidate_review`) that hits such a timeout quarantines
   the candidate as `write_uncertain`, as it already did when the indexer refused the appended
   entry, so it cannot be approved and appended again.
+
+- **`mm init --non-interactive` in a checkout whose environment has no interpreter no longer
+  asks its own interpreter for the extras (#3523).** In a source checkout or a project where uv
+  names an environment that has no interpreter, `--provider onnx` or `--tokenizer kiwipiepy`
+  was refused or let through by whether the `mm` running the wizard had fastembed or
+  kiwipiepy, which is not the environment the configured commands run in. When the
+  environment's path is not there yet, the config is now written and the summary prints the
+  sync to run, after the extras the config needs (for a project always; for a source checkout
+  unless its root already shows them requested), so "init, then sync" scripts work, and the
+  wizard's ONNX and Korean steps stop saying the scripted run would refuse. Anything else at
+  that path that holds no interpreter — a directory without one, a file, a symlink to a missing
+  target, or on macOS and Linux a path that runs through a file — is reported as not checked,
+  and the scripted run refuses a config that needs one.
 
 ## [0.7.16] — 2026-12-02
 
