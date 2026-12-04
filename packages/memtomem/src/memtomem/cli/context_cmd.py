@@ -183,6 +183,7 @@ from memtomem.context.pull_apply import (
 from memtomem.context.pull_preview import PullPreview, preview_pull
 from memtomem.context._runtime_targets import (  # noqa: F401
     KNOWN_RUNTIMES,
+    fanout_generator_names,
     resolve_import_runtimes,
 )
 from memtomem.context import _skip_reasons as skip_codes
@@ -484,7 +485,7 @@ def _print_artifact_generate(
         # (``f"{runtime}_{kind}"`` — the registry convention). An unregistered
         # combo (e.g. codex commands) surfaces as a typed UNKNOWN_RUNTIME skip
         # row from the engine, not a silent no-op (ADR-0030 §5, PR-C).
-        kwargs["runtimes"] = [f"{r}_{spec.kind}" for r in runtimes_filter]
+        kwargs["runtimes"] = fanout_generator_names(spec.kind, runtimes_filter)
     try:
         result = spec.generate_fn(root, **kwargs)
     except (StrictDropError, CommandStrictDropError) as exc:

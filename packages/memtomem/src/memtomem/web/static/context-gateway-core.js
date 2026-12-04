@@ -157,10 +157,11 @@ function _ctxImpactRuntimeLabel(runtime) {
   return _ctxRuntimeLabel(runtime.split('_', 1)[0]);
 }
 
-function _ctxSyncImpact(items) {
+function _ctxSyncImpact(items, runtimes = null) {
   const impact = { create: 0, overwrite: 0, runtimes: new Set() };
   for (const item of items || []) {
     for (const rt of item.runtimes || []) {
+      if (runtimes && !runtimes.includes(rt.runtime.split('_', 1)[0])) continue;
       if (rt.status === 'missing target') {
         impact.create += 1;
         impact.runtimes.add(_ctxImpactRuntimeLabel(rt.runtime));
