@@ -135,6 +135,7 @@ def _store_pid_states(pid: int) -> list[ServerState]:
 def _stop_one(daemon: DaemonState, grace: float) -> str | None:
     """Stop one live daemon; ``None`` on success, else what went wrong."""
     from memtomem.cli.upgrade_cmd import (
+        _group_files,
         _group_generation_problem,
         _retire_pid_file,
         _terminate_pid,
@@ -146,18 +147,31 @@ def _stop_one(daemon: DaemonState, grace: float) -> str | None:
             f"cannot verify daemon {daemon.name!r}: {state.probe_error}. No signal was sent; "
             "stop it through your operating system's process tools."
         )
+    if state.payload_changed:
+        # The lock may have changed hands while it was probed (#3423); the pid
+        # is withheld, not missing.
+        return (
+            f"daemon {daemon.name!r}: the pid in its lifetime lock file could not be "
+            "confirmed across two reads. No signal was sent; retry in a moment."
+        )
     pid = state.pid
     if pid is None:
         return (
-            f"daemon {daemon.name!r} holds its lifetime lock but has not recorded its pid yet "
-            "(it may be starting). No signal was sent; retry in a moment."
+            f"daemon {daemon.name!r} holds its lifetime lock, but the lock file did not yield "
+            "a readable pid. No signal was sent; retry in a moment."
         )
     lifetime_path = state.pid_file
     group = [state, *(s for s in _store_pid_states(pid) if s.pid_file != lifetime_path)]
     problem = _group_generation_problem(pid, group)
     if problem is not None:
         return problem
-    _killed, error = _terminate_pid(pid, grace)
+    _killed, error = _terminate_pid(
+        pid,
+        state.birth,
+        grace,
+        recorded_in=f"daemon {daemon.name!r}'s {_group_files(group)}",
+        holders=group,
+    )
     if error is not None:
         return error
     errors = []
@@ -166,11 +180,20 @@ def _stop_one(daemon: DaemonState, grace: float) -> str | None:
         if error is not None:
             errors.append(error)
         elif member is state and recheck.alive:
-            errors.append(
-                f"daemon {daemon.name!r}: {lifetime_path} is held by pid {recheck.pid} "
-                "after the stop"
-            )
+            errors.append(f"daemon {daemon.name!r}: {lifetime_path} {_held_by(recheck)}")
     return "; ".join(errors) or None
+
+
+def _held_by(recheck: ServerState) -> str:
+    """Who holds the lifetime lock after a stop, in words when the pid is not known."""
+    if recheck.pid is not None:
+        return f"is still locked after the stop, and records pid {recheck.pid}"
+    if recheck.payload_changed:
+        return (
+            "is held after the stop, by a holder whose pid could not be confirmed: the "
+            "lock file's payload differed between two reads"
+        )
+    return "is held after the stop, by a holder whose pid could not be read"
 
 
 @daemon.command("stop")

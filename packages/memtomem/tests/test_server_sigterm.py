@@ -781,6 +781,10 @@ def test_server_main_acquires_portalocker_pid_lock(
             assert lines[0] == str(os.getpid()), "pid file must contain this process's pid"
             assert lines[1] == "", "server pid metadata reserves the Web UI port slot"
             assert datetime.fromisoformat(lines[2]).tzinfo is not None
+            # The OS start token stop paths check before signalling this pid (#3490).
+            from memtomem._process_birth import process_birth
+
+            assert lines[3] == process_birth(os.getpid())
         # The probe opens its own handle and tries LOCK_EX | LOCK_NB —
         # if main() is holding the lock, the probe must report alive.
         # ``probe_pid_file`` is designed to handle the Windows
