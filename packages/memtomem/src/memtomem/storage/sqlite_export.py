@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
 from datetime import datetime
 
-from memtomem.storage.sqlite_helpers import utc_bound
+from memtomem.storage.sqlite_helpers import read_snapshot, utc_bound
 from memtomem.storage.sqlite_visibility import VISIBLE_SOURCE_C
 
 
@@ -29,19 +28,6 @@ def _where(source_filter, tag_filter, since, namespace_filter):
         terms.append("c.namespace = ?")
         params.append(namespace_filter)
     return " AND ".join(terms) or "1", params
-
-
-@contextmanager
-def _snapshot(db):
-    # The leased connection cannot be reused while the deferred read snapshot is open.
-    owned = not db.in_transaction
-    if owned:
-        db.execute("BEGIN")
-    try:
-        yield db
-    finally:
-        if owned:
-            db.rollback()
 
 
 def _counts(db, where, params):
@@ -70,7 +56,7 @@ async def read_export(
 ):
     where, params = _where(source_filter, tag_filter, since, namespace_filter)
     async with storage._lease_txn_read_db() as db:
-        with _snapshot(db):
+        with read_snapshot(db):
             total, omitted = _counts(db, where, params)
             if count_only:
                 return total, omitted

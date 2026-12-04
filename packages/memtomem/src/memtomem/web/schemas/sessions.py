@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import BaseModel
 
 __all__ = [
@@ -9,6 +11,7 @@ __all__ = [
     "SessionEventOut",
     "SessionsListResponse",
     "SessionEventsResponse",
+    "SessionEntitiesResponse",
 ]
 
 
@@ -39,3 +42,15 @@ class SessionEventsResponse(BaseModel):
     session_id: str
     events: list[SessionEventOut]
     total: int
+
+
+class SessionEntityOut(BaseModel):
+    entity_type: str
+    entity_value: str
+
+
+class SessionEntitiesResponse(BaseModel):
+    session_id: str
+    status: Literal["complete", "incomplete"]
+    reason: str | None
+    entities: list[SessionEntityOut] | None
