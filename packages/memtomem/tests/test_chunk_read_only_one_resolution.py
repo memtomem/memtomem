@@ -68,11 +68,13 @@ def _swap_during_chunking(monkeypatch, engine, entry: Path, target: Path, aside:
             return real(*args, **kwargs)
         swaps.append("chunk_content")
         entry.rename(aside)
-        entry.symlink_to(target, target_is_directory=target.is_dir())
         try:
+            entry.symlink_to(target, target_is_directory=target.is_dir())
             return real(*args, **kwargs)
         finally:
-            entry.unlink()
+            # On Windows CPython removes a directory link with RemoveDirectoryW.
+            if entry.is_symlink():
+                entry.unlink()
             aside.rename(entry)
 
     monkeypatch.setattr(engine, "chunk_content", wrapper)
@@ -122,7 +124,10 @@ async def test_a_directory_swapped_while_chunking_keeps_the_files_read_only_flag
         monkeypatch, comp.index_engine, sub, elsewhere, tmp_path / "aside"
     )
 
-    stats = await comp.index_engine.index_file(source)
+    # ``lock_held``: otherwise the pass holds the sidecar ``sub/.source.md.lock``
+    # open while it chunks, and Windows refuses to rename a directory with an
+    # open file in it. The pass is the same either way.
+    stats = await comp.index_engine.index_file(source, lock_held=True)
 
     assert swaps == ["chunk_content"], "the chunker was never reached"
     assert stats.indexed_chunks == 1, stats
