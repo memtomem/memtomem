@@ -50,6 +50,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **`mm init` no longer says it could not ask uv when the environment path is what is wrong
+  (#3905).** In a source checkout or a project, when uv named the workspace root but the
+  environment path was not a directory, was a symlink to a missing target, could not be read, or
+  changed while it was being checked, the extras were reported as not checked behind "could not
+  ask uv which environment …". The message now says the environment `uv run --directory <dir>`
+  uses is not usable, followed by the same reason. When uv itself could not be asked, the message
+  is unchanged. In both cases the extras stay not checked, and `mm init --non-interactive` still
+  refuses a config that needs a required one.
+
 - **Two more `--python 3.12` install commands say what they need when uv cannot download
   Python (#3505).** The PyPI page's Quick Start (`uv tool install --python 3.12
   'memtomem[all]'`) and the Claude Code guide's automation install (`uv tool install --python
