@@ -232,8 +232,9 @@ def _linked_keys(keys: Iterable[Path]) -> list[Path]:
     """The keys whose path is itself a symlink; one that cannot be read is not.
 
     A key in a Unicode form from before keys were folded is left out, as the
-    watcher's start check leaves it out: indexing releases under the folded
-    key, so a hold under the unfolded one would never lift (#2907).
+    watcher's start check leaves it out: indexing releases only under the
+    folded key, so no index pass would lift a hold under the unfolded one
+    (#2907).
     """
     linked: list[Path] = []
     for key in keys:

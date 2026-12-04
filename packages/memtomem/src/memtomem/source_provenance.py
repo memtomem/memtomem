@@ -120,7 +120,8 @@ def relinked_after_write_notice(op: str, stored_key: str) -> str:
     folded spelling, so rows stored under a key from before Unicode folding
     are not held and stay searchable (#2907); the text says so rather than
     claiming they are hidden. No remedy is named for those rows: a re-index
-    does not find them either (#2926).
+    does not find them either, and opening the store moves them to the folded
+    key only when no other spelling of the path holds rows or state (#2926).
     """
     lead = (
         f"The {op} was written, but the file was replaced at its path (by a symbolic link or "

@@ -57,6 +57,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **On macOS, a source stored under a path spelling from before Unicode folding moves to the
+  folded spelling when the store opens (#2926, #2907).** A re-index looks a file up by the
+  folded (NFC) key, so rows written earlier under an NFD spelling were not found: a changed file
+  was stored again while its old content stayed searchable, and a hold on the old spelling was
+  never released. Such a source now keeps its chunks, namespaces, scopes, links and holds under
+  the folded key, and the next index continues it. A source already stored under both
+  spellings, or one whose move would change which chunks search hides, is left as it is, with
+  a warning that counts it.
+
 - **Indexing a file reads it without waiting on a named pipe, and no further than the size
   limit (#3844).** A source replaced by a pipe after the size check made the read wait for a
   writer, and a file grown past the limit in between was read whole; the later checks that the
@@ -67,6 +76,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   chunks, held out of search; one that grew past the limit gets the `file too large` error. A
   later check that opens a non-regular file or one past the limit makes the pass retryable,
   and the migration refuses either.
+
 
 - **Three paths no longer end a session looking complete while one of its writes is unrecorded
   (#3895).** A session started by `mem_session_start` is marked as recording its writes, and its
