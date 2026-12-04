@@ -2369,3 +2369,48 @@ async def test_a_recreated_source_with_unverifiable_staging_is_a_500_partial(
     assert "Do NOT retry" in detail["message"]
     assert source.read_text(encoding="utf-8") == "racer\n"
     assert len(list(dst_store.glob(".migrate-*"))) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_collision_whose_rollback_fails_is_a_partial_move_not_a_409(
+    client, cwd_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3619: the source is parked, so ``destination_exists`` is the wrong answer.
+
+    A promote collision sends the move to its rollback; when the rename-back
+    then fails, the artifact is not at its canonical path, and a 409 that says
+    "remove the existing entry first" invites a retry that would act on
+    whatever answers to that path now. The route renders the partial move, with
+    the engine's recovery text, as it does every ``MigratePartialError``.
+    """
+    from memtomem.context import migrate as migrate_mod
+    from memtomem.context import transfer as transfer_mod
+
+    source = _write_agent(_shared_agents(cwd_root), "foo")
+    src_dir = source.parent
+    other = _other_project(tmp_path)
+    scope_b = await _register(client, other)
+    dst_store = _shared_agents(other)
+    real_rename = migrate_mod.rename_no_replace
+
+    def rename(a, b, **kwargs):
+        if Path(b) == src_dir:
+            raise OSError(errno.EIO, "injected rename-back failure", str(a))
+        return real_rename(a, b, **kwargs)
+
+    def promote_collides(claim, dst):
+        raise FileExistsError(f"destination already exists: {dst}")
+
+    monkeypatch.setattr(migrate_mod, "rename_no_replace", rename)
+    monkeypatch.setattr(transfer_mod, "_promote_move", promote_collides)
+
+    resp = await client.post("/api/context/agents/foo/transfer", json=_move_body(scope_b))
+
+    assert resp.status_code == 500, resp.text
+    detail = resp.json()["detail"]
+    assert detail.get("reason_code") != "destination_exists"
+    staged = list(dst_store.glob(".migrate-*"))
+    assert len(staged) == 1, staged
+    assert (staged[0] / "agent.md").read_text(encoding="utf-8") == _AGENT_BODY
+    assert "could not confirm that the source was restored" in detail["message"]
+    assert f"{staged[0]} is the entry this transfer created" in detail["message"]

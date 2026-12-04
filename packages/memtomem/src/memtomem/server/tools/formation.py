@@ -292,6 +292,7 @@ async def mem_candidate_review(
     if claimed is None:
         return json.dumps({"ok": False, "reason": "candidate state changed concurrently"})
     from memtomem.indexing.engine import PrivacyRejection
+    from memtomem.server.tools.memory_crud import TimedOutAfterAppendError
 
     try:
         if candidate["destination"] == "pinned":
@@ -327,16 +328,21 @@ async def mem_candidate_review(
     except asyncio.CancelledError:
         await app.storage.release_memory_candidate(candidate_id)
         raise
-    except PrivacyRejection as exc:
-        if exc.mutation_outcome != "appended":
-            await app.storage.release_memory_candidate(candidate_id)
-            raise
-        # The candidate is in the file but its result may not be indexed.
-        # Releasing the claim would let a re-approval append it again.
-        detail = exc.mutation_detail("approve", outcome="appended", surface="mcp")
-        # The stored reason is read back by ``mm review`` as well as here, so it
-        # names no surface's command.
-        reason = exc.mutation_detail("approve", outcome="appended", surface="neutral")
+    except (PrivacyRejection, TimedOutAfterAppendError) as exc:
+        if isinstance(exc, PrivacyRejection):
+            if exc.mutation_outcome != "appended":
+                await app.storage.release_memory_candidate(candidate_id)
+                raise
+            # The candidate is in the file but its result may not be indexed.
+            # Releasing the claim would let a re-approval append it again.
+            detail = exc.mutation_detail("approve", outcome="appended", surface="mcp")
+            # The stored reason is read back by ``mm review`` as well as here, so it
+            # names no surface's command.
+            reason = exc.mutation_detail("approve", outcome="appended", surface="neutral")
+        else:
+            # A timeout after the append (#3621): in the file just the same, so
+            # the same quarantine. Its text names no command either.
+            detail = reason = exc.detail("approve")
         # Stale-claim recovery may already have moved the claim back to
         # ``pending`` while the append ran; quarantine it from there too, or a
         # re-approval would append it a second time.

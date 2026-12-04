@@ -20,6 +20,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **`mm init` writes the shell's `UV_PROJECT_ENVIRONMENT` into its `uv run` registration
+  (#3524).** From a source checkout or a project, `mm init` checks extras in the environment
+  that variable names, but the MCP entry it wrote did not set it, so a client launched without
+  it ran the server in `<root>/.venv`. The Claude Code, `.mcp.json` and Kimi Code entries now
+  carry the value as given. A registration that Claude's preflight reuses on a rerun is not
+  rewritten. When `mm init` ran without the variable (or with it empty), a client that sets its
+  own value can select a different environment; a client that expands `${…}` in env values can
+  change the value; and a shell with a different value can run the `uv` commands `mm init`
+  prints against a different environment.
 - **On Windows, a live-collection credential is kept under one Credential Manager target, so
   an older token cannot come back (#3856).** When a credential was replaced, keyring's Windows
   backend copied the existing one to a second
@@ -39,6 +48,20 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   `namespace` keeps its filter syntax, and non-empty values for both answer 422. A namespace
   stored as exactly `!system` still cannot be selected by name (422, naming the rename that
   frees it).
+
+- **A transfer move whose rollback fails reports what is on disk after the failure (#3619).**
+  When a move failed and its rollback could not put the source back, the original error went
+  out unchanged: a destination collision answered the Web UI's 409 `destination_exists` ("remove
+  the existing entry first") and a Gate A block its own refusal, while the artifact sat in a
+  staging entry. Every such move is now a partial move (500 in the Web UI, an error in the CLI)
+  that says "Do NOT retry" and names each entry the transfer created by what one check of it
+  shows after the failure: the transfer's own entry, one that could not be verified, one that now
+  names someone else's entry, or one that is no longer there. On a cross-filesystem move it
+  names the destination staging copy as well. Removing the parked copy after a cross-filesystem
+  move no longer tells the operator to delete a path that a check after the failed removal
+  cannot show is ours, and a removal that stopped partway no longer reads as "left untouched". A
+  failed copy into staging keeps the partial copy as a place to inspect without calling it the
+  last copy of the artifact.
 
 - **A chunk edit or delete no longer waits on a source replaced by a named pipe, or rewrites one
   already past the size the indexer reads (#3805).** The four rewrites (`mem_edit`,
@@ -81,6 +104,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   its next run unless another rule ignores the directory, and its registration stays as it was.
   `project_shared` is unchanged. `mm context init` and the transfer commands still judge by the
   comment, and the `--dry-run` report does not ask Git, so it can say `ready` where a run stops.
+
+- **`mem_add` and `mem_batch_add` no longer answer a timeout after the append with "locked by
+  another process; retry" (#3621).** That text was also returned when the timeout came from the
+  re-index or later, with the entry already in the file, and a retry without an
+  `idempotency_key` wrote it a second time. Such a timeout now says the entry was appended (for a
+  batch, how many of its entries), that it may not be indexed, and not to repeat the write.
+  Approving a formation candidate (`mem_candidate_review`) that hits such a timeout quarantines
+  the candidate as `write_uncertain`, as it already did when the indexer refused the appended
+  entry, so it cannot be approved and appended again.
 
 ## [0.7.16] — 2026-12-02
 

@@ -45,7 +45,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Iterator, Literal, NamedTuple
+from typing import Any, Callable, Iterable, Iterator, Literal, NamedTuple
 
 import click
 
@@ -129,6 +129,12 @@ class MigratePartialError(Exception):
     clearing the source tier's runtime fan-out, which is why the
     message tells the operator not to run ``mm context sync`` at the
     source scope yet (#895 P2 review #5).
+
+    It is also what a move becomes when its rollback could not confirm that
+    the source was put back (:func:`not_restored_error`, #3608/#3619): the
+    artifact may be away from its canonical path, so the failure that started
+    the rollback — a collision, a Gate A block — must not reach a surface as
+    the retryable answer it would otherwise be.
 
     The error carries both paths so the caller (CLI / web / MCP)
     can surface a remediation hint pointing at the entry the user
@@ -1538,7 +1544,7 @@ def _refuse_junction(path: Path) -> None:
 
 
 def _drop_partial_fill(staging: StagingClaim, src: Path, *, src_claim: StagingClaim | None) -> None:
-    """Remove a half-filled staging entry, unless it is the last copy (#2313).
+    """Remove a half-filled staging entry, unless the entry it copied is not ours (#2313).
 
     The fill failed, so *staging* holds an incomplete tree this call created
     and normally owns. Dropping it is right whenever the bytes it was copying
@@ -1548,10 +1554,13 @@ def _drop_partial_fill(staging: StagingClaim, src: Path, *, src_claim: StagingCl
     For an EXDEV move the source is the holding entry this transfer parked,
     and "still there" is settled by IDENTITY, not by presence: a replacement
     occupies that pathname exactly as convincingly as our own entry did, and
-    dropping the partial copy on that evidence would complete a loss the
-    failure only started. So the partial tree is preserved and named at ERROR
-    whenever the holding claim is gone or no longer ours — a recovery copy
-    nobody can name is a copy nobody recovers.
+    dropping the partial copy on that evidence could complete a loss the
+    failure only started. So the partial tree is kept and named at ERROR
+    whenever ONE check of the holding claim does not show it ours. The log
+    says what that check saw, and nothing more (#3619): an unreadable holding
+    entry may still hold the intact original, and an absent one may have been
+    renamed elsewhere, so the partial copy is a place to inspect, not "the
+    only thing left" — and it may be incomplete or empty.
 
     Two questions in order, and both must answer "yes" before anything is
     removed: is dropping this entry safe for the BYTES (above), and is the
@@ -1562,18 +1571,41 @@ def _drop_partial_fill(staging: StagingClaim, src: Path, *, src_claim: StagingCl
     Best-effort removal, as before: this runs while an exception is in flight
     and must not replace it with its own.
     """
-    if src_claim is not None and not src_claim.still_ours():
-        logger.error(
-            "transfer staging: the copy of %s failed and that entry is gone "
-            "or is no longer the one this transfer parked; "
-            "preserving the partial copy at %s — it is incomplete, but it is "
-            "the only thing left holding any of those bytes, so it is kept "
-            "for manual recovery rather than removed.",
-            src,
-            staging.path,
-        )
-        return
+    if src_claim is not None:
+        held = src_claim.check()
+        if held is not ClaimState.OURS:
+            logger.error(
+                "transfer staging: the copy of %s failed, and %s; not removing the "
+                "partial copy at %s — if it is there, it may be incomplete or empty; "
+                "inspect it.",
+                src,
+                _observed_clause(src_claim.path, held),
+                staging.path,
+            )
+            return
     _discard_claimed_staging(staging)
+
+
+def _observed_clause(path: Path, state: ClaimState) -> str:
+    """What one :meth:`StagingClaim.check` of *path* showed, as a clause (#3619).
+
+    The one wording of the four states for recovery text, so a log line and
+    the error raised beside it cannot describe the same observation two ways.
+    Each says only what an ``lstat`` can show: UNVERIFIABLE covers an identity
+    that could not be read now AND one that was never captured, so it names
+    neither cause; REPLACED says what answers to the name, not how it got
+    there.
+    """
+    if state is ClaimState.OURS:
+        return f"{path} is the entry this transfer created"
+    if state is ClaimState.UNVERIFIABLE:
+        return f"{path} could not be verified as the entry this transfer created — inspect it"
+    if state is ClaimState.REPLACED:
+        return (
+            f"{path} now names an entry this transfer did not create — leave it; what "
+            f"this transfer put there may be in {path.parent} under another name"
+        )
+    return f"{path} is no longer there"
 
 
 def _stage_copy_into(
@@ -1582,6 +1614,7 @@ def _stage_copy_into(
     name_hint: str,
     *,
     src_claim: StagingClaim | None = None,
+    made: list[StagingClaim] | None = None,
 ) -> StagingClaim:
     """Build a staging entry under *dst_parent* from a byte copy of *src*.
 
@@ -1634,8 +1667,12 @@ def _stage_copy_into(
     ours — mere presence is not enough, since a replacement occupies the
     pathname just as convincingly as our own entry did, and dropping the
     partial copy on that evidence completes a loss the failure only started.
-    When it is not ours, the partial tree is preserved and named instead:
-    incomplete, but the last thing on disk carrying any of those bytes.
+    When it is not ours, the partial tree is preserved and named instead.
+
+    *made*, when given, receives the staging claim as soon as it exists, so a
+    caller unwinding a failed fill can observe the entry afterwards whatever
+    the cleanup did to it — kept on purpose, or left behind by a best-effort
+    discard that failed (#3619).
     """
     if src_claim is not None:
         src_claim.assert_still_ours("copy the parked source into staging")
@@ -1654,6 +1691,8 @@ def _stage_copy_into(
             name_hint,
             lambda path: os.symlink(target, path, target_is_directory=target_is_dir),
         )
+        if made is not None:
+            made.append(claimed)
         with contextlib.suppress(OSError, NotImplementedError):
             shutil.copystat(src, claimed.path, follow_symlinks=False)
         return claimed
@@ -1662,6 +1701,8 @@ def _stage_copy_into(
         claimed = _claim_transfer_staging(
             dst_parent, name_hint, lambda path: path.mkdir(exist_ok=False)
         )
+        if made is not None:
+            made.append(claimed)
         try:
             # ``dirs_exist_ok`` because the claim already created the root —
             # the directory copytree would otherwise refuse is the empty one we
@@ -1673,6 +1714,8 @@ def _stage_copy_into(
         return claimed
 
     claimed = _claim_transfer_staging(dst_parent, name_hint, _create_exclusive_file)
+    if made is not None:
+        made.append(claimed)
     try:
         # Writes through our own placeholder. ``copy2`` onto an existing
         # DIRECTORY would instead copy INTO it, which is exactly the hazard the
@@ -1709,31 +1752,10 @@ class StagedMove(NamedTuple):
     holding: StagingClaim | None
 
 
-class RestoreOutcome(Enum):
-    """What :func:`_restore_source` was able to do (#2313 + #2314).
-
-    ``REFUSED`` and the two identity answers all leave the bytes where they
-    are, but they are different events with different remediations: a refused
-    rename means the rename could not be done (or there was nothing to rename),
-    while a lost identity means the entry itself cannot be shown to be the
-    object we parked. Collapsing them into one boolean is what made the caller
-    report a Gate A block for a state where the artifact had gone missing.
-
-    The identity answer is two, not one (#3608). ``IDENTITY_REPLACED``: a
-    different object answers to the name, so the artifact is somewhere we can
-    no longer name and the operator has to go looking. ``IDENTITY_UNVERIFIABLE``:
-    the entry's identity could not be read, or was never captured — nothing
-    was seen replacing it, and the entry is the place to look.
-    """
-
-    RESTORED = "restored"
-    REFUSED = "refused"
-    IDENTITY_REPLACED = "identity_replaced"
-    IDENTITY_UNVERIFIABLE = "identity_unverifiable"
-
-
-def _restore_source(entry: StagingClaim, src: Path, *, allow_cross_parent: bool) -> RestoreOutcome:
-    """Rename *entry* back onto *src*, and say what happened.
+def _restore_source(
+    entry: StagingClaim, src: Path, *, allow_cross_parent: bool
+) -> ClaimState | None:
+    """Rename *entry* back onto *src*; ``None`` when it was, else what *entry* is now.
 
     The one rename-back, shared by :func:`_stage_move`'s own unwind and by
     ``transfer.transfer_artifact``'s rollback ladder, because both are asking
@@ -1749,8 +1771,8 @@ def _restore_source(entry: StagingClaim, src: Path, *, allow_cross_parent: bool)
     bytes. The caller knows whether it is holding a second copy, so the caller
     counts (:func:`~memtomem.context.transfer._log_rollback_survivors`).
 
-    **Nothing here removes anything, on any path.** A refusal returns False
-    having touched nothing; the caller decides what to preserve, and every
+    **Nothing here removes anything, on any path.** A refusal returns having
+    touched nothing; the caller decides what to preserve, and every
     caller preserves it. That is the same rule the staging claim follows
     (:func:`_claim_transfer_staging`): a leaked directory is cheap, a deleted
     canonical is not. It is a promise about what THIS function does, not about
@@ -1787,14 +1809,20 @@ def _restore_source(entry: StagingClaim, src: Path, *, allow_cross_parent: bool)
     someone replaced our entry there, that is their object being published
     under our name while the artifact we parked stays lost under theirs
     (#2314). A lost identity leaves everything where it is, like a refused
-    rename, but reports :attr:`RestoreOutcome.IDENTITY_REPLACED` or
-    :attr:`RestoreOutcome.IDENTITY_UNVERIFIABLE` so the caller can say the
-    artifact is unaccounted for instead of blaming whatever failure sent it
-    here — and say which of the two it is (#3608).
+    rename.
 
     **Only an entry shown to be ours is renamed** (#3608). One
     :meth:`StagingClaim.check` decides; an absent entry is reported without a
     rename, so nothing that appears in its place afterwards is moved.
+
+    **What it returns is an observation, and the last one** (#3619). ``None``
+    means the rename happened. Otherwise the :class:`ClaimState` of *entry*:
+    the check that refused the rename, or — when the rename itself failed —
+    the check made AFTER that failure, which is the one the log line is
+    worded from. The predecessor answered "refused" there whatever that probe
+    saw, so an entry that became unreadable or was replaced inside the failed
+    rename reached the log and not the caller. The caller words its report from
+    this value rather than probing again, so the two cannot disagree.
     """
     state = entry.check()
     if state is ClaimState.REPLACED:
@@ -1806,7 +1834,7 @@ def _restore_source(entry: StagingClaim, src: Path, *, allow_cross_parent: bool)
             entry.path,
             src,
         )
-        return RestoreOutcome.IDENTITY_REPLACED
+        return state
     if state is ClaimState.UNVERIFIABLE:
         # Not seen replaced: its identity could not be read, or was never
         # captured (#3608). The entry may well hold the bytes, so it is named as
@@ -1814,13 +1842,13 @@ def _restore_source(entry: StagingClaim, src: Path, *, allow_cross_parent: bool)
         # only on an entry it has shown to be ours.
         logger.error(
             "transfer rollback: %s could not be verified as the entry this "
-            "transfer created (its file identity could not be read); neither "
-            "renaming it back to %s nor removing it. It may still hold the "
-            "pre-move bytes — inspect it; manual reconciliation required.",
+            "transfer created; neither renaming it back to %s nor removing it. "
+            "It may still hold the pre-move bytes — inspect it; manual "
+            "reconciliation required.",
             entry.path,
             src,
         )
-        return RestoreOutcome.IDENTITY_UNVERIFIABLE
+        return state
     if state is ClaimState.ABSENT:
         # Nothing to rename. Asked before the rename rather than read off its
         # ``ENOENT``: an entry that appears between this probe and a rename
@@ -1828,21 +1856,20 @@ def _restore_source(entry: StagingClaim, src: Path, *, allow_cross_parent: bool)
         # reported as restored (#3608). Rename-back runs only on OURS.
         logger.error(
             "transfer rollback: %s, which held the pre-move bytes, is gone — "
-            "nothing left to put back at %s.",
+            "it cannot be put back at %s.",
             entry.path,
             src,
         )
-        return RestoreOutcome.REFUSED
+        return state
     try:
         rename_no_replace(entry.path, src, allow_cross_parent=allow_cross_parent)
     except OSError as exc:
-        _log_refused_restore(exc, entry, src)
-        return RestoreOutcome.REFUSED
-    return RestoreOutcome.RESTORED
+        return _log_refused_restore(exc, entry, src)
+    return None
 
 
-def _log_refused_restore(exc: OSError, entry: StagingClaim, src: Path) -> None:
-    """Say why a rename-back of *entry* onto *src* failed, and where the bytes are.
+def _log_refused_restore(exc: OSError, entry: StagingClaim, src: Path) -> ClaimState:
+    """Say why a rename-back of *entry* onto *src* failed; return what *entry* is now.
 
     Both halves come from a probe made AFTER the failure (#2327): *entry* is
     asked with :meth:`StagingClaim.check`, because presence alone only proves a
@@ -1850,7 +1877,13 @@ def _log_refused_restore(exc: OSError, entry: StagingClaim, src: Path) -> None:
     an unreadable path absent (#3608). Move-back advice — the instruction to
     write *src* — is given only when *src* was seen absent and *entry* seen
     ours; any other combination asks for reconciliation of both paths, since
-    *src* may hold somebody else's entry.
+    *src* may hold somebody else's entry. An occupied *src* is called
+    occupied, not "an entry we did not create": a presence probe shows that a
+    name is taken, not who took it — a writer can have put the very entry we
+    parked back there by hand (#3619).
+
+    Returns the check of *entry* it logged from, so the caller reports the
+    same observation instead of making another one (#3619).
     """
     held = entry.check()
     at_src, src_error = _probe(src)
@@ -1865,24 +1898,23 @@ def _log_refused_restore(exc: OSError, entry: StagingClaim, src: Path) -> None:
     elif held is ClaimState.UNVERIFIABLE:
         where = (
             f"{entry.path}, which held the pre-move bytes, could not be verified "
-            "(its file identity could not be read) — it may still hold them, "
+            "as the entry this transfer created — it may still hold them, "
             "inspect it"
         )
     else:
         where = f"{entry.path}, which held the pre-move bytes, is gone too"
     if at_src is EntryProbe.PRESENT and held is ClaimState.OURS:
         logger.error(
-            "transfer rollback: rename-back refused (%s) — an entry we did not "
-            "create occupies src %s; preserving the pre-move bytes at %s — manual "
-            "reconciliation required.",
+            "transfer rollback: rename-back refused (%s) — src %s is occupied; "
+            "preserving the pre-move bytes at %s — manual reconciliation required.",
             exc,
             src,
             entry.path,
         )
     elif at_src is EntryProbe.PRESENT:
         logger.error(
-            "transfer rollback: rename-back refused (%s) — an entry we did not "
-            "create occupies src %s, and %s — manual reconciliation required.",
+            "transfer rollback: rename-back refused (%s) — src %s is occupied, "
+            "and %s — manual reconciliation required.",
             exc,
             src,
             where,
@@ -1906,7 +1938,7 @@ def _log_refused_restore(exc: OSError, entry: StagingClaim, src: Path) -> None:
         )
     elif held is ClaimState.ABSENT:
         logger.error(
-            "transfer rollback: rename-back failed (%s) and %s — nothing left to put back at %s.",
+            "transfer rollback: rename-back failed (%s) and %s — it cannot be put back at %s.",
             exc,
             where,
             src,
@@ -1917,6 +1949,7 @@ def _log_refused_restore(exc: OSError, entry: StagingClaim, src: Path) -> None:
             exc,
             where,
         )
+    return held
 
 
 def _stage_move(src: Path, dst_parent: Path, name_hint: str) -> StagedMove:
@@ -2003,13 +2036,14 @@ def _stage_move(src: Path, dst_parent: Path, name_hint: str) -> StagedMove:
             # bug, not a cross-device move.
             lambda path: rename_no_replace(src, path),
         )
+        made: list[StagingClaim] = []
         try:
             return StagedMove(
                 # The copy reads the holding entry, which IS the artifact
                 # here — the canonical path is already empty — so a failed
                 # fill may not assume the source will still be there to
                 # rebuild from (#2313).
-                _stage_copy_into(holding.path, dst_parent, name_hint, src_claim=holding),
+                _stage_copy_into(holding.path, dst_parent, name_hint, src_claim=holding, made=made),
                 holding,
             )
         except BaseException as exc:
@@ -2018,86 +2052,96 @@ def _stage_move(src: Path, dst_parent: Path, name_hint: str) -> StagedMove:
             # that failed. ``_restore_source`` preserves the holding entry and
             # logs when it cannot put it back, so the bytes are never dropped
             # to make a failure tidy.
-            outcome = _restore_source(holding, src, allow_cross_parent=False)
-            if outcome is RestoreOutcome.IDENTITY_UNVERIFIABLE:
-                # The entry at the holding path cannot be shown to be the
-                # source we parked: the artifact is unaccounted for. Replacing
-                # the in-flight failure with that fact is the honest report —
-                # whatever made the stage fail matters less than an artifact
-                # nobody can name (#2314). Nothing was observed replacing it:
-                # its identity could not be read, or was never captured
-                # (#3545, #3608). Name it as the place to look, without
-                # claiming what is in it.
-                raise MigratePartialError(
-                    f"transfer left {src.name} unaccounted for: the move parked "
-                    f"the source, and the entry at the holding path could not "
-                    f"be verified as this transfer's (its file identity was "
-                    f"not available), so nothing was put back. Do NOT retry. "
-                    f"Inspect the entry at the holding path; if it holds the "
-                    f"artifact, reconcile anything now at the canonical path "
-                    f"and restore it there by hand. Holding path: "
-                    f"{holding.path}. Canonical path: {src}.",
-                    src_path=src,
-                    dst_path=dst_parent,
-                )
-            if outcome is RestoreOutcome.IDENTITY_REPLACED:
-                raise MigratePartialError(
-                    f"transfer left {src.name} unaccounted for: the move parked "
-                    f"the source and that entry was replaced out of band, so it "
-                    f"could not be put back. Do NOT retry — look for the "
-                    f"artifact in {src.parent} under a name it was renamed to, "
-                    f"and restore it to {src} by hand. The entry now at "
-                    f"{holding.path} belongs to whoever put it there.",
-                    src_path=src,
-                    dst_path=dst_parent,
-                )
-            if outcome is not RestoreOutcome.RESTORED and isinstance(exc, StagingIdentityLostError):
-                # The refusal says "this step was refused… then retry", which
-                # invites a retry that is safe only while the source is home.
-                # It is not home (#3608).
-                raise identity_refusal_not_restored(src.name, src, dst_parent, (holding,)) from exc
-            raise
+            held = _restore_source(holding, src, allow_cross_parent=False)
+            if held is None:
+                raise
+            # Not put back, so the in-flight failure is no longer the report:
+            # whatever it was (a fill error, an identity refusal) answers as a
+            # retryable one, and a retry would act on whatever now answers to
+            # the canonical path (#2314, #3608, #3619). The report names the
+            # holding entry by the observation ``_restore_source`` returned,
+            # and every staging entry the fill made by one check of it — kept
+            # on purpose or left by a discard that failed.
+            observations = [RollbackObservation(ROLE_MOVED_INTO, holding.path, held)]
+            observations += [
+                RollbackObservation(ROLE_PARTIAL_COPY, claim.path, claim.check()) for claim in made
+            ]
+            raise not_restored_error(
+                src.name,
+                src,
+                dst_parent,
+                observations,
+                identity_refusal=isinstance(exc, StagingIdentityLostError),
+            ) from exc
     return StagedMove(staging, None)
 
 
-def identity_refusal_not_restored(
-    label: str, src: Path, dst_path: Path, candidates: tuple[StagingClaim, ...]
+#: Roles :func:`not_restored_error` names an observed entry by.
+ROLE_MOVED_INTO = "the entry the source was moved into"
+ROLE_PARTIAL_COPY = "the partial staging copy (it may be incomplete or empty)"
+ROLE_STAGING_COPY = "the destination staging copy"
+
+
+class RollbackObservation(NamedTuple):
+    """One entry a failed move created, and what one check of it showed (#3619).
+
+    Carried rather than re-asked: the report a rollback raises is worded from
+    the same check its log line was, so the two cannot describe one entry two
+    ways.
+    """
+
+    role: str
+    path: Path
+    state: ClaimState
+
+
+def not_restored_error(
+    label: str,
+    src: Path,
+    dst_path: Path,
+    observations: Iterable[RollbackObservation],
+    *,
+    identity_refusal: bool,
 ) -> MigratePartialError:
-    """The partial commit an identity refusal becomes once the source is consumed (#3608).
+    """The partial move a consumed source that was not put back becomes (#3608, #3619).
 
-    :class:`StagingIdentityLostError` reads as a retryable refusal — "this step
-    was refused… then retry" — and every surface maps it to one (the web
-    route's 409). That is honest only while the source is
-    still at its canonical path. A move consumes the source by a rename before
-    it can refuse on staging, so when the rename-back did not happen as well —
-    a writer recreated the source meanwhile, or the entry cannot be read — a
-    retry would move whatever now answers to the canonical path.
+    A move consumes the source by a rename before anything else can fail, so a
+    failure the rollback does not undo leaves the artifact away from its
+    canonical path. Whatever failed — a collision, a Gate A block, an I/O
+    error, an identity refusal — reads as retryable on every surface, and a
+    retry would act on whatever now answers to the canonical path. So every
+    such state is reported as this one error, never as the original.
 
-    The text names each entry this transfer created by what a probe of it
-    shows NOW — ours (holds the bytes) or unverifiable (inspect it) — and
-    leaves out the absent and the replaced, rather than calling any of them
-    "parked" on the strength of having created it. Shared by
-    :func:`_stage_move`'s unwind and the rollback ladder in
+    It is worded ONLY from *observations*, one per entry this transfer
+    created, each from one :meth:`StagingClaim.check`
+    (:func:`_observed_clause`). Entries shown to be ours lead, since they are
+    where a recovery starts. Nothing is said about how the state arose or how
+    many copies exist, and nothing about the canonical path beyond that it was
+    not restored by this rollback: an empty set of entries looks the same when
+    the bytes are gone and when a writer put them back by hand, and an
+    occupied canonical path the same when it holds the artifact and when it
+    holds a stranger's entry.
+
+    Shared by :func:`_stage_move`'s unwind and the rollback ladder in
     ``transfer.transfer_artifact``, which reach the state the same way.
     """
-    unique = {claim.path: claim for claim in candidates}.values()
-    states = [(claim.path, claim.check()) for claim in unique]
-    ours = [str(path) for path, state in states if state is ClaimState.OURS]
-    unverified = [str(path) for path, state in states if state is ClaimState.UNVERIFIABLE]
-    found = []
-    if ours:
-        found.append(f"Holding the pre-move bytes: {', '.join(ours)}.")
-    if unverified:
-        found.append(f"Could not be verified, inspect by hand: {', '.join(unverified)}.")
-    if not found:
-        found.append("No entry this transfer created could be found holding them.")
+    seen: dict[Path, RollbackObservation] = {}
+    for observation in observations:
+        seen.setdefault(observation.path, observation)
+    ordered = sorted(seen.values(), key=lambda o: o.state is not ClaimState.OURS)
+    found = " ".join(
+        f"{o.role[0].upper()}{o.role[1:]}: {_observed_clause(o.path, o.state)}." for o in ordered
+    )
+    step = (
+        "a file-identity check then refused a step" if identity_refusal else "a later step failed"
+    )
     return MigratePartialError(
-        f"transfer of {label} did not complete and the source was not restored: the "
-        f"move consumed the source, then refused on a file-identity check, and the "
-        f"pre-move bytes could not be put back. Do NOT retry — a retry would act on "
-        f"whatever is now at the canonical path. {' '.join(found)} Reconcile anything "
-        f"now at the canonical path and restore the artifact there by hand. "
-        f"Canonical path: {src}.",
+        f"transfer of {label} did not complete, and this transfer could not confirm "
+        f"that the source was restored: the move consumed the source and {step}. Do "
+        f"NOT retry — a retry would act on whatever is now at the canonical path. "
+        f"{found} Inspect the canonical path before restoring anything there: this "
+        f"rollback did not put back whatever is there now, which may or may not be "
+        f"the artifact. Canonical path: {src}.",
         src_path=src,
         dst_path=dst_path,
     )
