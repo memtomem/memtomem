@@ -47,8 +47,8 @@ from memtomem.server.error_handler import tool_handler
 from memtomem.server.helpers import _check_embedding_mismatch
 from memtomem.server.tool_registry import register
 from memtomem.server.tools._provenance import (
-    capture_session_for_untracked_write,
     flag_untracked_write,
+    untracked_write,
 )
 from memtomem.source_provenance import (
     EXCLUDED_TARGET_DETAIL,
@@ -272,11 +272,13 @@ async def _render(
         try:
             await _write_draining(atomic_write_text, dest, text)
             stats = await app.index_engine.index_file(dest, ingress_guarded=True, lock_held=True)
-            # Mirror entries are not a session's own writes: tell an open session its
-            # provenance does not describe this change, as the bulk importers do.
-            await flag_untracked_write(app, session_id)
         finally:
             app.search_pipeline.invalidate_cache()
+            # Mirror entries are not a session's own writes: tell an open session its
+            # provenance does not describe this change, as the bulk importers do. In
+            # ``finally``: a write or index that fails is answered with a reply below,
+            # not a raise, and may have changed the file's chunks first (#3895).
+            await flag_untracked_write(app, session_id)
     except PrivacyRejection as exc:
         return failed(exc.mutation_detail(_OP_LABEL, outcome="appended", surface="mcp"))
     except Exception as exc:  # the operation is committed; report, never raise
@@ -417,9 +419,14 @@ async def mem_hermes_mirror_apply(
         memory_lock_path,
     )
 
-    # Before any await of the write, so the flag lands on the session open now.
-    session_id = await capture_session_for_untracked_write(app)
-    async with app.write_in_flight(), AsyncExitStack() as stack:
+    # The session is read before any await of the write, so the flag lands on the
+    # session open now, and its span tells an end of that session that a flag may
+    # still be coming (#3895).
+    async with (
+        app.write_in_flight(),
+        untracked_write(app) as session_id,
+        AsyncExitStack() as stack,
+    ):
         remaining = _remaining(deadline)
         try:
             async with asyncio.timeout(remaining):

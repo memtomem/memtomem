@@ -25,7 +25,7 @@ from pathlib import Path
 import pytest
 
 import memtomem.config as _cfg
-from helpers import StubCtx, isolate_memtomem_env
+from helpers import StubCtx, isolate_memtomem_env, session_span
 from memtomem.config import Mem2MemConfig
 from memtomem.errors import EmbeddingPolicyChangedError, StorageError
 from memtomem.indexing import engine as engine_mod
@@ -79,13 +79,10 @@ def _flag_spy(monkeypatch) -> list[object]:
     """Record which session the import flags; the capture answers ``_SESSION``."""
     calls: list[object] = []
 
-    async def capture(app):
-        return _SESSION
-
     async def spy(app, session_id):
         calls.append(session_id)
 
-    monkeypatch.setattr(importers, "capture_session_for_untracked_write", capture)
+    monkeypatch.setattr(importers, "untracked_write", session_span(_SESSION))
     monkeypatch.setattr(importers, "flag_untracked_write", spy)
     return calls
 

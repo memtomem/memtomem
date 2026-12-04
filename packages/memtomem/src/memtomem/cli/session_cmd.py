@@ -259,10 +259,13 @@ async def _start(
                 cutoff_iso, limit=_STALE_CLEANUP_BATCH
             )
             for row in stale_rows:
+                # This process cannot drain the owner's writes, so a marked row
+                # is ended flagged incomplete (#3895).
                 await comp.storage.end_session(
                     row["id"],
                     f"auto-ended after {stale_label} inactivity",
                     {"auto_ended": True, "reason": "stale"},
+                    bypasses_drain=True,
                 )
                 auto_ended.append(row["id"])
                 n_stale += 1
@@ -295,6 +298,7 @@ async def _start(
                             current,
                             f"auto-ended on cross-agent resume to {agent_id}",
                             {"auto_ended": True, "reason": "cross_agent"},
+                            bypasses_drain=True,
                         )
                         auto_ended.append(current)
                         n_cross_agent += 1
@@ -415,7 +419,9 @@ async def _end(
             from memtomem.server.tools._provenance import SUMMARY_PROVENANCE_MANUAL
 
             metadata["summary_provenance"] = SUMMARY_PROVENANCE_MANUAL
-        await comp.storage.end_session(session_id, summary, metadata)
+        # Nothing verifies that this CLI created the id its state file names,
+        # and no owner's writes are drained here (#3895).
+        await comp.storage.end_session(session_id, summary, metadata, bypasses_drain=True)
 
     _clear_current_session()
     if as_json:
@@ -802,4 +808,4 @@ async def _wrap_end(session_id: str, summary: str, exit_code: int) -> None:
             from memtomem.server.tools._provenance import SUMMARY_PROVENANCE_MANUAL
 
             metadata["summary_provenance"] = SUMMARY_PROVENANCE_MANUAL
-        await comp.storage.end_session(session_id, summary, metadata)
+        await comp.storage.end_session(session_id, summary, metadata, bypasses_drain=True)

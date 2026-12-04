@@ -75,7 +75,14 @@ class SessionMixin:
             )
             self._commit_if_standalone(db)
 
-    async def end_session(self, session_id: str, summary: str | None, metadata: dict) -> None:
+    async def end_session(
+        self,
+        session_id: str,
+        summary: str | None,
+        metadata: dict,
+        *,
+        bypasses_drain: bool = False,
+    ) -> None:
         """Close a session, **merging** ``metadata`` into the stored document.
 
         The merge is shallow: top-level keys in ``metadata`` replace their
@@ -106,6 +113,16 @@ class SessionMixin:
         enclosing transaction supplies the atomicity and this method must
         neither begin nor commit: committing here would prematurely flush
         the caller's earlier work and put it beyond rollback.
+
+        ``bypasses_drain`` is for a caller that ends a session without
+        draining the writes of the process that owns it — the CLI, ending a
+        stale or state-file session from another process. A write the owner
+        has committed may still be missing its provenance event, so a row
+        carrying the ``PROVENANCE_KIND`` marker is ended with
+        ``provenance_incomplete`` set. The marker is read from the stored row
+        inside this transaction and the flag lands in the same ``UPDATE`` as
+        ``ended_at``, so no reader sees the row ended and unflagged (#3895). An
+        unmarked row is ended exactly as without the flag.
         """
         db = self._get_db()
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -126,6 +143,8 @@ class SessionMixin:
             # summary. See ``finalize_session_summary``.
             stored.pop("summary_provenance", None)
             merged = {**stored, **metadata}
+            if bypasses_drain and stored.get("provenance") == PROVENANCE_KIND:
+                merged["provenance_incomplete"] = True
             db.execute(
                 "UPDATE sessions SET ended_at = ?, summary = ?, metadata = ? WHERE id = ?",
                 (now, summary, json.dumps(merged), session_id),

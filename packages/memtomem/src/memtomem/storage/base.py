@@ -592,7 +592,14 @@ class StorageBackend(Protocol):
     async def create_session(
         self, session_id: str, agent_id: str, namespace: str, metadata: dict | None = None
     ) -> None: ...
-    async def end_session(self, session_id: str, summary: str | None, metadata: dict) -> None: ...
+    async def end_session(
+        self,
+        session_id: str,
+        summary: str | None,
+        metadata: dict,
+        *,
+        bypasses_drain: bool = False,
+    ) -> None: ...
     async def finalize_session_summary(
         self, session_id: str, summary: str, patch: dict
     ) -> bool: ...

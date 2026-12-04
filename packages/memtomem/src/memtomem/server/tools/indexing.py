@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Sequence
 
 from memtomem.constants import writable_namespace_arg
@@ -12,6 +13,7 @@ from memtomem.server.error_handler import tool_handler
 from memtomem.server.helpers import _check_embedding_mismatch
 from memtomem.server.tools._provenance import (
     capture_session_and_namespace_split,
+    mark_provenance_incomplete,
     record_write_provenance,
 )
 
@@ -94,14 +96,23 @@ async def mem_index(
         # cost more than the rare operation is worth. The preservation
         # advisory below tells a caller when that command is the one they
         # want.
-        stats = await app.index_engine.index_path(
-            target,
-            recursive=recursive,
-            force=force,
-            namespace=caller_ns,
-            new_source_namespace=session_ns,
-            path_scope="explicit",
-        )
+        try:
+            stats = await app.index_engine.index_path(
+                target,
+                recursive=recursive,
+                force=force,
+                namespace=caller_ns,
+                new_source_namespace=session_ns,
+                path_scope="explicit",
+            )
+        except (Exception, asyncio.CancelledError):
+            # The engine commits file by file, so a run that raises — or is
+            # cancelled between files — may already have written chunks that
+            # the event below never names (#3895). Flag inside the gauge: the
+            # ticket is released after this, so a teardown waiting on it
+            # cannot read the row before the flag lands.
+            await mark_provenance_incomplete(app, provenance_session_id)
+            raise
 
         # #2141: the search result cache is keyed on the query and filters
         # alone, never on content, so an index run that rewrote a chunk — or

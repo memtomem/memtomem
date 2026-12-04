@@ -698,6 +698,7 @@ class TestSessionStartIdempotent:
             stale_id,
             "auto-ended after 24h inactivity",
             {"auto_ended": True, "reason": "stale"},
+            bypasses_drain=True,
         )
         comp.storage.find_stale_active_sessions.assert_awaited_once()
         cutoff_arg = comp.storage.find_stale_active_sessions.await_args.args[0]
