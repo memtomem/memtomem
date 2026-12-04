@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from memtomem.constants import writable_namespace_arg
-from memtomem.errors import ConfigError, EmbeddingPolicyChangedError
+from memtomem.errors import ConfigError, EmbeddingPolicyChangedError, RetryableError
 from memtomem.memory_scope import require_user_base
 from memtomem.server import mcp
 from memtomem.server.client_paths import resolve_client_path
 from memtomem.server.context import AppContext, CtxType, _get_app_initialized
-from memtomem.server.error_handler import tool_handler
+from memtomem.server.error_handler import public_error_text, tool_handler
 from memtomem.server.helpers import _check_embedding_mismatch
 from memtomem.server.tool_registry import register
 from memtomem.server.tools._provenance import (
@@ -20,6 +21,8 @@ from memtomem.server.tools._provenance import (
 )
 from memtomem.storage.base import WRITER_WAIT_S
 from memtomem.storage.sqlite_helpers import leaf_names_own_key, norm_path, own_leaf_key
+
+logger = logging.getLogger(__name__)
 
 
 def _mismatch_refusal(app: object, label: str) -> str | None:
@@ -47,6 +50,11 @@ class _NotIndexed:
     # say nothing reliable about visibility (a repeated read-error hold reports
     # no change while its rows stay hidden), so the result makes no claim.
     hidden: bool = False
+    # The engine classed the failure as one a retry can clear.
+    retryable: bool = False
+    # The engine raised instead of returning, so whether this file's rows
+    # committed before the exception is not known.
+    uncertain: bool = False
 
 
 @dataclass
@@ -97,6 +105,14 @@ async def _index_imported(
     engine raise ``EmbeddingPolicyChangedError`` for the file being written and
     refuse every later one, so the loop records it and goes on; the files
     indexed before it are still tagged and flagged below.
+
+    Any other exception from the engine (a write race it asks to retry, a
+    sidecar wait that ran out, a fault) is recorded the same way, so the files
+    after it are still indexed and this function's finalization still runs.
+    The engine raised rather than returned, so the file's rows may or may not
+    have committed: the entry is marked ``uncertain`` and counted as a change
+    for the session's provenance. Its reason is the text ``tool_handler`` would
+    have shown, so a private diagnostic stays in the log.
     """
     from memtomem.indexing.engine import PrivacyRejection
 
@@ -122,7 +138,21 @@ async def _index_imported(
             mutated = mutated or bool(exc.held)
             continue
         except EmbeddingPolicyChangedError as exc:
-            outcome.not_indexed.append(_NotIndexed(_display_name(f, output_dir), str(exc)))
+            outcome.not_indexed.append(
+                _NotIndexed(_display_name(f, output_dir), public_error_text(exc))
+            )
+            continue
+        except Exception as exc:
+            logger.warning("Indexing imported file %s failed", f, exc_info=True)
+            mutated = True
+            outcome.not_indexed.append(
+                _NotIndexed(
+                    _display_name(f, output_dir),
+                    public_error_text(exc),
+                    retryable=isinstance(exc, RetryableError | TimeoutError),
+                    uncertain=True,
+                )
+            )
             continue
         mutated = mutated or stats.mutated
         if stats.relinked_files:
@@ -139,7 +169,12 @@ async def _index_imported(
                 else "not indexed (unreadable, missing, or no longer a regular file)"
             )
             outcome.not_indexed.append(
-                _NotIndexed(_display_name(f, output_dir), reason, hidden=stats.scope_held)
+                _NotIndexed(
+                    _display_name(f, output_dir),
+                    reason,
+                    hidden=stats.scope_held,
+                    retryable=bool(stats.retryable_errors),
+                )
             )
             continue
         indexed_files.append(f)
@@ -189,6 +224,21 @@ async def _add_tags(app: AppContext, source: Path, added: set[str]) -> None:
         await app.storage.update_chunk_metadata(chunks)
 
 
+def _entry_lines(items: list[_NotIndexed], shown: set[int]) -> list[str]:
+    """The lines of the entries in *items* that are *shown* (by ``id``), then the rest's count."""
+    lines = []
+    for item in sorted(items, key=lambda item: not item.retryable):
+        if id(item) not in shown:
+            continue
+        retry = " (retryable)" if item.retryable else ""
+        note = " — previous chunks hidden from search" if item.hidden else ""
+        lines.append(f"  - {item.name}: {item.reason}{retry}{note}")
+    omitted = sum(id(item) not in shown for item in items)
+    if omitted:
+        lines.append(f"  - … and {omitted} more")
+    return lines
+
+
 def _render_import(
     label: str,
     outcome: _ImportIndexOutcome,
@@ -203,11 +253,26 @@ def _render_import(
     namespace: str,
     output_dir: Path,
 ) -> str:
-    missed = outcome.not_indexed
-    if missed:
+    missed = [item for item in outcome.not_indexed if not item.uncertain]
+    unconfirmed = [item for item in outcome.not_indexed if item.uncertain]
+    # One cap over both lists, retryable entries first, so a file the caller
+    # can act on is never the one left out.
+    by_retry = sorted(outcome.not_indexed, key=lambda item: not item.retryable)
+    shown = {id(item) for item in by_retry[:_NOT_INDEXED_SHOWN]}
+    if missed and unconfirmed:
+        header = (
+            f"{label} import incomplete: {len(missed)} of {imported} written file(s) "
+            f"were not indexed; indexing of {len(unconfirmed)} could not be confirmed."
+        )
+    elif missed:
         header = (
             f"{label} import incomplete: {len(missed)} of {imported} written file(s) "
             f"were not indexed."
+        )
+    elif unconfirmed:
+        header = (
+            f"{label} import incomplete: indexing of {len(unconfirmed)} of {imported} "
+            f"written file(s) could not be confirmed."
         )
     else:
         header = f"{label} import complete:"
@@ -218,14 +283,27 @@ def _render_import(
     ]
     if missed:
         lines.append(f"- Written but not indexed: {len(missed)}")
-        for item in missed[:_NOT_INDEXED_SHOWN]:
-            note = " — previous chunks hidden from search" if item.hidden else ""
-            lines.append(f"  - {item.name}: {item.reason}{note}")
-        if len(missed) > _NOT_INDEXED_SHOWN:
-            lines.append(f"  - … and {len(missed) - _NOT_INDEXED_SHOWN} more")
+        lines += _entry_lines(missed, shown)
         lines.append(
             "  Chunks from an earlier import of these files were not replaced; "
             "depending on the reason they may still be searchable."
+        )
+    if unconfirmed:
+        lines.append(f"- Written, indexing not confirmed: {len(unconfirmed)}")
+        lines += _entry_lines(unconfirmed, shown)
+        lines.append(
+            "  The index may or may not hold the new chunks of these files; "
+            "re-indexing a file settles it."
+        )
+    retryable = sum(item.retryable for item in outcome.not_indexed)
+    if retryable:
+        # Not "import again": that rewrites the file from the source and would
+        # erase the change that made the engine ask for a retry.
+        lines.append(
+            f"- Retryable: {retryable} — re-index each file marked (retryable) with "
+            f'mem_index(path="{output_dir}/<file>", namespace="{namespace}"). Importing '
+            f"again would rewrite it from the {source_noun}, and mem_index does not "
+            "re-apply this import's tags."
         )
     if outcome.summary_failed:
         lines.append(f"- Indexed, AI summary not refreshed: {outcome.summary_failed}")

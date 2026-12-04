@@ -27,7 +27,7 @@ import pytest
 import memtomem.config as _cfg
 from helpers import StubCtx, isolate_memtomem_env, session_span
 from memtomem.config import Mem2MemConfig
-from memtomem.errors import EmbeddingPolicyChangedError, StorageError
+from memtomem.errors import EmbeddingPolicyChangedError, RetryableError, StorageError
 from memtomem.indexing import engine as engine_mod
 from memtomem.indexing.engine import PrivacyRejection
 from memtomem.models import IndexingStats
@@ -718,3 +718,284 @@ async def test_current_files_marks_only_the_returns_whose_rows_describe_the_file
         m.setattr(Path, "read_text", unreadable)
         held = await engine.index_file(target)
     assert held.current_files == 0 and held.errors == ()
+
+
+# ---------------------------------------------------------------------------
+# Any other per-file exception (#3185)
+# ---------------------------------------------------------------------------
+
+
+def _raise_on(comp, monkeypatch, failures: dict[int, BaseException], *, after_write=False):
+    """Make the n-th ``index_file`` call (1-based) raise; return the names in call order.
+
+    With ``after_write`` the real index runs first, so the file's rows are
+    written when the exception arrives.
+    """
+    original_index = comp.index_engine.index_file
+    order: list[str] = []
+
+    async def index_file(path, *args, **kwargs):
+        order.append(path.name)
+        exc = failures.get(len(order))
+        if exc is not None and not after_write:
+            raise exc
+        stats = await original_index(path, *args, **kwargs)
+        if exc is not None:
+            raise exc
+        return stats
+
+    monkeypatch.setattr(comp.index_engine, "index_file", index_file)
+    return order
+
+
+def _invalidation_spy(comp, monkeypatch) -> list[None]:
+    calls: list[None] = []
+    original = comp.search_pipeline.invalidate_cache
+
+    def invalidate_cache():
+        calls.append(None)
+        return original()
+
+    monkeypatch.setattr(comp.search_pipeline, "invalidate_cache", invalidate_cache)
+    return calls
+
+
+def _retry_line(result: str, count: int, namespace: str, source_noun: str) -> str:
+    output = next(line for line in _lines(result) if line.startswith("- Output: "))
+    output_dir = output.removeprefix("- Output: ")
+    return (
+        f"- Retryable: {count} — re-index each file marked (retryable) with "
+        f'mem_index(path="{output_dir}/<file>", namespace="{namespace}"). Importing again '
+        f"would rewrite it from the {source_noun}, and mem_index does not re-apply this "
+        "import's tags."
+    )
+
+
+_RACE = "Source changed while indexing; retry latest generation"
+_NOUN = {"notion": "export", "obsidian": "vault"}
+
+
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_retryable_failure_mid_import_finalizes_and_indexes_the_rest(
+    bm25_only_components, tmp_path, monkeypatch, kind
+):
+    comp, _ = bm25_only_components
+    ctx = StubCtx(AppContext.from_components(comp))
+    tool, label = _tool(kind)
+    order = _raise_on(comp, monkeypatch, {2: RetryableError(_RACE)})
+    invalidations = _invalidation_spy(comp, monkeypatch)
+    flags = _flag_spy(monkeypatch)
+    src = _source(tmp_path, kind, {"Alpha": "alpha", "Beta": "beta", "Gamma": "gamma"})
+
+    result = await tool(str(src), namespace="imports", tags=["t"], ctx=ctx)
+
+    assert len(order) == 3
+    first, failed, last = order
+    lines = _lines(result)
+    assert lines[0] == (
+        f"{label} import incomplete: indexing of 1 of 3 written file(s) could not be confirmed."
+    )
+    assert f"  - {failed}: {_RACE} (retryable)" in lines
+    assert _retry_line(result, 1, "imports", _NOUN[kind]) in lines
+    for name in (first, last):
+        rows = _rows(comp, name)
+        assert rows and all({"t", kind, "imported"} <= set(json.loads(t)) for _, t in rows), name
+    assert _rows(comp, failed) == []
+    assert invalidations
+    assert flags == [_SESSION]
+
+
+@pytest.mark.parametrize("signal", ["timeout", "returned"])
+async def test_the_engine_retry_signals_mark_an_entry_retryable(
+    bm25_only_components, tmp_path, monkeypatch, signal
+):
+    comp, _ = bm25_only_components
+    ctx = StubCtx(AppContext.from_components(comp))
+    tool, _label = _tool("notion")
+    if signal == "timeout":
+        _raise_on(comp, monkeypatch, {1: TimeoutError("sidecar lock not acquired")})
+    else:
+
+        async def index_file(path, *args, **kwargs):
+            return IndexingStats(
+                0,
+                0,
+                0,
+                0,
+                0,
+                0.0,
+                errors=(f"{path.name}: store busy",),
+                retryable_errors=(f"{path.name}: store busy",),
+            )
+
+        monkeypatch.setattr(comp.index_engine, "index_file", index_file)
+    _flag_spy(monkeypatch)
+
+    result = await tool(str(_source(tmp_path, "notion", {"Alpha": "a"})), ctx=ctx)
+
+    reason = "sidecar lock not acquired" if signal == "timeout" else "store busy"
+    assert f"  - Alpha.md: {reason} (retryable)" in _lines(result)
+    assert _retry_line(result, 1, "notion", "export") in _lines(result)
+
+
+@pytest.mark.parametrize("error", [StorageError, EmbeddingPolicyChangedError])
+async def test_a_failure_shows_the_public_message_only(
+    bm25_only_components, tmp_path, monkeypatch, error
+):
+    comp, _ = bm25_only_components
+    ctx = StubCtx(AppContext.from_components(comp))
+    tool, _label = _tool("notion")
+    private = "connect to sqlite:///home/user/private.db failed"
+    _raise_on(comp, monkeypatch, {1: error(private, public_message="store unavailable")})
+    _flag_spy(monkeypatch)
+
+    result = await tool(str(_source(tmp_path, "notion", {"Alpha": "a"})), ctx=ctx)
+
+    lines = _lines(result)
+    assert "  - Alpha.md: store unavailable" in lines
+    assert private not in result
+    # A policy restamp refuses before writing, so it stays a definite refusal.
+    certain = error is EmbeddingPolicyChangedError
+    assert ("- Written but not indexed: 1" in lines) is certain
+    assert ("- Written, indexing not confirmed: 1" in lines) is not certain
+
+
+@pytest.mark.parametrize("kind", KINDS)
+async def test_an_unexpected_failure_alone_still_flags_the_session(
+    bm25_only_components, tmp_path, monkeypatch, kind
+):
+    comp, _ = bm25_only_components
+    ctx = StubCtx(AppContext.from_components(comp))
+    tool, label = _tool(kind)
+    _raise_on(comp, monkeypatch, {1: RuntimeError("boom")})
+    flags = _flag_spy(monkeypatch)
+
+    result = await tool(str(_source(tmp_path, kind, {"Alpha": "a"})), ctx=ctx)
+
+    lines = _lines(result)
+    assert lines[0] == (
+        f"{label} import incomplete: indexing of 1 of 1 written file(s) could not be confirmed."
+    )
+    assert "  - Alpha.md: internal error (RuntimeError: boom)" in lines
+    assert "(retryable)" not in result
+    assert not any(line.startswith("- Retryable") for line in lines)
+    assert flags == [_SESSION]
+
+
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_failure_after_the_write_is_not_reported_as_not_indexed(
+    bm25_only_components, tmp_path, monkeypatch, kind
+):
+    """The rows were written before the exception: nothing says they were not."""
+    comp, _ = bm25_only_components
+    ctx = StubCtx(AppContext.from_components(comp))
+    tool, label = _tool(kind)
+    monkeypatch.setattr(engine_mod, "_MAX_INDEX_FILE_BYTES", 2048)
+    src = _source(tmp_path, kind, {"Alpha": "alpha", "Beta": "beta " * 1000})
+    original_index = comp.index_engine.index_file
+
+    async def index_file(path, *args, **kwargs):
+        stats = await original_index(path, *args, **kwargs)
+        if path.name == "Alpha.md":
+            raise RuntimeError("late")
+        return stats
+
+    monkeypatch.setattr(comp.index_engine, "index_file", index_file)
+    _flag_spy(monkeypatch)
+
+    result = await tool(str(src), ctx=ctx)
+
+    lines = _lines(result)
+    assert lines[0] == (
+        f"{label} import incomplete: 1 of 2 written file(s) were not indexed; "
+        "indexing of 1 could not be confirmed."
+    )
+    assert "- Written but not indexed: 1" in lines
+    assert "  - Beta.md: file too large (0MB, max 0MB)" in lines
+    assert "- Written, indexing not confirmed: 1" in lines
+    assert "  - Alpha.md: internal error (RuntimeError: late)" in lines
+    assert (
+        "  The index may or may not hold the new chunks of these files; "
+        "re-indexing a file settles it."
+    ) in lines
+    assert _rows(comp, "Alpha.md")
+
+
+async def test_a_retryable_entry_past_the_display_cap_is_still_named(
+    bm25_only_components, tmp_path, monkeypatch
+):
+    comp, _ = bm25_only_components
+    ctx = StubCtx(AppContext.from_components(comp))
+    tool, _label = _tool("notion")
+    failures: dict[int, BaseException] = {i: RuntimeError(f"e{i}") for i in range(1, 6)}
+    failures[6] = RetryableError(_RACE)
+    order = _raise_on(comp, monkeypatch, failures)
+    _flag_spy(monkeypatch)
+    bodies = {f"N{i}": f"body {i}" for i in range(1, 7)}
+
+    result = await tool(str(_source(tmp_path, "notion", bodies)), ctx=ctx)
+
+    lines = _lines(result)
+    assert len(order) == 6
+    assert lines[0] == (
+        "Notion import incomplete: indexing of 6 of 6 written file(s) could not be confirmed."
+    )
+    assert f"  - {order[5]}: {_RACE} (retryable)" in lines
+    assert "  - … and 1 more" in lines
+    assert _retry_line(result, 1, "notion", "export") in lines
+
+
+def _entries(lines: list[str]) -> list[str]:
+    return [line for line in lines if line.startswith("  - ") and not line.startswith("  - …")]
+
+
+async def test_one_cap_covers_both_lists_and_keeps_the_retryable_file(
+    bm25_only_components, tmp_path, monkeypatch
+):
+    """Five definite refusals and one raised retryable failure name five files, not six."""
+    comp, _ = bm25_only_components
+    ctx = StubCtx(AppContext.from_components(comp))
+    tool, _label = _tool("notion")
+    order: list[str] = []
+
+    async def index_file(path, *args, **kwargs):
+        order.append(path.name)
+        if len(order) == 6:
+            raise RetryableError(_RACE)
+        return IndexingStats(0, 0, 0, 0, 0, 0.0, errors=(f"{path.name}: refused",))
+
+    monkeypatch.setattr(comp.index_engine, "index_file", index_file)
+    _flag_spy(monkeypatch)
+    bodies = {f"N{i}": f"body {i}" for i in range(1, 7)}
+
+    result = await tool(str(_source(tmp_path, "notion", bodies)), ctx=ctx)
+
+    lines = _lines(result)
+    assert len(order) == 6
+    definite_at = lines.index("- Written but not indexed: 5")
+    unconfirmed_at = lines.index("- Written, indexing not confirmed: 1")
+    assert _entries(lines[definite_at:unconfirmed_at]) == [
+        f"  - {name}: refused" for name in order[:4]
+    ]
+    assert "  - … and 1 more" in lines[definite_at:unconfirmed_at]
+    assert _entries(lines[unconfirmed_at:]) == [f"  - {order[5]}: {_RACE} (retryable)"]
+    assert len(_entries(lines)) == 5
+
+
+async def test_the_retryable_count_covers_the_files_the_cap_leaves_out(
+    bm25_only_components, tmp_path, monkeypatch
+):
+    comp, _ = bm25_only_components
+    ctx = StubCtx(AppContext.from_components(comp))
+    tool, _label = _tool("notion")
+    _raise_on(comp, monkeypatch, {i: RetryableError(_RACE) for i in range(1, 7)})
+    _flag_spy(monkeypatch)
+    bodies = {f"N{i}": f"body {i}" for i in range(1, 7)}
+
+    result = await tool(str(_source(tmp_path, "notion", bodies)), ctx=ctx)
+
+    lines = _lines(result)
+    assert len(_entries(lines)) == 5
+    assert all(line.endswith(" (retryable)") for line in _entries(lines))
+    assert "  - … and 1 more" in lines
+    assert _retry_line(result, 6, "notion", "export") in lines
