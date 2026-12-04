@@ -61,7 +61,7 @@ async def mem_do(
         unknown = sorted(str(k) for k in help_params if k not in ("action", "category"))
         if unknown:
             return (
-                f"Error: help takes only 'action' or 'category', not {', '.join(unknown)}. "
+                f"Error: help takes only 'action' or 'category', not {_list_names(unknown)}. "
                 f"{_LIST_ALL}"
             )
         category = help_params.get("category")
@@ -80,12 +80,20 @@ async def mem_do(
     kwargs = dict(params) if params else {}
     kwargs["ctx"] = ctx
 
-    def _bad_parameter(exc: Exception) -> str:
+    def _bad_parameter(exc: Exception | str) -> str:
         return (
             f"Error: invalid parameter for action '{resolved}' — {exc}. "
             f'Use action=\'help\' with params={{"action": "{resolved}"}} for its parameters.'
         )
 
+    # No registered parameter name is this long, so a key that is cannot bind; say
+    # so by its length rather than echo it through ``Signature.bind``'s message.
+    longest = max((len(k) for k in kwargs if isinstance(k, str)), default=0)
+    if longest > _MAX_NAME_LEN:
+        return _bad_parameter(
+            f"a parameter name is {longest} characters; "
+            f"registered names are at most {_MAX_NAME_LEN}"
+        )
     try:
         # Scoped to validation alone.  Widening it over ``info.fn`` would
         # rewrite every ``ValueError`` a tool body raises for its own reasons
@@ -245,6 +253,21 @@ _MAX_NAME_LEN = 64
 
 def _too_long(action: str) -> str:
     return f"(name is {len(action)} characters; registered names are at most {_MAX_NAME_LEN})."
+
+
+#: How many unknown parameter names an error lists before counting the rest.
+_MAX_LISTED_NAMES = 5
+
+
+def _list_names(names: list[str]) -> str:
+    """*names* for an error: at most ``_MAX_LISTED_NAMES``, each over
+    ``_MAX_NAME_LEN`` described by its length instead of echoed."""
+    shown = [
+        n if len(n) <= _MAX_NAME_LEN else f"<a name of {len(n)} characters>"
+        for n in names[:_MAX_LISTED_NAMES]
+    ]
+    rest = len(names) - len(shown)
+    return ", ".join(shown) + (f" and {rest} more" if rest else "")
 
 
 def _normalize(action: str) -> str:
