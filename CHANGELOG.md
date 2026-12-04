@@ -150,6 +150,18 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   first three lines as before. Linux, macOS and Windows have a reader; elsewhere nothing is
   signalled.
 
+- **A configured memory directory that is a symlink loop no longer stops indexing, `mm memory
+  doctor` or the file watcher on Python 3.12 (#2843).** 3.12's `Path.resolve()` raises
+  `RuntimeError` for a loop, and the code that walks the configured roots had no handler, so one
+  looping entry made `mm index`, `mm search`, `mm memory doctor` (with `--fix` or a `PATH`) and
+  watcher startup fail for every directory, healthy ones included. These now treat the loop as
+  3.13+ already did: a directory that does not exist (`"exists": false` in the doctor report,
+  `index path does not exist` for `mm index <loop>`), while the other directories index and
+  diagnose as usual. `mem_status` also lists a looping `memory_dirs` or `read_only_memory_dirs`
+  entry. Not covered: a looping `project_memory_dirs` entry still raises on 3.12 where the
+  project context is looked up or a project-shaped path is classified (measured for `mem_search`
+  and project-scope `mem_add`).
+
 - **Two more `--python 3.12` install commands say what they need when uv cannot download
   Python (#3505).** The PyPI page's Quick Start (`uv tool install --python 3.12
   'memtomem[all]'`) and the Claude Code guide's automation install (`uv tool install --python

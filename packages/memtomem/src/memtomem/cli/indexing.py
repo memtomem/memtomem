@@ -290,8 +290,9 @@ async def _index(
         print_namespace_advisory,
         run_with_progress,
     )
+    from memtomem.storage.sqlite_helpers import resolve_path
 
-    resolved = Path(path).expanduser().resolve()
+    resolved = resolve_path(Path(path).expanduser())
 
     if reassign_namespaces:
         click.secho(
@@ -489,8 +490,10 @@ def _make_indexer(comp):
     already-removed inputs return ``"skipped"`` and leave the queue without
     being mislabeled as indexed."""
 
+    from memtomem.storage.sqlite_helpers import resolve_path
+
     async def _do(path_str: str, namespace: str | None, force: bool) -> str:
-        target = Path(path_str).expanduser().resolve()
+        target = resolve_path(Path(path_str).expanduser())
         existed_as_file = target.is_file()
         if target.is_dir():
             stats = await comp.index_engine.index_path(

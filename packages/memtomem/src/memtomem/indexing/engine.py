@@ -236,7 +236,7 @@ def _exclude_match_keys(
             root = (
                 roots.resolve_dir(mem_dir)
                 if roots is not None
-                else Path(mem_dir).expanduser().resolve()
+                else resolve_path(Path(mem_dir).expanduser())
             )
             rel = resolved.relative_to(root)
         except ValueError:
@@ -855,7 +855,7 @@ class IndexEngine:
         new_source_namespace: str | None = None,
     ) -> IndexingStats:
         start = time.monotonic()
-        path = path.resolve()
+        path = resolve_path(path)
 
         if path_scope == "configured" and not self._is_within_memory_dirs(path):
             message = f"path is outside configured memory directories: {path}"
@@ -1144,7 +1144,7 @@ class IndexEngine:
         here. Mirrors the file-vs-dir branching at the top of
         ``_index_path_inner`` so the preview cannot drift from reality.
         """
-        path = path.resolve()
+        path = resolve_path(path)
         if path_scope == "configured" and not self._is_within_memory_dirs(path):
             return []
         if path.is_file():
@@ -2467,7 +2467,9 @@ class IndexEngine:
             # of a registered project_shared dir does not pick up the
             # ``memories`` literal as its namespace.
             parent = file_path.parent.resolve()
-            memory_roots = {Path(d).expanduser().resolve() for d in self._config.all_index_roots()}
+            memory_roots = {
+                resolve_path(Path(d).expanduser()) for d in self._config.all_index_roots()
+            }
             if parent not in memory_roots:
                 name = parent.name
                 if name and name not in (".", "") and self._addressable(name, "enable_auto_ns"):
@@ -2564,7 +2566,7 @@ class IndexEngine:
         """
         best: Path | None = None
         for d in self._config.all_index_roots():
-            root = Path(d).expanduser().resolve()
+            root = resolve_path(Path(d).expanduser())
             try:
                 within = path.is_relative_to(root)
             except TypeError:
@@ -3867,7 +3869,7 @@ class IndexEngine:
         force = force or reassign_namespaces
         with self._active_run():
             start = time.monotonic()
-            path = path.resolve()
+            path = resolve_path(path)
 
             if path_scope == "configured" and not self._is_within_memory_dirs(path):
                 yield {

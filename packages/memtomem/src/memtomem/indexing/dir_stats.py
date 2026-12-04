@@ -16,6 +16,7 @@ from memtomem.config import (
     provider_for_category,
 )
 from memtomem.storage.sqlite_helpers import norm_dir_prefix as _norm_dir_prefix
+from memtomem.storage.sqlite_helpers import resolve_path
 
 if TYPE_CHECKING:
     from memtomem.storage.base import StorageBackend
@@ -266,10 +267,14 @@ class IndexRoots:
         return out
 
     def resolve_dir(self, d: str | Path) -> Path:
-        """``Path(d).expanduser().resolve()``, remembered when it succeeds."""
+        """``resolve_path(Path(d).expanduser())``, remembered when it succeeds.
+
+        A root that is a symlink loop succeeds: 3.12's ``RuntimeError`` gives
+        way to the path ``realpath`` stops at, as 3.13+ return (#2843).
+        """
         known = self._resolved.get(d)
         if known is None:
-            known = Path(d).expanduser().resolve()
+            known = resolve_path(Path(d).expanduser())
             self._resolved[d] = known
         return known
 
@@ -702,7 +707,7 @@ async def memory_dir_stats(
 
     out: list[dict[str, object]] = []
     for d, prefix, file_count in zip(dir_list, prefixes, file_counts):
-        dir_path = Path(d).expanduser().resolve()
+        dir_path = resolve_path(Path(d).expanduser())
         exists = dir_path.exists()
         (
             chunk_count,

@@ -1,0 +1,300 @@
+"""A configured directory that is a symlink loop is an unavailable root, not a crash (#2843).
+
+Python 3.12's ``Path.resolve()`` raises ``RuntimeError("Symlink loop from
+'<path>'")`` for a loop; 3.13+ return a path that cannot be opened. The code
+that walks the configured roots resolved each one with no handler, so on 3.12 a
+single looping entry stopped indexing, ``mm memory doctor`` and the file
+watcher for every root, healthy ones included. Those sites now resolve through
+``resolve_path``, so 3.12 answers as 3.13 does: the loop is a directory that
+does not exist, and the other roots index and diagnose as usual.
+
+``emulate_312_loop_error`` makes every Python raise 3.12's exception for a
+non-strict resolution whose result fails ``stat`` with ``ELOOP``. It reproduces
+the exception, not 3.12's spelling of the path; on 3.12 the real ``resolve``
+raises first. Each loop is built two ways: a link to itself, and a link to
+another link that loops (whose resolution leaves the configured spelling).
+
+Not covered: a looping ``project_memory_dirs`` entry reached through the
+project-context lookup or the registration check of ``classify_scope``. Those
+judge scope, and a loop that resolves away from its ``.memtomem`` spelling
+would drop the registration there, so they are left raising.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import errno
+import json
+import os
+import sys
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+
+from helpers import StubCtx
+from memtomem.cli import cli
+from memtomem.config import Mem2MemConfig
+from memtomem.indexing import watcher as watcher_module
+from memtomem.indexing.engine import _build_exclude_spec, _path_is_excluded
+from memtomem.indexing.watcher import FileWatcher
+from memtomem.server.context import AppContext
+from memtomem.server.tools import memory_crud
+from memtomem.server.tools.status_config import mem_status
+from memtomem.source_provenance import READ_ONLY_TARGET_DETAIL
+from memtomem.storage.sqlite_helpers import resolve_path
+
+pytestmark = pytest.mark.skipif(
+    sys.platform == "win32", reason="symlink loops and ELOOP are POSIX behaviour"
+)
+
+LOOP_KINDS = ("self", "chained")
+
+
+@pytest.fixture(autouse=True)
+def emulate_312_loop_error(monkeypatch):
+    """Raise 3.12's ``RuntimeError`` where a non-strict resolution lands on a loop."""
+    real_resolve = Path.resolve
+
+    def _resolve(self, strict=False):
+        result = real_resolve(self, strict=strict)
+        if not strict:
+            try:
+                os.stat(result)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise RuntimeError(f"Symlink loop from {str(self)!r}") from None
+        return result
+
+    monkeypatch.setattr(Path, "resolve", _resolve)
+
+
+def _make_loop(path: Path, kind: str) -> None:
+    """Turn ``path`` into a loop: ``path -> path``, or ``path -> broken -> broken``."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if kind == "self":
+            path.symlink_to(path, target_is_directory=True)
+        else:
+            broken = path.parent / f"{path.name}-broken"
+            broken.symlink_to(broken, target_is_directory=True)
+            path.symlink_to(broken, target_is_directory=True)
+    except (OSError, NotImplementedError) as exc:  # pragma: no cover - no symlinks
+        pytest.skip(f"cannot create a symlink here: {exc}")
+
+
+def _repair(path: Path, kind: str) -> None:
+    """Replace the loop at ``path`` with an ordinary directory."""
+    path.unlink()
+    if kind == "chained":
+        (path.parent / f"{path.name}-broken").unlink()
+    path.mkdir()
+
+
+@pytest.mark.parametrize("kind", LOOP_KINDS)
+def test_a_looping_root_does_not_make_a_healthy_file_excluded_or_raise(tmp_path, kind):
+    notes, loop = tmp_path / "notes", tmp_path / "looproot"
+    notes.mkdir()
+    note = notes / "a.md"
+    note.write_text("# A\n\nalpha\n", encoding="utf-8")
+    _make_loop(loop, kind)
+
+    assert _path_is_excluded(note, [notes, loop], _build_exclude_spec([])) is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", LOOP_KINDS)
+@pytest.mark.parametrize("field", ["memory_dirs", "project_memory_dirs", "read_only_memory_dirs"])
+async def test_the_healthy_root_indexes_and_the_loop_is_a_missing_path(
+    bm25_only_components, tmp_path, kind, field
+):
+    comp, mem_dir = bm25_only_components
+    note = mem_dir / "a.md"
+    note.write_text("# A\n\nalpha loop note\n", encoding="utf-8")
+    loop = tmp_path / "proj" / ".memtomem" / "memories"
+    _make_loop(loop, kind)
+    indexing = comp.config.indexing
+    setattr(indexing, field, [*getattr(indexing, field), loop])
+    engine = comp.index_engine
+
+    stats = await engine.index_path(mem_dir)
+
+    assert stats.errors == ()
+    chunks = await comp.storage.list_chunks_by_source(note)
+    assert any("alpha loop note" in c.content for c in chunks)
+
+    missing = await engine.index_path(loop)
+    assert missing.total_files == 0
+    assert len(missing.errors) == 1
+    assert missing.errors[0].startswith("index path does not exist: ")
+
+    assert engine.discover_indexable_files(loop) == []
+
+    events = [event async for event in engine.index_path_stream(loop)]
+    assert events[-1]["type"] == "complete"
+    assert events[-1]["total_files"] == 0
+
+
+def _doctor_config(tmp_path: Path, kind: str, monkeypatch) -> tuple[Mem2MemConfig, Path, Path]:
+    """A healthy ``claude-memory`` dir and a looping one, both configured."""
+    from helpers import isolate_memtomem_env
+
+    isolate_memtomem_env(monkeypatch)
+    healthy = tmp_path / ".claude" / "projects" / "-healthy" / "memory"
+    healthy.mkdir(parents=True)
+    (healthy / "exists.md").write_text("# Exists\n\nbody\n", encoding="utf-8")
+    (healthy / "MEMORY.md").write_text("- [Exists](exists.md) — e\n", encoding="utf-8")
+    loop = tmp_path / ".claude" / "projects" / "-loop" / "memory"
+    _make_loop(loop, kind)
+
+    config = Mem2MemConfig()
+    config.storage.sqlite_path = tmp_path / "doctor.db"
+    config.indexing.memory_dirs = [healthy, loop]
+    import memtomem.cli.memory_doctor_cmd as mod
+
+    monkeypatch.setattr(mod, "_load_config_read_only", lambda: config)
+    return config, healthy, loop
+
+
+@pytest.mark.parametrize("kind", LOOP_KINDS)
+def test_doctor_reports_the_loop_as_missing_and_diagnoses_the_healthy_dir(
+    tmp_path, monkeypatch, kind
+):
+    _config, healthy, loop = _doctor_config(tmp_path, kind, monkeypatch)
+
+    result = CliRunner().invoke(cli, ["memory", "doctor", "--json"])
+
+    assert result.exception is None, result.output
+    assert result.exit_code == 0, result.output
+    dirs = {entry["path"]: entry for entry in json.loads(result.stdout)["dirs"]}
+    # The entry is keyed by the resolution, which for a chained loop is the
+    # link it loops on. Its index file cannot be read, which is a warning.
+    looped = dirs[str(resolve_path(loop))]
+    assert looped["exists"] is False
+    assert looped["disk_indexable"] == 0
+    assert {f["check"] for f in looped["findings"]} <= {"index_missing"}
+    assert dirs[str(healthy)]["exists"] is True
+    assert dirs[str(healthy)]["disk_indexable"] == 1
+
+
+@pytest.mark.parametrize("kind", LOOP_KINDS)
+def test_doctor_path_filter_selects_the_healthy_dir(tmp_path, monkeypatch, kind):
+    _config, healthy, loop = _doctor_config(tmp_path, kind, monkeypatch)
+
+    result = CliRunner().invoke(cli, ["memory", "doctor", "--json", str(healthy)])
+
+    assert result.exception is None, result.output
+    assert result.exit_code == 0, result.output
+    dirs = [entry["path"] for entry in json.loads(result.stdout)["dirs"]]
+    assert [path for path in dirs if path != "(database)"] == [str(healthy)]
+
+
+@pytest.mark.parametrize("kind", LOOP_KINDS)
+def test_doctor_fix_writes_nothing_for_the_loop(tmp_path, monkeypatch, kind):
+    _config, healthy, loop = _doctor_config(tmp_path, kind, monkeypatch)
+    before = sorted(p.name for p in loop.parent.iterdir())
+    index_before = (healthy / "MEMORY.md").read_bytes()
+
+    result = CliRunner().invoke(cli, ["memory", "doctor", "--fix", "--apply"])
+
+    assert result.exception is None, result.output
+    assert result.exit_code == 0, result.output
+    assert sorted(p.name for p in loop.parent.iterdir()) == before
+    assert (healthy / "MEMORY.md").read_bytes() == index_before
+
+
+async def _wait_for_index(components, path: Path, text: str) -> bool:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 4.0
+    while loop.time() < deadline:
+        chunks = await components.storage.list_chunks_by_source(path)
+        if any(text in chunk.content for chunk in chunks):
+            return True
+        await asyncio.sleep(0.02)
+    return False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", LOOP_KINDS)
+async def test_the_watcher_starts_on_the_healthy_root_and_picks_up_a_repaired_loop(
+    bm25_only_components, tmp_path, monkeypatch, kind
+):
+    comp, mem_dir = bm25_only_components
+    loop = tmp_path / "looproot"
+    _make_loop(loop, kind)
+    config = comp.config.indexing
+    config.memory_dirs = [mem_dir, loop]
+    config.watcher_backend = "polling"
+    config.watcher_poll_interval_ms = 100
+    config.startup_backfill = False
+    # Only ``reconfigure`` may bring the repaired root in.
+    monkeypatch.setattr(watcher_module, "_WATCH_ROOT_RECHECK_INTERVAL_S", 60)
+    watcher = FileWatcher(comp.index_engine, config, debounce_ms=30)
+
+    await watcher.start()
+    try:
+        assert watcher._observer is not None
+        assert [Path(e.watch.path) for e in watcher._observer.emitters] == [mem_dir.resolve()]
+        assert watcher._watch_root_ids[resolve_path(loop)] is None
+
+        _repair(loop, kind)
+        await watcher.reconfigure(config)
+        await watcher.reconfigure(config)
+
+        watched = sorted(Path(e.watch.path) for e in watcher._observer.emitters)
+        assert watched == sorted([mem_dir.resolve(), loop.resolve()])
+        live = loop / "live.md"
+        live.write_text("# Live\n\nwritten after the repair\n", encoding="utf-8")
+        assert await _wait_for_index(comp, live, "written after the repair")
+    finally:
+        await watcher.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", LOOP_KINDS)
+async def test_an_append_beside_a_looping_read_only_root_is_written(
+    bm25_only_components, tmp_path, kind
+):
+    comp, mem_dir = bm25_only_components
+    loop = tmp_path / "vault-loop"
+    _make_loop(loop, kind)
+    # A healthy read-only root inside the writable one. Loading refuses that
+    # nesting (``check_read_only_roots_disjoint``); assigned here, it reaches
+    # the append's own read-only guard, which is the enforcement.
+    vault = mem_dir / "vault"
+    vault.mkdir()
+    protected = vault / "v.md"
+    protected.write_text("owned by another tool\n", encoding="utf-8")
+    comp.config.indexing.read_only_memory_dirs = [loop, vault]
+    ctx = StubCtx(AppContext.from_components(comp))
+
+    out = await memory_crud.mem_add(content="appended beside a loop", file="x.md", ctx=ctx)
+
+    assert not out.startswith("Error"), out
+    assert "appended beside a loop" in (mem_dir / "x.md").read_text(encoding="utf-8")
+
+    refused = await memory_crud.mem_add(
+        content="must not land in the vault", file="vault/v.md", ctx=ctx
+    )
+
+    assert refused == f"Error: {READ_ONLY_TARGET_DETAIL}"
+    assert protected.read_text(encoding="utf-8") == "owned by another tool\n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", LOOP_KINDS)
+@pytest.mark.parametrize("field", ["memory_dirs", "read_only_memory_dirs"])
+async def test_status_reports_a_looping_root(bm25_only_components, tmp_path, kind, field):
+    comp, _mem_dir = bm25_only_components
+    loop = tmp_path / "looproot"
+    _make_loop(loop, kind)
+    indexing = comp.config.indexing
+    setattr(indexing, field, [*getattr(indexing, field), loop])
+    ctx = StubCtx(AppContext.from_components(comp))
+
+    out = await mem_status(ctx=ctx)
+
+    assert not out.startswith("Error"), out
+    assert f"  - {resolve_path(loop)}" in out.splitlines(), out
+    if field == "read_only_memory_dirs":
+        assert "Read-only roots: 1" in out.splitlines(), out
