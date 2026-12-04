@@ -27,10 +27,13 @@ memtomem's `harvest` workflow (Claude Code, Codex, OpenCode, Kimi Code,
 Antigravity CLI), `MEMTOMEM_EXTRA_TOOLS=mem_update_coverage`. That variable is not a
 setting: it exposes the one tool the workflow needs outside `topic` mode, and
 the server reads it at launch, before any configuration, so `config.json`
-cannot provide it. Settings come from `~/.memtomem/config.json`, written by
-`mm init`. Put a setting in the `env` block only when you deliberately want
-that client to override the saved configuration; environment variables have
-the highest precedence.
+cannot provide it. A registration `mm init` writes from a source checkout or a
+project (`uv run --directory …`) also carries `UV_PROJECT_ENVIRONMENT` when
+`mm init` ran with it set to a non-empty value; an existing entry that
+`mm init` reuses instead of re-adding is not rewritten. Settings come from
+`~/.memtomem/config.json`, written by `mm init`. Put a setting in the `env`
+block only when you deliberately want that client to override the saved
+configuration; environment variables have the highest precedence.
 
 ### Listed in the MCP Registry
 

@@ -457,7 +457,12 @@ class RuntimeProfile:
       uv could not report, why, with what to do about it; ``None`` otherwise.
       When set, ``workspace_venv_path`` is ``None`` and nothing stands in for
       the unknown environment: not ``<cwd_install_dir>/.venv`` and not the
-      wizard's interpreter."""
+      wizard's interpreter.
+    - ``uv_project_environment`` — for a source/project install, the non-empty
+      ``UV_PROJECT_ENVIRONMENT`` value the wizard's environment held, as given
+      (``workspace_venv_path`` is derived from it); ``None`` otherwise. The
+      ``uv run`` registration carries it so the MCP client's server runs in the
+      environment the extras were checked in (#3524)."""
 
     cwd_install_type: CwdInstallType
     cwd_install_dir: Path | None
@@ -466,6 +471,7 @@ class RuntimeProfile:
     mm_binary_origin: MmBinaryOrigin
     runtime_matches_workspace: bool
     workspace_env_error: str | None = None
+    uv_project_environment: str | None = None
 
 
 # ``uv workspace dir`` reads manifests only: it runs no build backend, needs no
@@ -538,15 +544,14 @@ def _uv_workspace_root(directory: Path) -> tuple[Path | None, str | None]:
     return Path(line), None
 
 
-def _uv_project_environment(root: Path) -> Path:
+def _uv_project_environment(root: Path, override: str | None) -> Path:
     """The environment uv uses for the workspace at *root*.
 
-    ``UV_PROJECT_ENVIRONMENT`` when set and non-empty (a relative value is
-    joined to *root*, an absolute one used as given, ``~`` not expanded),
+    *override* is ``UV_PROJECT_ENVIRONMENT``: when non-empty, a relative value
+    is joined to *root*, an absolute one used as given, ``~`` not expanded;
     else ``<root>/.venv`` — uv's rule in 0.11.16 and 0.12.17. With the
     ``centralized-project-envs`` preview, ``<root>/.venv`` is a symlink to
     the cached environment and resolves to the same interpreter."""
-    override = os.environ.get("UV_PROJECT_ENVIRONMENT")
     if override:
         env = Path(override)
         return env if env.is_absolute() else root / env
@@ -602,10 +607,13 @@ def _runtime_profile() -> RuntimeProfile:
     runtime_interpreter = Path(sys.executable)
     workspace_venv_path: Path | None = None
     workspace_env_error: str | None = None
+    uv_project_environment: str | None = None
     if cwd_install_dir is not None:
+        # Read once: the extras check and the registration use this one value.
+        uv_project_environment = os.environ.get("UV_PROJECT_ENVIRONMENT") or None
         root, workspace_env_error = _uv_workspace_root(cwd_install_dir)
         if root is not None:
-            env = _uv_project_environment(root)
+            env = _uv_project_environment(root, uv_project_environment)
             try:
                 workspace_venv_path = env if _path_exists(env) else None
             except OSError as exc:
@@ -634,6 +642,7 @@ def _runtime_profile() -> RuntimeProfile:
         mm_binary_origin=mm_binary_origin,
         runtime_matches_workspace=runtime_matches_workspace,
         workspace_env_error=workspace_env_error,
+        uv_project_environment=uv_project_environment,
     )
 
 
@@ -3091,11 +3100,13 @@ def _write_config_and_summary(
     # load_config_overrides(), never from the registration's env: a setting
     # written here as a plain string once crashed the server
     # (MEMTOMEM_INDEXING__MEMORY_DIRS is a list[Path] that pydantic-settings
-    # parses as a JSON array). The env carries only what the server reads
-    # before any config is loaded — MEMTOMEM_EXTRA_TOOLS, a plain
-    # comma-separated string read at import time — so the `harvest` workflow's
-    # tool is exposed here as it is under the plugins' bundled launch.
-    mcp_env = _mcp_registration_env()
+    # parses as a JSON array). The env carries only what is read before any
+    # config is loaded — MEMTOMEM_EXTRA_TOOLS, a plain comma-separated string
+    # the server reads at import time, so the `harvest` workflow's tool is
+    # exposed here as it is under the plugins' bundled launch; and, for a
+    # `uv run` registration, the UV_PROJECT_ENVIRONMENT uv reads before the
+    # server starts.
+    mcp_env = _mcp_registration_env(profile)
     wrote_registration = False
 
     # MCP integration
@@ -3411,16 +3422,28 @@ def _merge_mcp_server_entry(mcp_path: Path, server_entry: dict) -> None:
     atomic_write_text(target, json.dumps(existing, indent=2), mode=mode)
 
 
-def _mcp_registration_env() -> dict[str, str]:
+def _mcp_registration_env(profile: RuntimeProfile) -> dict[str, str]:
     """Env written into every registration `mm init` creates.
 
-    Only ``MEMTOMEM_EXTRA_TOOLS``, from the plugins' launch contract
+    ``MEMTOMEM_EXTRA_TOOLS``, from the plugins' launch contract
     (``contract.toml [core] extra_tools``) so the two cannot drift. The rest of
     that launch env stays out: ``MEMTOMEM_TOOL_MODE=core`` would override a
     mode the client's environment sets, and ``ORT_DISABLE_TELEMETRY`` is
     already defaulted by ``memtomem/__init__.py``.
+
+    A ``uv run --directory`` registration (source checkout or project) also
+    carries the ``UV_PROJECT_ENVIRONMENT`` the wizard's environment set, as
+    given: it chose the environment the extras were checked in, and a client
+    launched without it would run the server in ``<root>/.venv`` (#3524). uv
+    resolves a relative value against the workspace root, not the client's
+    cwd (uv 0.12.17, measured). The other registrations do not get it: a
+    persistent install names its interpreter, and ``uvx --isolated`` runs in
+    a tool environment, not a project's.
     """
-    return {"MEMTOMEM_EXTRA_TOOLS": LAUNCH_ENV["MEMTOMEM_EXTRA_TOOLS"]}
+    env = {"MEMTOMEM_EXTRA_TOOLS": LAUNCH_ENV["MEMTOMEM_EXTRA_TOOLS"]}
+    if profile.cwd_install_type in ("source", "project") and profile.uv_project_environment:
+        env["UV_PROJECT_ENVIRONMENT"] = profile.uv_project_environment
+    return env
 
 
 def _mcp_server_entry(server_cmd: str, server_args: list[str], mcp_env: dict[str, str]) -> dict:

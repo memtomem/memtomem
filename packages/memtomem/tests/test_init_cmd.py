@@ -2441,20 +2441,52 @@ class TestWorkspaceMemberProjectVenv:
         member = self._member_layout(root)
         env = root / "custom-env" if relative else tmp_path / "envs" / "app"
         self._venv_python(env)
-        monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", "custom-env" if relative else str(env))
+        value = "custom-env" if relative else str(env)
+        monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", value)
         monkeypatch.chdir(member)
         _neutral_interpreter(monkeypatch, tmp_path)
         self._uv_answers(monkeypatch, root, None)
 
-        assert init_cmd._runtime_profile().workspace_venv_path == env
+        profile = init_cmd._runtime_profile()
+        assert profile.workspace_venv_path == env
+        # The value as the shell had it, which the registration carries (#3524):
+        # the client's uv resolves a relative one against the root itself.
+        assert profile.uv_project_environment == value
+
+    def test_tilde_in_uv_project_environment_is_not_expanded(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from memtomem.cli import init_cmd
+
+        root = tmp_path / "mono"
+        member = self._member_layout(root)
+        env = root / "~" / "custom-env"
+        self._venv_python(env)
+        monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", "~/custom-env")
+        monkeypatch.chdir(member)
+        _neutral_interpreter(monkeypatch, tmp_path)
+        self._uv_answers(monkeypatch, root, None)
+
+        profile = init_cmd._runtime_profile()
+        assert profile.workspace_venv_path == env
+        assert profile.uv_project_environment == "~/custom-env"
 
     def test_empty_uv_project_environment_uses_the_default(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         from memtomem.cli import init_cmd
 
+        root = tmp_path / "mono"
+        member = self._member_layout(root)
         monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", "")
-        assert init_cmd._uv_project_environment(tmp_path) == tmp_path / ".venv"
+        monkeypatch.chdir(member)
+        _neutral_interpreter(monkeypatch, tmp_path)
+        self._uv_answers(monkeypatch, root, None)
+
+        self._venv_python(root / ".venv")
+        profile = init_cmd._runtime_profile()
+        assert profile.workspace_venv_path == root / ".venv"
+        assert profile.uv_project_environment is None
 
     def test_runtime_in_the_environment_matches(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -5024,6 +5056,116 @@ class TestRegistrationEnv:
         servers = json.loads((kimi_home / "mcp.json").read_text(encoding="utf-8"))["mcpServers"]
         assert servers["memtomem"]["env"] == _expected_registration_env()
         assert unstyle(capsys.readouterr().out).count(self._SUMMARY) == 1
+
+    @staticmethod
+    def _project_state(tmp_path: Path, monkeypatch, value: str | None) -> dict:
+        """Wizard state whose profile ``_runtime_profile`` builds from a project
+        cwd, with ``UV_PROJECT_ENVIRONMENT`` set to *value* (``None``: unset)."""
+        from memtomem.cli import init_cmd
+
+        project = tmp_path / "proj"
+        project.mkdir()
+        (project / "pyproject.toml").write_text(
+            "[project]\nname = 'app'\ndependencies = ['memtomem']\n", encoding="utf-8"
+        )
+        set_home(monkeypatch, tmp_path)
+        monkeypatch.chdir(project)
+        _neutral_interpreter(monkeypatch, tmp_path)
+        if value is not None:
+            monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", value)
+        state = _make_init_state(tmp_path)
+        state["_profile"] = init_cmd._runtime_profile()
+        assert state["_profile"].cwd_install_type == "project"
+        return state
+
+    @pytest.mark.parametrize("relative", [True, False])
+    @pytest.mark.parametrize("choice", [1, 2, 4])
+    def test_uv_project_environment_from_the_shell_is_carried(
+        self, tmp_path, monkeypatch, capsys, choice: int, relative: bool
+    ) -> None:
+        """#3524 — the environment the extras were checked in is the one the
+        registration's ``uv run`` uses: the shell's value, written as given."""
+        from click import unstyle
+
+        from memtomem.cli import init_cmd
+
+        value = "custom-env" if relative else str(tmp_path / "envs" / "app")
+        state = self._project_state(tmp_path, monkeypatch, value)
+        state["mcp_choice"] = choice
+        calls: list[list[str]] = []
+        monkeypatch.setattr(
+            init_cmd,
+            "_run",
+            lambda cmd, timeout=10: (
+                calls.append(list(cmd)) or subprocess.CompletedProcess(cmd, 0, "", "")
+            ),
+        )
+        kimi_home = tmp_path / "kimi-code-home"
+        kimi_home.mkdir()
+        monkeypatch.setenv("KIMI_CODE_HOME", str(kimi_home))
+        init_cmd._write_config_and_summary(state, tmp_path)
+
+        expected = {**_expected_registration_env(), "UV_PROJECT_ENVIRONMENT": value}
+        server_cmd, server_args = init_cmd._mcp_server_command(state["_profile"])
+        assert server_cmd == "uv"
+        if choice == 1:
+            env_args = [arg for k, v in expected.items() for arg in ("-e", f"{k}={v}")]
+            assert calls == [
+                ["claude", "mcp", "add", "memtomem", "-s", "user", *env_args, "--", server_cmd]
+                + server_args
+            ]
+        else:
+            path = Path(".mcp.json") if choice == 2 else kimi_home / "mcp.json"
+            servers = json.loads(path.read_text(encoding="utf-8"))["mcpServers"]
+            assert servers["memtomem"]["env"] == expected
+        summary = (
+            "MCP config holds the server command and MEMTOMEM_EXTRA_TOOLS, "
+            "UV_PROJECT_ENVIRONMENT (no settings)."
+        )
+        assert unstyle(capsys.readouterr().out).count(summary) == 1
+
+    @pytest.mark.parametrize("value", [None, ""])
+    def test_unset_or_empty_uv_project_environment_is_not_written(
+        self, tmp_path, monkeypatch, capsys, value: str | None
+    ) -> None:
+        from click import unstyle
+
+        from memtomem.cli import init_cmd
+
+        state = self._project_state(tmp_path, monkeypatch, value)
+        state["mcp_choice"] = 2
+        init_cmd._write_config_and_summary(state, tmp_path)
+
+        servers = json.loads(Path(".mcp.json").read_text(encoding="utf-8"))["mcpServers"]
+        assert servers["memtomem"]["env"] == _expected_registration_env()
+        assert unstyle(capsys.readouterr().out).count(self._SUMMARY) == 1
+
+    @pytest.mark.parametrize("kind", ["source", "project"])
+    def test_workspace_profile_carries_the_recorded_value(self, tmp_path, kind) -> None:
+        from dataclasses import replace
+
+        from memtomem.cli import init_cmd
+
+        profile = replace(_make_test_profile(tmp_path, kind=kind), uv_project_environment="e")
+        assert init_cmd._mcp_registration_env(profile) == {
+            **_expected_registration_env(),
+            "UV_PROJECT_ENVIRONMENT": "e",
+        }
+
+    @pytest.mark.parametrize("origin", ["uvx", "uv-tool", "unknown"])
+    def test_pypi_profile_never_carries_it(self, tmp_path, monkeypatch, origin) -> None:
+        """Only ``uv run --directory`` lets uv choose the environment."""
+        from dataclasses import replace
+
+        from memtomem.cli import init_cmd
+
+        monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", "custom-env")
+        monkeypatch.chdir(tmp_path)
+        assert init_cmd._runtime_profile().uv_project_environment is None
+        profile = replace(
+            _make_test_profile(mm_binary_origin=origin), uv_project_environment="custom-env"
+        )
+        assert init_cmd._mcp_registration_env(profile) == _expected_registration_env()
 
     @pytest.mark.parametrize("choice", [1, 2])
     def test_preflight_skip_writes_nothing_and_omits_the_env_line(

@@ -13,7 +13,7 @@ from uuid import UUID
 
 from memtomem.config import TargetScope
 from memtomem.constants import writable_namespace_arg
-from memtomem.errors import RetryableError, StorageError
+from memtomem.errors import IndexingError, RetryableError, StorageError
 from memtomem.indexing.scope_guard import scope_held_notice
 from memtomem.memory_scope import NS_RETARGET_ATTEMPTS, MemoryScopeError, entry_is_link
 from memtomem.memory_scope import NS_RETARGET_EXHAUSTED_ERROR as _NS_RETARGET_EXHAUSTED
@@ -187,6 +187,38 @@ def _idempotency_in_progress_error(key: str) -> str:
     return (
         f"Error: a memory write with idempotency_key '{key}' is already in progress; retry shortly."
     )
+
+
+def _timed_out_after_append(op: str, path: Path, appended: str) -> str:
+    """What a ``TimeoutError`` raised after the append means (#3621).
+
+    The lock span's ``except TimeoutError`` also sees timeouts from after the
+    append — the re-index, or anything later in the span — and those are not
+    lock contention: the entry is on disk, so "retry" would write it twice.
+    Whether indexing finished is not known here (the timeout may come from
+    before it or after it), so the text says only what is.
+    """
+    return (
+        f"{op}: {appended} appended to {path}, but the write timed out after that, "
+        "so it may not be indexed. Do not repeat this write."
+    )
+
+
+class TimedOutAfterAppendError(IndexingError):
+    """``_mem_add_core``'s timeout after a durable append (#3621).
+
+    Its own type so a caller that tracks its write (formation approval) can
+    tell it from a failure that wrote nothing; ``detail`` restates it in the
+    caller's own operation name.
+    """
+
+    def __init__(self, op: str, path: Path, appended: str) -> None:
+        self.path = path
+        self.appended = appended
+        super().__init__(_timed_out_after_append(op, path, appended))
+
+    def detail(self, op: str) -> str:
+        return _timed_out_after_append(op, self.path, self.appended)
 
 
 def _validate_idempotency_key(key: str) -> str | None:
@@ -1409,6 +1441,9 @@ async def _mem_add_core(
             # and locks *that* one.
             if app.index_engine.is_read_only_source(target):
                 return (f"Error: {READ_ONLY_TARGET_DETAIL}", None)
+            # Set once the append returns: from then on a timeout is not lock
+            # contention (see the ``except TimeoutError`` below).
+            appended_durable = False
             try:
                 async with (
                     app.get_memory_file_lock(target),
@@ -1517,6 +1552,7 @@ async def _mem_add_core(
                         if idempotency_key is not None:
                             await _release_idempotency_claim(app, ledger_tool, idempotency_key)
                         raise
+                    appended_durable = True
                     if on_appended is not None:
                         on_appended(appended.text)
                     # Re-index the whole file via the standard pipeline so the watcher
@@ -1601,7 +1637,11 @@ async def _mem_add_core(
                                 "(retry blocks until TTL)",
                                 exc_info=True,
                             )
-            except TimeoutError:
+            except TimeoutError as exc:
+                if appended_durable:
+                    # Raised, not returned: callers read ``stats is None`` as
+                    # "nothing landed", and the entry did (#3621).
+                    raise TimedOutAfterAppendError("mem_add", target, "the entry was") from exc
                 return (
                     f"Error: {target} is locked by another process (migration in flight?); retry.",
                     None,
@@ -2779,6 +2819,8 @@ async def mem_batch_add(
             # Before the sidecar acquire: ``memory_lock_path`` RESOLVES the target, so a day file that is a symlink into a protected root gets its ``.lock`` created inside that root — a write into the directory we are about to refuse to write. The in-lock gate stays authoritative for the final target.
             if app.index_engine.is_read_only_source(target):
                 return f"Error: {READ_ONLY_TARGET_DETAIL}"
+            # As in ``_mem_add_core``: set once the append wrote something.
+            appended_durable = False
             try:
                 async with (
                     app.get_memory_file_lock(target),
@@ -2860,6 +2902,8 @@ async def mem_batch_add(
                         if idempotency_key is not None:
                             await _release_idempotency_claim(app, "mem_batch_add", idempotency_key)
                         raise
+                    # A batch of only empty entries returns here having written nothing.
+                    appended_durable = bool(appended.text)
                     # The append is already durable, so a failure here leaves
                     # content on disk that this session created but has no
                     # provenance event for — the watcher or ``mm index`` will
@@ -2938,6 +2982,9 @@ async def mem_batch_add(
                                 exc_info=True,
                             )
             except TimeoutError:
+                if appended_durable:
+                    written = f"{len(entries) - skipped} of {len(entries)} entries were"
+                    return "Error: " + _timed_out_after_append("mem_batch_add", target, written)
                 return (
                     f"Error: {target} is locked by another process (migration in flight?); retry."
                 )

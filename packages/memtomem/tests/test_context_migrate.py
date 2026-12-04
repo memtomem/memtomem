@@ -2876,6 +2876,11 @@ def test_e4_rollback_rename_back_failure_preserves_staging(scope_layout, monkeyp
         )
     )
     assert result.exit_code != 0, result.output
+    # The Gate A block is the cause, not the report: the source was not put
+    # back, so the CLI shows the partial move and names staging (#3619).
+    assert "could not confirm that the source was restored" in result.output, result.output
+    assert "is the entry this transfer created" in result.output, result.output
+    assert ".migrate-leak-" in result.output, result.output
     # The Gate A path raised first; rollback hit the os.replace failure.
     assert rename_back_calls, "rollback rename-back should have been attempted"
 
@@ -2962,6 +2967,11 @@ def test_e4_rollback_src_reappears_preserves_staging(scope_layout, monkeypatch, 
         )
     )
     assert result.exit_code != 0, result.output
+    # The Gate A block is the cause, not the report: the source was not put
+    # back, so the CLI shows the partial move and names staging (#3619).
+    assert "could not confirm that the source was restored" in result.output, result.output
+    assert "is the entry this transfer created" in result.output, result.output
+    assert ".migrate-leak-" in result.output, result.output
 
     # POSITIVE: ERROR logged with the "reappeared" marker, naming the
     # canonical path that came back (``src`` is this artifact's manifest, the
@@ -4160,16 +4170,19 @@ def test_e4_exdev_promote_failure_with_an_occupied_source_keeps_every_copy(
     _fail_promote(monkeypatch, src, then=racer)
     caplog.set_level(_logging.ERROR, logger="memtomem.context.transfer")
 
-    with pytest.raises(OSError):
-        _invoke_migrate(
-            _migrate_args(
-                "agents",
-                "foo",
-                from_scope="user",
-                to_scope="project_shared",
-                confirm_project_shared=True,
-            )
+    # Not restored, so the move is reported partial rather than as the
+    # failure that sent it to the rollback (#3619).
+    result = _invoke_migrate(
+        _migrate_args(
+            "agents",
+            "foo",
+            from_scope="user",
+            to_scope="project_shared",
+            confirm_project_shared=True,
         )
+    )
+    assert result.exit_code != 0, result.output
+    assert "could not confirm that the source was restored" in result.output, result.output
 
     assert raised["once"]
     # The racer keeps what it wrote.
@@ -4199,6 +4212,8 @@ def test_e4_exdev_promote_failure_with_an_occupied_source_keeps_every_copy(
     assert "2 surviving copies: " in survivor_lines[0], survivor_lines
     assert str(leftovers[0]) in survivor_lines[0], survivor_lines
     assert str(staged[0]) in survivor_lines[0], survivor_lines
+    assert f"{staged[0]} is the entry this transfer created" in result.output, result.output
+    assert f"{leftovers[0]} is the entry this transfer created" in result.output, result.output
 
 
 def test_e4_exdev_a_failed_rename_back_names_both_surviving_copies(
@@ -4244,16 +4259,19 @@ def test_e4_exdev_a_failed_rename_back_names_both_surviving_copies(
     caplog.set_level(_logging.ERROR, logger="memtomem.context.migrate")
     caplog.set_level(_logging.ERROR, logger="memtomem.context.transfer")
 
-    with pytest.raises(OSError):
-        _invoke_migrate(
-            _migrate_args(
-                "agents",
-                "foo",
-                from_scope="user",
-                to_scope="project_shared",
-                confirm_project_shared=True,
-            )
+    # Not restored, so the move is reported partial rather than as the
+    # failure that sent it to the rollback (#3619).
+    result = _invoke_migrate(
+        _migrate_args(
+            "agents",
+            "foo",
+            from_scope="user",
+            to_scope="project_shared",
+            confirm_project_shared=True,
         )
+    )
+    assert result.exit_code != 0, result.output
+    assert "could not confirm that the source was restored" in result.output, result.output
 
     assert raised["once"]
     assert not os.path.lexists(src), "the rename-back failed, so src stays empty"
@@ -4281,6 +4299,8 @@ def test_e4_exdev_a_failed_rename_back_names_both_surviving_copies(
     assert "2 surviving copies: " in survivor_lines[0], survivor_lines
     assert str(leftovers[0]) in survivor_lines[0], survivor_lines
     assert str(staged[0]) in survivor_lines[0], survivor_lines
+    assert f"{staged[0]} is the entry this transfer created" in result.output, result.output
+    assert f"{leftovers[0]} is the entry this transfer created" in result.output, result.output
 
 
 def _exdev_then_break_the_rename_back(monkeypatch, src: Path, sabotage) -> dict[str, bool]:
@@ -4314,7 +4334,7 @@ def test_e4_exdev_rename_back_refused_mid_flight_claims_no_uniqueness(
     """The refusal arm, on the path where two copies exist.
 
     The ladder only calls the rename-back when src looked FREE, so
-    ``_restore_source``'s "an entry we did not create occupies src" arm is
+    ``_restore_source``'s "src is occupied" arm is
     reached from here only through a racer that lands inside the syscall
     window. That arm carried the same "the ONLY surviving copy" claim as its
     sibling, and this is the shape where the claim is false: the EXDEV path
@@ -4340,16 +4360,19 @@ def test_e4_exdev_rename_back_refused_mid_flight_claims_no_uniqueness(
     caplog.set_level(_logging.ERROR, logger="memtomem.context.migrate")
     caplog.set_level(_logging.ERROR, logger="memtomem.context.transfer")
 
-    with pytest.raises(OSError):
-        _invoke_migrate(
-            _migrate_args(
-                "agents",
-                "foo",
-                from_scope="user",
-                to_scope="project_shared",
-                confirm_project_shared=True,
-            )
+    # Not restored, so the move is reported partial rather than as the
+    # failure that sent it to the rollback (#3619).
+    result = _invoke_migrate(
+        _migrate_args(
+            "agents",
+            "foo",
+            from_scope="user",
+            to_scope="project_shared",
+            confirm_project_shared=True,
         )
+    )
+    assert result.exit_code != 0, result.output
+    assert "could not confirm that the source was restored" in result.output, result.output
 
     assert raised["once"]
     # The racer keeps what it wrote; both of our copies are preserved.
@@ -4371,6 +4394,8 @@ def test_e4_exdev_rename_back_refused_mid_flight_claims_no_uniqueness(
     assert "2 surviving copies: " in survivor_lines[0], survivor_lines
     assert str(leftovers[0]) in survivor_lines[0], survivor_lines
     assert str(staged[0]) in survivor_lines[0], survivor_lines
+    assert f"{staged[0]} is the entry this transfer created" in result.output, result.output
+    assert f"{leftovers[0]} is the entry this transfer created" in result.output, result.output
 
 
 def test_e4_exdev_rename_back_of_a_vanished_entry_says_it_is_gone(
@@ -4404,16 +4429,19 @@ def test_e4_exdev_rename_back_of_a_vanished_entry_says_it_is_gone(
     caplog.set_level(_logging.ERROR, logger="memtomem.context.migrate")
     caplog.set_level(_logging.ERROR, logger="memtomem.context.transfer")
 
-    with pytest.raises(OSError):
-        _invoke_migrate(
-            _migrate_args(
-                "agents",
-                "foo",
-                from_scope="user",
-                to_scope="project_shared",
-                confirm_project_shared=True,
-            )
+    # Not restored, so the move is reported partial rather than as the
+    # failure that sent it to the rollback (#3619).
+    result = _invoke_migrate(
+        _migrate_args(
+            "agents",
+            "foo",
+            from_scope="user",
+            to_scope="project_shared",
+            confirm_project_shared=True,
         )
+    )
+    assert result.exit_code != 0, result.output
+    assert "could not confirm that the source was restored" in result.output, result.output
 
     assert raised["once"]
     assert len(vanished) == 1, vanished
@@ -4431,6 +4459,8 @@ def test_e4_exdev_rename_back_of_a_vanished_entry_says_it_is_gone(
     survivor_lines = [m for m in messages if "surviving" in m]
     assert len(survivor_lines) == 1, messages
     assert "1 surviving copy: " + str(staged[0]) in survivor_lines[0], survivor_lines
+    assert f"{staged[0]} is the entry this transfer created" in result.output, result.output
+    assert f"{vanished[0]} is no longer there" in result.output, result.output
 
 
 def test_e4_exdev_rename_back_loses_both_ends_at_once(scope_layout, monkeypatch, caplog):
@@ -4470,16 +4500,19 @@ def test_e4_exdev_rename_back_loses_both_ends_at_once(scope_layout, monkeypatch,
     caplog.set_level(_logging.ERROR, logger="memtomem.context.migrate")
     caplog.set_level(_logging.ERROR, logger="memtomem.context.transfer")
 
-    with pytest.raises(OSError):
-        _invoke_migrate(
-            _migrate_args(
-                "agents",
-                "foo",
-                from_scope="user",
-                to_scope="project_shared",
-                confirm_project_shared=True,
-            )
+    # Not restored, so the move is reported partial rather than as the
+    # failure that sent it to the rollback (#3619).
+    result = _invoke_migrate(
+        _migrate_args(
+            "agents",
+            "foo",
+            from_scope="user",
+            to_scope="project_shared",
+            confirm_project_shared=True,
         )
+    )
+    assert result.exit_code != 0, result.output
+    assert "could not confirm that the source was restored" in result.output, result.output
 
     assert raised["once"]
     assert len(vanished) == 1, vanished
@@ -4501,6 +4534,8 @@ def test_e4_exdev_rename_back_loses_both_ends_at_once(scope_layout, monkeypatch,
     survivor_lines = [m for m in messages if "surviving" in m]
     assert len(survivor_lines) == 1, messages
     assert "1 surviving copy: " + str(staged[0]) in survivor_lines[0], survivor_lines
+    assert f"{staged[0]} is the entry this transfer created" in result.output, result.output
+    assert f"{vanished[0]} is no longer there" in result.output, result.output
 
 
 def test_e4_rollback_with_nothing_left_offers_no_recovery_path(scope_layout, monkeypatch, caplog):
@@ -4530,16 +4565,19 @@ def test_e4_rollback_with_nothing_left_offers_no_recovery_path(scope_layout, mon
     _fail_promote(monkeypatch, src, then=vanish)
     caplog.set_level(_logging.ERROR, logger="memtomem.context.transfer")
 
-    with pytest.raises(OSError):
-        _invoke_migrate(
-            _migrate_args(
-                "agents",
-                "foo",
-                from_scope="user",
-                to_scope="project_shared",
-                confirm_project_shared=True,
-            )
+    # Not restored, so the move is reported partial rather than as the
+    # failure that sent it to the rollback (#3619).
+    result = _invoke_migrate(
+        _migrate_args(
+            "agents",
+            "foo",
+            from_scope="user",
+            to_scope="project_shared",
+            confirm_project_shared=True,
         )
+    )
+    assert result.exit_code != 0, result.output
+    assert "could not confirm that the source was restored" in result.output, result.output
 
     # The premise of the cell: nothing is left on either side.
     assert not os.path.lexists(src)
@@ -4557,6 +4595,8 @@ def test_e4_rollback_with_nothing_left_offers_no_recovery_path(scope_layout, mon
         "transfer, and no transfer staging copy of them was found" in survivor_lines[0]
     ), survivor_lines
     assert ".migrate-foo-" not in survivor_lines[0], survivor_lines
+    assert "is no longer there" in result.output, result.output
+    assert "is the entry this transfer created" not in result.output, result.output
 
 
 @pytest.mark.parametrize("layout", ["dir", "flat"])
@@ -4708,16 +4748,19 @@ def test_e4_exdev_a_vanished_holding_entry_names_the_staged_copy(scope_layout, m
     _fail_promote(monkeypatch, src, then=vanish)
     caplog.set_level(_logging.ERROR, logger="memtomem.context.transfer")
 
-    with pytest.raises(OSError):
-        _invoke_migrate(
-            _migrate_args(
-                "agents",
-                "foo",
-                from_scope="user",
-                to_scope="project_shared",
-                confirm_project_shared=True,
-            )
+    # Not restored, so the move is reported partial rather than as the
+    # failure that sent it to the rollback (#3619).
+    result = _invoke_migrate(
+        _migrate_args(
+            "agents",
+            "foo",
+            from_scope="user",
+            to_scope="project_shared",
+            confirm_project_shared=True,
         )
+    )
+    assert result.exit_code != 0, result.output
+    assert "could not confirm that the source was restored" in result.output, result.output
 
     assert raised["once"]
     assert not list(root.glob(".migrate-foo-*.tmp"))
@@ -4730,14 +4773,20 @@ def test_e4_exdev_a_vanished_holding_entry_names_the_staged_copy(scope_layout, m
     assert len(survivor_lines) == 1, messages
     assert "1 surviving copy: " + str(staged[0]) in survivor_lines[0], survivor_lines
     # NEGATIVE: the entry that went away is not offered as somewhere to
-    # recover from. It is still named — as gone — by the "nothing to rename
-    # back" line, which is a different claim.
+    # recover from. It is still named — as gone — by the "cannot be put back"
+    # line, which is a different claim.
     assert len(vanished) == 1, vanished
     assert str(vanished[0]) not in survivor_lines[0], survivor_lines
-    # ...and the arm that DID look at it says so, naming it as gone. Restoring
-    # the old ``elif holding is None`` drops this line on the EXDEV path and
-    # the operator is never told why no rename was attempted.
-    assert any("nothing to rename back" in m and str(vanished[0]) in m for m in messages), messages
+    # ...and the check that DID look at it says so, naming it as gone. Since
+    # #3619 that is ``_restore_source``'s own check, the one whose answer the
+    # raised error is worded from; drop its absent arm and the operator is
+    # never told why no rename was attempted.
+    assert any("cannot be put back" in m and str(vanished[0]) in m for m in messages), messages
+    # On this path the destination staging copy survives, so no line may say
+    # nothing is left to put back.
+    assert not any("nothing left" in m for m in messages), messages
+    assert f"{vanished[0]} is no longer there" in result.output, result.output
+    assert "is the entry this transfer created" in result.output, result.output
 
 
 def _vanish_holding_before_our_removal(monkeypatch, root: Path, layout: str) -> None:
@@ -4891,7 +4940,7 @@ def test_a_failed_copy_keeps_the_partial_when_the_holding_entry_is_gone(
     import logging as _logging
     import shutil as shutil_mod
 
-    from memtomem.context.migrate import _stage_move
+    from memtomem.context.migrate import MigratePartialError, _stage_move
 
     dst_parent = tmp_path / "dest"
     dst_parent.mkdir()
@@ -4916,10 +4965,13 @@ def test_a_failed_copy_keeps_the_partial_when_the_holding_entry_is_gone(
 
     monkeypatch.setattr(shutil_mod, "copytree" if shape == "dir" else "copy2", fill_then_vanish)
 
-    with pytest.raises(OSError) as exc_info:
+    # Not restored, so the stage reports a partial move whose cause is the
+    # fill's own error (#3619), naming the partial copy it kept.
+    with pytest.raises(MigratePartialError) as exc_info:
         _stage_move(src, dst_parent, name_hint="reviewer")
 
-    assert exc_info.value.errno == errno.EIO
+    cause = exc_info.value.__cause__
+    assert isinstance(cause, OSError) and cause.errno == errno.EIO, cause
     # Nothing survives on the source side — that is the premise of the cell.
     assert not os.path.lexists(src)
     assert not list(src.parent.glob(".migrate-*"))
@@ -4928,10 +4980,14 @@ def test_a_failed_copy_keeps_the_partial_when_the_holding_entry_is_gone(
     assert len(survivors) == 1, survivors
     body = survivors[0] / "agent.md" if shape == "dir" else survivors[0]
     assert body.read_text(encoding="utf-8") == "source"
+    assert f"{survivors[0]} is the entry this transfer created" in str(exc_info.value)
     messages = [r.getMessage() for r in caplog.records]
-    assert any("preserving the partial copy" in m and str(survivors[0]) in m for m in messages), (
+    assert any("not removing the partial copy at " + str(survivors[0]) in m for m in messages), (
         messages
     )
+    # Kept as a place to inspect, not as the last thing holding the bytes:
+    # the holding entry's absence from its name does not show it is gone.
+    assert not any("only thing left" in m for m in messages), messages
     # ``_stage_move`` unwinds itself here, so its rename-back is the LAST word
     # — no caller survivor line follows it (#2327). It must therefore not
     # report the holding entry it could not put back as holding anything: that
@@ -4944,6 +5000,63 @@ def test_a_failed_copy_keeps_the_partial_when_the_holding_entry_is_gone(
     assert any(
         str(vanished[0]) + ", which held the pre-move bytes, is gone" in m for m in messages
     ), messages
+
+
+@pytest.mark.parametrize("discard", ["succeeds", "fails"])
+def test_a_failed_fill_whose_rename_back_fails_is_a_partial_move(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, discard: str
+) -> None:
+    """#3619: the stage's own unwind reports a partial move, naming every entry it made.
+
+    EXDEV path: the fill fails with the holding entry still ours, so the
+    partial copy is discarded best-effort — and that discard can itself fail
+    and leave the copy behind. Then the rename-back fails. The fill's error
+    would read as retryable while the source is parked, so the unwind raises a
+    partial move instead, worded from one check of the holding entry and one of
+    the partial copy, whatever the discard did to it.
+    """
+    import shutil as shutil_mod
+
+    from memtomem.context import migrate as migrate_mod
+    from memtomem.context.migrate import MigratePartialError, _stage_move
+
+    dst_parent = tmp_path / "dest"
+    dst_parent.mkdir()
+    src = _src_tree(tmp_path)
+    _exdev_always(monkeypatch)
+    exdev_rename = migrate_mod.rename_no_replace
+
+    def rename(a, b, **kwargs):
+        if Path(b) == src:
+            raise OSError(errno.EIO, "injected rename-back failure", str(a))
+        return exdev_rename(a, b, **kwargs)
+
+    def fill_fails(source, target, *args, **kwargs):
+        Path(target).mkdir(parents=True, exist_ok=True)
+        (Path(target) / "agent.md").write_text("partial", encoding="utf-8")
+        raise OSError(errno.EIO, "injected fill failure")
+
+    monkeypatch.setattr(migrate_mod, "rename_no_replace", rename)
+    monkeypatch.setattr(shutil_mod, "copytree", fill_fails)
+    if discard == "fails":
+        monkeypatch.setattr(migrate_mod, "_remove_staging_entry", lambda path: None)
+
+    with pytest.raises(MigratePartialError) as exc_info:
+        _stage_move(src, dst_parent, name_hint="reviewer")
+
+    message = str(exc_info.value)
+    assert "injected fill failure" in str(exc_info.value.__cause__)
+    parked = list(src.parent.glob(".migrate-reviewer-*"))
+    assert len(parked) == 1, parked
+    assert f"{parked[0]} is the entry this transfer created" in message
+    partial = list(dst_parent.glob(".migrate-reviewer-*"))
+    if discard == "succeeds":
+        assert partial == []
+        assert "is no longer there" in message
+    else:
+        assert len(partial) == 1, partial
+        assert f"{partial[0]} is the entry this transfer created" in message
+        assert "it may be incomplete or empty" in message
 
 
 def test_a_claim_renders_as_its_path_not_as_a_dataclass():
@@ -5079,7 +5192,7 @@ class TestTheHoldingEntryIsCarriedAsAnObject:
         survivors = list(dst_parent.glob(".migrate-reviewer-*"))
         assert len(survivors) == 1, survivors
         assert (survivors[0] / "agent.md").read_text(encoding="utf-8") == "source"
-        assert any("preserving the partial copy" in r.getMessage() for r in caplog.records)
+        assert any("not removing the partial copy" in r.getMessage() for r in caplog.records)
 
     def test_a_replaced_holding_entry_is_not_renamed_back_onto_the_source(
         self, tmp_path, monkeypatch
@@ -5498,7 +5611,12 @@ class TestClaimCheck:
 
 
 class TestRestoreSourceProbes:
-    """``_restore_source`` renames back only an entry it has shown to be ours (#3608)."""
+    """``_restore_source`` renames back only an entry it has shown to be ours (#3608).
+
+    And it returns what it last saw of that entry (#3619): ``None`` for a
+    rename that happened, else the entry's ``ClaimState`` — after a failed
+    rename, the check that the log line was worded from.
+    """
 
     @staticmethod
     def _setup(tmp_path: Path):
@@ -5534,7 +5652,7 @@ class TestRestoreSourceProbes:
     ) -> None:
         from helpers import LstatFaults
 
-        from memtomem.context.migrate import RestoreOutcome, _restore_source
+        from memtomem.context.migrate import ClaimState, _restore_source
 
         claim, src = self._setup(tmp_path)
         calls = self._spy_rename(monkeypatch)
@@ -5542,16 +5660,14 @@ class TestRestoreSourceProbes:
 
         outcome = _restore_source(claim, src, allow_cross_parent=True)
 
-        # The behaviour first, so the baseline fails on it rather than on the
-        # enum member this change adds.
         assert calls == []
-        assert outcome is RestoreOutcome.IDENTITY_UNVERIFIABLE
+        assert outcome is ClaimState.UNVERIFIABLE
         assert (claim.path / "agent.md").read_text(encoding="utf-8") == "ours\n"
 
     def test_an_absent_entry_is_not_renamed(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog
     ) -> None:
-        from memtomem.context.migrate import RestoreOutcome, _restore_source
+        from memtomem.context.migrate import ClaimState, _restore_source
 
         claim, src = self._setup(tmp_path)
         shutil.rmtree(claim.path)
@@ -5560,7 +5676,7 @@ class TestRestoreSourceProbes:
 
         outcome = _restore_source(claim, src, allow_cross_parent=True)
 
-        assert outcome is RestoreOutcome.REFUSED
+        assert outcome is ClaimState.ABSENT
         assert calls == []
         assert any("is gone" in r.getMessage() for r in caplog.records), caplog.records
 
@@ -5570,7 +5686,7 @@ class TestRestoreSourceProbes:
         from helpers import LstatFaults
 
         from memtomem.context import migrate as migrate_mod
-        from memtomem.context.migrate import RestoreOutcome, _restore_source
+        from memtomem.context.migrate import ClaimState, _restore_source
 
         claim, src = self._setup(tmp_path)
         faults = LstatFaults(monkeypatch)
@@ -5584,7 +5700,8 @@ class TestRestoreSourceProbes:
 
         outcome = _restore_source(claim, src, allow_cross_parent=True)
 
-        assert outcome is RestoreOutcome.REFUSED
+        # The post-failure check, not "refused" whatever it saw (#3619).
+        assert outcome is ClaimState.UNVERIFIABLE
         messages = [r.getMessage() for r in caplog.records]
         assert not any("is gone" in m for m in messages), messages
         assert any("could not be verified" in m and str(claim.path) in m for m in messages)
@@ -5597,7 +5714,7 @@ class TestRestoreSourceProbes:
         """Move-back advice writes the source path, which may be occupied when unread."""
         from helpers import LstatFaults
 
-        from memtomem.context.migrate import RestoreOutcome, _restore_source
+        from memtomem.context.migrate import ClaimState, _restore_source
 
         claim, src = self._setup(tmp_path)
         faults = LstatFaults(monkeypatch)
@@ -5607,10 +5724,34 @@ class TestRestoreSourceProbes:
 
         outcome = _restore_source(claim, src, allow_cross_parent=True)
 
-        assert outcome is RestoreOutcome.REFUSED
+        assert outcome is ClaimState.OURS
         messages = [r.getMessage() for r in caplog.records]
         assert not any("mv it back" in m for m in messages), messages
         assert any("reconcile" in m and str(claim.path) in m for m in messages), messages
+
+    def test_an_entry_replaced_inside_a_failed_rename_is_returned_replaced(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog
+    ) -> None:
+        """#3619: the caller hears what the post-failure check saw, not "refused"."""
+        from memtomem.context import migrate as migrate_mod
+        from memtomem.context.migrate import ClaimState, _restore_source
+
+        claim, src = self._setup(tmp_path)
+
+        def rename(a, b, **kwargs):
+            claim.path.rename(claim.path.with_name("aside"))
+            claim.path.mkdir()
+            raise OSError(errno.EIO, "injected rename-back failure", str(a))
+
+        monkeypatch.setattr(migrate_mod, "rename_no_replace", rename)
+        caplog.set_level("ERROR")
+
+        outcome = _restore_source(claim, src, allow_cross_parent=True)
+
+        assert outcome is ClaimState.REPLACED
+        messages = [r.getMessage() for r in caplog.records]
+        assert any("now names an entry this transfer did not create" in m for m in messages)
+        assert not any("preserved at" in m for m in messages), messages
 
 
 def test_stage_move_unwind_after_an_identity_refusal_is_a_partial_commit(
