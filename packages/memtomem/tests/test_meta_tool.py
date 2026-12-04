@@ -742,19 +742,60 @@ class TestParameterValuesAreBounded:
         reply = await mem_do("agent_search", params={"include_shared": value})
         assert reply == f"{self._REFUSAL}{shown}"
 
-    def test_a_long_string_is_described_without_computing_its_repr(self):
-        from memtomem.server.tools._validation import describe_value
-
-        class _NoRepr(str):
-            def __repr__(self) -> str:
-                raise AssertionError("repr was computed")
-
-        assert describe_value(_NoRepr("v" * 100)) == "_NoRepr of 100 characters"
-
     def test_a_value_of_any_other_type_is_named_by_its_type_alone(self):
         from memtomem.server.tools._validation import describe_value
 
         assert describe_value(object()) == "object"
+
+    def test_a_subclass_of_a_builtin_is_named_by_its_type_alone(self):
+        """Only exact built-in types are measured or quoted. A subclass, which
+        only a direct Python caller can pass, may format or measure itself in
+        any way, so none of its methods is called."""
+        from memtomem.server.tools._validation import describe_value
+
+        class _RaisingStr(str):
+            def __repr__(self) -> str:
+                raise AssertionError("repr was computed")
+
+        class _LongFloat(float):
+            def __repr__(self) -> str:
+                return "f" * 100_000
+
+        class _RaisingList(list):
+            def __len__(self) -> int:
+                raise AssertionError("len was computed")
+
+        class _LongInt(int):
+            def __repr__(self) -> str:
+                return "9" * 100_000
+
+        assert describe_value(_RaisingStr("false")) == "_RaisingStr"
+        assert describe_value(_RaisingStr("v" * 100)) == "_RaisingStr"
+        assert describe_value(_LongFloat(1.5)) == "_LongFloat"
+        assert describe_value(_RaisingList([1])) == "_RaisingList"
+        assert describe_value(_LongInt(1)) == "_LongInt"
+
+    def test_a_bool_is_quoted_and_a_tuple_counted(self):
+        """Neither reaches ``mem_do`` from JSON as an invalid value, but a
+        direct caller can pass either."""
+        from memtomem.server.tools._validation import describe_value
+
+        assert describe_value(True) == "bool True"
+        assert describe_value((1, 2)) == "tuple of 2 items"
+
+    def test_strict_bool_raises_its_own_error_for_a_subclass_whose_repr_raises(self):
+        from memtomem.server.tools._validation import strict_bool
+
+        class _RaisingStr(str):
+            def __repr__(self) -> str:
+                raise AssertionError("repr was computed")
+
+        with pytest.raises(ValueError) as excinfo:
+            strict_bool(_RaisingStr("false"), "merge")
+        assert str(excinfo.value) == (
+            "merge must be a literal boolean (true/false), got _RaisingStr — a stringified "
+            "boolean is refused because 'false' would read as true."
+        )
 
     @pytest.mark.parametrize(
         ("value", "shown"),

@@ -13,6 +13,9 @@ from __future__ import annotations
 #: The longest repr an error message quotes back to the caller.
 _MAX_QUOTED_VALUE = 64
 
+#: The exact types ``describe_value`` measures or quotes: what JSON decodes to.
+_DESCRIBED_TYPES = (str, int, float, bool, type(None), list, tuple, dict)
+
 
 def describe_value(value: object) -> str:
     """*value* for an error message: its type, and its repr only while that
@@ -23,8 +26,15 @@ def describe_value(value: object) -> str:
     even a one-item list renders everything nested in it, and can raise (an
     int over the int-string limit, deep nesting). A long string or int is
     measured without computing its repr.
+
+    Only a value whose type is exactly one of ``_DESCRIBED_TYPES`` is measured
+    or quoted. A subclass, which only a direct Python caller can pass, may
+    format or measure itself any way it likes, so it is named by its type
+    alone and none of its methods runs.
     """
     kind = type(value).__name__
+    if type(value) not in _DESCRIBED_TYPES:
+        return kind
     if isinstance(value, (list, tuple, dict)):
         n = len(value)
         return f"{kind} of {n} item{'' if n == 1 else 's'}"
@@ -42,9 +52,7 @@ def describe_value(value: object) -> str:
             if len(shown) <= _MAX_QUOTED_VALUE:
                 return f"{kind} {shown}"
         return f"{kind} too long to quote"
-    if value is None or isinstance(value, float):
-        return f"{kind} {value!r}"
-    return kind
+    return f"{kind} {value!r}"  # None or a float: a short repr by construction
 
 
 def strict_bool(value: object, field: str) -> bool:
