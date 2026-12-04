@@ -57,6 +57,17 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **`mem_consolidate_apply` decides the summary's tier from committed state, and links no
+  original whose tier it cannot confirm afterwards (#3229).** The group's scope and project root
+  were read from a read-pool connection, which can serve a snapshot from before a
+  `memory-migrate`: after the originals moved to `project_shared` the summary could still be
+  written to the user tier, and a group with one moved original passed the mixed-scope refusal.
+  That read now uses the writer. A re-scope can still commit while the summary is being
+  written, and the summary then stays in the tier chosen before it. When the link step finds
+  any original outside the tier judged before the write, or one not found then, it links and
+  decays none of them, and the reply says the apply is unlinked, how many originals it could
+  not confirm and which tier the summary stays in.
+
 - **On macOS, a source stored under a path spelling from before Unicode folding moves to the
   folded spelling when the store opens (#2926, #2907).** A re-index looks a file up by the
   folded (NFC) key, so rows written earlier under an NFD spelling were not found: a changed file

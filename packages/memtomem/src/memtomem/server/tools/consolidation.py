@@ -28,6 +28,18 @@ class _AlreadyConsolidated(Exception):
     """Another summary covered an original after this one was published."""
 
 
+class _TierUnconfirmed(Exception):
+    """Originals whose tier could not be confirmed after the summary was written (#3229).
+
+    Either an original left the tier judged before the write, or it was not
+    found then and so was never judged.
+    """
+
+    def __init__(self, count: int) -> None:
+        super().__init__(count)
+        self.count = count
+
+
 @dataclass(frozen=True)
 class _ApplyOutcome:
     """How one consolidation apply ended: its reply, its run row, and its cleanup."""
@@ -258,7 +270,11 @@ async def mem_consolidate_apply(
         chunk_uuids = [UUID(cid) for cid in raw_ids]
     except (ValueError, TypeError):
         return f"Error: group {group_id} contains invalid chunk_ids."
-    chunks_map = await app.storage.get_chunks_batch(chunk_uuids) if chunk_uuids else {}
+    # The writer, not a pool connection: these rows decide the summary's tier,
+    # and a pool connection can serve a snapshot from before a re-scope (#3229).
+    chunks_map = (
+        await app.storage.get_chunks_batch(chunk_uuids, read_writer=True) if chunk_uuids else {}
+    )
     for chunk in chunks_map.values():
         if await app.storage.is_source_hidden(chunk.metadata.source_file):
             return "Error: source is unavailable. Run mem_consolidate after it returns."
@@ -353,6 +369,10 @@ async def mem_consolidate_apply(
     project_root_override: "Path | None" = (
         next(iter(source_project_roots)) if source_project_roots else None
     )
+    # Each original's tier as judged here, for the link step to compare with.
+    judged_tiers = {
+        cid: (c.metadata.scope or "user", c.metadata.project_root) for cid, c in chunks_map.items()
+    }
     if derived_scope == "project_shared" and not confirm_project_shared:
         return (
             f"Error: group {group_id} sources live in scope='project_shared'. "
@@ -446,6 +466,24 @@ async def mem_consolidate_apply(
                 # this read and the writes below.
                 if await app.storage.get_consolidation_targets(list(live)):
                     raise _AlreadyConsolidated
+                # The summary's tier was decided from the originals before it
+                # was written, and a re-scope can commit in between. An
+                # original not found then was never judged. Each is compared
+                # with its own judged tier, not the summary's project root: a
+                # project group may hold originals with no root. A user-tier
+                # summary is not placed by project root, so only scope counts.
+                unconfirmed = 0
+                for cid, chunk in live.items():
+                    judged = judged_tiers.get(cid)
+                    now = (chunk.metadata.scope or "user", chunk.metadata.project_root)
+                    if (
+                        judged is None
+                        or now[0] != judged[0]
+                        or (derived_scope != "user" and now[1] != judged[1])
+                    ):
+                        unconfirmed += 1
+                if unconfirmed:
+                    raise _TierUnconfirmed(unconfirmed)
                 # Only ids that still resolve: a re-index can drop an original
                 # after mem_consolidate, and its edge would fail the foreign
                 # key. With those gone, linking is strict — a lenient loop that
@@ -503,6 +541,26 @@ async def mem_consolidate_apply(
                     "summary_id": str(summary_id),
                     "linked": 0,
                     "warning": "already_consolidated",
+                },
+                drop_preview=True,
+            )
+        except _TierUnconfirmed as exc:
+            return _ApplyOutcome(
+                f"Consolidation applied for group {group_id} (unlinked).\n"
+                f"{add_result}\n"
+                f"- Summary chunk id: {summary_id}\n"
+                f"- Original chunks: {group['chunk_count']}\n"
+                f"- Warning: {exc.count} of the originals are no longer in the tier the "
+                "summary was written for, or were not found when it was chosen; the summary "
+                f"stays in the '{derived_scope}' tier, and originals were not linked or "
+                "decayed.",
+                status="ok",
+                summary={
+                    **run_summary,
+                    "summary_id": str(summary_id),
+                    "linked": 0,
+                    "warning": "tier_changed",
+                    "unconfirmed": exc.count,
                 },
                 drop_preview=True,
             )
