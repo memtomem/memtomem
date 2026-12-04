@@ -395,12 +395,23 @@ def test_a_file_where_a_directory_was_is_refused(tmp_path: Path, monkeypatch, wa
         memory_writer.read_bound_pre_image(key)
 
 
-@needs_symlinks
+def _dir_link_or_skip(link: Path, target: Path) -> None:
+    """A directory symlink, or a skip where the runner may not make one (Windows without privilege).
+
+    Not a blanket Windows skip: a runner that can make links runs the test,
+    so the platform's own answer is what the refusal is checked against.
+    """
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"cannot create symlink: {exc}")
+
+
 @BOTH_READERS
 def test_a_link_loop_on_the_path_is_refused(tmp_path: Path, monkeypatch, walks) -> None:
     monkeypatch.setattr(memory_writer, "_WALKS", walks, raising=False)
     key = _key(tmp_path) / "d" / "note.md"
-    key.parent.symlink_to(key.parent, target_is_directory=True)
+    _dir_link_or_skip(key.parent, key.parent)
 
     with pytest.raises(memory_writer.SourcePathChangedError):
         memory_writer.read_bound_pre_image(key)
@@ -417,12 +428,25 @@ def _windows_open_answers_einval(monkeypatch) -> None:
     monkeypatch.setattr(memory_writer, "open", einval, raising=False)
 
 
-@needs_symlinks
 def test_a_windows_einval_through_a_link_is_refused(tmp_path: Path, monkeypatch) -> None:
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
     key = _key(tmp_path) / "d" / "note.md"
-    key.parent.symlink_to(elsewhere, target_is_directory=True)
+    _dir_link_or_skip(key.parent, elsewhere)
+    _windows_open_answers_einval(monkeypatch)
+
+    with pytest.raises(memory_writer.SourcePathChangedError):
+        memory_writer.read_bound_pre_image(key)
+
+
+def test_a_windows_einval_through_a_junction_is_refused(tmp_path: Path, monkeypatch) -> None:
+    """A directory junction is a reparse point ``islink`` does not report."""
+    key = _key(tmp_path) / "d" / "note.md"
+    key.parent.mkdir()
+    real_isjunction = os.path.isjunction
+    monkeypatch.setattr(
+        os.path, "isjunction", lambda p: Path(p) == key.parent or real_isjunction(p)
+    )
     _windows_open_answers_einval(monkeypatch)
 
     with pytest.raises(memory_writer.SourcePathChangedError):

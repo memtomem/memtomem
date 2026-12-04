@@ -1720,14 +1720,15 @@ def _refuse_changed_path(key: Path, exc: OSError) -> None:
     link loop) and ``ENOTDIR`` (a link, macOS; or a non-directory where a
     directory was) are a path that changed. Windows answers a link loop with
     ``EINVAL``, which it also gives for other things, so there the key or one of
-    its parents must also be a link, as :func:`_open_existing` requires: a link
-    taken away before that look leaves the error raised as it came, never read
-    past. Anything else, ``ENOENT`` among them, returns, for the caller to raise.
+    its parents must also be a link or a directory junction (a reparse point
+    ``islink`` does not report): a link taken away before that look leaves the
+    error raised as it came, never read past. Anything else, ``ENOENT`` among
+    them, returns, for the caller to raise.
     """
     if exc.errno in (errno.ELOOP, errno.ENOTDIR) or (
         exc.errno == errno.EINVAL
         and sys.platform == "win32"
-        and any(os.path.islink(p) for p in (key, *key.parents))
+        and any(os.path.islink(p) or os.path.isjunction(p) for p in (key, *key.parents))
     ):
         raise SourcePathChangedError(_CHANGED_PATH.format(key=key)) from exc
 
