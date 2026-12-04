@@ -17,6 +17,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 - **A `mem_do` help category longer than 64 characters is refused without being echoed (#3870).**
   An action name already was; an unknown category of any length came back whole in the reply.
   As for an action name, the limit counts surrounding spaces.
+- **`mem_do` no longer echoes an unknown parameter name longer than 64 characters (#3871).**
+  Dispatch describes such a name by its length, and help's list of unknown keys shows at most
+  five, each over 64 characters by its length, and ends with `and N more` when more than five
+  are unknown. One or two ordinary typos read as before.
 
 ### Fixed
 
