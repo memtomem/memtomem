@@ -115,8 +115,9 @@ class SessionMixin:
         the caller's earlier work and put it beyond rollback.
 
         ``bypasses_drain`` is for a caller that ends a session without
-        draining the writes of the process that owns it — the CLI, ending a
-        stale or state-file session from another process. A write the owner
+        draining the writes of the process that owns it — the CLI's automatic
+        ends (``--auto-end-stale``, a cross-agent ``--idempotent`` resume),
+        which close sessions another process may own. A write the owner
         has committed may still be missing its provenance event, so a row
         carrying the ``PROVENANCE_KIND`` marker is ended with
         ``provenance_incomplete`` set. The marker is read from the stored row

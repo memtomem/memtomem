@@ -421,9 +421,7 @@ async def _end(
             from memtomem.server.tools._provenance import SUMMARY_PROVENANCE_MANUAL
 
             metadata["summary_provenance"] = SUMMARY_PROVENANCE_MANUAL
-        # Nothing verifies that this CLI created the id its state file names,
-        # and no owner's writes are drained here (#3895).
-        await comp.storage.end_session(session_id, summary, metadata, bypasses_drain=True)
+        await comp.storage.end_session(session_id, summary, metadata)
 
     _clear_current_session()
     if as_json:
@@ -810,4 +808,4 @@ async def _wrap_end(session_id: str, summary: str, exit_code: int) -> None:
             from memtomem.server.tools._provenance import SUMMARY_PROVENANCE_MANUAL
 
             metadata["summary_provenance"] = SUMMARY_PROVENANCE_MANUAL
-        await comp.storage.end_session(session_id, summary, metadata, bypasses_drain=True)
+        await comp.storage.end_session(session_id, summary, metadata)

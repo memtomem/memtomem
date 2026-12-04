@@ -190,22 +190,34 @@ class TestEndThatBypassesTheDrain:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("command", ["end", "wrap"])
-    async def test_a_state_file_end_flags_a_marked_session(self, components, monkeypatch, command):
-        """Nothing checks that the CLI created the id its state file names."""
+    async def test_a_cli_session_closed_as_stale_still_takes_its_own_end(
+        self, components, monkeypatch, capsys, command
+    ):
+        """``mm session end`` and ``mm session wrap`` end the session the CLI
+        itself created. When stale cleanup closed it first — a long-running
+        wrapped command, say — their own end still lands: the summary they
+        report, and the wrapper's exit code, are what the row keeps."""
         from memtomem.cli import session_cmd
 
         storage = components.storage
-        _watch_ends(storage)
-        await _marked(storage, "named-by-state-file")
-        _patch_cli(monkeypatch, components, current="named-by-state-file")
+        await _unmarked(storage, "cli-owned")
+        assert await storage.end_session(
+            "cli-owned", "auto-ended after 24h inactivity", {}, bypasses_drain=True
+        )
+        _patch_cli(monkeypatch, components, current="cli-owned")
         monkeypatch.setattr(session_cmd, "_clear_current_session", lambda: None)
 
         if command == "end":
-            await session_cmd._end("named-by-state-file", None, False, as_json=True)
+            await session_cmd._end("cli-owned", "my own summary", False, as_json=True)
+            reported = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+            row = await storage.get_session("cli-owned")
+            assert reported["ok"] is True
+            assert row["summary"] == reported["summary"] == "my own summary"
         else:
-            await session_cmd._wrap_end("named-by-state-file", "Command: true", 0)
-
-        assert _at_end(storage, "named-by-state-file")["provenance_incomplete"] is True
+            await session_cmd._wrap_end("cli-owned", "Command: sleep. Exit code: 3", 3)
+            row = await storage.get_session("cli-owned")
+            assert row["summary"] == "Command: sleep. Exit code: 3"
+            assert row["metadata"]["exit_code"] == 3
 
 
 def _patch_cli(monkeypatch, components, *, current: str | None) -> None:

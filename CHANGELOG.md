@@ -37,14 +37,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 - **Three paths no longer end a session looking complete while one of its writes is unrecorded
   (#3895).** A session started by `mem_session_start` is marked as recording its writes, and its
   summary badge reads it as complete unless `provenance_incomplete` is set. These paths could end
-  it unflagged with a write missing: `mm session start --auto-end-stale` (and the CLI's other
-  session ends) closed it from another process without waiting for its writes; an end during an
-  operation that changes the session's chunks without recording them (an import, a dedup, decay,
-  orphan or `mem_delete`/`mem_ns_delete` delete, a merging `mem_ns_assign`, an edit, a Hermes
-  mirror render) got the operation's flag only afterwards; and a `mem_index` cancelled between
-  files recorded nothing for the files it had already indexed. Each now sets the flag no later
-  than the end itself. A flag write that failed, and an untracked operation that failed after
-  writing, now flag the session too. An automatic end from the CLI (`--auto-end-stale`, a
+  it unflagged with a write missing: `mm session start --auto-end-stale` (or a cross-agent
+  `--idempotent` resume) closed it from another process without waiting for its writes; an end
+  during an operation that changes the session's chunks without recording them (an import, a
+  dedup, decay, orphan or `mem_delete`/`mem_ns_delete` delete, a merging `mem_ns_assign`, an edit,
+  a Hermes mirror render) got the operation's flag only afterwards; and a `mem_index` cancelled
+  between files recorded nothing for the files it had already indexed. Each now sets the flag no
+  later than the end itself. A flag write that failed, and an untracked operation that failed
+  after writing, now flag the session too. An automatic end from the CLI (`--auto-end-stale`, a
   cross-agent `--idempotent` resume) now ends only a row that is still open: a session its owner
   ended after the CLI picked it keeps the owner's summary and is no longer reported as auto-ended.
 - **Two more `--python 3.12` install commands say what they need when uv cannot download
