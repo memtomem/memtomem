@@ -42,9 +42,10 @@ from __future__ import annotations
 
 import contextlib
 import logging
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextvars import ContextVar
 from pathlib import Path
+from typing import Literal, get_args
 
 from memtomem.config import TargetScope
 from memtomem.context import _skip_reasons as skip_codes
@@ -176,7 +177,13 @@ def relinked_skip(
 
 # Closed set of runtime keys this module knows about. Callers can use
 # this to iterate when they need "every runtime for this artifact".
-KNOWN_RUNTIMES: tuple[str, ...] = ("claude", "gemini", "codex", "kimi")
+FanoutRuntime = Literal["claude", "gemini", "codex", "kimi"]
+KNOWN_RUNTIMES: tuple[str, ...] = get_args(FanoutRuntime)
+
+
+def fanout_generator_names(kind: ArtifactKind, runtimes: Iterable[str]) -> list[str]:
+    """Map selected runtimes to engine targets, retaining unsupported pairs for skip reports."""
+    return [f"{runtime}_{kind}" for runtime in dict.fromkeys(runtimes)]
 
 
 # Per-artifact-kind Pull source vocabulary (ADR-0030 §12). This is the

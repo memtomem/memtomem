@@ -1896,6 +1896,9 @@ function _runConfirmDialog({
   warningText = '',
   confirmText = t('common.confirm'),
   extraOption = null,
+  // Optional checkbox group. All choices start selected. Its preview callback
+  // supplies the copy for the current selection while the dialog is open.
+  choiceGroup = null,
   // ``danger`` (default true) styles the OK button red. The shared dialog is
   // also used for non-destructive confirms (Sync / Sync-All / Import), which
   // pass ``danger: false`` so the most frequent gateway action isn't a red
@@ -1942,14 +1945,38 @@ function _runConfirmDialog({
       extraCheckbox.checked = false;
     }
 
+    const choices = qs('confirm-choices');
+    if (choiceGroup) {
+      const legend = document.createElement('legend');
+      legend.textContent = choiceGroup.label;
+      choices.append(legend);
+      for (const [value, label] of choiceGroup.options) {
+        const checkbox = document.createElement('input');
+        checkbox.type = 'checkbox';
+        checkbox.value = value;
+        checkbox.checked = true;
+        const row = document.createElement('label');
+        row.append(checkbox, label);
+        choices.append(row);
+      }
+      choices.hidden = false;
+      choices.addEventListener('change', updateChoices);
+    }
+    function updateChoices() {
+      const selected = Array.from(choices.querySelectorAll('input:checked'), el => el.value);
+      const preview = choiceGroup.preview(selected);
+      qs('confirm-message').textContent = preview.message;
+      warningEl.textContent = preview.warningText;
+      warningEl.hidden = !preview.warningText;
+      okBtn.disabled = !selected.length;
+    }
+
     show(modal);
-    const focusables = [qs('confirm-cancel-btn'), qs('confirm-ok-btn')];
-    // openModalA11y must run AFTER show() so previouslyFocused captures the
-    // trigger (not confirm-ok-btn after focus() below). The Tab trap inside
-    // showConfirm at onKey() below already handles Tab cycling — pass
-    // focusables: null so the helper only adds restore + inert.
-    const releaseA11y = openModalA11y(modal);
-    focusables[1].focus();
+    const releaseA11y = openModalA11y(modal, {
+      focusables: () => [...modal.querySelectorAll('input, button:not(:disabled)')]
+        .filter(el => !el.closest('[hidden]')),
+    });
+    okBtn.focus();
     // Register a closer so the generic ESC dispatcher (line ~6119) routes
     // through cleanup() and the release() runs — without this, ESC on a
     // confirm modal would hide() the DOM but leak inert + lose focus.
@@ -1964,6 +1991,12 @@ function _runConfirmDialog({
       // doesn't inherit the previous label / checked state.
       extraRow.hidden = true;
       extraCheckbox.checked = false;
+      if (choiceGroup) {
+        choices.removeEventListener('change', updateChoices);
+        choices.replaceChildren();
+        choices.hidden = true;
+        okBtn.disabled = false;
+      }
       // Same discipline for the warning line.
       warningEl.textContent = '';
       warningEl.hidden = true;
@@ -1982,11 +2015,6 @@ function _runConfirmDialog({
     function onBackdrop(e) { if (e.target === modal) cleanup(false); }
     function onKey(e) {
       if (e.key === 'Escape') { e.stopPropagation(); cleanup(false); }
-      if (e.key === 'Tab') {
-        e.preventDefault();
-        const idx = focusables.indexOf(document.activeElement);
-        focusables[(idx + (e.shiftKey ? -1 : 1) + focusables.length) % focusables.length].focus();
-      }
     }
     function onOk() { cleanup(true); }
     function onCancel() { cleanup(false); }
