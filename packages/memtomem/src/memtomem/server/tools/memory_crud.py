@@ -901,6 +901,15 @@ _UNRESOLVABLE_FILE_ERROR = "Error: file= could not be resolved; nothing was writ
 _UNRESOLVABLE_ROOTS_ERROR = (
     "Error: a configured memory directory could not be resolved; nothing was written."
 )
+_OTHER_TIER_SPELLING_ERROR = (
+    "Error: file= is spelled as one memory tier but lies in another (another case or "
+    "Unicode form of a registered tier, or a shared tier registered inside a local one); "
+    "nothing was written. Spell the target as its tier is registered."
+)
+_UNKNOWN_TIER_ERROR = (
+    "Error: could not tell which memory tier file= is in; nothing was written. Spell the "
+    "target as its tier is registered, and check indexing.project_memory_dirs."
+)
 
 
 def _same_spelling(spelled: PurePath, resolved: PurePath) -> bool:
@@ -1104,6 +1113,23 @@ def _judge_explicit_file(
         inferred_scope, inferred_root = classify_scope(target, pmdirs)
     except (OSError, RuntimeError, ValueError):
         return _UNRESOLVABLE_ROOTS_ERROR
+    # The tier inferred from the spelling must also be the tier whose
+    # directory owns the target (#3268): another case or Unicode form of a
+    # registered tier, or a shared tier registered inside a local one, is
+    # spelled as one tier and stored in another.
+    from memtomem.integrations.langgraph import (
+        TargetTierUnknown,
+        TierWouldNotRoundTrip,
+        UnregisteredProjectTarget,
+        resolve_target_scope,
+    )
+
+    try:
+        resolve_target_scope(target, app.config.indexing.memory_dirs, pmdirs)
+    except (TierWouldNotRoundTrip, UnregisteredProjectTarget):
+        return _OTHER_TIER_SPELLING_ERROR
+    except TargetTierUnknown:
+        return _UNKNOWN_TIER_ERROR
     return target, cast(TargetScope, inferred_scope), inferred_root
 
 

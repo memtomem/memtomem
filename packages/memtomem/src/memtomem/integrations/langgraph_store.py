@@ -360,12 +360,24 @@ class MemtomemBaseStore(BaseStore):
         # Escalate only: a caller who declares ``project_shared`` keeps it
         # even when the path does not classify (an unregistered project
         # tree), because downgrading would *weaken* their Gate A.
+        # The directory that owns ``root`` is asked as well as its spelling: a
+        # differently cased or normalised spelling of a registered shared tier,
+        # or a shared tier registered inside a local one, is spelled as another
+        # tier (#3268). ``TargetTierUnknown`` propagates when that cannot be told.
         effective_scope: TargetScope = scope
         if root is not None:
-            inferred, _ = classify_scope(
-                Path(root).expanduser().resolve(), _registered_project_dirs()
-            )
-            if inferred == "project_shared":
+            from memtomem.memory_scope import TargetTierUnknown, project_tier_owning
+
+            registry = _registered_project_dirs()
+            try:
+                resolved_root = Path(root).expanduser().resolve()
+            except (OSError, RuntimeError, ValueError):
+                raise TargetTierUnknown(
+                    "root= could not be resolved, so which memory tier it is in is unknown."
+                ) from None
+            owner = project_tier_owning(resolved_root, registry)
+            inferred, _ = classify_scope(resolved_root, registry)
+            if "project_shared" in (owner, inferred):
                 effective_scope = "project_shared"
 
         if effective_scope == "project_shared" and not confirm_project_shared:
