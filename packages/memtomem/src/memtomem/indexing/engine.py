@@ -1920,9 +1920,10 @@ class IndexEngine:
         back is seen only when the move lands between the own key's resolution
         and ``file_path``'s, both taken before the locks; before both, they
         agree on the new location, and after both, the leaf is still a regular
-        file. A key stored before Unicode folding (macOS NFD) holds no rows,
-        since the hold uses the folded key, and ``relinked_files`` is 1 all the
-        same (#2907). Every other caller keeps the default and indexes through
+        file. A key still stored in a form from before Unicode folding (macOS
+        NFD; opening the store moves those it can, #2926) holds no rows, since
+        the hold uses the folded key, and ``relinked_files`` is 1 all the same
+        (#2907). Every other caller keeps the default and indexes through
         the link (#3164).
 
         ``written_source`` is for a memory tool that has just written the file
@@ -3447,10 +3448,11 @@ class IndexEngine:
         if change is not None and (diff_result.to_upsert or held_scope_lost):
             # Held under the key this pass writes and ``_index_file_locked``
             # releases. Rows stored only under a legacy NFD spelling are
-            # judged above but not held: no clean pass would ever release that
-            # key. They keep their stored project scope, readable only there,
-            # but stay searchable with the content they were indexed from; the
-            # NFC/NFD key split behind that predates this check (#2926).
+            # judged above but not held: no index pass releases that key. They
+            # keep their stored project scope, readable only there, but stay
+            # searchable with the content they were indexed from. Opening the
+            # store moves a source stored only under such a key to the folded
+            # key, so this is left to one it could not move (#2926).
             key = source_key
             held = await self._hold_waiting(file_path, SCOPE_LOST_HOLD, key=key)
             logger.warning(
@@ -4408,8 +4410,10 @@ class IndexEngine:
         Returns whether rows were held. A source with no chunks holds nothing,
         and neither do rows stored under a key from before Unicode folding
         (macOS NFD): the hold uses the folded key, as every stored-key hold
-        does, because one placed under the unfolded key would never lift
-        (#2907). Those rows stay searchable.
+        does, because no index pass releases one placed under the unfolded key
+        (#2907). Those rows stay searchable. Opening the store moves such a
+        source to the folded key when nothing else answers to that key and the
+        move changes no row's visibility (#2926).
         The hold moves the store's visibility epoch, which is what makes the
         search pipeline drop its warmed answers; no caller has to. A hold that
         fails is logged and reported as ``False``: the write is refused either
