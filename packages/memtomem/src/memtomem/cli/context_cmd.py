@@ -6,6 +6,7 @@ import difflib
 import json
 import os
 import stat
+import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -2417,7 +2418,6 @@ async def _memory_migrate_run(
     before.
     """
     import shutil
-    import time
     from contextlib import AsyncExitStack
 
     from memtomem import privacy
@@ -2685,13 +2685,13 @@ async def _memory_migrate_run(
         # re-acquire the same lock.
         #
         # #1587: acquire the sidecars via the ASYNC bounded primitive, not the
-        # synchronous blocking ``_file_lock``. This function is awaited by the
-        # MCP ``mem_context_memory_migrate`` tool, so a blocking ``LOCK_EX`` on
-        # the event loop would freeze the whole server if a watcher held one of
-        # these sidecars while suspended on an embed await (the sidecar is now
-        # held across CRUD spans too). ONE shared deadline bounds the WHOLE
-        # batch — per-lock timeouts would sum to N×budget (#1145) — so each lock
-        # gets only the remaining budget.
+        # synchronous blocking ``_file_lock``: this is a coroutine, and its wait
+        # for a sidecar holder (a watcher or a CRUD span) is bounded and does not
+        # block its event loop. ONE shared deadline bounds the waiting for the
+        # whole batch's sidecars — per-lock timeouts would sum to N×budget
+        # (#1145) — so each lock gets only the remaining budget. Once that is
+        # spent each further lock is still asked, with nothing left to wait: a
+        # free one is taken and a held one refuses the batch (#3890).
         all_lock_paths: set[Path] = set()
         for entry in plan:
             all_lock_paths.add(memory_lock_path(entry["source"]))
@@ -2701,9 +2701,9 @@ async def _memory_migrate_run(
             for lp in sorted(all_lock_paths, key=str):
                 remaining = deadline - time.monotonic()
                 try:
-                    if remaining <= 0:
-                        raise TimeoutError
-                    await stack.enter_async_context(async_file_lock(lp, timeout=remaining))
+                    await stack.enter_async_context(
+                        async_file_lock(lp, timeout=max(remaining, 0.0))
+                    )
                 except TimeoutError:
                     raise click.ClickException(
                         f"could not acquire memory-migrate locks within "
