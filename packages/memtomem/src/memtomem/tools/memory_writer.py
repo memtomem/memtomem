@@ -22,8 +22,10 @@ from uuid import uuid4
 
 from memtomem.source_provenance import (
     SOURCE_NOT_REGULAR_DETAIL,
+    RewriteTooLargeError,
     StaleSourceProvenanceError,
     UnsupportedSourceError,
+    rewrite_too_large_detail,
     source_span_hash,
     source_too_large_detail,
 )
@@ -934,7 +936,22 @@ def _rewrite_in_place(
     Text mode, unlike the byte-level restore: these helpers have always read
     with universal newlines and written with the platform's, and this is a
     refusal fix, not a newline change.
+
+    **Both ends are held to the size the indexer reads** (#3843). The re-index
+    after a rewrite skips a file past ``_MAX_INDEX_FILE_BYTES`` and reports
+    that only in its stats, so a rewrite that crossed it would be reported done
+    while the old chunks stayed. The source is read from this descriptor in
+    bytes, at most one byte past the limit, and refused past it before *edit*
+    runs: the pre-image read fit, but the file can have grown since (an append
+    keeps the inode). The result's on-disk size is checked before anything is
+    truncated. Both raise :class:`RewriteTooLargeError` with nothing written,
+    which the callers do not roll back over.
     """
+    # Imported here: the engine imports this module.
+    from memtomem.indexing.engine import _MAX_INDEX_FILE_BYTES
+    from memtomem.indexing.redaction_exemption import indexer_text
+
+    limit = _MAX_INDEX_FILE_BYTES
     handle = _open_existing(file_path, "r+", refusal=_EDIT)
 
     with handle:
@@ -945,15 +962,32 @@ def _rewrite_in_place(
             raise SourceReplacedError(
                 f"{file_path} is no longer the file that was read; nothing was written"
             )
+        if info.st_size > limit:
+            raise RewriteTooLargeError(source_too_large_detail(limit))
+        data = handle.buffer.read(limit + 1)
+        if len(data) > limit:
+            raise RewriteTooLargeError(source_too_large_detail(limit))
         try:
-            text = handle.read()
+            # The text a text-mode ``read()`` gives: UTF-8, universal newlines.
+            text = indexer_text(data)
         except UnicodeDecodeError as exc:
             raise StaleSourceProvenanceError("Source is no longer readable UTF-8") from exc
         result = edit(text)
+        if _written_size(result, crlf=os.name == "nt") > limit:
+            raise RewriteTooLargeError(rewrite_too_large_detail(limit))
         handle.seek(0)
         handle.truncate()
         handle.write(result)
     return Rewrite(base=text, result=result)
+
+
+def _written_size(text: str, *, crlf: bool) -> int:
+    """The bytes *text* takes once a UTF-8 text-mode write puts it on disk.
+
+    The write translates each ``\\n`` to ``os.linesep``, which adds a byte per
+    line on Windows (``crlf``) and none elsewhere.
+    """
+    return len(text.encode("utf-8")) + (text.count("\n") if crlf else 0)
 
 
 @dataclass(frozen=True, slots=True)

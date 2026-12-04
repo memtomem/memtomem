@@ -63,6 +63,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   after writing, now flag the session too. An automatic end from the CLI (`--auto-end-stale`, a
   cross-agent `--idempotent` resume) now ends only a row that is still open: a session its owner
   ended after the CLI picked it keeps the owner's summary and is no longer reported as auto-ended.
+- **A chunk edit or delete that would take its source past the index size limit is refused
+  (#3843).** The re-index after a rewrite skips a file over 10 MB, so an edit that pushed the
+  file over it was written and reported done (`Re-indexed: 0 chunks`) while the old chunks
+  stayed searchable. The rewrite now reads the source at most one byte past the limit and
+  checks the result's size before writing; either refusal (`source_too_large`) writes nothing.
+  The file may have grown since the pre-image was read, so a refusal does not restore that
+  pre-image over another writer's bytes; the web edit and delete answer 409. An append to a file
+  already past the limit is unchanged.
 - **A Notion or Obsidian import keeps going when indexing one file raises (#3185).** Only a
   redaction refusal or a policy restamp used to be caught: any other exception — a write race
   the engine asks to retry, a sidecar wait that ran out — ended the call early with only that
