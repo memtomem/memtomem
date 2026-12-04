@@ -389,6 +389,11 @@ def test_setup_project_initializes_the_tier_only_through_mm_mem_init() -> None:
             "When the report's `refusal` is not `null`, stop and report the refusal's `reason` "
             "and `message` as printed; otherwise stop if `project_root` or `tier_dir` is "
             "missing.",
+            # A stop names where the dry run ran: in a monorepo, the enclosing Git root is a
+            # different project from a nested one the dry run refused.
+            "When you stop, give the user the command in step 4 and the directory the dry run "
+            "ran in; a run from another directory acts on that directory's project, so it starts "
+            "again with a dry run there.",
             "`<root>` is the report's `project_root` and `<tier>` its `tier_dir`.",
             # The disclosure does not shrink when the report says `ready`: the second dry run
             # does not compare the fields that decide what a run writes.

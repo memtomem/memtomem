@@ -40,8 +40,9 @@ the command cannot run, the user runs it.
    progress, are not the report. Stop if the command exits non-zero or that count is not
    exactly one. When the report's `refusal` is not `null`, stop and report the refusal's
    `reason` and `message` as printed; otherwise stop if `project_root` or `tier_dir` is
-   missing. When you stop, give the user the command in step 4 to run in their terminal from
-   the repository folder.
+   missing. When you stop, give the user the command in step 4 and the directory the dry run
+   ran in; a run from another directory acts on that directory's project, so it starts again
+   with a dry run there.
    `<root>` is the report's `project_root` and `<tier>` its `tier_dir`.
 2. Tell the user what the command may change, whatever the report says: it creates `<tier>`,
    appends memtomem's block to `<root>/.gitignore` when the block is missing, adds `<tier>` to
