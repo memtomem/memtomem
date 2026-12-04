@@ -34,6 +34,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **A chunk edit or delete that would take its source past the index size limit is refused
+  (#3843).** The re-index after a rewrite skips a file over 10 MB, so an edit that pushed the
+  file over it was written and reported done (`Re-indexed: 0 chunks`) while the old chunks
+  stayed searchable. The rewrite now reads the source at most one byte past the limit and
+  checks the result's size before writing; either refusal (`source_too_large`) writes nothing.
+  The file may have grown since the pre-image was read, so a refusal does not restore that
+  pre-image over another writer's bytes; the web edit and delete answer 409. An append to a file
+  already past the limit is unchanged.
 - **Two more `--python 3.12` install commands say what they need when uv cannot download
   Python (#3505).** The PyPI page's Quick Start (`uv tool install --python 3.12
   'memtomem[all]'`) and the Claude Code guide's automation install (`uv tool install --python
