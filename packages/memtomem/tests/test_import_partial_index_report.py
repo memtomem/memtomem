@@ -156,7 +156,7 @@ async def test_an_unreadable_target_with_no_error_is_still_reported_not_indexed(
     first = await tool(str(_source(tmp_path, kind, {"Alpha": "a one", "Beta": "b one"})), ctx=ctx)
     assert first.startswith(f"{label} import complete:"), first
 
-    original_read = Path.read_text
+    original_read = engine_mod._read_source_bytes
     original_index = comp.index_engine.index_file
     original_list = comp.storage.list_chunks_by_source
     unreadable: list[str] = []
@@ -166,10 +166,10 @@ async def test_an_unreadable_target_with_no_error_is_still_reported_not_indexed(
         listed.append(source_file.name)
         return await original_list(source_file, *args, **kwargs)
 
-    def read_text(self, *args, **kwargs):
-        if self.name in unreadable:
-            raise PermissionError(13, "Permission denied", str(self))
-        return original_read(self, *args, **kwargs)
+    def read(source):
+        if source.name in unreadable:
+            raise PermissionError(13, "Permission denied", str(source))
+        return original_read(source)
 
     async def index_file(path, *args, **kwargs):
         # Only the engine's read fails: the importer's own write already happened.
@@ -180,7 +180,7 @@ async def test_an_unreadable_target_with_no_error_is_still_reported_not_indexed(
         finally:
             unreadable.clear()
 
-    monkeypatch.setattr(Path, "read_text", read_text)
+    monkeypatch.setattr(engine_mod, "_read_source_bytes", read)
     monkeypatch.setattr(comp.index_engine, "index_file", index_file)
     monkeypatch.setattr(comp.storage, "list_chunks_by_source", list_chunks_by_source)
     flags = _flag_spy(monkeypatch)
@@ -707,15 +707,15 @@ async def test_current_files_marks_only_the_returns_whose_rows_describe_the_file
         too_large = await engine.index_file(target)
     assert too_large.current_files == 0 and too_large.errors
 
-    original_read = Path.read_text
+    original_read = engine_mod._read_source_bytes
 
-    def unreadable(self, *args, **kwargs):
-        if self == target:
-            raise PermissionError(13, "Permission denied", str(self))
-        return original_read(self, *args, **kwargs)
+    def unreadable(source):
+        if source == target:
+            raise PermissionError(13, "Permission denied", str(source))
+        return original_read(source)
 
     with monkeypatch.context() as m:
-        m.setattr(Path, "read_text", unreadable)
+        m.setattr(engine_mod, "_read_source_bytes", unreadable)
         held = await engine.index_file(target)
     assert held.current_files == 0 and held.errors == ()
 

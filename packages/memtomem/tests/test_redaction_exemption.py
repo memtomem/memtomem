@@ -452,8 +452,8 @@ class TestNeverEchoesTheValue:
 class TestIndexerText:
     """The decode a bytes-holding caller owes ``declared_exemption`` (#2310).
 
-    The indexing path reaches the reader through ``Path.read_text``, so the
-    reader — and the chunker it mirrors — are specified over newline-translated
+    The indexing path hands the reader what ``Path.read_text`` would give, so
+    the reader — and the chunker it mirrors — are specified over newline-translated
     text. A caller that kept verbatim bytes (the bundle transport, `O_BINARY`)
     must reproduce that view or the two readers see different files.
     """
