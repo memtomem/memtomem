@@ -54,9 +54,10 @@ _CACHE_PREFIXES = ("ai_summary:", "chunk_descriptions:ai_summary:")
 # The predicates the reads use, unchanged, so a move is judged by what they
 # would see. Ranked search applies both; a read by id applies only the second.
 # They are compared one by one: a row both hide can lose only the second, and
-# a combined set would not notice that the read by id now returns it.
-_HIDDEN_FROM_SEARCH = f"SELECT rowid FROM chunks WHERE NOT ({VISIBLE_SOURCE_CHUNKS})"
-_WITHHELD_BY_ID = f"SELECT rowid FROM chunks WHERE NOT ({NOT_WITHHELD_CHUNKS})"
+# a combined set would not notice that the read by id now returns it. Both
+# fragments are module constants of ``sqlite_visibility``; nothing from input.
+_HIDDEN_FROM_SEARCH = f"SELECT rowid FROM chunks WHERE NOT ({VISIBLE_SOURCE_CHUNKS})"  # nosec B608
+_WITHHELD_BY_ID = f"SELECT rowid FROM chunks WHERE NOT ({NOT_WITHHELD_CHUNKS})"  # nosec B608
 
 _Hidden = tuple[frozenset[int], frozenset[int]]
 
