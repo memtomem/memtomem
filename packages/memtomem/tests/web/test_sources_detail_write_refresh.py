@@ -1,4 +1,4 @@
-"""A detail-panel save refreshes the Sources card list on its file (#3079)."""
+"""Sources refreshes open cards after writes from Search (#3079, #3752)."""
 
 from __future__ import annotations
 
@@ -33,13 +33,13 @@ def _chunk(chunk_id: str, content: str, start: int) -> dict[str, object]:
 
 
 def _install(page: Page) -> list[str]:
-    """Stub one file of two chunks; a PATCH of A replaces it with A_SAVED.
+    """Stub one file of two chunks. PATCH replaces A, and DELETE removes it.
 
     Returns the URLs of the browser's own listings (limit 100); the detail
     panel's prev/next buttons list the file at limit 500.
     """
     install_default_stubs(page)
-    state = {"saved": False}
+    state: dict[str, dict[str, object] | None] = {"first": _chunk(A, "A indexed", 1)}
     listings: list[str] = []
     directory = {
         "path": MEMORY_DIR,
@@ -53,20 +53,24 @@ def _install(page: Page) -> list[str]:
     source = {"path": SOURCE_PATH, "memory_dir": MEMORY_DIR, "chunk_count": 2}
 
     def chunks() -> list[dict[str, object]]:
-        first = _chunk(A_SAVED, SAVED_TEXT, 1) if state["saved"] else _chunk(A, "A indexed", 1)
-        return [first, _chunk(B, "B indexed", 4)]
+        first = state["first"]
+        return [first, _chunk(B, "B indexed", 4)] if first else [_chunk(B, "B indexed", 4)]
 
     def listing(route, request: Request) -> None:
         if "limit=100" in request.url:
             listings.append(request.url)
-        route.fulfill(json={"chunks": chunks(), "total": 2})
+        rows = chunks()
+        route.fulfill(json={"chunks": rows, "total": len(rows)})
 
-    def patch(route, request: Request) -> None:
-        if request.method != "PATCH":
+    def write_a(route, request: Request) -> None:
+        if request.method == "PATCH":
+            state["first"] = _chunk(A_SAVED, SAVED_TEXT, 1)
+            route.fulfill(json={"id": A_SAVED})
+        elif request.method == "DELETE":
+            state["first"] = None
+            route.fulfill(json={"deleted": 1})
+        else:
             route.fallback()
-            return
-        state["saved"] = True
-        route.fulfill(json={"id": A_SAVED})
 
     page.route("**/api/memory-dirs/status", lambda route: route.fulfill(json={"dirs": [directory]}))
     page.route(
@@ -82,14 +86,14 @@ def _install(page: Page) -> list[str]:
 
     for chunk_id in (A, B):
         page.route(f"**/api/chunks/{chunk_id}/source", source_text(chunk_id[-1]))
-    page.route(f"**/api/chunks/{A}", patch)
+    page.route(f"**/api/chunks/{A}", write_a)
     page.route(
         "**/api/search?**",
         lambda route: route.fulfill(
             json={
-                "results": [
-                    {"chunk": _chunk(A, "A indexed", 1), "score": 0.5, "rank": 1, "source": "bm25"}
-                ]
+                "results": [{"chunk": state["first"], "score": 0.5, "rank": 1, "source": "bm25"}]
+                if state["first"]
+                else []
             }
         ),
     )
@@ -99,7 +103,7 @@ def _install(page: Page) -> list[str]:
 def _save_a_from_search(page: Page) -> None:
     page.get_by_role("tab", name="Search", exact=True).click()
     page.locator("#search-input").fill("note")
-    expect(page.locator(f'.result-item.selected[data-id="{A}"]')).to_be_visible()
+    expect(page.locator(f'.result-item.selected[data-id="{A}"]')).to_have_count(1)
     page.locator("#d-view-btn").click()
     editor = page.locator("#d-editor")
     expect(editor).to_have_value("a source")
@@ -112,11 +116,28 @@ def _save_a_from_search(page: Page) -> None:
         page.locator("#d-save-btn").click()
 
 
-def test_a_detail_save_refreshes_the_open_card_list(page: Page, mm_web_url: str) -> None:
+def _bulk_delete_a_from_mobile_search(page: Page) -> None:
+    page.get_by_role("tab", name="Search", exact=True).click()
+    page.locator("#search-input").fill("note")
+    page.locator("#mobile-back-btn").click()
+    page.locator(f'.result-checkbox[data-id="{A}"]').check()
+    page.locator("#bulk-delete-btn").click()
+    page.locator("#confirm-ok-btn").click()
+    page.wait_for_function("() => STATE.sourcesBrowserStale")
+
+
+@pytest.mark.parametrize("mobile", [False, True], ids=["desktop", "mobile"])
+def test_a_detail_save_refreshes_the_open_card_list(
+    page: Page, mm_web_url: str, mobile: bool
+) -> None:
+    if mobile:
+        page.set_viewport_size({"width": 390, "height": 844})
     listings = _install(page)
     goto_after_i18n_init(page, mm_web_url, lang="en")
     sources_tab = page.get_by_role("tab", name="Sources", exact=True)
     sources_tab.click()
+    if mobile:
+        page.locator(f'#sources-list .source-item[title="{SOURCE_PATH}"]').click()
     browser = page.locator("#chunks-browser")
     browser.get_by_role("button", name="Chunks", exact=True).click()
     expect(browser.locator(f'.chunk-card[data-chunk-id="{A}"]')).to_be_visible()
@@ -127,8 +148,85 @@ def test_a_detail_save_refreshes_the_open_card_list(page: Page, mm_web_url: str)
     expect(browser.locator(f'.chunk-card[data-chunk-id="{A_SAVED}"]')).to_have_count(1)
     assert len(listings) == before + 1
 
-    sources_tab.click()
+    with page.expect_response("**/api/sources?limit=10000"):
+        sources_tab.click()
     expect(browser.locator(f'.chunk-card[data-chunk-id="{A_SAVED}"]')).to_contain_text(SAVED_TEXT)
+    expect(browser.locator(f'.chunk-card[data-chunk-id="{A}"]')).to_have_count(0)
+    if mobile:
+        # Returning to an already refreshed mobile pane should reuse its cards.
+        assert len(listings) == before + 1
+
+
+@pytest.mark.parametrize("with_draft", [False, True], ids=["idle", "draft"])
+def test_returning_to_mobile_sources_refreshes_stale_cards(
+    page: Page, mm_web_url: str, with_draft: bool
+) -> None:
+    page.set_viewport_size({"width": 390, "height": 844})
+    listings = _install(page)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
+
+    sources_tab = page.get_by_role("tab", name="Sources", exact=True)
+    sources_tab.click()
+    page.locator(f'#sources-list .source-item[title="{SOURCE_PATH}"]').click()
+    browser = page.locator("#chunks-browser")
+    card_a = browser.locator(f'.chunk-card[data-chunk-id="{A}"]')
+    card_b = browser.locator(f'.chunk-card[data-chunk-id="{B}"]')
+    expect(card_a).to_be_visible()
+    before = len(listings)
+
+    editor = card_b.locator(".chunk-card-edit-area textarea")
+    if with_draft:
+        card_b.get_by_role("button", name="Edit", exact=True).press("Enter")
+        expect(editor).to_have_value("b source")
+        editor.fill(B_DRAFT)
+
+    _bulk_delete_a_from_mobile_search(page)
+    assert len(listings) == before
+
+    sources_tab.click()
+    if with_draft:
+        notice = browser.locator(".chunks-refresh-held")
+        expect(notice).to_be_visible()
+        expect(editor).to_have_value(B_DRAFT)
+        expect(card_a).to_be_visible()
+        assert len(listings) == before
+        card_b.get_by_role("button", name="Cancel", exact=True).press("Enter")
+        expect(notice).to_have_count(0)
+
+    expect(card_a).to_have_count(0)
+    expect(card_b).to_be_visible()
+    assert len(listings) == before + 1
+
+
+def test_failed_mobile_refresh_still_allows_returning_to_the_source_list(
+    page: Page, mm_web_url: str
+) -> None:
+    page.set_viewport_size({"width": 390, "height": 844})
+    _install(page)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
+
+    sources_tab = page.get_by_role("tab", name="Sources", exact=True)
+    source = page.locator(f'#sources-list .source-item[title="{SOURCE_PATH}"]')
+    browser = page.locator("#chunks-browser")
+    sources_tab.click()
+    source.click()
+    expect(browser.locator(f'.chunk-card[data-chunk-id="{A}"]')).to_be_visible()
+    _bulk_delete_a_from_mobile_search(page)
+
+    page.route(
+        "**/api/chunks?source=**",
+        lambda route: route.fulfill(status=503, json={"detail": "Chunk list unavailable"}),
+        times=1,
+    )
+    sources_tab.click()
+    expect(browser.get_by_text("Chunk list unavailable")).to_be_visible()
+    back = browser.get_by_role("button", name="Back to sources", exact=True)
+    expect(back).to_be_visible()
+    back.click()
+    expect(source).to_be_visible()
+
+    source.click()
+    expect(browser.locator(f'.chunk-card[data-chunk-id="{B}"]')).to_be_visible()
     expect(browser.locator(f'.chunk-card[data-chunk-id="{A}"]')).to_have_count(0)
 
 
