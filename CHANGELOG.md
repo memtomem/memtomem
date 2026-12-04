@@ -21,6 +21,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   Dispatch describes such a name by its length, and help's list of unknown keys shows at most
   five, each over 64 characters by its length, and ends with `and N more` when more than five
   are unknown. One or two ordinary typos read as before.
+- **`setup project` asks on the root and tier `mm mem init --dry-run` reports (#3797).**
+  `/memtomem:setup project` (Codex and Kimi `memtomem-setup project`, OpenCode
+  `/memtomem-setup project`) worked out the root itself from the working directory and whether
+  it held `.git`, so it ran only from the repository's top folder and restated a rule the CLI
+  owns. It now runs the pinned `mm mem init --dry-run --json --scope project_local`, stops on a
+  refusal or an unexpected report, shows the root, tier and current state, says what a run may
+  change whatever that state is, and asks. After a yes it runs the dry run again, stops if the
+  scope, root, tier or config directory changed, and then runs the command, also when the
+  report said `ready`. The Claude Code skill no longer pre-approves `pwd -P` and
+  `test -e .git` and grants no Bash command; Claude Code's permission settings decide.
 - **The literal-boolean refusal no longer echoes a long parameter value (#3900).** It quotes
   a value only while its repr fits 64 characters, so `got str 'false'` and `got int 1` read as
   before; a longer string is described by its length (`got str of 100000 characters`), a list

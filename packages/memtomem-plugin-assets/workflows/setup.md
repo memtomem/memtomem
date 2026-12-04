@@ -28,45 +28,55 @@ it, never edit `.gitignore` or `~/.memtomem/config.json`, and never register the
 through an MCP tool call — not when a step below fails, is refused, or goes unanswered. When
 the command cannot run, the user runs it.
 
-1. `mm mem init` takes no path: it uses the nearest directory, from its working directory
-   upward, that holds `.git` or `pyproject.toml`. So the command runs only in a directory
-   that itself holds `.git` (a file in a linked worktree, a directory otherwise), where that
-   nearest directory is the working directory. Run `pwd -P` and `test -e .git`: the
-   directory `pwd -P` printed is `<root>` when `test -e .git` exits 0. Git is not asked,
-   because Git's answer can differ from this rule (`GIT_DIR`, `GIT_WORK_TREE`).
-2. When `test -e .git` exits non-zero, do not change directory: stop, say that the tier needs
-   the repository's root folder (the one that holds `.git`), and ask the user to run the
-   command in their terminal from there.
-3. Tell the user what the command may change: it creates `<root>/.memtomem/memories.local/`,
-   appends memtomem's block to `<root>/.gitignore` (also on a later run when the block is
-   missing), and adds that directory to `indexing.project_memory_dirs` in
-   `~/.memtomem/config.json`, which every project on this machine shares. Then ask whether to
-   run it, and wait for the reply. Run it only on a yes to that question; the request that
-   started this workflow is not that answer. In a non-interactive context (a subagent or
-   scripted run with nobody to ask), or when the user declines or does not answer, do not
-   run it: stop and give the command. After the yes, run `pwd -P` once more in the shell that
-   will run the command; if it no longer prints `<root>`, stop and give the command.
+1. Ask the CLI for the project root and tier it resolves. `mm mem init --dry-run` changes
+   nothing in the project or in memtomem's configuration (`uvx` may first install packages
+   into its own cache):
+
+   ```bash
+   uvx --python 3.12 --from 'memtomem[onnx]==0.7.16' mm mem init --dry-run --json --scope project_local
+   ```
+
+   Count the output lines that parse as a JSON object; other lines, such as `uvx` install
+   progress, are not the report. Stop if the command exits non-zero or that count is not
+   exactly one. When the report's `refusal` is not `null`, stop and report the refusal's
+   `reason` and `message` as printed; otherwise stop if `project_root` or `tier_dir` is
+   missing. When you stop, give the user the command in step 4 and the directory the dry run
+   ran in; a run from another directory acts on that directory's project, so it starts again
+   with a dry run there.
+   `<root>` is the report's `project_root` and `<tier>` its `tier_dir`.
+2. Tell the user what the command may change, whatever the report says: it creates `<tier>`,
+   appends memtomem's block to `<root>/.gitignore` when the block is missing, adds `<tier>` to
+   `indexing.project_memory_dirs` in `~/.memtomem/config.json`, which every project on this
+   machine shares, and creates `~/.memtomem/` and its lock file when absent. Show `<root>`,
+   `<tier>` and the report's `config_path`, `registered`, `gitignore` and `ready` as the
+   current state. Then ask whether to run it, and wait for the reply. Run it only on a yes to
+   that question; the request that started this workflow is not that answer. In a
+   non-interactive context (a subagent or scripted run with nobody to ask), or when the user
+   declines or does not answer, do not run it: stop and give the command.
+3. After the yes, run the same dry-run command again from the same working directory and
+   check its report as in step 1. If its `scope`, `project_root`, `tier_dir` or `config_dir_resolved` differs from
+   the first report, stop: give both values and the command.
+4. Run the command from that same working directory, also when the report said `ready`:
 
    ```bash
    uvx --python 3.12 --from 'memtomem[onnx]==0.7.16' mm mem init --scope project_local
    ```
 
-   A user who already has the CLI installed can run `mm mem init --scope project_local`
-   from the root instead.
-4. If `uvx` is not available, the call is refused, or the command exits non-zero, stop: give
+   A user who already has the CLI installed can run `mm mem init --scope project_local` from
+   that same working directory instead.
+5. If `uvx` is not available, the call is refused, or the command exits non-zero, stop: give
    the command for the user's terminal, and its output when it ran. Do not retry it and do
    not work around it.
-5. Report the command's output as printed: it registers the tier, says
+6. Report the command's output as printed: it registers the tier, says
    `Already initialized: … Nothing to do.`, or says the directory was already registered and
    has been recreated. Then call `mem_status`, the only memtomem call in this section, and
    report the database path and `Project root:`. Look for a `Project sources` row that, with a
-   leading `~` expanded, is `<root>/.memtomem/memories.local`; the active project's rows are
-   listed first. The tier is ready for this session when that row is there and
-   `Project root:`, with a leading `~` expanded and without a trailing ` (bound)`, is
-   `<root>`. Otherwise report the command's result and the status result separately, say
-   which check failed — the row is missing, the list was cut short, or the row is there but
-   `Project root:` names another directory (give both paths) — and do not retry;
-   restarting the MCP server is the user's decision.
-6. `mem_status` cannot see duplicate MCP registrations. Tell the user to check them in the
+   leading `~` expanded, is `<tier>`; the active project's rows are listed first. The tier is
+   ready for this session when that row is there and `Project root:`, with a leading `~`
+   expanded and without a trailing ` (bound)`, is `<root>`. Otherwise report the command's
+   result and the status result separately, say which check failed — the row is missing, the
+   list was cut short, or the row is there but `Project root:` names another directory (give
+   both paths) — and do not retry; restarting the MCP server is the user's decision.
+   `mem_status` cannot see duplicate MCP registrations: tell the user to check them in the
    client's own MCP list, for example `/mcp` in Claude Code or `codex mcp list` in Codex CLI.
 <!-- /scope -->
