@@ -32,16 +32,27 @@ KIT_DIR = ROOT / "examples" / "serial-novel"
 SAMPLE = KIT_DIR / "sample"
 GATE = '{"wakeAgent": false}'
 
-BOOTSTRAP = """import socket
+SANDBOX = """import os, socket
 def denied(*args, **kwargs):
     raise RuntimeError('serial-novel test blocked socket access')
 socket.socket.connect = denied
 socket.socket.connect_ex = denied
 socket.create_connection = denied
-from memtomem.cli import cli
-cli()
+os.environ['_MEMTOMEM_TEST_RUNTIME_DIR'] = {runtime_dir!r}
+os.environ['PYTEST_CURRENT_TEST'] = 'serial-novel kit child'
 """
-MM_COMMAND = [sys.executable, "-c", BOOTSTRAP]
+RUN_CLI = "from memtomem.cli import cli\ncli()\n"
+
+
+def mm_command(runtime_dir: Path | str | None = None) -> list[str]:
+    """The test's `mm`: no network, and memtomem's runtime locks in the test's sandbox.
+
+    `MM.env()` keeps only an allowlist, so the conftest's runtime-dir seam does not reach the
+    child through the environment; the command carries it instead.
+    """
+    if runtime_dir is None:
+        runtime_dir = os.environ["_MEMTOMEM_TEST_RUNTIME_DIR"]
+    return [sys.executable, "-c", SANDBOX.format(runtime_dir=str(runtime_dir)) + RUN_CLI]
 
 
 @pytest.fixture(scope="module")
@@ -61,7 +72,7 @@ def no_mm(monkeypatch, tmp_path):
 
 @pytest.fixture
 def with_mm(monkeypatch, tmp_path):
-    monkeypatch.setenv("NOVEL_MM_COMMAND", json.dumps(MM_COMMAND))
+    monkeypatch.setenv("NOVEL_MM_COMMAND", json.dumps(mm_command()))
     monkeypatch.setenv("NOVEL_REGISTRY", str(tmp_path / "registry.json"))
 
 
@@ -690,7 +701,7 @@ def test_full_cycle_with_scripted_model_outputs(kit, novel_dir, no_mm, tmp_path)
 def test_mm_env_is_an_allowlist_with_an_explicit_store(kit, novel_dir, monkeypatch):
     monkeypatch.setenv("MEMTOMEM_STORAGE__SQLITE_PATH", "/elsewhere/memtomem.db")
     monkeypatch.setenv("FASTEMBED_CACHE_PATH", "/elsewhere/cache")
-    monkeypatch.setenv("NOVEL_MM_COMMAND", json.dumps(MM_COMMAND))
+    monkeypatch.setenv("NOVEL_MM_COMMAND", json.dumps(mm_command()))
     novel = kit.Novel(novel_dir)
     env = kit.MM(novel).env()
     assert env["MEMTOMEM_STORAGE__SQLITE_PATH"] == str(novel.index_db)
@@ -709,6 +720,22 @@ def test_mm_env_is_an_allowlist_with_an_explicit_store(kit, novel_dir, monkeypat
             "MEMTOMEM_INDEXING__TARGET_CHUNK_TOKENS",
         }
     ]
+
+
+def test_mm_child_keeps_memtomem_runtime_locks_in_the_test_sandbox(kit, novel_dir, tmp_path):
+    novel = kit.Novel(novel_dir)
+    sandbox = tmp_path / "child-runtime"
+    probe = mm_command(sandbox)[2].replace(
+        RUN_CLI, "from memtomem._runtime_paths import runtime_dir\nprint(runtime_dir())\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", probe],
+        env=kit.MM(novel).env(),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert Path(done.stdout.strip()) == sandbox
 
 
 @pytest.mark.requires_symlinks
@@ -739,7 +766,7 @@ def indexed(kit, tmp_path_factory):
     base = tmp_path_factory.mktemp("serial-novel-index")
     novel = copy_sample(base / "misty")
     env = {
-        "NOVEL_MM_COMMAND": json.dumps(MM_COMMAND),
+        "NOVEL_MM_COMMAND": json.dumps(mm_command(base / "mm-runtime")),
         "NOVEL_REGISTRY": str(base / "registry.json"),
     }
     saved = {key: os.environ.get(key) for key in env}
@@ -884,13 +911,13 @@ def test_discarded_draft_and_edited_canon_never_linger_in_the_index(kit, tmp_pat
 
 def test_index_recovers_vanished_caches_after_a_missing_mm_interlude(kit, tmp_path, monkeypatch):
     novel = copy_sample(tmp_path / "misty")
-    monkeypatch.setenv("NOVEL_MM_COMMAND", json.dumps(MM_COMMAND))
+    monkeypatch.setenv("NOVEL_MM_COMMAND", json.dumps(mm_command()))
     ok(kit, "--novel", novel, "setup-index", "--profile", "minimal")
     edit_canon(novel, 3, "속이 빈 소리가 났다", "쇠붙이 같은 소리가 났다")
     monkeypatch.setenv("NOVEL_MM_COMMAND", json.dumps([str(tmp_path / "missing-mm")]))
     assert "unavailable" in ok(kit, "--novel", novel, "repair")
     assert not (novel / "memory" / "episodes" / "ep-0005.md").exists()
-    monkeypatch.setenv("NOVEL_MM_COMMAND", json.dumps(MM_COMMAND))
+    monkeypatch.setenv("NOVEL_MM_COMMAND", json.dumps(mm_command()))
     assert "색인 current" in ok(kit, "--novel", novel, "repair")
     connection = sqlite3.connect((novel / ".index" / "memtomem.db").as_uri() + "?mode=ro", uri=True)
     try:
@@ -978,6 +1005,7 @@ def test_install_hermes_writes_per_novel_wrappers_and_a_shared_status(kit, tmp_p
     env = {
         "PATH": os.environ["PATH"],
         "HOME": str(tmp_path),
+        "USERPROFILE": str(tmp_path),
         "NOVEL_MM_COMMAND": json.dumps(["/nonexistent"]),
     }
     status = subprocess.run(
