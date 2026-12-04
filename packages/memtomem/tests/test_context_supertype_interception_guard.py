@@ -1337,15 +1337,18 @@ INTERCEPT_SITES: dict[tuple[str, str, tuple[str, ...], int], _Row] = {
     ("context/migrate.py", "_stage_move", ("BaseException",), 0): (
         _R,
         "bare",
-        "EXDEV unwind: rename the holding entry back onto the source (or "
-        "preserve it loudly), then re-raise the original failure.",
+        "EXDEV unwind: rename the holding entry back onto the source and "
+        "re-raise the original failure; when it is not put back, report a "
+        "MigratePartialError worded from the entries' post-failure checks "
+        "(#3619). The guarded region is the stage's own fill, which runs no "
+        "swap prelude.",
     ),
     ("context/migrate.py", "_restore_source", ("OSError",), 0): (
         _U,
         "no_recovery_callee",
         "Rename-back of the entry holding the source bytes: logs which of the "
-        "two remediations applies and returns False, removing nothing, so the "
-        "caller preserves every copy; " + _RO,
+        "two remediations applies and returns the entry's post-failure "
+        "ClaimState, removing nothing, so the caller preserves every copy; " + _RO,
     ),
     ("context/migrate.py", "_promote_move", ("OSError",), 0): (
         _U,
@@ -1979,6 +1982,12 @@ INTERCEPT_SITES: dict[tuple[str, str, tuple[str, ...], int], _Row] = {
         "no_recovery_callee",
         "Lockfile.upsert_entry → not_carried; " + _RO,
     ),
+    ("context/transfer.py", "_remove_entry", ("OSError",), 0): (
+        _U,
+        "no_recovery_callee",
+        "Removal of the EXDEV holding entry: one post-failure claim check "
+        "decides between done, re-raise and _RemovalStopped (#3619); " + _RO,
+    ),
     ("context/transfer.py", "transfer_artifact", ("SwapRecoveryError",), 0): (
         _T,
         "",
@@ -1994,7 +2003,9 @@ INTERCEPT_SITES: dict[tuple[str, str, tuple[str, ...], int], _Row] = {
         _R,
         "bare",
         "Move-branch rollback: rename the entry holding the source bytes back "
-        "(migrate._restore_source), then re-raise.",
+        "(migrate._restore_source) and re-raise; when it is not put back, "
+        "report a MigratePartialError instead (#3619). The swap prelude runs "
+        "before the stage, outside this try, so no recovery state reaches it.",
     ),
     ("context/transfer.py", "transfer_artifact", ("OSError",), 0): (
         _U,
