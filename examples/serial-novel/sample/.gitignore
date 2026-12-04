@@ -1,0 +1,10 @@
+.index/
+.novel.lock
+.*.md.lock
+drafts/.work/
+drafts/.trash/
+memory/episodes/
+memory/characters/
+memory/threads.md
+memory/.generation
+memory/.failures/
