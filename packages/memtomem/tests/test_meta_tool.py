@@ -664,6 +664,17 @@ class TestParameterNamesAreBounded:
         keys = dict.fromkeys(["e", "d", "c", "b", "a"], 1)
         assert await mem_do("help", params=keys) == f"{self._HELP}a, b, c, d, e.{self._LIST_ALL}"
 
+    async def test_help_mixes_short_keys_with_an_oversized_one(self):
+        """A long key hides itself, not the ordinary typos beside it (#3901): a
+        single placeholder for the whole list, or a list that stops at the first
+        long key, would read as if the short keys were long too. Inserted out of
+        order, so the reply also pins that every key is sorted before it is
+        described."""
+        long_name = "k" * (meta._MAX_NAME_LEN + 1)
+        assert await mem_do("help", params={"zeta": 1, "acton": 1, long_name: 1}) == (
+            f"{self._HELP}acton, <a name of {len(long_name)} characters>, zeta.{self._LIST_ALL}"
+        )
+
     async def test_dispatch_refuses_a_key_over_the_limit_without_echoing_it(self):
         name = "z" * (meta._MAX_NAME_LEN + 1)
         assert await mem_do("tag_list", params={name: 1}) == self._dispatch_refusal(len(name))
