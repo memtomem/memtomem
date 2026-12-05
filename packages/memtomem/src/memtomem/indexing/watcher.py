@@ -563,7 +563,7 @@ class FileWatcher:
         return outcome == [True]
 
     def _configured_roots(self) -> list[Path]:
-        return [Path(d).expanduser().resolve() for d in self._config.all_index_roots()]
+        return [resolve_path(Path(d).expanduser()) for d in self._config.all_index_roots()]
 
     def _note_overflow(self, path: Path) -> None:
         """Record a dropped event so its root is rescanned (#2530).
@@ -1119,7 +1119,7 @@ class FileWatcher:
                 return
 
             root_ids = _watch_root_identities(
-                Path(path).expanduser().resolve() for path in config.all_index_roots()
+                resolve_path(Path(path).expanduser()) for path in config.all_index_roots()
             )
             desired = {path for path, identity in root_ids.items() if identity is not None}
             desired_backend = effective_watcher_backend(config)
