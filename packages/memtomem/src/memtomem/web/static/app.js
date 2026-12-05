@@ -9771,6 +9771,62 @@ function _getSavedQueries() {
 }
 function _setSavedQueries(list) { localStorage.setItem(_SAVED_KEY, JSON.stringify(list)); }
 
+// The one shape both writers store: the Save button below and the star in
+// settings-namespaces.js. Entries written before #3931 differ: the star's
+// carry ``tags`` (which ``_applySavedSearch`` reads when ``tagFilter`` is
+// absent) and ``topK``/``ts`` (ignored); the Save button's have no
+// ``namespace``, so restoring them keeps the current one.
+function _savedSearchEntry(name, query) {
+  return {
+    name,
+    query,
+    typeFilter: qs('chunk-type-filter').value,
+    tagFilter: qs('tag-filter').value.trim(),
+    namespace: qs('ns-filter').value,
+  };
+}
+
+// The star lives in settings-namespaces.js; a programmatic ``.value`` and a
+// saved-list change fire no ``input`` event, so callers resync it here.
+function _syncSaveStarIfLoaded() {
+  if (typeof _syncSaveStar === 'function') _syncSaveStar();
+}
+
+function _savedNamespaceMissingText(ns) {
+  const key = 'toast.saved_search_ns_missing';
+  const text = typeof t === 'function' ? t(key, { ns }) : undefined;
+  return text && text !== key
+    ? text
+    : `Namespace "${ns}" is not in the namespace list — searching all namespaces`;
+}
+
+// Restore a saved search into the Search tab and run it. The namespace is
+// restored only when the entry recorded one; a name the dropdown does not list
+// (renamed, deleted, or the list not loaded) searches all namespaces and says
+// so rather than running in whichever namespace the tab happens to hold.
+function _applySavedSearch(q) {
+  qs('search-input').value = q.query;
+  if (qs('chunk-type-filter')) qs('chunk-type-filter').value = q.typeFilter || '';
+  const tagFilter = typeof q.tagFilter === 'string' ? q.tagFilter
+    : typeof q.tags === 'string' ? q.tags : '';
+  if (qs('tag-filter')) qs('tag-filter').value = tagFilter;
+  const nsSel = qs('ns-filter');
+  if (nsSel && typeof q.namespace === 'string') {
+    const ns = q.namespace;
+    if (!ns) {
+      nsSel.value = '';
+    } else if ([...nsSel.options].some(opt => opt.value === ns)) {
+      nsSel.value = ns;
+    } else {
+      nsSel.value = '';
+      showToast(_savedNamespaceMissingText(ns), 'warning');
+    }
+  }
+  _syncSaveStarIfLoaded();
+  _updateFilterCountBadge();
+  doSearch();
+}
+
 function _renderSavedSelect() {
   const sel = qs('saved-queries-select');
   if (!sel) return;
@@ -9785,10 +9841,11 @@ qs('save-query-btn').addEventListener('click', () => {
   const name = prompt('Save search as:', q);
   if (!name) return;
   const list = _getSavedQueries();
-  list.push({ name, query: q, typeFilter: qs('chunk-type-filter').value, tagFilter: qs('tag-filter').value.trim() });
+  list.push(_savedSearchEntry(name, q));
   _setSavedQueries(list);
   _renderSavedSelect();
   _renderSavedBar();
+  _syncSaveStarIfLoaded();
   showToast(t('toast.query_saved', { name }), 'success');
 });
 
@@ -9797,12 +9854,8 @@ qs('saved-queries-select').addEventListener('change', () => {
   if (isNaN(idx)) return;
   const q = _getSavedQueries()[idx];
   if (!q) return;
-  qs('search-input').value = q.query;
-  if (qs('chunk-type-filter')) qs('chunk-type-filter').value = q.typeFilter || '';
-  if (qs('tag-filter')) qs('tag-filter').value = q.tagFilter || '';
   qs('saved-queries-select').value = '';
-  _updateFilterCountBadge();
-  doSearch();
+  _applySavedSearch(q);
 });
 
 qs('delete-query-btn').addEventListener('click', () => {
@@ -9814,6 +9867,7 @@ qs('delete-query-btn').addEventListener('click', () => {
   _setSavedQueries(list);
   _renderSavedSelect();
   _renderSavedBar();
+  _syncSaveStarIfLoaded();
   showToast(t('toast.query_deleted', { name }), 'info');
 });
 
@@ -9835,11 +9889,7 @@ function _renderSavedBar() {
       const idx = parseInt(el.parentElement.dataset.idx);
       const q = list[idx];
       if (!q) return;
-      qs('search-input').value = q.query;
-      if (qs('chunk-type-filter')) qs('chunk-type-filter').value = q.typeFilter || '';
-      if (qs('tag-filter')) qs('tag-filter').value = q.tagFilter || '';
-      _updateFilterCountBadge();
-      doSearch();
+      _applySavedSearch(q);
     });
   });
   bar.querySelectorAll('.saved-chip-remove').forEach(btn => {
@@ -9851,6 +9901,7 @@ function _renderSavedBar() {
       _setSavedQueries(list);
       _renderSavedBar();
       _renderSavedSelect();
+      _syncSaveStarIfLoaded();
       showToast(t('toast.query_removed', { name }), 'info');
     });
   });
