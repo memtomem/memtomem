@@ -83,6 +83,10 @@ This reads SQLite without writing and previews all indexed code sources plus
 sources containing oversized chunks. The report includes source hashes, namespace
 and scope inventory, token maxima and exact code coverage, without source bodies.
 `--omit-source /absolute/path` excludes a source from this one preview only.
+When the preview opens a source and finds no regular file, or one past the index
+size limit, its entry has `error` `SourceNotRegular` or `SourceTooLarge` and no
+hash; if opening or reading it fails, `error` names the exception. The preview
+goes on to the next source either way.
 
 Exclusions use the existing generic `indexing.exclude_patterns` rules, shared by
 discovery and direct indexing. There is no hardcoded project directory and no
