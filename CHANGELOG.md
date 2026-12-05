@@ -57,6 +57,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **A transaction no longer holds the writer while it waits for a free reader (#2863).** When
+  all pooled read connections were in use, a read made inside `storage.transaction()` waited
+  for one to come free while its task still owned the writer, so every other transaction in
+  the process was refused or spent its wait on an idle owner. Consolidation, `mem_import` and
+  indexing reach such a read when they write chunks with entity extraction turned off (the
+  entity-backfill marker check). The owning task now reads on a connection of its own,
+  opened for that read and closed after it. It still sees only committed rows, as a pooled
+  reader does; other tasks queue for the pool as before.
+
 - **`mem_consolidate_apply` decides the summary's tier from committed state, and links no
   original whose tier it cannot confirm afterwards (#3229).** The group's scope and project root
   were read from a read-pool connection, which can serve a snapshot from before a
@@ -89,6 +98,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   tier as `project_local`; a `memory_dirs[0]` that is another spelling of a registered tier is
   not caught; and an alias that differs by more than case and Unicode form, such as a bind
   mount, is not recognised.
+
 
 - **A refused `mm upgrade` plan no longer lists any process as one it would stop (#3928).** On
   macOS and Linux, when the first inventory refuses, the run stops and removes nothing, yet
