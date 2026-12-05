@@ -32,7 +32,7 @@ def _chunk(chunk_id: str, content: str, start: int) -> dict[str, object]:
     }
 
 
-def _install(page: Page) -> list[str]:
+def _install(page: Page, *, search_second: bool = False) -> list[str]:
     """Stub one file of two chunks. PATCH replaces A, and DELETE removes it.
 
     Returns the URLs of the browser's own listings (limit 100); the detail
@@ -87,15 +87,15 @@ def _install(page: Page) -> list[str]:
     for chunk_id in (A, B):
         page.route(f"**/api/chunks/{chunk_id}/source", source_text(chunk_id[-1]))
     page.route(f"**/api/chunks/{A}", write_a)
+
+    def search(route) -> None:
+        chunk = _chunk(B, "B indexed", 4) if search_second else state["first"]
+        results = [{"chunk": chunk, "score": 0.5, "rank": 1, "source": "bm25"}] if chunk else []
+        route.fulfill(json={"results": results})
+
     page.route(
         "**/api/search?**",
-        lambda route: route.fulfill(
-            json={
-                "results": [{"chunk": state["first"], "score": 0.5, "rank": 1, "source": "bm25"}]
-                if state["first"]
-                else []
-            }
-        ),
+        search,
     )
     return listings
 
@@ -124,6 +124,43 @@ def _bulk_delete_a_from_mobile_search(page: Page) -> None:
     page.locator("#bulk-delete-btn").click()
     page.locator("#confirm-ok-btn").click()
     page.wait_for_function("() => STATE.sourcesBrowserStale")
+
+
+@pytest.mark.parametrize("with_draft", [False, True], ids=["view", "draft"])
+def test_sources_delete_updates_search_detail_navigation(
+    page: Page, mm_web_url: str, with_draft: bool
+) -> None:
+    _install(page, search_second=True)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
+    search = page.get_by_role("tab", name="Search", exact=True)
+    search.click()
+    page.locator("#search-input").fill("note")
+    selected = page.locator(f'.result-item.selected[data-id="{B}"]')
+    expect(selected).to_be_visible()
+    position = page.locator("#d-source-pos")
+    prev = page.locator("#d-prev-btn")
+    expect(position).to_have_text("2/2")
+    expect(prev).to_be_enabled()
+    editor = page.locator("#d-editor")
+    if with_draft:
+        page.locator("#d-view-btn").click()
+        expect(editor).to_have_value("b source")
+        editor.fill(B_DRAFT)
+
+    page.get_by_role("tab", name="Sources", exact=True).click()
+    browser = page.locator("#chunks-browser")
+    browser.get_by_role("button", name="Chunks", exact=True).click()
+    card_a = browser.locator(f'.chunk-card[data-chunk-id="{A}"]')
+    card_a.locator(".card-delete-btn").click()
+    page.locator("#confirm-ok-btn").click()
+    expect(card_a).to_have_count(0)
+
+    search.click()
+    expect(selected).to_be_visible()
+    expect(position).to_have_text("1/1", timeout=3000)
+    expect(prev).to_be_disabled()
+    if with_draft:
+        expect(editor).to_have_value(B_DRAFT)
 
 
 @pytest.mark.parametrize("mobile", [False, True], ids=["desktop", "mobile"])
