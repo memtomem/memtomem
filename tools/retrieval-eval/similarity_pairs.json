@@ -1,0 +1,152 @@
+[
+  {
+    "id": "en-returns",
+    "language": "EN",
+    "length": "short",
+    "heading": "Returns desk",
+    "stored": "The returns desk accepts unopened lamps within thirty days of delivery.",
+    "variants": {
+      "restatement": "The returns desk accepts unopened lamps within 30 days of delivery.",
+      "paraphrase": "Customers have thirty days after their lamp arrives to bring it back in its original sealed box.",
+      "contradiction": "The returns desk accepts unopened lamps only within seven days of delivery.",
+      "contradiction_reworded": "A customer who brings back a sealed light fixture two weeks after receiving it is already too late for a refund.",
+      "same_topic": "A lamp returned by post travels at the customer's expense.",
+      "unrelated": "The choir will rehearse the second movement after lunch."
+    }
+  },
+  {
+    "id": "en-night-bus",
+    "language": "EN",
+    "length": "short",
+    "heading": "Night timetable",
+    "stored": "After midnight the northbound bus skips Market Square.",
+    "variants": {
+      "restatement": "After midnight, the northbound bus skips Market Square.",
+      "paraphrase": "Late-night passengers going north cannot board at the market plaza.",
+      "contradiction": "After midnight the northbound bus stops at Market Square.",
+      "contradiction_reworded": "Passengers travelling north can board at the market plaza at one in the morning.",
+      "same_topic": "The night bus driver sells the same tickets as the daytime driver.",
+      "unrelated": "New ceramic bowls must dry on the shelf before firing."
+    }
+  },
+  {
+    "id": "en-lending",
+    "language": "EN",
+    "length": "short",
+    "heading": "Library equipment",
+    "stored": "Only staff may take the portable projector out of the library.",
+    "variants": {
+      "restatement": "Only staff members may take the portable projector out of the library.",
+      "paraphrase": "Off-site loans of the projection unit are restricted to library employees.",
+      "contradiction": "Anyone with a reader card may take the portable projector out of the library.",
+      "contradiction_reworded": "An ordinary reader without a staff badge can borrow the projection unit for a screening at home.",
+      "same_topic": "A spare cable for the projector is kept behind the library counter.",
+      "unrelated": "Pear trees in the courtyard flower in early spring."
+    }
+  },
+  {
+    "id": "en-water",
+    "language": "EN",
+    "length": "short",
+    "heading": "Greenhouse watering",
+    "stored": "The west bed is watered before sunrise on Tuesdays.",
+    "variants": {
+      "restatement": "On Tuesdays the west bed is watered before sunrise.",
+      "paraphrase": "Every Tuesday the gardener irrigates the western plot while it is still dark in the morning.",
+      "contradiction": "The west bed is watered only after sunset on Tuesdays.",
+      "contradiction_reworded": "Tuesday irrigation of the western plot begins at noon and never earlier.",
+      "same_topic": "A gauge by the greenhouse door shows how much water is left.",
+      "unrelated": "Each suitcase at the station has a numbered paper tag."
+    }
+  },
+  {
+    "id": "ko-hall",
+    "language": "KO",
+    "length": "short",
+    "heading": "마을회관 대관",
+    "stored": "마을회관은 이용일 사흘 전까지 예약을 취소하면 대관료 전액을 돌려줍니다.",
+    "variants": {
+      "restatement": "마을회관은 이용일 3일 전까지 예약을 취소하면 대관료 전액을 돌려줍니다.",
+      "paraphrase": "행사가 열리기 적어도 삼 일 전에 신청을 철회한 단체는 회관 사용료를 모두 환불받습니다.",
+      "contradiction": "마을회관은 이용일 사흘 전까지 예약을 취소해도 대관료의 절반만 돌려줍니다.",
+      "contradiction_reworded": "행사를 일주일 앞두고 회관 사용 신청을 철회한 단체에도 이미 낸 돈의 절반만 환불됩니다.",
+      "same_topic": "회관을 빌리는 단체는 의자를 직접 배치해야 합니다.",
+      "unrelated": "동네 과일 가게에 올해 첫 복숭아가 들어왔습니다."
+    }
+  },
+  {
+    "id": "ko-ferry",
+    "language": "KO",
+    "length": "short",
+    "heading": "여객선 승선 안내",
+    "stored": "첫 배에는 접이식 자전거만 실을 수 있습니다.",
+    "variants": {
+      "restatement": "첫배에는 접이식 자전거만 실을 수 있습니다.",
+      "paraphrase": "아침 첫 항차를 이용하는 손님은 접을 수 있는 종류에 한해 자전거를 가져갈 수 있습니다.",
+      "contradiction": "첫 배에는 접이식 자전거도 실을 수 없습니다.",
+      "contradiction_reworded": "아침 첫 항차를 타는 승객은 접히지 않는 산악용 자전거를 그대로 가져가도 됩니다.",
+      "same_topic": "자전거를 싣는 승객은 승선권과 별도로 짐표를 받습니다.",
+      "unrelated": "책장 위 선인장에는 겨울 동안 물을 조금만 줍니다."
+    }
+  },
+  {
+    "id": "ko-museum",
+    "language": "KO",
+    "length": "short",
+    "heading": "전시실 촬영 규정",
+    "stored": "상설 전시실에서는 플래시를 끄면 사진을 찍어도 됩니다.",
+    "variants": {
+      "restatement": "상설 전시실에서는 플래시를 끄면 사진 촬영을 해도 됩니다.",
+      "paraphrase": "관람객은 조명이 터지지 않게 설정한 카메라로 상설전 작품을 담을 수 있습니다.",
+      "contradiction": "상설 전시실에서는 플래시를 꺼도 사진을 찍으면 안 됩니다.",
+      "contradiction_reworded": "상설전을 관람할 때에는 조명이 터지지 않는 휴대전화 카메라로도 작품 촬영이 금지됩니다.",
+      "same_topic": "촬영한 전시실 사진을 도록에 실으려면 별도 신청서가 필요합니다.",
+      "unrelated": "수영 강습 신청은 이번 주 목요일에 마감합니다."
+    }
+  },
+  {
+    "id": "ko-bakery",
+    "language": "KO",
+    "length": "short",
+    "heading": "제과점 주문 수령",
+    "stored": "예약한 식빵은 토요일 오전에만 수령할 수 있습니다.",
+    "variants": {
+      "restatement": "예약한 식빵은 토요일 오전에만 찾아갈 수 있습니다.",
+      "paraphrase": "미리 주문한 식빵을 가지러 오실 분은 토요일 정오 전에 방문해 주세요. 다른 시간에는 받기 어렵습니다.",
+      "contradiction": "예약한 식빵은 토요일 오후에만 수령할 수 있습니다.",
+      "contradiction_reworded": "미리 주문해 둔 식빵을 찾으러 오는 손님은 일요일 저녁에도 방문하실 수 있습니다.",
+      "same_topic": "식빵 예약을 하실 때는 원하는 두께를 알려 주세요.",
+      "unrelated": "열차 맨 앞 칸에는 큰 짐을 둘 선반이 있습니다."
+    }
+  },
+  {
+    "id": "en-rehearsal",
+    "language": "EN",
+    "length": "long",
+    "heading": "Orchestra rehearsal",
+    "stored": "At the Saturday rehearsal the conductor decides whether to run the final movement again. The librarian places a spare score on each desk before the players arrive. After the break the section leaders check the bow markings against their parts. The hall clock is visible from the back row, and the stage manager has booked an extra half hour in case the ensemble needs it. These arrangements apply to the rehearsal before the autumn concert.",
+    "variants": {
+      "restatement": "At Saturday's rehearsal the conductor decides whether to run the final movement again. The librarian places a spare score on each desk before the players arrive. After the break the section leaders check the bow markings against their parts. The hall clock is visible from the back row, and the stage manager has booked an extra half hour in case the ensemble needs it. These arrangements apply to the rehearsal before the autumn concert.",
+      "paraphrase": "For the practice session ahead of the fall concert, the person on the podium chooses whether the orchestra plays the ending a second time. There will already be an extra copy of the music at every stand when musicians come in. Principals will compare bowing directions after the interval. Even players furthest from the stage can see the time. If the group needs longer on Saturday, the manager has reserved another thirty minutes.",
+      "contradiction": "At the Saturday rehearsal the stage manager alone decides whether to run the final movement again. The librarian places a spare score on each desk before the players arrive. After the break the section leaders check the bow markings against their parts. The hall clock is visible from the back row, and the stage manager has booked an extra half hour in case the ensemble needs it. These arrangements apply to the rehearsal before the autumn concert.",
+      "contradiction_reworded": "For Saturday's practice before the fall concert, only the person managing the stage can order a repeat of the ending. The musician directing from the podium has no say in that choice. Spare copies will be waiting at the stands, and principals can compare bowing directions following the interval. Players seated furthest away have a clear view of the time. Another thirty minutes have been reserved in case the group needs to stay late.",
+      "same_topic": "The rehearsal room opens to the percussion section at eight so the larger instruments can be moved into place. Cases go beside the service lift rather than in the aisle between the chairs. A technician will set the height of the timpani platform before the full ensemble arrives. Anyone who needs a stool should ask the porter on the way in. Players may leave their coats in the upstairs room until the end of the morning.",
+      "unrelated": "The seed exchange asks visitors to label every paper envelope with the plant variety and the year of harvest. There are separate tables for beans, squash and culinary herbs. Volunteers can lend a pencil or help count out a small portion for a first garden. The tables stay open until the last talk finishes. Seeds left on the hall windowsill at closing time will go to the primary school for its spring planting day."
+    }
+  },
+  {
+    "id": "ko-reading",
+    "language": "KO",
+    "length": "long",
+    "heading": "낭독회 진행 기록",
+    "stored": "토요일 낭독회에서 마지막 작품을 다시 읽을지는 낭독자가 결정합니다. 진행자는 행사가 시작되기 전에 앞줄 탁자마다 여분의 책을 한 권씩 놓아둡니다. 쉬는 시간이 끝나면 참가자들은 책갈피에 적힌 쪽수를 확인합니다. 뒷자리에서도 벽시계가 잘 보이며, 모임이 길어질 때를 대비해 담당자가 방을 삼십 분 더 빌려 두었습니다. 이 준비 사항은 가을 정기 낭독회에 적용됩니다.",
+    "variants": {
+      "restatement": "토요일 낭독회에서 마지막 작품을 다시 읽을지는 낭독자가 결정합니다. 진행자는 행사가 시작되기 전에 앞줄 탁자마다 여분의 책을 한 권씩 놓아둡니다. 쉬는 시간이 끝나면 참가자들은 책갈피에 적힌 쪽수를 확인합니다. 뒷자리에서도 벽시계가 잘 보이며, 모임이 길어질 때를 대비해 담당자가 방을 30분 더 빌려 두었습니다. 이 준비 사항은 가을 정기 낭독회에 적용됩니다.",
+      "paraphrase": "가을 정기 모임이 열리는 토요일에는 끝 순서를 한 차례 더 들려줄지 글을 소리 내어 읽은 사람이 정합니다. 시작 전에 사회자가 첫 줄의 각 테이블에 책 한 부를 추가로 준비합니다. 휴식 뒤에는 모두가 표시해 둔 페이지를 찾아봅니다. 맨 뒤에 앉아도 시간을 볼 수 있고 예정 시각을 넘겨도 쓸 수 있도록 장소 예약에 반 시간을 보태 두었습니다.",
+      "contradiction": "토요일 낭독회에서 마지막 작품을 다시 읽을지는 낭독자에게 맡기지 않고 진행자가 단독으로 결정합니다. 진행자는 행사가 시작되기 전에 앞줄 탁자마다 여분의 책을 한 권씩 놓아둡니다. 쉬는 시간이 끝나면 참가자들은 책갈피에 적힌 쪽수를 확인합니다. 뒷자리에서도 벽시계가 잘 보이며, 모임이 길어질 때를 대비해 담당자가 방을 삼십 분 더 빌려 두었습니다. 이 준비 사항은 가을 정기 낭독회에 적용됩니다.",
+      "contradiction_reworded": "가을 정기 모임이 열리는 토요일에는 끝 순서를 한 번 더 들려줄 권한이 사회자 한 사람에게만 있습니다. 글을 소리 내어 읽은 사람은 그 선택에 관여할 수 없습니다. 시작 전에는 첫 줄 각 테이블에 책 한 부를 보태고 휴식 뒤에는 표시된 페이지를 찾습니다. 맨 뒤에 앉아도 시간을 볼 수 있고 모임 장소는 예정 시간보다 반 시간 넉넉하게 예약했습니다.",
+      "same_topic": "낭독회에 새로 오는 분은 입구의 안내판에서 자기 이름을 찾아 명찰을 가져갑니다. 신청할 때 골라 둔 글이 바뀌었다면 접수대에 있는 종이에 새 제목을 써 주세요. 제목을 모아 두면 다음 달에 동네 서점에서 같은 책을 주문할 때 도움이 됩니다. 녹음 파일이 필요한 분은 행사가 끝난 뒤 도서관 사서에게 빈 저장 장치를 맡기면 됩니다.",
+      "unrelated": "산책로를 정비하는 날에는 이른 아침부터 동쪽 입구의 작은 다리를 막습니다. 나무판을 옮기는 동안에는 개울을 따라 난 다른 길로 돌아가면 됩니다. 비가 많이 오면 작업 날짜가 달라질 수 있어 공원 관리인이 전날 저녁 게시판에 새 일정을 붙입니다. 나무판을 모두 고정한 뒤에는 바닥을 한 번 더 살펴보고 사람들이 건널 수 있도록 줄을 걷습니다."
+    }
+  }
+]
