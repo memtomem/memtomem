@@ -158,8 +158,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   3.13+ already did: a directory that does not exist (`"exists": false` in the doctor report,
   `index path does not exist` for `mm index <loop>`), while the other directories index and
   diagnose as usual. `mem_status` also lists a looping `memory_dirs` or `read_only_memory_dirs`
-  entry, and a file queued by `mm index --debounce-window` that has become a loop stays queued
-  for a retry instead of being dropped as skipped. Not covered: a looping `project_memory_dirs`
+  entry, the web UI's reindex and directory status no longer fail on one, and a file queued by
+  `mm index --debounce-window` that has become a loop stays queued for a retry instead of being
+  dropped as skipped. Not covered: a looping `project_memory_dirs`
   entry still raises on 3.12 where the project context is looked up or a project-shaped path is
   classified (measured for `mem_search` and project-scope `mem_add`), and so does a looping
   `memory_dirs` entry in an older config that has not yet had its one-time `auto_discover`

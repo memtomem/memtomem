@@ -17,6 +17,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from memtomem.constants import InvalidNameError, writable_namespace_arg
 from memtomem.errors import NamespaceResolutionError, TransactionOwnedError
 from memtomem.storage.base import WRITER_WAIT_S
+from memtomem.storage.sqlite_helpers import resolve_path
 from memtomem.source_provenance import (
     EXCLUDED_TARGET_DETAIL,
     READ_ONLY_TARGET_DETAIL,
@@ -152,7 +153,7 @@ async def reindex_all(
     """Re-index every registered index root (user-tier + project-tier per ADR-0011)."""
     results: list[dict] = []
     for d in config.indexing.all_index_roots():
-        resolved = d.expanduser().resolve()
+        resolved = resolve_path(d.expanduser())
         if not resolved.is_dir():
             # ``error`` (singular) is kept for existing clients, but it alone
             # never reached ``all_errors`` below — so a registered root that

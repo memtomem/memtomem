@@ -368,3 +368,94 @@ async def test_a_queued_source_that_became_a_loop_stays_queued_and_indexes_once_
     assert second.remaining == 0
     chunks = await comp.storage.list_chunks_by_source(source)
     assert any("indexed after the repair" in c.content for c in chunks)
+
+
+@pytest.mark.asyncio
+async def test_the_drain_also_keeps_a_source_windows_reports_as_unresolvable(
+    bm25_only_components, tmp_path, monkeypatch
+):
+    """Windows fails a link loop with ERROR_CANT_RESOLVE_FILENAME (1921), not ``ELOOP``.
+
+    3.12's ``Path.resolve()`` raised for both, which kept the entry queued. The
+    Windows error is injected for one path so every platform runs the case.
+    """
+    from memtomem.cli import indexing as cli_indexing
+    from memtomem.cli.indexing import _make_indexer
+    from memtomem.indexing import debounce
+
+    comp, mem_dir = bm25_only_components
+    source = mem_dir / "queued.md"
+    queue_file = tmp_path / "debounce.json"
+    debounce.enqueue(str(source), now=100.0, queue_file=queue_file)
+    real_stat = os.stat
+
+    def _stat(path, *args, **kwargs):
+        if os.fspath(path) == os.fspath(resolve_path(source)):
+            exc = OSError(errno.EINVAL, "The name of the file cannot be resolved by the system")
+            exc.winerror = 1921
+            raise exc
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(cli_indexing.os, "stat", _stat)
+
+    result = await debounce.drain_all(indexer=_make_indexer(comp), queue_file=queue_file)
+
+    assert result.skipped == []
+    assert [path for path, _message in result.retryable_errors] == [str(source)]
+    assert result.remaining == 1
+
+
+async def _web(components, method: str, url: str) -> dict:
+    from httpx import ASGITransport, AsyncClient
+
+    from memtomem.web.app import create_app
+    from memtomem.web.deps import require_configured
+
+    app = create_app(lifespan=None, mode="dev")
+    for name in ("storage", "index_engine", "search_pipeline", "config"):
+        setattr(app.state, name, getattr(components, name))
+    app.dependency_overrides[require_configured] = lambda: None
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.request(method, url)
+    assert resp.status_code == 200, resp.text
+    return resp.json()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", LOOP_KINDS)
+async def test_web_reindex_reports_the_loop_and_indexes_the_healthy_root(
+    bm25_only_components, tmp_path, kind
+):
+    comp, mem_dir = bm25_only_components
+    note = mem_dir / "a.md"
+    note.write_text("# A\n\nreindexed beside a loop\n", encoding="utf-8")
+    loop = tmp_path / "looproot"
+    _make_loop(loop, kind)
+    # The loop first: a raise there would stop the healthy root after it.
+    comp.config.indexing.memory_dirs = [loop, mem_dir]
+
+    body = await _web(comp, "POST", "/api/reindex")
+
+    by_path = {entry["path"]: entry for entry in body["results"]}
+    assert by_path[str(resolve_path(loop))]["error"] == "not a directory"
+    chunks = await comp.storage.list_chunks_by_source(note)
+    assert any("reindexed beside a loop" in c.content for c in chunks)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", LOOP_KINDS)
+@pytest.mark.parametrize("field", ["memory_dirs", "read_only_memory_dirs"])
+async def test_web_memory_dir_status_lists_the_loop_beside_the_healthy_root(
+    bm25_only_components, tmp_path, kind, field
+):
+    comp, mem_dir = bm25_only_components
+    loop = tmp_path / "looproot"
+    _make_loop(loop, kind)
+    indexing = comp.config.indexing
+    setattr(indexing, field, [*getattr(indexing, field), loop])
+
+    body = await _web(comp, "GET", "/api/memory-dirs/status")
+
+    paths = {Path(entry["path"]) for entry in body["dirs"]}
+    assert mem_dir in paths or mem_dir.resolve() in paths, paths
+    assert loop in paths or resolve_path(loop) in paths, paths

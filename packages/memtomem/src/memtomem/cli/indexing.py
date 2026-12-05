@@ -479,12 +479,20 @@ class _IndexingStatsError(RuntimeError):
         self.retryable = retryable
 
 
+# Windows reports a link that loops as ERROR_CANT_RESOLVE_FILENAME, not
+# ``ELOOP``; 3.12's ``Path.resolve()`` raised for both.
+_WINERROR_CANT_RESOLVE_FILENAME = 1921
+
+
 def _is_link_loop(path: Path) -> bool:
-    """True when following ``path`` fails with ``ELOOP``."""
+    """True when following ``path`` fails as a symlink loop does."""
     try:
         os.stat(path)
     except OSError as exc:
-        return exc.errno == errno.ELOOP
+        return (
+            exc.errno == errno.ELOOP
+            or getattr(exc, "winerror", None) == _WINERROR_CANT_RESOLVE_FILENAME
+        )
     return False
 
 
