@@ -29,6 +29,8 @@ Covers:
    closed around that read without suspending, which sees committed rows only,
    is evicted from both per-connection caches, and wakes no queued reader.
    Every other task still queues, and a free pooled reader is still taken first.
+   The private reader opens the store ``initialize()`` opened, even after a
+   chdir, and its SQL runs in a worker thread that a cancel waits for.
 """
 
 from __future__ import annotations
@@ -36,7 +38,9 @@ from __future__ import annotations
 import ast
 import asyncio
 import contextlib
+import os
 import sqlite3
+import sys
 import threading
 import time
 from pathlib import Path
@@ -1220,3 +1224,194 @@ async def test_non_owner_still_waits_on_an_exhausted_pool(storage: SqliteBackend
         holder.release.set()
         assert holder.task is not None
         await holder.task
+
+
+def _main_file(conn: sqlite3.Connection) -> str:
+    return next(row[2] for row in conn.execute("PRAGMA database_list") if row[1] == "main")
+
+
+async def _owner_and_sync_private_counts(backend: SqliteBackend) -> tuple[int, int]:
+    """Row counts read by the owner's private reader and by a sync private reader."""
+    async with contextlib.AsyncExitStack() as stack:
+        await _lease_every_pooled_reader(backend, stack)
+
+        async def body() -> int:
+            async with backend._lease_read_db() as db:
+                return db.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+
+        owner_rows = await _in_owned_transaction(backend, body)
+        with backend._lease_read_db_sync() as db:
+            assert all(db is not c for c in backend._read_pool)
+            sync_rows = db.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+    return owner_rows, sync_rows
+
+
+async def test_private_readers_open_the_writers_file_after_a_chdir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """A private reader opens the file the writer opened, not ``sqlite_path`` spelled again."""
+    home, elsewhere = tmp_path / "home", tmp_path / "elsewhere"
+    home.mkdir()
+    elsewhere.mkdir()
+    monkeypatch.chdir(home)
+    backend = SqliteBackend(StorageConfig(sqlite_path="relative.db"), dimension=4)
+    await backend.initialize()
+    try:
+        await backend.upsert_chunks([_make_chunk("in the store", source=tmp_path / "a.md")])
+        monkeypatch.chdir(elsewhere)
+        assert await _owner_and_sync_private_counts(backend) == (1, 1)
+        assert list(elsewhere.iterdir()) == []
+    finally:
+        monkeypatch.chdir(home)
+        await backend.close()
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="not verified: whether the Win32 VFS reports a symlink's target in database_list",
+)
+async def test_private_readers_open_the_writers_file_after_a_symlink_retarget(tmp_path: Path):
+    """Retargeting a symlinked directory after initialize does not move the readers."""
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(first, target_is_directory=True)
+    backend = SqliteBackend(StorageConfig(sqlite_path=str(link / "store.db")), dimension=4)
+    await backend.initialize()
+    try:
+        await backend.upsert_chunks([_make_chunk("in the store", source=tmp_path / "a.md")])
+        link.unlink()
+        link.symlink_to(second, target_is_directory=True)
+        assert await _owner_and_sync_private_counts(backend) == (1, 1)
+        assert list(second.iterdir()) == []
+    finally:
+        await backend.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a ':' in a file name is an NTFS stream")
+async def test_a_file_uri_target_keeps_its_configured_spelling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Readers reopen a ``file:`` target as configured, so URI options are never dropped."""
+    monkeypatch.chdir(tmp_path)
+    backend = SqliteBackend(StorageConfig(sqlite_path="file:literal.db"), dimension=4)
+    await backend.initialize()
+    try:
+        assert backend._reader_target == "file:literal.db"
+        assert backend._db is not None
+        assert {_main_file(c) for c in backend._read_pool} == {_main_file(backend._db)}
+    finally:
+        await backend.close()
+
+
+async def test_pooled_readers_open_the_file_the_writer_opened(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """The pool is bound to the writer's file even if the cwd changes as the writer opens."""
+    import memtomem.storage.sqlite_backend as backend_module
+
+    home, elsewhere = tmp_path / "home", tmp_path / "elsewhere"
+    home.mkdir()
+    elsewhere.mkdir()
+    monkeypatch.chdir(home)
+    real_connect = sqlite3.connect
+    moved: list[bool] = []
+
+    def connect_after_a_chdir(*args, **kwargs):
+        if not moved:
+            moved.append(True)
+            os.chdir(elsewhere)  # the writer's open, right after the path was read
+        return real_connect(*args, **kwargs)
+
+    monkeypatch.setattr(backend_module.sqlite3, "connect", connect_after_a_chdir)
+    backend = SqliteBackend(StorageConfig(sqlite_path="relative.db"), dimension=4)
+    try:
+        await backend.initialize()
+    finally:
+        monkeypatch.setattr(backend_module.sqlite3, "connect", real_connect)
+    try:
+        assert moved == [True]
+        assert backend._db is not None
+        writer_file = _main_file(backend._db)
+        assert Path(writer_file).parent == elsewhere.resolve()
+        assert {_main_file(c) for c in backend._read_pool} == {writer_file}
+        assert list(home.iterdir()) == []
+    finally:
+        monkeypatch.chdir(home)
+        await backend.close()
+
+
+async def test_private_owner_reader_runs_its_sql_in_a_worker_thread(storage: SqliteBackend):
+    """An owner's search on an exhausted pool does not run its SQL on the event loop."""
+    loop_thread = threading.get_ident()
+    async with contextlib.AsyncExitStack() as stack:
+        pool = await _lease_every_pooled_reader(storage, stack)
+
+        def read(conn: sqlite3.Connection) -> tuple[int, int]:
+            return threading.get_ident(), conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+
+        async def body() -> tuple[int, int]:
+            async with storage._lease_read_db() as db:
+                assert all(db is not c for c in pool)
+                return await storage._run_read_in_thread(db, read)
+
+        worker_thread, rows = await _in_owned_transaction(storage, body)
+    assert worker_thread != loop_thread
+    assert rows == 0
+    assert not storage._private_readers
+
+
+async def test_cancelled_owner_keeps_its_private_reader_until_the_worker_returns(
+    storage: SqliteBackend,
+):
+    """The private reader is closed only after its worker thread has finished with it."""
+    loop_thread = threading.get_ident()
+    started, release = threading.Event(), threading.Event()
+    private: list[sqlite3.Connection] = []
+    worker: dict = {}
+
+    def slow(conn: sqlite3.Connection) -> int:
+        worker["thread"] = threading.get_ident()
+        started.set()
+        if worker["thread"] == loop_thread:
+            return -1  # inline: waiting here would block the loop that releases it
+        release.wait(30)
+        try:
+            worker["rows"] = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+        except BaseException as exc:
+            worker["error"] = exc
+            raise
+        return worker["rows"]
+
+    async def owner() -> int:
+        async with storage.transaction():
+            async with storage._lease_read_db() as db:
+                private.append(db)
+                return await storage._run_read_in_thread(db, slow)
+
+    async with contextlib.AsyncExitStack() as stack:
+        pool = await _lease_every_pooled_reader(storage, stack)
+        task = asyncio.create_task(owner())
+        try:
+            assert await asyncio.to_thread(started.wait, 10), "the worker never started"
+            assert worker["thread"] != loop_thread
+            task.cancel()
+            await asyncio.sleep(0.05)
+            task.cancel()
+            await asyncio.sleep(0.05)
+            assert not task.done()
+            assert [id(c) for c in private] == list(storage._private_readers)
+            assert storage._active_readers == len(pool) + 1
+        finally:
+            release.set()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        assert task.cancelled()
+        # The worker queried an open connection; only then was the lease closed.
+        assert "error" not in worker and worker["rows"] == 0
+        with pytest.raises(sqlite3.ProgrammingError):
+            private[0].execute("SELECT 1")
+        assert not storage._private_readers
+        assert storage._active_readers == len(pool)
+    _assert_writer_idle(storage)
