@@ -57,6 +57,27 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **A write is gated on the tier whose directory holds it, not on how its path is spelled
+  (#3268).** Two kinds of target in a `project_shared` tier were gated, and indexed, as a
+  weaker tier, so the write skipped the shared tier's confirmation. One is another case or
+  Unicode form of a registered tier on a filesystem that treats them as one name (macOS,
+  Windows): it was gated and indexed as `user`. The other is a `project_shared` tier
+  registered inside a `project_local` one: it was gated and indexed as `project_local`. MCP `mem_add(file=)` and `mem_batch_add`, `mm add --file`, web
+  `/api/add`, scratch promote with `file`, the LangGraph `MemtomemStore` and
+  `MemtomemHybridStore`, and `langchain-memtomem` now ask which registered tier owns the target
+  by directory identity, and refuse a target whose owning tier differs from the tier its rows
+  would be stored as. So do the writers that judge a derived file, such as the day file, where
+  it resolves: always for a project tier, and for the user tier when a link was followed on the
+  way. `MemtomemBaseStore`, which indexes nothing, treats a `root=` owned by a shared tier as
+  `project_shared` and asks for `confirm_project_shared`. Every surface refuses a target
+  spelled like a registered tier that the filesystem cannot prove to be, or not to be, the same
+  directory (for example when neither exists yet). `resolve_target_scope` raises the new `TargetTierUnknown` for
+  that, and for a target or configured directory that cannot be resolved, where it used to
+  raise `RuntimeError`. Not changed: the indexer still labels files already in a nested shared
+  tier as `project_local`; a `memory_dirs[0]` that is another spelling of a registered tier is
+  not caught; and an alias that differs by more than case and Unicode form, such as a bind
+  mount, is not recognised.
+
 - **A refused `mm upgrade` plan no longer lists any process as one it would stop (#3928).** On
   macOS and Linux, when the first inventory refuses, the run stops and removes nothing, yet
   `--dry-run --json` still filled `would_kill` and `would_remove`, and the text plan printed
@@ -128,8 +149,21 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   stayed searchable. The rewrite now reads the source at most one byte past the limit and
   checks the result's size before writing; either refusal (`source_too_large`) writes nothing.
   The file may have grown since the pre-image was read, so a refusal does not restore that
-  pre-image over another writer's bytes; the web edit and delete answer 409. An append to a file
-  already past the limit is unchanged.
+  pre-image over another writer's bytes; the web edit and delete answer 409.
+- **An entry appended to a source past the index size limit is refused (#3916).** The re-index
+  skips a file over 10 MB, so `mem_add` to such a file wrote the entry and indexed nothing
+  (`Entry chunks: unknown (this write did not index the file)`), and every later entry in that
+  file was unsearchable too. The appends — `mem_add`, `mem_batch_add`, `mem_scratch_promote`,
+  the web add and scratch promote, `mm add`, `mm review` approve, the shell's `add` and the
+  LangGraph store — now refuse (`source_too_large`) a file already past the limit, or an entry
+  that would take it past, and write nothing; the web answers 409. The size is checked on the
+  file the append opens, right before it writes; `mem_add` and `mem_batch_add` also refuse a
+  file their preflight read already past the limit, before taking an idempotency claim.
+  `mm agent share` refuses a copy that would itself be past the limit and creates no file. A
+  day file past 10 MB takes no more entries until it is small enough for one: split it, and
+  reindex the parts so what they hold is searchable. An add
+  to a file whose content the privacy guard blocks is still refused and held as before, not
+  answered with the size refusal.
 - **A Notion or Obsidian import keeps going when indexing one file raises (#3185).** Only a
   redaction refusal or a policy restamp used to be caught: any other exception — a write race
   the engine asks to retry, a sidecar wait that ran out — ended the call early with only that

@@ -404,10 +404,7 @@ qs('save-star-btn').addEventListener('click', () => {
     showToast(t('toast.search_removed'), 'info');
   } else {
     const name = q.length > 40 ? q.slice(0, 40) + '…' : q;
-    const nsFilter = qs('ns-filter').value;
-    const tf = qs('tag-filter').value.trim();
-    const topK = parseInt(qs('top-k').value, 10);
-    list.push({ name, query: q, namespace: nsFilter, tags: tf, topK, ts: new Date().toISOString() });
+    list.push(_savedSearchEntry(name, q));
     _setSavedQueries(list);
     showToast(t('toast.query_saved', { name }), 'success');
   }

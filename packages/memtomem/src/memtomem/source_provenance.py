@@ -59,6 +59,24 @@ def rewrite_too_large_detail(limit: int) -> str:
     )
 
 
+def append_source_too_large_detail(limit: int) -> str:
+    """The refusal for an append to a source already past ``limit`` (#3916)."""
+    return (
+        "source_too_large: the source file is larger than the indexer reads "
+        f"(max {limit // 1024 // 1024} MB), so an entry appended to it would not be searchable; "
+        "nothing was written. Split the file and reindex the parts, then add the entry again."
+    )
+
+
+def append_too_large_detail(limit: int) -> str:
+    """The refusal for an append that would take its source past ``limit`` (#3916)."""
+    return (
+        "source_too_large: this entry would make the source file larger than the indexer reads "
+        f"(max {limit // 1024 // 1024} MB), so it would not be searchable; nothing was written. "
+        "Split the file and reindex the parts first, or add a shorter entry."
+    )
+
+
 class UnsupportedSourceError(OSError):
     """A source read refused for what the path holds; the message is the caller-facing detail.
 
@@ -75,6 +93,16 @@ class RewriteTooLargeError(UnsupportedSourceError):
     Raised inside the rewrite, after the pre-image was read, so the callers'
     rollback must not restore that pre-image: the file may have grown since,
     and restoring would overwrite what another writer added.
+    """
+
+
+class AppendTooLargeError(UnsupportedSourceError):
+    """An append refused at its own open: the size limit, nothing written (#3916).
+
+    The re-index after an append skips a source past the size the indexer
+    reads, so the entry would be on disk and not searchable. Not a
+    ``SourceChangedError``: the file is the one that was judged, so the
+    callers neither hold it as relinked nor roll anything back.
     """
 
 
