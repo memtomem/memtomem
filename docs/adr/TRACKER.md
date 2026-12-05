@@ -45,6 +45,8 @@ pointer so a maintainer can scan due dates without opening each ADR.
 | 0039 §"Open questions" §2 | Free-text supersession — retiring one fact inside a multi-fact day-file chunk | Something starts writing the existing assertion tables outside tests, OR a non-author asks for a free-text correction to retire an old note (criteria in ADR-0039 §"Open questions") | (none — tracked in ADR) | (event-driven) |
 | 0039 §"Open questions" §3 | Scope/namespace attribution for review candidates, and grouping of similar notes across source files in `steward_brief` | A concrete need for a scoped candidate listing or for cross-file grouping; attribution and a bounded grouping detector are designed together (criteria in ADR-0039 §"Open questions") | (none — tracked in ADR) | (event-driven) |
 | 0045 §"Open questions" §1 | Whether the bundled client configurations pass `--shared`, so that sessions share one daemon by default | Search latency beside a long index in one process has been measured AND the option has run in real client sessions long enough to report on (criteria in ADR-0045 §"Open questions") | [#3381](https://github.com/memtomem/memtomem/issues/3381) | (event-driven) |
+| [0047 §Cleanup](0047-memory-file-lock-sidecars.md#cleanup) | A command to remove memory-file sidecars | Ownership and exclusion can be established for the entire sweep | [#2395](https://github.com/memtomem/memtomem/issues/2395) | (event-driven) |
+| [0047 §Relocation](0047-memory-file-lock-sidecars.md#relocation) | Move the lock for managed memory files | A shared identity, compatible migration and missing-parent write guard are demonstrated for a concrete use case | [#2395](https://github.com/memtomem/memtomem/issues/2395) | (event-driven) |
 
 ## Adding a row
 
