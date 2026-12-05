@@ -895,6 +895,7 @@ document.addEventListener('keydown', e => {
 
   // Enter: open selected result detail
   if (e.key === 'Enter') {
+    if (e.target.closest?.('a[href]')) return;
     const selected = document.querySelector('.result-item.selected');
     if (selected) { e.preventDefault(); selected.click(); }
     return;
