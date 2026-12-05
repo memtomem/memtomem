@@ -4253,12 +4253,23 @@ const _NOTE_HTML_ATTRS = [
 
 // The only sanitizer for a note's rendered Markdown (GHSA-2522-j4wr-cx3x).
 function sanitizeNoteHtml(html) {
-  return DOMPurify.sanitize(html, {
+  const note = DOMPurify.sanitize(html, {
     ALLOWED_TAGS: _NOTE_HTML_TAGS,
     ALLOWED_ATTR: _NOTE_HTML_ATTRS,
     ALLOW_DATA_ATTR: false,
     ALLOW_ARIA_ATTR: false,
+    RETURN_DOM: true,
   });
+
+  // Note headings have no anchor IDs. Keep the link text, but don't let a
+  // same-document fragment change the hash that drives the app's tab router.
+  const currentDocument = location.href.split('#', 1)[0];
+  const destination = document.createElement('a');
+  for (const link of note.querySelectorAll('a[href*="#"]')) {
+    destination.href = link.getAttribute('href');
+    if (destination.href.split('#', 1)[0] === currentDocument) link.removeAttribute('href');
+  }
+  return note.innerHTML;
 }
 
 // Sanitized HTML of ``content`` as Markdown, with ``span`` (from
