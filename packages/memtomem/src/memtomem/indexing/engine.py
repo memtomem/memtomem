@@ -281,7 +281,7 @@ def _require_same_source(file_path: Path, source_key: str) -> None:
     back with the raise, or a read that has no transaction to roll back.
 
     Not seen: a swap and swap back between the read and the check, and a swap
-    between ``read_text`` and the resolution taken right after it.
+    between the read and the resolution taken right after it.
     """
     if norm_path(file_path) != source_key:
         raise SourceRelinkedError("Source path now names another file than the one read; retry")
@@ -296,17 +296,85 @@ def _sqlite_busy(exc: BaseException) -> bool:
     return "locked" in text or "busy" in text
 
 
+# ``O_NONBLOCK`` so opening a FIFO put at a source's path does not wait for a
+# writer (POSIX only); it does nothing to a regular file.
+_SOURCE_READ_FLAGS = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+
+
+class _SourceNotRegular(Exception):
+    """The descriptor of a source about to be read is not a regular file."""
+
+
+class _SourceTooLarge(Exception):
+    """A source holds more than ``_MAX_INDEX_FILE_BYTES``; ``size`` is the bytes seen."""
+
+    def __init__(self, size: int) -> None:
+        super().__init__(size)
+        self.size = size
+
+
+def _read_regular_descriptor(descriptor: int) -> tuple[bytes, os.stat_result]:
+    """The content of the regular file behind ``descriptor``, and its ``fstat``.
+
+    The size is checked on the descriptor and again on what was read, since the
+    file can grow in between; at most one byte past the limit is read.
+    """
+    info = os.fstat(descriptor)
+    if not stat_module.S_ISREG(info.st_mode):
+        raise _SourceNotRegular
+    if info.st_size > _MAX_INDEX_FILE_BYTES:
+        raise _SourceTooLarge(info.st_size)
+    chunks: list[bytes] = []
+    remaining = _MAX_INDEX_FILE_BYTES + 1
+    while remaining > 0:
+        block = os.read(descriptor, min(remaining, 1 << 20))
+        if not block:
+            break
+        chunks.append(block)
+        remaining -= len(block)
+    data = b"".join(chunks)
+    if len(data) > _MAX_INDEX_FILE_BYTES:
+        raise _SourceTooLarge(len(data))
+    return data, info
+
+
+def _read_source_bytes(path: str | Path) -> bytes:
+    """Read the source at ``path`` without waiting on a pipe, no further than the limit.
+
+    A symlink is followed. Raises ``OSError`` where the path does not open or
+    read, :class:`_SourceNotRegular` or :class:`_SourceTooLarge`.
+    """
+    descriptor = os.open(path, _SOURCE_READ_FLAGS)
+    try:
+        return _read_regular_descriptor(descriptor)[0]
+    finally:
+        os.close(descriptor)
+
+
+def _source_still_holds(path: Path, content: str) -> bool:
+    """Whether the source at ``path`` still reads as ``content``.
+
+    A path that opens as something other than a regular file, or as a file past
+    the limit, does not. Blocking, but not on a pipe; ``OSError`` propagates.
+    """
+    try:
+        data = _read_source_bytes(path)
+    except (_SourceNotRegular, _SourceTooLarge):
+        return False
+    return indexer_text(data, errors="replace") == content
+
+
 def _opened_text(opened: IO[bytes], name: str) -> str:
     """The text ``Path.read_text`` would give for the file behind ``opened``, which is closed.
 
     For a re-index that reads the file its caller wrote off a descriptor
-    (``written_source``, #3320). One read, decoded as the path read decodes:
-    UTF-8 with universal newlines, invalid bytes replaced after a warning.
-    Closed at once rather than when the pass ends, because an open handle
-    keeps Windows from renaming or deleting the file.
+    (``written_source``, #3320). Read within the limit and decoded as the path
+    read is: UTF-8 with universal newlines, invalid bytes replaced after a
+    warning. Closed at once rather than when the pass ends, because an open
+    handle keeps Windows from renaming or deleting the file.
     """
     with opened:
-        data = opened.read()
+        data, _ = _read_regular_descriptor(opened.fileno())
     return _decoded_source(data, name)
 
 
@@ -341,32 +409,20 @@ def read_stored_source(source_key: str) -> StoredSourceRead | str:
     """
     from memtomem.indexing.source_receipt import content_hash
 
-    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
     try:
-        descriptor = os.open(source_key, flags)
+        descriptor = os.open(source_key, _SOURCE_READ_FLAGS)
     except (OSError, ValueError) as exc:
         return f"cannot be opened ({type(exc).__name__})"
     try:
-        info = os.fstat(descriptor)
-        if not stat_module.S_ISREG(info.st_mode):
-            return "is not a regular file"
-        if info.st_size > _MAX_INDEX_FILE_BYTES:
-            return "is larger than the indexer reads"
-        chunks: list[bytes] = []
-        remaining = _MAX_INDEX_FILE_BYTES + 1
-        while remaining > 0:
-            block = os.read(descriptor, min(remaining, 1 << 20))
-            if not block:
-                break
-            chunks.append(block)
-            remaining -= len(block)
+        data, info = _read_regular_descriptor(descriptor)
+    except _SourceNotRegular:
+        return "is not a regular file"
+    except _SourceTooLarge:
+        return "is larger than the indexer reads"
     except OSError as exc:
         return f"cannot be read ({type(exc).__name__})"
     finally:
         os.close(descriptor)
-    data = b"".join(chunks)
-    if len(data) > _MAX_INDEX_FILE_BYTES:
-        return "is larger than the indexer reads"
     return {
         "content_hash": content_hash(_decoded_source(data, Path(source_key).name)),
         "device": info.st_dev,
@@ -527,6 +583,21 @@ class IndexFileResult(_IndexFileBase, total=False):
     # hit or a completed write. The hold release compares it to the key it
     # snapshotted (#3180).
     source_key: str
+
+
+def _too_large_result(file_path: Path, size: int) -> IndexFileResult:
+    """The result for a source past ``_MAX_INDEX_FILE_BYTES``: reported, rows left as they are."""
+    logger.warning("Skipping %s: file too large (%d bytes)", file_path.name, size)
+    return {
+        "total": 0,
+        "indexed": 0,
+        "skipped": 0,
+        "deleted": 0,
+        "errors": [
+            f"{file_path.name}: file too large ({size // 1024 // 1024}MB,"
+            f" max {_MAX_INDEX_FILE_BYTES // 1024 // 1024}MB)"
+        ],
+    }
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -1427,6 +1498,7 @@ class IndexEngine:
                     append_region=append_region,
                     written_source=written_source,
                     opened=opened,
+                    read_key=hold_key,
                 )
             except PrivacyRejection as exc:
                 await self._hold_blocked_source(path, exc)
@@ -1848,9 +1920,10 @@ class IndexEngine:
         back is seen only when the move lands between the own key's resolution
         and ``file_path``'s, both taken before the locks; before both, they
         agree on the new location, and after both, the leaf is still a regular
-        file. A key stored before Unicode folding (macOS NFD) holds no rows,
-        since the hold uses the folded key, and ``relinked_files`` is 1 all the
-        same (#2907). Every other caller keeps the default and indexes through
+        file. A key still stored in a form from before Unicode folding (macOS
+        NFD; opening the store moves those it can, #2926) holds no rows, since
+        the hold uses the folded key, and ``relinked_files`` is 1 all the same
+        (#2907). Every other caller keeps the default and indexes through
         the link (#3164).
 
         ``written_source`` is for a memory tool that has just written the file
@@ -1890,7 +1963,10 @@ class IndexEngine:
         If ``file_path`` is missing or inaccessible, its existing chunks are
         held outside search until recovery or explicit cleanup (#2498). A
         present nonregular replacement is positively known to be no longer an
-        indexable file and is removed.
+        indexable file and is removed. One put there between the ``stat`` and
+        the read is held instead, and a file that grew past the size limit in
+        between gets the size error the ``stat`` gives; the read waits on
+        neither (#3844).
         """
         # Defense-in-depth: the primary guard lives at the top of
         # ``_index_file`` (covers every caller — watcher, stream endpoint,
@@ -2136,11 +2212,7 @@ class IndexEngine:
         yielding inside it lets another task find the connection taken. The
         in-transaction supersede check therefore reads synchronously on purpose.
         """
-
-        def _read() -> str:
-            return file_path.read_text(encoding="utf-8", errors="replace")
-
-        return await asyncio.to_thread(_read) == content
+        return await asyncio.to_thread(_source_still_holds, file_path, content)
 
     def _canonical_namespace(self, namespace: str | None) -> str:
         """The spelling a namespace has once stored.
@@ -2562,9 +2634,10 @@ class IndexEngine:
         not absent and is held as before.
 
         ``key`` is the stored key of a source the caller already knows
-        (``written_source``, #3320): it is judged and held as given, where the
-        default resolves ``file_path``, which a path relinked since would
-        answer for another source.
+        (``written_source``, #3320, or the one a pass took before its ``stat``,
+        #3844): it is judged and held as given, where the default resolves
+        ``file_path``, which a path relinked since would answer for another
+        source.
         """
         if absent and self._config.retain_missing_dirs:
             if key is None:
@@ -2720,7 +2793,13 @@ class IndexEngine:
         append_region: AppendRegion | None = None,
         written_source: WrittenSource | None = None,
         opened: IO[bytes] | None = None,
+        read_key: str | None = None,
     ) -> IndexFileResult:
+        # ``read_key`` is the source's key as ``_index_file_locked`` took it,
+        # before the ``stat`` below: where the read finds something other than a
+        # regular file, a key resolved only then, or after the ``stat``, would
+        # name the target of a link put there since (#3844).
+        #
         # ``opened`` is the descriptor of the file ``written_source`` names,
         # already checked to be that file (``_index_file_locked``, #3320). With
         # it, the stat and the read below come off the descriptor, the pass is
@@ -2872,27 +2951,17 @@ class IndexEngine:
                 "excluded": True,
             }
 
-        file_size = stat_result.st_size
-        if file_size > _MAX_INDEX_FILE_BYTES:
-            logger.warning("Skipping %s: file too large (%d bytes)", file_path.name, file_size)
-            return {
-                "total": 0,
-                "indexed": 0,
-                "skipped": 0,
-                "deleted": 0,
-                "errors": [
-                    f"{file_path.name}: file too large ({file_size // 1024 // 1024}MB,"
-                    f" max {_MAX_INDEX_FILE_BYTES // 1024 // 1024}MB)"
-                ],
-            }
+        if stat_result.st_size > _MAX_INDEX_FILE_BYTES:
+            return _too_large_result(file_path, stat_result.st_size)
 
-        # Universal newlines, deliberately. Every reader downstream of this one
-        # is *specified* over the text ``read_text`` yields, and says so:
+        # Universal newlines, deliberately: both reads below decode through
+        # ``indexer_text``, which yields what ``read_text`` would. Every reader
+        # downstream is *specified* over that text, and says so:
         # ``indexing/redaction_exemption.indexer_text`` calls that parity
         # structural rather than a second implementation of the translation
         # (#2310), and ``chunking/markdown._FRONT_MATTER_RE`` is this repo's
-        # definition of frontmatter. Reading with ``newline=""`` leaves ``\r``
-        # in the text and every one of them silently stops matching: a
+        # definition of frontmatter. Keeping ``\r`` in the text would make
+        # every one of them silently stop matching: a
         # CRLF-authored note loses its tags, its validity window and its
         # ``redaction:`` declaration, a lone-CR source desynchronises the
         # ``\n``-built line table in ``chunking/bounded``, and every CRLF file
@@ -2901,20 +2970,23 @@ class IndexEngine:
         read_started = time.monotonic()
         try:
             if opened is None:
-                content = file_path.read_text(encoding="utf-8")
+                content = _decoded_source(_read_source_bytes(file_path), file_path.name)
             else:
                 content = _opened_text(opened, file_path.name)
-        except UnicodeDecodeError:
-            logger.warning("Non-UTF-8 content in %s, replacing invalid bytes", file_path.name)
-            content = file_path.read_text(encoding="utf-8", errors="replace")
+        except _SourceTooLarge as exc:
+            # Grown past the limit since the ``stat``.
+            return _too_large_result(file_path, exc.size)
         except (FileNotFoundError, NotADirectoryError):
             # Unlinked between stat and read (TOCTOU). (#1566)
             return await self._delete_missing_source(file_path, path_scope=path_scope)
-        except IsADirectoryError:
-            # The leaf path was replaced by a directory: ``stat`` succeeded on
-            # the dir and the read failed. Something is at the path, so a
-            # retain dir does not show it as an archive (#2833).
-            return await self._delete_missing_source(file_path, path_scope=path_scope, absent=False)
+        except _SourceNotRegular:
+            # Replaced since the ``stat`` by a directory, a pipe or a device,
+            # or by a link to one. Held rather than deleted, under ``read_key``;
+            # the next pass's ``stat`` judges what stands there. Something is at
+            # the path, so a retain dir does not show it as an archive (#2833).
+            return await self._delete_missing_source(
+                file_path, path_scope=path_scope, absent=False, key=read_key
+            )
         except OSError as exc:
             held = await self._hold_waiting(file_path, f"read_error:{exc.errno}", key=written_key)
             return {
@@ -3376,10 +3448,11 @@ class IndexEngine:
         if change is not None and (diff_result.to_upsert or held_scope_lost):
             # Held under the key this pass writes and ``_index_file_locked``
             # releases. Rows stored only under a legacy NFD spelling are
-            # judged above but not held: no clean pass would ever release that
-            # key. They keep their stored project scope, readable only there,
-            # but stay searchable with the content they were indexed from; the
-            # NFC/NFD key split behind that predates this check (#2926).
+            # judged above but not held: no index pass releases that key. They
+            # keep their stored project scope, readable only there, but stay
+            # searchable with the content they were indexed from. Opening the
+            # store moves a source stored only under such a key to the folded
+            # key, so this is left to one it could not move (#2926).
             key = source_key
             held = await self._hold_waiting(file_path, SCOPE_LOST_HOLD, key=key)
             logger.warning(
@@ -3619,7 +3692,7 @@ class IndexEngine:
                 # then finds the connection taken ("SQLite transaction is owned
                 # by another task"). The read is a bounded cost paid once per
                 # actually-mutated file.
-                if file_path.read_text(encoding="utf-8", errors="replace") != content:
+                if not _source_still_holds(file_path, content):
                     raise RetryableError("Source changed while indexing; retry latest generation")
                 if len(persisted_upserts) == len(diff_result.to_upsert):
                     record(
@@ -4337,8 +4410,10 @@ class IndexEngine:
         Returns whether rows were held. A source with no chunks holds nothing,
         and neither do rows stored under a key from before Unicode folding
         (macOS NFD): the hold uses the folded key, as every stored-key hold
-        does, because one placed under the unfolded key would never lift
-        (#2907). Those rows stay searchable.
+        does, because no index pass releases one placed under the unfolded key
+        (#2907). Those rows stay searchable. Opening the store moves such a
+        source to the folded key when nothing else answers to that key and the
+        move changes no row's visibility (#2926).
         The hold moves the store's visibility epoch, which is what makes the
         search pipeline drop its warmed answers; no caller has to. A hold that
         fails is logged and reported as ``False``: the write is refused either

@@ -20,8 +20,10 @@ import functools
 import hashlib
 import itertools
 import logging
+import os
 import re
 import stat as stat_mod
+import unicodedata
 import uuid
 from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
@@ -52,6 +54,147 @@ class MemoryScopeError(ValueError):
     plain string error messages for MCP tool returns) catch and rewrap
     so each layer surfaces user-facing errors in its native vocabulary.
     """
+
+
+class TargetTierUnknown(Exception):
+    """Which registered tier owns a target could not be established.
+
+    A configured directory or the target could not be resolved, or a registered
+    tier and the target are spelled alike but differently (another case, another
+    Unicode form) and the filesystem could not prove whether they are one
+    directory. Refused rather than guessed: a guess of ``user`` is the bypass
+    #3268 is about. The message names no path, since a configured one may be
+    another project's.
+    """
+
+
+_TIER_LEAVES = {"memories": "project_shared", "memories.local": "project_local"}
+
+
+def _registered_root_tier(root: Path) -> str | None:
+    """The tier a resolved registered root names by its innermost tier marker.
+
+    The innermost ``<P>/.memtomem/<memories|memories.local>`` pair in the root's
+    own components decides, with a non-empty ``<P>``, so a shared tier
+    registered inside a local one is shared and a registered subdirectory of a
+    tier is that tier. A root with no such pair names no tier.
+
+    Pairs are found with case and Unicode form folded, so the innermost one is
+    found however it is spelled. When that innermost pair is not spelled
+    exactly, the root names a tier only on a filesystem that folds names, and
+    stepping past it to an outer pair would read a shared tier as the local
+    one around it: that is refused rather than decided.
+
+    Raises:
+        TargetTierUnknown: The innermost tier marker is spelled in another case
+            or Unicode form.
+    """
+    parts = root.parts
+    marker, leaves = _fold(".memtomem"), {_fold(leaf): leaf for leaf in _TIER_LEAVES}
+    for i in range(len(parts) - 1, 1, -1):
+        leaf = leaves.get(_fold(parts[i]))
+        if leaf is None or _fold(parts[i - 1]) != marker or not Path(*parts[: i - 1]).name:
+            continue
+        if parts[i] == leaf and parts[i - 1] == ".memtomem":
+            return _TIER_LEAVES[leaf]
+        raise TargetTierUnknown(
+            "A registered indexing.project_memory_dirs entry is spelled as a memory tier "
+            "only in another case or Unicode form. Register the tier at its "
+            "<project>/.memtomem/memories or memories.local path."
+        )
+    return None
+
+
+def _fold(part: str) -> str:
+    return unicodedata.normalize("NFC", part).casefold()
+
+
+def _folded(path: Path) -> tuple[str, ...]:
+    return tuple(_fold(part) for part in path.parts)
+
+
+def _same_directory(a: Path, b: Path) -> bool | None:
+    """Whether two differently spelled paths name one directory entry.
+
+    ``True`` or ``False`` only when the filesystem proves it. When exactly one
+    of them exists they are two names: a filesystem that made them one would
+    have both. ``None`` when neither exists, a ``stat`` fails for another
+    reason, or the filesystem reports no inode (``st_ino == 0``) — no identity
+    rather than a shared one, as ``sqlite_helpers._source_identity`` reads it.
+    """
+    infos: list[os.stat_result | None] = []
+    for path in (a, b):
+        try:
+            infos.append(os.stat(path))
+        except (FileNotFoundError, NotADirectoryError):
+            infos.append(None)
+        except (OSError, ValueError):
+            return None
+    first, second = infos
+    if first is None and second is None:
+        return None
+    if first is None or second is None:
+        return False
+    if first.st_ino == 0 or second.st_ino == 0:
+        return None
+    return (first.st_dev, first.st_ino) == (second.st_dev, second.st_ino)
+
+
+def _resolved_roots(project_memory_dirs: Iterable[Path | str]) -> list[Path]:
+    try:
+        return [Path(str(d)).expanduser().resolve() for d in project_memory_dirs]
+    except (OSError, RuntimeError, ValueError):
+        raise TargetTierUnknown(
+            "An indexing.project_memory_dirs entry could not be resolved, so which "
+            "memory tier the target is in is unknown."
+        ) from None
+
+
+def project_tier_owning(path: Path, project_memory_dirs: Iterable[Path | str]) -> str | None:
+    """The registered project tier that owns resolved ``path``, by directory, or ``None``.
+
+    ``path`` and its ancestors are asked deepest first, so the most specific
+    registered root decides. An ancestor is a registered root when it is spelled
+    the same, component for component and case kept, or when the two are spelled
+    alike once case and Unicode form are folded and the filesystem proves them
+    one directory (#3268). Only a proven match decides; a match that cannot be
+    proven either way raises, so an unproven deeper tier can never weaken the
+    tier of a proven ancestor. The registered root's own tier marker names the
+    tier, not a pattern over the target's spelling.
+
+    Raises:
+        TargetTierUnknown: A registered root cannot be resolved; an alike-spelled
+            root cannot be proven the same directory or a different one; two
+            tiers are proven at one directory; or the root that owns ``path``
+            is itself spelled as a tier only once folded, so its tier is unclear.
+    """
+    roots = [(root, _folded(root)) for root in _resolved_roots(project_memory_dirs)]
+    for ancestor in (path, *path.parents):
+        folded = _folded(ancestor)
+        # A list, not a set: Windows ``Path`` equality folds case, and two
+        # registrations spelled apart must both be asked.
+        owners: list[Path] = []
+        for root, root_folded in roots:
+            if ancestor.parts == root.parts:
+                owners.append(root)
+            elif folded == root_folded:
+                same = _same_directory(ancestor, root)
+                if same is None:
+                    raise TargetTierUnknown(
+                        "The target is spelled like a registered memory tier in another "
+                        "case or Unicode form, and whether they are one directory could "
+                        "not be told. Spell the target as the tier is registered."
+                    )
+                if same:
+                    owners.append(root)
+        tiers = {tier for tier in map(_registered_root_tier, owners) if tier is not None}
+        if len(tiers) > 1:
+            raise TargetTierUnknown(
+                "Registered memory tiers of different kinds name the same directory."
+            )
+        if tiers:
+            return tiers.pop()
+    return None
 
 
 def project_tier_user_base_error(base: Path, scope: str) -> str:
@@ -259,16 +402,29 @@ def resolve_scope_target(
     for a caller that classifies the resolved target and gates that tier
     itself.
 
+    With a ``scope``, the resolved target must also be owned by that tier's
+    directory (:func:`project_tier_owning`), not only be spelled like it: a link
+    can lead into a shared tier registered inside a local one, or to another
+    spelling of a registered tier (#3268). For a project scope that is always
+    asked. For ``user`` it is asked only when resolving changed the path, so an
+    ordinary day file does not depend on every registered root resolving.
+
     The check is made when the target is chosen; nothing binds it to the
     later ``open``, so a link swapped in between is not caught.
 
     Raises:
-        MemoryScopeError: When the resolved target is outside ``base``, or
-            classifies to a scope other than ``scope``.
+        MemoryScopeError: When the resolved target is outside ``base``,
+            classifies to a scope other than ``scope``, or is owned by another
+            tier or by a tier that cannot be established.
     """
+    resolved_base = base.resolve()
     target = (base / name).resolve()
-    if target.is_relative_to(base.resolve()) and (
-        scope is None or classify_scope(target, project_memory_dirs)[0] == scope
+    if target.is_relative_to(resolved_base) and (
+        scope is None
+        or (
+            _classified_as(target, scope, project_memory_dirs)
+            and _owned_as(target, scope, resolved_base / name, project_memory_dirs)
+        )
     ):
         return target
     where = "the memory directory" if scope is None else f"the {scope} memory directory"
@@ -277,6 +433,38 @@ def resolve_scope_target(
         "was written. Remove the link on that path, or replace it with a regular file "
         "or directory."
     )
+
+
+def _classified_as(target: Path, scope: str, project_memory_dirs: Sequence[Path | str]) -> bool:
+    """Whether ``classify_scope`` reads ``target`` as ``scope``, refusing without a path.
+
+    A project-shaped target makes the classifier resolve every registered root,
+    and the error an unresolvable one raises names it.
+    """
+    try:
+        return classify_scope(target, project_memory_dirs)[0] == scope
+    except (OSError, RuntimeError, ValueError):
+        raise MemoryScopeError(
+            "An indexing.project_memory_dirs entry could not be resolved, so which memory "
+            "tier the target is in is unknown. Nothing was written."
+        ) from None
+
+
+def _owned_as(
+    target: Path, scope: str, spelled: Path, project_memory_dirs: Sequence[Path | str]
+) -> bool:
+    """Whether the tier that owns ``target`` by directory is ``scope``.
+
+    ``user`` is not asked when ``target`` is ``spelled`` component for
+    component: no link was followed, so the target is where its caller chose.
+    """
+    if scope == "user" and target.parts == spelled.parts:
+        return True
+    try:
+        owner = project_tier_owning(target, project_memory_dirs)
+    except TargetTierUnknown as exc:
+        raise MemoryScopeError(f"{exc} Nothing was written.") from None
+    return (owner or "user") == scope
 
 
 def explicit_target_tier_refusal(
@@ -297,10 +485,6 @@ def explicit_target_tier_refusal(
     ADR-0042 published so that it is not copied). Any other tier is refused,
     with or without that tier's confirmation, as the day file is (#2807).
 
-    The tier is decided by spelling, so an alias of a registered tier (another
-    case, another Unicode form) passes as ``user`` here as it does on every
-    surface (#3268).
-
     ``scope_hint`` renders, in the caller's vocabulary, how to write with a
     tier's own scope.
     """
@@ -314,9 +498,7 @@ def explicit_target_tier_refusal(
         tier = resolve_target_scope(target, list(memory_dirs), list(project_memory_dirs))
     except (TierWouldNotRoundTrip, UnregisteredProjectTarget) as exc:
         return f"{exc} Nothing was written."
-    except (OSError, RuntimeError) as exc:
-        # A configured root that cannot be resolved (on POSIX ``~nobody/...``
-        # raises ``RuntimeError`` from ``expanduser``) leaves the tier unknown.
+    except TargetTierUnknown as exc:
         return f"Could not tell which memory tier {target} is in ({exc}); nothing was written."
     if tier == scope:
         return None
