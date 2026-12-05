@@ -43,6 +43,7 @@ from memtomem.source_provenance import (
     SOURCE_READ_ONLY_DETAIL,
     STALE_SOURCE_PROVENANCE_DETAIL,
     UNMANAGED_SOURCE_DETAIL,
+    AppendTooLargeError,
     RewriteTooLargeError,
     StaleSourceProvenanceError,
     UnsupportedSourceError,
@@ -58,6 +59,7 @@ from memtomem.tools.memory_writer import (
     SourcePathChangedError,
     StoredReadOnlyError,
     WrittenSource,
+    append_size_refusal,
     explain_read_only_span,
     non_lf_line_break_refusal,
     open_fence_delete_refusal,
@@ -901,6 +903,15 @@ _UNRESOLVABLE_FILE_ERROR = "Error: file= could not be resolved; nothing was writ
 _UNRESOLVABLE_ROOTS_ERROR = (
     "Error: a configured memory directory could not be resolved; nothing was written."
 )
+_OTHER_TIER_SPELLING_ERROR = (
+    "Error: file= is spelled as one memory tier but lies in another (another case or "
+    "Unicode form of a registered tier, or a shared tier registered inside a local one); "
+    "nothing was written. Spell the target as its tier is registered."
+)
+_UNKNOWN_TIER_ERROR = (
+    "Error: could not tell which memory tier file= is in; nothing was written. Spell the "
+    "target as its tier is registered, and check indexing.project_memory_dirs."
+)
 
 
 def _same_spelling(spelled: PurePath, resolved: PurePath) -> bool:
@@ -1104,6 +1115,23 @@ def _judge_explicit_file(
         inferred_scope, inferred_root = classify_scope(target, pmdirs)
     except (OSError, RuntimeError, ValueError):
         return _UNRESOLVABLE_ROOTS_ERROR
+    # The tier inferred from the spelling must also be the tier whose
+    # directory owns the target (#3268): another case or Unicode form of a
+    # registered tier, or a shared tier registered inside a local one, is
+    # spelled as one tier and stored in another.
+    from memtomem.integrations.langgraph import (
+        TargetTierUnknown,
+        TierWouldNotRoundTrip,
+        UnregisteredProjectTarget,
+        resolve_target_scope,
+    )
+
+    try:
+        resolve_target_scope(target, app.config.indexing.memory_dirs, pmdirs)
+    except (TierWouldNotRoundTrip, UnregisteredProjectTarget):
+        return _OTHER_TIER_SPELLING_ERROR
+    except TargetTierUnknown:
+        return _UNKNOWN_TIER_ERROR
     return target, cast(TargetScope, inferred_scope), inferred_root
 
 
@@ -1532,6 +1560,13 @@ async def _mem_add_core(
                             "Retry to write to a new file.",
                             None,
                         )
+                    # A file the preflight read already past the size the indexer
+                    # reads would take an entry it never indexes (#3916). Ahead of
+                    # the claim, like the refusals above; the append's own open
+                    # decides the rest (a file grown since, an entry that crosses).
+                    size_err = append_size_refusal(len(judged.data), 0)
+                    if size_err is not None:
+                        return (f"Error: {size_err}", None)
                     # Idempotency claim under the lock (issue #1573). The claim is a
                     # global (tool, key) row, not a file lock, so it also blocks a
                     # concurrent same-key call that targets a *different* file: exactly
@@ -1565,6 +1600,11 @@ async def _mem_add_core(
                             await _release_idempotency_claim(app, ledger_tool, idempotency_key)
                         refusal = await _changed_append_refusal(app, target, judged, op="mem_add")
                         return (refusal, None)
+                    except AppendTooLargeError as exc:
+                        # Nothing was written, and the file is the one judged: no hold.
+                        if idempotency_key is not None:
+                            await _release_idempotency_claim(app, ledger_tool, idempotency_key)
+                        return (f"Error: {exc}", None)
                     except Exception:
                         if idempotency_key is not None:
                             await _release_idempotency_claim(app, ledger_tool, idempotency_key)
@@ -2893,6 +2933,13 @@ async def mem_batch_add(
                     )
                     if refusal is not None:
                         return refusal
+                    # As in ``_mem_add_core`` (#3916): a file already past the size
+                    # the indexer reads is refused before the claim. A batch of only
+                    # empty entries writes nothing, so it is not refused.
+                    if any(_entry_fields(entry)[1] for entry in entries):
+                        size_err = append_size_refusal(len(judged.data), 0)
+                        if size_err is not None:
+                            return f"Error: {size_err}"
                     # Idempotency claim under the lock (issue #1573), same protocol as
                     # ``_mem_add_core``: the global (tool, key) claim blocks a concurrent
                     # same-key batch even when it targets a different file. Taken after
@@ -2917,6 +2964,10 @@ async def mem_batch_add(
                         return await _changed_append_refusal(
                             app, target, judged, op="mem_batch_add"
                         )
+                    except AppendTooLargeError as exc:
+                        if idempotency_key is not None:
+                            await _release_idempotency_claim(app, "mem_batch_add", idempotency_key)
+                        return f"Error: {exc}"
                     except Exception:
                         if idempotency_key is not None:
                             await _release_idempotency_claim(app, "mem_batch_add", idempotency_key)

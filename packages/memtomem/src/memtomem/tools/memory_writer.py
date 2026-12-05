@@ -22,9 +22,12 @@ from uuid import uuid4
 
 from memtomem.source_provenance import (
     SOURCE_NOT_REGULAR_DETAIL,
+    AppendTooLargeError,
     RewriteTooLargeError,
     StaleSourceProvenanceError,
     UnsupportedSourceError,
+    append_source_too_large_detail,
+    append_too_large_detail,
     rewrite_too_large_detail,
     source_span_hash,
     source_too_large_detail,
@@ -410,19 +413,58 @@ def append_blocks(file_path: Path, blocks: Sequence[str], *, judged: JudgedSourc
     The identity is taken from the open descriptor before anything is written
     through it, so a file this call created is named by what was created, not
     by a later look at the path.
+
+    **The result must fit the size the indexer reads** (#3916). The re-index
+    skips a source past ``_MAX_INDEX_FILE_BYTES`` and says so only in its
+    stats, so an entry appended to one would be on disk and not searchable,
+    and so would every entry after it. A file already past the limit, or one
+    this text would take past it, raises :class:`AppendTooLargeError` with
+    nothing written: a new file before it is created, and either file on the
+    open descriptor right before the write, since the file can have grown
+    since the preflight read it. The ``fstat`` and the write are still two
+    operations: a writer that does not take this source's sidecar (another
+    program, or a memtomem writer through a hard-linked alias, whose sidecar
+    is another path's) can grow the file between them.
     """
     if not blocks:
         return Appended("", WrittenSource(judged.source_path, judged.identity))
     text = "".join(blocks)
+    size = _written_size(text, crlf=os.name == "nt")
     if judged.existed:
         handle = _open_judged_existing(file_path, judged)
     else:
+        # Before the create, so a refused append leaves no empty file behind.
+        _refuse_too_large_append(0, size)
         handle = _create_judged(judged.source_path)
     with handle:
         info = os.fstat(handle.fileno())
+        _refuse_too_large_append(info.st_size, size)
         handle.write(text)
     identity = None if info.st_ino == 0 else (info.st_dev, info.st_ino)
     return Appended(text, WrittenSource(judged.source_path, identity))
+
+
+def append_size_refusal(existing: int, size: int) -> str | None:
+    """Why appending ``size`` bytes to a file of ``existing`` bytes may not be done, or ``None``.
+
+    ``size`` is what the write puts on disk (:func:`_written_size`). The
+    indexer skips only a file larger than the limit, so landing on it is fine.
+    """
+    # Imported here: the engine imports this module.
+    from memtomem.indexing.engine import _MAX_INDEX_FILE_BYTES
+
+    limit = _MAX_INDEX_FILE_BYTES
+    if existing > limit:
+        return append_source_too_large_detail(limit)
+    if existing + size > limit:
+        return append_too_large_detail(limit)
+    return None
+
+
+def _refuse_too_large_append(existing: int, size: int) -> None:
+    refusal = append_size_refusal(existing, size)
+    if refusal is not None:
+        raise AppendTooLargeError(refusal)
 
 
 def append_entry(
@@ -1522,7 +1564,11 @@ def read_for_append(file_path: Path) -> JudgedSource:
     takes them, or ``b""`` and no identity when there is no file yet: a file
     that does not exist holds nothing. A path that opens as something other
     than a regular file raises ``UnsupportedSourceError``; one that does not
-    open raises its own ``OSError``. The size is not limited. The resolution
+    open raises its own ``OSError``. The size is not limited: the preflight
+    judges the whole file, and a refusal there holds the source's chunks,
+    which a size refusal ahead of it would skip. The append refuses a file
+    past the size the indexer reads at its own open (:func:`append_blocks`,
+    #3916). The resolution
     follows at once and is the path the preflight judges the bytes under
     (``source_path``); a resolution that raises ``OSError`` gives ``file_path``
     as given. Call it as one worker-thread call, so

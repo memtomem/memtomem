@@ -2494,7 +2494,11 @@ class SqliteBackend(
         return self._row_to_chunk(row)
 
     async def get_chunks_batch(
-        self, chunk_ids: Sequence[UUID], *, exclude_withheld: bool = False
+        self,
+        chunk_ids: Sequence[UUID],
+        *,
+        exclude_withheld: bool = False,
+        read_writer: bool = False,
     ) -> dict[UUID, Chunk]:
         """Fetch multiple chunks by ID.
 
@@ -2507,22 +2511,34 @@ class SqliteBackend(
         ``exclude_withheld`` is :meth:`get_chunk`'s, applied in each query.
         Inside the caller's own ``transaction()`` this reads the writer, so a
         write gate taken under that lock sees the rows as they are now, not a
-        pool connection's older snapshot.
+        pool connection's older snapshot. ``read_writer`` is :meth:`get_chunk`'s,
+        for a caller outside a transaction about to act on the rows.
         """
         if not chunk_ids:
             return {}
         # ``dict.fromkeys`` rather than ``set`` so the query sees a stable
         # order — same rows either way, but reproducible in a log or a trace.
         ids_str = list(dict.fromkeys(str(cid) for cid in chunk_ids))
-        out: dict[UUID, Chunk] = {}
         withheld = f" AND {NOT_WITHHELD_CHUNKS}" if exclude_withheld else ""
+        if read_writer:
+            # The batches run with no ``await`` between them, as the writer
+            # handout requires.
+            return self._chunks_by_id(
+                await self._get_db_when_idle(wait=WRITER_WAIT_S), ids_str, withheld
+            )
         async with self._lease_txn_read_db() as db:
-            for batch in _param_batches(ids_str):
-                rows = db.execute(
-                    f"SELECT * FROM chunks WHERE id IN ({placeholders(len(batch))}){withheld}",  # nosec B608
-                    batch,
-                ).fetchall()
-                out.update({UUID(row[0]): self._row_to_chunk(row) for row in rows})
+            return self._chunks_by_id(db, ids_str, withheld)
+
+    def _chunks_by_id(
+        self, db: sqlite3.Connection, ids_str: list[str], withheld: str
+    ) -> dict[UUID, Chunk]:
+        out: dict[UUID, Chunk] = {}
+        for batch in _param_batches(ids_str):
+            rows = db.execute(
+                f"SELECT * FROM chunks WHERE id IN ({placeholders(len(batch))}){withheld}",  # nosec B608
+                batch,
+            ).fetchall()
+            out.update({UUID(row[0]): self._row_to_chunk(row) for row in rows})
         return out
 
     async def delete_chunks(

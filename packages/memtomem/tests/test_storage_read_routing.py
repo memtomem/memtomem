@@ -242,19 +242,31 @@ async def test_namespace_scope_probe_in_a_transaction_reads_past_an_open_pool_st
             assert await storage.list_scopes_by_namespace("routed") == {"project_shared"}
 
 
-async def test_get_chunk_read_writer_reads_past_an_open_pool_statement(storage, monkeypatch):
+async def _read_one(storage, method: str, chunk_id, **kwargs):
+    """One chunk by id through ``get_chunk`` or ``get_chunks_batch``, the same flags passed."""
+    if method == "get_chunk":
+        return await storage.get_chunk(chunk_id, **kwargs)
+    return (await storage.get_chunks_batch([chunk_id], **kwargs)).get(chunk_id)
+
+
+_ID_READS = pytest.mark.parametrize("method", ["get_chunk", "get_chunks_batch"])
+
+
+@_ID_READS
+async def test_read_writer_reads_past_an_open_pool_statement(storage, monkeypatch, method):
     """``read_writer=True`` sees the commit; the default read stays on the pool."""
     chunk = _chunk("shared.md")
     await storage.upsert_chunks([chunk])
     with pool_reader_mid_statement(storage, monkeypatch):
         _commit_scope(storage, chunk.id, "project_shared")
-        pooled = await storage.get_chunk(chunk.id)
-        fresh = await storage.get_chunk(chunk.id, read_writer=True)
+        pooled = await _read_one(storage, method, chunk.id)
+        fresh = await _read_one(storage, method, chunk.id, read_writer=True)
     assert pooled is not None and pooled.metadata.scope == "user"
     assert fresh is not None and fresh.metadata.scope == "project_shared"
 
 
-async def test_get_chunk_read_writer_times_out_on_a_foreign_owner(storage, monkeypatch):
+@_ID_READS
+async def test_read_writer_times_out_on_a_foreign_owner(storage, monkeypatch, method):
     from memtomem.errors import TransactionOwnedError
 
     chunk = _chunk("held.md")
@@ -271,20 +283,21 @@ async def test_get_chunk_read_writer_times_out_on_a_foreign_owner(storage, monke
     await entered.wait()
     try:
         with pytest.raises(TransactionOwnedError):
-            await storage.get_chunk(chunk.id, read_writer=True)
+            await _read_one(storage, method, chunk.id, read_writer=True)
         # The pool read does not wait for the writer at all.
-        assert await storage.get_chunk(chunk.id) is not None
+        assert await _read_one(storage, method, chunk.id) is not None
     finally:
         release.set()
         await task
 
 
-async def test_get_chunk_read_writer_by_the_owner_reads_its_own_writes(storage):
+@_ID_READS
+async def test_read_writer_by_the_owner_reads_its_own_writes(storage, method):
     chunk = _chunk("owned.md")
     await storage.upsert_chunks([chunk])
     async with storage.transaction():
         storage._get_db().execute(
             "UPDATE chunks SET scope='project_shared' WHERE id=?", (str(chunk.id),)
         )
-        fresh = await storage.get_chunk(chunk.id, read_writer=True)
+        fresh = await _read_one(storage, method, chunk.id, read_writer=True)
     assert fresh is not None and fresh.metadata.scope == "project_shared"

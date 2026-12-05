@@ -93,6 +93,7 @@ def _public_markdown() -> list[Path]:
     """Tracked public docs whose links and command examples are contractual."""
     roots = [
         _README,
+        _REPO_ROOT / "README.ko.md",
         _PYPI_README,
         _PLUGIN_README,
         _NOTEBOOKS_README,
