@@ -85,12 +85,35 @@ function _namespaceDropdownBuckets(namespaces) {
 // Namespace filter dropdowns + Namespaces tab
 // ---------------------------------------------------------------------------
 
-async function loadNamespaceDropdowns() {
+let _namespaceDropdownGen = 0;
+let _namespaceDropdownLoad = null;
+let _namespaceDropdownsLoaded = false;
+
+function _namespaceDropdownReadiness() {
+  return _namespaceDropdownLoad?.promise ?? _namespaceDropdownsLoaded;
+}
+
+function loadNamespaceDropdowns() {
+  const gen = ++_namespaceDropdownGen;
+  // Share the wait across overlapping loads. A superseded request can be
+  // slower than the latest one (or never finish), so only the latest settles it.
+  if (!_namespaceDropdownLoad) {
+    let finish;
+    const promise = new Promise(resolve => { finish = resolve; });
+    _namespaceDropdownLoad = { promise, finish };
+  }
+  const { promise } = _namespaceDropdownLoad;
+  _loadNamespaceDropdowns(gen);
+  return promise;
+}
+
+async function _loadNamespaceDropdowns(gen) {
   // GET /api/namespaces is mounted in both prod and dev tiers via the
   // namespaces_read router (web/app.py _PROD_ROUTERS). The admin (CRUD)
   // surface stays dev-only — see loadNamespacesTab below.
   try {
     const data = await api('GET', '/api/namespaces');
+    if (gen !== _namespaceDropdownGen) return;
     const namespaces = data.namespaces || [];
     const buckets = _namespaceDropdownBuckets(namespaces);
     ['ns-filter', 'tl-namespace', 'exp-namespace'].forEach(id => {
@@ -125,7 +148,18 @@ async function loadNamespaceDropdowns() {
         if (sel.value !== current) sel.value = '';
       }
     });
-  } catch (e) { console.warn('[ns-dropdown]', e); }
+    _namespaceDropdownsLoaded = true;
+  } catch (e) {
+    if (gen !== _namespaceDropdownGen) return;
+    _namespaceDropdownsLoaded = false;
+    console.warn('[ns-dropdown]', e);
+  } finally {
+    if (gen === _namespaceDropdownGen) {
+      const { finish } = _namespaceDropdownLoad;
+      _namespaceDropdownLoad = null;
+      finish();
+    }
+  }
 }
 
 // Tab-switch triggers (app.js activateTab) and mutation handlers below
