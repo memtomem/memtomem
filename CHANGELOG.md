@@ -66,6 +66,17 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   opened for that read and closed after it. It still sees only committed rows, as a pooled
   reader does; other tasks queue for the pool as before.
 
+- **A refused `mm upgrade` plan no longer lists any process as one it would stop (#3928).** On
+  macOS and Linux, when the first inventory refuses, the run stops and removes nothing, yet
+  `--dry-run --json` still filled `would_kill` and `would_remove`, and the text plan printed
+  `Stop running …` and `Remove stale …`, also for a holder the inventory refused. Both arrays are
+  now empty, for every holder. The text plan says it is refused, lists each server and Web UI pid
+  lock it found held (not the shared compatibility lock) as `not stopped or removed`, with the pid
+  its file records or `?`, and drops the line about recycling processes after the reinstall. A
+  lock whose probe failed appears only in the diagnostics. The diagnostics, `would_install` and
+  the exit status are unchanged. This takes the stop and removal steps out of the full plan that
+  #2029 printed ahead of a refusal.
+
 - **On macOS, a source stored under a path spelling from before Unicode folding moves to the
   folded spelling when the store opens (#2926, #2907).** A re-index looks a file up by the
   folded (NFC) key, so rows written earlier under an NFD spelling were not found: a changed file

@@ -940,12 +940,13 @@ The leading dot is required and is what makes the rule safe: it matches
 `.notes.md.lock` but not a tracked `uv.lock` or `package-lock.json`.
 
 **Deleting them.** Do not mass-delete sidecars while an MCP server, `mm web`,
-or any `mm` command may be running — that is the one situation the never-unlink
-rule protects. With every memtomem process stopped they are safe to remove,
-and the next indexing run recreates the ones it needs. There is no `mm`
-command that sweeps them; see
-[issue #2387](https://github.com/memtomem/memtomem/issues/2387) for why a safe
-online sweep is still an open design question.
+or any `mm` command may be running. To remove a known memtomem sidecar
+manually, stop every process that can use it and keep them stopped until
+cleanup finishes. On a shared directory this includes other hosts and users.
+The next operation that needs the sidecar recreates it. Other tools can use
+the same naming pattern, so use `.*.lock` only as an ignore rule.
+The [sidecar design proposal](../adr/0047-memory-file-lock-sidecars.md)
+explains why memtomem has no cleanup command and when it uses a detached lock.
 
 ### Exclude patterns
 

@@ -562,6 +562,7 @@ mm upgrade                             # uv-tool installs: on POSIX stop every M
 mm upgrade --version 0.7.16 --dry-run  # preview an exact uv-tool reinstall (also: --grace, --extras, -y/--yes, --json)
 # upgrade re-passes the extras in uv's tool receipt; if it is missing or unreadable, --dry-run shows "Extras: none detected" — pass --extras (e.g. all or onnx,web)
 # upgrade --json: dry runs add inventory_complete/warnings; a post-install partial failure adds cleanup_complete:false
+# when the first inventory refuses, a dry run's JSON would_kill/would_remove are empty; on macOS and Linux the text plan lists detected server and Web UI locks as not stopped
 # upgrade refuses while a Web UI started through the memtomem-web entry point runs (it has no pid lock to stop it by); stop it first
 # warnings is additive on Windows, where processes are never killed automatically; db_lock_warning still requests a manual restart
 # upgrade signals each process once: a shared daemon holds two lock files (its name's and its store's) and both are cleaned
