@@ -24,6 +24,10 @@ from memtomem.server.tool_registry import register
 logger = logging.getLogger(__name__)
 
 
+class _CandidateClaimLost(Exception):
+    """The candidate left the pending queue before this approval could write."""
+
+
 @mcp.tool()
 @tool_handler
 @register("formation")
@@ -288,16 +292,26 @@ async def mem_candidate_review(
     if candidate["status"] != "pending":
         return json.dumps({"ok": False, "reason": f"candidate not pending ({candidate['status']})"})
 
-    claimed = await app.storage.claim_memory_candidate(candidate_id, reviewer, reason)
-    if claimed is None:
-        return json.dumps({"ok": False, "reason": "candidate state changed concurrently"})
     from memtomem.indexing.engine import PrivacyRejection
     from memtomem.server.tools.memory_crud import TimedOutAfterAppendError
+
+    claimed = False
+
+    async def claim_before_write() -> None:
+        nonlocal claimed
+        if await app.storage.claim_memory_candidate(candidate_id, reviewer, reason) is None:
+            raise _CandidateClaimLost
+        claimed = True
+
+    async def release_if_claimed() -> None:
+        if claimed:
+            await app.storage.release_memory_candidate(candidate_id)
 
     try:
         if candidate["destination"] == "pinned":
             from memtomem.server.tools.search import _resolve_project_context_root
 
+            await claim_before_write()
             store = PinnedContextStore(app.config, project_root=_resolve_project_context_root(app))
             block = store.set(
                 f"candidate-{candidate_id[:8]}",
@@ -317,21 +331,21 @@ async def mem_candidate_review(
                 template=None,
                 ctx=ctx,
                 event_type="candidate_review",
+                before_append=claim_before_write,
             )
             if stats is None:
-                await app.storage.release_memory_candidate(candidate_id)
+                await release_if_claimed()
                 return json.dumps({"ok": False, "reason": message}, ensure_ascii=False)
             write_result = {
                 "message": message,
                 "new_chunk_ids": [str(chunk_id) for chunk_id in stats.new_chunk_ids],
             }
-    except asyncio.CancelledError:
-        await app.storage.release_memory_candidate(candidate_id)
-        raise
+    except _CandidateClaimLost:
+        return json.dumps({"ok": False, "reason": "candidate state changed concurrently"})
     except (PrivacyRejection, TimedOutAfterAppendError) as exc:
         if isinstance(exc, PrivacyRejection):
             if exc.mutation_outcome != "appended":
-                await app.storage.release_memory_candidate(candidate_id)
+                await release_if_claimed()
                 raise
             # The candidate is in the file but its result may not be indexed.
             # Releasing the claim would let a re-approval append it again.
@@ -371,8 +385,8 @@ async def mem_candidate_review(
             },
             ensure_ascii=False,
         )
-    except Exception:
-        await app.storage.release_memory_candidate(candidate_id)
+    except (Exception, asyncio.CancelledError):
+        await release_if_claimed()
         raise
     changed = await app.storage.finalize_memory_candidate(candidate_id)
     if not changed:

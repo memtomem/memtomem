@@ -461,6 +461,68 @@ async def test_mcp_review_reports_persisted_write_after_concurrent_recovery(monk
 
 
 @pytest.mark.asyncio
+async def test_mcp_approve_leaves_a_competing_claim_intact(bm25_only_components, monkeypatch):
+    from helpers import StubCtx
+    from memtomem.server.context import AppContext
+    from memtomem.server.tools import memory_crud
+
+    comp, mem_dir = bm25_only_components
+    candidate = await _seed_candidate(comp.storage)
+    cid = candidate["id"]
+    app = AppContext.from_components(comp)
+    preflight = memory_crud._preflight_refusal
+
+    async def competing_review(app, target, **kwargs):
+        result = await preflight(app, target, **kwargs)
+        assert app.get_memory_file_lock(target).locked()
+        assert await comp.storage.claim_memory_candidate(cid, "bob") is not None
+        return result
+
+    monkeypatch.setattr(memory_crud, "_preflight_refusal", competing_review)
+    result = json.loads(
+        await formation_tools.mem_candidate_review(cid, "approve", "alice", ctx=StubCtx(app))
+    )
+
+    assert result == {"ok": False, "reason": "candidate state changed concurrently"}
+    row = await comp.storage.get_memory_candidate(cid)
+    assert (row["status"], row["reviewer"]) == ("writing", "bob")
+    assert not list(mem_dir.glob("*.md"))
+
+
+@pytest.mark.asyncio
+async def test_mcp_approve_releases_a_claim_if_the_writer_refuses(
+    bm25_only_components, monkeypatch
+):
+    from helpers import StubCtx
+    from memtomem.indexing import engine
+    from memtomem.server.context import AppContext
+    from memtomem.source_provenance import append_too_large_detail
+
+    comp, mem_dir = bm25_only_components
+    candidate = await _seed_candidate(comp.storage)
+    cid = candidate["id"]
+    ctx = StubCtx(AppContext.from_components(comp))
+    # The empty target passes preflight, but the formatted entry does not fit.
+    with monkeypatch.context() as patch:
+        patch.setattr(engine, "_MAX_INDEX_FILE_BYTES", 1)
+        result = json.loads(await formation_tools.mem_candidate_review(cid, "approve", ctx=ctx))
+    assert result == {"ok": False, "reason": f"Error: {append_too_large_detail(1)}"}
+    assert not list(mem_dir.glob("*.md"))
+
+    retry = json.loads(await formation_tools.mem_candidate_review(cid, "approve", ctx=ctx))
+    assert retry["ok"] and retry["status"] == "approved"
+    (day_file,) = mem_dir.glob("*.md")
+    assert day_file.read_text(encoding="utf-8").count(candidate["content"]) == 1
+    history = await comp.storage.list_memory_candidate_transitions(cid)
+    assert [(t["from_status"], t["to_status"]) for t in history][-4:] == [
+        ("pending", "writing"),
+        ("writing", "pending"),
+        ("pending", "writing"),
+        ("writing", "approved"),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_mcp_resolves_write_uncertain_without_another_write():
     from memtomem.server.tools.formation import mem_candidate_review
 
