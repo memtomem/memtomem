@@ -5,6 +5,9 @@ memtomem CI. Its committed corpus is synthetic and public: it contains no
 customer records, user memories, private conversations, or internal company
 documents.
 
+For bilingual labelled pairs scored through the conflict and near-duplicate
+paths, see [E5 similarity thresholds](./SIMILARITY_THRESHOLDS.md).
+
 ## Dataset
 
 - 48 Markdown files and 192 heading chunks
