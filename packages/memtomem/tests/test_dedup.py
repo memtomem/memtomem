@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import re
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -21,7 +22,12 @@ from memtomem.models import (
     ChunkMetadata,
     SearchResult,
 )
-from memtomem.search.dedup import DedupCandidate, DedupScanner, parse_scan_cursor
+from memtomem.search.dedup import (
+    DEFAULT_NEAR_THRESHOLD,
+    DedupCandidate,
+    DedupScanner,
+    parse_scan_cursor,
+)
 from memtomem.storage.base import VisiblePool
 
 
@@ -1885,3 +1891,10 @@ async def test_merge_that_would_cascade_to_the_keeper_is_rolled_back(
     messages = [r.getMessage() for r in caplog.records]
     assert any("pending the caller's commit" in m for m in messages)
     assert not any(m.startswith("Deleted") and "policy summary" in m for m in messages)
+
+
+def test_scan_defaults_use_default_near_threshold() -> None:
+    """Both scan entry points default to the shared constant, not their own literals."""
+    for method in (DedupScanner.scan, DedupScanner.scan_with_coverage):
+        default = inspect.signature(method).parameters["threshold"].default
+        assert default is DEFAULT_NEAR_THRESHOLD

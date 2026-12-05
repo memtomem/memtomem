@@ -17,11 +17,11 @@ from memtomem.config import Mem2MemConfig
 from memtomem.embedding.profiles import E5_MODEL
 from memtomem.runtime.components import Components, close_components, create_components
 from memtomem.search.conflict import DENSE_SCORE_THRESHOLD, find_neighbours
+from memtomem.search.dedup import DEFAULT_NEAR_THRESHOLD as DEDUP_CUTOFF
 from memtomem.search.dedup import DedupScanner
 
 FIXTURE = Path(__file__).with_name("similarity_pairs.json")
 # The near-duplicate cutoff evaluated in #2468.
-DEDUP_CUTOFF = 0.92
 
 
 @dataclass(frozen=True)
