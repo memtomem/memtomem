@@ -3350,10 +3350,16 @@ function _markDataStale() {
 qs('search-btn').addEventListener('click', doSearch);
 qs('search-input').addEventListener('keydown', e => { if (e.key === 'Enter') doSearch(); });
 qs('search-input').addEventListener('focus', () => renderHistoryDropdown());
-qs('search-input').addEventListener('input', () => renderHistoryDropdown());
-qs('search-input').addEventListener('input', debounce(() => {
-  if (qs('search-input').value.trim().length >= 2) doSearch();
-}, 400));
+let _searchIntentGen = 0;
+// Query and tag debounce timers only yield to a newer saved search.
+let _latestSavedSearchIntent = 0;
+const _debouncedQuerySearch = debounce((intent) => {
+  if (intent > _latestSavedSearchIntent && qs('search-input').value.trim().length >= 2) doSearch();
+}, 400);
+qs('search-input').addEventListener('input', () => {
+  renderHistoryDropdown();
+  _debouncedQuerySearch(++_searchIntentGen);
+});
 document.addEventListener('click', e => {
   const dropdown = qs('search-history-dropdown');
   if (dropdown && !dropdown.contains(e.target) && e.target !== qs('search-input')) {
@@ -3532,6 +3538,7 @@ function _updateFilterCountBadge() {
 let _searchAbortCtrl = null;
 
 async function doSearch() {
+  ++_searchIntentGen;
   const q = qs('search-input').value.trim();
   // #750: tag/source-only search is a valid path — clicking a tag pill
   // or selecting a source on a fresh session should show matching
@@ -8886,13 +8893,13 @@ qs('scope-filter')?.addEventListener('change', () => {
   renderResults(STATE.lastResults);
   if (_hasSearchAxis()) doSearch();
 });
-const _debouncedTagFilterSearch = debounce(() => {
-  if (_hasSearchAxis()) doSearch();
+const _debouncedTagFilterSearch = debounce((intent) => {
+  if (intent > _latestSavedSearchIntent && _hasSearchAxis()) doSearch();
 }, 300);
 qs('tag-filter').addEventListener('input', () => {
   _updateFilterCountBadge();
   renderResults(STATE.lastResults);
-  _debouncedTagFilterSearch();
+  _debouncedTagFilterSearch(++_searchIntentGen);
 });
 
 // URL query sync (C2)
@@ -9800,11 +9807,31 @@ function _savedNamespaceMissingText(ns) {
     : `Namespace "${ns}" is not in the namespace list — searching all namespaces`;
 }
 
-// Restore a saved search into the Search tab and run it. The namespace is
-// restored only when the entry recorded one; a name the dropdown does not list
-// (renamed, deleted, or the list not loaded) searches all namespaces and says
-// so rather than running in whichever namespace the tab happens to hold.
-function _applySavedSearch(q) {
+// A missing namespace can fall back to All Namespaces once the list is known.
+// If the list cannot be loaded, leave the saved search scoped and let the
+// next restore retry. Any newer search intent takes precedence while waiting.
+async function _applySavedSearch(q) {
+  const intent = ++_searchIntentGen;
+  _latestSavedSearchIntent = intent;
+  if (typeof q.namespace === 'string' && q.namespace
+      && typeof _namespaceDropdownReadiness === 'function') {
+    let readiness = _namespaceDropdownReadiness();
+    if (readiness === false) readiness = loadNamespaceDropdowns();
+    while (typeof readiness !== 'boolean') {
+      await readiness;
+      // Other waiters can start a reload as this promise settles.
+      await Promise.resolve();
+      if (intent !== _searchIntentGen) return;
+      readiness = _namespaceDropdownReadiness();
+    }
+    if (!readiness) {
+      const key = 'toast.saved_search_ns_unavailable';
+      const text = typeof t === 'function' ? t(key) : undefined;
+      showToast(text && text !== key
+        ? text : 'Could not load namespaces. Open the saved search again to retry.', 'error');
+      return;
+    }
+  }
   qs('search-input').value = q.query;
   if (qs('chunk-type-filter')) qs('chunk-type-filter').value = q.typeFilter || '';
   const tagFilter = typeof q.tagFilter === 'string' ? q.tagFilter

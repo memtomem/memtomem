@@ -86,6 +86,189 @@ const STAR_ENTRY = {
   ts: '2026-12-01T00:00:00.000Z',
 };
 
+function holdNamespaceLoads(window) {
+  const requests = [];
+  const upstream = window.fetch;
+  window.fetch = (input, opts) => {
+    const url = typeof input === 'string' ? input : input?.url;
+    if (url !== '/api/namespaces') return upstream(input, opts);
+    return new Promise(resolve => requests.push(resolve));
+  };
+  return requests;
+}
+
+function namespaceReply(namespace) {
+  return { ok: true, status: 200, json: async () => ({
+    namespaces: [{ namespace, chunk_count: 1 }],
+  }) };
+}
+
+function namespaceOptions(window) {
+  return ['ns-filter', 'tl-namespace', 'exp-namespace'].map(id =>
+    [...window.document.getElementById(id).options].map(option => option.value).filter(Boolean));
+}
+
+describe('concurrent namespace loading and saved searches (#3951)', () => {
+  it.each(['older', 'newer'])('only applies the latest dropdown response (%s arrives first)', async (first) => {
+    const { window } = await boot({ namespaces: ['initial'] });
+    const replies = holdNamespaceLoads(window);
+    const older = window.loadNamespaceDropdowns();
+    const newer = window.loadNamespaceDropdowns();
+    if (first === 'older') {
+      replies[0](namespaceReply('obsolete'));
+      await flush(window);
+      expect(namespaceOptions(window)).toEqual(Array.from({ length: 3 }, () => ['initial']));
+    }
+    replies[1](namespaceReply('current'));
+    await newer;
+    if (first === 'newer') {
+      replies[0](namespaceReply('obsolete'));
+      await flush(window);
+    }
+    await older;
+    expect(namespaceOptions(window)).toEqual(Array.from({ length: 3 }, () => ['current']));
+  });
+
+  it('restores the exact namespace after the latest load, even while the old load is pending', async () => {
+    const { window, searches } = await boot({ saved: [STAR_ENTRY], namespaces: [] });
+    const replies = holdNamespaceLoads(window);
+    const older = window.loadNamespaceDropdowns();
+    READERS.chip(window);
+    await flush(window);
+    expect(searches).toHaveLength(0);
+
+    const newer = window.loadNamespaceDropdowns();
+    replies[1](namespaceReply('a,b'));
+    await newer;
+    await flush(window);
+    expect(searches).toHaveLength(1);
+    expect(searches[0].get('namespace_exact')).toBe('a,b');
+    replies[0](namespaceReply('obsolete'));
+    await older;
+    await flush(window);
+    expect(window.document.getElementById('ns-filter').value).toBe('a,b');
+  });
+
+  it('lets a later saved search supersede an earlier restore', async () => {
+    const { window, searches } = await boot({
+      saved: [STAR_ENTRY, { ...STAR_ENTRY, name: 'later', query: 'later', namespace: 'other' }],
+      namespaces: [],
+    });
+    const replies = holdNamespaceLoads(window);
+    const load = window.loadNamespaceDropdowns();
+    const chips = window.document.querySelectorAll('.saved-chip-name');
+    chips[0].click();
+    chips[1].click();
+    replies[0](namespaceReply('other'));
+    await load;
+    await flush(window);
+    expect(searches).toHaveLength(1);
+    expect(searches[0].get('q')).toBe('later');
+    expect(searches[0].get('namespace_exact')).toBe('other');
+  });
+
+  it('waits for a load started as the previous readiness promise settles', async () => {
+    const { window, searches } = await boot({ saved: [STAR_ENTRY], namespaces: [] });
+    const replies = holdNamespaceLoads(window);
+    const first = window.loadNamespaceDropdowns();
+    READERS.chip(window);
+    const next = first.then(() => window.loadNamespaceDropdowns());
+
+    replies[0](namespaceReply('obsolete'));
+    await flush(window);
+    expect(replies).toHaveLength(2);
+    expect(searches).toHaveLength(0);
+
+    replies[1](namespaceReply('a,b'));
+    await next;
+    await flush(window);
+    expect(searches).toHaveLength(1);
+    expect(searches[0].get('namespace_exact')).toBe('a,b');
+  });
+
+  it('lets a manual search supersede a pending restore', async () => {
+    const { window, searches } = await boot({ saved: [STAR_ENTRY], namespaces: [] });
+    const replies = holdNamespaceLoads(window);
+    const load = window.loadNamespaceDropdowns();
+    READERS.select(window);
+    window.document.getElementById('search-input').value = 'manual query';
+    await window.doSearch();
+    replies[0](namespaceReply('a,b'));
+    await load;
+    await flush(window);
+    expect(searches.map(params => params.get('q'))).toEqual(['manual query']);
+    expect(window.document.getElementById('search-input').value).toBe('manual query');
+  });
+
+  it('cancels a pending restore as soon as the user types', async () => {
+    const { window, searches } = await boot({ saved: [STAR_ENTRY], namespaces: [] });
+    const replies = holdNamespaceLoads(window);
+    const load = window.loadNamespaceDropdowns();
+    READERS.chip(window);
+    const input = window.document.getElementById('search-input');
+    input.value = 'm';
+    input.dispatchEvent(new window.Event('input'));
+
+    replies[0](namespaceReply('a,b'));
+    await load;
+    await flush(window);
+    expect(input.value).toBe('m');
+    expect(searches).toHaveLength(0);
+  });
+
+  it('discards a debounced query typed before a newer saved search', async () => {
+    const { window, searches } = await boot({ saved: [STAR_ENTRY], namespaces: [] });
+    const replies = holdNamespaceLoads(window);
+    const load = window.loadNamespaceDropdowns();
+    const input = window.document.getElementById('search-input');
+    input.value = 'older typed query';
+    input.dispatchEvent(new window.Event('input'));
+    READERS.chip(window);
+
+    await new Promise(resolve => window.setTimeout(resolve, 425));
+    expect(searches).toHaveLength(0);
+    replies[0](namespaceReply('a,b'));
+    await load;
+    await flush(window);
+    expect(searches.map(params => params.get('q'))).toEqual(['zephyr']);
+  });
+
+  it('preserves a pending tag search when the user clears the query', async () => {
+    const { window, searches } = await boot();
+    const tag = window.document.getElementById('tag-filter');
+    const input = window.document.getElementById('search-input');
+    input.value = 'old query';
+    tag.value = 'project';
+    tag.dispatchEvent(new window.Event('input'));
+    input.value = '';
+    input.dispatchEvent(new window.Event('input'));
+
+    await new Promise(resolve => window.setTimeout(resolve, 425));
+    expect(searches).toHaveLength(1);
+    expect(searches[0].get('tag_filter')).toBe('project');
+    expect(searches[0].has('q')).toBe(false);
+  });
+
+  it('does not broaden a saved search on a failed load and retries on the next restore', async () => {
+    const { window, searches } = await boot({ saved: [STAR_ENTRY], namespaces: [] });
+    const replies = holdNamespaceLoads(window);
+    const failure = window.loadNamespaceDropdowns();
+    READERS.chip(window);
+    replies[0]({ ok: false, status: 503, json: async () => ({ detail: 'Unavailable' }) });
+    await failure;
+    await flush(window);
+    expect(searches).toHaveLength(0);
+    expect(toastTexts(window)).toContain('Could not load namespaces. Open the saved search again to retry.');
+
+    READERS.chip(window);
+    expect(replies).toHaveLength(2);
+    replies[1](namespaceReply('a,b'));
+    await flush(window);
+    expect(searches).toHaveLength(1);
+    expect(searches[0].get('namespace_exact')).toBe('a,b');
+  });
+});
+
 describe.each(Object.keys(READERS))('saved search restore via %s (#3931)', (reader) => {
   it('restores a star entry: namespace and its legacy tags key', async () => {
     const { window, searches } = await boot({ saved: [STAR_ENTRY] });
