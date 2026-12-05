@@ -23,7 +23,7 @@ if TYPE_CHECKING:
 #: order ``differing_fields`` reports them.
 DIFFERING_FIELDS = ("heading", "namespace", "scope", "project_root", "tags", "validity")
 
-#: Default cosine similarity at or above which two chunks count as near duplicates.
+#: Default storage dense score, 1/(1+L2), at or above which the near phase reports a pair.
 DEFAULT_NEAR_THRESHOLD = 0.92
 
 
