@@ -43,12 +43,14 @@ from memtomem.constants import (
     validate_namespace,
     writable_namespace_arg,
 )
+from memtomem.memory_scope import TargetTierUnknown, project_tier_owning
 from memtomem.services.search_service import rrf_weights_from
 
 __all__ = [
     "MemtomemBaseStore",
     "MemtomemHybridStore",
     "MemtomemStore",
+    "TargetTierUnknown",
     "TierWouldNotRoundTrip",
     "UnregisteredProjectTarget",
     "resolve_target_scope",
@@ -126,30 +128,19 @@ def _owned_tier(
     to defeat it in both directions — see :func:`resolve_target_scope`, which
     is what callers should use. This half answers only the ownership question.
     """
-    # 1. A registered project root that covers the target decides the tier.
-    #    Most specific root wins, so a registered ``memories.local`` nested
-    #    under a registered ``memories`` is still read as its own tier. Two
-    #    roots can only both cover the target by being ancestors of it, and so
-    #    of each other, which makes the path-component count a total order
-    #    over exactly the roots in contention.
-    covering: list[tuple[int, str]] = []
-    for raw in project_memory_dirs or ():
-        try:
-            root = Path(raw).expanduser().resolve()
-        except OSError:  # pragma: no cover - unreadable configured root
-            continue
-        if target == root or target.is_relative_to(root):
-            root_tier, _ = classify_scope(root, None)
-            # A registered root whose own path is not canonical cannot say
-            # which tier it is, so it does not get to decide. It is not
-            # ignored either: the round-trip check in the caller refuses the
-            # write if the indexer reads the target differently, which is the
-            # case that would otherwise slip past both gates.
-            if root_tier != "user":
-                covering.append((len(root.parts), root_tier))
-    if covering:
-        covering.sort()
-        return covering[-1][1]
+    # 1. A registered project root that owns the target decides the tier. The
+    #    most specific root wins, so a registered ``memories.local`` nested
+    #    under a registered ``memories`` is still read as its own tier, and the
+    #    root's own tier marker names the tier, so a shared tier registered
+    #    inside a local one is shared (#3268). Ownership is by directory: a
+    #    differently cased or normalised spelling of a registered root is that
+    #    root when the filesystem proves it, and a spelling it cannot prove
+    #    either way is refused (``TargetTierUnknown``). A registered root with
+    #    no tier marker of its own does not decide; the round-trip check in the
+    #    caller refuses the write if the indexer reads the target differently.
+    owner = project_tier_owning(target, project_memory_dirs or ())
+    if owner is not None:
+        return owner
 
     # 2. A configured user memory dir covering the target makes it user-tier
     #    whatever the path happens to be spelled like. This runs *after* the
@@ -159,8 +150,11 @@ def _owned_tier(
     for raw in memory_dirs or ():
         try:
             base = Path(raw).expanduser().resolve()
-        except OSError:  # pragma: no cover - unreadable configured dir
-            continue
+        except (OSError, RuntimeError, ValueError):
+            raise TargetTierUnknown(
+                "An indexing.memory_dirs entry could not be resolved, so which "
+                "memory tier the target is in is unknown."
+            ) from None
         if target == base or target.is_relative_to(base):
             return "user"
 
@@ -192,8 +186,11 @@ def resolve_target_scope(
     later surface — ``mem_edit``, ``mem_delete`` — trusts the second. A write
     whose two answers differ is one this adapter declines.
 
-    Raises :class:`UnregisteredProjectTarget` or
-    :class:`TierWouldNotRoundTrip`; never returns a tier it is unsure of.
+    Raises :class:`UnregisteredProjectTarget`, :class:`TierWouldNotRoundTrip`
+    or :class:`TargetTierUnknown` (the target or a configured directory could
+    not be resolved, or an alike-spelled registered tier could not be proven
+    the same directory or a different one); never returns a tier it is unsure
+    of.
 
     Public since ADR-0042: a package that stores beside memtomem needs the same
     gate, and a copy of it would be a second safety policy to keep in step.
@@ -204,16 +201,28 @@ def resolve_target_scope(
     registered ``project_shared`` directory would otherwise be gated as
     ``user`` while the indexer stored its rows as ``project_shared``.
     """
-    target = Path(target).expanduser().resolve()
+    try:
+        target = Path(target).expanduser().resolve()
+    except (OSError, RuntimeError, ValueError):
+        raise TargetTierUnknown(
+            "The target could not be resolved, so which memory tier it is in is unknown."
+        ) from None
     owned = _owned_tier(target, memory_dirs, project_memory_dirs)
-    indexed, _ = classify_scope(target, project_memory_dirs)
+    try:
+        indexed, _ = classify_scope(target, project_memory_dirs)
+    except (OSError, RuntimeError, ValueError):
+        raise TargetTierUnknown(
+            "An indexing.project_memory_dirs entry could not be resolved, so which "
+            "memory tier the target is in is unknown."
+        ) from None
     if owned != indexed:
         raise TierWouldNotRoundTrip(
             f"{target} would be gated as {owned!r} but stored as {indexed!r}, so "
             "the gates and every later edit or delete would disagree about which "
             "tier it is in. Choose a target that is not nested inside another "
-            ".memtomem directory, and register project tiers at their canonical "
-            "memories or memories.local directory."
+            ".memtomem directory, spell it as its tier is registered (not in "
+            "another case or Unicode form), and register project tiers at their "
+            "canonical memories or memories.local directory."
         )
     return owned
 
@@ -240,6 +249,8 @@ def _gate_scope_for(comp: "Components", target: Path) -> str | dict:
         return {"error": "unregistered_project_target", "detail": str(exc)}
     except TierWouldNotRoundTrip as exc:
         return {"error": "tier_would_not_round_trip", "detail": str(exc)}
+    except TargetTierUnknown as exc:
+        return {"error": "target_tier_unknown", "detail": str(exc)}
 
 
 class MemtomemStore:
@@ -525,7 +536,14 @@ class MemtomemStore:
         # scan cannot know the destination tier while the destination is still
         # unchosen.
         if file:
-            target = Path(file).expanduser().resolve()
+            try:
+                target = Path(file).expanduser().resolve()
+            except (OSError, RuntimeError, ValueError):
+                return {
+                    "error": "target_tier_unknown",
+                    "detail": "file= could not be resolved, so which memory tier it "
+                    "is in is unknown.",
+                }
             resolved = _gate_scope_for(comp, target)
             if isinstance(resolved, dict):
                 return resolved

@@ -930,23 +930,40 @@ def upgrade(
     )
     warnings: list[str] = []
     record_narrowed_inventory_warning(warnings, server_warning, emit=False)
-    # Windows skips the kill stage entirely, so a truthful plan/dry-run
-    # must not claim we would kill or remove anything there.
-    planned_stops = [] if is_windows else live_states
+    # Windows skips the kill stage entirely, and a refused inventory stops the
+    # run before it, so neither plan/dry-run may claim we would kill or remove
+    # anything (#3928).
+    planned_stops = [] if is_windows or initial_problems else live_states
 
     # ----- plan -----
     if not json_out:
         click.echo("memtomem upgrade plan:")
+        labeled_states = [(server, "server") for server in server_stops]
+        if web_state.alive:
+            labeled_states.append((web_state, "web UI"))
         if is_windows:
             click.secho(
                 "  Detected Windows; process termination is unavailable. "
                 "Any live server or `mm web` process makes this upgrade fail closed.",
                 fg="yellow",
             )
+        elif initial_problems:
+            click.secho(
+                "  Refused: nothing will be stopped or removed (see the inventory diagnostics below)",
+                fg="yellow",
+            )
+            # A held lock may carry a predecessor's pid, so the pid is only
+            # what the file records. A state with a probe error is left to the
+            # diagnostics: the inventory could not verify it.
+            for live, label in labeled_states:
+                if live.probe_error is None:
+                    pid_repr = live.pid if live.pid is not None else "?"
+                    pid_file_repr = _format_path(live.pid_file) if live.pid_file else "?"
+                    click.echo(
+                        f"  Detected {label} lock {pid_file_repr} (recorded pid {pid_repr}); "
+                        "not stopped or removed"
+                    )
         elif live_states:
-            labeled_states = [(server, "server") for server in server_stops]
-            if web_state.alive:
-                labeled_states.append((web_state, "web UI"))
             planned_pids: set[int] = set()
             for live, label in labeled_states:
                 pid_repr = live.pid if live.pid is not None else "?"
@@ -967,7 +984,7 @@ def upgrade(
         elif extras_auto:
             click.echo("  Extras: none detected (bare install)")
         click.echo(f"  Reinstall: {' '.join(install_cmd)}")
-        if not is_windows:
+        if not is_windows and not initial_problems:
             click.echo("  Recycle any server or Web UI process present after reinstall")
         if initial_problems:
             click.echo("  Inventory diagnostics:")

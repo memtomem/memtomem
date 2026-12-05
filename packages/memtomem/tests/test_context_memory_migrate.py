@@ -25,7 +25,7 @@ from click.testing import CliRunner
 
 from memtomem import privacy
 from memtomem.models import Chunk, ChunkMetadata
-from memtomem.storage.sqlite_helpers import fts_source_text
+from memtomem.storage.sqlite_helpers import fts_source_text, norm_path
 
 
 _SECRET = "api_key=AKIA1234567890ABCDEF"
@@ -559,6 +559,97 @@ async def test_memory_migrate_times_out_when_crud_holds_sidecar(
     # The move never happened — source is intact, target absent.
     assert src.exists()
     assert not (proj_shared / "rule.md").exists()
+
+
+@pytest.mark.parametrize("second_sidecar", ["free", "held"])
+@pytest.mark.asyncio
+async def test_memory_migrate_asks_the_next_sidecar_once_the_budget_is_spent(
+    bm25_only_components, monkeypatch, tmp_path, second_sidecar
+):
+    """#3890: the budget runs out holding the first lock; the second is still asked.
+
+    A free one is taken without waiting and the migrate completes; a held one
+    refuses it, with no fresh waiting allowance.
+    """
+    import click
+
+    from memtomem.cli import context_cmd
+    from memtomem.context import _atomic as atomic_mod
+    from memtomem.context._atomic import async_file_lock, memory_lock_path
+
+    comp, mem_dir = bm25_only_components
+    project_root = tmp_path / "proj_spent"
+    proj_shared = project_root / ".memtomem" / "memories"
+    proj_shared.mkdir(parents=True)
+    (project_root / ".git").mkdir()
+    comp.config.indexing.project_memory_dirs = [proj_shared]
+
+    src = mem_dir / "rule.md"
+    src.write_text("## Rule\n\nharmless body.\n", encoding="utf-8")
+    target = proj_shared / "rule.md"
+    chunk = Chunk(
+        content="harmless body.",
+        metadata=ChunkMetadata(source_file=src, scope="user", start_line=3, end_line=3),
+        embedding=[0.1] * 1024,
+    )
+    await comp.storage.upsert_chunks([chunk])
+
+    _patch_cli_components(monkeypatch, comp)
+    monkeypatch.chdir(project_root)
+
+    budget = atomic_mod._MIGRATE_SIDECAR_LOCK_BUDGET_S
+    lock_paths = sorted([memory_lock_path(src), memory_lock_path(target)], key=str)
+
+    # Replaces the command module's own ``time`` binding, not ``time.monotonic``:
+    # ``_atomic`` and the event loop keep the real clock.
+    class _Clock:
+        now = 1000.0
+
+        def monotonic(self) -> float:
+            return self.now
+
+    clock = _Clock()
+    monkeypatch.setattr(context_cmd, "time", clock)
+    asked: list[tuple[Path, float]] = []
+
+    @asynccontextmanager
+    async def _spending_lock(lock_path, *, timeout):
+        asked.append((lock_path, timeout))
+        async with async_file_lock(lock_path, timeout=timeout):
+            if len(asked) == 1:
+                clock.now += budget + 1
+            yield
+
+    async def _migrate() -> None:
+        await context_cmd._memory_migrate_run(
+            [src.resolve()],
+            from_scope="user",
+            to_scope="project_shared",
+            apply_=True,
+            yes=True,
+            confirm_project_shared=True,
+        )
+
+    if second_sidecar == "free":
+        monkeypatch.setattr(atomic_mod, "async_file_lock", _spending_lock)
+        await _migrate()
+
+        assert not src.exists()
+        assert target.exists()
+        refreshed = await comp.storage.get_chunk(chunk.id)
+        assert refreshed is not None
+        assert refreshed.metadata.scope == "project_shared"
+        assert refreshed.metadata.source_file == Path(norm_path(target))
+    else:
+        async with async_file_lock(lock_paths[1], timeout=5.0):
+            monkeypatch.setattr(atomic_mod, "async_file_lock", _spending_lock)
+            with pytest.raises(click.ClickException, match="could not acquire memory-migrate"):
+                await _migrate()
+
+        assert src.exists()
+        assert not target.exists()
+
+    assert asked == [(lock_paths[0], budget), (lock_paths[1], 0.0)]
 
 
 @pytest.mark.asyncio
