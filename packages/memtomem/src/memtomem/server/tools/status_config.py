@@ -638,6 +638,7 @@ async def collect_status_report(app: AppContext) -> dict:
         logger.debug("concurrent-writer detection failed", exc_info=True)
 
     from memtomem.indexing.watcher import effective_watcher_backend
+    from memtomem.storage.sqlite_helpers import resolve_path
 
     return {
         "inference": _inference_status(config),
@@ -648,13 +649,14 @@ async def collect_status_report(app: AppContext) -> dict:
             "top_k": config.search.default_top_k,
             **_fusion_settings(config.search),
             "memory_dirs": [
-                str(Path(p).expanduser().resolve()) for p in config.indexing.memory_dirs
+                str(resolve_path(Path(p).expanduser())) for p in config.indexing.memory_dirs
             ],
             "project_memory_dirs": [
-                str(Path(p).expanduser().resolve()) for p in config.indexing.project_memory_dirs
+                str(resolve_path(Path(p).expanduser())) for p in config.indexing.project_memory_dirs
             ],
             "read_only_memory_dirs": [
-                str(Path(p).expanduser().resolve()) for p in config.indexing.read_only_memory_dirs
+                str(resolve_path(Path(p).expanduser()))
+                for p in config.indexing.read_only_memory_dirs
             ],
             "retain_missing_dirs": retain_dirs,
             "watcher_backend": effective_watcher_backend(config.indexing),

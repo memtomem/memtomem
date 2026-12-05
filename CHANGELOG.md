@@ -57,6 +57,27 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **A transaction no longer holds the writer while it waits for a free reader (#2863).** When
+  all pooled read connections were in use, a read made inside `storage.transaction()` waited
+  for one to come free while its task still owned the writer, so every other transaction in
+  the process was refused or spent its wait on an idle owner. Consolidation, `mem_import` and
+  indexing reach such a read when they write chunks with entity extraction turned off (the
+  entity-backfill marker check). The owning task now reads on a connection of its own,
+  opened for that read and closed after it. It still sees only committed rows, as a pooled
+  reader does; other tasks queue for the pool as before.
+
+- **`mem_consolidate_apply` decides the summary's tier from committed state, and links no
+  original whose tier it cannot confirm afterwards (#3229).** The group's scope and project root
+  were read from a read-pool connection, which can serve a snapshot from before a
+  `memory-migrate`: after the originals moved to `project_shared` the summary could still be
+  written to the user tier, and a group with one moved original passed the mixed-scope refusal.
+  That read now uses the writer. A re-scope can still commit while the summary is being
+  written, and the summary then stays in the tier chosen before it. When the link step finds
+  any original whose scope (or, for a project-tier summary, project root) differs from what was
+  judged before the write, or one not found then, it links and decays none of them, and the
+  reply says the apply is unlinked, how many originals it could not confirm and which tier the
+  summary stays in.
+
 - **A write is gated on the tier whose directory holds it, not on how its path is spelled
   (#3268).** Two kinds of target in a `project_shared` tier were gated, and indexed, as a
   weaker tier, so the write skipped the shared tier's confirmation. One is another case or
@@ -78,6 +99,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   not caught; and an alias that differs by more than case and Unicode form, such as a bind
   mount, is not recognised.
 
+
 - **A refused `mm upgrade` plan no longer lists any process as one it would stop (#3928).** On
   macOS and Linux, when the first inventory refuses, the run stops and removes nothing, yet
   `--dry-run --json` still filled `would_kill` and `would_remove`, and the text plan printed
@@ -88,6 +110,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   lock whose probe failed appears only in the diagnostics. The diagnostics, `would_install` and
   the exit status are unchanged. This takes the stop and removal steps out of the full plan that
   #2029 printed ahead of a refusal.
+
 
 - **On macOS, a source stored under a path spelling from before Unicode folding moves to the
   folded spelling when the store opens (#2926, #2907).** A re-index looks a file up by the
@@ -149,8 +172,21 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   stayed searchable. The rewrite now reads the source at most one byte past the limit and
   checks the result's size before writing; either refusal (`source_too_large`) writes nothing.
   The file may have grown since the pre-image was read, so a refusal does not restore that
-  pre-image over another writer's bytes; the web edit and delete answer 409. An append to a file
-  already past the limit is unchanged.
+  pre-image over another writer's bytes; the web edit and delete answer 409.
+- **An entry appended to a source past the index size limit is refused (#3916).** The re-index
+  skips a file over 10 MB, so `mem_add` to such a file wrote the entry and indexed nothing
+  (`Entry chunks: unknown (this write did not index the file)`), and every later entry in that
+  file was unsearchable too. The appends — `mem_add`, `mem_batch_add`, `mem_scratch_promote`,
+  the web add and scratch promote, `mm add`, `mm review` approve, the shell's `add` and the
+  LangGraph store — now refuse (`source_too_large`) a file already past the limit, or an entry
+  that would take it past, and write nothing; the web answers 409. The size is checked on the
+  file the append opens, right before it writes; `mem_add` and `mem_batch_add` also refuse a
+  file their preflight read already past the limit, before taking an idempotency claim.
+  `mm agent share` refuses a copy that would itself be past the limit and creates no file. A
+  day file past 10 MB takes no more entries until it is small enough for one: split it, and
+  reindex the parts so what they hold is searchable. An add
+  to a file whose content the privacy guard blocks is still refused and held as before, not
+  answered with the size refusal.
 - **A Notion or Obsidian import keeps going when indexing one file raises (#3185).** Only a
   redaction refusal or a policy restamp used to be caught: any other exception — a write race
   the engine asks to retry, a sidecar wait that ran out — ended the call early with only that
@@ -181,6 +217,22 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   only when the stopping command is this version or later; an older `mm upgrade` reads the
   first three lines as before. Linux, macOS and Windows have a reader; elsewhere nothing is
   signalled.
+
+- **A configured memory directory that is a symlink loop no longer stops indexing, `mm memory
+  doctor` or the file watcher on Python 3.12 (#2843).** 3.12's `Path.resolve()` raises
+  `RuntimeError` for a loop, and the code that walks the configured roots had no handler, so one
+  looping entry made `mm index`, `mm search`, `mm memory doctor` (with `--fix` or a `PATH`) and
+  watcher startup fail for every directory, healthy ones included. These now treat the loop as
+  3.13+ already did: a directory that does not exist (`"exists": false` in the doctor report,
+  `index path does not exist` for `mm index <loop>`), while the other directories index and
+  diagnose as usual. `mem_status` also lists a looping `memory_dirs` or `read_only_memory_dirs`
+  entry, the web UI's reindex and directory status no longer fail on one, and a file queued by
+  `mm index --debounce-window` that has become a loop stays queued for a retry instead of being
+  dropped as skipped. Not covered: a looping `project_memory_dirs`
+  entry still raises on 3.12 where the project context is looked up or a project-shaped path is
+  classified (measured for `mem_search` and project-scope `mem_add`), and so does a looping
+  `memory_dirs` entry in an older config that has not yet had its one-time `auto_discover`
+  migration.
 
 - **Two more `--python 3.12` install commands say what they need when uv cannot download
   Python (#3505).** The PyPI page's Quick Start (`uv tool install --python 3.12

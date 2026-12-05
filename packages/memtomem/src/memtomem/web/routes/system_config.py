@@ -29,7 +29,7 @@ from memtomem.embedding.runtime import publish_onnx_batch_size
 from memtomem.errors import RetryableError, TransactionOwnedError
 from memtomem.search.reranker.factory import create_reranker, load_reranker
 from memtomem.storage.base import WRITER_WAIT_S
-from memtomem.storage.sqlite_helpers import fold_path_form, norm_path
+from memtomem.storage.sqlite_helpers import fold_path_form, norm_path, resolve_path
 from memtomem.web import hot_reload as _hot_reload
 from memtomem.web.deps import (
     get_config,
@@ -1327,7 +1327,7 @@ async def memory_dirs_status(
     )
 
     def _resolved(dirs: Iterable[Path]) -> set[str]:
-        return {norm_path(Path(d).expanduser().resolve()) for d in dirs}
+        return {norm_path(resolve_path(Path(d).expanduser())) for d in dirs}
 
     # First match wins, in ``all_index_roots()`` order. Read-only roots are
     # disjoint from the writable tiers (``check_read_only_roots_disjoint``);

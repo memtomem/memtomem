@@ -236,7 +236,7 @@ def _exclude_match_keys(
             root = (
                 roots.resolve_dir(mem_dir)
                 if roots is not None
-                else Path(mem_dir).expanduser().resolve()
+                else resolve_path(Path(mem_dir).expanduser())
             )
             rel = resolved.relative_to(root)
         except ValueError:
@@ -482,10 +482,13 @@ def _path_is_excluded(
     every exception, is the same as for the plain list of those roots.
     """
     # A resolution failure here raises rather than answering. "Not excluded"
-    # would be fail-open for the secret denylist: an unrelated configured root
-    # with a symlink loop made a readable ``id_rsa.md`` indexable (measured).
-    # Batch callers that must survive one bad stored row — purge, budget audit
-    # — catch per source instead.
+    # would be fail-open for the secret denylist: once, an unrelated configured
+    # root that failed to resolve made a readable ``id_rsa.md`` indexable
+    # (measured). A root that cannot be read (``OSError``) still raises. A root
+    # that is a symlink loop is not a failure since #2843: it resolves, as on
+    # 3.13+, to a path no file is under, adds no key, and the file's own
+    # absolute key still meets the denylist. Batch callers that must survive
+    # one bad stored row — purge, budget audit — catch per source instead.
     owning = resolve_owning_memory_dir(file_path, memory_dirs)
     if owning is not None and Path(file_path).name in index_excluded_filenames(
         categorize_memory_dir(owning)
@@ -855,7 +858,7 @@ class IndexEngine:
         new_source_namespace: str | None = None,
     ) -> IndexingStats:
         start = time.monotonic()
-        path = path.resolve()
+        path = resolve_path(path)
 
         if path_scope == "configured" and not self._is_within_memory_dirs(path):
             message = f"path is outside configured memory directories: {path}"
@@ -1144,7 +1147,7 @@ class IndexEngine:
         here. Mirrors the file-vs-dir branching at the top of
         ``_index_path_inner`` so the preview cannot drift from reality.
         """
-        path = path.resolve()
+        path = resolve_path(path)
         if path_scope == "configured" and not self._is_within_memory_dirs(path):
             return []
         if path.is_file():
@@ -2467,7 +2470,9 @@ class IndexEngine:
             # of a registered project_shared dir does not pick up the
             # ``memories`` literal as its namespace.
             parent = file_path.parent.resolve()
-            memory_roots = {Path(d).expanduser().resolve() for d in self._config.all_index_roots()}
+            memory_roots = {
+                resolve_path(Path(d).expanduser()) for d in self._config.all_index_roots()
+            }
             if parent not in memory_roots:
                 name = parent.name
                 if name and name not in (".", "") and self._addressable(name, "enable_auto_ns"):
@@ -2564,7 +2569,7 @@ class IndexEngine:
         """
         best: Path | None = None
         for d in self._config.all_index_roots():
-            root = Path(d).expanduser().resolve()
+            root = resolve_path(Path(d).expanduser())
             try:
                 within = path.is_relative_to(root)
             except TypeError:
@@ -3867,7 +3872,7 @@ class IndexEngine:
         force = force or reassign_namespaces
         with self._active_run():
             start = time.monotonic()
-            path = path.resolve()
+            path = resolve_path(path)
 
             if path_scope == "configured" and not self._is_within_memory_dirs(path):
                 yield {
