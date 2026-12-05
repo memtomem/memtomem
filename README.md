@@ -1,5 +1,7 @@
 # memtomem
 
+**English** · [한국어](README.ko.md)
+
 > Local-first long-term memory for AI coding agents: Markdown files you own, found again with hybrid keyword + semantic search. Core usage is hook-free by default: memory changes happen only when you or your agent call memtomem.
 
 [![PyPI](https://img.shields.io/pypi/v/memtomem)](https://pypi.org/project/memtomem/)
