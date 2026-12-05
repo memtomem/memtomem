@@ -180,7 +180,7 @@ jobs:
           uv run --no-project --python 3.12 python tools/release_preflight.py \
             artifacts --dist dist --version "$version" --repo-root .
       - name: Publish to PyPI
-        if: ${{ !startsWith(github.ref_name, 'test-') }}
+        if: ${{ startsWith(github.ref_name, 'v') }}
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
         with:
           packages-dir: dist
@@ -229,18 +229,19 @@ jobs:
             "https://github.com/modelcontextprotocol/registry/releases/download/v${MCP_PUBLISHER_VERSION}/mcp-publisher_linux_amd64.tar.gz" \
             --output "$RUNNER_TEMP/mcp-publisher.tar.gz"
           echo "$MCP_PUBLISHER_SHA256  $RUNNER_TEMP/mcp-publisher.tar.gz" | sha256sum --check --strict
-          tar xzf "$RUNNER_TEMP/mcp-publisher.tar.gz" mcp-publisher
+          tar xzf "$RUNNER_TEMP/mcp-publisher.tar.gz" -C "$RUNNER_TEMP" mcp-publisher
       - name: Authenticate with GitHub OIDC
         id: registry-login
-        run: ./mcp-publisher login github-oidc
+        run: '"$RUNNER_TEMP/mcp-publisher" login github-oidc'
       - name: Publish the checked-in server record
         id: registry-publish
-        run: ./mcp-publisher publish
+        working-directory: ${{ github.workspace }}
+        run: '"$RUNNER_TEMP/mcp-publisher" publish'
 
   sbom:
     name: Publish production SBOMs
     needs: publish
-    if: ${{ !startsWith(github.ref_name, 'test-') }}
+    if: ${{ startsWith(github.ref_name, 'v') }}
     permissions:
       contents: write
     uses: ./.github/workflows/release-sbom.yml
