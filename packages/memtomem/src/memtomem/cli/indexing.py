@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json as _json
+import os
 from collections import Counter
 from pathlib import Path
 
@@ -290,8 +292,9 @@ async def _index(
         print_namespace_advisory,
         run_with_progress,
     )
+    from memtomem.storage.sqlite_helpers import resolve_path
 
-    resolved = Path(path).expanduser().resolve()
+    resolved = resolve_path(Path(path).expanduser())
 
     if reassign_namespaces:
         click.secho(
@@ -476,6 +479,23 @@ class _IndexingStatsError(RuntimeError):
         self.retryable = retryable
 
 
+# Windows reports a link that loops as ERROR_CANT_RESOLVE_FILENAME, not
+# ``ELOOP``; 3.12's ``Path.resolve()`` raised for both.
+_WINERROR_CANT_RESOLVE_FILENAME = 1921
+
+
+def _is_link_loop(path: Path) -> bool:
+    """True when following ``path`` fails as a symlink loop does."""
+    try:
+        os.stat(path)
+    except OSError as exc:
+        return (
+            exc.errno == errno.ELOOP
+            or getattr(exc, "winerror", None) == _WINERROR_CANT_RESOLVE_FILENAME
+        )
+    return False
+
+
 def _make_indexer(comp):
     """Return an awaitable that indexes a single absolute path with the
     queue entry's namespace/force. Closes over the bootstrapped components
@@ -489,8 +509,16 @@ def _make_indexer(comp):
     already-removed inputs return ``"skipped"`` and leave the queue without
     being mislabeled as indexed."""
 
+    from memtomem.storage.sqlite_helpers import resolve_path
+
     async def _do(path_str: str, namespace: str | None, force: bool) -> str:
-        target = Path(path_str).expanduser().resolve()
+        target = resolve_path(Path(path_str).expanduser())
+        if _is_link_loop(target):
+            # A queued source that became a symlink loop may be repaired, so it
+            # stays queued within the retry budget rather than leaving as
+            # "skipped" (#2843). Before ``resolve_path``, 3.12 raised here and
+            # the drain retained it the same way.
+            raise _IndexingStatsError("the source is a symbolic link loop", retryable=True)
         existed_as_file = target.is_file()
         if target.is_dir():
             stats = await comp.index_engine.index_path(

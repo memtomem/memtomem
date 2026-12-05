@@ -240,6 +240,11 @@ def test_a_file_that_grows_after_the_size_check_is_refused_from_the_bytes_read(
 
 
 def test_an_append_read_has_no_size_limit(tmp_path, monkeypatch):
+    """The privacy preflight judges the whole file, and its refusal holds the source.
+
+    The append refuses a source past the limit at its own open instead
+    (``test_append_size_limit.py``, #3916).
+    """
     source = tmp_path / "a.md"
     source.write_bytes(b"x" * 65)
     monkeypatch.setattr(engine, "_MAX_INDEX_FILE_BYTES", 64)

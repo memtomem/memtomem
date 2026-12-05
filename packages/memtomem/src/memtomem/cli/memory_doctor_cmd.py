@@ -1553,9 +1553,9 @@ def _analyze_dir(
         provider_index_file,
     )
     from memtomem.indexing.engine import resolve_owning_memory_dir
-    from memtomem.storage.sqlite_helpers import norm_path
+    from memtomem.storage.sqlite_helpers import norm_path, resolve_path
 
-    resolved_dir = dir_path.expanduser().resolve()
+    resolved_dir = resolve_path(dir_path.expanduser())
     exists = resolved_dir.is_dir()
     category = categorize_memory_dir(dir_path)
     index_file_name = provider_index_file(category)
@@ -2547,12 +2547,12 @@ def _collect_fixable(
     silently because the user asked for a repair that will not happen.
     """
     from memtomem.config import categorize_memory_dir, provider_index_file
-    from memtomem.storage.sqlite_helpers import is_under_any_root
+    from memtomem.storage.sqlite_helpers import is_under_any_root, resolve_path
 
     out: list[tuple[Path, Path, str]] = []
     refused: list[Path] = []
     for d in inspect_dirs:
-        resolved = d.expanduser().resolve()
+        resolved = resolve_path(d.expanduser())
         index_file_name = provider_index_file(categorize_memory_dir(d))
         if not index_file_name:
             continue
@@ -2858,8 +2858,10 @@ def memory_doctor(path: str | None, json_out: bool, fix: bool, apply_: bool) -> 
     memory_dirs = config.indexing.all_index_roots()
 
     if path is not None:
-        target = Path(path).expanduser().resolve()
-        inspect_dirs = [d for d in memory_dirs if d.expanduser().resolve() == target]
+        from memtomem.storage.sqlite_helpers import resolve_path
+
+        target = resolve_path(Path(path).expanduser())
+        inspect_dirs = [d for d in memory_dirs if resolve_path(d.expanduser()) == target]
         if not inspect_dirs:
             raise click.ClickException(
                 f"{path} is not a configured memory_dir. Run without PATH to inspect all, "

@@ -162,8 +162,21 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   stayed searchable. The rewrite now reads the source at most one byte past the limit and
   checks the result's size before writing; either refusal (`source_too_large`) writes nothing.
   The file may have grown since the pre-image was read, so a refusal does not restore that
-  pre-image over another writer's bytes; the web edit and delete answer 409. An append to a file
-  already past the limit is unchanged.
+  pre-image over another writer's bytes; the web edit and delete answer 409.
+- **An entry appended to a source past the index size limit is refused (#3916).** The re-index
+  skips a file over 10 MB, so `mem_add` to such a file wrote the entry and indexed nothing
+  (`Entry chunks: unknown (this write did not index the file)`), and every later entry in that
+  file was unsearchable too. The appends — `mem_add`, `mem_batch_add`, `mem_scratch_promote`,
+  the web add and scratch promote, `mm add`, `mm review` approve, the shell's `add` and the
+  LangGraph store — now refuse (`source_too_large`) a file already past the limit, or an entry
+  that would take it past, and write nothing; the web answers 409. The size is checked on the
+  file the append opens, right before it writes; `mem_add` and `mem_batch_add` also refuse a
+  file their preflight read already past the limit, before taking an idempotency claim.
+  `mm agent share` refuses a copy that would itself be past the limit and creates no file. A
+  day file past 10 MB takes no more entries until it is small enough for one: split it, and
+  reindex the parts so what they hold is searchable. An add
+  to a file whose content the privacy guard blocks is still refused and held as before, not
+  answered with the size refusal.
 - **A Notion or Obsidian import keeps going when indexing one file raises (#3185).** Only a
   redaction refusal or a policy restamp used to be caught: any other exception — a write race
   the engine asks to retry, a sidecar wait that ran out — ended the call early with only that
@@ -194,6 +207,22 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   only when the stopping command is this version or later; an older `mm upgrade` reads the
   first three lines as before. Linux, macOS and Windows have a reader; elsewhere nothing is
   signalled.
+
+- **A configured memory directory that is a symlink loop no longer stops indexing, `mm memory
+  doctor` or the file watcher on Python 3.12 (#2843).** 3.12's `Path.resolve()` raises
+  `RuntimeError` for a loop, and the code that walks the configured roots had no handler, so one
+  looping entry made `mm index`, `mm search`, `mm memory doctor` (with `--fix` or a `PATH`) and
+  watcher startup fail for every directory, healthy ones included. These now treat the loop as
+  3.13+ already did: a directory that does not exist (`"exists": false` in the doctor report,
+  `index path does not exist` for `mm index <loop>`), while the other directories index and
+  diagnose as usual. `mem_status` also lists a looping `memory_dirs` or `read_only_memory_dirs`
+  entry, the web UI's reindex and directory status no longer fail on one, and a file queued by
+  `mm index --debounce-window` that has become a loop stays queued for a retry instead of being
+  dropped as skipped. Not covered: a looping `project_memory_dirs`
+  entry still raises on 3.12 where the project context is looked up or a project-shaped path is
+  classified (measured for `mem_search` and project-scope `mem_add`), and so does a looping
+  `memory_dirs` entry in an older config that has not yet had its one-time `auto_discover`
+  migration.
 
 - **Two more `--python 3.12` install commands say what they need when uv cannot download
   Python (#3505).** The PyPI page's Quick Start (`uv tool install --python 3.12
