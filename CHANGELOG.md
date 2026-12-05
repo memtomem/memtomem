@@ -64,9 +64,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   written to the user tier, and a group with one moved original passed the mixed-scope refusal.
   That read now uses the writer. A re-scope can still commit while the summary is being
   written, and the summary then stays in the tier chosen before it. When the link step finds
-  any original outside the tier judged before the write, or one not found then, it links and
-  decays none of them, and the reply says the apply is unlinked, how many originals it could
-  not confirm and which tier the summary stays in.
+  any original whose scope (or, for a project-tier summary, project root) differs from what was
+  judged before the write, or one not found then, it links and decays none of them, and the
+  reply says the apply is unlinked, how many originals it could not confirm and which tier the
+  summary stays in.
 
 - **On macOS, a source stored under a path spelling from before Unicode folding moves to the
   folded spelling when the store opens (#2926, #2907).** A re-index looks a file up by the

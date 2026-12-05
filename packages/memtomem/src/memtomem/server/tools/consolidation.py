@@ -31,8 +31,10 @@ class _AlreadyConsolidated(Exception):
 class _TierUnconfirmed(Exception):
     """Originals whose tier could not be confirmed after the summary was written (#3229).
 
-    Either an original left the tier judged before the write, or it was not
-    found then and so was never judged.
+    Either an original's scope or project root differs from what was judged
+    before the write, or it was not found then and so was never judged. A
+    difference is counted whatever the new value: a missing root filled in with
+    the summary's own root is still not the state the tier was decided from.
     """
 
     def __init__(self, count: int) -> None:
@@ -550,10 +552,10 @@ async def mem_consolidate_apply(
                 f"{add_result}\n"
                 f"- Summary chunk id: {summary_id}\n"
                 f"- Original chunks: {group['chunk_count']}\n"
-                f"- Warning: {exc.count} of the originals are no longer in the tier the "
-                "summary was written for, or were not found when it was chosen; the summary "
-                f"stays in the '{derived_scope}' tier, and originals were not linked or "
-                "decayed.",
+                f"- Warning: the tier judged before the summary was written could not be "
+                f"confirmed for {exc.count} of the originals (a scope or project root differs, "
+                "or the original was not found then); the summary stays in the "
+                f"'{derived_scope}' tier, and originals were not linked or decayed.",
                 status="ok",
                 summary={
                     **run_summary,

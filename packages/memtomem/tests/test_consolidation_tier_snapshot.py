@@ -188,9 +188,10 @@ class TestTierChangeDuringTheWrite:
         assert f"- Summary chunk id: {written[0]}\n" in out
         warning = out.splitlines()[-1]
         assert warning == (
-            "- Warning: 2 of the originals are no longer in the tier the summary was "
-            f"written for, or were not found when it was chosen; the summary stays in the "
-            f"'{scope}' tier, and originals were not linked or decayed."
+            "- Warning: the tier judged before the summary was written could not be confirmed "
+            "for 2 of the originals (a scope or project root differs, or the original was not "
+            f"found then); the summary stays in the '{scope}' tier, and originals were not "
+            "linked or decayed."
         )
         assert await storage.get_consolidation_targets([c.id for c in originals]) == {}
         scores = await storage.get_importance_scores([str(c.id) for c in originals])
@@ -201,6 +202,37 @@ class TestTierChangeDuringTheWrite:
         assert run["summary"]["unconfirmed"] == 2
         assert run["summary"]["linked"] == 0
         assert run["summary"]["summary_id"] == str(written[0])
+
+    async def test_a_missing_root_filled_with_the_summarys_root_is_not_confirmed(
+        self, bm25_only_components, two_projects, monkeypatch
+    ):
+        """The tier was decided from ``None``; the summary's own root is a different state."""
+        comp, _ = bm25_only_components
+        proj_a, _ = two_projects
+        rooted = _tier_dir(proj_a, "project_local") / "rooted.md"
+        rootless = _tier_dir(proj_a, "project_local") / "rootless.md"
+        originals = [
+            _original("note one", rooted, "project_local", proj_a),
+            _original("note two", rootless, "project_local", None),
+        ]
+        await _stage(comp, originals)
+
+        async def fill_root() -> None:
+            await comp.storage.update_chunks_scope_for_source(
+                rootless, rootless, "project_local", proj_a
+            )
+
+        _during_the_write(monkeypatch, fill_root)
+        out = await _apply(comp)
+
+        assert "(unlinked)" in out, out
+        assert out.splitlines()[-1] == (
+            "- Warning: the tier judged before the summary was written could not be confirmed "
+            "for 1 of the originals (a scope or project root differs, or the original was not "
+            "found then); the summary stays in the 'project_local' tier, and originals were not "
+            "linked or decayed."
+        )
+        assert await comp.storage.get_consolidation_targets([c.id for c in originals]) == {}
 
     async def test_an_original_not_found_before_the_write_is_not_linked(
         self, bm25_only_components, monkeypatch
@@ -219,7 +251,7 @@ class TestTierChangeDuringTheWrite:
         out = await _apply(comp)
 
         assert "(unlinked)" in out, out
-        assert out.splitlines()[-1].startswith("- Warning: 1 of the originals are no longer")
+        assert "could not be confirmed for 1 of the originals" in out.splitlines()[-1]
         assert await comp.storage.get_consolidation_targets([stored.id, late.id]) == {}
 
 
