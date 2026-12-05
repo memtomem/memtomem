@@ -7,10 +7,13 @@ checked on every shard.
 
 from __future__ import annotations
 
+import errno
 import os
+import signal
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -284,7 +287,184 @@ def test_windows_pin_sees_the_process_exit_on_its_handle(fake_windows: _FakeKern
     assert fake_windows.events == ["open 4242", "close 7"]
 
 
+def test_an_expired_windows_target_sends_nothing(
+    fake_windows: _FakeKernel32, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After the block its handle is closed, so the pid may be reused."""
+    sent: list[tuple[int, int]] = []
+    with pinned_process(4242, f"nt:{fake_windows.created}") as target:
+        assert target is not None
+    monkeypatch.setattr(os, "kill", lambda pid, sig: sent.append((pid, sig)))
+    with pytest.raises(RuntimeError):
+        target.send_signal(signal.SIGTERM)
+    assert sent == []
+
+
 def test_windows_pin_refuses_another_generation(fake_windows: _FakeKernel32) -> None:
     with pinned_process(4242, "nt:1") as target:
         assert target is None
     assert fake_windows.events == ["open 4242", "close 7"]
+
+
+# ── POSIX: the signal goes through a pidfd opened before the check (#3926) ──
+
+
+def _pidfd_unavailable() -> str | None:
+    """Why this run cannot open a pidfd, or ``None`` when it can (the syscall, not the
+    symbols: a seccomp filter may answer ``ENOSYS`` or ``EPERM``)."""
+    if sys.platform != "linux":
+        return "pidfd is Linux-only"
+    if not (hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")):
+        return "this Python has no pidfd functions"
+    try:
+        os.close(os.pidfd_open(os.getpid()))
+    except OSError as exc:
+        # Only what ``pinned_process`` itself reads as "no pidfd here" skips; any other
+        # error fails collection rather than quietly skipping the Linux coverage.
+        if exc.errno not in (errno.ENOSYS, errno.EPERM):
+            raise
+        return f"pidfd_open is refused here: {exc}"
+    return None
+
+
+_PIDFD_SKIP = _pidfd_unavailable()
+linux_pidfd = pytest.mark.skipif(_PIDFD_SKIP is not None, reason=str(_PIDFD_SKIP))
+posix_only = pytest.mark.skipif(os.name == "nt", reason="the POSIX pin")
+
+
+@pytest.fixture
+def sleeper() -> Iterator[subprocess.Popen[bytes]]:
+    # Saved now: a test may patch ``os.kill``, and ``Popen.kill`` goes through it.
+    real_kill = os.kill
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+    try:
+        yield child
+    finally:
+        if child.poll() is None:
+            real_kill(child.pid, signal.SIGKILL)
+        child.wait(timeout=30)
+
+
+@linux_pidfd
+def test_the_linux_pin_holds_a_pidfd_for_the_block(sleeper: subprocess.Popen[bytes]) -> None:
+    with pinned_process(sleeper.pid, process_birth(sleeper.pid)) as target:
+        assert target is not None
+        fd = target._pidfd
+        assert fd is not None
+        os.fstat(fd)
+    with pytest.raises(OSError) as closed:
+        os.fstat(fd)
+    assert closed.value.errno == errno.EBADF
+
+
+@linux_pidfd
+def test_the_linux_pin_signals_through_its_pidfd(sleeper: subprocess.Popen[bytes]) -> None:
+    with pinned_process(sleeper.pid, process_birth(sleeper.pid)) as target:
+        assert target is not None
+        target.send_signal(signal.SIGTERM)
+    assert sleeper.wait(timeout=30) == -signal.SIGTERM
+
+
+@linux_pidfd
+def test_the_kernel_refuses_a_pidfd_signal_once_its_process_is_reaped(
+    sleeper: subprocess.Popen[bytes],
+) -> None:
+    """The kernel's side, on a descriptor this test owns: held across the reap, it fails
+    with ``ESRCH`` instead of reaching whoever takes the pid. (The command tests in
+    ``test_signal_generation_gate.py`` stub this answer.)"""
+    fd = os.pidfd_open(sleeper.pid)  # type: ignore[attr-defined]
+    try:
+        sleeper.kill()
+        sleeper.wait(timeout=30)
+        with pytest.raises(ProcessLookupError):
+            signal.pidfd_send_signal(fd, signal.SIGTERM)  # type: ignore[attr-defined]
+    finally:
+        os.close(fd)
+
+
+@linux_pidfd
+def test_the_linux_pin_sends_every_signal_on_the_descriptor_it_opened(
+    sleeper: subprocess.Popen[bytes], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Routing, with both signal calls recorded and neither delivered."""
+    numeric: list[tuple[int, int]] = []
+    sends: list[tuple[int, int]] = []
+    monkeypatch.setattr(os, "kill", lambda pid, sig: numeric.append((pid, sig)))
+    monkeypatch.setattr(signal, "pidfd_send_signal", lambda fd, sig: sends.append((fd, sig)))
+    birth = process_birth(sleeper.pid)
+    with pinned_process(sleeper.pid, birth) as target:
+        assert target is not None
+        target.send_signal(signal.SIGTERM)
+        target.send_signal(signal.SIGKILL)
+        fd = target._pidfd
+    assert numeric == []
+    assert sends == [(fd, signal.SIGTERM), (fd, signal.SIGKILL)]
+
+
+@posix_only
+def test_a_target_kept_past_its_block_sends_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Its descriptor is closed, and the number may name another process by then."""
+    sent: list[tuple[int, int]] = []
+    me = os.getpid()
+    with pinned_process(me, process_birth(me)) as target:
+        assert target is not None
+    monkeypatch.setattr(os, "kill", lambda pid, sig: sent.append((pid, sig)))
+    monkeypatch.setattr(signal, "pidfd_send_signal", lambda *a: sent.append(a), raising=False)
+    with pytest.raises(RuntimeError):
+        target.send_signal(signal.SIGTERM)
+    assert sent == []
+
+
+def _pidfd_open_raising(exc: BaseException):  # noqa: ANN202
+    def opener(_pid: int) -> int:
+        raise exc
+
+    return opener
+
+
+@posix_only
+@pytest.mark.parametrize("code", [errno.ENOSYS, errno.EPERM], ids=["ENOSYS", "EPERM"])
+def test_without_pidfd_the_pin_signals_by_number(
+    monkeypatch: pytest.MonkeyPatch, code: int
+) -> None:
+    """A kernel before 5.3 (``ENOSYS``) or a syscall filter that blocks ``pidfd_open``
+    (``EPERM``, ``ENOSYS``): the platform offers no pidfd, and the stop works as on macOS."""
+    monkeypatch.setattr(_process_birth, "_pidfd_open", _pidfd_open_raising(OSError(code, "x")))
+    sent: list[tuple[int, int]] = []
+    monkeypatch.setattr(os, "kill", lambda pid, sig: sent.append((pid, sig)))
+    me = os.getpid()
+    with pinned_process(me, process_birth(me)) as target:
+        assert target is not None
+        assert target._pidfd is None
+        target.send_signal(signal.SIGTERM)
+    assert sent == [(me, signal.SIGTERM)]
+
+
+@posix_only
+@pytest.mark.parametrize(
+    "exc",
+    [
+        ProcessLookupError(errno.ESRCH, "x"),
+        OSError(errno.EMFILE, "x"),
+        OSError(errno.ENFILE, "x"),
+        OSError(errno.ENOMEM, "x"),
+        OSError(errno.EINVAL, "x"),
+        OverflowError("signed integer is greater than maximum"),
+    ],
+    ids=["ESRCH", "EMFILE", "ENFILE", "ENOMEM", "EINVAL", "overflow"],
+)
+def test_a_pidfd_that_could_not_be_opened_pins_nothing(
+    monkeypatch: pytest.MonkeyPatch, exc: BaseException
+) -> None:
+    """Where pidfd exists, a failure to open one is no licence to signal by number."""
+    monkeypatch.setattr(_process_birth, "_pidfd_open", _pidfd_open_raising(exc))
+    me = os.getpid()
+    with pinned_process(me, process_birth(me)) as target:
+        assert target is None
+
+
+@posix_only
+def test_a_pid_past_the_signed_range_pins_nothing() -> None:
+    """``_valid_pid`` admits a Windows DWORD; Linux's ``pid_t`` is signed."""
+    with pinned_process(2**31, "linux:x:y:z:1") as target:
+        assert target is None

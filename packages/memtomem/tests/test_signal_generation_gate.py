@@ -8,18 +8,20 @@ token that is not that process's, and checks that no stop path signals it. The h
 a real, running process, so a stop path that trusted the pid alone would hit it.
 
 The tests drive the existing stop entry points with real payload files and record calls
-at the signal boundary (``os.kill``, ``subprocess.run``), so on a tree without the gate
-they fail by recording a signal, not during setup.
+at the signal boundary (``os.kill``, ``subprocess.run``, and on Linux the pidfd a stop
+signals through, ``os.pidfd_open`` and ``signal.pidfd_send_signal``, #3926), so on a tree
+without the gate they fail by recording a signal, not during setup.
 """
 
 from __future__ import annotations
 
 import contextlib
+import errno
 import os
 import signal
 import subprocess
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -42,6 +44,27 @@ posix_only = pytest.mark.skipif(
 )
 
 
+def _pidfd_unavailable() -> str | None:
+    """Why this run cannot open a pidfd, or ``None``: the syscall, not only the symbols."""
+    if sys.platform != "linux":
+        return "the stop signals through a pidfd only on Linux (#3926)"
+    if not (hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")):
+        return "this Python has no pidfd functions"
+    try:
+        os.close(os.pidfd_open(os.getpid()))
+    except OSError as exc:
+        # Only what ``pinned_process`` itself reads as "no pidfd here" skips; any other
+        # error fails collection rather than quietly skipping the Linux coverage.
+        if exc.errno not in (errno.ENOSYS, errno.EPERM):
+            raise
+        return f"pidfd_open is refused here: {exc}"
+    return None
+
+
+_PIDFD_SKIP = _pidfd_unavailable()
+linux_pidfd = pytest.mark.skipif(_PIDFD_SKIP is not None, reason=str(_PIDFD_SKIP))
+
+
 @pytest.fixture
 def live_helper() -> Iterator[subprocess.Popen[bytes]]:
     """A running process whose pid a stale payload names. Killed with the real ``os.kill``."""
@@ -50,8 +73,11 @@ def live_helper() -> Iterator[subprocess.Popen[bytes]]:
     try:
         yield helper
     finally:
-        with contextlib.suppress(OSError):
-            real_kill(helper.pid, signal.SIGTERM)
+        # A test may have reaped it: its pid may since name another process.
+        if helper.poll() is None:
+            with contextlib.suppress(OSError):
+                # Windows has no SIGKILL; ``os.kill`` there terminates for any signal.
+                real_kill(helper.pid, getattr(signal, "SIGKILL", signal.SIGTERM))
         helper.wait(timeout=30)
 
 
@@ -97,19 +123,44 @@ def _held(path: Path) -> Iterator[None]:
         holder.close()
 
 
-def _record_signals(monkeypatch: pytest.MonkeyPatch) -> tuple[list[tuple[int, int]], list[list]]:
-    """Record every signal and ``taskkill``; ``kill(pid, 0)`` (a liveness probe) still runs."""
+def _record_signals(
+    monkeypatch: pytest.MonkeyPatch, on_signal: Callable[[int], None] | None = None
+) -> tuple[list[tuple[int, int]], list[list]]:
+    """Record every signal and ``taskkill``; ``kill(pid, 0)`` (a liveness probe) still runs.
+
+    A signal sent through a pidfd is recorded under the pid the descriptor was opened for,
+    and delivered no more than a numeric one. *on_signal* runs after each recorded signal.
+    """
     real_kill = os.kill
     sent: list[tuple[int, int]] = []
     runs: list[list] = []
+
+    def record(pid: int, sig: int) -> None:
+        sent.append((pid, sig))
+        if on_signal is not None:
+            on_signal(sig)
 
     def fake_kill(pid: int, sig: int) -> None:
         if sig == 0:
             real_kill(pid, sig)
             return
-        sent.append((pid, sig))
+        record(pid, sig)
 
     monkeypatch.setattr(os, "kill", fake_kill)
+    real_open = getattr(os, "pidfd_open", None)
+    if real_open is not None:
+        opened: dict[int, int] = {}
+
+        def fake_open(pid: int, flags: int = 0) -> int:
+            fd = real_open(pid, flags)
+            opened[fd] = pid
+            return fd
+
+        def fake_send(fd: int, sig: int, siginfo: object = None, flags: int = 0) -> None:
+            record(opened[fd], sig)
+
+        monkeypatch.setattr(os, "pidfd_open", fake_open)
+        monkeypatch.setattr(signal, "pidfd_send_signal", fake_send, raising=False)
     monkeypatch.setattr(web_cmd.subprocess, "run", lambda argv, **_kw: runs.append(list(argv)))
     monkeypatch.setattr(web_cmd, "_wait_for_pid_file_release", lambda _timeout: False)
     return sent, runs
@@ -288,23 +339,16 @@ def _payload_for(pid: int, birth: str) -> str:
     return f"{pid}\n18080\n{_STARTED}\n{birth}\n"
 
 
-def _reused_after(
-    monkeypatch: pytest.MonkeyPatch, first_signal: int, sent: list[tuple[int, int]]
-) -> None:
-    """Record signals; after *first_signal* the pid reads as another generation."""
+def _reused_after(monkeypatch: pytest.MonkeyPatch, first_signal: int) -> Callable[[int], None]:
+    """An ``on_signal`` for :func:`_record_signals`: after *first_signal* the pid reads as
+    another generation."""
     from memtomem import _process_birth
 
-    real_kill = os.kill
-
-    def fake_kill(pid: int, sig: int) -> None:
-        if sig == 0:
-            real_kill(pid, sig)
-            return
-        sent.append((pid, sig))
+    def on_signal(sig: int) -> None:
         if sig == first_signal:
             monkeypatch.setattr(_process_birth, "process_birth", lambda _pid: "reused:1")
 
-    monkeypatch.setattr(os, "kill", fake_kill)
+    return on_signal
 
 
 @posix_only
@@ -322,9 +366,9 @@ def test_web_stop_escalates_only_while_the_generation_holds(
     birth = process_birth(live_helper.pid)
     assert birth
     pid_file.write_text(_payload_for(live_helper.pid, birth), encoding="utf-8")
-    sent, _runs = _record_signals(monkeypatch)
-    if reused:
-        _reused_after(monkeypatch, signal.SIGTERM, sent)
+    sent, _runs = _record_signals(
+        monkeypatch, _reused_after(monkeypatch, signal.SIGTERM) if reused else None
+    )
 
     with _held(pid_file):
         result = CliRunner().invoke(web, ["stop"])
@@ -388,9 +432,9 @@ def test_terminate_escalates_only_while_the_generation_holds(
     from memtomem._process_birth import process_birth
 
     birth = process_birth(live_helper.pid)
-    sent, _runs = _record_signals(monkeypatch)
-    if reused:
-        _reused_after(monkeypatch, signal.SIGTERM, sent)
+    sent, _runs = _record_signals(
+        monkeypatch, _reused_after(monkeypatch, signal.SIGTERM) if reused else None
+    )
 
     killed, error = upgrade_cmd._terminate_pid(live_helper.pid, birth, 0, recorded_in="test")
 
@@ -414,6 +458,207 @@ def test_terminate_names_the_files_when_it_refuses(
     assert f"pid {live_helper.pid} could not be verified" in error
     assert "recorded in /run/memtomem/server-x.pid" in error
     assert error.endswith("No signal was sent; retry, or stop the process manually.")
+
+
+# ── Linux: a process that exits after the check is not signalled by number (#3926) ──
+
+
+_TERM_IGNORING = (
+    "import signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+    "print('ready', flush=True); time.sleep(120)"
+)
+
+
+@pytest.fixture
+def term_ignoring_helper() -> Iterator[subprocess.Popen[bytes]]:
+    """A running process that ignores ``SIGTERM``, so a stop reaches its escalation."""
+    real_kill = os.kill
+    helper = subprocess.Popen([sys.executable, "-c", _TERM_IGNORING], stdout=subprocess.PIPE)
+    try:
+        assert helper.stdout is not None
+        assert helper.stdout.readline() == b"ready\n"
+        yield helper
+    finally:
+        if helper.poll() is None:
+            with contextlib.suppress(OSError):
+                real_kill(helper.pid, signal.SIGKILL)
+        helper.wait(timeout=30)
+
+
+class _ExitsAfterCheck:
+    """The helper exits, and is reaped, right after the *nth* successful start-token check.
+
+    From then on its pid is free for any process, so a numeric signal would reach
+    whoever takes it: a non-zero ``os.kill`` is recorded and never delivered, and a
+    liveness probe of the helper's pid after the reap answers "gone" without asking the
+    OS. No pidfd send is delivered either: before the reap it is recorded as delivered
+    (the helper ignores ``SIGTERM`` or is reaped right after); after it, a send on a
+    descriptor opened before the reap gets the ``ESRCH`` the kernel gives for a reaped
+    process (``test_process_birth.py`` checks that against the real call), and any other
+    send is recorded as a late descriptor.
+    """
+
+    def __init__(
+        self, monkeypatch: pytest.MonkeyPatch, helper: subprocess.Popen[bytes], nth: int
+    ) -> None:
+        from memtomem import _process_birth
+
+        self.checks: list[bool] = []
+        self.numeric: list[tuple[int, int]] = []
+        self.opened: list[int] = []
+        self.sends: list[tuple[int, int, str]] = []
+        self.reaped = False
+        self._before_reap: set[int] = set()
+        real_kill = os.kill
+        real_check = _process_birth.is_recorded_process
+        real_open = os.pidfd_open  # type: ignore[attr-defined]
+
+        def check(pid: int | None, birth: str | None) -> bool:
+            result = real_check(pid, birth)
+            self.checks.append(result)
+            if result and len(self.checks) == nth:
+                real_kill(helper.pid, signal.SIGKILL)
+                helper.wait(timeout=30)
+                self.reaped = True
+            return result
+
+        def fake_kill(pid: int, sig: int) -> None:
+            if sig == 0:
+                if self.reaped and pid == helper.pid:
+                    raise ProcessLookupError(errno.ESRCH, os.strerror(errno.ESRCH))
+                real_kill(pid, sig)
+                return
+            self.numeric.append((pid, sig))
+
+        def fake_open(pid: int, flags: int = 0) -> int:
+            fd = real_open(pid, flags)
+            self.opened.append(fd)
+            if not self.reaped:
+                self._before_reap.add(fd)
+            return fd
+
+        def fake_send(fd: int, sig: int, siginfo: object = None, flags: int = 0) -> None:
+            if fd not in self._before_reap:
+                self.sends.append((fd, sig, "late descriptor, not delivered"))
+                return
+            if self.reaped:
+                self.sends.append((fd, sig, "ESRCH"))
+                raise ProcessLookupError(errno.ESRCH, os.strerror(errno.ESRCH))
+            self.sends.append((fd, sig, "delivered"))
+
+        monkeypatch.setattr(_process_birth, "is_recorded_process", check)
+        monkeypatch.setattr(os, "kill", fake_kill)
+        monkeypatch.setattr(os, "pidfd_open", fake_open)
+        monkeypatch.setattr(signal, "pidfd_send_signal", fake_send)
+
+
+@linux_pidfd
+def test_terminate_does_not_signal_by_number_a_pid_that_exits_after_the_check(
+    live_helper: subprocess.Popen[bytes], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from memtomem._process_birth import process_birth
+
+    birth = process_birth(live_helper.pid)
+    race = _ExitsAfterCheck(monkeypatch, live_helper, nth=1)
+
+    killed, error = upgrade_cmd._terminate_pid(live_helper.pid, birth, 0, recorded_in="test")
+
+    assert race.checks == [True], "the check must pass, or the race was never reached"
+    assert race.numeric == []
+    assert [(sig, outcome) for _fd, sig, outcome in race.sends] == [(signal.SIGTERM, "ESRCH")]
+    assert (killed, error) == ([], None)
+
+
+@linux_pidfd
+def test_terminate_does_not_escalate_by_number_to_a_pid_that_exits_after_the_recheck(
+    term_ignoring_helper: subprocess.Popen[bytes], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from memtomem._process_birth import process_birth
+
+    helper = term_ignoring_helper
+    birth = process_birth(helper.pid)
+    race = _ExitsAfterCheck(monkeypatch, helper, nth=2)
+
+    killed, error = upgrade_cmd._terminate_pid(helper.pid, birth, 0, recorded_in="test")
+
+    assert race.checks == [True, True]
+    assert race.numeric == []
+    assert len(race.opened) == 1
+    assert race.sends == [
+        (race.opened[0], signal.SIGTERM, "delivered"),
+        (race.opened[0], signal.SIGKILL, "ESRCH"),
+    ]
+    assert (killed, error) == ([helper.pid], None)
+
+
+@linux_pidfd
+@pytest.mark.parametrize("nth", [1, 2], ids=["before-sigterm", "before-sigkill"])
+def test_web_stop_does_not_signal_by_number_a_pid_that_exits_after_a_check(
+    term_ignoring_helper: subprocess.Popen[bytes],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    nth: int,
+) -> None:
+    from memtomem._process_birth import process_birth
+
+    helper = term_ignoring_helper
+    runtime = _isolate_runtime(monkeypatch, tmp_path)
+    pid_file = runtime / "web.pid"
+    birth = process_birth(helper.pid)
+    assert birth
+    pid_file.write_text(_payload_for(helper.pid, birth), encoding="utf-8")
+    monkeypatch.setattr(web_cmd, "_wait_for_pid_file_release", lambda _timeout: False)
+    race = _ExitsAfterCheck(monkeypatch, helper, nth=nth)
+
+    with _held(pid_file):
+        # An exception the stop does not handle propagates instead of being captured.
+        result = CliRunner().invoke(web, ["stop"], catch_exceptions=False)
+
+    assert race.checks == [True] * nth
+    assert race.numeric == []
+    assert len(race.opened) == 1
+    expected = [(race.opened[0], signal.SIGTERM, "ESRCH")]
+    if nth == 2:
+        expected = [
+            (race.opened[0], signal.SIGTERM, "delivered"),
+            (race.opened[0], signal.SIGKILL, "ESRCH"),
+        ]
+    assert race.sends == expected
+    # The test holds the lock throughout, so the final check still sees a holder.
+    assert result.exit_code == 1, result.output
+    assert f"failed to stop pid {helper.pid}" in result.output
+
+
+@linux_pidfd
+def test_a_signal_the_descriptor_cannot_send_is_reported_not_retried_by_number(
+    live_helper: subprocess.Popen[bytes], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A syscall filter may allow ``pidfd_open`` and deny ``pidfd_send_signal``."""
+    from memtomem._process_birth import process_birth
+
+    birth = process_birth(live_helper.pid)
+    sent, _runs = _record_signals(monkeypatch)
+
+    def denied(fd: int, sig: int, siginfo: object = None, flags: int = 0) -> None:
+        raise OSError(errno.ENOSYS, os.strerror(errno.ENOSYS))
+
+    monkeypatch.setattr(signal, "pidfd_send_signal", denied)
+
+    killed, error = upgrade_cmd._terminate_pid(live_helper.pid, birth, 0, recorded_in="test")
+
+    assert sent == []
+    assert killed == []
+    assert error is not None and error.startswith(f"cannot signal pid {live_helper.pid}:")
+
+    runtime = _isolate_runtime(monkeypatch, tmp_path)
+    pid_file = runtime / "web.pid"
+    pid_file.write_text(_payload_for(live_helper.pid, birth or ""), encoding="utf-8")
+    with _held(pid_file):
+        result = CliRunner().invoke(web, ["stop"], catch_exceptions=False)
+    assert sent == []
+    assert result.exit_code == 1, result.output
+    assert f"cannot signal pid {live_helper.pid}:" in result.output
+    assert live_helper.poll() is None
 
 
 # ── the writers record the token ────────────────────────────────────────
