@@ -706,6 +706,8 @@ class TestIndexingStatsFieldOrder:
         from memtomem.models import IndexingStats
 
         names = [f.name for f in fields(IndexingStats)]
+        assert names[-1] == "unreported_mutations"  # #3943
+        names = names[:-1]
         # #3292 appended the append attribution pair last, after #3168's
         # ``current_files``, #3164's ``relinked_files``, #3158's
         # ``excluded_files``, ADR-0043's two day-file-name counters, #2923's
@@ -732,3 +734,4 @@ class TestIndexingStatsFieldOrder:
         assert (stats.skipped_chunks, stats.deleted_chunks, stats.duration_ms) == (4, 5, 6.0)
         assert stats.exempted_files == 0
         assert stats.exempted_paths == ()
+        assert not stats.unreported_mutations
