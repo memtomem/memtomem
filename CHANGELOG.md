@@ -57,6 +57,47 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **A write is gated on the tier whose directory holds it, not on how its path is spelled
+  (#3268).** Two kinds of target in a `project_shared` tier were gated, and indexed, as a
+  weaker tier, so the write skipped the shared tier's confirmation. One is another case or
+  Unicode form of a registered tier on a filesystem that treats them as one name (macOS,
+  Windows): it was gated and indexed as `user`. The other is a `project_shared` tier
+  registered inside a `project_local` one: it was gated and indexed as `project_local`. MCP `mem_add(file=)` and `mem_batch_add`, `mm add --file`, web
+  `/api/add`, scratch promote with `file`, the LangGraph `MemtomemStore` and
+  `MemtomemHybridStore`, and `langchain-memtomem` now ask which registered tier owns the target
+  by directory identity, and refuse a target whose owning tier differs from the tier its rows
+  would be stored as. So do the writers that judge a derived file, such as the day file, where
+  it resolves: always for a project tier, and for the user tier when a link was followed on the
+  way. `MemtomemBaseStore`, which indexes nothing, treats a `root=` owned by a shared tier as
+  `project_shared` and asks for `confirm_project_shared`. Every surface refuses a target
+  spelled like a registered tier that the filesystem cannot prove to be, or not to be, the same
+  directory (for example when neither exists yet). `resolve_target_scope` raises the new `TargetTierUnknown` for
+  that, and for a target or configured directory that cannot be resolved, where it used to
+  raise `RuntimeError`. Not changed: the indexer still labels files already in a nested shared
+  tier as `project_local`; a `memory_dirs[0]` that is another spelling of a registered tier is
+  not caught; and an alias that differs by more than case and Unicode form, such as a bind
+  mount, is not recognised.
+
+- **A refused `mm upgrade` plan no longer lists any process as one it would stop (#3928).** On
+  macOS and Linux, when the first inventory refuses, the run stops and removes nothing, yet
+  `--dry-run --json` still filled `would_kill` and `would_remove`, and the text plan printed
+  `Stop running …` and `Remove stale …`, also for a holder the inventory refused. Both arrays are
+  now empty, for every holder. The text plan says it is refused, lists each server and Web UI pid
+  lock it found held (not the shared compatibility lock) as `not stopped or removed`, with the pid
+  its file records or `?`, and drops the line about recycling processes after the reinstall. A
+  lock whose probe failed appears only in the diagnostics. The diagnostics, `would_install` and
+  the exit status are unchanged. This takes the stop and removal steps out of the full plan that
+  #2029 printed ahead of a refusal.
+
+- **On macOS, a source stored under a path spelling from before Unicode folding moves to the
+  folded spelling when the store opens (#2926, #2907).** A re-index looks a file up by the
+  folded (NFC) key, so rows written earlier under an NFD spelling were not found: a changed file
+  was stored again while its old content stayed searchable, and a hold on the old spelling was
+  never released. Such a source now keeps its chunks, namespaces, scopes, links and holds under
+  the folded key, and the next index continues it. A source already stored under both
+  spellings, or one whose move would change which chunks search hides, is left as it is, with
+  a warning that counts it.
+
 - **Indexing a file reads it without waiting on a named pipe, and no further than the size
   limit (#3844).** A source replaced by a pipe after the size check made the read wait for a
   writer, and a file grown past the limit in between was read whole; the later checks that the
@@ -67,6 +108,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   chunks, held out of search; one that grew past the limit gets the `file too large` error. A
   later check that opens a non-regular file or one past the limit makes the pass retryable,
   and the migration refuses either.
+
 
 - **Three paths no longer end a session looking complete while one of its writes is unrecorded
   (#3895).** A session started by `mem_session_start` is marked as recording its writes, and its
