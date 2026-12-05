@@ -57,6 +57,27 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **A write is gated on the tier whose directory holds it, not on how its path is spelled
+  (#3268).** Two kinds of target in a `project_shared` tier were gated, and indexed, as a
+  weaker tier, so the write skipped the shared tier's confirmation. One is another case or
+  Unicode form of a registered tier on a filesystem that treats them as one name (macOS,
+  Windows): it was gated and indexed as `user`. The other is a `project_shared` tier
+  registered inside a `project_local` one: it was gated and indexed as `project_local`. MCP `mem_add(file=)` and `mem_batch_add`, `mm add --file`, web
+  `/api/add`, scratch promote with `file`, the LangGraph `MemtomemStore` and
+  `MemtomemHybridStore`, and `langchain-memtomem` now ask which registered tier owns the target
+  by directory identity, and refuse a target whose owning tier differs from the tier its rows
+  would be stored as. So do the writers that judge a derived file, such as the day file, where
+  it resolves: always for a project tier, and for the user tier when a link was followed on the
+  way. `MemtomemBaseStore`, which indexes nothing, treats a `root=` owned by a shared tier as
+  `project_shared` and asks for `confirm_project_shared`. Every surface refuses a target
+  spelled like a registered tier that the filesystem cannot prove to be, or not to be, the same
+  directory (for example when neither exists yet). `resolve_target_scope` raises the new `TargetTierUnknown` for
+  that, and for a target or configured directory that cannot be resolved, where it used to
+  raise `RuntimeError`. Not changed: the indexer still labels files already in a nested shared
+  tier as `project_local`; a `memory_dirs[0]` that is another spelling of a registered tier is
+  not caught; and an alias that differs by more than case and Unicode form, such as a bind
+  mount, is not recognised.
+
 - **A refused `mm upgrade` plan no longer lists any process as one it would stop (#3928).** On
   macOS and Linux, when the first inventory refuses, the run stops and removes nothing, yet
   `--dry-run --json` still filled `would_kill` and `would_remove`, and the text plan printed
