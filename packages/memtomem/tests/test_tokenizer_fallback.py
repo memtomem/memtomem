@@ -26,7 +26,7 @@ from helpers import make_chunk, set_home
 from memtomem.cli import cli
 from memtomem.config import Mem2MemConfig, StorageConfig
 from memtomem.server.tools import status_config
-from memtomem.server.tools.status_config import _tokenizer_fallback_warning
+from memtomem.server.tools.status_config import _tokenizer_warning
 from memtomem.storage import fts_tokenizer
 from memtomem.storage.sqlite_backend import SqliteBackend
 
@@ -125,7 +125,7 @@ class TestFallbackWarning:
 
     @staticmethod
     def _warning(backend):
-        return _tokenizer_fallback_warning(backend.fts_tokenizer, backend)
+        return _tokenizer_warning(backend.fts_tokenizer, backend)
 
     def test_a_unicode61_store_has_nothing_to_warn_about(self, monkeypatch, backend):
         self._installed(monkeypatch, False)
@@ -211,7 +211,8 @@ class TestFallbackWarning:
             "`search.tokenizer` set to kiwipiepy — MCP servers, `mm web`, `mm shell` and "
             "applications embedding memtomem, for example. Check `mem_status()` on each "
             "MCP server and continue only once it shows `search.tokenizer` as kiwipiepy "
-            "and this warning is gone there (a kiwipiepy setting that was never saved is "
+            "and neither this warning nor `tokenizer_switch_pending` is shown there (a "
+            "kiwipiepy setting that was never saved is "
             "lost on restart, and the warning with it). Then rebuild the keyword index "
             "once, from one of those servers through an MCP client connected to it: "
             '`mem_do(action="config", params={"key": "search.tokenizer", "value": '
@@ -231,6 +232,7 @@ class TestFallbackWarning:
                 get_all_source_files=AsyncMock(return_value=[]),
                 stored_embedding_info=None,
                 embedding_mismatch=None,
+                fts_tokenizer=backend.fts_tokenizer,
                 fts_tokenizer_effective=backend.fts_tokenizer_effective,
             ),
             embedder=SimpleNamespace(),
@@ -480,3 +482,167 @@ class TestHotReloadComparesTheLiveTokenizer:
 
         assert [r.levelno for r in rebuilt] == [logging.WARNING]
         assert "kiwipiepy is unavailable" in rebuilt[0].getMessage()
+
+
+class TestConfiguredLiveMismatch:
+    """A configured/live tokenizer mismatch is its own state, not a Kiwi fallback (#3936).
+
+    A ``search.tokenizer`` switch that has not taken effect leaves the backend
+    on its old tokenizer. Judging the Kiwi dependency against the configured
+    value read that as a missing install (and named the install-Kiwi remedy,
+    which reverses a switch away from Kiwi), and missed a fallback on the live
+    backend when the configured value was ``unicode61``. Driven through
+    ``mm status --json``, the shared status collector, with tokenizer state
+    taken from a real backend.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _restore(self, restore_tokenizer):
+        pass
+
+    @staticmethod
+    def _report(monkeypatch, configured: str | Mem2MemConfig, storage) -> dict:
+        if isinstance(configured, str):
+            configured = Mem2MemConfig(search={"tokenizer": configured})
+        comp = SimpleNamespace(
+            config=configured,
+            storage=SimpleNamespace(
+                get_stats=AsyncMock(return_value={"total_chunks": 1, "total_sources": 1}),
+                get_all_source_files=AsyncMock(return_value=[]),
+                stored_embedding_info=None,
+                embedding_mismatch=None,
+                fts_tokenizer=storage.fts_tokenizer,
+                fts_tokenizer_effective=storage.fts_tokenizer_effective,
+            ),
+            embedder=SimpleNamespace(),
+        )
+
+        @asynccontextmanager
+        async def fake():
+            yield comp
+
+        monkeypatch.setattr("memtomem.cli._bootstrap.cli_components", fake)
+        result = CliRunner().invoke(cli, ["status", "--json"])
+        assert result.exit_code == 0, result.output
+        return json.loads(result.output)
+
+    @staticmethod
+    def _tokenizer_warnings(report: dict) -> list[dict]:
+        return [w for w in report["warnings"] if w["kind"].startswith("tokenizer_")]
+
+    def test_a_pending_switch_to_kiwipiepy_is_not_a_fallback(self, monkeypatch, backend):
+        """Configured kiwipiepy, backend still unicode61: nothing fell back."""
+        TestFallbackWarning._installed(monkeypatch, True)
+        backend.set_fts_tokenizer("unicode61")
+
+        report = self._report(monkeypatch, "kiwipiepy", backend)
+
+        (warning,) = self._tokenizer_warnings(report)
+        assert warning["kind"] == "tokenizer_switch_pending"
+        assert set(warning) == {"kind", "configured", "live", "active", "detail", "fix"}
+        assert (warning["configured"], warning["live"], warning["active"]) == (
+            "kiwipiepy",
+            "unicode61",
+            "unicode61",
+        )
+        assert warning["detail"] == (
+            "search.tokenizer=kiwipiepy but this server's backend is still set to "
+            "unicode61: the switch to kiwipiepy has not taken effect in this process."
+        )
+        assert warning["fix"] == (
+            "install the korean extra in every process that uses this store (launch "
+            "memtomem[onnx,korean] instead of memtomem[onnx]) and restart any process that "
+            "has already fallen back to unicode61, then apply search.tokenizer=kiwipiepy to "
+            "this server again"
+        )
+
+    def test_a_live_kiwipiepy_fallback_pending_is_reported_under_the_switch(
+        self, monkeypatch, backend
+    ):
+        """Configured unicode61, backend still kiwipiepy and Kiwi missing."""
+        TestFallbackWarning._installed(monkeypatch, False)
+
+        report = self._report(monkeypatch, "unicode61", backend)
+
+        (warning,) = self._tokenizer_warnings(report)
+        assert warning["kind"] == "tokenizer_switch_pending"
+        assert (warning["configured"], warning["live"], warning["active"]) == (
+            "unicode61",
+            "kiwipiepy",
+            "kiwipiepy",
+        )
+        assert warning["detail"] == (
+            "search.tokenizer=unicode61 but this server's backend is still set to "
+            "kiwipiepy: the switch to unicode61 has not taken effect in this process. "
+            "The kiwipiepy module cannot be found here, so this process will fall back to "
+            "unicode61 on its first keyword call."
+        )
+        assert warning["fix"] == "apply search.tokenizer=unicode61 to this server again"
+
+    def test_a_live_kiwipiepy_fallback_tripped_is_reported_under_the_switch(
+        self, monkeypatch, backend
+    ):
+        _fall_back(monkeypatch, backend)
+        TestFallbackWarning._installed(monkeypatch, False)
+
+        report = self._report(monkeypatch, "unicode61", backend)
+
+        (warning,) = self._tokenizer_warnings(report)
+        assert warning["kind"] == "tokenizer_switch_pending"
+        assert (warning["live"], warning["active"]) == ("kiwipiepy", "unicode61")
+        assert warning["detail"] == (
+            "search.tokenizer=unicode61 but this server's backend is still set to "
+            "kiwipiepy (it tokenizes with unicode61): the switch to unicode61 has not taken "
+            "effect in this process. Its kiwipiepy tokenizer has fallen back to unicode61 "
+            "here, so rows indexed meanwhile can be tokenized differently from the others "
+            "and Korean keyword search can miss notes."
+        )
+        assert warning["fix"] == "apply search.tokenizer=unicode61 to this server again"
+
+    def test_a_switch_away_from_working_kiwipiepy_adds_no_fallback_sentence(
+        self, monkeypatch, backend
+    ):
+        """Configured unicode61, backend still on a kiwipiepy that works here."""
+        TestFallbackWarning._installed(monkeypatch, True)
+
+        report = self._report(monkeypatch, "unicode61", backend)
+
+        (warning,) = self._tokenizer_warnings(report)
+        assert warning["kind"] == "tokenizer_switch_pending"
+        assert (warning["live"], warning["active"]) == ("kiwipiepy", "kiwipiepy")
+        assert warning["detail"] == (
+            "search.tokenizer=unicode61 but this server's backend is still set to "
+            "kiwipiepy: the switch to unicode61 has not taken effect in this process."
+        )
+
+    def test_a_tripped_fallback_stays_reported_once_the_module_is_discoverable(
+        self, monkeypatch, backend
+    ):
+        """The fallback is sticky: finding the module later does not undo it."""
+        _fall_back(monkeypatch, backend)
+        TestFallbackWarning._installed(monkeypatch, True)
+
+        report = self._report(monkeypatch, "unicode61", backend)
+
+        (warning,) = self._tokenizer_warnings(report)
+        assert warning["active"] == "unicode61"
+        assert "has fallen back to unicode61 here" in warning["detail"]
+
+    def test_one_report_reads_the_configured_tokenizer_once(self, monkeypatch, backend):
+        """A config edit during the report's awaits does not split it."""
+        _fall_back(monkeypatch, backend)
+        TestFallbackWarning._installed(monkeypatch, False)
+        config = Mem2MemConfig(search={"tokenizer": "kiwipiepy"})
+
+        def edit_midway(_db_path):
+            # An awaited probe that runs after the tokenizer warning is built.
+            config.search.tokenizer = "unicode61"
+            return None
+
+        monkeypatch.setattr(status_config, "_collect_concurrent_writers", edit_midway)
+
+        report = self._report(monkeypatch, config, backend)
+
+        (warning,) = self._tokenizer_warnings(report)
+        assert warning["configured"] == "kiwipiepy"
+        assert report["immutable"]["search.tokenizer"] == "kiwipiepy"

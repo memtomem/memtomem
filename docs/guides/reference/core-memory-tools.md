@@ -425,7 +425,7 @@ See [Reset Flow](../configuration.md#reset-flow) for the MCP equivalent and reco
   ```
   mm config set search.tokenizer kiwipiepy
   ```
-  This requires the `korean` extra (`memtomem[korean]`, also in `[all]`) in every process that opens the store, plugin-launched servers included, and provides morphological analysis for Korean text. The default `unicode61` tokenizer splits Korean text at spaces, punctuation and symbols but never inside a word, so a particle or an ending stays attached to its word. A process without the extra falls back to `unicode61` and keeps indexing; `mem_status` then shows a `tokenizer_fallback` warning with the recovery steps.
+  This requires the `korean` extra (`memtomem[korean]`, also in `[all]`) in every process that opens the store, plugin-launched servers included, and provides morphological analysis for Korean text. The default `unicode61` tokenizer splits Korean text at spaces, punctuation and symbols but never inside a word, so a particle or an ending stays attached to its word. A process without the extra falls back to `unicode61` and keeps indexing; `mem_status` then shows a `tokenizer_fallback` warning with the recovery steps. A server whose `search.tokenizer` differs from the tokenizer its backend is set to (a switch that has not taken effect there) shows `tokenizer_switch_pending` instead, which names both values and, when that backend is a `kiwipiepy` one that has fallen back or cannot find its module, says so.
 
 ### `mem_recall` — Date-range retrieval
 

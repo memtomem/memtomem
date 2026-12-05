@@ -386,13 +386,15 @@ uptime probes and dashboards can pattern-match on the keys:
 
 | Key | Description |
 |-----|-------------|
-| `kind` | Open enum; current values include `embedding_dim_mismatch` and `config_section_rejected` (a `config.json` or `config.d/` section that failed validation and was ignored; see [External edits](../configuration.md#external-edits-while-the-web-ui-is-running)). Consumers must tolerate unknown kinds. |
+| `kind` | Open enum; current values include `embedding_dim_mismatch`, `config_section_rejected` (a `config.json` or `config.d/` section that failed validation and was ignored; see [External edits](../configuration.md#external-edits-while-the-web-ui-is-running)), `tokenizer_fallback` (a `kiwipiepy` backend tokenizing, or about to tokenize, as `unicode61`) and `tokenizer_switch_pending` (`search.tokenizer` differs from the tokenizer the server's backend is set to). Consumers must tolerate unknown kinds. |
 | `stored` / `configured` | Present for embedding-mismatch entries; echoes the DB vs runtime provider/model/dimension. |
 | `chunks` | Present for embedding-mismatch entries; chunk rows in the store. |
+| `configured` / `active` | On tokenizer entries: `search.tokenizer`, and the backend's effective tokenizer when the report was collected: `unicode61` once a `kiwipiepy` backend has fallen back in that process, still `kiwipiepy` before its first keyword call when the module cannot be found (`detail` says so). |
+| `live` | On `tokenizer_switch_pending` only: the tokenizer the backend is set to; the warning is emitted when it differs from `configured`. |
 | `vectors` | Present for embedding-mismatch entries; raw `chunks_vec` rows the reset drops, orphans included (`0` when the table is absent, `null` when the count is unavailable). |
 | `detail` | Optional human-readable context; for embedding-mismatch entries, what the reset destroys and whether `mm index --force <path>` must follow. |
-| `fix` | Canonical CLI command to resolve the warning (e.g. `mm embedding-reset --mode apply-current`). |
-| `doc` | Relative path into `docs/guides/` with the full remediation flow (see [`configuration.md#reset-flow`](../configuration.md#reset-flow)). |
+| `fix` | Remediation: a command (e.g. `mm embedding-reset --mode apply-current`) or steps in prose. |
+| `doc` | Optional relative path into `docs/guides/` with more detail or the full remediation flow (e.g. [`configuration.md#reset-flow`](../configuration.md#reset-flow)). |
 
 ### `mem_config` — View and modify settings
 

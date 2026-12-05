@@ -50,6 +50,8 @@ async def test_mcp_text_escapes_without_changing_config_or_store(config_home, mo
         embedding_mismatch=mismatch,
         get_stats=AsyncMock(return_value={"total_chunks": 0, "total_sources": 0}),
         get_all_source_files=AsyncMock(return_value=[]),
+        fts_tokenizer=config.search.tokenizer,
+        fts_tokenizer_effective=config.search.tokenizer,
     )
     app = SimpleNamespace(config=config, storage=storage)
     monkeypatch.setattr(status_config, "_get_app_initialized", AsyncMock(return_value=app))

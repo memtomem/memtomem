@@ -111,6 +111,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   the exit status are unchanged. This takes the stop and removal steps out of the full plan that
   #2029 printed ahead of a refusal.
 
+- **`mem_status` judges the Kiwi fallback by the tokenizer the server's backend is set to, not
+  by `search.tokenizer` (#3936).** When the two differed, because a switch had not taken effect
+  in the server, a configured `kiwipiepy` with the backend still on `unicode61` showed
+  `tokenizer_fallback` and its install-Kiwi steps although nothing had fallen back, and a
+  configured `unicode61` with the backend still on a `kiwipiepy` that had fallen back showed
+  nothing. A mismatch is now its own `tokenizer_switch_pending` warning naming both values,
+  and it carries any Kiwi fallback of the live backend. One status report also reads
+  `search.tokenizer` once, so the warning and the displayed setting cannot disagree.
 
 - **On macOS, a source stored under a path spelling from before Unicode folding moves to the
   folded spelling when the store opens (#2926, #2907).** A re-index looks a file up by the
