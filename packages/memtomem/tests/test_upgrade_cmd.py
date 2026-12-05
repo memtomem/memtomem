@@ -137,6 +137,19 @@ def _patch_liveness(
     return seen
 
 
+def _detected_line(label: str, pid_file: Path, pid: int | None) -> str:
+    """The plan line for a held lock that a refused upgrade leaves alone."""
+    return (
+        f"Detected {label} lock {upgrade_cmd._format_path(pid_file)} "
+        f"(recorded pid {pid if pid is not None else '?'}); not stopped or removed"
+    )
+
+
+def _assert_no_planned_action(output: str) -> None:
+    for promise in ("Stop running", "Wait up to", "Remove stale", "Recycle", "reinstall only"):
+        assert promise not in output
+
+
 # ---------------------------------------------------------------- tests
 
 
@@ -206,7 +219,8 @@ def test_initial_inventory_errors_render_full_dry_run_then_refuse(
     assert str(bad_path) in payload["error"]
     assert "Refusing to reinstall" in payload["error"]
     assert "flock is held" not in payload["error"]
-    assert payload["would_kill"] == [4242]
+    assert payload["would_kill"] == []
+    assert payload["would_remove"] == []
     assert payload["would_install"][-1] == "memtomem"
     assert calls == []
     assert seen == [[error_a, error_b]]
@@ -215,7 +229,10 @@ def test_initial_inventory_errors_render_full_dry_run_then_refuse(
     human = CliRunner().invoke(cli, ["upgrade", "--dry-run"])
     assert human.exit_code == 1, human.output
     assert "memtomem upgrade plan:" in human.output
-    assert "Stop running web UI" in human.output
+    assert "Stop running" not in human.output
+    assert _detected_line("web UI", web_path, 4242) in human.output
+    # A state with a probe error is left to the diagnostics, not listed as detected.
+    assert "Detected server" not in human.output
     assert "Inventory diagnostics:" in human.output
     assert "could not enumerate" in human.output
     assert str(bad_path) in human.output
@@ -291,6 +308,110 @@ def test_presence_only_server_refuses_upgrade(monkeypatch, fake_uv, force_tty):
     assert result.exit_code == 1, result.output
     payload = json.loads(result.stdout)
     assert "startup-only process" in payload["error"]
+    assert payload["would_kill"] == []
+    assert payload["would_remove"] == []
+    assert calls == []
+
+    _patch_liveness(monkeypatch, _DEAD)
+    human = CliRunner().invoke(cli, ["upgrade", "--dry-run"])
+
+    assert human.exit_code == 1, human.output
+    assert "Refused: nothing will be stopped or removed" in human.output
+    assert "startup-only process" in human.output
+    assert "Detected" not in human.output
+    _assert_no_planned_action(human.output)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX plan; Windows plans no stops")
+@pytest.mark.parametrize("blank_lock", [False, True], ids=["registry-only", "and-a-blank-lock"])
+def test_a_refused_dry_run_lists_no_holder_as_one_to_stop(
+    monkeypatch, tmp_path, fake_uv, force_tty, blank_lock
+):
+    """A refused run stops nothing, so neither output form may promise a stop (#3928).
+
+    The registry refusal names a process that holds none of these locks, and a
+    readable holder is still not listed as one to stop. Held locks are shown as
+    detected instead, a lock with no readable pid among them.
+    """
+    calls, _configure = fake_uv
+    server_pid_file = tmp_path / "server-aaaaaaaaaaaaaaaa.pid"
+    blank_pid_file = tmp_path / "server-bbbbbbbbbbbbbbbb.pid"
+    web_pid_file = tmp_path / "web.pid"
+    states = [ServerState(alive=True, pid=111, pid_file=server_pid_file)]
+    if blank_lock:
+        states.append(ServerState(alive=True, pid=None, pid_file=blank_pid_file))
+    web = ServerState(alive=True, pid=4242, pid_file=web_pid_file, port=8080)
+    marker = InstanceInfo(
+        pid=9090,
+        ppid=1,
+        digest="a" * 16,
+        procid="b" * 8,
+        path=Path("/runtime/presence/marker.lock"),
+    )
+    monkeypatch.setattr(
+        upgrade_cmd,
+        "snapshot_all_instances",
+        lambda: _registry_snapshot(presence=(marker,)),
+    )
+    monkeypatch.setattr(upgrade_cmd, "_INVENTORY_RETRY_DELAYS", (0,))
+    # The lock with no pid is retried; keep every retry looking at the same inventory.
+    _patch_liveness(monkeypatch, states, snapshots=[states], web_snapshots=[web])
+
+    result = CliRunner().invoke(cli, ["upgrade", "--dry-run", "--json"])
+
+    assert result.exit_code == 1, result.output
+    payload = json.loads(result.stdout)
+    assert payload["ok"] is False
+    assert payload["would_kill"] == []
+    assert payload["would_remove"] == []
+    assert "startup-only process" in payload["error"]
+    assert ("has no signalable PID" in payload["error"]) is blank_lock
+
+    _patch_liveness(monkeypatch, states, snapshots=[states], web_snapshots=[web])
+    human = CliRunner().invoke(cli, ["upgrade", "--dry-run"])
+
+    assert human.exit_code == 1, human.output
+    assert "Refused: nothing will be stopped or removed" in human.output
+    assert "startup-only process" in human.output
+    assert _detected_line("server", server_pid_file, 111) in human.output
+    assert (_detected_line("server", blank_pid_file, None) in human.output) is blank_lock
+    assert _detected_line("web UI", web_pid_file, 4242) in human.output
+    assert human.output.count("Detected ") == len(states) + 1
+    _assert_no_planned_action(human.output)
+    assert calls == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX plan; Windows plans no stops")
+def test_a_dry_run_refused_for_a_start_token_calls_the_pid_only_recorded(
+    monkeypatch, tmp_path, fake_uv, force_tty
+):
+    """A held lock may still carry its predecessor's pid (#3490, #3928)."""
+    calls, _configure = fake_uv
+    pid_file = tmp_path / "server-aaaaaaaaaaaaaaaa.pid"
+    states = [ServerState(alive=True, pid=999999, pid_file=pid_file, birth="test:predecessor")]
+    monkeypatch.setattr(
+        upgrade_cmd._process_birth,
+        "is_recorded_process",
+        lambda pid, birth: (pid, birth) != (999999, "test:predecessor"),
+    )
+    monkeypatch.setattr(upgrade_cmd, "_INVENTORY_RETRY_DELAYS", (0,))
+    _patch_liveness(monkeypatch, states, snapshots=[states])
+
+    result = CliRunner().invoke(cli, ["upgrade", "--dry-run", "--json"])
+
+    assert result.exit_code == 1, result.output
+    payload = json.loads(result.stdout)
+    assert payload["would_kill"] == []
+    assert payload["would_remove"] == []
+    assert "could not be verified as the process generation" in payload["error"]
+
+    _patch_liveness(monkeypatch, states, snapshots=[states])
+    human = CliRunner().invoke(cli, ["upgrade", "--dry-run"])
+
+    assert human.exit_code == 1, human.output
+    assert _detected_line("server", pid_file, 999999) in human.output
+    assert "could not be verified as the process generation" in human.output
+    _assert_no_planned_action(human.output)
     assert calls == []
 
 
@@ -1894,6 +2015,10 @@ def test_one_pid_under_lock_files_that_disagree_is_not_signalled(
     result = CliRunner().invoke(cli, ["upgrade", "-y"])
     assert result.exit_code == 1, result.output
     assert "do not record the same start time" in result.output
+    # The real run prints the same plan as the dry run before it refuses.
+    assert "Stop running" not in result.output
+    assert _detected_line("server", first, 444) in result.output
+    assert _detected_line("server", second, 444) in result.output
     assert sent == []
     assert first.exists() and second.exists()
     assert calls == []
