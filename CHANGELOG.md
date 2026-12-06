@@ -103,8 +103,17 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   and the second after it was put back, so they passed. The pass now hands the store its
   key. The chunk rows are stored under that key as given, and the full-text index takes the
   file name it holds from the same key. Other callers of `upsert_chunks` still have the path
-  resolved. Not covered: the index receipt, written after the last check, still resolves the
-  path itself.
+  resolved.
+
+- **The index receipt is read and written under the pass's key (#3991).** An index pass
+  records a receipt that lets a later pass over the same unchanged bytes skip re-chunking.
+  The receipt was written after the last relink check, and both writing it and looking it up
+  resolved the path again. A file replaced by a symlink for the length of that call and put
+  back had this pass's receipt filed under the link target's key. That overwrote the target's
+  own receipt, and once the target came to hold the same bytes, its old rows were reused
+  although the file had changed. A swap during the lookup could likewise let a pass take
+  another file's receipt and skip re-chunking. Both now use the key the pass read the file
+  under, as stored.
 
 - **A transaction no longer holds the writer while it waits for a free reader (#2863).** When
   all pooled read connections were in use, a read made inside `storage.transaction()` waited

@@ -3179,15 +3179,16 @@ class IndexEngine:
         # wait. A writer access after an ``await`` needs a wait of its own.
         #
         # The reads and writes below that would otherwise resolve the path
-        # again (scope rows, a receipt hit's chunk ids, the empty-file delete,
-        # the scope-loss hold) use ``source_key`` as stored.
+        # again (scope rows, the receipt lookup and record, a receipt hit's
+        # chunk ids, the empty-file delete, the scope-loss hold) use
+        # ``source_key`` as stored (#3991).
         scope_db = (
             await self._storage._get_db_when_idle(wait=WRITER_WAIT_S)
             if isinstance(self._storage, SqliteBackend)
             else None
         )
-        # The receipt lookup below resolves ``file_path`` again, with no
-        # ``await`` before it (#3173).
+        # A path relinked since the read is refused here, before the receipt
+        # shortcut (#3173).
         _require_same_source(file_path, source_key)
         stored_scopes = self._stored_scope_rows(key_spellings(source_key), db=scope_db)
         held_scope_lost = any(r[3] == SCOPE_LOST_HOLD for r in stored_scopes)
@@ -3263,7 +3264,7 @@ class IndexEngine:
             )
             reused = reusable(
                 receipt_storage._get_db(),
-                file_path,
+                source_key,
                 source_hash,
                 receipt_policy,
                 self._embedder.dimension,
@@ -3702,11 +3703,11 @@ class IndexEngine:
                     file_path, new_chunks, hash_matched, persisted_upserts, carried_sources
                 )
             await self._record_source_commit(file_path)
-            # After the transaction's last ``await``. The diff state and the
-            # receipt resolve ``file_path``; if it now names another source,
-            # they wrote into that source's rows, and raising here rolls them
-            # back. Ahead of the content check below, so a relink reads as one
-            # whatever the target's bytes are (#3180).
+            # After the transaction's last ``await``. The diff state resolves
+            # ``file_path``; if it now names another source, raising here
+            # refuses the relink and rolls the transaction back. Ahead of the
+            # content check below, so a relink reads as one whatever the
+            # target's bytes are (#3180).
             _require_same_source(file_path, source_key)
             if receipt_policy and receipt_storage is not None:
                 from memtomem.indexing.source_receipt import record
@@ -3726,7 +3727,7 @@ class IndexEngine:
                 if len(persisted_upserts) == len(diff_result.to_upsert):
                     record(
                         receipt_storage._get_db(),
-                        file_path,
+                        source_key,
                         source_hash,
                         receipt_policy,
                         self._embedder.dimension,

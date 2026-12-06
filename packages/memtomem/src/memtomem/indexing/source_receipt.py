@@ -137,10 +137,11 @@ def state(db: Any, source: Path, dimension: int) -> tuple[str, int] | None:
 
 
 def state_as_stored(db: Any, source_key: str, dimension: int) -> tuple[str, int] | None:
-    """:func:`state` for a key read back from the store, matched as stored.
+    """:func:`state` for a key already in hand, matched as stored.
 
-    For a caller that must not resolve the key again: ``norm_path`` would
-    follow a key that became a symlink to another source's rows (#2835).
+    For a caller that must not resolve the key again — one read back from the
+    store (#2835) or captured by an index pass (#3991): ``norm_path`` would
+    follow a key that became a symlink to another source's rows.
     ``None`` when the key has no rows or any row is incomplete.
     """
     # One statement, not two point lookups per chunk row: a large source has
@@ -185,22 +186,33 @@ def receipt_as_stored(db: Any, source_key: str) -> tuple[str, str] | None:
     return None if row is None else (row[0], row[1])
 
 
-def reusable(db: Any, source: Path, source_hash: str, policy: str, dimension: int) -> int | None:
+def reusable(db: Any, source_key: str, source_hash: str, policy: str, dimension: int) -> int | None:
+    """Row count of ``source_key``'s stored chunks if its receipt certifies them, else ``None``.
+
+    ``source_key`` is the index pass's key, matched as stored: resolving the
+    path here would read another source's receipt and rows if the leaf were
+    swapped for a link during the call (#3991).
+    """
     row = db.execute(
         "SELECT source_hash, policy, state_hash FROM source_index_receipts WHERE source_file=?",
-        (norm_path(source),),
+        (source_key,),
     ).fetchone()
     if row is None or row[0] != source_hash or row[1] != policy:
         return None
-    current = state(db, source, dimension)
+    current = state_as_stored(db, source_key, dimension)
     return current[1] if current is not None and current[0] == row[2] else None
 
 
-def record(db: Any, source: Path, source_hash: str, policy: str, dimension: int) -> None:
-    current = state(db, source, dimension)
+def record(db: Any, source_key: str, source_hash: str, policy: str, dimension: int) -> None:
+    """Certify ``source_key``'s stored chunks for ``source_hash`` under ``policy``.
+
+    ``source_key`` is the index pass's key, used as stored for both the state
+    digest and the receipt row, for the reason :func:`reusable` gives (#3991).
+    """
+    current = state_as_stored(db, source_key, dimension)
     if current is not None:
         db.execute(
             """INSERT OR REPLACE INTO source_index_receipts
             (source_file, source_hash, policy, state_hash) VALUES (?, ?, ?, ?)""",
-            (norm_path(source), source_hash, policy, current[0]),
+            (source_key, source_hash, policy, current[0]),
         )
