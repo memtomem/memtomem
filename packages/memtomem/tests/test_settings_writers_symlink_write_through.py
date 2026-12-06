@@ -23,6 +23,7 @@ from fastapi import HTTPException
 from fastapi.responses import JSONResponse
 
 from memtomem.cli import context_cmd
+from memtomem.context import settings as settings_mod
 from memtomem.context import settings_copy as copy_mod
 from memtomem.context import settings_migrate as migrate_mod
 from memtomem.context._atomic import _file_lock, _lock_path_for
@@ -1118,3 +1119,40 @@ async def test_resolve_stale_rule_survives_a_link_breaking_after_the_read(
     assert body["reason_code"] == "stale_rule"
     assert body["mtime_ns"] == str(destination.stat().st_mtime_ns)
     assert _text(destination) == before
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("scope", ["project_shared", "user"])
+async def test_a_home_reached_through_a_linked_ancestor_is_not_an_alias(
+    scope, tmp_path, monkeypatch
+):
+    """HOME spelled through a symlinked ancestor (``/tmp`` vs ``/private/tmp``,
+    a home under a linked mount) while the project root arrives resolved: the
+    user and project_shared tiers are still one entry, with no link at it."""
+    real = tmp_path / "real"
+    home = real / "home"
+    (home / ".claude").mkdir(parents=True)
+    alias = _link(tmp_path / "alias", real)
+    set_home(monkeypatch, alias / "home")
+    _write(home / CANONICAL_SETTINGS_FILE, {"hooks": {"PreToolUse": [_RULE]}})
+    shared = home / ".claude" / "settings.json"
+    _write(shared, _drifted())
+
+    status, body = _answer(await _delete(home.resolve(), shared, scope))
+
+    assert status == 200, body
+    assert "echo drifted" not in _text(shared)
+
+
+def test_the_alias_check_reads_no_home(tmp_path, monkeypatch):
+    """It runs inside worker threads that are not pinned to the caller's
+    home (#2211), so it must not read one."""
+    root = _project(tmp_path, "proj")
+
+    def no_home():
+        raise AssertionError("the alias check read the ambient home")
+
+    monkeypatch.setattr(settings_mod, "host_home", no_home)
+    shared = root / ".claude" / "settings.json"
+    settings_mod.check_settings_alias(shared, shared, root, "project_shared")
+    settings_mod.check_settings_alias(shared, shared, root, "user")

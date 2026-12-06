@@ -521,3 +521,24 @@ async def test_project_tier_linked_into_home_asks_for_host_writes(client, tmp_pa
     assert second.json()["status"] == "ok", second.json()
     assert link.is_symlink()
     assert "mm session start" in destination.read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
+@pytest.mark.requires_symlinks
+async def test_destination_tier_linked_to_another_settings_file_is_a_conflict(
+    client, tmp_path
+) -> None:
+    """A private tier linked to the tracked project_shared file would be
+    written past that file's consent and privacy scan: refused as a 409."""
+    other = _other_project(tmp_path)
+    scope_id = await _register(client, other)
+    shared = other / ".claude" / "settings.json"
+    shared.write_text('{"hooks": {}}\n', encoding="utf-8")
+    (other / ".claude" / "settings.local.json").symlink_to(shared)
+
+    resp = await client.post(COPY_URL, json=_body(scope_id, confirm_project_shared=True))
+
+    assert resp.status_code == 409, resp.text
+    assert resp.json()["detail"]["reason_code"] == "settings_link_aliases_settings"
+    assert shared.read_text(encoding="utf-8") == '{"hooks": {}}\n'
+    assert not (other / CANONICAL_SETTINGS_FILE).exists()

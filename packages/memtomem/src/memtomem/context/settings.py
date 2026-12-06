@@ -1636,7 +1636,6 @@ def settings_write_path(path: Path) -> Path:
 #: a host path (a link's destination can sit outside the project and HOME).
 _SETTINGS_FILE_LABELS = {
     "canonical": f"the canonical settings ({CANONICAL_SETTINGS_FILE})",
-    "user": "the user tier (~/.claude/settings.json)",
     "project_shared": "the project_shared tier (.claude/settings.json)",
     "project_local": "the project_local tier (.claude/settings.local.json)",
 }
@@ -1663,27 +1662,47 @@ class SettingsAliasError(ValueError):
         super().__init__(f"{path} {self.why}.")
 
 
+def _settings_entry(path: Path) -> str:
+    """*path* as a directory entry: its parent resolved, its last name kept.
+
+    Two spellings of one entry (``/tmp/x/a`` and ``/private/tmp/x/a`` on
+    macOS, a home reached through a symlinked ancestor) come out equal, while
+    a symlink *at* the entry is not followed — that is what tells "the same
+    path" from "a link to that file".
+    """
+    absolute = os.path.abspath(path)
+    return os.path.join(os.path.realpath(os.path.dirname(absolute)), os.path.basename(absolute))
+
+
 def check_settings_alias(path: Path, write_path: Path, project_root: Path, role: str) -> None:
     """Refuse a write whose file is another settings file of the project.
 
     *role* is what *path* is configured as: ``"canonical"`` or a tier scope.
     *write_path* (its destination) is compared, by ``os.path.realpath``, with
-    every other settings file of the project — the canonical and the three
-    Claude tiers, each followed through its own link — and
+    the project's other settings files — the canonical and the two project
+    tiers, each followed through its own link — and
     :class:`SettingsAliasError` is raised on a match. One rule for every
     pairing, checked before the first write and again under the locks.
 
-    A file configured at the very same path is not an alias: with the project
-    rooted at HOME, the project_shared and user tiers are one path, and
-    writing it was never a link's doing.
+    The user tier is not among the files compared against: a project-side
+    file linked to it lands outside the project, which the host-write gates
+    already judge. Leaving it out also keeps this check off ``$HOME``, so a
+    worker thread running it reads no ambient home (#2211). A user tier
+    linked to a project file is still refused, as *path*.
+
+    An entry configured at the very same path is not an alias: with the
+    project rooted at HOME, the user and project_shared tiers are one entry
+    (however HOME is spelled), and writing it was never a link's doing.
     """
     mine = os.path.realpath(write_path)
-    configured = os.path.abspath(path)
-    others = {"canonical": project_root / CANONICAL_SETTINGS_FILE}
-    for scope in ("user", "project_shared", "project_local"):
-        others[scope] = resolve_scope_path(project_root, scope)
+    entry = _settings_entry(path)
+    others = {
+        "canonical": project_root / CANONICAL_SETTINGS_FILE,
+        "project_shared": resolve_scope_path(project_root, "project_shared"),
+        "project_local": resolve_scope_path(project_root, "project_local"),
+    }
     for other, other_path in others.items():
-        if other == role or os.path.abspath(other_path) == configured:
+        if other == role or _settings_entry(other_path) == entry:
             continue
         if os.path.realpath(other_path) == mine:
             raise SettingsAliasError(path, other)

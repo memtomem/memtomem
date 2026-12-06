@@ -1739,6 +1739,15 @@ async def copy_hook_to_project(
             _sanitize_transfer_message(str(exc), project_root, dst_root),
             reason_code="settings_link_unwritable",
         ) from exc
+    except SettingsAliasError as exc:
+        # A destination leg is another settings file of that project through a
+        # symbolic link (#3023); same envelope as the rule routes' refusal.
+        raise _error(
+            409,
+            "conflict",
+            _sanitize_transfer_message(str(exc), project_root, dst_root),
+            reason_code="settings_link_aliases_settings",
+        ) from exc
     except (AmbiguousHookSelectorError, ValueError) as exc:
         raise _error(
             400, "validation", _sanitize_transfer_message(str(exc), project_root, dst_root)
