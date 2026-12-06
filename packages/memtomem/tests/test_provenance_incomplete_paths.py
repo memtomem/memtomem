@@ -1,4 +1,4 @@
-"""Paths that ended a session with ``write-v1`` intact while a write was missing (#3895).
+"""Paths that ended a session with ``write-v1`` intact while a write was missing.
 
 A marked session's provenance is complete unless ``provenance_incomplete``
 says otherwise, and a reader trusts that for an ended session. Each test here
@@ -19,7 +19,7 @@ import pytest
 
 from helpers import StubCtx
 from memtomem.server.context import AppContext
-from memtomem.errors import TransactionOwnedError
+from memtomem.errors import StorageError, TransactionOwnedError
 from memtomem.server.tools._provenance import PROVENANCE_KIND
 
 # ── observation ──────────────────────────────────────────────────────────
@@ -646,6 +646,107 @@ class TestCancelledRecursiveIndex:
         assert app._open_write_tickets == set()
         await _end(app)
         assert _at_end(app.storage, session_id)["provenance_incomplete"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rewrite", [True, False], ids=["committed", "unchanged"])
+async def test_recursive_index_hold_release_error_only_flags_a_committed_rewrite(
+    bm25_only_components, monkeypatch, rewrite
+):
+    from memtomem.server.tools.indexing import mem_index
+
+    comp, mem_dir = bm25_only_components
+    app = AppContext.from_components(comp)
+    held_note = mem_dir / "nested" / "held.md"
+    held_note.parent.mkdir()
+    held_note.write_text("# Held\n\nBefore the rewrite.\n", encoding="utf-8")
+    assert (await app.index_engine.index_file(held_note)).indexed_chunks == 1
+    assert await app.storage.hold_source(held_note, "source_missing")
+    if rewrite:
+        held_note.write_text("# Held\n\nAfter the rewrite.\n", encoding="utf-8")
+    good_note = mem_dir / "good.md"
+    good_note.write_text("# Good\n\nA second file to index.\n", encoding="utf-8")
+
+    async def fail_hold_release(*args, **kwargs):
+        raise StorageError("hold release failed")
+
+    monkeypatch.setattr(app.storage, "release_source_hold", fail_hold_release)
+    _watch_ends(app.storage)
+    session_id = await _start(app)
+    result = await mem_index(path=str(mem_dir), ctx=StubCtx(app))  # type: ignore[arg-type]
+    assert "held.md: hold release failed" in result
+    [good] = await app.storage.list_chunks_by_source(good_note)
+    [held] = await app.storage.list_chunks_by_source(held_note)
+    assert ("After the rewrite." if rewrite else "Before the rewrite.") in held.content
+    events = await app.storage.get_session_events(session_id)
+    assert [event["chunk_ids"] for event in events if event["event_type"] == "index"] == [
+        [str(good.id)]
+    ]
+
+    await _end(app)
+    assert _at_end(app.storage, session_id).get("provenance_incomplete", False) is rewrite
+    _, reason = await app.storage.get_session_entities(session_id, project_context_root=None)
+    assert reason == ("provenance_incomplete" if rewrite else None)
+
+
+@pytest.mark.asyncio
+async def test_recursive_index_rollback_does_not_flag_the_session(
+    bm25_only_components, monkeypatch
+):
+    from memtomem.server.tools.indexing import mem_index
+
+    comp, mem_dir = bm25_only_components
+    app = AppContext.from_components(comp)
+    failed = mem_dir / "failed.md"
+    failed.write_text("# Failed\n\nA write to roll back.\n", encoding="utf-8")
+    (mem_dir / "good.md").write_text("# Good\n\nA write to keep.\n", encoding="utf-8")
+
+    async def fail_before_commit(path):
+        if path == failed:
+            raise StorageError("commit refused")
+
+    monkeypatch.setattr(app.index_engine, "_record_source_commit", fail_before_commit)
+    _watch_ends(app.storage)
+    session_id = await _start(app)
+    result = await mem_index(path=str(mem_dir), ctx=StubCtx(app))  # type: ignore[arg-type]
+    assert "failed.md: commit refused" in result
+    assert not await app.storage.list_chunks_by_source(failed)
+    await _end(app)
+    assert not _at_end(app.storage, session_id).get("provenance_incomplete")
+
+
+@pytest.mark.asyncio
+async def test_recursive_index_file_cancelled_after_commit_flags_and_invalidates(
+    bm25_only_components, monkeypatch
+):
+    from memtomem.indexing import summarizer
+    from memtomem.server.tools.indexing import mem_index
+
+    comp, mem_dir = bm25_only_components
+    app = AppContext.from_components(comp)
+    note = mem_dir / "cancelled.md"
+    note.write_text("# Cancelled\n\nA committed chunk.\n", encoding="utf-8")
+
+    async def cancel_summary(*args, **kwargs):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(summarizer, "maybe_update_ai_summary", cancel_summary)
+    _watch_ends(app.storage)
+    session_id = await _start(app)
+    real_invalidate = app.search_pipeline.invalidate_cache
+    invalidations = []
+
+    def invalidate():
+        invalidations.append(True)
+        real_invalidate()
+
+    monkeypatch.setattr(app.search_pipeline, "invalidate_cache", invalidate)
+    result = await mem_index(path=str(mem_dir), ctx=StubCtx(app))  # type: ignore[arg-type]
+    assert "cancelled.md: cancelled" in result
+    assert await app.storage.list_chunks_by_source(note)
+    await _end(app)
+    assert _at_end(app.storage, session_id).get("provenance_incomplete") is True
+    assert invalidations == [True]
 
 
 # ── no untracked surface outside the registration ────────────────────────
