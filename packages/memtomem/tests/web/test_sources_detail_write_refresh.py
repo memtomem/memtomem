@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import pytest
-from playwright.sync_api import Page, Request, expect
+from playwright.sync_api import Page, Request, Route, expect
 
 from .conftest import goto_after_i18n_init, install_default_stubs
 
@@ -161,6 +161,39 @@ def test_sources_delete_updates_search_detail_navigation(
     expect(prev).to_be_disabled()
     if with_draft:
         expect(editor).to_have_value(B_DRAFT)
+
+
+def test_a_sources_save_fences_a_pre_write_detail_listing(page: Page, mm_web_url: str) -> None:
+    _install(page, search_second=True)
+    old_listing: list[Route] = []
+    nav_url = "**/api/chunks?source=**&limit=500"
+    page.route(nav_url, lambda route: old_listing.append(route), times=1)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
+    search = page.get_by_role("tab", name="Search", exact=True)
+    search.click()
+    with page.expect_request(nav_url):
+        page.locator("#search-input").fill("note")
+    expect(page.locator(f'.result-item.selected[data-id="{B}"]')).to_be_visible()
+
+    page.get_by_role("tab", name="Sources", exact=True).click()
+    browser = page.locator("#chunks-browser")
+    browser.get_by_role("button", name="Chunks", exact=True).click()
+    card = browser.locator(f'.chunk-card[data-chunk-id="{A}"]')
+    card.locator(".card-edit-btn").click()
+    editor = card.locator(".chunk-card-edit-area textarea")
+    expect(editor).to_have_value("a source")
+    editor.fill(SAVED_TEXT)
+    card.get_by_role("button", name="Save", exact=True).click()
+    expect(browser.locator(f'.chunk-card[data-chunk-id="{A_SAVED}"]')).to_contain_text(SAVED_TEXT)
+    assert len(old_listing) == 1
+    old_listing[0].fulfill(
+        json={"chunks": [_chunk(A, "A indexed", 1), _chunk(B, "B indexed", 4)], "total": 2}
+    )
+
+    search.click()
+    expect(page.locator("#d-source-pos")).to_have_text("2/2")
+    page.locator("#d-prev-btn").click()
+    expect(page.locator("#d-code-view")).to_contain_text(SAVED_TEXT)
 
 
 @pytest.mark.parametrize("mobile", [False, True], ids=["desktop", "mobile"])
