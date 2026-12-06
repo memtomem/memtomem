@@ -483,19 +483,28 @@ def settings_migrate_cmd(
     # the same gate as `mm context sync --include=settings` so a stray
     # `--apply` from a worktree can't silently rewrite ~/.claude/. Only
     # prompt when we'd actually write — an all-conflict plan touches
-    # nothing on disk.
-    target_outside = not _ctx._is_within(plan.target_path, root)
-    source_outside = not _ctx._is_within(plan.source_path, root)
+    # nothing on disk. Judged on the files the plan recorded each write
+    # landing on (a symlinked tier's destination, #3023) — the same ones the
+    # apply checks again under its locks — not on a fresh reading of the link.
+    target_outside = not _ctx._is_within(plan.target_file, root)
+    source_outside = not _ctx._is_within(plan.source_file, root)
     if applicable and (target_outside or source_outside) and not yes:
         if not json_out:
             click.secho(
                 "settings-migrate will modify the following files outside this project:",
                 fg="yellow",
             )
-            if target_outside:
-                click.echo(f"  {scrub_text(str(plan.target_path))}  (target)")
-            if source_outside:
-                click.echo(f"  {scrub_text(str(plan.source_path))}  (source)")
+            for outside, configured, written, leg in (
+                (target_outside, plan.target_path, plan.target_file, "target"),
+                (source_outside, plan.source_path, plan.source_file, "source"),
+            ):
+                if not outside:
+                    continue
+                shown = scrub_text(str(configured))
+                if written != configured:
+                    # A symlinked tier: name the file the write lands on (#3023).
+                    shown += f" -> {scrub_text(str(written))}"
+                click.echo(f"  {shown}  ({leg})")
             if not click.confirm("Continue?", default=False):
                 click.echo("Aborted.")
                 raise click.exceptions.Exit(1)
@@ -515,6 +524,16 @@ def settings_migrate_cmd(
                             for p, outside in [
                                 (plan.target_path, target_outside),
                                 (plan.source_path, source_outside),
+                            ]
+                            if outside
+                        ],
+                        # What each listed path's write lands on, in the same
+                        # order: itself, or a symlinked tier's destination.
+                        "host_write_destinations": [
+                            str(p)
+                            for p, outside in [
+                                (plan.target_file, target_outside),
+                                (plan.source_file, source_outside),
                             ]
                             if outside
                         ],
@@ -854,7 +873,10 @@ def settings_copy_cmd(
     git_tracked_write = plan.pending_canonical_write or (
         plan.pending_target_write and dst_scope == "project_shared"
     )
-    host_write = plan.pending_target_write and dst_scope == "user"
+    # Judged on where each pending write lands (#3023): a user tier linked
+    # into the destination project is not a host write, a project-tier file
+    # or canonical linked into HOME is.
+    host_writes = plan.host_write_paths
 
     if json_out:
         payload = _hook_copy_payload(
@@ -919,26 +941,41 @@ def settings_copy_cmd(
             audit_context={"event": event, "dst_scope": dst_scope},
         )
 
-    # Host-write prompt — the user tier file lives outside any project
-    # root (mirrors settings-migrate; satisfied by --yes).
-    if host_write and not yes:
+    # Host-write prompt — a write that lands outside the destination project
+    # (mirrors settings-migrate; satisfied by --yes). The confirmation covers
+    # exactly the files listed: the copy refuses any other host write it finds
+    # pending once its locks are held.
+    if host_writes and not yes:
         if json_out:
             payload["status"] = "needs_confirmation"
-            payload["host_writes"] = [str(plan.dst_target_path)]
+            payload["host_writes"] = [str(path) for path in host_writes]
+            # What each listed path's write lands on — itself, or the file a
+            # symlink there points to — in the same order (#3023).
+            payload["host_write_destinations"] = [str(dest) for dest in host_writes.values()]
             payload["hint"] = "Re-run with --yes after confirming."
             click.echo(json.dumps(payload, indent=2))
             raise click.exceptions.Exit(1)
+        noun = "file" if len(host_writes) == 1 else "files"
         click.secho(
-            "settings-copy will modify the following file outside the destination project:",
+            f"settings-copy will modify the following {noun} outside the destination project:",
             fg="yellow",
         )
-        click.echo(f"  {scrub_text(str(plan.dst_target_path))}  (user tier)")
+        for path, destination in host_writes.items():
+            leg = "canonical" if path == plan.dst_canonical_path else f"{dst_scope} tier"
+            shown = scrub_text(str(path))
+            if destination != path:
+                shown += f" -> {scrub_text(str(destination))}"
+            click.echo(f"  {shown}  ({leg})")
         if not click.confirm("Continue?", default=False):
             click.echo("Aborted.")
             raise click.exceptions.Exit(1)
 
     try:
-        result = _ctx.apply_hook_copy(plan, surface="cli_context_settings_copy")
+        result = _ctx.apply_hook_copy(
+            plan,
+            surface="cli_context_settings_copy",
+            approved_host_paths=frozenset(host_writes.values()),
+        )
     except PrivacyScanError as exc:
         # The Gate A message names the source and destination canonical paths.
         raise click.ClickException(scrub_text(exc.message)) from exc

@@ -57,6 +57,55 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **A `search.tokenizer` change whose FTS rebuild is refused no longer leaves search and the
+  index on different tokenizers (#3193).** The web settings save (`PATCH /api/config`),
+  `mem_config` and a config-file reload switched the live tokenizer and then rebuilt the index;
+  when another task held a write transaction past the rebuild's wait, the rebuild was refused
+  after the switch, so queries were tokenized one way against an index built the other way.
+  The switch now happens only once the rebuild is admitted, with the tokenizer configured at
+  that moment. A refused save answers 200 with `fts_rebuild.rebuilt_rows` `null` and a warning
+  that says whether the value was persisted or applied for this run only, that search still
+  uses the old tokenizer, and how to retry; the ONNX batch-size publish and the search-cache
+  invalidation now run whatever the reranker swap or the rebuild does. Rebuild FTS
+  (`POST /api/fts-rebuild`, which now builds for the configured tokenizer), or the same
+  `PATCH` sent again through the API, retries; a later config reload retries a refused
+  background rebuild. `mem_config` reports the refusal instead of failing, and says when a
+  newer setting superseded its own instead of calling its tokenizer unavailable. A save that
+  also changes the reranker no longer exposes its tokenizer while the reranker is validated, so
+  a rebuild in that moment cannot build for a value the save then rolls back. Rebuild FTS and a
+  finished background rebuild now invalidate the search cache.
+
+- **An append reads the file its gates were run for, not one a link put there since
+  (#3327, part of #2819).** Every append resolves its target, runs its scope gates on that path
+  (`confirm_project_shared`, the write guard), takes its locks, and then reads the file for the
+  privacy preflight. That read opened the path by name, so a leaf replaced by a symlink after the
+  gates, or a parent directory replaced by a link into another tier, carried the read and with it
+  the append and its re-index into a file nobody judged: `mem_add` aimed at a user file could
+  write a `project_shared` file without its confirmation. The read is now bound to the resolved
+  path: walked from the root by descriptor without following a link where the platform allows it
+  (Linux, macOS), otherwise checked against the path of the file the descriptor holds (Windows,
+  where a new file is still created by path).
+  When the read finds the path changed (a link or a non-directory on it, or a descriptor that
+  holds another file), the write is refused before anything is read, with nothing written or
+  held; the web routes answer 409. A change the read cannot see this way, such as a missing file
+  under a relinked directory on Windows, is still refused by the preflight's own check, as
+  before. Not covered: a link present only while the gates run and gone before the read, since
+  the gates look the path up on their own; where the platform cannot name an open file, the
+  read is the unbound one it was; on a filesystem with no inode numbers the append's open keeps
+  its narrower path checks; and the tag merge after a web or CLI add looks the path up again.
+
+- **An index pass stores its chunks under the key it read the file under (#3305).** The pass
+  takes one resolution of the path it read and keys the file by it, but `upsert_chunks`
+  resolved each chunk's path again when it wrote. A file replaced by a symlink for the length
+  of that write and put back had its chunks filed under the link target's key. For example,
+  a user-scope file's exempted text could be stored under a `project_shared` file's key. The
+  checks before and after the write both saw the file's own path, the first before the swap
+  and the second after it was put back, so they passed. The pass now hands the store its
+  key. The chunk rows are stored under that key as given, and the full-text index takes the
+  file name it holds from the same key. Other callers of `upsert_chunks` still have the path
+  resolved. Not covered: the index receipt, written after the last check, still resolves the
+  path itself.
+
 - **A transaction no longer holds the writer while it waits for a free reader (#2863).** When
   all pooled read connections were in use, a read made inside `storage.transaction()` waited
   for one to come free while its task still owned the writer, so every other transaction in
@@ -111,6 +160,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   the exit status are unchanged. This takes the stop and removal steps out of the full plan that
   #2029 printed ahead of a refusal.
 
+- **`mem_status` judges the Kiwi fallback by the tokenizer the server's backend is set to, not
+  by `search.tokenizer` (#3936).** When the two differed, because a switch had not taken effect
+  in the server, a configured `kiwipiepy` with the backend still on `unicode61` showed
+  `tokenizer_fallback` and its install-Kiwi steps although nothing had fallen back, and a
+  configured `unicode61` with the backend still on a `kiwipiepy` that had fallen back showed
+  nothing. A mismatch is now its own `tokenizer_switch_pending` warning naming both values,
+  and it carries any Kiwi fallback of the live backend. One status report also reads
+  `search.tokenizer` once, so the warning and the displayed setting cannot disagree.
 
 - **On macOS, a source stored under a path spelling from before Unicode folding moves to the
   folded spelling when the store opens (#2926, #2907).** A re-index looks a file up by the
@@ -211,12 +268,30 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   signal, and again before escalating to `SIGKILL` or `taskkill /F`, the stop compares it with
   what the OS reports for that pid, and sends nothing when they differ or cannot be read. On
   Windows the process handle opened for that check is held until the stop ends, so the pid
-  cannot be reused meanwhile; on Linux and macOS a pid reused between the check and the signal
-  remains a narrow window. A process started by an earlier memtomem has no token and is
-  refused: stop it through your operating system's tools, or restart it once. The check holds
-  only when the stopping command is this version or later; an older `mm upgrade` reads the
-  first three lines as before. Linux, macOS and Windows have a reader; elsewhere nothing is
-  signalled.
+  cannot be reused meanwhile; on Linux the signal goes through a pidfd (next entry, #3926); on
+  macOS a pid reused between the check and the signal remains a narrow window. A process
+  started by an earlier memtomem has no token and is refused: stop it through your operating
+  system's tools, or restart it once. The check holds only when the stopping command is this
+  version or later; an older `mm upgrade` reads the first three lines as before. Linux, macOS
+  and Windows have a reader; elsewhere nothing is signalled.
+- **On Linux, `mm web stop`, `mm daemon stop` and `mm upgrade` signal through a pidfd opened
+  before the start-token check (#3926).** The check and a numeric `kill` were two steps, so a
+  process that exited and had its pid reused between them received `SIGTERM`, or `SIGKILL` at
+  the escalation. On Linux 5.3+ (with Python's `os.pidfd_open` and `signal.pidfd_send_signal`)
+  the stop now opens a pidfd first, reads the token, and sends both signals through that
+  descriptor, which stays bound to the process it was opened for even when the number passes to
+  another one, so no signal reaches whoever holds the number now. A pid reused after the open
+  usually reads a different token and is refused; when it does not, the send still targets the
+  process that exited, and fails once that process has been reaped, leaving the new holder of
+  the pid untouched. A failure to open a pidfd on a kernel that has one (too many open files,
+  for example) sends nothing; retry. Where no pidfd is offered — macOS, a
+  kernel before 5.3, a syscall filter that blocks `pidfd_open` with `ENOSYS` or `EPERM`, or a
+  Python without those functions — the stop signals the number as before, and the window
+  remains. Two processes that started in the same clock tick under the same pid still share a
+  token, as before. A signal the system refuses through the pidfd is reported ("cannot signal
+  pid …" for `SIGTERM`, "did not exit after SIGTERM, and SIGKILL could not be sent" for the
+  escalation; `mm daemon stop` goes on to the next daemon), and no failed pidfd signal is
+  retried by number.
 
 - **A configured memory directory that is a symlink loop no longer stops indexing, `mm memory
   doctor` or the file watcher on Python 3.12 (#2843).** 3.12's `Path.resolve()` raises
@@ -234,6 +309,29 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   `memory_dirs` entry in an older config that has not yet had its one-time `auto_discover`
   migration.
 
+- **`mm context settings-copy`, `mm context settings-migrate` and the web hook panel's resolve,
+  delete and promote write through a symlinked settings file instead of replacing it (#3023).**
+  The fix for the sync (#3021) left these writers renaming their tempfile onto the link: a
+  settings file linked into a dotfiles repository became a regular file, the writer reported
+  success and the dotfiles copy never changed. Each now writes the file the link points to and
+  checks every link before its first write, so a link that cannot be followed (dangling,
+  looping, or pointing at a directory) is refused before either of a copy's or a migration's two
+  files is written; a migration whose source is such a link no longer reports "0 entries". A
+  write that would land, through a symbolic link, on the project's canonical
+  `.memtomem/settings.json` or on another of its tiers (`.claude/settings.json`,
+  `.claude/settings.local.json`) is refused by all of them: through it a migration's clean-up
+  would strip canonical definitions, or a private tier would write the tracked `project_shared`
+  file past its consent and privacy scan. Host-write confirmation for a copy is judged on where
+  each write lands (a project-tier file or canonical linked into HOME now asks, a user tier
+  linked into the project does not) and covers only the files it listed; settings-migrate judges
+  the files its plan recorded. Both prompts name the file a linked write lands on. The web hook
+  panel's resolve, delete and promote refuse a project-side file linked outside the project,
+  which they have no confirmation to ask for, and answer a refused link with a 409 that names
+  the file by its tier (resolve and delete answered 404 for one before); a copy refuses an
+  unwritable link when it plans (a 409 on the web). Like the sync, each writer also takes the
+  lock beside the link's destination, so it and the sync exclude each other through either path;
+  that lock file sits beside the destination, inside a dotfiles repository when the link points
+  there.
 - **Two more `--python 3.12` install commands say what they need when uv cannot download
   Python (#3505).** The PyPI page's Quick Start (`uv tool install --python 3.12
   'memtomem[all]'`) and the Claude Code guide's automation install (`uv tool install --python

@@ -388,6 +388,23 @@ async def test_scratch_promote_still_writes_a_plain_user_file(bm25_only_componen
     assert "plain note" in (mem / "notes.md").read_text(encoding="utf-8")
 
 
+def _assert_states_the_mismatch_only(result: str) -> None:
+    """The MCP refusal names the disagreement and claims no cause it has not proven.
+
+    An earlier wording chose between "respell it" and "refused however it is
+    spelled", and review found cases that each choice got wrong.
+    """
+    from memtomem.server.tools import memory_crud
+
+    assert result == memory_crud._TIER_MISMATCH_ERROR, result
+    assert result == (
+        "Error: file= lies in a memory tier other than the one its path would be indexed as, "
+        "so the gates and later edits would disagree about it; nothing was written. A path "
+        "spelled in another case or Unicode form than its tier's registration, or a tier "
+        "registered inside another tier, can cause this."
+    )
+
+
 def _mcp_ctx(comp):
     from helpers import StubCtx
     from memtomem.server.context import AppContext
@@ -432,7 +449,103 @@ async def test_mcp_mem_add_refuses_a_file_in_a_shared_tier_nested_in_a_local_one
             "NEW ENTRY", file=file, idempotency_key=key, ctx=_mcp_ctx(comp), **kwargs
         )
         assert result.startswith("Error:"), (kwargs, result)
+        if "scope" not in kwargs:
+            _assert_states_the_mismatch_only(result)
     assert not (shared / "notes.md").exists()
+
+
+@pytest.mark.asyncio
+async def test_mcp_mem_add_refuses_a_case_alias_by_the_mismatch(bm25_only_components):
+    from memtomem.server.tools import memory_crud
+
+    comp, mem = bm25_only_components
+    _need_case_folding(mem)
+    shared = _register(comp, mem / "proj" / ".memtomem" / "memories")
+    alias = mem / ABSENT_ALIAS
+
+    result = await memory_crud.mem_add(
+        "NEW ENTRY", file=ABSENT_ALIAS, idempotency_key="a1", ctx=_mcp_ctx(comp)
+    )
+
+    assert result.startswith("Error:"), result
+    assert not (shared / "notes.md").exists()
+    if alias.resolve().parts != (shared / "notes.md").resolve().parts:
+        # Where ``resolve()`` reads the on-disk spelling back (Windows), the
+        # resolved-spelling check refuses first, with its own message.
+        _assert_states_the_mismatch_only(result)
+
+
+@pytest.mark.asyncio
+async def test_mcp_mem_add_refuses_an_alias_of_a_nested_local_tier_by_the_mismatch(
+    bm25_only_components,
+):
+    """Read as the outer shared tier by its spelling, while a local tier holds it."""
+    from memtomem.server.tools import memory_crud
+
+    comp, mem = bm25_only_components
+    _need_case_folding(mem)
+    shared = _register(comp, mem / "proj" / ".memtomem" / "memories")
+    local = _register(comp, shared / "child" / ".memtomem" / "memories.local")
+    file = "proj/.memtomem/memories/child/.MEMTOMEM/MEMORIES.LOCAL/notes.md"
+    alias = mem / file
+
+    result = await memory_crud.mem_add(
+        "NEW ENTRY", file=file, idempotency_key="n1", ctx=_mcp_ctx(comp)
+    )
+
+    assert result.startswith("Error:"), result
+    assert not (local / "notes.md").exists()
+    if alias.resolve().parts != (local / "notes.md").resolve().parts:
+        _assert_states_the_mismatch_only(result)
+
+
+@pytest.mark.asyncio
+async def test_mcp_mem_add_asks_for_the_tier_directory_when_a_project_dir_is_registered(
+    bm25_only_components,
+):
+    """A registered directory with no tier marker owns no tier: register the tier itself."""
+    from memtomem.server.tools import memory_crud
+
+    comp, mem = bm25_only_components
+    proj = mem.parent / "proj"
+    _register(comp, proj)
+    target = proj / ".memtomem" / "memories" / "notes.md"
+
+    result = await memory_crud.mem_add(
+        "NEW ENTRY", file=str(target), idempotency_key="u1", ctx=_mcp_ctx(comp)
+    )
+
+    assert result.startswith("Error:"), result
+    assert result == (
+        "Error: file= is shaped as a project memory tier, but no registered tier directory "
+        "owns it, so its tier is unknown; nothing was written. indexing.project_memory_dirs "
+        "takes a tier's own <project>/.memtomem/memories or memories.local directory, or a "
+        "subdirectory of it that contains file=; a project directory listed there is not a tier."
+    ), result
+    assert not target.exists()
+
+
+@pytest.mark.asyncio
+async def test_mcp_mem_add_writes_into_a_registered_subdirectory_of_a_tier(
+    bm25_only_components,
+):
+    """What the unregistered refusal offers: a registered subdirectory of a tier owns
+    the files under it, without registering the whole tier."""
+    from memtomem.server.tools import memory_crud
+
+    comp, mem = bm25_only_components
+    team = _register(comp, mem / "proj" / ".memtomem" / "memories" / "team")
+
+    result = await memory_crud.mem_add(
+        "NEW ENTRY",
+        file=str(team / "notes.md"),
+        confirm_project_shared=True,
+        idempotency_key="sub",
+        ctx=_mcp_ctx(comp),
+    )
+
+    assert not result.startswith("Error"), result
+    assert "NEW ENTRY" in (team / "notes.md").read_text(encoding="utf-8")
 
 
 @pytest.mark.asyncio

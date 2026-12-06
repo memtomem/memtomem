@@ -115,11 +115,12 @@ def test_an_existing_file_replaced_by_a_link_is_not_followed(tmp_path):
 
 
 def test_a_file_that_was_a_link_all_along_takes_the_append(tmp_path):
+    """The caller reads its resolution (#2819); the append through the link opens that file."""
     bravo = tmp_path / "bravo.md"
     bravo.write_text(_CLEAN_B, encoding="utf-8")
     alpha = tmp_path / "alpha.md"
     _link_or_skip(alpha, bravo)
-    judged = read_for_append(alpha)
+    judged = read_for_append(alpha.resolve())
 
     appended = append_entry(alpha, "gamma", judged=judged)
 
@@ -437,11 +438,11 @@ def test_without_dir_fd_a_file_gone_before_it_is_looked_at_is_refused(tmp_path, 
 
 
 def test_a_dangling_link_read_as_empty_creates_its_judged_target(tmp_path):
-    """The read resolves a dangling link to its target, and that is where the file is made."""
+    """The caller's resolution of a dangling link names its target; the file is made there."""
     target = tmp_path / "real" / "t.md"
     leaf = tmp_path / "l.md"
     _link_or_skip(leaf, target)
-    judged = read_for_append(leaf)
+    judged = read_for_append(leaf.resolve())
 
     assert judged.existed is False and judged.source_path == target.resolve()
     append_entry(leaf, "gamma", judged=judged)

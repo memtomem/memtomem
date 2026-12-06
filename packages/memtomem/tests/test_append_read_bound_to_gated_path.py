@@ -1,0 +1,580 @@
+"""An append's read is bound to the path its caller resolved and gated (#2819, #3327).
+
+Every append caller resolves its target once, runs its gates on that path, takes
+its locks, and then reads the file for the privacy preflight
+(``memory_writer.read_for_append``). The read used to open the path by name,
+following whatever stood on it by then: a leaf replaced by a symlink to a
+``project_shared`` file, or a parent directory replaced by a link into another
+tier, carried the read, and with it the append (#3289 binds the append to what
+was read) and the re-index (#3320), into a file the gates never judged. The read
+now walks the resolved path by descriptor without following a link, or on a
+platform without that walk, opens it and asks the descriptor which file it
+holds; a link anywhere on the path refuses the write with nothing written.
+
+Each swap here is made by wrapping ``read_for_append``: after the gates and the
+locks, immediately before the read. Every test asserts that the wrapper ran, so
+a refusal from an earlier check cannot pass for this one.
+"""
+
+from __future__ import annotations
+
+import errno
+import os
+import sys
+from pathlib import Path
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+
+from helpers import StubCtx
+from memtomem import privacy
+from memtomem.server.context import AppContext
+from memtomem.server.tools import memory_crud
+from memtomem.storage.source_holds import REDACTION_BLOCKED_HOLD
+from memtomem.storage.sqlite_helpers import norm_path
+from memtomem.tools import memory_mutation, memory_writer
+from memtomem.tools.memory_writer import SourcePathChangedError, read_for_append
+from memtomem.web.app import create_app
+from memtomem.web.deps import require_configured
+
+_CLEAN_A = "## A\n\nAlphaword entry about deploys\n"
+_TEAM = "## Team\n\nTeamword shared conventions\n"
+_ENTRY = "Gammaword entry"
+# ``memory_mutation.unverified_read_detail``: the refusal the read's own handlers give,
+# not a generic error a tool wrapper would make of the exception.
+_UNVERIFIED = "could not be verified for reading; nothing was written."
+# The preflight's own refusal for a path that resolves elsewhere than the read (#3291).
+_RELINKED = "now resolves to a different location than when it was read"
+
+posix_walk = pytest.mark.skipif(
+    not memory_writer._WALKS, reason="the descriptor walk needs dir_fd and O_SEARCH/O_PATH"
+)
+
+
+@pytest.fixture(autouse=True)
+def _reset_counters():
+    privacy.reset_for_tests()
+    yield
+    privacy.reset_for_tests()
+
+
+def _link_or_skip(link: Path, target: Path, *, directory: bool = False) -> None:
+    try:
+        link.symlink_to(target, target_is_directory=directory)
+    except OSError as exc:  # Windows without symlink privilege
+        pytest.skip(f"cannot create symlink: {exc}")
+
+
+def _register(comp, root: Path) -> Path:
+    pdir = root / ".memtomem" / "memories"
+    pdir.mkdir(parents=True)
+    comp.config.indexing.project_memory_dirs = [pdir]
+    return pdir
+
+
+def _holds(comp) -> dict[str, str]:
+    rows = comp.storage._get_db().execute("SELECT source_file, reason FROM held_sources")
+    return {row[0]: row[1] for row in rows.fetchall()}
+
+
+async def _rows(comp, key: str) -> list[str]:
+    """The rows stored under ``key``, a ``norm_path`` taken while the path was still a file."""
+    # ``as_stored``: the key as given, not normalised again through a link on its path.
+    chunks = await comp.storage.list_chunks_by_source(Path(key), limit=None, as_stored=True)
+    return sorted(c.content for c in chunks)
+
+
+def _swap_before_the_read(monkeypatch, swap) -> list[Path]:
+    """Run ``swap`` once, right before the first ``read_for_append``; return the paths read."""
+    real = memory_writer.read_for_append
+    reads: list[Path] = []
+
+    def wrapped(path):
+        if not reads:
+            swap()
+        reads.append(path)
+        return real(path)
+
+    monkeypatch.setattr(memory_writer, "read_for_append", wrapped)
+    return reads
+
+
+def _leaf_to_link(leaf: Path, target: Path, aside: Path):
+    def swap() -> None:
+        leaf.rename(aside)
+        _link_or_skip(leaf, target)
+
+    return swap
+
+
+async def _shared_team_file(comp, tmp_path: Path) -> Path:
+    pdir = _register(comp, tmp_path / "proj")
+    team = pdir / "team.md"
+    team.write_text(_TEAM, encoding="utf-8")
+    stats = await comp.index_engine.index_file(team, ingress_guarded=True)
+    assert stats.indexed_chunks == 1, stats
+    return team
+
+
+def _web_client(comp):
+    app = create_app(lifespan=None, mode="dev")
+    for name in ("storage", "index_engine", "search_pipeline", "config"):
+        setattr(app.state, name, getattr(comp, name))
+    app.state.project_root = None
+    app.state.csrf_enforce = False
+    app.dependency_overrides[require_configured] = lambda: None
+    return AsyncClient(
+        transport=ASGITransport(app=app, raise_app_exceptions=False), base_url="http://test"
+    )
+
+
+# --- through the tools --------------------------------------------------------
+
+
+async def test_mem_add_to_a_user_file_relinked_to_a_shared_file_writes_nothing(
+    bm25_only_components, tmp_path, monkeypatch
+):
+    """#3327: the leaf becomes a link to a registered ``project_shared`` file after the gates."""
+    comp, mem_dir = bm25_only_components
+    team = await _shared_team_file(comp, tmp_path)
+    alpha = mem_dir / "alpha.md"
+    alpha.write_text(_CLEAN_A, encoding="utf-8")
+    stats = await comp.index_engine.index_file(alpha, ingress_guarded=True)
+    assert stats.indexed_chunks == 1, stats
+    aside = tmp_path / "moved-alpha.md"
+    team_key, alpha_key = norm_path(team), norm_path(alpha)
+    team_rows, alpha_rows = await _rows(comp, team_key), await _rows(comp, alpha_key)
+    assert team_rows and alpha_rows
+    reads = _swap_before_the_read(monkeypatch, _leaf_to_link(alpha, team, aside))
+
+    result = await memory_crud.mem_add(  # type: ignore[arg-type]
+        content=_ENTRY, file=str(alpha), ctx=StubCtx(AppContext.from_components(comp))
+    )
+
+    assert reads == [alpha], "the read was never reached"
+    assert result.startswith("Error:"), result
+    assert _UNVERIFIED in result, result
+    assert str(team) not in result, "the refusal names the link's target"
+    assert team.read_text(encoding="utf-8") == _TEAM
+    assert aside.read_text(encoding="utf-8") == _CLEAN_A
+    assert await _rows(comp, team_key) == team_rows
+    assert await _rows(comp, alpha_key) == alpha_rows
+    # Nothing was read, so neither source is held.
+    assert _holds(comp) == {}
+
+
+@pytest.mark.parametrize(
+    "reader",
+    [
+        pytest.param("walk", marks=posix_walk),
+        # Windows has no walk; on POSIX the same branch is forced. A missing leaf
+        # under a relinked parent then reads as a new file, and the preflight's
+        # resolution check refuses it instead.
+        pytest.param(
+            "by_handle",
+            marks=pytest.mark.skipif(
+                sys.platform == "win32",
+                reason=("Windows refuses to rename a directory holding the open sidecar"),
+            ),
+        ),
+    ],
+)
+async def test_a_day_file_whose_directory_is_relinked_writes_nothing(
+    bm25_only_components, tmp_path, monkeypatch, reader
+):
+    """A parent directory replaced by a link into a shared tier carries no new day file there."""
+    if reader == "by_handle":
+        monkeypatch.setattr(memory_writer, "_WALKS", False)
+    comp, mem_dir = bm25_only_components
+    team = await _shared_team_file(comp, tmp_path)
+    pdir = team.parent
+    aside = tmp_path / "moved-memories"
+
+    def swap() -> None:
+        mem_dir.rename(aside)
+        _link_or_skip(mem_dir, pdir, directory=True)
+
+    reads = _swap_before_the_read(monkeypatch, swap)
+
+    result = await memory_crud.mem_add(  # type: ignore[arg-type]
+        content=_ENTRY, ctx=StubCtx(AppContext.from_components(comp))
+    )
+
+    assert len(reads) == 1 and reads[0].parent == mem_dir, reads
+    assert result.startswith("Error:"), result
+    assert (_UNVERIFIED if reader == "walk" else _RELINKED) in result, result
+    # ``.team.md.lock`` is the sidecar the setup's index pass took.
+    assert sorted(p.name for p in pdir.glob("*.md")) == ["team.md"]
+    assert team.read_text(encoding="utf-8") == _TEAM
+    assert list(aside.glob("*.md")) == []
+
+
+async def test_a_path_put_back_before_the_read_takes_the_entry_where_it_was_judged(
+    bm25_only_components, tmp_path, monkeypatch
+):
+    """A link present only before the read is not seen by it: the entry lands in the judged file."""
+    comp, mem_dir = bm25_only_components
+    team = await _shared_team_file(comp, tmp_path)
+    alpha = mem_dir / "alpha.md"
+    alpha.write_text(_CLEAN_A, encoding="utf-8")
+    aside = tmp_path / "moved-alpha.md"
+
+    def swap_and_restore() -> None:
+        _leaf_to_link(alpha, team, aside)()
+        alpha.unlink()
+        aside.rename(alpha)
+
+    reads = _swap_before_the_read(monkeypatch, swap_and_restore)
+
+    result = await memory_crud.mem_add(  # type: ignore[arg-type]
+        content=_ENTRY, file=str(alpha), ctx=StubCtx(AppContext.from_components(comp))
+    )
+
+    assert reads == [alpha]
+    assert result.startswith("Memory added"), result
+    assert _ENTRY in alpha.read_text(encoding="utf-8")
+    assert team.read_text(encoding="utf-8") == _TEAM
+
+
+async def test_mem_batch_add_through_a_relinked_leaf_writes_nothing(
+    bm25_only_components, tmp_path, monkeypatch
+):
+    comp, mem_dir = bm25_only_components
+    team = await _shared_team_file(comp, tmp_path)
+    alpha = mem_dir / "alpha.md"
+    alpha.write_text(_CLEAN_A, encoding="utf-8")
+    aside = tmp_path / "moved-alpha.md"
+    reads = _swap_before_the_read(monkeypatch, _leaf_to_link(alpha, team, aside))
+
+    result = await memory_crud.mem_batch_add(  # type: ignore[arg-type]
+        entries=[{"key": "one", "value": _ENTRY}],
+        file=str(alpha),
+        ctx=StubCtx(AppContext.from_components(comp)),
+    )
+
+    assert reads == [alpha], "the read was never reached"
+    assert _UNVERIFIED in result, result
+    assert team.read_text(encoding="utf-8") == _TEAM
+    assert aside.read_text(encoding="utf-8") == _CLEAN_A
+
+
+async def test_web_add_through_a_relinked_leaf_is_refused_with_409(
+    bm25_only_components, tmp_path, monkeypatch
+):
+    comp, mem_dir = bm25_only_components
+    team = await _shared_team_file(comp, tmp_path)
+    alpha = mem_dir / "alpha.md"
+    alpha.write_text(_CLEAN_A, encoding="utf-8")
+    aside = tmp_path / "moved-alpha.md"
+    reads = _swap_before_the_read(monkeypatch, _leaf_to_link(alpha, team, aside))
+
+    async with _web_client(comp) as client:
+        resp = await client.post("/api/add", json={"content": _ENTRY, "file": alpha.name})
+
+    assert reads == [alpha], "the read was never reached"
+    assert resp.status_code == 409, resp.text
+    body = resp.json()["detail"]
+    assert body["detail"] == "index_blocked", body
+    assert body["written"] is False, body
+    assert _UNVERIFIED in body["message"], body
+    assert str(team) not in resp.text
+    assert team.read_text(encoding="utf-8") == _TEAM
+    assert aside.read_text(encoding="utf-8") == _CLEAN_A
+
+
+@posix_walk
+async def test_a_summary_directory_relinked_before_the_read_writes_nothing(
+    components, memory_dir, tmp_path, monkeypatch
+):
+    """The consolidation summary's new file (#2804): its directory relinked at the read."""
+    from memtomem.models import Chunk, ChunkMetadata
+    from memtomem.server.tools.consolidation import mem_consolidate, mem_consolidate_apply
+    from tests.test_tools_logic import _fake_ctx
+
+    storage = components.storage
+    elsewhere = tmp_path / "proj" / ".memtomem" / "memories" / "sub"
+    elsewhere.mkdir(parents=True)
+    components.config.indexing.project_memory_dirs = [elsewhere.parent]
+    notes = memory_dir / "notes.md"
+    await storage.upsert_chunks(
+        [
+            Chunk(
+                content=f"original note {i}",
+                metadata=ChunkMetadata(source_file=notes),
+                embedding=[0.1] * 1024,
+            )
+            for i in range(3)
+        ]
+    )
+    ctx = _fake_ctx(components)
+    await mem_consolidate(min_group_size=2, ctx=ctx)
+    kept = await storage.scratch_get("consolidation_groups")
+    consolidated = memory_dir / "consolidated"
+
+    def swap() -> None:
+        if consolidated.exists():
+            consolidated.rename(tmp_path / "moved-consolidated")
+        _link_or_skip(consolidated, elsewhere, directory=True)
+
+    reads = _swap_before_the_read(monkeypatch, swap)
+
+    out = await mem_consolidate_apply(group_id=0, summary="the summary", ctx=ctx)
+
+    assert len(reads) == 1 and reads[0].parent == consolidated, reads
+    assert out.startswith("Error: ") and _UNVERIFIED in out, out
+    assert list(elsewhere.iterdir()) == []
+    [run] = await storage.maintenance_run_latest(kind="consolidate_apply")
+    assert run["status"] == "error"
+    relations = storage._get_db().execute("SELECT COUNT(*) FROM chunk_relations").fetchone()[0]
+    assert relations == 0
+    assert (await storage.scratch_get("consolidation_groups"))["value"] == kept["value"]
+
+
+# --- the read itself ----------------------------------------------------------
+
+
+@pytest.fixture
+def no_resolution(monkeypatch):
+    """Fail any resolution taken by the bound read: it judges under the path it was given."""
+
+    def resolve(path):
+        raise AssertionError(f"the bound read resolved {path} again")
+
+    monkeypatch.setattr(memory_writer, "resolve_path", resolve)
+
+
+@posix_walk
+def test_a_link_at_the_leaf_is_refused(tmp_path):
+    real = tmp_path / "real.md"
+    real.write_text(_CLEAN_A, encoding="utf-8")
+    leaf = tmp_path / "leaf.md"
+    _link_or_skip(leaf, real)
+
+    with pytest.raises(SourcePathChangedError):
+        read_for_append(leaf)
+
+
+@posix_walk
+def test_a_link_on_a_parent_is_refused(tmp_path):
+    real = tmp_path / "real"
+    real.mkdir()
+    (real / "note.md").write_text(_CLEAN_A, encoding="utf-8")
+    _link_or_skip(tmp_path / "linked", real, directory=True)
+
+    with pytest.raises(SourcePathChangedError):
+        read_for_append(tmp_path / "linked" / "note.md")
+    with pytest.raises(SourcePathChangedError):
+        read_for_append(tmp_path / "linked" / "absent.md")
+
+
+@posix_walk
+def test_a_file_where_a_directory_should_be_is_refused(tmp_path):
+    (tmp_path / "plain").write_text("x", encoding="utf-8")
+
+    with pytest.raises(SourcePathChangedError):
+        read_for_append(tmp_path / "plain" / "note.md")
+
+
+@pytest.mark.usefixtures("no_resolution")
+@pytest.mark.parametrize("missing", ["leaf", "parent"])
+def test_a_missing_leaf_or_parent_reads_as_a_new_file(tmp_path, missing):
+    path = tmp_path / "note.md" if missing == "leaf" else tmp_path / "new" / "note.md"
+
+    judged = read_for_append(path)
+
+    assert judged.existed is False
+    assert judged.data == b""
+    assert judged.identity is None
+    assert judged.source_path == path
+
+
+@pytest.mark.usefixtures("no_resolution")
+def test_an_existing_file_is_read_whole_under_the_given_path(tmp_path, monkeypatch):
+    """No size bound here: the preflight judges the whole file (#3916)."""
+    import memtomem.indexing.engine as engine_mod
+
+    monkeypatch.setattr(engine_mod, "_MAX_INDEX_FILE_BYTES", 4)
+    path = tmp_path / "note.md"
+    path.write_bytes(_CLEAN_A.encode())
+
+    judged = read_for_append(path)
+
+    assert judged.existed is True
+    assert judged.data == _CLEAN_A.encode()
+    assert judged.source_path == path
+    info = os.stat(path)
+    if info.st_ino:
+        assert judged.identity == (info.st_dev, info.st_ino)
+
+
+def test_a_relative_path_is_refused(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    Path("note.md").write_text(_CLEAN_A, encoding="utf-8")
+
+    with pytest.raises(SourcePathChangedError):
+        read_for_append(Path("note.md"))
+
+
+# --- the read without a walk (as on Windows) ----------------------------------
+
+
+@pytest.fixture
+def by_handle(monkeypatch):
+    if sys.platform == "win32":
+        return
+    fd = os.open(os.devnull, os.O_RDONLY)
+    try:
+        named = memory_writer._descriptor_path(fd)
+    finally:
+        os.close(fd)
+    if named is None:
+        pytest.skip("this platform cannot name an open descriptor's file")
+    monkeypatch.setattr(memory_writer, "_WALKS", False)
+
+
+@pytest.mark.usefixtures("by_handle")
+def test_by_handle_a_link_at_the_leaf_is_refused(tmp_path):
+    real = tmp_path / "real.md"
+    real.write_text(_CLEAN_A, encoding="utf-8")
+    leaf = tmp_path / "leaf.md"
+    _link_or_skip(leaf, real)
+
+    with pytest.raises(SourcePathChangedError) as info:
+        read_for_append(leaf)
+
+    assert str(real) not in str(info.value), "the refusal names the link's target"
+
+
+@pytest.mark.usefixtures("by_handle", "no_resolution")
+def test_by_handle_a_plain_file_is_read(tmp_path):
+    path = tmp_path / "note.md"
+    path.write_bytes(_CLEAN_A.encode())
+
+    judged = read_for_append(path)
+
+    assert judged.data == _CLEAN_A.encode()
+    assert judged.source_path == path
+
+
+@pytest.mark.usefixtures("by_handle")
+def test_by_handle_a_link_gone_before_the_check_is_still_refused(tmp_path, monkeypatch):
+    """The link is there for the open and removed before the descriptor is asked."""
+    real = tmp_path / "real.md"
+    real.write_text("## Other\n\nOtherword\n", encoding="utf-8")
+    leaf = tmp_path / "leaf.md"
+    leaf.write_text(_CLEAN_A, encoding="utf-8")
+    aside = tmp_path / "moved-leaf.md"
+    leaf.rename(aside)
+    _link_or_skip(leaf, real)
+    real_descriptor_path = memory_writer._descriptor_path
+    asked: list[int] = []
+
+    def descriptor_path(fd):
+        asked.append(fd)
+        leaf.unlink()
+        aside.rename(leaf)
+        return real_descriptor_path(fd)
+
+    monkeypatch.setattr(memory_writer, "_descriptor_path", descriptor_path)
+    read: list[object] = []
+    real_pre_image_of = memory_writer._pre_image_of
+
+    def pre_image_of(f, **kwargs):
+        read.append(f)
+        return real_pre_image_of(f, **kwargs)
+
+    monkeypatch.setattr(memory_writer, "_pre_image_of", pre_image_of)
+
+    with pytest.raises(SourcePathChangedError):
+        read_for_append(leaf)
+    assert asked, "the descriptor was never asked"
+    assert read == [], "bytes were read before the descriptor was checked"
+
+
+@pytest.mark.usefixtures("by_handle")
+def test_by_handle_an_unnamed_descriptor_falls_back_to_the_read_by_path(tmp_path, monkeypatch):
+    """Where the platform cannot name the file, the read is today's, resolution and all."""
+    real = tmp_path / "real.md"
+    real.write_bytes(_CLEAN_A.encode())
+    leaf = tmp_path / "leaf.md"
+    _link_or_skip(leaf, real)
+    monkeypatch.setattr(memory_writer, "_descriptor_path", lambda _fd: None)
+
+    judged = read_for_append(leaf)
+
+    assert judged.data == _CLEAN_A.encode()
+    # The bytes are the link target's, so they are judged, and held, under its path.
+    assert judged.source_path == real.resolve()
+
+
+@pytest.mark.usefixtures("by_handle")
+async def test_by_handle_the_unbound_read_holds_the_source_its_bytes_came_from(
+    bm25_only_components, tmp_path, monkeypatch
+):
+    """R3-B1: a refusal of bytes read through a link holds the link target, not the link's path."""
+    from test_preflight_judges_read_resolution import _indexed_doc_then_label
+
+    comp, mem_dir = bm25_only_components
+    shared = await _indexed_doc_then_label(comp, _register(comp, tmp_path / "proj"))
+    leaf = mem_dir / "leaf.md"
+    _link_or_skip(leaf, shared)
+    monkeypatch.setattr(memory_writer, "_descriptor_path", lambda _fd: None)
+
+    refusal, _judged = await memory_mutation.preflight_refusal(
+        comp.index_engine, leaf, op="add", needs_valve=False, surface="mcp"
+    )
+
+    assert refusal is not None
+    assert _holds(comp) == {norm_path(shared): REDACTION_BLOCKED_HOLD}
+
+
+@pytest.mark.usefixtures("by_handle")
+def test_by_handle_a_directory_answered_with_eacces_is_a_changed_path(tmp_path, monkeypatch):
+    """Windows answers an open of a directory with ``EACCES``; that is the path changing."""
+    path = tmp_path / "note.md"
+    path.mkdir()
+
+    def denied(*_args, **_kwargs):
+        raise PermissionError(errno.EACCES, "Permission denied", str(path))
+
+    monkeypatch.setattr(memory_writer, "open", denied, raising=False)
+
+    with pytest.raises(SourcePathChangedError):
+        read_for_append(path)
+
+
+@pytest.mark.usefixtures("by_handle")
+def test_by_handle_a_genuine_permission_error_raises_as_it_came(tmp_path, monkeypatch):
+    path = tmp_path / "note.md"
+    path.write_text(_CLEAN_A, encoding="utf-8")
+
+    def denied(*_args, **_kwargs):
+        raise PermissionError(errno.EACCES, "Permission denied", str(path))
+
+    monkeypatch.setattr(memory_writer, "open", denied, raising=False)
+
+    with pytest.raises(PermissionError) as info:
+        read_for_append(path)
+    assert not isinstance(info.value, SourcePathChangedError)
+
+
+windows_only = pytest.mark.skipif(sys.platform != "win32", reason="Windows' own answers")
+
+
+@windows_only
+def test_on_windows_a_directory_at_the_path_is_a_changed_path(tmp_path):
+    path = tmp_path / "note.md"
+    path.mkdir()
+
+    with pytest.raises(SourcePathChangedError):
+        read_for_append(path)
+
+
+@windows_only
+def test_on_windows_a_file_where_a_directory_should_be_reads_as_absent(tmp_path):
+    """Windows answers ``ENOENT`` here (no walk to tell it from absence); the create refuses later."""
+    (tmp_path / "plain").write_text("x", encoding="utf-8")
+
+    judged = read_for_append(tmp_path / "plain" / "note.md")
+
+    assert judged.existed is False

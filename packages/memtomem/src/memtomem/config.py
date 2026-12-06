@@ -6,6 +6,7 @@ import copy
 import math
 import os
 import re
+import stat
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -24,6 +25,8 @@ from pydantic import (
 )
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from memtomem._file_access import inaccessible_path_message, stat_if_present
+from memtomem.errors import ConfigPathAccessError
 from memtomem.constants import (
     InvalidNameError,
     default_system_prefixes,
@@ -2054,6 +2057,50 @@ def env_var_owning(section_name: str, field_name: str) -> str | None:
     return binding.name if binding is not None else None
 
 
+def persistence_suffix(key: str, receipt: SaveReceipt | None) -> str:
+    """Say what ``persist=True`` actually left in config.json (issue #2108).
+
+    ``save_config_overrides`` writes a delta, so a value matching the lower
+    layers (an env var, a ``config.d`` fragment, or the default) is pruned
+    rather than stored — "(persisted to config.json)" would be a claim the
+    file does not back. The runtime mutation happened either way; only the
+    durability half of the message changes. The receipt is read instead of
+    the file so a concurrent writer cannot rewrite the answer underneath us.
+    ``mem_config`` and the web ``PATCH /api/config`` report both use it.
+    """
+    if receipt is None:
+        return " (runtime only — not persisted)"
+
+    section_name, _, field_name = key.partition(".")
+    binding = env_binding_owning(section_name, field_name)
+    # Both env shapes outrank the file, so both break the ``persist`` promise;
+    # they differ only in what the operator has to change, which is why the
+    # whole-section shape says where the value is coming from (issue #2390).
+    takes_precedence = (
+        f"{binding.name} carries this field in its JSON payload and takes precedence"
+        if binding is not None and binding.whole_section
+        else f"{binding.name} takes precedence"
+        if binding is not None
+        else ""
+    )
+    if receipt.pinned_after(section_name, field_name) is not MISSING:
+        if binding is None:
+            return " (persisted to config.json)"
+        # "survives server restarts" is the documented promise of persist=True,
+        # and an env var breaks exactly that half: the next start reads the
+        # variable, not the file.
+        return (
+            f" (persisted to config.json, but {takes_precedence} — "
+            f"a restart reads that variable, not this value)"
+        )
+    reason = (
+        takes_precedence
+        if binding is not None
+        else "the value already comes from a lower layer (default, embedding profile, or config.d)"
+    )
+    return f" (runtime only — not written to config.json: {reason})"
+
+
 def validation_error_message(exc: ValidationError) -> str:
     """Flatten a ``ValidationError`` into one human-readable line.
 
@@ -2194,6 +2241,10 @@ class _ConfigFileSnapshot:
     error: OSError | ValueError | None = None
     exists: bool = True
 
+    def require_access(self) -> None:
+        if isinstance(self.error, PermissionError):
+            raise ConfigPathAccessError(inaccessible_path_message(self.path)) from self.error
+
     def embedding_only(self) -> "_ConfigFileSnapshot":
         data = self.data
         return _ConfigFileSnapshot(
@@ -2204,21 +2255,50 @@ class _ConfigFileSnapshot:
         )
 
 
-def _read_config_file(path: Path, *, optional: bool = False) -> _ConfigFileSnapshot:
+def _read_config_file(
+    path: Path, *, optional: bool = False, require_access: bool = False
+) -> _ConfigFileSnapshot:
     import json
 
-    if optional and not path.exists():
-        return _ConfigFileSnapshot(path, exists=False)
+    if optional:
+        if require_access:
+            try:
+                present = stat_if_present(path) is not None
+            except PermissionError as exc:
+                return _ConfigFileSnapshot(path, error=exc)
+        else:
+            present = path.exists()
+        if not present:
+            return _ConfigFileSnapshot(path, exists=False)
     try:
         return _ConfigFileSnapshot(path, data=json.loads(path.read_text(encoding="utf-8")))
     except (OSError, json.JSONDecodeError) as exc:
         return _ConfigFileSnapshot(path, error=exc)
 
 
-def _read_config_fragments(directory: Path) -> Iterator[_ConfigFileSnapshot]:
-    if directory.is_dir():
-        for path in sorted(p for p in directory.iterdir() if p.is_file() and p.suffix == ".json"):
-            yield _read_config_file(path)
+def _read_config_fragments(
+    directory: Path, *, require_access: bool = False
+) -> Iterator[_ConfigFileSnapshot]:
+    if not require_access:
+        # Optional loads keep pathlib's native probe and directory-listing behavior.
+        if directory.is_dir():
+            for path in sorted(
+                p for p in directory.iterdir() if p.is_file() and p.suffix == ".json"
+            ):
+                yield _read_config_file(path)
+        return
+
+    try:
+        info = stat_if_present(directory)
+        if info is None or not stat.S_ISDIR(info.st_mode):
+            return
+        for path in sorted(directory.iterdir()):
+            if path.suffix == ".json":
+                info = stat_if_present(path)
+                if info is not None and stat.S_ISREG(info.st_mode):
+                    yield _read_config_file(path)
+    except PermissionError as exc:
+        raise ConfigPathAccessError(inaccessible_path_message(exc.filename)) from exc
 
 
 def _ignore_config_message(*args: object, **kwargs: object) -> None:
@@ -2478,6 +2558,7 @@ def load_config_overrides(
     *,
     migrate: bool = True,
     strict: bool = False,
+    require_access: bool = False,
     indexing_profile_context: EmbeddingConfig | None = None,
     _snapshot: _ConfigFileSnapshot | None = None,
 ) -> None:
@@ -2510,14 +2591,19 @@ def load_config_overrides(
     what they ignored. Entries from a previous ``config.json`` load of the
     same object are replaced, not duplicated.
 
+    ``require_access`` refuses a denied read when the caller needs to choose a write tier.
     ``indexing_profile_context`` optionally supplies a later selected profile
     as an additional indexing-validation fallback. ``_snapshot`` is the
     canonical builder's captured input; omitted, this loader reads its file.
     """
     _reset_load_diagnostics(config, "config.json")
     snapshot = (
-        _snapshot if _snapshot is not None else _read_config_file(_override_path(), optional=True)
+        _snapshot
+        if _snapshot is not None
+        else _read_config_file(_override_path(), optional=True, require_access=require_access)
     )
+    if require_access:
+        snapshot.require_access()
     applied = _apply_override_snapshot(
         config, snapshot, strict=strict, indexing_profile_context=indexing_profile_context
     )
@@ -2765,6 +2851,7 @@ def load_config_d(
     *,
     quiet: bool = False,
     strict: bool = False,
+    require_access: bool = False,
     indexing_profile_context: EmbeddingConfig | None = None,
     _snapshots: Iterable[_ConfigFileSnapshot] | None = None,
 ) -> None:
@@ -2802,18 +2889,24 @@ def load_config_d(
     so for that caller a fragment it cannot fully apply has to fail the whole
     load rather than quietly yield a config missing part of itself.
 
+    ``require_access`` refuses a denied read when the caller needs to choose a write tier.
     ``indexing_profile_context`` supplies the canonical builder's final
     profile as an additional indexing-validation fallback. ``_snapshots``
     shares that build's reads. Without either, direct callers retain their
     current-profile validation and read only config.d.
     """
     _reset_load_diagnostics(config, "config.d")
-    snapshots = _snapshots if _snapshots is not None else _read_config_fragments(_config_d_path())
+    snapshots = (
+        _snapshots
+        if _snapshots is not None
+        else _read_config_fragments(_config_d_path(), require_access=require_access)
+    )
     _apply_config_fragments(
         config,
         snapshots,
         quiet=quiet,
         strict=strict,
+        require_access=require_access,
         indexing_profile_context=indexing_profile_context,
     )
 
@@ -2824,6 +2917,7 @@ def _apply_config_fragments(
     *,
     quiet: bool = False,
     strict: bool = False,
+    require_access: bool = False,
     indexing_profile_context: EmbeddingConfig | None = None,
     report: bool = True,
 ) -> None:
@@ -2850,6 +2944,8 @@ def _apply_config_fragments(
 
     declared_sections = type(config).model_fields
     for snapshot in snapshots:
+        if require_access:
+            snapshot.require_access()
         path = snapshot.path
         if snapshot.error is not None:
             _warn("Failed to read config fragment %s: %s", path, snapshot.error, fragment_path=path)

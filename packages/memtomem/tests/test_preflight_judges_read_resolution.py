@@ -274,12 +274,19 @@ async def test_relinked_empty_or_missing_file_is_refused(bm25_only_components, t
 
 
 async def test_a_path_that_was_already_a_link_is_judged_through_it(bm25_only_components, tmp_path):
-    """A symlinked memory file (dotfiles) is not a relink: it is judged as its target."""
+    """A symlinked memory file (dotfiles) is not a relink: it is judged as its target.
+
+    Every caller reads the path it resolved (#2819), so the read is of the
+    link's target; the link itself, read as spelled, is refused: the read is
+    bound to the path it is given and follows no link.
+    """
     comp, mem_dir = bm25_only_components
     shared, _ = _shared_doc_and_user_target(comp, tmp_path, mem_dir)
     link = mem_dir / "link.md"
     _link_or_skip(link, shared)
-    pre, source_path = _read(link)
+    with pytest.raises(memory_writer.SourcePathChangedError):
+        _read(link)
+    pre, source_path = _read(link.resolve())
 
     preflight = comp.index_engine.preflight_mutation(link, pre, source_path=source_path)
 
@@ -350,16 +357,23 @@ async def test_the_manifest_entry_is_the_read_paths(bm25_only_components, tmp_pa
 
 
 def test_a_read_whose_resolution_fails_keeps_the_given_path(tmp_path, monkeypatch):
+    """Only the unbound read resolves after reading (#2819): where the descriptor cannot be named."""
     path = tmp_path / "note.md"
     path.write_bytes(_CLEAN_A.encode())  # bytes compared below: no CRLF on Windows
+    failed: list[Path] = []
 
-    def fail(_p):
+    def fail(p):
+        failed.append(p)
         raise OSError("unresolvable")
 
+    monkeypatch.setattr(memory_writer, "_WALKS", False)
+    monkeypatch.setattr(memory_writer, "_descriptor_path", lambda _fd: None)
     monkeypatch.setattr(memory_writer, "resolve_path", fail)
     monkeypatch.setattr(sqlite_helpers, "resolve_path", fail)
 
     data, source_path = _read(path)
+
+    assert failed, "the resolution was never asked"
 
     assert data == _CLEAN_A.encode()
     assert source_path == path

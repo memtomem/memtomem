@@ -29,7 +29,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from memtomem.context._abandon import sync_is_abandoned
-from memtomem.context._atomic import _file_lock, _lock_path_for, atomic_write_text
+from memtomem.context._atomic import _file_lock, atomic_write_text
 from memtomem.context.privacy_scan import raise_or_collect, scan_text_content
 from memtomem.context.settings import (
     CANONICAL_SETTINGS_FILE,
@@ -38,11 +38,16 @@ from memtomem.context.settings import (
     _MALFORMED,
     _SETTINGS_LOCK_BUDGET_S,
     _find_nonstring_matchers,
+    _lock_unavailable_warning,
+    _moved_leg_warning,
     _normalize_matcher,
     _read_with_mtime,
     _rule_content_equal,
     _stamp_status_markers,
     resolve_scope_path,
+    check_settings_alias,
+    settings_lock_paths,
+    settings_write_path,
 )
 from memtomem.context.settings_doctor import (
     HookSignature,
@@ -101,6 +106,23 @@ class MigratePlan:
     #: the plan rather than passed alongside it so a future dispatcher
     #: inherits everything :func:`gate_a_scan` needs from one object.
     project_root: Path
+    #: The file each tier's write lands on, read at plan time: the configured
+    #: path, or the destination of a symlink at it (#3023). ``None`` means the
+    #: configured path. The CLI host gate judges these, and
+    #: :func:`apply_migration` aborts when either names a different file once
+    #: its locks are held.
+    source_write_path: Path | None = None
+    target_write_path: Path | None = None
+
+    @property
+    def source_file(self) -> Path:
+        """The file the source clean-up reads and writes."""
+        return self.source_write_path or self.source_path
+
+    @property
+    def target_file(self) -> Path:
+        """The file the target append reads and writes."""
+        return self.target_write_path or self.target_path
 
     @property
     def is_noop(self) -> bool:
@@ -330,11 +352,35 @@ def plan_migration(
             )
     except (OSError, RuntimeError):
         pass
+    # Both tiers' links are checked before anything else, even for a plan that
+    # turns out to have nothing to move (#3023): an unreadable source link would
+    # otherwise read as an empty source and report "0 entries", and a target
+    # link found unwritable at apply would leave nothing to fall back on. A
+    # ``SettingsLinkError`` is a ``ValueError``, which the CLI already reports
+    # as a plan-time refusal.
+    write_paths = {
+        "source_write_path": settings_write_path(source_path),
+        "target_write_path": settings_write_path(target_path),
+    }
+    if write_paths["source_write_path"] == write_paths["target_write_path"]:
+        raise ValueError(
+            f"settings-migrate source and target resolve to the same "
+            f"file ({source_path}); refusing to migrate in-place."
+        )
+    # Neither tier may land on another settings file of the project: a tier
+    # linked to the canonical would have the hook appended to the canonical,
+    # or stripped from it by the source clean-up; one linked to the tracked
+    # project_shared file would be written past that file's gates.
+    check_settings_alias(source_path, write_paths["source_write_path"], project_root, source_scope)
+    check_settings_alias(target_path, write_paths["target_write_path"], project_root, target_scope)
 
     canonical_path = project_root / CANONICAL_SETTINGS_FILE
     canonical = _safe_load_json_dict(canonical_path)
-    source = _safe_load_json_dict(source_path)
-    target = _safe_load_json_dict(target_path)
+    # Read from the files just captured, so the moves describe the files the
+    # apply will lock, recheck and write — not whatever the link names a moment
+    # later.
+    source = _safe_load_json_dict(write_paths["source_write_path"])
+    target = _safe_load_json_dict(write_paths["target_write_path"])
     malformed: list[MalformedHookMatcher] = []
     if canonical is not None:
         malformed.extend(
@@ -374,6 +420,7 @@ def plan_migration(
             target_path=target_path,
             moves=(),
             project_root=project_root,
+            **write_paths,
         )
 
     if source is None:
@@ -384,6 +431,7 @@ def plan_migration(
             target_path=target_path,
             moves=(),
             project_root=project_root,
+            **write_paths,
         )
 
     target_doc = target or {}
@@ -440,6 +488,7 @@ def plan_migration(
         target_path=target_path,
         moves=tuple(moves),
         project_root=project_root,
+        **write_paths,
     )
 
 
@@ -652,10 +701,17 @@ def apply_migration(plan: MigratePlan, *, surface: str) -> MigrateResult:
     starting from a duplicate state (both tiers carrying the entry, e.g.
     after a crash between the two writes) could each classify their target
     as ``exact`` and then each clean its own source — deleting the entry
-    from BOTH tiers. Sorted-pair acquisition cannot deadlock: every
-    pair-holder takes the same global order, and ``generate_all_settings``
-    is a strict single-lock holder (it never waits while holding), so no
-    wait cycle can form. Acquisition shares one ``_SETTINGS_LOCK_BUDGET_S``
+    from BOTH tiers. Sorted acquisition cannot deadlock: every holder of
+    these sidecars — the pair writers and ``generate_all_settings``, which
+    holds a target's and its link destination's — takes them in one global
+    order, sorted by their text (here through
+    :func:`~memtomem.context.settings.settings_lock_paths`), so no wait cycle
+    can form. A symlinked tier is read and written at the link's
+    destination, so the link survives (#3023), and that destination's
+    sidecar is taken too; with the locks held both links are read again, and
+    one repointed since the plan, no longer writable through, or now landing
+    on another settings file of the project stops the apply with nothing
+    written. Acquisition shares one ``_SETTINGS_LOCK_BUDGET_S``
     budget across both locks (#1145 shape); on expiry the apply is refused
     with a warning instead of blocking forever. That budget bounds the
     *wait* only — an apply that holds the pair is on no deadline, so it does
@@ -721,18 +777,29 @@ def apply_migration(plan: MigratePlan, *, surface: str) -> MigrateResult:
     def _lock_timeout() -> float:
         return max(0.0, lock_deadline - time.monotonic())
 
-    # Both tier locks are held for the whole transaction, in sorted order
-    # (see the docstring). The set() dedupes the degenerate same-sidecar
-    # spelling (plan_migration rejects same-path upstream, but a symlinked
-    # alias could still collapse here — _file_lock does not nest).
-    lock_paths = sorted(
-        {_lock_path_for(plan.target_path), _lock_path_for(plan.source_path)}, key=str
+    # Every tier lock is held for the whole transaction, in sorted order
+    # (see the docstring). ``settings_lock_paths`` dedupes a degenerate
+    # same-sidecar spelling (plan_migration rejects same-path upstream, but a
+    # symlinked alias could still collapse here — _file_lock does not nest).
+    target_file = plan.target_file
+    source_file = plan.source_file
+    lock_paths = settings_lock_paths(
+        (plan.target_path, target_file), (plan.source_path, source_file)
     )
     sigs_to_drop: set[HookSignature] = set()
     try:
         with ExitStack() as stack:
             for lock_path in lock_paths:
-                stack.enter_context(_file_lock(lock_path, timeout=_lock_timeout()))
+                try:
+                    stack.enter_context(_file_lock(lock_path, timeout=_lock_timeout()))
+                except TimeoutError:
+                    raise
+                except OSError:
+                    logger.warning("settings lock %s unavailable", lock_path, exc_info=True)
+                    result.warnings.append(
+                        _lock_unavailable_warning((plan.target_path, plan.source_path), retry_hint)
+                    )
+                    return result
 
             # Waiting for the pair is the longest this apply can take, so it
             # is where a caller most plausibly gave up — and the last point
@@ -741,11 +808,24 @@ def apply_migration(plan: MigratePlan, *, surface: str) -> MigrateResult:
                 result.warnings.append(abandoned_warning)
                 return result
 
+            # The links, read again now that their sidecars are held.
+            moved = _moved_leg_warning(
+                (
+                    (plan.target_path, target_file, plan.target_scope),
+                    (plan.source_path, source_file, plan.source_scope),
+                ),
+                retry_hint,
+                plan.project_root,
+            )
+            if moved is not None:
+                result.warnings.append(moved)
+                return result
+
             # --- Target read-modify-write -------------------------------
             # Re-read + re-classify the target against its current on-disk
             # state, deriving the write-set and the source-clean-set from the
             # LIVE target rather than the plan-time snapshot.
-            target_raw, target_mtime_ns = _read_with_mtime(plan.target_path)
+            target_raw, target_mtime_ns = _read_with_mtime(target_file)
             if target_raw is _MALFORMED:
                 result.warnings.append(
                     f"{plan.target_path} is not valid JSON (or not a JSON "
@@ -759,7 +839,7 @@ def apply_migration(plan: MigratePlan, *, surface: str) -> MigrateResult:
             # that drifted to a non-string must reject the whole migration;
             # otherwise target-first ordering could add a match-all hook and
             # source cleanup could erase the malformed rule.
-            source_raw, source_mtime_ns = _read_with_mtime(plan.source_path)
+            source_raw, source_mtime_ns = _read_with_mtime(source_file)
             malformed = _find_nonstring_matchers(
                 target_existing.get("hooks", {}),
                 source="destination tier",
@@ -821,9 +901,7 @@ def apply_migration(plan: MigratePlan, *, surface: str) -> MigrateResult:
             # external change as an edit, and on the all-"exact" path a bare
             # ``is_file()`` check would skip the abort and clean the source
             # against a target that no longer exists.
-            current_target_mtime_ns = (
-                plan.target_path.stat().st_mtime_ns if plan.target_path.is_file() else 0
-            )
+            current_target_mtime_ns = target_file.stat().st_mtime_ns if target_file.is_file() else 0
             if sigs_to_drop and current_target_mtime_ns != target_mtime_ns:
                 result.warnings.append(
                     f"{plan.target_path} was modified by another process "
@@ -849,7 +927,7 @@ def apply_migration(plan: MigratePlan, *, surface: str) -> MigrateResult:
                     target_existing,
                     [replace(m, already_at_target=False) for m in moves_to_write],
                 )
-                _write_json(plan.target_path, target_merged)
+                _write_json(target_file, target_merged)
                 result.target_written = True
 
             # --- Source clean-up (target state still pinned by our locks) -
@@ -872,16 +950,13 @@ def apply_migration(plan: MigratePlan, *, surface: str) -> MigrateResult:
             source_new = _strip_source_inner_entries(source_existing, sigs_to_drop)
             if source_new != source_existing:
                 # Same second-layer mtime recheck as the target write above.
-                if (
-                    plan.source_path.is_file()
-                    and plan.source_path.stat().st_mtime_ns != source_mtime_ns
-                ):
+                if source_file.is_file() and source_file.stat().st_mtime_ns != source_mtime_ns:
                     result.warnings.append(
                         f"{plan.source_path} was modified by another process "
                         f"during apply; the source was not cleaned. {heal_hint}"
                     )
                     return result
-                _write_json(plan.source_path, source_new)
+                _write_json(source_file, source_new)
                 result.source_written = True
     except TimeoutError:
         result.warnings.append(

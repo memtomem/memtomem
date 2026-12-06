@@ -61,7 +61,7 @@ from typing import Literal
 
 from memtomem._runtime_paths import _hint_quote
 from memtomem.context._abandon import sync_is_abandoned
-from memtomem.context._atomic import _file_lock, _lock_path_for
+from memtomem.context._atomic import _file_lock
 from memtomem.context.privacy_scan import raise_or_collect, scan_text_content
 from memtomem.context.settings import (
     CANONICAL_SETTINGS_FILE,
@@ -70,9 +70,15 @@ from memtomem.context.settings import (
     _MALFORMED,
     _SETTINGS_LOCK_BUDGET_S,
     _find_nonstring_matchers,
+    _is_under_project_root,
     _normalize_matcher,
     _read_with_mtime,
+    _lock_unavailable_warning,
+    _moved_leg_warning,
     _rule_content_equal,
+    check_settings_alias,
+    settings_lock_paths,
+    settings_write_path,
 )
 from memtomem.context.settings import (
     resolve_scope_path as _resolve_tier_path,
@@ -147,6 +153,41 @@ class HookCopyPlan:
     canonical_reason: str
     target_state: LegState
     target_reason: str
+    #: The file each leg's write lands on, read at plan time: the configured
+    #: path, or the destination of a symlink at it (#3023). ``None`` means the
+    #: configured path. The host gates judge these, and :func:`apply_hook_copy`
+    #: aborts when either leg names a different file once its locks are held.
+    dst_canonical_write_path: Path | None = None
+    dst_target_write_path: Path | None = None
+
+    @property
+    def canonical_write_path(self) -> Path:
+        return self.dst_canonical_write_path or self.dst_canonical_path
+
+    @property
+    def target_write_path(self) -> Path:
+        return self.dst_target_write_path or self.dst_target_path
+
+    @property
+    def host_write_paths(self) -> dict[Path, Path]:
+        """Pending legs whose write lands outside the destination project.
+
+        Configured path → write path. Judged on the write path, as the sync
+        judges its targets: a user-tier file linked into the destination project
+        is not a host write, and a project-tier file or canonical linked into
+        HOME is. Both surfaces gate on this one property, so the CLI prompt and
+        the web envelope cannot disagree on which files leave the project, and
+        approval is given for exactly these write paths.
+        """
+        legs = (
+            (self.pending_canonical_write, self.dst_canonical_path, self.canonical_write_path),
+            (self.pending_target_write, self.dst_target_path, self.target_write_path),
+        )
+        return {
+            configured: write_path
+            for pending, configured, write_path in legs
+            if pending and not _is_under_project_root(write_path, self.dst_project_root)
+        }
 
     @property
     def label(self) -> str:
@@ -437,11 +478,17 @@ def _file_matcher_findings(
     *,
     source: str,
     tier: str | None = None,
+    read_path: Path | None = None,
 ) -> list[MalformedHookMatcher]:
-    """Return matcher findings from a readable JSON-object settings file."""
-    if not path.is_file():
+    """Return matcher findings from a readable JSON-object settings file.
+
+    *read_path* is the file actually read — a symlinked leg's destination as
+    the plan captured it (#3023); findings still name the configured *path*.
+    """
+    read_path = read_path or path
+    if not read_path.is_file():
         return []
-    doc = _safe_load_json_dict(path)
+    doc = _safe_load_json_dict(read_path)
     if doc is None:
         return []
     return _find_nonstring_matchers(
@@ -501,6 +548,17 @@ def plan_hook_copy(
 
     dst_canonical_path = dst_root / CANONICAL_SETTINGS_FILE
     dst_target_path = _resolve_tier_path(dst_root, dst_scope)
+    # Both legs' links are checked here, before anything is written (#3023):
+    # a tier link found unwritable after the canonical was written would leave
+    # a canonical-only copy. A ``SettingsLinkError`` is a ``ValueError``, which
+    # every surface already reports as a plan-time refusal.
+    canonical_write_path = settings_write_path(dst_canonical_path)
+    target_write_path = settings_write_path(dst_target_path)
+    # Neither leg may land on another settings file of the destination: the
+    # tier on the canonical would merge two payloads into one file, and a
+    # private tier on the tracked project_shared file would skip its gates.
+    check_settings_alias(dst_canonical_path, canonical_write_path, dst_root, "canonical")
+    check_settings_alias(dst_target_path, target_write_path, dst_root, dst_scope)
     malformed = _find_nonstring_matchers(
         canonical_hooks,
         source="source canonical settings",
@@ -510,6 +568,7 @@ def plan_hook_copy(
         _file_matcher_findings(
             dst_canonical_path,
             source="destination canonical settings",
+            read_path=canonical_write_path,
         )
     )
     malformed.extend(
@@ -517,6 +576,7 @@ def plan_hook_copy(
             dst_target_path,
             source="destination tier",
             tier=dst_scope,
+            read_path=target_write_path,
         )
     )
     if malformed:
@@ -562,11 +622,21 @@ def plan_hook_copy(
     rule_for_canonical = {"matcher": sig.matcher, "hooks": [canonical_inner]}
     rule_for_target = _stamp_rule_for_target(sig.event, rule_for_canonical)
 
+    # Classified from the files the plan captured, so the preview and the
+    # host-write question describe the files the apply will write.
     canonical_state, canonical_reason = _classify_dst_file(
-        dst_canonical_path, sig, canonical_inner, leg="destination canonical settings"
+        dst_canonical_path,
+        sig,
+        canonical_inner,
+        leg="destination canonical settings",
+        read_path=canonical_write_path,
     )
     target_state, target_reason = _classify_dst_file(
-        dst_target_path, sig, canonical_inner, leg=f"destination {dst_scope} tier"
+        dst_target_path,
+        sig,
+        canonical_inner,
+        leg=f"destination {dst_scope} tier",
+        read_path=target_write_path,
     )
 
     return HookCopyPlan(
@@ -584,6 +654,8 @@ def plan_hook_copy(
         canonical_reason=canonical_reason,
         target_state=target_state,
         target_reason=target_reason,
+        dst_canonical_write_path=canonical_write_path,
+        dst_target_write_path=target_write_path,
     )
 
 
@@ -593,16 +665,20 @@ def _classify_dst_file(
     canonical_inner: dict,
     *,
     leg: str,
+    read_path: Path | None = None,
 ) -> tuple[LegState, str]:
     """Lock-free plan-time classification of one destination file.
 
     A missing file is ``missing`` (the leg creates it); an unreadable or
     non-object file classifies as ``conflict`` so the plan surfaces the
     refusal up front (apply re-derives and refuses the same way).
+    *read_path* is the file read (a symlinked leg's captured destination,
+    #3023); the reason names the configured *path*.
     """
-    if not path.is_file():
+    read_path = read_path or path
+    if not read_path.is_file():
         return ("missing", "")
-    doc = _safe_load_json_dict(path)
+    doc = _safe_load_json_dict(read_path)
     if doc is None:
         return (
             "conflict",
@@ -618,6 +694,7 @@ def apply_hook_copy(
     plan: HookCopyPlan,
     *,
     surface: str = "cli_context_settings_copy",
+    approved_host_paths: frozenset[Path] = frozenset(),
 ) -> HookCopyResult:
     """Apply *plan*: Gate A, then canonical leg, then tier leg.
 
@@ -628,6 +705,21 @@ def apply_hook_copy(
     under the locks; the plan-time states are advisory only. Per-leg
     ``st_mtime_ns`` rechecks remain the second layer against direct disk
     edits that bypass the sidecar locks.
+
+    A leg whose configured path is a symlink is read and written at the
+    link's destination, so the link survives (#3023), and the destination's
+    sidecar is taken beside the configured path's (:func:`settings_lock_paths`).
+    With the locks held, both links are read again before anything else: a
+    link repointed since the plan, or one that can no longer be written
+    through, names a file whose sidecar this copy does not hold, so the copy
+    stops with nothing written.
+
+    *approved_host_paths* are the write paths the caller's host-write
+    confirmation covered (:attr:`HookCopyPlan.host_write_paths`). The legs
+    are classified again under the locks, so a leg that had nothing to write
+    at plan time can have something now: every leg that will write outside
+    the destination project must be among them, or nothing is written. An
+    unconfirmed host write is refused here, not only at the surface.
 
     Cross-leg conflict rule (module docstring): canonical conflict skips
     both legs; tier conflict still writes the canonical leg. Malformed
@@ -674,14 +766,26 @@ def apply_hook_copy(
     def _lock_timeout() -> float:
         return max(0.0, lock_deadline - time.monotonic())
 
-    lock_paths = sorted(
-        {_lock_path_for(plan.dst_canonical_path), _lock_path_for(plan.dst_target_path)},
-        key=str,
+    canonical_path = plan.canonical_write_path
+    target_path = plan.target_write_path
+    lock_paths = settings_lock_paths(
+        (plan.dst_canonical_path, canonical_path), (plan.dst_target_path, target_path)
     )
     try:
         with ExitStack() as stack:
             for lock_path in lock_paths:
-                stack.enter_context(_file_lock(lock_path, timeout=_lock_timeout()))
+                try:
+                    stack.enter_context(_file_lock(lock_path, timeout=_lock_timeout()))
+                except TimeoutError:
+                    raise
+                except OSError:
+                    logger.warning("settings lock %s unavailable", lock_path, exc_info=True)
+                    result.warnings.append(
+                        _lock_unavailable_warning(
+                            (plan.dst_canonical_path, plan.dst_target_path), retry_hint
+                        )
+                    )
+                    return result
 
             # Waiting for these locks is the longest this call can take, so it
             # is where a caller most plausibly gave up. Last chance to stop:
@@ -692,8 +796,21 @@ def apply_hook_copy(
                 result.warnings.append(abandoned_warning)
                 return result
 
+            # The links, read again now that their sidecars are held.
+            moved = _moved_leg_warning(
+                (
+                    (plan.dst_canonical_path, canonical_path, "canonical"),
+                    (plan.dst_target_path, target_path, plan.dst_scope),
+                ),
+                retry_hint,
+                plan.dst_project_root,
+            )
+            if moved is not None:
+                result.warnings.append(moved)
+                return result
+
             # ── canonical leg ────────────────────────────────────────
-            canonical_raw, canonical_mtime_ns = _read_with_mtime(plan.dst_canonical_path)
+            canonical_raw, canonical_mtime_ns = _read_with_mtime(canonical_path)
             if canonical_raw is _MALFORMED:
                 result.warnings.append(
                     f"{plan.dst_canonical_path} is not valid JSON (or not a "
@@ -707,7 +824,7 @@ def apply_hook_copy(
             # Read both destination legs before the first write so a matcher
             # that drifted to a non-string under either lock rejects the whole
             # copy rather than leaving a canonical-only partial result.
-            target_raw, target_mtime_ns = _read_with_mtime(plan.dst_target_path)
+            target_raw, target_mtime_ns = _read_with_mtime(target_path)
             target_doc: dict = target_raw if isinstance(target_raw, dict) else {}
             malformed = _find_nonstring_matchers(
                 canonical_doc.get("hooks", {}),
@@ -747,6 +864,38 @@ def apply_hook_copy(
             if state == "conflict":
                 result.warnings.append(reason)
                 return result
+
+            # The host-write gate, judged on what this copy will write now
+            # rather than on what the plan expected: a leg the user was not
+            # asked about must not be written outside the destination project.
+            target_state = (
+                None
+                if target_raw is _MALFORMED
+                else _classify_leg(
+                    target_doc,
+                    plan.signature,
+                    plan.canonical_inner,
+                    leg=f"destination {plan.dst_scope} tier",
+                )[0]
+            )
+            unconfirmed = [
+                configured
+                for writes, configured, write_path in (
+                    (state == "missing", plan.dst_canonical_path, canonical_path),
+                    (target_state == "missing", plan.dst_target_path, target_path),
+                )
+                if writes
+                and write_path not in approved_host_paths
+                and not _is_under_project_root(write_path, plan.dst_project_root)
+            ]
+            if unconfirmed:
+                result.warnings.append(
+                    f"{' and '.join(str(p) for p in unconfirmed)} would be written "
+                    f"outside the destination project, which was not confirmed; nothing "
+                    f"was written. Re-run the copy and confirm the host write."
+                )
+                return result
+
             if state == "exact":
                 result.canonical_already = True
             else:
@@ -757,9 +906,7 @@ def apply_hook_copy(
                 # abort and resurrect the deleted file (settings-migrate
                 # precedent, #1382).
                 current_canonical_mtime_ns = (
-                    plan.dst_canonical_path.stat().st_mtime_ns
-                    if plan.dst_canonical_path.is_file()
-                    else 0
+                    canonical_path.stat().st_mtime_ns if canonical_path.is_file() else 0
                 )
                 if current_canonical_mtime_ns != canonical_mtime_ns:
                     result.warnings.append(
@@ -768,7 +915,7 @@ def apply_hook_copy(
                     )
                     return result
                 _write_json(
-                    plan.dst_canonical_path,
+                    canonical_path,
                     _append_rule(canonical_doc, plan.signature.event, plan.rule_for_canonical),
                 )
                 result.canonical_written = True
@@ -804,9 +951,7 @@ def apply_hook_copy(
                 return result
             # 0-sentinel compare for the same delete-race reason as the
             # canonical leg above (#1382).
-            current_target_mtime_ns = (
-                plan.dst_target_path.stat().st_mtime_ns if plan.dst_target_path.is_file() else 0
-            )
+            current_target_mtime_ns = target_path.stat().st_mtime_ns if target_path.is_file() else 0
             if current_target_mtime_ns != target_mtime_ns:
                 result.warnings.append(
                     f"{plan.dst_target_path} was modified by another process "
@@ -815,7 +960,7 @@ def apply_hook_copy(
                 )
                 return result
             _write_json(
-                plan.dst_target_path,
+                target_path,
                 _append_rule(target_doc, plan.signature.event, plan.rule_for_target),
             )
             result.target_written = True
