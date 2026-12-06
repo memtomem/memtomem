@@ -903,17 +903,11 @@ _UNRESOLVABLE_FILE_ERROR = "Error: file= could not be resolved; nothing was writ
 _UNRESOLVABLE_ROOTS_ERROR = (
     "Error: a configured memory directory could not be resolved; nothing was written."
 )
-_ALIAS_SPELLING_ERROR = (
-    "Error: file= is another case or Unicode form of a registered memory tier, so it would "
-    "be indexed under a different tier than the one that holds it; nothing was written. "
-    "Spell the target as its tier is registered."
-)
-_NESTED_TIER_ERROR = (
-    "Error: file= lies in a memory tier nested inside another registered directory (for "
-    "example a project_shared tier inside a project_local one), and the index would file it "
-    "under a different tier than the one that holds it; nothing was written, however it is "
-    "spelled. Register each tier at its own <project>/.memtomem/memories or memories.local "
-    "directory, outside any other."
+_TIER_MISMATCH_ERROR = (
+    "Error: file= lies in a memory tier other than the one its path would be indexed as, so "
+    "the gates and later edits would disagree about it; nothing was written. A path spelled "
+    "in another case or Unicode form than its tier's registration, or a tier registered "
+    "inside another tier, can cause this."
 )
 _UNREGISTERED_TIER_ERROR = (
     "Error: file= is shaped as a project memory tier, but no registered tier directory owns "
@@ -925,19 +919,6 @@ _UNKNOWN_TIER_ERROR = (
     "Error: could not tell which memory tier file= is in; nothing was written. Spell the "
     "target as its tier is registered, and check indexing.project_memory_dirs."
 )
-
-
-def _has_folded_only_tier_marker(path: PurePath) -> bool:
-    """Whether a ``.memtomem/<memories|memories.local>`` pair in ``path`` is one only once folded."""
-    from memtomem.memory_scope import _fold
-
-    parts = path.parts
-    leaves = ("memories", "memories.local")
-    for i in range(1, len(parts)):
-        folded_pair = _fold(parts[i - 1]) == ".memtomem" and _fold(parts[i]) in leaves
-        if folded_pair and not (parts[i - 1] == ".memtomem" and parts[i] in leaves):
-            return True
-    return False
 
 
 def _same_spelling(spelled: PurePath, resolved: PurePath) -> bool:
@@ -1155,13 +1136,9 @@ def _judge_explicit_file(
     try:
         resolve_target_scope(target, app.config.indexing.memory_dirs, pmdirs)
     except TierWouldNotRoundTrip:
-        # A respelling reaches the tier when the path is read as ``user`` by its
-        # spelling, or when one of its tier markers is one only once case and
-        # Unicode form are folded (an alias of a tier nested inside another
-        # can be read as the outer tier). Otherwise the nesting is the cause.
-        if inferred_scope == "user" or _has_folded_only_tier_marker(target):
-            return _ALIAS_SPELLING_ERROR
-        return _NESTED_TIER_ERROR
+        # The refusal states the disagreement, not its cause: which spelling or
+        # registration would resolve it is not something this check proves.
+        return _TIER_MISMATCH_ERROR
     except UnregisteredProjectTarget:
         return _UNREGISTERED_TIER_ERROR
     except TargetTierUnknown:

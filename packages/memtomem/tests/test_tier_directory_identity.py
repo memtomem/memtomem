@@ -388,6 +388,17 @@ async def test_scratch_promote_still_writes_a_plain_user_file(bm25_only_componen
     assert "plain note" in (mem / "notes.md").read_text(encoding="utf-8")
 
 
+def _assert_states_the_mismatch_only(result: str) -> None:
+    """The MCP refusal names the disagreement and claims no cause it has not proven.
+
+    An earlier wording chose between "respell it" and "refused however it is
+    spelled", and review found cases that each choice got wrong.
+    """
+    assert "lies in a memory tier other than the one its path would be indexed as" in result
+    assert "however it is spelled" not in result, result
+    assert "Spell the target" not in result, result
+
+
 def _mcp_ctx(comp):
     from helpers import StubCtx
     from memtomem.server.context import AppContext
@@ -433,15 +444,12 @@ async def test_mcp_mem_add_refuses_a_file_in_a_shared_tier_nested_in_a_local_one
         )
         assert result.startswith("Error:"), (kwargs, result)
         if "scope" not in kwargs:
-            # The nesting is the cause, so the refusal does not ask for a respelling
-            # that would change nothing.
-            assert "however it is spelled" in result, (kwargs, result)
-            assert "Spell the target" not in result, (kwargs, result)
+            _assert_states_the_mismatch_only(result)
     assert not (shared / "notes.md").exists()
 
 
 @pytest.mark.asyncio
-async def test_mcp_mem_add_names_the_spelling_for_a_case_alias(bm25_only_components):
+async def test_mcp_mem_add_refuses_a_case_alias_by_the_mismatch(bm25_only_components):
     from memtomem.server.tools import memory_crud
 
     comp, mem = bm25_only_components
@@ -458,14 +466,14 @@ async def test_mcp_mem_add_names_the_spelling_for_a_case_alias(bm25_only_compone
     if alias.resolve().parts != (shared / "notes.md").resolve().parts:
         # Where ``resolve()`` reads the on-disk spelling back (Windows), the
         # resolved-spelling check refuses first, with its own message.
-        assert "another case or Unicode form of a registered memory tier" in result, result
+        _assert_states_the_mismatch_only(result)
 
 
 @pytest.mark.asyncio
-async def test_mcp_mem_add_names_the_spelling_for_an_alias_of_a_nested_local_tier(
+async def test_mcp_mem_add_refuses_an_alias_of_a_nested_local_tier_by_the_mismatch(
     bm25_only_components,
 ):
-    """Read as the outer shared tier by its spelling; a respelling still reaches it."""
+    """Read as the outer shared tier by its spelling, while a local tier holds it."""
     from memtomem.server.tools import memory_crud
 
     comp, mem = bm25_only_components
@@ -482,8 +490,7 @@ async def test_mcp_mem_add_names_the_spelling_for_an_alias_of_a_nested_local_tie
     assert result.startswith("Error:"), result
     assert not (local / "notes.md").exists()
     if alias.resolve().parts != (local / "notes.md").resolve().parts:
-        assert "another case or Unicode form of a registered memory tier" in result, result
-        assert "however it is spelled" not in result, result
+        _assert_states_the_mismatch_only(result)
 
 
 @pytest.mark.asyncio
