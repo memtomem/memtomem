@@ -39,6 +39,16 @@ def runner() -> CliRunner:
 
 
 class TestScheduleAdd:
+    def test_help_documents_cron_fields(self, runner):
+        result = runner.invoke(cli, ["schedule", "add", "--help"])
+        assert result.exit_code == 0, result.output
+        help_text = " ".join(result.output.split())
+        assert "Cron expression in UTC" in help_text
+        assert "standard 5 fields" in help_text
+        assert "6th field (seconds)" in help_text
+        assert "7th field (year)" in help_text
+        assert "installed croniter" in help_text
+
     def test_happy_path(self, runner, monkeypatch):
         comp = _mock_components(insert_id="sch-001")
         monkeypatch.setattr("memtomem.cli._bootstrap.cli_components", _patched_cli_components(comp))
