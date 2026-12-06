@@ -632,7 +632,8 @@ def store_pid_digest(db_path: Path | str) -> str | None:
     ``FileNotFoundError``, so they keep a digest there. The ``stat`` goes
     through :func:`memtomem._store_identity.resolve_store_path` because
     ``Path.resolve`` returns a loop unresolved on Python 3.13 and later. A
-    store file that does not exist yet is not a failure. Callers
+    store file that does not exist yet is not a failure. Path text that
+    cannot be encoded as UTF-8 also has no digest. Callers
     must degrade to the store-agnostic behavior: the server falls back to
     the transitional bare ``server.pid``; liveness probes fall back to
     scanning every ``server-*.pid`` (fail-closed).
@@ -645,7 +646,12 @@ def store_pid_digest(db_path: Path | str) -> str | None:
         return None
     if sys.platform == "darwin":
         s = s.lower()
-    return hashlib.sha256(s.encode("utf-8")).hexdigest()[:16]
+    try:
+        encoded = s.encode("utf-8")
+    except UnicodeEncodeError:
+        # POSIX can represent undecodable filename bytes as surrogate code points.
+        return None
+    return hashlib.sha256(encoded).hexdigest()[:16]
 
 
 def server_pid_path(db_path: Path | str | None = None) -> Path:

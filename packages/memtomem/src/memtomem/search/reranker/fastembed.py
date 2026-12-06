@@ -10,6 +10,11 @@ from typing import TYPE_CHECKING
 
 from memtomem._settlement import settle_shielded
 from memtomem.embedding.fastembed_cache import resolve_fastembed_cache_dir
+from memtomem.embedding.gte_reranker import (
+    GTE_GRAPH,
+    GTE_MULTILINGUAL_RERANKER,
+    gte_reranker_snapshot,
+)
 from memtomem.embedding.hub_locks import prepare_hub_locks
 from memtomem.embedding.hub_telemetry import hub_telemetry_off
 
@@ -24,22 +29,20 @@ logger = logging.getLogger(__name__)
 # (341 MB) of ``Alibaba-NLP/gte-multilingual-reranker-base``. The base model is
 # Apache-2.0; the export repository declares no license of its own, so the
 # catalog entry leaves ``license`` empty and states both facts instead.
-GTE_MULTILINGUAL_RERANKER = "onnx-community/gte-multilingual-reranker-base"
-
 # id -> (Hugging Face repo, model file, size in GB, description). Sizes mirror
 # ``embedding/aliases.py:FASTEMBED_RERANKER_SIZES``.
 _CUSTOM_RERANKERS: dict[str, tuple[str, str, float, str]] = {
     GTE_MULTILINGUAL_RERANKER: (
         GTE_MULTILINGUAL_RERANKER,
-        "onnx/model_int8.onnx",
+        GTE_GRAPH,
         0.34,
         "INT8 export of Alibaba-NLP/gte-multilingual-reranker-base. Base model: "
         "Apache-2.0. The onnx-community export repository declares no license.",
     ),
 }
 
-# fastembed raises when a model is registered twice, and both the reranker's
-# load (a worker thread) and the readiness probe (the web event loop) register.
+# fastembed raises when a model is registered twice, and different reranker
+# instances may load concurrently.
 # The check and the add happen under one lock so neither can lose that race.
 _CUSTOM_RERANKERS_LOCK = threading.Lock()
 
@@ -48,8 +51,7 @@ def ensure_custom_reranker_registered(model_id: str) -> None:
     """Register ``model_id`` with fastembed if it is a reranker memtomem adds.
 
     Any other id returns without touching fastembed, so built-in models load
-    exactly as before. An id fastembed already knows — including one a later
-    fastembed ships natively — is left as it is.
+    exactly as before. An existing entry must load the graph we verify.
     """
     wanted = model_id.lower()
     entry = next(
@@ -70,9 +72,13 @@ def ensure_custom_reranker_registered(model_id: str) -> None:
     )
 
     with _CUSTOM_RERANKERS_LOCK:
-        known = {str(m.get("model", "")).lower() for m in TextCrossEncoder.list_supported_models()}
-        if wanted in known:
-            return
+        for desc in TextCrossEncoder.list_supported_models():
+            if str(desc.get("model", "")).lower() == wanted:
+                if desc["model_file"] != model_file or desc.get("additional_files"):
+                    raise RuntimeError(
+                        f"FastEmbed catalog entry for {name} differs from the pinned export"
+                    )
+                return
         TextCrossEncoder.add_custom_model(
             model=name,
             sources=ModelSource(hf=repo),
@@ -156,7 +162,6 @@ class FastEmbedReranker:
                     "Install it with: pip install memtomem[onnx]"
                 ) from exc
 
-            ensure_custom_reranker_registered(self._config.model)
             cache_dir = resolve_fastembed_cache_dir()
             prepare_hub_locks(cache_dir)
             logger.info(
@@ -166,15 +171,27 @@ class FastEmbedReranker:
             )
             self._loading = True
             self._load_error = None
+            pinned = self._config.model.lower() == GTE_MULTILINGUAL_RERANKER
             try:
-                # A cache miss downloads from the Hub inside this constructor (#2552).
+                ensure_custom_reranker_registered(self._config.model)
                 with hub_telemetry_off():
-                    model = TextCrossEncoder(
-                        model_name=self._config.model, cache_dir=str(cache_dir)
-                    )
+                    if pinned:
+                        model = TextCrossEncoder(
+                            model_name=self._config.model,
+                            cache_dir=str(cache_dir),
+                            specific_model_path=str(gte_reranker_snapshot(cache_dir)),
+                        )
+                    else:
+                        model = TextCrossEncoder(
+                            model_name=self._config.model, cache_dir=str(cache_dir)
+                        )
             except ValueError as exc:
-                supported = [m.get("model", "") for m in TextCrossEncoder.list_supported_models()]
                 self._load_error = str(exc)
+                if pinned:
+                    raise RuntimeError(
+                        f"Cannot load pinned {GTE_MULTILINGUAL_RERANKER}: {exc}"
+                    ) from exc
+                supported = [m.get("model", "") for m in TextCrossEncoder.list_supported_models()]
                 raise ValueError(
                     f"fastembed reranker model {self._config.model!r} is not supported. "
                     f"Built-in options: {', '.join(sorted(s for s in supported if s))}. "
