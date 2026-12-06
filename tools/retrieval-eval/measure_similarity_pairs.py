@@ -17,11 +17,10 @@ from memtomem.config import Mem2MemConfig
 from memtomem.embedding.profiles import E5_MODEL
 from memtomem.runtime.components import Components, close_components, create_components
 from memtomem.search.conflict import DENSE_SCORE_THRESHOLD, find_neighbours
+from memtomem.search.dedup import DEFAULT_NEAR_THRESHOLD as DEDUP_CUTOFF
 from memtomem.search.dedup import DedupScanner
 
 FIXTURE = Path(__file__).with_name("similarity_pairs.json")
-# The near-duplicate cutoff evaluated in #2468.
-DEDUP_CUTOFF = 0.92
 
 
 @dataclass(frozen=True)
@@ -63,7 +62,7 @@ async def measure(root: Path) -> list[Measurement]:
                 neighbours = await find_neighbours(body, comp.storage, comp.embedder, top_k=2)
                 (reference,) = [n for n in neighbours if n.chunk.metadata.source_file == stored]
                 # The store holds only this pair. Open the filter to observe both
-                # sides of 0.92, using the near scanner's actual stored vectors.
+                # sides of DEDUP_CUTOFF, using the near scanner's actual stored vectors.
                 (pair,) = await scanner.scan(threshold=0.0)
                 if pair.exact:
                     raise ValueError(
