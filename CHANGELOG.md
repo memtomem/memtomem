@@ -57,6 +57,18 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **An index pass stores its chunks under the key it read the file under (#3305).** The pass
+  takes one resolution of the path it read and keys the file by it, but `upsert_chunks`
+  resolved each chunk's path again when it wrote. A file replaced by a symlink for the length
+  of that write and put back had its chunks filed under the link target's key. For example,
+  a user-scope file's exempted text could be stored under a `project_shared` file's key. The
+  checks before and after the write both saw the file's own path, the first before the swap
+  and the second after it was put back, so they passed. The pass now hands the store its
+  key. The chunk rows are stored under that key as given, and the full-text index takes the
+  file name it holds from the same key. Other callers of `upsert_chunks` still have the path
+  resolved. Not covered: the index receipt, written after the last check, still resolves the
+  path itself.
+
 - **A transaction no longer holds the writer while it waits for a free reader (#2863).** When
   all pooled read connections were in use, a read made inside `storage.transaction()` waited
   for one to come free while its task still owned the writer, so every other transaction in

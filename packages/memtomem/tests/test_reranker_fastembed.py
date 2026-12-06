@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
+from pathlib import Path
+from unittest.mock import Mock
+
 import pytest
 
 pytest.importorskip(
@@ -310,8 +314,8 @@ def test_registration_leaves_other_ids_untouched(
     assert custom_registry == []
 
 
-def test_registration_keeps_an_existing_entry(custom_registry: list) -> None:
-    """An id fastembed already knows is not re-registered or replaced."""
+@pytest.mark.parametrize("graph", ["onnx/model_int8.onnx", "onnx/model.onnx"])
+def test_registration_checks_an_existing_entry(custom_registry: list, graph: str) -> None:
     from fastembed.common.model_description import BaseModelDescription, ModelSource
 
     from memtomem.search.reranker.fastembed import ensure_custom_reranker_registered
@@ -319,14 +323,18 @@ def test_registration_keeps_an_existing_entry(custom_registry: list) -> None:
     existing = BaseModelDescription(
         model=GTE,
         sources=ModelSource(hf="someone/else"),
-        model_file="onnx/model.onnx",
+        model_file=graph,
         description="",
         license="",
         size_in_GB=1.0,
     )
     custom_registry.append(existing)
 
-    ensure_custom_reranker_registered(GTE)
+    if graph == "onnx/model_int8.onnx":
+        ensure_custom_reranker_registered(GTE)
+    else:
+        with pytest.raises(RuntimeError, match="pinned export"):
+            ensure_custom_reranker_registered(GTE)
 
     assert custom_registry == [existing]
 
@@ -356,37 +364,174 @@ def test_concurrent_registration_adds_once(custom_registry: list) -> None:
     assert [d.model for d in custom_registry] == [GTE]
 
 
-def test_get_model_registers_before_constructing(
-    custom_registry: list, monkeypatch: pytest.MonkeyPatch, tmp_path
+GTE_REVISION = "ee64367e35a2db0da46bb6497e13a18f8bd585cb"
+GTE_FILES = (
+    "onnx/model_int8.onnx",
+    "config.json",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "special_tokens_map.json",
+)
+
+
+@pytest.fixture
+def gte_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    from memtomem.embedding import gte_reranker
+
+    monkeypatch.setenv("MEMTOMEM_FASTEMBED_CACHE", str(tmp_path))
+    monkeypatch.setenv("FASTEMBED_CACHE_PATH", str(tmp_path / "other"))
+    snapshot = tmp_path / ("models--" + GTE.replace("/", "--")) / "snapshots" / GTE_REVISION
+    assert set(gte_reranker.GTE_SHA256) == set(GTE_FILES)
+    for name in GTE_FILES:
+        path = snapshot / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(name.encode())
+        monkeypatch.setitem(
+            gte_reranker.GTE_SHA256, name, hashlib.sha256(name.encode()).hexdigest()
+        )
+    return snapshot
+
+
+@pytest.mark.parametrize("offline", [False, True])
+def test_get_model_loads_reviewed_snapshot(
+    custom_registry: list,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    gte_cache: Path,
+    offline: bool,
 ) -> None:
-    """The load path registers gte itself; nothing else has to run first."""
+    from huggingface_hub import constants, snapshot_download
+
     import memtomem.search.reranker.fastembed as fe_mod
     from memtomem.config import RerankConfig
 
-    seen: dict[str, object] = {}
+    if offline:
+        monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    else:
+        monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    requested = []
 
-    class _Constructor:
-        def __init__(self, model_name: str, cache_dir: str) -> None:
-            seen["model_name"] = model_name
-            seen["registered"] = [d.model for d in custom_registry]
+    def download(repo, **kwargs):
+        assert constants.HF_HUB_DISABLE_TELEMETRY
+        assert repo == GTE and kwargs["revision"] == GTE_REVISION
+        assert kwargs["cache_dir"] == str(tmp_path)
+        assert kwargs["local_files_only"] is True
+        requested.append(set(kwargs["allow_patterns"]))
+        return snapshot_download(repo, **kwargs)
 
-    monkeypatch.setattr("fastembed.rerank.cross_encoder.TextCrossEncoder", _Constructor)
-    monkeypatch.setattr(fe_mod, "resolve_fastembed_cache_dir", lambda: tmp_path)
+    def construct(model_name, cache_dir, specific_model_path):
+        assert model_name == GTE.upper() and cache_dir == str(tmp_path)
+        assert specific_model_path == str(gte_cache)
+        assert [d.model for d in custom_registry] == [GTE]
+        return object()
 
-    reranker = fe_mod.FastEmbedReranker(RerankConfig(enabled=True, provider="fastembed", model=GTE))
+    monkeypatch.setattr("huggingface_hub.snapshot_download", download)
+    monkeypatch.setattr("fastembed.rerank.cross_encoder.TextCrossEncoder", construct)
+    reranker = fe_mod.FastEmbedReranker(RerankConfig(enabled=True, model=GTE.upper()))
     try:
-        reranker._get_model()
+        assert reranker._get_model() is reranker._get_model()
     finally:
         reranker._close_sync()
 
-    assert seen == {"model_name": GTE, "registered": [GTE]}
+    assert requested == [set(GTE_FILES)]
+
+
+@pytest.mark.parametrize("cache_miss", ["missing snapshot", "missing tokenizer"])
+@pytest.mark.parametrize("offline", [False, True])
+def test_gte_cache_miss_respects_offline_mode(
+    gte_cache: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cache_miss: str, offline: bool
+) -> None:
+    from huggingface_hub import snapshot_download
+
+    from memtomem.embedding.gte_reranker import gte_reranker_snapshot
+
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1" if offline else "0")
+    missing = gte_cache if cache_miss == "missing snapshot" else gte_cache / "tokenizer.json"
+    moved = missing.rename(tmp_path / "withheld")
+    calls = []
+
+    def download(repo, **kwargs):
+        assert (repo, kwargs["revision"], kwargs["cache_dir"]) == (GTE, GTE_REVISION, str(tmp_path))
+        local_only = kwargs["local_files_only"]
+        calls.append(local_only)
+        if local_only:
+            return snapshot_download(repo, **kwargs)
+        assert set(kwargs["allow_patterns"]) == {
+            *GTE_FILES,
+            "README.md",
+            "LICENSE*",
+            "NOTICE*",
+            "COPYING*",
+        }
+        moved.rename(missing)
+        return str(gte_cache)
+
+    monkeypatch.setattr("huggingface_hub.snapshot_download", download)
+    if offline:
+        with pytest.raises(FileNotFoundError):
+            gte_reranker_snapshot(tmp_path)
+        assert calls == [True]
+    else:
+        assert gte_reranker_snapshot(tmp_path) == gte_cache
+        assert calls == [True, False]
+
+
+def test_gte_checksum_mismatch_does_not_trigger_a_download(
+    gte_cache: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from memtomem.embedding.gte_reranker import gte_reranker_snapshot
+
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    (gte_cache / "config.json").write_bytes(b"corrupt")
+    download = Mock(return_value=str(gte_cache))
+    monkeypatch.setattr("huggingface_hub.snapshot_download", download)
+    with pytest.raises(OSError, match="Checksum mismatch.*config.json"):
+        gte_reranker_snapshot(tmp_path)
+    download.assert_called_once()
+    assert download.call_args.kwargs["local_files_only"] is True
+
+
+@pytest.mark.parametrize("failure", ["wrong revision", "missing graph", *GTE_FILES])
+async def test_bad_gte_snapshot_keeps_fused_order(
+    gte_cache: Path, monkeypatch, failure: str
+) -> None:
+    from memtomem.config import RerankConfig
+    from memtomem.models import Chunk, ChunkMetadata, SearchResult
+    from memtomem.search.reranker.fastembed import FastEmbedReranker
+
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    if failure == "wrong revision":
+        gte_cache.rename(gte_cache.with_name("0" * 40))
+    elif failure == "missing graph":
+        (gte_cache / "onnx/model_int8.onnx").unlink()
+    else:
+        (gte_cache / failure).write_bytes(b"x" * len(failure))
+    constructor = Mock()
+    monkeypatch.setattr("fastembed.rerank.cross_encoder.TextCrossEncoder", constructor)
+    reranker = FastEmbedReranker(RerankConfig(enabled=True, model=GTE))
+    results = [
+        SearchResult(
+            chunk=Chunk(content=name, metadata=ChunkMetadata(source_file=Path(name))),
+            score=1.0 / rank,
+            rank=rank,
+            source="fused",
+        )
+        for rank, name in enumerate(["a.md", "b.md", "c.md"], 1)
+    ]
+    try:
+        assert await reranker.rerank("query", results, top_k=2) == results[:2]
+        constructor.assert_not_called()
+        assert reranker._model is None and reranker._load_error and not reranker._loading
+        if failure in GTE_FILES:
+            assert "Checksum mismatch" in reranker._load_error and failure in reranker._load_error
+    finally:
+        await reranker.close()
 
 
 def test_registration_checks_and_adds_under_the_lock(
     custom_registry: list, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The catalog check and the add both run under one lock, so a concurrent
-    load and readiness probe cannot both see gte missing and both add it."""
+    """Concurrent loaders cannot both see gte missing and both add it."""
     from fastembed.rerank.cross_encoder.text_cross_encoder import TextCrossEncoder
 
     import memtomem.search.reranker.fastembed as fe_mod
