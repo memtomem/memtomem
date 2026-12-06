@@ -1385,7 +1385,7 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
 
-    artifacts = subparsers.add_parser("artifacts")
+    artifacts = subparsers.add_parser("artifacts", allow_abbrev=False)
     artifacts.add_argument("--dist", type=Path, required=True)
     artifacts.add_argument("--version", required=True)
     artifacts.add_argument("--repo-root", type=Path, default=Path.cwd())
@@ -1422,7 +1422,7 @@ def _build_parser() -> argparse.ArgumentParser:
     langchain_artifacts.add_argument("--version", required=True)
     langchain_artifacts.add_argument("--repo-root", type=Path, default=Path.cwd())
 
-    wait_ci = subparsers.add_parser("wait-ci")
+    wait_ci = subparsers.add_parser("wait-ci", allow_abbrev=False)
     wait_ci.add_argument("--repository", required=True)
     wait_ci.add_argument("--sha", required=True)
     wait_ci.add_argument("--timeout-seconds", type=float, default=2400)
