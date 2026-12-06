@@ -11,6 +11,7 @@ from __future__ import annotations
 import pathlib
 import shutil
 import subprocess
+import sys
 import unicodedata
 from contextlib import contextmanager
 from pathlib import Path
@@ -195,39 +196,67 @@ def _denied() -> OSError:
     return OSError(13, "Permission denied", "/denied")
 
 
-@pytest.mark.parametrize("make", [_chained, _denied], ids=["loop", "oserror"])
 def test_an_unresolvable_root_raises_for_every_file_with_its_own_exception(
-    tree, spec, monkeypatch: pytest.MonkeyPatch, make
+    tree, spec, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The fail-closed case: ownership absorbs the failure, the key layer raises.
 
-    ``norm_path`` falls back on ``OSError`` and ``resolve_path`` on 3.12's loop
-    ``RuntimeError``, so ownership answers; the key layer's plain ``resolve``
-    is the raise, for every file that reaches it.
+    ``norm_path`` falls back on ``OSError``, so ownership answers; the key
+    layer's ``resolve`` is the raise, for every file that reaches it.
     """
     poisoned = tree["missing"]
     roots = [tree["repo"], poisoned, tree["memory"]]
     memo = IndexRoots(roots)
     a, b = tree["repo"] / "a.md", tree["memory"] / "x.md"
-    kind = type(make())
 
-    with _resolve_raises_for(monkeypatch, poisoned, make):
-        with pytest.raises(kind) as plain:
+    with _resolve_raises_for(monkeypatch, poisoned, _denied):
+        with pytest.raises(OSError) as plain:
             _path_is_excluded(a, roots, spec)
-        with pytest.raises(kind) as first:
+        with pytest.raises(OSError) as first:
             _path_is_excluded(a, memo, spec)
-        with pytest.raises(kind) as second:
+        with pytest.raises(OSError) as second:
             _path_is_excluded(b, memo, spec)
 
     for got in (first.value, second.value):
         assert got.args == plain.value.args
-        if issubclass(kind, OSError):
-            assert (got.errno, got.filename) == (13, "/denied")
-        else:
-            assert isinstance(got.__cause__, OSError)
-            assert (got.__cause__.errno, got.__cause__.filename) == (40, "/loop")
+        assert (got.errno, got.filename) == (13, "/denied")
     assert first.value is not second.value
     assert poisoned not in memo._resolved
+
+
+@pytest.mark.parametrize("root", ["missing", "link"])
+def test_a_looping_root_is_answered_like_one_that_does_not_exist(
+    tree, spec, monkeypatch: pytest.MonkeyPatch, root
+) -> None:
+    """3.12's loop ``RuntimeError`` is not a failure of the key layer (#2843).
+
+    The root resolves through ``resolve_path`` to the path its ``realpath``
+    stops at, as 3.13+ answer by themselves. For a real loop that path ends in
+    a link that loops, and no existing file resolves to a path under a link, so
+    the root adds no key: each existing file here is judged as if the root were
+    not configured, and the other roots still exclude what they exclude. (A
+    candidate that is the loop's own spelling is not a file and is not covered.) ``missing`` injects the error
+    for an ordinary absent directory, so the case runs where links cannot be
+    made; ``link`` is a real link to itself.
+    """
+    poisoned = tree["missing"]
+    if root == "link":
+        if sys.platform == "win32":
+            pytest.skip("a symlink loop is a POSIX fixture here")
+        poisoned = tree["repo"].parent / "looproot"
+        poisoned.symlink_to(poisoned, target_is_directory=True)
+    roots = [tree["repo"], poisoned, tree["memory"]]
+    without = [tree["repo"], tree["memory"]]
+    memo = IndexRoots(roots)
+    files = [tree["repo"] / "a.md", tree["memory"] / "x.md", tree["memory"] / "MEMORY.md"]
+
+    with _resolve_raises_for(monkeypatch, poisoned, _chained):
+        for path in files:
+            expected = _path_is_excluded(path, without, spec)
+            assert _path_is_excluded(path, roots, spec) is expected
+            assert _path_is_excluded(path, memo, spec) is expected
+            assert _exclude_match_keys(path, roots) == _exclude_match_keys(path, without)
+    assert [_path_is_excluded(p, without, spec) for p in files] == [False, False, True]
 
 
 def test_a_provider_file_short_circuits_before_an_unresolvable_root(
@@ -236,7 +265,9 @@ def test_a_provider_file_short_circuits_before_an_unresolvable_root(
     poisoned = tree["missing"]
     roots = [tree["memory"], poisoned]
     memo = IndexRoots(roots)
-    with _resolve_raises_for(monkeypatch, poisoned, _chained):
+    # ``_denied``, not ``_chained``: the key layer absorbs 3.12's loop error
+    # since #2843, so only an ``OSError`` still proves the short circuit.
+    with _resolve_raises_for(monkeypatch, poisoned, _denied):
         assert _path_is_excluded(tree["memory"] / "MEMORY.md", roots, spec) is True
         assert _path_is_excluded(tree["memory"] / "MEMORY.md", memo, spec) is True
 

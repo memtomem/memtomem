@@ -1565,6 +1565,8 @@
   "toast.tagged_count": "{label}{count} chunks tagged",
   "toast.query_saved": "Saved: \"{name}\"",
   "toast.query_deleted": "Deleted: \"{name}\"",
+  "toast.saved_search_ns_missing": "Namespace \"{ns}\" is not in the namespace list — searching all namespaces",
+  "toast.saved_search_ns_unavailable": "Could not load namespaces. Open the saved search again to retry.",
   "toast.query_removed": "Removed: \"{name}\"",
   "toast.exported_count": "Exported {count} chunks as {ext}",
   "toast.indexing_files": "Indexing {count} files\u2026",

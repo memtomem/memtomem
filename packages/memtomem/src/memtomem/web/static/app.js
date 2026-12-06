@@ -3350,10 +3350,16 @@ function _markDataStale() {
 qs('search-btn').addEventListener('click', doSearch);
 qs('search-input').addEventListener('keydown', e => { if (e.key === 'Enter') doSearch(); });
 qs('search-input').addEventListener('focus', () => renderHistoryDropdown());
-qs('search-input').addEventListener('input', () => renderHistoryDropdown());
-qs('search-input').addEventListener('input', debounce(() => {
-  if (qs('search-input').value.trim().length >= 2) doSearch();
-}, 400));
+let _searchIntentGen = 0;
+// Query and tag debounce timers only yield to a newer saved search.
+let _latestSavedSearchIntent = 0;
+const _debouncedQuerySearch = debounce((intent) => {
+  if (intent > _latestSavedSearchIntent && qs('search-input').value.trim().length >= 2) doSearch();
+}, 400);
+qs('search-input').addEventListener('input', () => {
+  renderHistoryDropdown();
+  _debouncedQuerySearch(++_searchIntentGen);
+});
 document.addEventListener('click', e => {
   const dropdown = qs('search-history-dropdown');
   if (dropdown && !dropdown.contains(e.target) && e.target !== qs('search-input')) {
@@ -3532,6 +3538,7 @@ function _updateFilterCountBadge() {
 let _searchAbortCtrl = null;
 
 async function doSearch() {
+  ++_searchIntentGen;
   const q = qs('search-input').value.trim();
   // #750: tag/source-only search is a valid path — clicking a tag pill
   // or selecting a source on a fresh session should show matching
@@ -4246,12 +4253,23 @@ const _NOTE_HTML_ATTRS = [
 
 // The only sanitizer for a note's rendered Markdown (GHSA-2522-j4wr-cx3x).
 function sanitizeNoteHtml(html) {
-  return DOMPurify.sanitize(html, {
+  const note = DOMPurify.sanitize(html, {
     ALLOWED_TAGS: _NOTE_HTML_TAGS,
     ALLOWED_ATTR: _NOTE_HTML_ATTRS,
     ALLOW_DATA_ATTR: false,
     ALLOW_ARIA_ATTR: false,
+    RETURN_DOM: true,
   });
+
+  // Note headings have no anchor IDs. Keep the link text, but don't let a
+  // same-document fragment change the hash that drives the app's tab router.
+  const currentDocument = location.href.split('#', 1)[0];
+  const destination = document.createElement('a');
+  for (const link of note.querySelectorAll('a[href*="#"]')) {
+    destination.href = link.getAttribute('href');
+    if (destination.href.split('#', 1)[0] === currentDocument) link.removeAttribute('href');
+  }
+  return note.innerHTML;
 }
 
 // Sanitized HTML of ``content`` as Markdown, with ``span`` (from
@@ -6863,6 +6881,7 @@ async function browseSource(path, limit = 100, enterMobileDetail = false) {
           if (!ok) return;
           try {
             await api('DELETE', `/api/chunks/${c.id}`);
+            _invalidateSourceChunks(path);
             card.remove();
             // The card can take the last open editor with it.
             _flushBrowserRefresh();
@@ -6872,7 +6891,12 @@ async function browseSource(path, limit = 100, enterMobileDetail = false) {
             const remaining = content.querySelectorAll('.chunk-card').length;
             if (countEl) countEl.textContent = t('settings.ns.group_chunks', { count: remaining });
             STATE.lastResults = STATE.lastResults.filter(r => String(r.chunk.id) !== String(c.id));
-            renderResults(STATE.lastResults);
+            renderResults(STATE.lastResults, undefined, { keepDetail: true });
+            if (STATE.selectedChunkId && String(STATE.selectedChunkId) === String(c.id)) {
+              clearDetail();
+            } else if (STATE.selectedChunkId && qs('d-file')?.textContent === path) {
+              _updateSourceNav();
+            }
             _markDataStale();
             loadStats();
           } catch (err) {
@@ -8886,13 +8910,13 @@ qs('scope-filter')?.addEventListener('change', () => {
   renderResults(STATE.lastResults);
   if (_hasSearchAxis()) doSearch();
 });
-const _debouncedTagFilterSearch = debounce(() => {
-  if (_hasSearchAxis()) doSearch();
+const _debouncedTagFilterSearch = debounce((intent) => {
+  if (intent > _latestSavedSearchIntent && _hasSearchAxis()) doSearch();
 }, 300);
 qs('tag-filter').addEventListener('input', () => {
   _updateFilterCountBadge();
   renderResults(STATE.lastResults);
-  _debouncedTagFilterSearch();
+  _debouncedTagFilterSearch(++_searchIntentGen);
 });
 
 // URL query sync (C2)
@@ -9702,15 +9726,27 @@ qs('d-editor').addEventListener('input', _updateWordCount);
 
 // Cache of all chunks for the current source file (for full navigation)
 let _sourceChunksCache = { file: null, chunks: [] };
+const _sourceCacheGen = new Map();
+let _sourceNavSeq = 0;
+
+function _invalidateSourceChunks(sourceFile) {
+  _sourceCacheGen.set(sourceFile, (_sourceCacheGen.get(sourceFile) || 0) + 1);
+  if (_sourceChunksCache.file === sourceFile) {
+    _sourceChunksCache = { file: null, chunks: [] };
+  }
+}
 
 async function _loadSourceChunks(sourceFile) {
   if (_sourceChunksCache.file === sourceFile && _sourceChunksCache.chunks.length) {
     return _sourceChunksCache.chunks;
   }
+  const gen = _sourceCacheGen.get(sourceFile) || 0;
   try {
     const data = await api('GET', `/api/chunks?source=${encodeURIComponent(sourceFile)}&limit=500`);
-    _sourceChunksCache = { file: sourceFile, chunks: data.chunks || [] };
-    return _sourceChunksCache.chunks;
+    const chunks = data.chunks || [];
+    if ((_sourceCacheGen.get(sourceFile) || 0) !== gen) return [];
+    _sourceChunksCache = { file: sourceFile, chunks };
+    return chunks;
   } catch {
     return [];
   }
@@ -9725,13 +9761,15 @@ async function _updateSourceNav() {
   const nextBtn = qs('d-next-btn');
   const posEl   = qs('d-source-pos');
   if (!prevBtn) return;
+  const seq = ++_sourceNavSeq;
   const sf = qs('d-file')?.textContent;
-  if (!sf || !STATE.selectedChunkId) {
+  const chunkId = STATE.selectedChunkId;
+  if (!sf || !chunkId) {
     prevBtn.disabled = true; nextBtn.disabled = true; posEl.textContent = ''; return;
   }
   const chunks = await _loadSourceChunks(sf);
-  // Another file opened while the listing loaded: this answer is not its.
-  if (qs('d-file')?.textContent !== sf) return;
+  // Superseded by a newer nav update, file switch, or detail change/close.
+  if (seq !== _sourceNavSeq || qs('d-file')?.textContent !== sf || STATE.selectedChunkId !== chunkId) return;
   const idx = _getSourceIdx(chunks);
   prevBtn.disabled = idx <= 0;
   nextBtn.disabled = idx < 0 || idx >= chunks.length - 1;
@@ -9741,7 +9779,9 @@ async function _updateSourceNav() {
 qs('d-prev-btn').addEventListener('click', async () => {
   const sf = qs('d-file')?.textContent;
   if (!sf) return;
+  const gen = _sourceCacheGen.get(sf);
   const chunks = await _loadSourceChunks(sf);
+  if (_sourceCacheGen.get(sf) !== gen) return;
   const idx = _getSourceIdx(chunks);
   if (idx <= 0) return;
   const c = chunks[idx - 1];
@@ -9752,7 +9792,9 @@ qs('d-prev-btn').addEventListener('click', async () => {
 qs('d-next-btn').addEventListener('click', async () => {
   const sf = qs('d-file')?.textContent;
   if (!sf) return;
+  const gen = _sourceCacheGen.get(sf);
   const chunks = await _loadSourceChunks(sf);
+  if (_sourceCacheGen.get(sf) !== gen) return;
   const idx = _getSourceIdx(chunks);
   if (idx < 0 || idx >= chunks.length - 1) return;
   const c = chunks[idx + 1];
@@ -9771,6 +9813,82 @@ function _getSavedQueries() {
 }
 function _setSavedQueries(list) { localStorage.setItem(_SAVED_KEY, JSON.stringify(list)); }
 
+// The one shape both writers store: the Save button below and the star in
+// settings-namespaces.js. Entries written before #3931 differ: the star's
+// carry ``tags`` (which ``_applySavedSearch`` reads when ``tagFilter`` is
+// absent) and ``topK``/``ts`` (ignored); the Save button's have no
+// ``namespace``, so restoring them keeps the current one.
+function _savedSearchEntry(name, query) {
+  return {
+    name,
+    query,
+    typeFilter: qs('chunk-type-filter').value,
+    tagFilter: qs('tag-filter').value.trim(),
+    namespace: qs('ns-filter').value,
+  };
+}
+
+// The star lives in settings-namespaces.js; a programmatic ``.value`` and a
+// saved-list change fire no ``input`` event, so callers resync it here.
+function _syncSaveStarIfLoaded() {
+  if (typeof _syncSaveStar === 'function') _syncSaveStar();
+}
+
+function _savedNamespaceMissingText(ns) {
+  const key = 'toast.saved_search_ns_missing';
+  const text = typeof t === 'function' ? t(key, { ns }) : undefined;
+  return text && text !== key
+    ? text
+    : `Namespace "${ns}" is not in the namespace list — searching all namespaces`;
+}
+
+// A missing namespace can fall back to All Namespaces once the list is known.
+// If the list cannot be loaded, leave the saved search scoped and let the
+// next restore retry. Any newer search intent takes precedence while waiting.
+async function _applySavedSearch(q) {
+  const intent = ++_searchIntentGen;
+  _latestSavedSearchIntent = intent;
+  if (typeof q.namespace === 'string' && q.namespace
+      && typeof _namespaceDropdownReadiness === 'function') {
+    let readiness = _namespaceDropdownReadiness();
+    if (readiness === false) readiness = loadNamespaceDropdowns();
+    while (typeof readiness !== 'boolean') {
+      await readiness;
+      // Other waiters can start a reload as this promise settles.
+      await Promise.resolve();
+      if (intent !== _searchIntentGen) return;
+      readiness = _namespaceDropdownReadiness();
+    }
+    if (!readiness) {
+      const key = 'toast.saved_search_ns_unavailable';
+      const text = typeof t === 'function' ? t(key) : undefined;
+      showToast(text && text !== key
+        ? text : 'Could not load namespaces. Open the saved search again to retry.', 'error');
+      return;
+    }
+  }
+  qs('search-input').value = q.query;
+  if (qs('chunk-type-filter')) qs('chunk-type-filter').value = q.typeFilter || '';
+  const tagFilter = typeof q.tagFilter === 'string' ? q.tagFilter
+    : typeof q.tags === 'string' ? q.tags : '';
+  if (qs('tag-filter')) qs('tag-filter').value = tagFilter;
+  const nsSel = qs('ns-filter');
+  if (nsSel && typeof q.namespace === 'string') {
+    const ns = q.namespace;
+    if (!ns) {
+      nsSel.value = '';
+    } else if ([...nsSel.options].some(opt => opt.value === ns)) {
+      nsSel.value = ns;
+    } else {
+      nsSel.value = '';
+      showToast(_savedNamespaceMissingText(ns), 'warning');
+    }
+  }
+  _syncSaveStarIfLoaded();
+  _updateFilterCountBadge();
+  doSearch();
+}
+
 function _renderSavedSelect() {
   const sel = qs('saved-queries-select');
   if (!sel) return;
@@ -9785,10 +9903,11 @@ qs('save-query-btn').addEventListener('click', () => {
   const name = prompt('Save search as:', q);
   if (!name) return;
   const list = _getSavedQueries();
-  list.push({ name, query: q, typeFilter: qs('chunk-type-filter').value, tagFilter: qs('tag-filter').value.trim() });
+  list.push(_savedSearchEntry(name, q));
   _setSavedQueries(list);
   _renderSavedSelect();
   _renderSavedBar();
+  _syncSaveStarIfLoaded();
   showToast(t('toast.query_saved', { name }), 'success');
 });
 
@@ -9797,12 +9916,8 @@ qs('saved-queries-select').addEventListener('change', () => {
   if (isNaN(idx)) return;
   const q = _getSavedQueries()[idx];
   if (!q) return;
-  qs('search-input').value = q.query;
-  if (qs('chunk-type-filter')) qs('chunk-type-filter').value = q.typeFilter || '';
-  if (qs('tag-filter')) qs('tag-filter').value = q.tagFilter || '';
   qs('saved-queries-select').value = '';
-  _updateFilterCountBadge();
-  doSearch();
+  _applySavedSearch(q);
 });
 
 qs('delete-query-btn').addEventListener('click', () => {
@@ -9814,6 +9929,7 @@ qs('delete-query-btn').addEventListener('click', () => {
   _setSavedQueries(list);
   _renderSavedSelect();
   _renderSavedBar();
+  _syncSaveStarIfLoaded();
   showToast(t('toast.query_deleted', { name }), 'info');
 });
 
@@ -9835,11 +9951,7 @@ function _renderSavedBar() {
       const idx = parseInt(el.parentElement.dataset.idx);
       const q = list[idx];
       if (!q) return;
-      qs('search-input').value = q.query;
-      if (qs('chunk-type-filter')) qs('chunk-type-filter').value = q.typeFilter || '';
-      if (qs('tag-filter')) qs('tag-filter').value = q.tagFilter || '';
-      _updateFilterCountBadge();
-      doSearch();
+      _applySavedSearch(q);
     });
   });
   bar.querySelectorAll('.saved-chip-remove').forEach(btn => {
@@ -9851,6 +9963,7 @@ function _renderSavedBar() {
       _setSavedQueries(list);
       _renderSavedBar();
       _renderSavedSelect();
+      _syncSaveStarIfLoaded();
       showToast(t('toast.query_removed', { name }), 'info');
     });
   });

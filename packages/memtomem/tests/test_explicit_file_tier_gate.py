@@ -249,21 +249,24 @@ async def test_mcp_still_infers_the_tier_and_gates_on_it(bm25_only_components):
     assert "NEW ENTRY" in (tier / "notes.md").read_text(encoding="utf-8")
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="#3268: a shared tier nested in a local one classifies as project_local",
-)
-async def test_a_shared_tier_nested_in_a_local_tier_is_judged_as_shared(bm25_only_components):
-    from memtomem.integrations.langgraph import resolve_target_scope
+async def test_a_shared_tier_nested_in_a_local_tier_is_refused(bm25_only_components):
+    """Its directory makes it shared, the indexer would store it as local: refused (#3268).
+
+    The classifier is shared with the indexer and the read surfaces, so the
+    gate does not relabel the target; it refuses a write whose two answers
+    differ, and the CLI and web refusal follows from that.
+    """
+    from memtomem.integrations.langgraph import TierWouldNotRoundTrip, resolve_target_scope
 
     comp, mem_dir = bm25_only_components
     local = _tier(comp, mem_dir / "proj", "memories.local")
     shared = _tier(comp, local / "child")
 
-    tier = resolve_target_scope(
-        shared / "notes.md",
-        comp.config.indexing.memory_dirs,
-        comp.config.indexing.project_memory_dirs,
-    )
-
-    assert tier == "project_shared"
+    with pytest.raises(
+        TierWouldNotRoundTrip, match="'project_shared' but stored as 'project_local'"
+    ):
+        resolve_target_scope(
+            shared / "notes.md",
+            comp.config.indexing.memory_dirs,
+            comp.config.indexing.project_memory_dirs,
+        )

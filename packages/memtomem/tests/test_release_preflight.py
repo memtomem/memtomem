@@ -1071,6 +1071,36 @@ def test_an_abbreviated_spelling_cannot_enable_the_gate() -> None:
     assert full.require_registry_manifest is True
 
 
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["artifacts", "--dist", "dist", "--version", "1.2.3", "--repo-root", "."],
+        [
+            "wait-ci",
+            "--repository",
+            "memtomem/memtomem",
+            "--sha",
+            "abc",
+            "--timeout-seconds",
+            "60",
+            "--interval-seconds",
+            "1",
+        ],
+    ],
+    ids=["artifacts", "wait-ci"],
+)
+def test_preflight_requires_full_option_names(argv):
+    parser = rp._build_parser()
+    assert parser.parse_args(argv).command == argv[0]
+    for index, option in enumerate(argv):
+        if option.startswith("--"):
+            shortened = argv.copy()
+            shortened[index] = option[:-1]
+            with pytest.raises(SystemExit) as error:
+                parser.parse_args(shortened)
+            assert error.value.code == 2
+
+
 def test_a_flag_shaped_value_does_not_count_as_the_flag() -> None:
     """``--tag --require-registry-manifest`` carries the token and enables nothing.
 
@@ -2309,7 +2339,17 @@ def _required_step(document, job_name, step_id):
 def _assert_readiness_workflows(release, opencode):
     registry = release["jobs"]["mcp-registry"]
     assert registry["needs"] == "publish"
-    assert registry["if"] == "${{ startsWith(github.ref_name, 'v') }}"
+    production = "${{ startsWith(github.ref_name, 'v') }}"
+    assert registry["if"] == release["jobs"]["sbom"]["if"] == production
+    uploads = {
+        step["with"].get("repository-url"): step["if"]
+        for step in release["jobs"]["publish"]["steps"]
+        if step.get("uses", "").startswith("pypa/gh-action-pypi-publish@")
+    }
+    assert uploads == {
+        None: production,
+        "https://test.pypi.org/legacy/": "${{ startsWith(github.ref_name, 'test-') }}",
+    }
     assert registry["permissions"] == {"contents": "read", "id-token": "write"}
     assert registry["concurrency"] == {
         "group": "mcp-registry-${{ github.ref }}",
@@ -2332,11 +2372,11 @@ def _assert_readiness_workflows(release, opencode):
         300,
         10,
     )
-    for step_id, expected in (
-        ("registry-login", ("./mcp-publisher", "login", "github-oidc")),
-        ("registry-publish", ("./mcp-publisher", "publish")),
-    ):
-        assert _single_command_argv(release, "mcp-registry", step_id, expected) == list(expected)
+    login = _required_step(release, "mcp-registry", "registry-login")
+    publish_record = _required_step(release, "mcp-registry", "registry-publish")
+    assert login["run"].strip() == '"$RUNNER_TEMP/mcp-publisher" login github-oidc'
+    assert publish_record["run"].strip() == '"$RUNNER_TEMP/mcp-publisher" publish'
+    assert publish_record["working-directory"] == "${{ github.workspace }}"
     install = _required_step(release, "mcp-registry", "publisher-install")
     assert install["env"] == {
         "MCP_PUBLISHER_VERSION": "1.8.1",
@@ -2346,11 +2386,10 @@ def _assert_readiness_workflows(release, opencode):
         '"https://github.com/modelcontextprotocol/registry/releases/download/v${MCP_PUBLISHER_VERSION}/mcp-publisher_linux_amd64.tar.gz"'
         in install["run"]
     )
-    assert (
-        'echo "$MCP_PUBLISHER_SHA256  $RUNNER_TEMP/mcp-publisher.tar.gz" | sha256sum --check --strict'
-        in install["run"]
-    )
-    assert install["run"].index("sha256sum") < install["run"].index("tar xzf")
+    assert install["run"].splitlines()[-2:] == [
+        'echo "$MCP_PUBLISHER_SHA256  $RUNNER_TEMP/mcp-publisher.tar.gz" | sha256sum --check --strict',
+        'tar xzf "$RUNNER_TEMP/mcp-publisher.tar.gz" -C "$RUNNER_TEMP" mcp-publisher',
+    ]
 
     gate = _required_step(opencode, "preflight", "pypi-core")
     assert "if" not in opencode["jobs"]["preflight"]

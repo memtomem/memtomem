@@ -23,6 +23,7 @@ from uuid import UUID
 
 import sqlite_vec
 
+from memtomem._store_identity import is_non_file_target
 from memtomem.embedding.identity import embedding_identity_complete
 from memtomem.config import StorageConfig
 from memtomem.errors import (
@@ -72,6 +73,7 @@ from memtomem.storage.orphan_gc import (
     find_orphan_project_roots,
     sweep_orphan_project_root,
 )
+from memtomem.storage.legacy_source_keys import rekey_legacy_source_keys
 from memtomem.storage.sqlite_meta import MetaManager
 from memtomem.storage.sqlite_namespace import NamespaceOps
 from memtomem.storage.sqlite_scope import scope_context_sql
@@ -370,6 +372,13 @@ class SqliteBackend(
         self._read_pool_idx = 0
         self._read_pool_lock = threading.Lock()
         self._in_use_readers: set[int] = set()
+        # Readers opened for one owner lease on an exhausted pool (#2863), by
+        # ``id(conn)`` while open, so their SQL is offloaded as a pooled reader's is.
+        self._private_readers: set[int] = set()
+        # What every reader opens. For a file path, the file the writer opened, as
+        # SQLite names it: spelling ``sqlite_path`` again could name another file
+        # after a chdir or a symlink retarget.
+        self._reader_target: str | None = None
         self._active_readers: int = 0
         self._readers_drained: asyncio.Event = asyncio.Event()
         self._readers_drained.set()
@@ -402,12 +411,24 @@ class SqliteBackend(
     async def initialize(self) -> None:
         self._closing = False
         db_path = Path(self._config.sqlite_path).expanduser()
+        self._reader_target = None
         stage = "parent"
         try:
             db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
 
             stage = "open"
             self._db = sqlite3.connect(str(db_path), timeout=10)
+            # SQLite's absolute, symlink-resolved name for the file it opened. A
+            # ``file:`` target keeps its configured spelling: with URI filenames on,
+            # that name would drop the URI's options. ``:memory:`` reports "".
+            opened = next(
+                (row[2] for row in self._db.execute("PRAGMA database_list") if row[1] == "main"),
+                "",
+            )
+            if opened and not is_non_file_target(db_path):
+                self._reader_target = opened
+            else:
+                self._reader_target = str(db_path)
             self._db.create_function(
                 "memtomem_source_match", 2, match_source_filter_value, deterministic=True
             )
@@ -513,6 +534,10 @@ class SqliteBackend(
                 ).fetchone()
                 is not None
             )
+            # Every open, not once: keys written unfolded later (by a build
+            # from before folding, or on a platform that does not fold) are
+            # moved the next time this one opens the store (#2926).
+            rekey_legacy_source_keys(self._db)
         except (EmbeddingDimensionMismatchError, SchemaDowngradeError):
             self._discard_partial_connections()
             raise
@@ -868,6 +893,15 @@ class SqliteBackend(
         ``deadline_ms``) bounds only the wait for a free connection: past it the
         lease raises ``SearchDeadlineExceeded`` having acquired nothing. A read
         that already holds a connection is never cut short by it.
+
+        The task that owns ``transaction()`` never waits for a pooled reader
+        (#2863). Waiting would hold the writer while the owner sits idle, so
+        every other ``transaction()`` is refused or spends its wait on it.
+        When the pool is exhausted, the owner reads on a private connection
+        opened for this lease and closed after it, as the sync lease does. It
+        still reads committed rows only, as a pooled reader would, and
+        ``_run_read_in_thread`` offloads its SQL as it does a pooled reader's.
+        Its release wakes no waiter, since it frees no pooled reader.
         """
         if getattr(self, "_closing", False):
             raise StorageError("Database is closing")
@@ -892,6 +926,7 @@ class SqliteBackend(
             return
 
         conn: sqlite3.Connection | None = None
+        private = False
         while conn is None:
             if getattr(self, "_closing", False):
                 raise StorageError("Database is closing")
@@ -920,7 +955,12 @@ class SqliteBackend(
                         self._in_use_readers.add(id(candidate))
                         conn = candidate
                         break
-            if conn is None:
+            if conn is None and self._in_transaction:
+                # Opened without an await, so the owner never suspends here.
+                conn = self._open_read_connection()
+                private = True
+                self._private_readers.add(id(conn))
+            elif conn is None:
                 loop = asyncio.get_running_loop()
                 waiter: asyncio.Future[None] = loop.create_future()
                 self._reader_waiters.append(waiter)
@@ -946,10 +986,20 @@ class SqliteBackend(
             self._check_schema_current(conn)
             yield conn
         finally:
-            with self._read_pool_lock:
-                self._in_use_readers.discard(id(conn))
-            self._decrement_active_readers()
-            self._notify_reader_waiters()
+            if private:
+                # Both caches key by ``id(conn)``, which a later connection can reuse.
+                try:
+                    self._private_readers.discard(id(conn))
+                    self._schema_checked_at.pop(id(conn), None)
+                    self._vec_count_cache.pop(id(conn), None)
+                    conn.close()
+                finally:
+                    self._decrement_active_readers()
+            else:
+                with self._read_pool_lock:
+                    self._in_use_readers.discard(id(conn))
+                self._decrement_active_readers()
+                self._notify_reader_waiters()
 
     @staticmethod
     async def _await_reader_until(waiter: asyncio.Future[None], deadline: float) -> None:
@@ -974,8 +1024,10 @@ class SqliteBackend(
 
     def _open_read_connection(self) -> sqlite3.Connection:
         """Open one query-only reader with the functions and sqlite-vec a pooled reader carries."""
-        db_path = Path(self._config.sqlite_path).expanduser()
-        rconn = sqlite3.connect(str(db_path), timeout=10, check_same_thread=False)
+        target = self._reader_target
+        if target is None:
+            raise StorageError("Database not initialized. Call initialize() first.")
+        rconn = sqlite3.connect(target, timeout=10, check_same_thread=False)
         try:
             rconn.create_function(
                 "memtomem_source_match", 2, match_source_filter_value, deterministic=True
@@ -1058,7 +1110,8 @@ class SqliteBackend(
     ) -> _T:
         """Run a synchronous read callable on a leased connection in a worker thread.
 
-        Pool connections are opened with ``check_same_thread=False`` and
+        Pool connections, and the private reader an owner leases on an
+        exhausted pool, are opened with ``check_same_thread=False`` and
         ``PRAGMA query_only=ON``. If a test cleared ``_read_pool`` or
         substituted a thread-affine connection via ``_get_read_db``, fall back
         to running inline on the current thread.
@@ -1072,7 +1125,10 @@ class SqliteBackend(
         every Task when it shuts down, and a cancelled Task wrapping the thread
         reports done while the thread is still running.
         """
-        if not (db is not self._db and any(rconn is db for rconn in self._read_pool)):
+        offloadable = id(db) in self._private_readers or any(
+            rconn is db for rconn in self._read_pool
+        )
+        if db is self._db or not offloadable:
             return fn(db)
         loop = asyncio.get_running_loop()
         # ``asyncio.to_thread`` carries the caller's contextvars; keep that.
@@ -2438,7 +2494,11 @@ class SqliteBackend(
         return self._row_to_chunk(row)
 
     async def get_chunks_batch(
-        self, chunk_ids: Sequence[UUID], *, exclude_withheld: bool = False
+        self,
+        chunk_ids: Sequence[UUID],
+        *,
+        exclude_withheld: bool = False,
+        read_writer: bool = False,
     ) -> dict[UUID, Chunk]:
         """Fetch multiple chunks by ID.
 
@@ -2451,22 +2511,34 @@ class SqliteBackend(
         ``exclude_withheld`` is :meth:`get_chunk`'s, applied in each query.
         Inside the caller's own ``transaction()`` this reads the writer, so a
         write gate taken under that lock sees the rows as they are now, not a
-        pool connection's older snapshot.
+        pool connection's older snapshot. ``read_writer`` is :meth:`get_chunk`'s,
+        for a caller outside a transaction about to act on the rows.
         """
         if not chunk_ids:
             return {}
         # ``dict.fromkeys`` rather than ``set`` so the query sees a stable
         # order — same rows either way, but reproducible in a log or a trace.
         ids_str = list(dict.fromkeys(str(cid) for cid in chunk_ids))
-        out: dict[UUID, Chunk] = {}
         withheld = f" AND {NOT_WITHHELD_CHUNKS}" if exclude_withheld else ""
+        if read_writer:
+            # The batches run with no ``await`` between them, as the writer
+            # handout requires.
+            return self._chunks_by_id(
+                await self._get_db_when_idle(wait=WRITER_WAIT_S), ids_str, withheld
+            )
         async with self._lease_txn_read_db() as db:
-            for batch in _param_batches(ids_str):
-                rows = db.execute(
-                    f"SELECT * FROM chunks WHERE id IN ({placeholders(len(batch))}){withheld}",  # nosec B608
-                    batch,
-                ).fetchall()
-                out.update({UUID(row[0]): self._row_to_chunk(row) for row in rows})
+            return self._chunks_by_id(db, ids_str, withheld)
+
+    def _chunks_by_id(
+        self, db: sqlite3.Connection, ids_str: list[str], withheld: str
+    ) -> dict[UUID, Chunk]:
+        out: dict[UUID, Chunk] = {}
+        for batch in _param_batches(ids_str):
+            rows = db.execute(
+                f"SELECT * FROM chunks WHERE id IN ({placeholders(len(batch))}){withheld}",  # nosec B608
+                batch,
+            ).fetchall()
+            out.update({UUID(row[0]): self._row_to_chunk(row) for row in rows})
         return out
 
     async def delete_chunks(

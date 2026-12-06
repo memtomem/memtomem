@@ -54,10 +54,10 @@ reviewer opening the file can see, not any shape that happens to evaluate to
 it.
 
 **What ``content`` must be.** This module parses the text the *indexer* reads —
-``Path.read_text`` output, newline-translated — because that is the text
+what ``Path.read_text`` would give, newline-translated — because that is the text
 ``chunking/markdown.py`` is specified over, and the two must agree about where
 a file's frontmatter is. It normalises nothing itself; a caller that holds
-verbatim bytes instead of a ``read_text`` string decodes them through
+verbatim bytes instead of such a string decodes them through
 :func:`indexer_text` first (#2310).
 """
 
@@ -294,12 +294,13 @@ def indexer_text(data: bytes, *, errors: str = "strict") -> str:
     second implementation of the translation that could drift from it.
 
     :func:`declared_exemption` and ``chunking/markdown.py`` are both specified
-    over *this* text, because every reader on the indexing path reaches them
-    through ``read_text``. A caller holding verbatim bytes must therefore come
-    through here: the artifact bundle transport reads with ``O_BINARY`` to keep
-    byte fidelity across the wire (#2307), and handing those bytes straight to
-    the declaration reader made a CRLF-authored manifest declare nothing while
-    the same file on disk declared fine through ``mm index``.
+    over *this* text, because the indexing path reaches them with it: the engine
+    reads a source's bytes and decodes them here. A caller holding verbatim bytes
+    must therefore come through here too: the artifact bundle transport reads
+    with ``O_BINARY`` to keep byte fidelity across the wire (#2307), and handing
+    those bytes straight to the declaration reader made a CRLF-authored manifest
+    declare nothing while the same file on disk declared fine through
+    ``mm index``.
 
     Translating the *scan view* is not the normalisation this module refuses to
     do. The refusal is about not finding frontmatter the chunker cannot see;
@@ -343,8 +344,8 @@ def declared_exemption(path: Path, content: str) -> str | None:
     # nothing (and gets no frontmatter tags or validity window either, for the
     # same reason).
     #
-    # The newline translation the indexer's ``read_text`` applies before the
-    # chunker ever runs is a different thing and belongs to the *caller*: a
+    # The newline translation the indexer applies before the chunker ever
+    # runs is a different thing and belongs to the *caller*: a
     # caller holding verbatim bytes decodes them with :func:`indexer_text`, so
     # that both readers are looking at the same text (#2310).
     block = _frontmatter_block(content)

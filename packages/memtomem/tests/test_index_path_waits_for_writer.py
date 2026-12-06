@@ -199,14 +199,14 @@ async def test_a_read_failure_is_held_once_the_owner_finishes(
 ):
     path = memory_dir / "note.md"
     await _indexed(engine, path)
-    real_read_text = Path.read_text
+    real_read = engine_mod._read_source_bytes
 
-    def read_text(self, *args, **kwargs):
-        if self == path:
+    def read(source):
+        if source == path:
             raise OSError(errno.EIO, "stale mount")
-        return real_read_text(self, *args, **kwargs)
+        return real_read(source)
 
-    monkeypatch.setattr(Path, "read_text", read_text)
+    monkeypatch.setattr(engine_mod, "_read_source_bytes", read)
     owner = _Owner(components.storage)
     await owner.start()
 
