@@ -65,7 +65,9 @@ async def mem_schedule_register(
     """Register a cron-scheduled job (direct-cron mode).
 
     Args:
-        cron: Five-field cron expression interpreted in UTC (e.g. ``"0 3 * * 0"``).
+        cron: Cron expression interpreted in UTC (e.g. ``"0 3 * * 0"``). The
+            standard five fields can be followed by seconds and then a year
+            when supported by the installed ``croniter``.
         job_kind: One of the registered ``JOB_KINDS`` keys (e.g. ``"compaction"``).
         params: Optional dict of parameters validated against the job's
             ``params_model`` before storage. A key the model does not declare

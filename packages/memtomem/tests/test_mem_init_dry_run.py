@@ -452,17 +452,21 @@ def test_environment_override_does_not_change_ready(
 
 
 def test_saved_list_is_reported_without_loading_the_rest(
-    tmp_path: Path, home: Path, git_project: Path
+    tmp_path: Path, home: Path, git_project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A section key the loader cannot assign stops neither a run nor the report."""
+    """A saved list is the answer for both a run and the report: no full load is made."""
+    import memtomem.config_signature as config_signature
+
+    def no_full_load(*args: object, **kwargs: object) -> None:
+        raise AssertionError("the registration read made a full configuration load")
+
     path = home / ".memtomem" / "config.json"
     path.parent.mkdir()
-    path.write_text(
-        json.dumps({"indexing": {"model_fields_set": 1, "project_memory_dirs": []}}),
-        encoding="utf-8",
-    )
+    path.write_text(json.dumps({"indexing": {"project_memory_dirs": []}}), encoding="utf-8")
+    monkeypatch.setattr(config_signature, "_build_config", no_full_load)
     assert _dry_run(tmp_path)["registered"] is False
-    assert _mm().exit_code == 0
+    result = _mm()
+    assert result.exit_code == 0, result.output
 
 
 @pytest.mark.parametrize("content", ["{", "[]"])
@@ -485,17 +489,45 @@ def test_unreadable_config_is_an_error_not_a_report(
 
 
 @pytest.mark.parametrize("source", ["config.json", "config.d"])
-def test_failed_config_load_is_an_error_not_a_traceback(
+def test_model_attribute_key_does_not_stop_the_full_load(
     tmp_path: Path, home: Path, project: Path, source: str
 ) -> None:
-    """With no saved list the registration list comes from a full load (#3842)."""
-    bad = json.dumps({"indexing": {"model_fields_set": 1}})
+    """With no saved list the registration list comes from a full load, which no longer
+    fails on a section key naming a model attribute (#3842).
+
+    The registration is a ``config.d`` value (one in ``config.json`` would be a saved list
+    and skip the full load). With the key in the same fragment, ``registered`` shows the
+    fragment loader read past it. With the key in ``config.json``, which loads after
+    ``config.d``, the case shows only that the load does not fail; that the override
+    loader applies the rest of the section is pinned in ``test_config_overrides.py``.
+    """
+    tier = str((project / ".memtomem" / "memories.local").resolve())
+    fragment: dict[str, Any] = {"project_memory_dirs": [tier]}
+    (home / ".memtomem" / "config.d").mkdir(parents=True)
     if source == "config.json":
-        (home / ".memtomem").mkdir()
+        bad = json.dumps({"indexing": {"model_fields_set": 1}})
         (home / ".memtomem" / "config.json").write_text(bad, encoding="utf-8")
     else:
-        (home / ".memtomem" / "config.d").mkdir(parents=True)
-        (home / ".memtomem" / "config.d" / "10.json").write_text(bad, encoding="utf-8")
+        fragment = {"model_fields_set": 1, **fragment}
+    (home / ".memtomem" / "config.d" / "10.json").write_text(
+        json.dumps({"indexing": fragment}), encoding="utf-8"
+    )
+    assert _dry_run(tmp_path)["registered"] is True
+    before = _tree(tmp_path)
+    human = _mm("--dry-run")
+    assert _tree(tmp_path) == before
+    assert human.exit_code == 0, human.output
+    assert human.exception is None
+
+
+def test_failed_full_load_is_an_error_not_a_traceback(
+    tmp_path: Path, home: Path, project: Path
+) -> None:
+    """With no saved list a full load that fails is the report's error."""
+    (home / ".memtomem" / "config.d").mkdir(parents=True)
+    (home / ".memtomem" / "config.d" / "10.json").write_text(
+        json.dumps({"indexing": {"read_only_memory_dirs": "bad"}}), encoding="utf-8"
+    )
     before = _tree(tmp_path)
     as_json = _mm("--dry-run", "--json")
     human = _mm("--dry-run")
@@ -504,7 +536,7 @@ def test_failed_config_load_is_an_error_not_a_traceback(
     assert human.exception is None or isinstance(human.exception, SystemExit)
     assert as_json.exit_code == human.exit_code == 1
     message = json.loads(as_json.stdout)["error"]
-    assert "model_fields_set" in message
+    assert "read_only_memory_dirs" in message
     assert human.stderr.strip() == f"Error: {message}"
 
 

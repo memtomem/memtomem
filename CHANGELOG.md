@@ -375,6 +375,17 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   putting it back, inside that step is not seen; and a link inside a read-only root that points
   out is protected only by the old question, which resolves its directory during the step.
 
+### Security
+
+- **filelock moves from 4.2.10 to 4.3.3 in the lockfile, the fix for 30 advisories published
+  on 2026-12-04.** Development and CI install from the lockfile. memtomem gets filelock only
+  through huggingface-hub, which the `onnx` (and `all`) extra installs, and no memtomem
+  package declares a filelock version. An existing environment with that extra keeps the
+  filelock it has until its dependencies are resolved again; upgrade filelock to 4.3 or
+  later in the Python environment that runs memtomem. With `flock` disabled, filelock 4.3.3
+  still did not grant huggingface-hub's shared-blob lock within 20 seconds, the same as
+  4.2.10, so the guard added for #3261 stays.
+
 ## [0.7.16] — 2026-12-02
 
 A patch with one security advisory: a click in a note rendered in the Web UI could run the UI's
