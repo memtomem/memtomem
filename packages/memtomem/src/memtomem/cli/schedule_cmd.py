@@ -67,7 +67,15 @@ Examples:
 
 
 @schedule.command("add", epilog=SCHEDULE_ADD_EPILOG)
-@click.option("--cron", "cron_expr", required=True, help="5-field cron expression (UTC)")
+@click.option(
+    "--cron",
+    "cron_expr",
+    required=True,
+    help=(
+        "Cron expression in UTC. Use the standard 5 fields, with an optional 6th field "
+        "(seconds) and then an optional 7th field (year) when supported by the installed croniter."
+    ),
+)
 @click.option(
     "--job",
     "job_kind",

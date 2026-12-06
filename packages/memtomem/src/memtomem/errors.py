@@ -207,6 +207,10 @@ class ConfigError(Mem2MemError):
     """Configuration error."""
 
 
+class ConfigPathAccessError(ConfigError):
+    """A configuration input cannot be inspected to determine which settings apply."""
+
+
 class FeedbackConflictError(ValueError):
     """Raised when relevance feedback would silently overwrite a different judgment.
 

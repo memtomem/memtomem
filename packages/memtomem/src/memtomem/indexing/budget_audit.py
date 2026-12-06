@@ -21,6 +21,9 @@ from memtomem.indexing.engine import (
     WorktreeMemo,
     _build_exclude_spec,
     _path_is_excluded,
+    _read_source_bytes,
+    _SourceNotRegular,
+    _SourceTooLarge,
 )
 from memtomem.indexing.redaction_exemption import declared_exemption, indexer_text
 
@@ -91,7 +94,9 @@ def audit(db_path: Path, config: IndexingConfig, omitted: set[str]) -> dict[str,
             "scopes": sorted({r[6] for r in sources[source]}),
         }
         try:
-            raw = path.read_bytes()
+            # Outside any index pass, so bounded here: it does not wait on a pipe,
+            # and a source past the index size limit is refused (#3938).
+            raw = _read_source_bytes(path)
             # The digest below is over the raw bytes, but every *decision* this
             # preview makes — the privacy adjudication, the frontmatter
             # exemption, the chunk boundaries — has to be made over the text the
@@ -128,6 +133,10 @@ def audit(db_path: Path, config: IndexingConfig, omitted: set[str]) -> dict[str,
             )
             if path.suffix.lower() in CODE_SUFFIXES:
                 entry["source_exact"] = "".join(c.content for c in chunks) == projection.content
+        except _SourceNotRegular:
+            entry["error"] = "SourceNotRegular"
+        except _SourceTooLarge:
+            entry["error"] = "SourceTooLarge"
         except Exception as exc:
             entry["error"] = type(exc).__name__
         preview.append(entry)
