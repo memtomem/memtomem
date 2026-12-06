@@ -903,10 +903,21 @@ _UNRESOLVABLE_FILE_ERROR = "Error: file= could not be resolved; nothing was writ
 _UNRESOLVABLE_ROOTS_ERROR = (
     "Error: a configured memory directory could not be resolved; nothing was written."
 )
-_OTHER_TIER_SPELLING_ERROR = (
-    "Error: file= is spelled as one memory tier but lies in another (another case or "
-    "Unicode form of a registered tier, or a shared tier registered inside a local one); "
-    "nothing was written. Spell the target as its tier is registered."
+_ALIAS_SPELLING_ERROR = (
+    "Error: file= is another case or Unicode form of a registered memory tier, so it would "
+    "be indexed as the user tier while it lies in that tier; nothing was written. Spell the "
+    "target as its tier is registered."
+)
+_NESTED_TIER_ERROR = (
+    "Error: file= lies in a memory tier nested inside another registered directory (for "
+    "example a project_shared tier inside a project_local one), and the index would file it "
+    "under a different tier than the one that holds it; nothing was written, however it is "
+    "spelled. Register each tier at its own <project>/.memtomem/memories or memories.local "
+    "directory, outside any other."
+)
+_UNREGISTERED_TIER_ERROR = (
+    "Error: file= is a project memory tier path that no indexing.project_memory_dirs entry "
+    "covers; nothing was written. Register the tier or choose a file outside it."
 )
 _UNKNOWN_TIER_ERROR = (
     "Error: could not tell which memory tier file= is in; nothing was written. Spell the "
@@ -1128,8 +1139,12 @@ def _judge_explicit_file(
 
     try:
         resolve_target_scope(target, app.config.indexing.memory_dirs, pmdirs)
-    except (TierWouldNotRoundTrip, UnregisteredProjectTarget):
-        return _OTHER_TIER_SPELLING_ERROR
+    except TierWouldNotRoundTrip:
+        # Read as ``user`` by its spelling: a respelling reaches the tier. Read
+        # as another project tier: the nesting, not the spelling, is the cause.
+        return _ALIAS_SPELLING_ERROR if inferred_scope == "user" else _NESTED_TIER_ERROR
+    except UnregisteredProjectTarget:
+        return _UNREGISTERED_TIER_ERROR
     except TargetTierUnknown:
         return _UNKNOWN_TIER_ERROR
     return target, cast(TargetScope, inferred_scope), inferred_root

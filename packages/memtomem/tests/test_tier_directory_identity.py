@@ -432,7 +432,33 @@ async def test_mcp_mem_add_refuses_a_file_in_a_shared_tier_nested_in_a_local_one
             "NEW ENTRY", file=file, idempotency_key=key, ctx=_mcp_ctx(comp), **kwargs
         )
         assert result.startswith("Error:"), (kwargs, result)
+        if "scope" not in kwargs:
+            # The nesting is the cause, so the refusal does not ask for a respelling
+            # that would change nothing.
+            assert "however it is spelled" in result, (kwargs, result)
+            assert "Spell the target" not in result, (kwargs, result)
     assert not (shared / "notes.md").exists()
+
+
+@pytest.mark.asyncio
+async def test_mcp_mem_add_names_the_spelling_for_a_case_alias(bm25_only_components):
+    from memtomem.server.tools import memory_crud
+
+    comp, mem = bm25_only_components
+    _need_case_folding(mem)
+    shared = _register(comp, mem / "proj" / ".memtomem" / "memories")
+    alias = mem / ABSENT_ALIAS
+
+    result = await memory_crud.mem_add(
+        "NEW ENTRY", file=ABSENT_ALIAS, idempotency_key="a1", ctx=_mcp_ctx(comp)
+    )
+
+    assert result.startswith("Error:"), result
+    assert not (shared / "notes.md").exists()
+    if alias.resolve().parts != (shared / "notes.md").resolve().parts:
+        # Where ``resolve()`` reads the on-disk spelling back (Windows), the
+        # resolved-spelling check refuses first, with its own message.
+        assert "another case or Unicode form of a registered memory tier" in result, result
 
 
 @pytest.mark.asyncio
