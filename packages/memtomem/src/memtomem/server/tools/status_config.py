@@ -336,8 +336,8 @@ def _tokenizer_switch_pending_warning(configured: str, live: str, storage: Sqlit
         )
     elif live == "kiwipiepy" and not _dependency_state("kiwipiepy")["available"]:
         detail += (
-            " The kiwipiepy module cannot be found here, so this process will fall back to "
-            "unicode61 on its first keyword call."
+            " The kiwipiepy module cannot be found here, so if this backend is still set to "
+            "kiwipiepy at its first keyword call, it will fall back to unicode61."
         )
     fix = f"apply search.tokenizer={configured} to this server again"
     if configured == "kiwipiepy":

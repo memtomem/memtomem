@@ -579,8 +579,8 @@ class TestConfiguredLiveMismatch:
         assert warning["detail"] == (
             "search.tokenizer=unicode61 but this server's backend is still set to "
             "kiwipiepy: the switch to unicode61 has not taken effect in this process. "
-            "The kiwipiepy module cannot be found here, so this process will fall back to "
-            "unicode61 on its first keyword call."
+            "The kiwipiepy module cannot be found here, so if this backend is still set to "
+            "kiwipiepy at its first keyword call, it will fall back to unicode61."
         )
         assert warning["fix"] == "apply search.tokenizer=unicode61 to this server again"
 
