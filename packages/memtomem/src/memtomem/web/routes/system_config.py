@@ -516,7 +516,16 @@ async def patch_config(
                     if persist
                     else None
                 )
-                for section_name, updates in updates_by_section.items():
+                # ``rerank`` first: its validation is the only await in this
+                # loop, and every other section is assigned straight into the
+                # shared config. Assigned after it, they stay invisible to
+                # other tasks until the save below commits them or rolls them
+                # back with no await in between — so an FTS rebuild, which
+                # reads ``search.tokenizer`` at admission, never builds for a
+                # value this request then withdraws (#3193).
+                for section_name, updates in sorted(
+                    updates_by_section.items(), key=lambda item: item[0] != "rerank"
+                ):
                     allowed = MUTABLE_FIELDS.get(section_name, set())
                     section_obj = getattr(config, section_name, None)
                     if section_obj is None:

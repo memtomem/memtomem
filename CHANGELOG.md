@@ -70,8 +70,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   (`POST /api/fts-rebuild`, which now builds for the configured tokenizer), or the same
   `PATCH` sent again through the API, retries; a later config reload retries a refused
   background rebuild. `mem_config` reports the refusal instead of failing, and says when a
-  newer setting superseded its own instead of calling its tokenizer unavailable. Rebuild FTS and
-  a finished background rebuild now invalidate the search cache.
+  newer setting superseded its own instead of calling its tokenizer unavailable. A save that
+  also changes the reranker no longer exposes its tokenizer while the reranker is validated, so
+  a rebuild in that moment cannot build for a value the save then rolls back. Rebuild FTS and a
+  finished background rebuild now invalidate the search cache.
 - **A transaction no longer holds the writer while it waits for a free reader (#2863).** When
   all pooled read connections were in use, a read made inside `storage.transaction()` waited
   for one to come free while its task still owned the writer, so every other transaction in

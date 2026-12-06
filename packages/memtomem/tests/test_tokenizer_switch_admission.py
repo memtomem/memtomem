@@ -15,6 +15,9 @@ from regressing an ordering the old one already got right.
 from __future__ import annotations
 
 import asyncio
+import sqlite3
+import sys
+import types
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -27,6 +30,7 @@ import memtomem.web.routes.system as system_mod
 from helpers import isolate_config_paths
 from memtomem.errors import StorageError, TransactionOwnedError
 from memtomem.server.tools import status_config
+from memtomem.storage import fts_tokenizer
 from memtomem.web import hot_reload
 from memtomem.web.app import create_app
 from memtomem.web.deps import require_configured
@@ -35,6 +39,38 @@ from ._writer_overlap import CEILING_S, until_queued
 
 A, B = "unicode61", "kiwipiepy"
 _NOTE = "## Alpha\n\nalpha falcon body\n\n## Beta\n\nbeta heron body\n"
+
+
+class _Token:
+    def __init__(self, form: str) -> None:
+        self.form = form
+
+
+class _StubKiwi:
+    """Reverses every word, so the index shows which tokenizer built a row."""
+
+    def tokenize(self, text: str) -> list[_Token]:
+        return [_Token(word[::-1]) for word in text.split()]
+
+
+@pytest.fixture
+def stub_kiwi(monkeypatch):
+    module = types.ModuleType("kiwipiepy")
+    module.Kiwi = _StubKiwi  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "kiwipiepy", module)
+    monkeypatch.setattr(fts_tokenizer, "_kiwi_instance", None)
+    monkeypatch.setattr(fts_tokenizer, "_kiwi_unavailable", False)
+
+
+def _fts_hits(storage, term: str) -> int:
+    """Rows of the committed FTS index that hold ``term``, read on a connection of its own."""
+    conn = sqlite3.connect(str(storage._config.sqlite_path))
+    try:
+        return conn.execute(
+            "SELECT count(*) FROM chunks_fts WHERE chunks_fts MATCH ?", (term,)
+        ).fetchone()[0]
+    finally:
+        conn.close()
 
 
 class _Owner:
@@ -239,6 +275,46 @@ async def test_the_onnx_batch_size_is_published_before_the_rebuild_waits(env):
     assert env.calls.publish == [12, 24]
 
 
+async def test_a_rebuild_during_a_save_that_rolls_back_does_not_use_its_tokenizer(env, monkeypatch):
+    """A save's tokenizer is not visible to a rebuild before the save commits.
+
+    ``search`` is declared before ``rerank`` on the request model, and the
+    reranker validation awaits. A rebuild that ran during that await used to
+    read the saved-but-uncommitted tokenizer; when the save then failed and
+    rolled the config back, the backend and the index stayed on it.
+    """
+    validating, release = asyncio.Event(), asyncio.Event()
+
+    async def validate(_reranker) -> None:
+        validating.set()
+        await release.wait()
+
+    def refuse_save(_config, *_args):
+        raise ValueError("refused for the test")
+
+    monkeypatch.setattr(system_mod, "create_reranker", lambda _cfg: object())
+    monkeypatch.setattr(system_mod, "_validate_reranker_ready", validate)
+    monkeypatch.setattr(system_mod, "save_config_overrides", refuse_save)
+
+    save = asyncio.ensure_future(
+        env.client.patch(
+            "/api/config?persist=true",
+            json={"search": {"tokenizer": B}, "rerank": {"enabled": True}},
+        )
+    )
+    try:
+        await asyncio.wait_for(validating.wait(), CEILING_S)
+        rebuilt = await asyncio.wait_for(env.client.post("/api/fts-rebuild"), CEILING_S)
+    finally:
+        release.set()
+    resp = await asyncio.wait_for(save, CEILING_S)
+
+    assert resp.status_code == 400, resp.text
+    assert rebuilt.status_code == 200, rebuilt.text
+    assert env.app.state.config.search.tokenizer == A
+    assert env.storage.fts_tokenizer == A
+
+
 async def test_a_rebuild_that_fails_after_admission_still_finishes_the_fanout(env, monkeypatch):
     def fail(*_args, **_kwargs):
         raise RuntimeError("tokenize failed")
@@ -252,18 +328,24 @@ async def test_a_rebuild_that_fails_after_admission_still_finishes_the_fanout(en
     assert env.calls.invalidate >= 1
 
 
-async def test_a_same_value_save_retries_a_refused_rebuild(env, short_wait):
+async def test_a_same_value_save_retries_a_refused_rebuild(env, short_wait, stub_kiwi):
     refused = await _refused_patch(env)
     assert refused.status_code == 200, refused.text
     assert refused.json()["fts_rebuild"]["rebuilt_rows"] is None
     assert env.app.state.config.search.tokenizer == B
     assert env.storage.fts_tokenizer == A
+    # The index is still the unicode61 one the live tokenizer matches.
+    assert _fts_hits(env.storage, "falcon") >= 1
+    assert _fts_hits(env.storage, "noclaf") == 0
 
     resp = await _patch(env, B, persist=False)
 
     assert resp.status_code == 200, resp.text
     assert resp.json()["fts_rebuild"]["rebuilt_rows"] >= 1
     assert env.storage.fts_tokenizer == B
+    # The retry rebuilt the rows with the (stub) Kiwi tokenizer.
+    assert _fts_hits(env.storage, "noclaf") >= 1
+    assert _fts_hits(env.storage, "falcon") == 0
 
 
 async def test_the_rebuild_button_after_a_refused_save_builds_the_configured_tokenizer(
