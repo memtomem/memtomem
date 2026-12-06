@@ -233,6 +233,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   classified (measured for `mem_search` and project-scope `mem_add`), and so does a looping
   `memory_dirs` entry in an older config that has not yet had its one-time `auto_discover`
   migration.
+
 - **`mm context settings-copy`, `mm context settings-migrate` and the web hook panel's resolve,
   delete and promote write through a symlinked settings file instead of replacing it (#3023).**
   The fix for the sync (#3021) left these writers renaming their tempfile onto the link: a
