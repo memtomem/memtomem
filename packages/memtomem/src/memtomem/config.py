@@ -2054,6 +2054,50 @@ def env_var_owning(section_name: str, field_name: str) -> str | None:
     return binding.name if binding is not None else None
 
 
+def persistence_suffix(key: str, receipt: SaveReceipt | None) -> str:
+    """Say what ``persist=True`` actually left in config.json (issue #2108).
+
+    ``save_config_overrides`` writes a delta, so a value matching the lower
+    layers (an env var, a ``config.d`` fragment, or the default) is pruned
+    rather than stored — "(persisted to config.json)" would be a claim the
+    file does not back. The runtime mutation happened either way; only the
+    durability half of the message changes. The receipt is read instead of
+    the file so a concurrent writer cannot rewrite the answer underneath us.
+    ``mem_config`` and the web ``PATCH /api/config`` report both use it.
+    """
+    if receipt is None:
+        return " (runtime only — not persisted)"
+
+    section_name, _, field_name = key.partition(".")
+    binding = env_binding_owning(section_name, field_name)
+    # Both env shapes outrank the file, so both break the ``persist`` promise;
+    # they differ only in what the operator has to change, which is why the
+    # whole-section shape says where the value is coming from (issue #2390).
+    takes_precedence = (
+        f"{binding.name} carries this field in its JSON payload and takes precedence"
+        if binding is not None and binding.whole_section
+        else f"{binding.name} takes precedence"
+        if binding is not None
+        else ""
+    )
+    if receipt.pinned_after(section_name, field_name) is not MISSING:
+        if binding is None:
+            return " (persisted to config.json)"
+        # "survives server restarts" is the documented promise of persist=True,
+        # and an env var breaks exactly that half: the next start reads the
+        # variable, not the file.
+        return (
+            f" (persisted to config.json, but {takes_precedence} — "
+            f"a restart reads that variable, not this value)"
+        )
+    reason = (
+        takes_precedence
+        if binding is not None
+        else "the value already comes from a lower layer (default, embedding profile, or config.d)"
+    )
+    return f" (runtime only — not written to config.json: {reason})"
+
+
 def validation_error_message(exc: ValidationError) -> str:
     """Flatten a ``ValidationError`` into one human-readable line.
 

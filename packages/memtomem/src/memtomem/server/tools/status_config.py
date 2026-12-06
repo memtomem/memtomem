@@ -28,6 +28,7 @@ from memtomem.embedding.identity import (
     store_has_nothing_to_reset,
 )
 from memtomem.embedding.runtime import publish_onnx_batch_size
+from memtomem.errors import TransactionOwnedError
 from memtomem.generation import ComponentGeneration
 from memtomem.runtime.components import prune_settled_generations
 from memtomem.server import mcp
@@ -1428,25 +1429,12 @@ async def mem_config(
                 publish_onnx_batch_size(app.embedder, app.config.embedding.onnx_batch_size)
             # Rebuild FTS index when tokenizer changes.
             if key == "search.tokenizer":
-                requested = app.config.search.tokenizer
-                app.storage.set_fts_tokenizer(requested)
-                count = await app.storage.rebuild_fts()
-                # ``set_fts_tokenizer`` is not the last word: a kiwipiepy
-                # rebuild in a process where the extra cannot be imported
-                # silently falls back to unicode61 mid-pass. Name the
-                # tokenizer the rows were actually built with, and say so when
-                # it is not the one that was asked for — otherwise a fallback
-                # rebuild reports success in the same words as a real one
-                # (mirrors ``mm config set``; #3385).
-                built = app.storage.fts_tokenizer_effective
-                result += f"\nFTS index rebuilt with {built} ({count} chunks)."
-                if built != requested:
-                    result += (
-                        f"\nwarning: {requested} is unavailable (not installed), so this "
-                        f"rebuild and every query in this process fall back to {built}. "
-                        f"Install it, restart the server, and rebuild for a {requested} "
-                        f"index."
-                    )
+                try:
+                    result += await _rebuild_fts_for_tokenizer(app)
+                finally:
+                    # Results cached while the rebuild waited or ran were
+                    # ranked against the index as it was then.
+                    app.search_pipeline.invalidate_cache()
 
             suffix = _persistence_suffix(key, receipt)
             result += suffix
@@ -1476,6 +1464,47 @@ async def mem_config(
         return obj
 
     return json.dumps(config_dict, indent=2, default=_serialize)
+
+
+async def _rebuild_fts_for_tokenizer(app: AppContext) -> str:
+    """Rebuild the FTS index for ``search.tokenizer`` and describe the outcome.
+
+    The switch happens inside the admitted rebuild, with the value configured
+    at admission (#3193), so a rebuild refused while another task holds the
+    writer leaves the live tokenizer, and the index built for it, as they
+    were. Re-running the same call retries: this tool rebuilds on every set.
+    """
+    requested = app.config.search.tokenizer
+    storage = app.storage
+    try:
+        count = await storage.rebuild_fts(tokenizer=lambda: app.config.search.tokenizer)
+    except TransactionOwnedError:
+        return (
+            f"\nFTS index not rebuilt: another write was still in progress; this "
+            f"process's search still uses {storage.fts_tokenizer_effective}. Re-run this "
+            f"call to retry."
+        )
+    # Name the tokenizer the rows were built with: a kiwipiepy rebuild in a
+    # process where the extra cannot be imported falls back to unicode61
+    # mid-pass and otherwise reports success in the same words (#3385).
+    live = storage.fts_tokenizer
+    built = storage.fts_tokenizer_effective
+    message = f"\nFTS index rebuilt with {built} ({count} chunks)."
+    if live != requested:
+        # A newer setting was installed while this call waited, and the
+        # rebuild used that one.
+        message += (
+            f"\nnote: search.tokenizer was set to {live} while this call waited, which "
+            f"superseded {requested}."
+        )
+    if built != live:
+        message += (
+            f"\nwarning: {live} is unavailable (not installed), so this "
+            f"rebuild and every query in this process fall back to {built}. "
+            f"Install it, restart the server, and rebuild for a {live} "
+            f"index."
+        )
+    return message
 
 
 #: Closes of rerankers ``_set_rerank_enabled`` built but never installed.
@@ -1585,48 +1614,10 @@ async def _set_rerank_enabled(app: AppContext, value: str, persist: bool) -> str
 
 
 def _persistence_suffix(key: str, receipt: "SaveReceipt | None") -> str:
-    """Say what ``persist=True`` actually left in config.json (issue #2108).
+    """:func:`memtomem.config.persistence_suffix`, shared with the web config route."""
+    from memtomem.config import persistence_suffix
 
-    ``save_config_overrides`` writes a delta, so a value matching the lower
-    layers (an env var, a ``config.d`` fragment, or the default) is pruned
-    rather than stored — "(persisted to config.json)" would be a claim the
-    file does not back. The runtime mutation happened either way; only the
-    durability half of the message changes. The receipt is read instead of
-    the file so a concurrent writer cannot rewrite the answer underneath us.
-    """
-    from memtomem.config import MISSING, env_binding_owning
-
-    if receipt is None:
-        return " (runtime only — not persisted)"
-
-    section_name, _, field_name = key.partition(".")
-    binding = env_binding_owning(section_name, field_name)
-    # Both env shapes outrank the file, so both break the ``persist`` promise;
-    # they differ only in what the operator has to change, which is why the
-    # whole-section shape says where the value is coming from (issue #2390).
-    takes_precedence = (
-        f"{binding.name} carries this field in its JSON payload and takes precedence"
-        if binding is not None and binding.whole_section
-        else f"{binding.name} takes precedence"
-        if binding is not None
-        else ""
-    )
-    if receipt.pinned_after(section_name, field_name) is not MISSING:
-        if binding is None:
-            return " (persisted to config.json)"
-        # "survives server restarts" is the documented promise of persist=True,
-        # and an env var breaks exactly that half: the next start reads the
-        # variable, not the file.
-        return (
-            f" (persisted to config.json, but {takes_precedence} — "
-            f"a restart reads that variable, not this value)"
-        )
-    reason = (
-        takes_precedence
-        if binding is not None
-        else "the value already comes from a lower layer (default, embedding profile, or config.d)"
-    )
-    return f" (runtime only — not written to config.json: {reason})"
+    return persistence_suffix(key, receipt)
 
 
 async def _revert_to_stored(app: AppContext) -> str:

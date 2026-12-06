@@ -174,7 +174,8 @@ class ConfigPatchChange(BaseModel):
 
 class ConfigFtsRebuildSummary(BaseModel):
     tokenizer: str
-    rebuilt_rows: int
+    # ``None`` when the rebuild was refused and the index left as it was.
+    rebuilt_rows: int | None
     warning: str | None = None
 
 

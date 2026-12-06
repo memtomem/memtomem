@@ -353,6 +353,8 @@ class TestWebRebuildReport:
     ):
         pytest.importorskip("kiwipiepy", reason="the korean extra is not installed")
         _use_kiwi(monkeypatch, web.storage)
+        # The button rebuilds with the configured tokenizer (#3193).
+        web.app.state.config.search.tokenizer = "kiwipiepy"
 
         resp = await web.client.post("/api/fts-rebuild")
 
@@ -367,6 +369,7 @@ class TestWebRebuildReport:
     ):
         _block_kiwi(monkeypatch)
         web.storage.set_fts_tokenizer("kiwipiepy")
+        web.app.state.config.search.tokenizer = "kiwipiepy"
         assert web.storage.fts_tokenizer_effective == "kiwipiepy", "the fallback tripped early"
 
         resp = await web.client.post("/api/fts-rebuild")
@@ -439,7 +442,7 @@ class _SupersededStorage:
     def set_fts_tokenizer(self, name: str) -> None:
         self._tokenizer = name
 
-    async def rebuild_fts(self) -> int:
+    async def rebuild_fts(self, *, tokenizer=None) -> int:
         self.set_fts_tokenizer(self._live)
         return 1
 

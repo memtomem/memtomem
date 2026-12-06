@@ -22,6 +22,7 @@ from memtomem.config import (
     build_comparand,
     coerce_and_validate,
     memory_dir_kind,
+    persistence_suffix,
     save_config_overrides,
     saved_embedding_identity,
 )
@@ -428,6 +429,40 @@ _RERANK_PATCH_FIELDS = (
 )
 
 
+async def _rebuild_fts_for_patch(app, storage, hr, receipt) -> ConfigFtsRebuildSummary:
+    """Rebuild the FTS index for a saved ``search.tokenizer`` and summarise it.
+
+    The switch happens inside the admitted rebuild, with the value configured
+    at admission (#3193). A rebuild refused while another task holds the
+    writer therefore leaves the live tokenizer, and the index built for it, as
+    they were: the summary says so and carries no row count, and the request
+    still succeeds, because the config change itself was applied. A same-value
+    save or ``POST /api/fts-rebuild`` retries. Any other failure propagates.
+    """
+    try:
+        count = await storage.rebuild_fts(tokenizer=lambda: app.state.config.search.tokenizer)
+    except TransactionOwnedError:
+        live = storage.fts_tokenizer_effective
+        kept = persistence_suffix("search.tokenizer", receipt).strip()
+        warning = (
+            f"search.tokenizer was applied {kept}, but the FTS index was not rebuilt "
+            f"because another write was still in progress; this server's search still uses "
+            f"{live}. Use Rebuild FTS (POST /api/fts-rebuild), or send this change again "
+            f"through the API, to retry."
+        )
+        logger.warning("FTS rebuild after a search.tokenizer save was refused: %s", warning)
+        return ConfigFtsRebuildSummary(tokenizer=live, rebuilt_rows=None, warning=warning)
+    built = storage.fts_tokenizer_effective
+    fallback = hr.fts_rebuild_fallback_warning(storage)
+    if fallback is None:
+        logger.info("FTS index rebuilt with tokenizer=%s (%d chunks)", built, count)
+    else:
+        logger.warning(
+            "FTS index rebuilt with tokenizer=%s (%d chunks): %s", built, count, fallback
+        )
+    return ConfigFtsRebuildSummary(tokenizer=built, rebuilt_rows=count, warning=fallback)
+
+
 @router.patch("/config", response_model=ConfigPatchResponse)
 async def patch_config(
     req: ConfigPatchRequest,
@@ -605,7 +640,12 @@ async def patch_config(
                     for key, coerced in section_updates.items():
                         full_key = f"{section_name}.{key}"
                         old_val = old_values[key]
-                        if full_key == "search.tokenizer" and old_val != coerced:
+                        # A same-value save retries a rebuild that was refused
+                        # while the live tokenizer stayed behind (#3193).
+                        if full_key == "search.tokenizer" and (
+                            old_val != coerced
+                            or coerced != getattr(storage, "fts_tokenizer", coerced)
+                        ):
                             tokenizer_changed = True
                         if full_key == "embedding.onnx_batch_size" and old_val != coerced:
                             onnx_batch_changed = True
@@ -635,10 +675,11 @@ async def patch_config(
                 # config.json (delta-only, so it can prune unrelated stale
                 # entries) on the operator's behalf for a request that changed
                 # nothing. Whole-section refusal (#2110) makes that case common.
+                receipt = None
                 if persist and (applied or rerank_changed):
                     save_fn = getattr(sys_mod, "save_config_overrides", save_config_overrides)
                     try:
-                        save_fn(config)
+                        receipt = save_fn(config)
                     except Exception as e:
                         if snapshot is not None:
                             snapshot.restore()
@@ -670,38 +711,28 @@ async def patch_config(
                 # hot_reload.py: the new generation lands before any await, and
                 # the old instance is closed only once no in-flight search
                 # leases it.
-                if rerank_changed:
-                    await search_pipeline.swap_reranker(pending_reranker, pending_rerank_config)
-
-                if tokenizer_changed:
-                    storage.set_fts_tokenizer(config.search.tokenizer)
-                    count = await storage.rebuild_fts()
-                    built = storage.fts_tokenizer_effective
-                    fallback = hr.fts_rebuild_fallback_warning(storage)
-                    fts_rebuild = ConfigFtsRebuildSummary(
-                        tokenizer=built,
-                        rebuilt_rows=count,
-                        warning=fallback,
-                    )
-                    if fallback is None:
-                        logger.info("FTS index rebuilt with tokenizer=%s (%d chunks)", built, count)
-                    else:
-                        logger.warning(
-                            "FTS index rebuilt with tokenizer=%s (%d chunks): %s",
-                            built,
-                            count,
-                            fallback,
-                        )
-
+                # The ONNX batch size is published before any await, so a
+                # newer value published while this request waits is not
+                # overwritten by this one, and a failed or refused step below
+                # cannot skip it (#3193).
                 if onnx_batch_changed:
                     embedder = getattr(request.app.state, "embedder", None)
                     publish_fn = getattr(
                         sys_mod, "publish_onnx_batch_size", publish_onnx_batch_size
                     )
                     publish_fn(embedder, config.embedding.onnx_batch_size)
-
-                if applied or rerank_changed:
-                    search_pipeline.invalidate_cache()
+                try:
+                    if rerank_changed:
+                        await search_pipeline.swap_reranker(pending_reranker, pending_rerank_config)
+                    if tokenizer_changed:
+                        fts_rebuild = await _rebuild_fts_for_patch(
+                            request.app, storage, hr, receipt
+                        )
+                finally:
+                    # The config is already in place whatever the reranker
+                    # swap or the rebuild does.
+                    if applied or rerank_changed:
+                        search_pipeline.invalidate_cache()
     except TimeoutError:
         raise HTTPException(503, "Config update timed out — another update may be in progress")
 
