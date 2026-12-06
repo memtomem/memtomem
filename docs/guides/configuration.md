@@ -1225,7 +1225,7 @@ Latency-bounded callers can also skip reranking **per call** without touching se
 
 > **Multilingual content:** the default `Xenova/ms-marco-MiniLM-L-6-v2` is English-only. For Korean, Chinese, Japanese, or other non-English content set `MEMTOMEM_RERANK__MODEL=onnx-community/gte-multilingual-reranker-base` — the English default noticeably degrades non-English reranking quality. This is the model the `mm init` wizard's multilingual option writes.
 
-The GTE reranker loads `onnx/model_int8.onnx` from revision `ee64367e35a2db0da46bb6497e13a18f8bd585cb`. It verifies the graph, tokenizer and configuration files against their SHA-256 digests before inference. With `HF_HUB_OFFLINE=1`, a complete copy of that revision in the FastEmbed cache works offline. If the snapshot cannot be loaded or verified, search logs the failure and returns the original fused ranking.
+The GTE reranker loads `onnx/model_int8.onnx` from revision `ee64367e35a2db0da46bb6497e13a18f8bd585cb`. It first checks the FastEmbed cache and verifies the graph, tokenizer and configuration files against their SHA-256 digests. A complete copy works without a Hub connection, even if it was copied without the Hub's file listing. If runtime files are missing, the loader downloads the pinned revision unless `HF_HUB_OFFLINE=1` is set. If the snapshot cannot be loaded or a checksum fails, search logs the failure and returns the original fused ranking.
 
 To advance the pin, review the new full commit SHA and the digests of all runtime files together. If a later revision adds license information, compare the graph and tokenizer bytes with the reviewed export and confirm the license covers that artifact before changing its attribution.
 

@@ -19,11 +19,21 @@ GTE_SHA256 = {
 
 
 def gte_reranker_snapshot(cache_dir: Path) -> Path:
+    try:
+        return _verified_snapshot(cache_dir, local_files_only=True)
+    except FileNotFoundError:
+        # A Hub cache miss (LocalEntryNotFoundError), or a missing runtime file
+        # in a snapshot that the Hub returned without a cached tree listing.
+        if fastembed_offline():
+            raise
+    return _verified_snapshot(cache_dir, local_files_only=False)
+
+
+def _verified_snapshot(cache_dir: Path, *, local_files_only: bool) -> Path:
     from huggingface_hub import snapshot_download
 
-    offline = fastembed_offline()
     files = list(GTE_SHA256)
-    if not offline:
+    if not local_files_only:
         # Preserve the model card and any licensing material on download.
         # Caches populated by FastEmbed can lack the card and still run offline.
         files.extend(("README.md", "LICENSE*", "NOTICE*", "COPYING*"))
@@ -33,7 +43,7 @@ def gte_reranker_snapshot(cache_dir: Path) -> Path:
             revision=GTE_REVISION,
             cache_dir=str(cache_dir),
             allow_patterns=files,
-            local_files_only=offline,
+            local_files_only=local_files_only,
         )
     )
     for name, expected in GTE_SHA256.items():

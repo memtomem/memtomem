@@ -405,16 +405,19 @@ def test_get_model_loads_reviewed_snapshot(
     import memtomem.search.reranker.fastembed as fe_mod
     from memtomem.config import RerankConfig
 
-    monkeypatch.setenv("HF_HUB_OFFLINE", "1" if offline else "0")
+    if offline:
+        monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    else:
+        monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
     requested = []
 
     def download(repo, **kwargs):
         assert constants.HF_HUB_DISABLE_TELEMETRY
         assert repo == GTE and kwargs["revision"] == GTE_REVISION
         assert kwargs["cache_dir"] == str(tmp_path)
-        assert kwargs["local_files_only"] is offline
+        assert kwargs["local_files_only"] is True
         requested.append(set(kwargs["allow_patterns"]))
-        return snapshot_download(repo, **kwargs) if offline else str(gte_cache)
+        return snapshot_download(repo, **kwargs)
 
     def construct(model_name, cache_dir, specific_model_path):
         assert model_name == GTE.upper() and cache_dir == str(tmp_path)
@@ -430,10 +433,62 @@ def test_get_model_loads_reviewed_snapshot(
     finally:
         reranker._close_sync()
 
-    expected = set(GTE_FILES)
-    if not offline:
-        expected.update({"README.md", "LICENSE*", "NOTICE*", "COPYING*"})
-    assert requested == [expected]
+    assert requested == [set(GTE_FILES)]
+
+
+@pytest.mark.parametrize("cache_miss", ["missing snapshot", "missing tokenizer"])
+@pytest.mark.parametrize("offline", [False, True])
+def test_gte_cache_miss_respects_offline_mode(
+    gte_cache: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cache_miss: str, offline: bool
+) -> None:
+    from huggingface_hub import snapshot_download
+
+    from memtomem.embedding.gte_reranker import gte_reranker_snapshot
+
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1" if offline else "0")
+    missing = gte_cache if cache_miss == "missing snapshot" else gte_cache / "tokenizer.json"
+    moved = missing.rename(tmp_path / "withheld")
+    calls = []
+
+    def download(repo, **kwargs):
+        assert (repo, kwargs["revision"], kwargs["cache_dir"]) == (GTE, GTE_REVISION, str(tmp_path))
+        local_only = kwargs["local_files_only"]
+        calls.append(local_only)
+        if local_only:
+            return snapshot_download(repo, **kwargs)
+        assert set(kwargs["allow_patterns"]) == {
+            *GTE_FILES,
+            "README.md",
+            "LICENSE*",
+            "NOTICE*",
+            "COPYING*",
+        }
+        moved.rename(missing)
+        return str(gte_cache)
+
+    monkeypatch.setattr("huggingface_hub.snapshot_download", download)
+    if offline:
+        with pytest.raises(FileNotFoundError):
+            gte_reranker_snapshot(tmp_path)
+        assert calls == [True]
+    else:
+        assert gte_reranker_snapshot(tmp_path) == gte_cache
+        assert calls == [True, False]
+
+
+def test_gte_checksum_mismatch_does_not_trigger_a_download(
+    gte_cache: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from memtomem.embedding.gte_reranker import gte_reranker_snapshot
+
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    (gte_cache / "config.json").write_bytes(b"corrupt")
+    download = Mock(return_value=str(gte_cache))
+    monkeypatch.setattr("huggingface_hub.snapshot_download", download)
+    with pytest.raises(OSError, match="Checksum mismatch.*config.json"):
+        gte_reranker_snapshot(tmp_path)
+    download.assert_called_once()
+    assert download.call_args.kwargs["local_files_only"] is True
 
 
 @pytest.mark.parametrize("failure", ["wrong revision", "missing graph", *GTE_FILES])
