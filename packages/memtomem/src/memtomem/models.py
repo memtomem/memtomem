@@ -693,3 +693,6 @@ class IndexingStats:
     # call did not ask. Appended last for positional construction compatibility.
     appended_chunk_ids: tuple[UUID, ...] = ()
     appended_attribution: Literal["exact", "merged", "unverified"] = "unverified"
+    # A bulk worker changed the index, then failed before returning its result.
+    # The aggregate counters and chunk IDs omit that file, but mutated is still true.
+    unreported_mutations: bool = False
