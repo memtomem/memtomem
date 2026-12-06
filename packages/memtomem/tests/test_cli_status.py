@@ -62,6 +62,7 @@ def _mock_components(
     formatter skips the line, matching older storage doubles.
     ``vector_count`` does the same for ``get_vector_count``.
     """
+    config = config or Mem2MemConfig()
     storage = SimpleNamespace(
         get_stats=AsyncMock(
             return_value={"total_chunks": total_chunks, "total_sources": total_sources}
@@ -69,13 +70,16 @@ def _mock_components(
         get_all_source_files=AsyncMock(return_value=list(source_files or [])),
         stored_embedding_info=stored_embedding_info,
         embedding_mismatch=embedding_mismatch,
+        # The status report compares this with ``search.tokenizer`` (#3936).
+        fts_tokenizer=config.search.tokenizer,
+        fts_tokenizer_effective=config.search.tokenizer,
     )
     if dense_coverage is not None:
         storage.get_dense_coverage = AsyncMock(return_value=dense_coverage)
     if vector_count is not None:
         storage.get_vector_count = AsyncMock(return_value=vector_count)
     return SimpleNamespace(
-        config=config or Mem2MemConfig(),
+        config=config,
         storage=storage,
         embedder=SimpleNamespace(),
     )

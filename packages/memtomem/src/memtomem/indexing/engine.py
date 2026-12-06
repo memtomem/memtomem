@@ -260,8 +260,8 @@ def _decision_path(file_path: Path) -> Path:
     are written. The key a pass captures from it is
     ``fold_path_form(str(path))``, which is ``norm_path(file_path)``, fallback
     included: a resolution that raises ``OSError`` gives ``file_path`` as
-    given. It is the key the pass checks, not a promise about the rows: the
-    store resolves a chunk's source path itself when it writes (#3305).
+    given. It is the key the pass checks and the key its chunks are stored
+    under: ``upsert_chunks`` takes it as given (#3305).
     """
     try:
         return resolve_path(file_path)
@@ -275,10 +275,10 @@ def _require_same_source(file_path: Path, source_key: str) -> None:
     ``source_key`` is taken with the content read. Every ``await`` after it
     (namespace resolution, the writer waits, enrichment, the embedding) leaves
     time for the path to be replaced by a link to another indexed source, and
-    the writes resolve the path again, so they would file this content under
-    that source's key. Called after the last ``await`` before an access that
-    resolves the path: a commit, whose writes then either used this key or roll
-    back with the raise, or a read that has no transaction to roll back.
+    the writes that resolve the path again would use that source's rows. Called
+    after the last ``await`` before an access that resolves the path: a commit,
+    whose writes then either used this key or roll back with the raise, or a
+    read that has no transaction to roll back.
 
     Not seen: a swap and swap back between the read and the check, and a swap
     between the read and the resolution taken right after it.
@@ -3034,10 +3034,8 @@ class IndexEngine:
         # the file is under a read-only root on it (#3306). The reads and writes below
         # either use the key as stored or are checked against it by
         # ``_require_same_source``: resolved again after an ``await``, a path
-        # relinked meanwhile names another source (#3173, #3180). Not covered:
-        # ``upsert_chunks`` resolves each chunk's source path itself when it
-        # writes, so a swap undone inside that call is stored under the link
-        # target's key (#3305).
+        # relinked meanwhile names another source (#3173, #3180). The chunks
+        # are stored under this key as given (#3305).
         # A written file is judged under the path its caller's preflight judged
         # it under, and keyed by it: nothing is resolved here at all (#3320).
         decision_path = (
@@ -3665,7 +3663,9 @@ class IndexEngine:
 
             persisted_upserts: list[Chunk] = []
             if diff_result.to_upsert:
-                persisted_count = await self._storage.upsert_chunks(diff_result.to_upsert)
+                persisted_count = await self._storage.upsert_chunks(
+                    diff_result.to_upsert, source_key=source_key
+                )
                 if persisted_count == len(diff_result.to_upsert):
                     persisted_upserts = diff_result.to_upsert
                 elif persisted_count:
@@ -3702,11 +3702,11 @@ class IndexEngine:
                     file_path, new_chunks, hash_matched, persisted_upserts, carried_sources
                 )
             await self._record_source_commit(file_path)
-            # After the transaction's last ``await``. The diff state, the
-            # upsert and the receipt resolve ``file_path``; if it now names
-            # another source, they wrote into that source's rows, and raising
-            # here rolls them back. Ahead of the content check below, so a
-            # relink reads as one whatever the target's bytes are (#3180).
+            # After the transaction's last ``await``. The diff state and the
+            # receipt resolve ``file_path``; if it now names another source,
+            # they wrote into that source's rows, and raising here rolls them
+            # back. Ahead of the content check below, so a relink reads as one
+            # whatever the target's bytes are (#3180).
             _require_same_source(file_path, source_key)
             if receipt_policy and receipt_storage is not None:
                 from memtomem.indexing.source_receipt import record

@@ -1,3 +1,4 @@
+import hashlib
 import os
 from dataclasses import replace
 from pathlib import Path
@@ -196,6 +197,88 @@ async def test_audit_uses_resolved_symbolic_tokenizer(storage, symbolic_budget_c
     report = audit(db_path, config.indexing, set())
     assert report["tokenizer_sha256"] == migration.source_hash(path)
     assert report["budgets"]["model"] == 512
+
+
+@pytest.fixture
+async def preview_pair(storage, symbolic_budget_config, tmp_path):
+    """A plan config over a store holding two ``.json`` sources, the one to refuse sorting first."""
+    config, _ = symbolic_budget_config
+    config.indexing.memory_dirs = [tmp_path]
+    config.storage.sqlite_path = Path(
+        storage._get_db().execute("PRAGMA database_list").fetchone()[2]
+    )
+    first, second = tmp_path / "a-refused.json", tmp_path / "b-healthy.json"
+    first.write_bytes(b'{"a": 1}\n')
+    second.write_bytes(b'{"b": 2}\n')
+    await storage.upsert_chunks(
+        [
+            Chunk(content="x", metadata=ChunkMetadata(source_file=p, start_line=1, end_line=1))
+            for p in (first, second)
+        ]
+    )
+    return config, first, second
+
+
+def _assert_only_the_first_is_refused(plan, refused_path, healthy_path, error):
+    assert [Path(e["source"]).name for e in plan["reindex"]] == [
+        refused_path.name,
+        healthy_path.name,
+    ]
+    refused, healthy = plan["reindex"]
+    assert refused["error"] == error
+    assert "source_sha256" not in refused
+    assert "error" not in healthy
+    assert healthy["source_sha256"] == hashlib.sha256(healthy_path.read_bytes()).hexdigest()
+
+
+@needs_fifo
+async def test_the_plan_preview_refuses_a_pipe_without_waiting(preview_pair, monkeypatch):
+    from memtomem.indexing import budget_audit
+
+    config, piped, healthy = preview_pair
+    piped.unlink()
+    os.mkfifo(piped)
+    guards: list = []
+    rescues: list[list[int]] = []
+
+    class ArmedEngine(budget_audit.IndexEngine):
+        # ``audit`` builds this right before its preview loop, so none of the
+        # rescue's grace second is spent on the work ahead of the read.
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            guards.append(_release_a_blocked_reader(piped))
+            rescues.append(guards[-1].__enter__())
+
+    monkeypatch.setattr(budget_audit, "IndexEngine", ArmedEngine)
+    try:
+        plan = migration.make_plan(config, set())
+    finally:
+        for guard in guards:
+            guard.__exit__(None, None, None)
+
+    assert len(rescues) == 1
+    assert rescues[0] == []
+    _assert_only_the_first_is_refused(plan, piped, healthy, "SourceNotRegular")
+
+
+async def test_the_plan_preview_refuses_a_source_past_the_index_limit(preview_pair, monkeypatch):
+    config, large, healthy = preview_pair
+    large.write_bytes(b'"' + b"x" * 63 + b'"')
+    monkeypatch.setattr(engine_mod, "_MAX_INDEX_FILE_BYTES", 64)
+    read_whole: list[str] = []
+    read_bytes = Path.read_bytes
+
+    def recorded(path):
+        read_whole.append(path.name)
+        return read_bytes(path)
+
+    with monkeypatch.context() as m:
+        m.setattr(Path, "read_bytes", recorded)
+        plan = migration.make_plan(config, set())
+
+    # The reader's own bound is pinned in ``test_index_source_bounded_read.py``.
+    assert large.name not in read_whole
+    _assert_only_the_first_is_refused(plan, large, healthy, "SourceTooLarge")
 
 
 async def test_migration_rejects_changed_resolved_tokenizer_before_backup(
