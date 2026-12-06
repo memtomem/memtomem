@@ -904,3 +904,45 @@ class TestIndexProgressStreamClosure:
             "engine stream still open after the consumer was interrupted — the "
             "run and its generation lease leak until GC"
         )
+
+
+async def test_drain_keeps_a_source_windows_reports_as_an_unresolvable_link(
+    bm25_only_components, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Windows fails a link loop with ERROR_CANT_RESOLVE_FILENAME (1921), not ``ELOOP`` (#2843).
+
+    3.12's ``Path.resolve()`` raised for both, which kept the entry queued. The
+    error is injected through the CLI module's own ``os`` for one path, so the
+    case runs on every platform and nothing else sees the replacement.
+    """
+    import errno
+    import os as real_os
+
+    from memtomem.cli import indexing as cli_indexing
+    from memtomem.storage.sqlite_helpers import resolve_path
+
+    comp, mem_dir = bm25_only_components
+    source = mem_dir / "queued.md"
+    queue_file = tmp_path / "debounce.json"
+    debounce.enqueue(str(source), now=100.0, queue_file=queue_file)
+    unresolvable = real_os.fspath(resolve_path(source))
+
+    class _OsWithAnUnresolvableLink:
+        def __getattr__(self, name: str):
+            return getattr(real_os, name)
+
+        @staticmethod
+        def stat(path, *args, **kwargs):
+            if real_os.fspath(path) == unresolvable:
+                exc = OSError(errno.EINVAL, "The name of the file cannot be resolved")
+                exc.winerror = 1921
+                raise exc
+            return real_os.stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(cli_indexing, "os", _OsWithAnUnresolvableLink())
+
+    result = await debounce.drain_all(indexer=_make_indexer(comp), queue_file=queue_file)
+
+    assert result.skipped == []
+    assert [path for path, _message in result.retryable_errors] == [str(source)]
+    assert result.remaining == 1

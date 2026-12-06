@@ -370,41 +370,6 @@ async def test_a_queued_source_that_became_a_loop_stays_queued_and_indexes_once_
     assert any("indexed after the repair" in c.content for c in chunks)
 
 
-@pytest.mark.asyncio
-async def test_the_drain_also_keeps_a_source_windows_reports_as_unresolvable(
-    bm25_only_components, tmp_path, monkeypatch
-):
-    """Windows fails a link loop with ERROR_CANT_RESOLVE_FILENAME (1921), not ``ELOOP``.
-
-    3.12's ``Path.resolve()`` raised for both, which kept the entry queued. The
-    Windows error is injected for one path so every platform runs the case.
-    """
-    from memtomem.cli import indexing as cli_indexing
-    from memtomem.cli.indexing import _make_indexer
-    from memtomem.indexing import debounce
-
-    comp, mem_dir = bm25_only_components
-    source = mem_dir / "queued.md"
-    queue_file = tmp_path / "debounce.json"
-    debounce.enqueue(str(source), now=100.0, queue_file=queue_file)
-    real_stat = os.stat
-
-    def _stat(path, *args, **kwargs):
-        if os.fspath(path) == os.fspath(resolve_path(source)):
-            exc = OSError(errno.EINVAL, "The name of the file cannot be resolved by the system")
-            exc.winerror = 1921
-            raise exc
-        return real_stat(path, *args, **kwargs)
-
-    monkeypatch.setattr(cli_indexing.os, "stat", _stat)
-
-    result = await debounce.drain_all(indexer=_make_indexer(comp), queue_file=queue_file)
-
-    assert result.skipped == []
-    assert [path for path, _message in result.retryable_errors] == [str(source)]
-    assert result.remaining == 1
-
-
 async def _web(components, method: str, url: str) -> dict:
     from httpx import ASGITransport, AsyncClient
 
@@ -456,6 +421,9 @@ async def test_web_memory_dir_status_lists_the_loop_beside_the_healthy_root(
 
     body = await _web(comp, "GET", "/api/memory-dirs/status")
 
-    paths = {Path(entry["path"]) for entry in body["dirs"]}
-    assert mem_dir in paths or mem_dir.resolve() in paths, paths
-    assert loop in paths or resolve_path(loop) in paths, paths
+    rows = {Path(entry["path"]): entry for entry in body["dirs"]}
+    healthy = rows[mem_dir.resolve()]
+    looped = rows[resolve_path(loop)]
+    assert (healthy["exists"], healthy["tier"]) == (True, "user")
+    expected_tier = "user" if field == "memory_dirs" else "read_only"
+    assert (looped["exists"], looped["tier"]) == (False, expected_tier)
