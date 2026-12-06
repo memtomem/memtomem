@@ -60,6 +60,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
+from memtomem._file_access import stat_if_present
 from memtomem.context._abandon import abandon_sync_on_exit, sync_is_abandoned
 from memtomem.context._atomic import _file_lock, _lock_path_for, atomic_write_text
 from memtomem.context._host_homes import (
@@ -1372,6 +1373,8 @@ def _is_under_project_root(target: Path, project_root: Path) -> bool:
     try:
         resolved_target = target.resolve(strict=False)
         resolved_root = project_root.resolve(strict=False)
+    except PermissionError:
+        raise
     except (OSError, RuntimeError):
         return False
     return resolved_target.is_relative_to(resolved_root)
@@ -1400,7 +1403,7 @@ def host_write_targets(project_root: Path, *, scope: str) -> list[Path]:
     for gen in SETTINGS_GENERATORS.values():
         if not gen.is_available(project_root):
             continue
-        if not gen.canonical_source(project_root).exists():
+        if stat_if_present(gen.canonical_source(project_root)) is None:
             continue
         target = gen.target_file(project_root, scope)
         if target is None:
@@ -1410,10 +1413,11 @@ def host_write_targets(project_root: Path, *, scope: str) -> list[Path]:
     return pending
 
 
-def _safe_load_json(path: Path) -> dict | object:
+def _safe_load_json(path: Path, *, require_access: bool = False) -> dict | object:
     """Load JSON from *path*, returning :data:`_MALFORMED` on parse error,
     unreadable file, or a valid-JSON root that is not an object.
 
+    With ``require_access``, permission errors propagate to the calling surface.
     The non-dict root case matters: a settings file containing ``[]`` /
     ``"text"`` / ``42`` used to flow into the merge layer and raise
     ``AttributeError`` deep inside it, aborting EVERY runtime instead of
@@ -1424,6 +1428,10 @@ def _safe_load_json(path: Path) -> dict | object:
     """
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
+    except PermissionError:
+        if require_access:
+            raise
+        return _MALFORMED
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return _MALFORMED
     return raw if isinstance(raw, dict) else _MALFORMED
@@ -1432,7 +1440,8 @@ def _safe_load_json(path: Path) -> dict | object:
 def _load_canonical_settings(path: Path) -> tuple[str, dict] | object:
     """Read the canonical once, returning its text and the object parsed from it.
 
-    Same failure contract as :func:`_safe_load_json` (:data:`_MALFORMED`), but
+    As in :func:`_safe_load_json` with ``require_access=True``, permission errors
+    propagate and malformed input yields :data:`_MALFORMED`. Here
     the text is kept so Gate A scans the exact buffer that was parsed. A scan
     of a re-serialized value would miss what parsing drops, such as a secret in
     a duplicate key that a later key of the same name shadows.
@@ -1440,6 +1449,8 @@ def _load_canonical_settings(path: Path) -> tuple[str, dict] | object:
     try:
         text = path.read_text(encoding="utf-8")
         raw = json.loads(text)
+    except PermissionError:
+        raise
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return _MALFORMED
     return (text, raw) if isinstance(raw, dict) else _MALFORMED
@@ -1497,7 +1508,15 @@ def _settings_privacy_refusal_row(hits: int) -> SettingsSyncResult:
     )
 
 
-def _read_with_mtime(path: Path) -> tuple[dict | None | object, int]:
+def settings_file_mtime_ns(path: Path) -> int | None:
+    """Nanosecond mtime of a regular file, or None if missing or not a file."""
+    info = stat_if_present(path)
+    return info.st_mtime_ns if info is not None and stat.S_ISREG(info.st_mode) else None
+
+
+def _read_with_mtime(
+    path: Path, *, require_access: bool = False
+) -> tuple[dict | None | object, int]:
     """Read JSON + capture mtime in nanoseconds for concurrent-write guard.
 
     Returns ``(None, 0)`` when *path* does not exist and
@@ -1505,23 +1524,25 @@ def _read_with_mtime(path: Path) -> tuple[dict | None | object, int]:
     precision matches :mod:`memtomem.web.hot_reload` and detects
     sub-second writes that ``st_mtime`` (float seconds) misses.
     """
-    if not path.is_file():
+    mtime_ns = settings_file_mtime_ns(path)
+    if mtime_ns is None:
         return None, 0
-    mtime_ns = path.stat().st_mtime_ns
-    data = _safe_load_json(path)
+    data = _safe_load_json(path, require_access=require_access)
     return data, mtime_ns
 
 
 def _read_settings_target(name: str, path: Path) -> tuple[dict | None | object, int]:
     """Read a runtime settings target using that runtime's on-disk format."""
     if name != "kimi_settings":
-        return _read_with_mtime(path)
-    if not path.is_file():
+        return _read_with_mtime(path, require_access=True)
+    mtime_ns = settings_file_mtime_ns(path)
+    if mtime_ns is None:
         return None, 0
-    mtime_ns = path.stat().st_mtime_ns
     try:
         text = path.read_text(encoding="utf-8")
         tomllib.loads(text)
+    except PermissionError:
+        raise
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
         # Unreadable / undecodable / unparseable: degrade to the same
         # per-target error status as malformed JSON targets (#1229).
@@ -1585,6 +1606,8 @@ def _settings_write_destination(path: Path) -> Path:
     try:
         reached = os.stat(path)
         destination = Path(os.path.realpath(path, strict=True))
+    except PermissionError:
+        raise
     except FileNotFoundError:
         raise _SettingsLinkError("it points at a file that does not exist") from None
     except OSError as exc:
@@ -1703,7 +1726,7 @@ def generate_all_settings(
             continue
 
         canonical_path = gen.canonical_source(project_root)
-        if not canonical_path.exists():
+        if stat_if_present(canonical_path) is None:
             results[name] = SettingsSyncResult(
                 status="skipped",
                 reason="no canonical source (.memtomem/settings.json)",
@@ -1813,7 +1836,7 @@ def generate_all_settings(
                 # this lock would prune the freshly stamped, owned tier rule
                 # as "no longer emitted". Same-literal statuses keep every
                 # stable state's result shape unchanged.
-                if not canonical_path.exists():
+                if stat_if_present(canonical_path) is None:
                     results[name] = SettingsSyncResult(
                         status="skipped",
                         reason="no canonical source (.memtomem/settings.json)",
@@ -1894,7 +1917,8 @@ def generate_all_settings(
                     continue
 
                 # Step 3: mtime check (concurrent-write guard)
-                if write_path.is_file() and write_path.stat().st_mtime_ns != existing_mtime_ns:
+                current_mtime_ns = settings_file_mtime_ns(write_path)
+                if current_mtime_ns is not None and current_mtime_ns != existing_mtime_ns:
                     results[name] = SettingsSyncResult(
                         status="aborted",
                         reason=f"{target_path} was modified by another "
@@ -1960,14 +1984,14 @@ def diff_settings(
             continue
 
         canonical_path = gen.canonical_source(project_root)
-        if not canonical_path.exists():
+        if stat_if_present(canonical_path) is None:
             results[name] = SettingsSyncResult(
                 status="skipped",
                 reason="no canonical source",
             )
             continue
 
-        raw = _safe_load_json(canonical_path)
+        raw = _safe_load_json(canonical_path, require_access=True)
         if raw is _MALFORMED:
             results[name] = SettingsSyncResult(
                 status="error",

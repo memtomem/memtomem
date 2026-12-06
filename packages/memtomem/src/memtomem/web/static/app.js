@@ -3350,10 +3350,16 @@ function _markDataStale() {
 qs('search-btn').addEventListener('click', doSearch);
 qs('search-input').addEventListener('keydown', e => { if (e.key === 'Enter') doSearch(); });
 qs('search-input').addEventListener('focus', () => renderHistoryDropdown());
-qs('search-input').addEventListener('input', () => renderHistoryDropdown());
-qs('search-input').addEventListener('input', debounce(() => {
-  if (qs('search-input').value.trim().length >= 2) doSearch();
-}, 400));
+let _searchIntentGen = 0;
+// Query and tag debounce timers only yield to a newer saved search.
+let _latestSavedSearchIntent = 0;
+const _debouncedQuerySearch = debounce((intent) => {
+  if (intent > _latestSavedSearchIntent && qs('search-input').value.trim().length >= 2) doSearch();
+}, 400);
+qs('search-input').addEventListener('input', () => {
+  renderHistoryDropdown();
+  _debouncedQuerySearch(++_searchIntentGen);
+});
 document.addEventListener('click', e => {
   const dropdown = qs('search-history-dropdown');
   if (dropdown && !dropdown.contains(e.target) && e.target !== qs('search-input')) {
@@ -3532,6 +3538,7 @@ function _updateFilterCountBadge() {
 let _searchAbortCtrl = null;
 
 async function doSearch() {
+  ++_searchIntentGen;
   const q = qs('search-input').value.trim();
   // #750: tag/source-only search is a valid path — clicking a tag pill
   // or selecting a source on a fresh session should show matching
@@ -4141,8 +4148,6 @@ function showDetail(r) {
 // After a save: the re-index can retire the chunk's id, and what the caches
 // hold for it is its pre-edit text.
 function _forgetSavedChunk(chunkId) {
-  // Prev/next within a source reads this list; it holds pre-save ids and text.
-  _sourceChunksCache = { file: null, chunks: [] };
   // A dropped row must leave the bulk selection too: Select-all only visits
   // visible checkboxes, so a hidden id would stay selected and a bulk delete
   // would remove a chunk nobody can see. Ids are stored as given and as
@@ -4246,12 +4251,23 @@ const _NOTE_HTML_ATTRS = [
 
 // The only sanitizer for a note's rendered Markdown (GHSA-2522-j4wr-cx3x).
 function sanitizeNoteHtml(html) {
-  return DOMPurify.sanitize(html, {
+  const note = DOMPurify.sanitize(html, {
     ALLOWED_TAGS: _NOTE_HTML_TAGS,
     ALLOWED_ATTR: _NOTE_HTML_ATTRS,
     ALLOW_DATA_ATTR: false,
     ALLOW_ARIA_ATTR: false,
+    RETURN_DOM: true,
   });
+
+  // Note headings have no anchor IDs. Keep the link text, but don't let a
+  // same-document fragment change the hash that drives the app's tab router.
+  const currentDocument = location.href.split('#', 1)[0];
+  const destination = document.createElement('a');
+  for (const link of note.querySelectorAll('a[href*="#"]')) {
+    destination.href = link.getAttribute('href');
+    if (destination.href.split('#', 1)[0] === currentDocument) link.removeAttribute('href');
+  }
+  return note.innerHTML;
 }
 
 // Sanitized HTML of ``content`` as Markdown, with ``span`` (from
@@ -4413,6 +4429,7 @@ qs('d-save-btn').addEventListener('click', async () => {
     // The same chunk reopened while the save ran keeps its session; its
     // History button now has the entry this save pushed.
     else if (String(STATE.selectedChunkId) === String(chunkId)) _updateHistoryBtn(chunkId);
+    _refreshSourceNavAfterWrite(sourcePath, resp.source_file);
   } catch (err) {
     if (err.status === 409 && err.message === 'edit_base_mismatch') {
       // The source changed since it was loaded. Keep the draft, but stop
@@ -4459,11 +4476,8 @@ qs('d-delete-btn').addEventListener('click', async () => {
     else showToast(t('toast.chunk_deleted'), 'success');
     // Another chunk may have been opened, and put into edit, while the
     // DELETE was pending; only the panel still showing this one closes.
-    // Prev/next reads a listing that can still hold the deleted chunk, so it
-    // is dropped (as a save does) and a kept panel's position recomputed.
-    _sourceChunksCache = { file: null, chunks: [] };
     if (String(STATE.selectedChunkId) === String(chunkId)) clearDetail();
-    else _updateSourceNav();
+    _refreshSourceNavAfterWrite(sourcePath);
     _markDataStale();
     _refreshBrowserAfterDetailWrite(sourcePath, chunkId);
     doSearch();
@@ -6863,6 +6877,7 @@ async function browseSource(path, limit = 100, enterMobileDetail = false) {
           if (!ok) return;
           try {
             await api('DELETE', `/api/chunks/${c.id}`);
+            _invalidateSourceChunks(path);
             card.remove();
             // The card can take the last open editor with it.
             _flushBrowserRefresh();
@@ -6872,7 +6887,12 @@ async function browseSource(path, limit = 100, enterMobileDetail = false) {
             const remaining = content.querySelectorAll('.chunk-card').length;
             if (countEl) countEl.textContent = t('settings.ns.group_chunks', { count: remaining });
             STATE.lastResults = STATE.lastResults.filter(r => String(r.chunk.id) !== String(c.id));
-            renderResults(STATE.lastResults);
+            renderResults(STATE.lastResults, undefined, { keepDetail: true });
+            if (STATE.selectedChunkId && String(STATE.selectedChunkId) === String(c.id)) {
+              clearDetail();
+            } else if (STATE.selectedChunkId && qs('d-file')?.textContent === path) {
+              _updateSourceNav();
+            }
             _markDataStale();
             loadStats();
           } catch (err) {
@@ -7174,6 +7194,7 @@ function _startChunkEdit(card, chunk, sourcePath) {
       // it unless a source edit (and its draft) is open there.
       _forgetSavedChunk(chunk.id);
       if (String(STATE.selectedChunkId) === String(chunk.id) && !STATE.sourceEdit) clearDetail();
+      _refreshSourceNavAfterWrite(sourcePath, resp.source_file);
       // This session's editor, not "the editor on this chunk": Cancel and Edit
       // during the save can have opened another one on the same card.
       editArea.remove();
@@ -8886,13 +8907,13 @@ qs('scope-filter')?.addEventListener('change', () => {
   renderResults(STATE.lastResults);
   if (_hasSearchAxis()) doSearch();
 });
-const _debouncedTagFilterSearch = debounce(() => {
-  if (_hasSearchAxis()) doSearch();
+const _debouncedTagFilterSearch = debounce((intent) => {
+  if (intent > _latestSavedSearchIntent && _hasSearchAxis()) doSearch();
 }, 300);
 qs('tag-filter').addEventListener('input', () => {
   _updateFilterCountBadge();
   renderResults(STATE.lastResults);
-  _debouncedTagFilterSearch();
+  _debouncedTagFilterSearch(++_searchIntentGen);
 });
 
 // URL query sync (C2)
@@ -9702,15 +9723,35 @@ qs('d-editor').addEventListener('input', _updateWordCount);
 
 // Cache of all chunks for the current source file (for full navigation)
 let _sourceChunksCache = { file: null, chunks: [] };
+const _sourceCacheGen = new Map();
+let _sourceNavSeq = 0;
+
+function _invalidateSourceChunks(sourceFile) {
+  _sourceCacheGen.set(sourceFile, (_sourceCacheGen.get(sourceFile) || 0) + 1);
+  if (_sourceChunksCache.file === sourceFile) {
+    _sourceChunksCache = { file: null, chunks: [] };
+  }
+}
+
+function _refreshSourceNavAfterWrite(...sourceFiles) {
+  const affected = new Set(sourceFiles.filter(Boolean));
+  for (const file of affected) _invalidateSourceChunks(file);
+  // A save can re-index a file other than the one shown before the write.
+  // Keep the current selection and draft, and refresh only its position.
+  if (STATE.selectedChunkId && affected.has(qs('d-file')?.textContent)) _updateSourceNav();
+}
 
 async function _loadSourceChunks(sourceFile) {
   if (_sourceChunksCache.file === sourceFile && _sourceChunksCache.chunks.length) {
     return _sourceChunksCache.chunks;
   }
+  const gen = _sourceCacheGen.get(sourceFile) || 0;
   try {
     const data = await api('GET', `/api/chunks?source=${encodeURIComponent(sourceFile)}&limit=500`);
-    _sourceChunksCache = { file: sourceFile, chunks: data.chunks || [] };
-    return _sourceChunksCache.chunks;
+    const chunks = data.chunks || [];
+    if ((_sourceCacheGen.get(sourceFile) || 0) !== gen) return [];
+    _sourceChunksCache = { file: sourceFile, chunks };
+    return chunks;
   } catch {
     return [];
   }
@@ -9725,13 +9766,15 @@ async function _updateSourceNav() {
   const nextBtn = qs('d-next-btn');
   const posEl   = qs('d-source-pos');
   if (!prevBtn) return;
+  const seq = ++_sourceNavSeq;
   const sf = qs('d-file')?.textContent;
-  if (!sf || !STATE.selectedChunkId) {
+  const chunkId = STATE.selectedChunkId;
+  if (!sf || !chunkId) {
     prevBtn.disabled = true; nextBtn.disabled = true; posEl.textContent = ''; return;
   }
   const chunks = await _loadSourceChunks(sf);
-  // Another file opened while the listing loaded: this answer is not its.
-  if (qs('d-file')?.textContent !== sf) return;
+  // Superseded by a newer nav update, file switch, or detail change/close.
+  if (seq !== _sourceNavSeq || qs('d-file')?.textContent !== sf || STATE.selectedChunkId !== chunkId) return;
   const idx = _getSourceIdx(chunks);
   prevBtn.disabled = idx <= 0;
   nextBtn.disabled = idx < 0 || idx >= chunks.length - 1;
@@ -9741,7 +9784,9 @@ async function _updateSourceNav() {
 qs('d-prev-btn').addEventListener('click', async () => {
   const sf = qs('d-file')?.textContent;
   if (!sf) return;
+  const gen = _sourceCacheGen.get(sf);
   const chunks = await _loadSourceChunks(sf);
+  if (_sourceCacheGen.get(sf) !== gen) return;
   const idx = _getSourceIdx(chunks);
   if (idx <= 0) return;
   const c = chunks[idx - 1];
@@ -9752,7 +9797,9 @@ qs('d-prev-btn').addEventListener('click', async () => {
 qs('d-next-btn').addEventListener('click', async () => {
   const sf = qs('d-file')?.textContent;
   if (!sf) return;
+  const gen = _sourceCacheGen.get(sf);
   const chunks = await _loadSourceChunks(sf);
+  if (_sourceCacheGen.get(sf) !== gen) return;
   const idx = _getSourceIdx(chunks);
   if (idx < 0 || idx >= chunks.length - 1) return;
   const c = chunks[idx + 1];
@@ -9800,11 +9847,31 @@ function _savedNamespaceMissingText(ns) {
     : `Namespace "${ns}" is not in the namespace list — searching all namespaces`;
 }
 
-// Restore a saved search into the Search tab and run it. The namespace is
-// restored only when the entry recorded one; a name the dropdown does not list
-// (renamed, deleted, or the list not loaded) searches all namespaces and says
-// so rather than running in whichever namespace the tab happens to hold.
-function _applySavedSearch(q) {
+// A missing namespace can fall back to All Namespaces once the list is known.
+// If the list cannot be loaded, leave the saved search scoped and let the
+// next restore retry. Any newer search intent takes precedence while waiting.
+async function _applySavedSearch(q) {
+  const intent = ++_searchIntentGen;
+  _latestSavedSearchIntent = intent;
+  if (typeof q.namespace === 'string' && q.namespace
+      && typeof _namespaceDropdownReadiness === 'function') {
+    let readiness = _namespaceDropdownReadiness();
+    if (readiness === false) readiness = loadNamespaceDropdowns();
+    while (typeof readiness !== 'boolean') {
+      await readiness;
+      // Other waiters can start a reload as this promise settles.
+      await Promise.resolve();
+      if (intent !== _searchIntentGen) return;
+      readiness = _namespaceDropdownReadiness();
+    }
+    if (!readiness) {
+      const key = 'toast.saved_search_ns_unavailable';
+      const text = typeof t === 'function' ? t(key) : undefined;
+      showToast(text && text !== key
+        ? text : 'Could not load namespaces. Open the saved search again to retry.', 'error');
+      return;
+    }
+  }
   qs('search-input').value = q.query;
   if (qs('chunk-type-filter')) qs('chunk-type-filter').value = q.typeFilter || '';
   const tagFilter = typeof q.tagFilter === 'string' ? q.tagFilter

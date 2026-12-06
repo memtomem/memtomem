@@ -903,10 +903,17 @@ _UNRESOLVABLE_FILE_ERROR = "Error: file= could not be resolved; nothing was writ
 _UNRESOLVABLE_ROOTS_ERROR = (
     "Error: a configured memory directory could not be resolved; nothing was written."
 )
-_OTHER_TIER_SPELLING_ERROR = (
-    "Error: file= is spelled as one memory tier but lies in another (another case or "
-    "Unicode form of a registered tier, or a shared tier registered inside a local one); "
-    "nothing was written. Spell the target as its tier is registered."
+_TIER_MISMATCH_ERROR = (
+    "Error: file= lies in a memory tier other than the one its path would be indexed as, so "
+    "the gates and later edits would disagree about it; nothing was written. A path spelled "
+    "in another case or Unicode form than its tier's registration, or a tier registered "
+    "inside another tier, can cause this."
+)
+_UNREGISTERED_TIER_ERROR = (
+    "Error: file= is shaped as a project memory tier, but no registered tier directory owns "
+    "it, so its tier is unknown; nothing was written. indexing.project_memory_dirs takes a "
+    "tier's own <project>/.memtomem/memories or memories.local directory, or a subdirectory "
+    "of it that contains file=; a project directory listed there is not a tier."
 )
 _UNKNOWN_TIER_ERROR = (
     "Error: could not tell which memory tier file= is in; nothing was written. Spell the "
@@ -1128,8 +1135,12 @@ def _judge_explicit_file(
 
     try:
         resolve_target_scope(target, app.config.indexing.memory_dirs, pmdirs)
-    except (TierWouldNotRoundTrip, UnregisteredProjectTarget):
-        return _OTHER_TIER_SPELLING_ERROR
+    except TierWouldNotRoundTrip:
+        # The refusal states the disagreement, not its cause: which spelling or
+        # registration would resolve it is not something this check proves.
+        return _TIER_MISMATCH_ERROR
+    except UnregisteredProjectTarget:
+        return _UNREGISTERED_TIER_ERROR
     except TargetTierUnknown:
         return _UNKNOWN_TIER_ERROR
     return target, cast(TargetScope, inferred_scope), inferred_root
@@ -1154,6 +1165,7 @@ async def _mem_add_core(
     confirmation_surface: str = "mem_add",
     file_name: str | None = None,
     new_file_only: bool = False,
+    before_append: Callable[[], Awaitable[None]] | None = None,
     on_appended: Callable[[str], None] | None = None,
     ledger_tool: str = "mem_add",
 ) -> tuple[str, "IndexingStats | None"]:
@@ -1210,6 +1222,10 @@ async def _mem_add_core(
     #3474). The check reads the
     preflight's view of the file under the lock; a file created after it is
     refused by the writer's exclusive create.
+
+    ``before_append`` runs under the final target's lock after the refusal
+    checks, immediately before the writer opens the file. It can raise to
+    stop the append if the caller cannot claim the write.
 
     ``on_appended`` is called once with the text this call appended, under the
     file lock, right after the append and before the re-index.
@@ -1590,6 +1606,8 @@ async def _mem_add_core(
                     # path (#3289): a ``mkdir`` here would follow a parent relinked
                     # since the preflight.
                     try:
+                        if before_append is not None:
+                            await before_append()
                         appended = await asyncio.to_thread(
                             append_entry, target, content, title=title, tags=tags, judged=judged
                         )

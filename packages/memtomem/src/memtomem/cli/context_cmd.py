@@ -14,6 +14,8 @@ from pathlib import Path
 
 import click
 
+from memtomem.cli._errors import translate_path_access_errors
+
 from memtomem import privacy
 from memtomem.context import versioning
 from memtomem.context._canonical_txn import versioning_op_locked
@@ -717,6 +719,7 @@ def _translate_to_click(*error_types: type[Exception]) -> Iterator[None]:
 # ── Settings sub-handlers (Phase D) ─────────────────────────────────
 
 
+@translate_path_access_errors()
 def _resolve_cli_scope(override: str | None) -> str:
     """Return the resolved ``hooks.target_scope`` for a CLI invocation.
 
@@ -730,8 +733,8 @@ def _resolve_cli_scope(override: str | None) -> str:
     if override is not None:
         return override
     cfg = Mem2MemConfig()
-    load_config_d(cfg, quiet=True)
-    load_config_overrides(cfg, migrate=False)
+    load_config_d(cfg, quiet=True, require_access=True)
+    load_config_overrides(cfg, migrate=False, require_access=True)
     return cfg.hooks.target_scope
 
 
@@ -1447,6 +1450,7 @@ def _read_agent_file(path: Path) -> str:
 )
 @_SCOPE_OPTION
 @_LABEL_OPTION
+@translate_path_access_errors()
 def generate_cmd(
     agent: str,
     include: tuple[str, ...],
@@ -1540,6 +1544,7 @@ def generate_cmd(
         "configured hooks.target_scope, matching generate/sync."
     ),
 )
+@translate_path_access_errors()
 def diff_cmd(include: tuple[str, ...], scope_flag: str | None) -> None:
     """Show differences between context.md and agent files."""
     inc = _parse_include(include)

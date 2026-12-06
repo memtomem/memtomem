@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import pytest
-from playwright.sync_api import Page, Request, expect
+from playwright.sync_api import Page, Request, Route, expect
 
 from .conftest import goto_after_i18n_init, install_default_stubs
 
@@ -32,7 +32,7 @@ def _chunk(chunk_id: str, content: str, start: int) -> dict[str, object]:
     }
 
 
-def _install(page: Page) -> list[str]:
+def _install(page: Page, *, search_second: bool = False) -> list[str]:
     """Stub one file of two chunks. PATCH replaces A, and DELETE removes it.
 
     Returns the URLs of the browser's own listings (limit 100); the detail
@@ -87,15 +87,15 @@ def _install(page: Page) -> list[str]:
     for chunk_id in (A, B):
         page.route(f"**/api/chunks/{chunk_id}/source", source_text(chunk_id[-1]))
     page.route(f"**/api/chunks/{A}", write_a)
+
+    def search(route) -> None:
+        chunk = _chunk(B, "B indexed", 4) if search_second else state["first"]
+        results = [{"chunk": chunk, "score": 0.5, "rank": 1, "source": "bm25"}] if chunk else []
+        route.fulfill(json={"results": results})
+
     page.route(
         "**/api/search?**",
-        lambda route: route.fulfill(
-            json={
-                "results": [{"chunk": state["first"], "score": 0.5, "rank": 1, "source": "bm25"}]
-                if state["first"]
-                else []
-            }
-        ),
+        search,
     )
     return listings
 
@@ -124,6 +124,76 @@ def _bulk_delete_a_from_mobile_search(page: Page) -> None:
     page.locator("#bulk-delete-btn").click()
     page.locator("#confirm-ok-btn").click()
     page.wait_for_function("() => STATE.sourcesBrowserStale")
+
+
+@pytest.mark.parametrize("with_draft", [False, True], ids=["view", "draft"])
+def test_sources_delete_updates_search_detail_navigation(
+    page: Page, mm_web_url: str, with_draft: bool
+) -> None:
+    _install(page, search_second=True)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
+    search = page.get_by_role("tab", name="Search", exact=True)
+    search.click()
+    page.locator("#search-input").fill("note")
+    selected = page.locator(f'.result-item.selected[data-id="{B}"]')
+    expect(selected).to_be_visible()
+    position = page.locator("#d-source-pos")
+    prev = page.locator("#d-prev-btn")
+    expect(position).to_have_text("2/2")
+    expect(prev).to_be_enabled()
+    editor = page.locator("#d-editor")
+    if with_draft:
+        page.locator("#d-view-btn").click()
+        expect(editor).to_have_value("b source")
+        editor.fill(B_DRAFT)
+
+    page.get_by_role("tab", name="Sources", exact=True).click()
+    browser = page.locator("#chunks-browser")
+    browser.get_by_role("button", name="Chunks", exact=True).click()
+    card_a = browser.locator(f'.chunk-card[data-chunk-id="{A}"]')
+    card_a.locator(".card-delete-btn").click()
+    page.locator("#confirm-ok-btn").click()
+    expect(card_a).to_have_count(0)
+
+    search.click()
+    expect(selected).to_be_visible()
+    expect(position).to_have_text("1/1", timeout=3000)
+    expect(prev).to_be_disabled()
+    if with_draft:
+        expect(editor).to_have_value(B_DRAFT)
+
+
+def test_a_sources_save_fences_a_pre_write_detail_listing(page: Page, mm_web_url: str) -> None:
+    _install(page, search_second=True)
+    old_listing: list[Route] = []
+    nav_url = "**/api/chunks?source=**&limit=500"
+    page.route(nav_url, lambda route: old_listing.append(route), times=1)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
+    search = page.get_by_role("tab", name="Search", exact=True)
+    search.click()
+    with page.expect_request(nav_url):
+        page.locator("#search-input").fill("note")
+    expect(page.locator(f'.result-item.selected[data-id="{B}"]')).to_be_visible()
+
+    page.get_by_role("tab", name="Sources", exact=True).click()
+    browser = page.locator("#chunks-browser")
+    browser.get_by_role("button", name="Chunks", exact=True).click()
+    card = browser.locator(f'.chunk-card[data-chunk-id="{A}"]')
+    card.locator(".card-edit-btn").click()
+    editor = card.locator(".chunk-card-edit-area textarea")
+    expect(editor).to_have_value("a source")
+    editor.fill(SAVED_TEXT)
+    card.get_by_role("button", name="Save", exact=True).click()
+    expect(browser.locator(f'.chunk-card[data-chunk-id="{A_SAVED}"]')).to_contain_text(SAVED_TEXT)
+    assert len(old_listing) == 1
+    old_listing[0].fulfill(
+        json={"chunks": [_chunk(A, "A indexed", 1), _chunk(B, "B indexed", 4)], "total": 2}
+    )
+
+    search.click()
+    expect(page.locator("#d-source-pos")).to_have_text("2/2")
+    page.locator("#d-prev-btn").click()
+    expect(page.locator("#d-code-view")).to_contain_text(SAVED_TEXT)
 
 
 @pytest.mark.parametrize("mobile", [False, True], ids=["desktop", "mobile"])

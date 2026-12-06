@@ -132,6 +132,11 @@ async def mem_index(
         if stats.mutated:
             app.search_pipeline.invalidate_cache()
 
+        # A per-file error can hide a committed write without raising from
+        # index_path. Mark the captured session before releasing its ticket.
+        if stats.unreported_mutations:
+            await mark_provenance_incomplete(app, provenance_session_id)
+
         # No-ops on its own when nothing new was written, which covers the
         # zero-file and unchanged-re-index paths below.
         await record_write_provenance(

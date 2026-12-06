@@ -23,6 +23,9 @@ if TYPE_CHECKING:
 #: order ``differing_fields`` reports them.
 DIFFERING_FIELDS = ("heading", "namespace", "scope", "project_root", "tags", "validity")
 
+#: Default storage dense score, 1/(1+L2), at or above which the near phase reports a pair.
+DEFAULT_NEAR_THRESHOLD = 0.92
+
 
 def differing_fields(a: ChunkMetadata, b: ChunkMetadata) -> tuple[str, ...]:
     """Names from ``DIFFERING_FIELDS`` whose stored values differ between *a* and *b*.
@@ -140,7 +143,7 @@ class DedupScanner:
 
     async def scan(
         self,
-        threshold: float = 0.92,
+        threshold: float = DEFAULT_NEAR_THRESHOLD,
         limit: int = 100,
         max_scan: int = 500,
         after: UUID | None = None,
@@ -154,7 +157,7 @@ class DedupScanner:
 
     async def scan_with_coverage(
         self,
-        threshold: float = 0.92,
+        threshold: float = DEFAULT_NEAR_THRESHOLD,
         limit: int = 100,
         max_scan: int = 500,
         after: UUID | None = None,

@@ -640,6 +640,16 @@ class TestServerPidPath:
         )
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX surrogate-escaped path bytes")
+def test_store_pid_digest_undecodable_posix_path_falls_back(tmp_path: Path) -> None:
+    name = os.fsdecode(b"store_\xff.db")
+    if "\udcff" not in name:
+        pytest.skip("filesystem encoding decoded 0xff without surrogateescape")
+    db_path = tmp_path / name
+    assert store_pid_digest(db_path) is None
+    assert server_pid_path(db_path) == runtime_dir() / "server.pid"
+
+
 class TestStorePidDigestUnstatable:
     """A store path that cannot be ``stat``-ed gets no digest on every version (#3421).
 
