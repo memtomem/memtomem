@@ -518,11 +518,34 @@ async def test_mcp_mem_add_asks_for_the_tier_directory_when_a_project_dir_is_reg
     assert result.startswith("Error:"), result
     assert result == (
         "Error: file= is shaped as a project memory tier, but no registered tier directory "
-        "owns it, so its tier is unknown; nothing was written. A tier is registered in "
-        "indexing.project_memory_dirs at its own <project>/.memtomem/memories or "
-        "memories.local directory; a project directory listed there is not a tier."
+        "owns it, so its tier is unknown; nothing was written. indexing.project_memory_dirs "
+        "takes a tier's own <project>/.memtomem/memories or memories.local directory, or a "
+        "subdirectory of it that contains file=; a project directory listed there is not a tier."
     ), result
     assert not target.exists()
+
+
+@pytest.mark.asyncio
+async def test_mcp_mem_add_writes_into_a_registered_subdirectory_of_a_tier(
+    bm25_only_components,
+):
+    """What the unregistered refusal offers: a registered subdirectory of a tier owns
+    the files under it, without registering the whole tier."""
+    from memtomem.server.tools import memory_crud
+
+    comp, mem = bm25_only_components
+    team = _register(comp, mem / "proj" / ".memtomem" / "memories" / "team")
+
+    result = await memory_crud.mem_add(
+        "NEW ENTRY",
+        file=str(team / "notes.md"),
+        confirm_project_shared=True,
+        idempotency_key="sub",
+        ctx=_mcp_ctx(comp),
+    )
+
+    assert not result.startswith("Error"), result
+    assert "NEW ENTRY" in (team / "notes.md").read_text(encoding="utf-8")
 
 
 @pytest.mark.asyncio
