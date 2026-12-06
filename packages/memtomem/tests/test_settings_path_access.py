@@ -2,6 +2,7 @@
 
 import os
 import stat
+import sys
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -9,9 +10,11 @@ import pytest
 from click.testing import CliRunner
 
 from memtomem.cli import cli
+from memtomem.config import Mem2MemConfig, load_config_d, load_config_overrides
 from memtomem.context import error_redact
 from memtomem.context.settings import diff_settings, generate_all_settings, host_write_targets
-from memtomem.server.tools.context import mem_context_diff
+from memtomem.errors import ConfigPathAccessError
+from memtomem.server.tools.context import mem_context_detect, mem_context_diff
 
 from .helpers import set_home
 
@@ -136,3 +139,60 @@ def test_generate_reports_denied_access_through_a_target_symlink(project):
     assert result.exit_code == 1
     assert f"Path is not accessible: {target}" in result.output
     assert target.is_symlink() and target.read_text() == '{"keep":true}'
+
+
+@pytest.mark.parametrize("loader", [load_config_d, load_config_overrides])
+def test_optional_config_behind_unsearchable_parent(project, loader):
+    config_dir = Path.home() / ".memtomem"
+    config_dir.mkdir()
+    config = Mem2MemConfig()
+    default_scope = config.hooks.target_scope
+    with _deny(config_dir):
+        if sys.version_info < (3, 14):
+            with pytest.raises(PermissionError):
+                loader(config)
+        else:
+            loader(config)
+            assert config.hooks.target_scope == default_scope
+
+        with pytest.raises(ConfigPathAccessError) as error:
+            loader(config, require_access=True)
+    denied = "config.d" if loader is load_config_d else "config.json"
+    assert str(config_dir / denied) in str(error.value)
+
+
+def test_optional_config_directory_listing_preserves_permission_error(project):
+    directory = Path.home() / ".memtomem/config.d"
+    directory.mkdir(parents=True)
+    with _deny(directory), pytest.raises(PermissionError):
+        load_config_d(Mem2MemConfig())
+
+
+def test_optional_config_checks_each_fragment_with_the_native_file_probe(project):
+    directory = Path.home() / ".memtomem/config.d"
+    directory.mkdir(parents=True)
+    (directory / "10-scope.json").write_text('{"hooks":{"target_scope":"project_local"}}')
+    private = Path.home() / "private"
+    private.mkdir()
+    fragment = directory / "20-denied.json"
+    fragment.symlink_to(private / "settings.json")
+    config = Mem2MemConfig()
+    with _deny(private):
+        if sys.version_info < (3, 14):
+            with pytest.raises(PermissionError):
+                load_config_d(config)
+        else:
+            load_config_d(config)
+            assert config.hooks.target_scope == "project_local"
+        with pytest.raises(ConfigPathAccessError) as error:
+            load_config_d(config, require_access=True)
+    assert str(fragment) in str(error.value)
+
+
+async def test_mcp_detect_keeps_the_optional_config_read(project):
+    config_path = Path.home() / ".memtomem/config.json"
+    config_path.parent.mkdir()
+    config_path.write_text('{"hooks":{"target_scope":"project_local"}}')
+    with _deny(config_path):
+        result = await mem_context_detect(include="settings")
+    assert "claude_settings" in result, result

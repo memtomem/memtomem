@@ -2211,21 +2211,39 @@ class _ConfigFileSnapshot:
         )
 
 
-def _read_config_file(path: Path, *, optional: bool = False) -> _ConfigFileSnapshot:
+def _read_config_file(
+    path: Path, *, optional: bool = False, require_access: bool = False
+) -> _ConfigFileSnapshot:
     import json
 
-    try:
-        if optional and stat_if_present(path) is None:
+    if optional:
+        if require_access:
+            try:
+                present = stat_if_present(path) is not None
+            except PermissionError as exc:
+                return _ConfigFileSnapshot(path, error=exc)
+        else:
+            present = path.exists()
+        if not present:
             return _ConfigFileSnapshot(path, exists=False)
-    except PermissionError as exc:
-        raise ConfigPathAccessError(inaccessible_path_message(exc.filename)) from exc
     try:
         return _ConfigFileSnapshot(path, data=json.loads(path.read_text(encoding="utf-8")))
     except (OSError, json.JSONDecodeError) as exc:
         return _ConfigFileSnapshot(path, error=exc)
 
 
-def _read_config_fragments(directory: Path) -> Iterator[_ConfigFileSnapshot]:
+def _read_config_fragments(
+    directory: Path, *, require_access: bool = False
+) -> Iterator[_ConfigFileSnapshot]:
+    if not require_access:
+        # Optional loads keep pathlib's native probe and directory-listing behavior.
+        if directory.is_dir():
+            for path in sorted(
+                p for p in directory.iterdir() if p.is_file() and p.suffix == ".json"
+            ):
+                yield _read_config_file(path)
+        return
+
     try:
         info = stat_if_present(directory)
         if info is None or not stat.S_ISDIR(info.st_mode):
@@ -2536,7 +2554,9 @@ def load_config_overrides(
     """
     _reset_load_diagnostics(config, "config.json")
     snapshot = (
-        _snapshot if _snapshot is not None else _read_config_file(_override_path(), optional=True)
+        _snapshot
+        if _snapshot is not None
+        else _read_config_file(_override_path(), optional=True, require_access=require_access)
     )
     if require_access:
         snapshot.require_access()
@@ -2829,7 +2849,11 @@ def load_config_d(
     current-profile validation and read only config.d.
     """
     _reset_load_diagnostics(config, "config.d")
-    snapshots = _snapshots if _snapshots is not None else _read_config_fragments(_config_d_path())
+    snapshots = (
+        _snapshots
+        if _snapshots is not None
+        else _read_config_fragments(_config_d_path(), require_access=require_access)
+    )
     _apply_config_fragments(
         config,
         snapshots,

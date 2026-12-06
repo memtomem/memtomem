@@ -6,7 +6,6 @@ import copy
 import json
 import logging
 import os
-import stat
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -198,8 +197,8 @@ def test_fragment_log_virtual_path_on_all_platforms(config_home, monkeypatch, ca
     class VirtualFragment:
         suffix = ".json"
 
-        def stat(self):
-            return SimpleNamespace(st_mode=stat.S_IFREG)
+        def is_file(self):
+            return True
 
         def read_text(self, **kwargs):
             return "[]"
@@ -207,7 +206,7 @@ def test_fragment_log_virtual_path_on_all_platforms(config_home, monkeypatch, ca
         def __str__(self):
             return str(path)
 
-    directory = SimpleNamespace(stat=config_home.stat, iterdir=lambda: [VirtualFragment()])
+    directory = SimpleNamespace(is_dir=lambda: True, iterdir=lambda: [VirtualFragment()])
     monkeypatch.setattr(cfg_mod, "_config_d_path", lambda: directory)
     with caplog.at_level(logging.WARNING, logger="memtomem.config"):
         cfg_mod.load_config_d(Mem2MemConfig())

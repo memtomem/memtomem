@@ -109,7 +109,7 @@ def _redact_reason(reason: str | None, *roots: Path) -> str:
     return scrub_text(_redact_reason_unescaped(reason, *roots))
 
 
-def _resolve_mcp_scope(override: str | None = None) -> str:
+def _resolve_mcp_scope(override: str | None = None, *, require_access: bool = False) -> str:
     """Return the resolved ``hooks.target_scope`` for an MCP tool call.
 
     A per-call override wins. Otherwise this builds a fresh config and
@@ -128,8 +128,8 @@ def _resolve_mcp_scope(override: str | None = None) -> str:
         return override
     cfg = Mem2MemConfig()
     try:
-        load_config_d(cfg, quiet=True, require_access=True)
-        load_config_overrides(cfg, migrate=False, require_access=True)
+        load_config_d(cfg, quiet=True, require_access=require_access)
+        load_config_overrides(cfg, migrate=False, require_access=require_access)
     except ConfigPathAccessError as exc:
         raise ValueError(_redact_reason(str(exc))) from exc
     return cfg.hooks.target_scope
@@ -482,7 +482,7 @@ async def _context_diff(root: Path, include: str, scope: str) -> str:
         # on unrelated misconfiguration. Artifact-only callers (no
         # ``settings`` in ``include``) must not pay that cost or see
         # that failure.
-        settings_scope = _resolve_mcp_scope(scope.strip() or None)
+        settings_scope = _resolve_mcp_scope(scope.strip() or None, require_access=True)
         # Cross-tier duplicate-hook warnings, matching the CLI
         # ``_print_settings_diff`` which prints them before the rows.
         dup_warnings = _settings_dup_tier_warnings(root, settings_scope)
