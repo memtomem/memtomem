@@ -502,11 +502,12 @@ def _signal_verified(
 ) -> tuple[list[int], str | None]:
     """The signals of :func:`_terminate_pid`, once *target* has vouched for *pid*."""
     try:
-        os.kill(pid, signal.SIGTERM)
+        target.send_signal(signal.SIGTERM)
     except ProcessLookupError:
         # Already gone between probe and kill.
         return [], None
-    except PermissionError as exc:
+    except OSError as exc:
+        # Denied, or a syscall filter that refuses the pidfd send; never retried by number.
         return [], f"cannot signal pid {pid}: {exc}. Stop the process manually and retry."
 
     # Poll for exit. server's ``_install_sigterm_handler`` (#439)
@@ -528,9 +529,17 @@ def _signal_verified(
     # cannot vouch for.
     if probe_pid(pid) == "alive" and target.still_recorded():
         try:
-            os.kill(pid, signal.SIGKILL)
+            target.send_signal(signal.SIGKILL)
         except ProcessLookupError:
             pass
+        except OSError as exc:
+            # Refused (a syscall filter on the pidfd send, or a denial): returned like
+            # every other failure, so a caller stopping several processes goes on.
+            # The process is still running, so it is not reported as killed.
+            return [], (
+                f"pid {pid} did not exit after SIGTERM, and SIGKILL could not be sent: "
+                f"{exc}. Stop the process manually and retry."
+            )
         # Brief settle so the kernel actually reaps it before we
         # try to unlink the lock file.
         time.sleep(0.5)

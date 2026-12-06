@@ -250,12 +250,30 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   signal, and again before escalating to `SIGKILL` or `taskkill /F`, the stop compares it with
   what the OS reports for that pid, and sends nothing when they differ or cannot be read. On
   Windows the process handle opened for that check is held until the stop ends, so the pid
-  cannot be reused meanwhile; on Linux and macOS a pid reused between the check and the signal
-  remains a narrow window. A process started by an earlier memtomem has no token and is
-  refused: stop it through your operating system's tools, or restart it once. The check holds
-  only when the stopping command is this version or later; an older `mm upgrade` reads the
-  first three lines as before. Linux, macOS and Windows have a reader; elsewhere nothing is
-  signalled.
+  cannot be reused meanwhile; on Linux the signal goes through a pidfd (next entry, #3926); on
+  macOS a pid reused between the check and the signal remains a narrow window. A process
+  started by an earlier memtomem has no token and is refused: stop it through your operating
+  system's tools, or restart it once. The check holds only when the stopping command is this
+  version or later; an older `mm upgrade` reads the first three lines as before. Linux, macOS
+  and Windows have a reader; elsewhere nothing is signalled.
+- **On Linux, `mm web stop`, `mm daemon stop` and `mm upgrade` signal through a pidfd opened
+  before the start-token check (#3926).** The check and a numeric `kill` were two steps, so a
+  process that exited and had its pid reused between them received `SIGTERM`, or `SIGKILL` at
+  the escalation. On Linux 5.3+ (with Python's `os.pidfd_open` and `signal.pidfd_send_signal`)
+  the stop now opens a pidfd first, reads the token, and sends both signals through that
+  descriptor, which stays bound to the process it was opened for even when the number passes to
+  another one, so no signal reaches whoever holds the number now. A pid reused after the open
+  usually reads a different token and is refused; when it does not, the send still targets the
+  process that exited, and fails once that process has been reaped, leaving the new holder of
+  the pid untouched. A failure to open a pidfd on a kernel that has one (too many open files,
+  for example) sends nothing; retry. Where no pidfd is offered — macOS, a
+  kernel before 5.3, a syscall filter that blocks `pidfd_open` with `ENOSYS` or `EPERM`, or a
+  Python without those functions — the stop signals the number as before, and the window
+  remains. Two processes that started in the same clock tick under the same pid still share a
+  token, as before. A signal the system refuses through the pidfd is reported ("cannot signal
+  pid …" for `SIGTERM`, "did not exit after SIGTERM, and SIGKILL could not be sent" for the
+  escalation; `mm daemon stop` goes on to the next daemon), and no failed pidfd signal is
+  retried by number.
 
 - **A configured memory directory that is a symlink loop no longer stops indexing, `mm memory
   doctor` or the file watcher on Python 3.12 (#2843).** 3.12's `Path.resolve()` raises
