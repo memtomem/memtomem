@@ -15,6 +15,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
+from memtomem._file_access import inaccessible_path_message
 from memtomem.config import TargetScope
 from memtomem.context._atomic import _file_lock
 from memtomem.context._abandon import sync_is_abandoned
@@ -33,6 +34,7 @@ from memtomem.context.settings import (
     abandon_sync_on_exit,
     pinned_host_homes,
     resolve_scope_path,
+    settings_file_mtime_ns,
     _drop_nonstring_matchers,
     _normalize_matcher,
     _rule_content_equal,
@@ -490,7 +492,7 @@ def _load_for_compare(path: Path) -> object:
     ``error`` and the GET still reports the unscanned files (#3679).
     """
     try:
-        return _safe_load_json(path)
+        return _safe_load_json(path, require_access=True)
     except (ValueError, RecursionError):
         return None
 
@@ -506,11 +508,13 @@ def _compare_hooks(
     ``rule_index`` + ``rule_hash`` exact matching instead, so duplicate
     same-matcher rows are edited/deleted by identity rather than by label.
     """
+    canonical_mtime = settings_file_mtime_ns(canonical_path)
+    target_mtime = settings_file_mtime_ns(target_path)
     result: dict = {
         "canonical_path": str(canonical_path),
         "target_path": str(target_path),
-        "canonical_mtime_ns": _mtime_ns(canonical_path),
-        "target_mtime_ns": _mtime_ns(target_path),
+        "canonical_mtime_ns": str(canonical_mtime) if canonical_mtime is not None else None,
+        "target_mtime_ns": str(target_mtime) if target_mtime is not None else None,
         "hooks": {"synced": [], "conflicts": [], "pending": []},
         "target_hooks": {"configured": [], "target_only": [], "malformed": []},
         # Canonical-side drop warnings (#1983) — the fan-out's exact wording,
@@ -520,7 +524,7 @@ def _compare_hooks(
     }
 
     target_hooks: dict = {}
-    if target_path.is_file():
+    if target_mtime is not None:
         target = _load_for_compare(target_path)
         if not isinstance(target, dict):
             result["status"] = "error"
@@ -535,7 +539,7 @@ def _compare_hooks(
         result["target_hooks"]["configured"] = configured
         result["target_hooks"]["malformed"] = _malformed_hook_rules(target_hooks)
 
-    if not canonical_path.is_file():
+    if canonical_mtime is None:
         result["target_hooks"]["target_only"] = result["target_hooks"]["configured"]
         result["status"] = "no_source"
         return result
@@ -750,6 +754,14 @@ def _compare_hooks(
     return result
 
 
+def _settings_access_error(exc: PermissionError, project_root: Path) -> SyncPhaseError:
+    reason = sanitize_diff_reason(inaccessible_path_message(exc.filename), project_root)
+    message = scrub_residual_absolute_paths(reason or "Path is not accessible")
+    return SyncPhaseError(
+        403, {"error_kind": "permission", "message": message}, error_kind="permission"
+    )
+
+
 @router.get("/settings-sync")
 @router.get("/context/settings")
 async def get_settings_sync(
@@ -766,7 +778,10 @@ async def get_settings_sync(
     # of which guard a worker's late *write* (#2211, #2218), and a fresh pin
     # would add a ``$KIMI_CODE_HOME`` expansion this Claude-only report never
     # made before.
-    return await asyncio.to_thread(_settings_sync_report, project_root, target_scope)
+    try:
+        return await asyncio.to_thread(_settings_sync_report, project_root, target_scope)
+    except PermissionError as exc:
+        raise _settings_access_error(exc, project_root) from exc
 
 
 def _settings_sync_report(project_root: Path, target_scope: TargetScope) -> dict:
@@ -888,6 +903,8 @@ async def _sync_settings_core(
                 allow_host_writes=allow_host_writes,
                 surface="web_context_settings_sync",
             )
+    except PermissionError as exc:
+        raise _settings_access_error(exc, project_root) from exc
     except PrivacyScanError as exc:
         # ``exc.message`` names only the relative canonical path, but the fixed
         # string keeps this route on the path-free privacy-422 convention.

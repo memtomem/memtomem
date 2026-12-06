@@ -931,6 +931,9 @@ def accept_any_recorded_process(monkeypatch: pytest.MonkeyPatch) -> None:
         def still_recorded(self) -> bool:
             return True
 
+        def send_signal(self, sig: int) -> None:
+            os.kill(self.pid, sig)
+
     @contextlib.contextmanager
     def accept(pid, _birth):
         yield _Accepted(pid) if pid is not None else None

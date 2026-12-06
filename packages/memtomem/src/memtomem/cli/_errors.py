@@ -21,9 +21,26 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Literal, NoReturn
 
 import click
+
+
+@contextmanager
+def translate_path_access_errors() -> Iterator[None]:
+    """Present a failed filesystem probe, read or write with the path the OS denied."""
+    from memtomem._file_access import inaccessible_path_message
+    from memtomem._runtime_paths import scrub_text
+    from memtomem.errors import ConfigPathAccessError
+
+    try:
+        yield
+    except PermissionError as exc:
+        raise click.ClickException(scrub_text(inaccessible_path_message(exc.filename))) from exc
+    except ConfigPathAccessError as exc:
+        raise click.ClickException(scrub_text(str(exc))) from exc
 
 
 def raise_cli_error(e: Exception) -> NoReturn:

@@ -36,7 +36,7 @@ const settle = async (window) => {
   for (let i = 0; i < 20; i++) await new Promise((r) => window.setTimeout(r, 0));
 };
 
-async function boot({ search = null, listing = null } = {}) {
+async function boot({ search = null, listing = null, save = null } = {}) {
   const dom = await bootApp({ scripts: ['i18n.js', 'app.js'] });
   const { window } = dom;
   window.showToast = () => {};
@@ -60,6 +60,12 @@ async function boot({ search = null, listing = null } = {}) {
     if (search && url.includes('/api/search?')) {
       searches.push(url);
       return await search();
+    }
+    if (save && url.endsWith(`/api/chunks/${A}`) && opts?.method === 'PATCH') {
+      return await save();
+    }
+    if (save && url.endsWith(`/api/chunks/${A}/source`)) {
+      return ok({ text: 'A source', base_hash: HASH_B, start_line: 1, end_line: 3 });
     }
     if (url.endsWith(`/api/chunks/${B}/source`)) {
       return ok({ text: '# Note\n\nB source', base_hash: HASH_B, start_line: 1, end_line: 3 });
@@ -157,6 +163,122 @@ describe('detail delete — the refreshed search (#3751)', () => {
     await settle(window);
     expect(window.STATE.selectedChunkId).toBe(C);
   });
+});
+
+describe('source navigation after a write (#3755)', () => {
+  it('a list read before the delete cannot put the deleted chunk back in navigation (#3755)', async () => {
+    let releaseOld;
+    const oldListing = new Promise(resolve => { releaseOld = resolve; });
+    let deleted = false;
+    const { window, releaseDelete } = await boot({
+      listing: async () => (deleted ? [row(C), row(B)] : oldListing),
+    });
+    const el = id => window.document.getElementById(id);
+    try {
+      window.showDetail(result(A, 'A indexed'));
+      el('d-delete-btn').click();
+      await settle(window);
+      window.showDetail(result(B, 'B indexed'));
+      window._setDetailMode('edit');
+      await settle(window);
+      el('d-editor').value = 'B draft';
+
+      deleted = true;
+      releaseDelete();
+      await settle(window);
+      expect(el('d-source-pos').textContent).toBe('2/2');
+      expect(el('d-editor').value).toBe('B draft');
+      releaseOld([row(C), row(A), row(B)]);
+      await settle(window);
+      expect(el('d-source-pos').textContent).toBe('2/2');
+      expect(el('d-editor').value).toBe('B draft');
+
+      el('d-prev-btn').click();
+      await settle(window);
+      expect(window.STATE.selectedChunkId).toBe(C);
+    } finally {
+      releaseOld([]);
+      releaseDelete();
+      window.close();
+    }
+  });
+
+  it('a detail save refreshes the written source of a surviving draft (#3755)', async () => {
+    const written = '/m/moved.md';
+    let releaseSave;
+    const saveGate = new Promise(resolve => { releaseSave = resolve; });
+    let saved = false;
+    const { window } = await boot({
+      save: async () => {
+        await saveGate;
+        saved = true;
+        return ok({ id: B, source_file: written });
+      },
+      listing: file => {
+        if (file === written) return saved ? [row(B, file)] : [row(A, file), row(B, file)];
+        return [row(A)];
+      },
+    });
+    const el = id => window.document.getElementById(id);
+    try {
+      window.showDetail(result(A, 'A indexed'));
+      window._setDetailMode('edit');
+      await settle(window);
+      expect(el('d-editor').value).toBe('A source');
+      el('d-editor').value = 'A rewrite';
+      el('d-save-btn').click();
+      await settle(window);
+      window.showDetail(result(B, 'B indexed', written));
+      window._setDetailMode('edit');
+      await settle(window);
+      el('d-editor').value = 'B draft';
+      expect(el('d-source-pos').textContent).toBe('2/2');
+
+      releaseSave();
+      await settle(window);
+      expect(saved).toBe(true);
+      expect(window.STATE.selectedChunkId).toBe(B);
+      expect(el('d-editor').value).toBe('B draft');
+      expect(el('d-source-pos').textContent).toBe('1/1');
+      expect(el('d-prev-btn').disabled).toBe(true);
+    } finally {
+      releaseSave();
+      window.close();
+    }
+  });
+
+  it('deleting in another file leaves the open navigation usable (#3755)', async () => {
+    const other = '/m/other.md';
+    let otherReads = 0;
+    const { window, releaseDelete } = await boot({
+      listing: file => {
+        if (file !== other) return [row(A)];
+        otherReads += 1;
+        if (otherReads > 1) throw new Error('unrelated source unavailable');
+        return [row(D, file), row(B, file)];
+      },
+    });
+    const el = id => window.document.getElementById(id);
+    try {
+      window.showDetail(result(A, 'A indexed'));
+      el('d-delete-btn').click();
+      await settle(window);
+      window.showDetail(result(B, 'B indexed', other));
+      await settle(window);
+      expect(el('d-source-pos').textContent).toBe('2/2');
+      releaseDelete();
+      await settle(window);
+      expect(otherReads).toBe(1);
+      expect(el('d-source-pos').textContent).toBe('2/2');
+      el('d-prev-btn').click();
+      await settle(window);
+      expect(window.STATE.selectedChunkId).toBe(D);
+    } finally {
+      releaseDelete();
+      window.close();
+    }
+  });
+
 });
 
 describe('detail delete — source navigation after the delete (#3751)', () => {

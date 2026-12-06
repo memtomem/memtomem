@@ -118,7 +118,8 @@ async def test_mem_context_diff_settings_scope_passes_through_explicit_scope(
 
     captured: list[str | None] = []
 
-    def _capture(scope: str | None = None) -> str:
+    def _capture(scope: str | None = None, *, require_access: bool) -> str:
+        assert require_access
         captured.append(scope)
         return "user"
 
