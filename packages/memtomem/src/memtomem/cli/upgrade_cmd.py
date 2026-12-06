@@ -535,7 +535,8 @@ def _signal_verified(
         except OSError as exc:
             # Refused (a syscall filter on the pidfd send, or a denial): returned like
             # every other failure, so a caller stopping several processes goes on.
-            return [pid], (
+            # The process is still running, so it is not reported as killed.
+            return [], (
                 f"pid {pid} did not exit after SIGTERM, and SIGKILL could not be sent: "
                 f"{exc}. Stop the process manually and retry."
             )

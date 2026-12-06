@@ -692,7 +692,7 @@ def test_a_sigkill_the_descriptor_cannot_send_is_returned_as_the_stops_error(
     killed, error = upgrade_cmd._terminate_pid(helper.pid, birth, 0, recorded_in="test")
 
     assert sent == [(helper.pid, signal.SIGTERM)], "no SIGKILL, and none by number"
-    assert killed == [helper.pid]
+    assert killed == [], "a process SIGKILL could not reach is still running"
     assert error is not None
     assert error.startswith(f"pid {helper.pid} did not exit after SIGTERM, and SIGKILL ")
     assert helper.poll() is None
