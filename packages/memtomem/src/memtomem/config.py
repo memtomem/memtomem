@@ -2613,7 +2613,10 @@ def _apply_override_snapshot(
         section_before = section_obj.model_copy(deep=True)
         applied_keys: set[str] = set()
         for key, value in updates.items():
-            if hasattr(section_obj, key):
+            # Declared fields only: ``hasattr`` also accepts model attributes
+            # such as ``model_fields_set``, and assigning one can raise or
+            # break the section's field tracking (#3842).
+            if key in type(section_obj).model_fields:
                 env_var = env_var_owning(section_name, key)
                 if env_var is not None:
                     _debug(
@@ -2933,7 +2936,7 @@ def _apply_config_fragments(
             section_before = section_obj.model_copy(deep=True)
             touched: set[str] = set()
             for key, value in updates.items():
-                if not hasattr(section_obj, key):
+                if key not in section_cls.model_fields:
                     _warn(
                         "Unknown config field '%s.%s' in %s (ignored)",
                         section_name,

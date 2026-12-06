@@ -250,10 +250,11 @@ on promotion prevents the chunk from being immediately re-archived.
 
 ## 9. Scheduled jobs — `mm schedule`, `schedule_*`
 
-Phase A of the cron scheduler ships **direct-cron** registration for the
-maintenance jobs the watchdog already runs. Each schedule is a 5-field
-cron expression interpreted in **UTC**, paired with one of the
-whitelisted `JOB_KINDS`:
+The scheduler supports **direct-cron** registration for the maintenance jobs
+the watchdog already runs. Each schedule pairs a cron expression interpreted
+in **UTC** with one of the whitelisted `JOB_KINDS`. The usual form uses five
+fields. The installed `croniter` may also accept seconds as the sixth field
+and a year as the seventh field.
 
 | `job_kind`                | Effect                                                      |
 |---------------------------|-------------------------------------------------------------|
