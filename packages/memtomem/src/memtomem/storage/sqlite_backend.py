@@ -1976,9 +1976,22 @@ class SqliteBackend(
             TokenBudget(config)
         self._chunk_budget_config = config.model_copy(deep=True)
 
-    async def upsert_chunks(self, chunks: Sequence[Chunk]) -> int:
+    async def upsert_chunks(self, chunks: Sequence[Chunk], *, source_key: str | None = None) -> int:
+        """Insert or update ``chunks``; return how many of their ids are stored afterwards.
+
+        ``source_key`` is the stored key of the one file the chunks come from, as
+        an index pass captured it with the content it read. Every row of the
+        call is written under it as given, and nothing is resolved: resolved
+        again here, a leaf swapped for a link and put back inside this call
+        would file the chunks under the link target's key (#3305). Without it,
+        each chunk's ``source_file`` is resolved with ``norm_path``.
+        """
         if not chunks:
             return 0
+        if source_key is not None and len({str(c.metadata.source_file) for c in chunks}) > 1:
+            # Strings, not paths: Windows ``Path`` equality ignores case, which
+            # would let two spellings in a case-sensitive directory through.
+            raise ValueError("upsert_chunks: a source_key is for the chunks of one file")
 
         # One tokenizer for the whole call, so a switch cannot split its rows.
         tokenizer = self._fts_tokenizer
@@ -2080,7 +2093,8 @@ class SqliteBackend(
 
             # ``norm_path`` resolves on disk; a batch is usually one file's chunks.
             norm_sources = {
-                source: norm_path(source) for source in {c.metadata.source_file for c in chunks}
+                source: norm_path(source) if source_key is None else source_key
+                for source in {c.metadata.source_file for c in chunks}
             }
             to_update = [
                 (c, existing_rowid_map[str(c.id)])

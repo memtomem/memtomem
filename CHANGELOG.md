@@ -74,6 +74,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   also changes the reranker no longer exposes its tokenizer while the reranker is validated, so
   a rebuild in that moment cannot build for a value the save then rolls back. Rebuild FTS and a
   finished background rebuild now invalidate the search cache.
+
+- **An index pass stores its chunks under the key it read the file under (#3305).** The pass
+  takes one resolution of the path it read and keys the file by it, but `upsert_chunks`
+  resolved each chunk's path again when it wrote. A file replaced by a symlink for the length
+  of that write and put back had its chunks filed under the link target's key. For example,
+  a user-scope file's exempted text could be stored under a `project_shared` file's key. The
+  checks before and after the write both saw the file's own path, the first before the swap
+  and the second after it was put back, so they passed. The pass now hands the store its
+  key. The chunk rows are stored under that key as given, and the full-text index takes the
+  file name it holds from the same key. Other callers of `upsert_chunks` still have the path
+  resolved. Not covered: the index receipt, written after the last check, still resolves the
+  path itself.
+
 - **A transaction no longer holds the writer while it waits for a free reader (#2863).** When
   all pooled read connections were in use, a read made inside `storage.transaction()` waited
   for one to come free while its task still owned the writer, so every other transaction in
@@ -128,6 +141,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   the exit status are unchanged. This takes the stop and removal steps out of the full plan that
   #2029 printed ahead of a refusal.
 
+- **`mem_status` judges the Kiwi fallback by the tokenizer the server's backend is set to, not
+  by `search.tokenizer` (#3936).** When the two differed, because a switch had not taken effect
+  in the server, a configured `kiwipiepy` with the backend still on `unicode61` showed
+  `tokenizer_fallback` and its install-Kiwi steps although nothing had fallen back, and a
+  configured `unicode61` with the backend still on a `kiwipiepy` that had fallen back showed
+  nothing. A mismatch is now its own `tokenizer_switch_pending` warning naming both values,
+  and it carries any Kiwi fallback of the live backend. One status report also reads
+  `search.tokenizer` once, so the warning and the displayed setting cannot disagree.
 
 - **On macOS, a source stored under a path spelling from before Unicode folding moves to the
   folded spelling when the store opens (#2926, #2907).** A re-index looks a file up by the

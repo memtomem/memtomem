@@ -219,30 +219,28 @@ def test_reranker_is_resolved_from_the_cross_encoder_catalog(tmp_path: Path) -> 
 
 
 GTE_RERANKER = "onnx-community/gte-multilingual-reranker-base"
+GTE_REVISION = "ee64367e35a2db0da46bb6497e13a18f8bd585cb"
 
 
-@pytest.fixture
-def empty_custom_rerankers(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Start with no custom rerankers, so only the probe can register gte."""
-    pytest.importorskip("fastembed")
-    from fastembed.rerank.cross_encoder.custom_text_cross_encoder import (
-        CustomTextCrossEncoder,
+def test_gte_reranker_requires_the_reviewed_revision(tmp_path: Path, hf_offline: None) -> None:
+    _make_snapshot(tmp_path, GTE_RERANKER, ("onnx/model_int8.onnx",), revision="0" * 40)
+    _make_gcs_dir(tmp_path, GTE_RERANKER.split("/")[-1], ("onnx/model_int8.onnx",))
+    assert not model_snapshot_present(tmp_path, GTE_RERANKER.upper())
+    _make_snapshot(tmp_path, GTE_RERANKER, ("onnx/model_int8.onnx",), revision=GTE_REVISION)
+    assert model_snapshot_present(tmp_path, GTE_RERANKER.upper())
+
+
+@pytest.mark.parametrize("missing", [*MARKERS, "onnx/model_int8.onnx"])
+def test_gte_reranker_needs_every_runtime_file(tmp_path: Path, missing: str) -> None:
+    snapshot = _make_snapshot(
+        tmp_path,
+        GTE_RERANKER,
+        ("onnx/model_int8.onnx", "onnx/model_quantized.onnx"),
+        revision=GTE_REVISION,
+        drop=missing,
     )
-
-    monkeypatch.setattr(CustomTextCrossEncoder, "SUPPORTED_MODELS", [])
-
-
-@pytest.mark.usefixtures("empty_custom_rerankers")
-def test_memtomem_registered_reranker_is_present_with_its_int8_file(tmp_path: Path) -> None:
-    """The probe registers gte itself and looks for the INT8 file it loads (#2650)."""
-    _make_snapshot(tmp_path, GTE_RERANKER, ("onnx/model_int8.onnx",))
-    assert model_snapshot_present(tmp_path, GTE_RERANKER)
-
-
-@pytest.mark.usefixtures("empty_custom_rerankers")
-def test_memtomem_registered_reranker_is_absent_without_its_int8_file(tmp_path: Path) -> None:
-    """An fp32 ``onnx/model.onnx`` is not what the reranker loads."""
-    _make_snapshot(tmp_path, GTE_RERANKER, ("onnx/model.onnx",))
+    assert not model_snapshot_present(tmp_path, GTE_RERANKER)
+    (snapshot / missing).mkdir()
     assert not model_snapshot_present(tmp_path, GTE_RERANKER)
 
 

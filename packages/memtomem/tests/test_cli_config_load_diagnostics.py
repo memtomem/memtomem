@@ -225,6 +225,8 @@ class TestStatusReportsRejectedSections:
                 get_all_source_files=AsyncMock(return_value=[]),
                 stored_embedding_info=None,
                 embedding_mismatch=None,
+                fts_tokenizer=config.search.tokenizer,
+                fts_tokenizer_effective=config.search.tokenizer,
             ),
             embedder=SimpleNamespace(),
         )

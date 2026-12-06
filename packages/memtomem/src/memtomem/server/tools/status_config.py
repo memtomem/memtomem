@@ -295,6 +295,68 @@ def _collect_concurrent_writers(db_path: Path) -> dict | None:
     return warning
 
 
+def _tokenizer_warning(configured: str, storage: SqliteBackend) -> dict | None:
+    """The tokenizer warning for a status report, judged on the backend's live tokenizer.
+
+    *configured* is ``search.tokenizer`` as the report shows it; *storage* is
+    the backend whose tokenizer (``fts_tokenizer``) and effective tokenizer
+    (``fts_tokenizer_effective``) are read here. In ``mem_status`` that is the
+    server's own backend; ``mm status`` builds its backend from its config, so
+    the two agree there. When they differ, a ``search.tokenizer`` switch has
+    not taken effect in this process (#3936): that is reported as
+    ``tokenizer_switch_pending``, never as a fallback, because the
+    install-Kiwi remedy would reverse a switch away from Kiwi. A Kiwi fallback
+    on the live backend is reported inside it. When they agree, the fallback
+    is judged as below.
+    """
+    live = storage.fts_tokenizer
+    if live != configured:
+        return _tokenizer_switch_pending_warning(configured, live, storage)
+    return _tokenizer_fallback_warning(live, storage)
+
+
+def _tokenizer_switch_pending_warning(configured: str, live: str, storage: SqliteBackend) -> dict:
+    """``search.tokenizer`` names *configured* but the backend still runs *live* (#3936).
+
+    It states the runtime drift only: status cannot tell which tokenizer built
+    the keyword index (#3404), and another process may have rebuilt it. The
+    ``fix`` names the target and what it needs, not a rebuild command — the
+    retry belongs to the switch path (#3193).
+    """
+    active = storage.fts_tokenizer_effective
+    backend = live if active == live else f"{live} (it tokenizes with {active})"
+    detail = (
+        f"search.tokenizer={configured} but this server's backend is still set to "
+        f"{backend}: the switch to {configured} has not taken effect in this process."
+    )
+    if live == "kiwipiepy" and active != live:
+        detail += (
+            f" Its kiwipiepy tokenizer has fallen back to {active} here, so rows indexed "
+            "meanwhile can be tokenized differently from the others and Korean keyword "
+            "search can miss notes."
+        )
+    elif live == "kiwipiepy" and not _dependency_state("kiwipiepy")["available"]:
+        detail += (
+            " The kiwipiepy module cannot be found here, so if this backend is still set to "
+            "kiwipiepy at its first keyword call, it will fall back to unicode61."
+        )
+    fix = f"apply search.tokenizer={configured} to this server again"
+    if configured == "kiwipiepy":
+        fix = (
+            "install the korean extra in every process that uses this store (launch "
+            "memtomem[onnx,korean] instead of memtomem[onnx]) and restart any process that "
+            f"has already fallen back to unicode61, then {fix}"
+        )
+    return {
+        "kind": "tokenizer_switch_pending",
+        "configured": configured,
+        "live": live,
+        "active": active,
+        "detail": detail,
+        "fix": fix,
+    }
+
+
 def _tokenizer_fallback_warning(configured: str, storage: SqliteBackend) -> dict | None:
     """Warn while a ``kiwipiepy`` store is being tokenized as ``unicode61`` (#2647).
 
@@ -348,7 +410,8 @@ def _tokenizer_fallback_warning(configured: str, storage: SqliteBackend) -> dict
         "`search.tokenizer` set to kiwipiepy — MCP servers, `mm web`, `mm shell` and "
         "applications embedding memtomem, for example. Check `mem_status()` on each "
         "MCP server and continue only once it shows `search.tokenizer` as kiwipiepy "
-        "and this warning is gone there (a kiwipiepy setting that was never saved is "
+        "and neither this warning nor `tokenizer_switch_pending` is shown there (a "
+        "kiwipiepy setting that was never saved is "
         "lost on restart, and the warning with it). Then rebuild the keyword index "
         "once, from one of those servers through an MCP client connected to it: "
         '`mem_do(action="config", params={"key": "search.tokenizer", "value": '
@@ -568,7 +631,10 @@ async def collect_status_report(app: AppContext) -> dict:
                 "doc": "docs/guides/configuration.md#reset-flow",
             }
         )
-    tokenizer_warning = _tokenizer_fallback_warning(config.search.tokenizer, app.storage)
+    # Read once: the report shows this value below, after awaits a config
+    # edit could land in, and the warning must describe the same setting.
+    configured_tokenizer = config.search.tokenizer
+    tokenizer_warning = _tokenizer_warning(configured_tokenizer, app.storage)
     if tokenizer_warning is not None:
         warnings.append(tokenizer_warning)
     # #1619: an explicitly enabled MMR silently does nothing without dense
@@ -685,7 +751,7 @@ async def collect_status_report(app: AppContext) -> dict:
             "embedding.provider": config.embedding.provider,
             "embedding.model": config.embedding.model or None,
             "embedding.dimension": config.embedding.dimension,
-            "search.tokenizer": config.search.tokenizer,
+            "search.tokenizer": configured_tokenizer,
             "storage.backend": config.storage.backend,
         },
         "warnings": warnings,

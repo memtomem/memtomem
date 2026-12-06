@@ -5801,8 +5801,8 @@ class TestPartialPersistReadBack:
         real_upsert = storage.upsert_chunks
         seen: list[int] = []
 
-        async def under_report(chunks):
-            written = await real_upsert(chunks)
+        async def under_report(chunks, **kwargs):
+            written = await real_upsert(chunks, **kwargs)
             seen.append(len(chunks))
             # Simulate a concurrent writer winning the identity race for one
             # chunk: everything else really is on disk under this transaction.
