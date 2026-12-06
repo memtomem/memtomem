@@ -394,9 +394,15 @@ def _assert_states_the_mismatch_only(result: str) -> None:
     An earlier wording chose between "respell it" and "refused however it is
     spelled", and review found cases that each choice got wrong.
     """
-    assert "lies in a memory tier other than the one its path would be indexed as" in result
-    assert "however it is spelled" not in result, result
-    assert "Spell the target" not in result, result
+    from memtomem.server.tools import memory_crud
+
+    assert result == memory_crud._TIER_MISMATCH_ERROR, result
+    assert result == (
+        "Error: file= lies in a memory tier other than the one its path would be indexed as, "
+        "so the gates and later edits would disagree about it; nothing was written. A path "
+        "spelled in another case or Unicode form than its tier's registration, or a tier "
+        "registered inside another tier, can cause this."
+    )
 
 
 def _mcp_ctx(comp):
@@ -510,9 +516,12 @@ async def test_mcp_mem_add_asks_for_the_tier_directory_when_a_project_dir_is_reg
     )
 
     assert result.startswith("Error:"), result
-    assert "no registered tier directory owns it" in result, result
-    assert "not the project directory above it" in result, result
-    assert str(proj) not in result, result
+    assert result == (
+        "Error: file= is shaped as a project memory tier, but no registered tier directory "
+        "owns it, so its tier is unknown; nothing was written. A tier is registered in "
+        "indexing.project_memory_dirs at its own <project>/.memtomem/memories or "
+        "memories.local directory; a project directory listed there is not a tier."
+    ), result
     assert not target.exists()
 
 

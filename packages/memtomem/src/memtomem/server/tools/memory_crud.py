@@ -911,9 +911,9 @@ _TIER_MISMATCH_ERROR = (
 )
 _UNREGISTERED_TIER_ERROR = (
     "Error: file= is shaped as a project memory tier, but no registered tier directory owns "
-    "it; nothing was written. List the tier's own <project>/.memtomem/memories or "
-    "memories.local directory in indexing.project_memory_dirs (not the project directory "
-    "above it), or choose a file outside it."
+    "it, so its tier is unknown; nothing was written. A tier is registered in "
+    "indexing.project_memory_dirs at its own <project>/.memtomem/memories or memories.local "
+    "directory; a project directory listed there is not a tier."
 )
 _UNKNOWN_TIER_ERROR = (
     "Error: could not tell which memory tier file= is in; nothing was written. Spell the "
