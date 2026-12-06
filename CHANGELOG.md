@@ -291,6 +291,29 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   `memory_dirs` entry in an older config that has not yet had its one-time `auto_discover`
   migration.
 
+- **`mm context settings-copy`, `mm context settings-migrate` and the web hook panel's resolve,
+  delete and promote write through a symlinked settings file instead of replacing it (#3023).**
+  The fix for the sync (#3021) left these writers renaming their tempfile onto the link: a
+  settings file linked into a dotfiles repository became a regular file, the writer reported
+  success and the dotfiles copy never changed. Each now writes the file the link points to and
+  checks every link before its first write, so a link that cannot be followed (dangling,
+  looping, or pointing at a directory) is refused before either of a copy's or a migration's two
+  files is written; a migration whose source is such a link no longer reports "0 entries". A
+  write that would land, through a symbolic link, on the project's canonical
+  `.memtomem/settings.json` or on another of its tiers (`.claude/settings.json`,
+  `.claude/settings.local.json`) is refused by all of them: through it a migration's clean-up
+  would strip canonical definitions, or a private tier would write the tracked `project_shared`
+  file past its consent and privacy scan. Host-write confirmation for a copy is judged on where
+  each write lands (a project-tier file or canonical linked into HOME now asks, a user tier
+  linked into the project does not) and covers only the files it listed; settings-migrate judges
+  the files its plan recorded. Both prompts name the file a linked write lands on. The web hook
+  panel's resolve, delete and promote refuse a project-side file linked outside the project,
+  which they have no confirmation to ask for, and answer a refused link with a 409 that names
+  the file by its tier (resolve and delete answered 404 for one before); a copy refuses an
+  unwritable link when it plans (a 409 on the web). Like the sync, each writer also takes the
+  lock beside the link's destination, so it and the sync exclude each other through either path;
+  that lock file sits beside the destination, inside a dotfiles repository when the link points
+  there.
 - **Two more `--python 3.12` install commands say what they need when uv cannot download
   Python (#3505).** The PyPI page's Quick Start (`uv tool install --python 3.12
   'memtomem[all]'`) and the Claude Code guide's automation install (`uv tool install --python

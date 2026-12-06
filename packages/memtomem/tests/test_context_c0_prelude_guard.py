@@ -99,7 +99,12 @@ _UNMANAGED_PAIR_USERS = frozenset(
 _CONTAINER_MUTATORS = frozenset({"add", "append", "extend", "update"})
 
 #: Builders whose result is a canonical (or canonical-shaped) sidecar path.
-_LOCK_PATH_BUILDERS = frozenset({"_lock_path_for", "canonical_lock_path", "memory_lock_path"})
+#: ``settings_lock_paths`` returns the ``_lock_path_for`` sidecars of a settings
+#: write's configured paths and their symlink destinations (#3023); without it
+#: here the settings writers' acquisitions would drop out of discovery.
+_LOCK_PATH_BUILDERS = frozenset(
+    {"_lock_path_for", "canonical_lock_path", "memory_lock_path", "settings_lock_paths"}
+)
 
 #: Names that satisfy §10 when they dominate a C0 body.
 _PRELUDES = frozenset({"run_swap_prelude", "_recover_and_reap_internal_dirs"})
@@ -684,17 +689,17 @@ C0_SITES: dict[tuple[str, str, int, str], tuple[str, str, str]] = {
     ("context/settings_copy.py", "apply_hook_copy", 0, "_file_lock"): (
         NON_C0,
         "",
-        "Hook-copy settings targets (same settings domain).",
+        "Hook-copy settings targets and a symlinked target's destination (same settings domain).",
     ),
     ("context/settings_migrate.py", "apply_migration", 0, "_file_lock"): (
         NON_C0,
         "",
-        "Settings tier migration (same settings domain).",
+        "Settings tier migration, tiers and a symlinked tier's destination (same settings domain).",
     ),
     ("web/routes/settings_sync.py", "_locked_cas_write", 0, "_file_lock"): (
         NON_C0,
         "",
-        "Settings CAS write on the web side.",
+        "Settings CAS write on the web side, and a symlinked file's destination.",
     ),
     ("config.py", "_config_write_lock", 0, "_file_lock"): (
         NON_C0,
