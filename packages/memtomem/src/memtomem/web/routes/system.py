@@ -436,11 +436,25 @@ async def reset_all(storage=Depends(get_storage)):
 
 
 @router.post("/fts-rebuild", dependencies=[Depends(_require_localhost)])
-async def rebuild_fts(storage=Depends(get_storage)):
-    """Rebuild the FTS5 full-text index using the current tokenizer."""
-    # The writer wait comes before the rebuild starts (#3182).
+async def rebuild_fts(request: Request, storage=Depends(get_storage)):
+    """Rebuild the FTS5 full-text index with the configured tokenizer.
+
+    The tokenizer is ``search.tokenizer`` as configured when the rebuild is
+    admitted, so this also recovers a config save whose own rebuild was
+    refused while another write held the writer (#3193). Normally it is the
+    tokenizer already live.
+    """
+    state = request.app.state
+    # The writer wait comes before the rebuild starts (#3182), and so does the
+    # switch, so a refusal changes nothing.
     with writer_busy_as_503(WRITER_BUSY_NOTHING_CHANGED_DETAIL):
-        count = await storage.rebuild_fts()
+        count = await storage.rebuild_fts(
+            tokenizer=lambda: _hot_reload.configured_fts_tokenizer(state, storage)
+        )
+    pipeline = getattr(state, "search_pipeline", None)
+    if pipeline is not None:
+        # Results cached before the rebuild were ranked against the old index.
+        pipeline.invalidate_cache()
     # Name the tokenizer the rows were built with, and warn when it is not the
     # one configured: a kiwipiepy rebuild without the extra falls back to
     # unicode61 and otherwise reports success in the same words.

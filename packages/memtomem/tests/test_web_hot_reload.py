@@ -1500,7 +1500,8 @@ class TestApplyRuntimeConfigChanges:
         pipeline.invalidate_cache = MagicMock()  # type: ignore[method-assign]
         return pipeline
 
-    async def test_tokenizer_change_switches_the_backend_and_rebuilds(self):
+    async def test_tokenizer_change_rebuilds_with_the_new_tokenizer(self):
+        """The switch is the rebuild's, made once it is admitted (#3193)."""
         old = MagicMock()
         old.search.tokenizer = "unicode61"
         new = MagicMock()
@@ -1518,8 +1519,8 @@ class TestApplyRuntimeConfigChanges:
         await asyncio.sleep(0)
         await asyncio.sleep(0)
 
-        storage.set_fts_tokenizer.assert_called_once_with("kiwi")
-        storage.rebuild_fts.assert_awaited_once()
+        storage.set_fts_tokenizer.assert_not_called()
+        storage.rebuild_fts.assert_awaited_once_with(tokenizer="kiwi")
         search_pipeline.invalidate_cache.assert_called_once()
 
     async def test_no_tokenizer_change_skips_fts_rebuild(self):
@@ -1819,7 +1820,7 @@ class TestScheduleFtsRebuildCoalescing:
         gate = asyncio.Event()
         call_tokenizers: list[str] = []
 
-        async def _slow_rebuild():
+        async def _slow_rebuild(*, tokenizer=None):
             # Snapshot "who ran" by reading the task-local state via the
             # follow-up tokenizer the scheduler passes into _run_one. We
             # can't intercept the argument directly (closure), so we use the
@@ -1864,7 +1865,7 @@ class TestScheduleFtsRebuildCoalescing:
         """Even with many rapid calls, rebuild intervals never overlap."""
         intervals: list[tuple[float, float]] = []
 
-        async def _rebuild():
+        async def _rebuild(*, tokenizer=None):
             start = asyncio.get_event_loop().time()
             # Tiny sleep to make overlap detectable if it were to happen.
             await asyncio.sleep(0.02)
@@ -1897,7 +1898,7 @@ class TestScheduleFtsRebuildCoalescing:
         """After the prior rebuild task is done, a new call starts a fresh one."""
         count = 0
 
-        async def _rebuild():
+        async def _rebuild(*, tokenizer=None):
             nonlocal count
             count += 1
             return 0
@@ -1985,7 +1986,7 @@ class TestScheduleFtsRebuildCoalescing:
         calls = []
         finished = []
 
-        async def _rebuild():
+        async def _rebuild(*, tokenizer=None):
             calls.append(1)
             await asyncio.sleep(0)  # a real rebuild yields; make that visible
             finished.append(1)

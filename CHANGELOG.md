@@ -57,6 +57,24 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **A `search.tokenizer` change whose FTS rebuild is refused no longer leaves search and the
+  index on different tokenizers (#3193).** The web settings save (`PATCH /api/config`),
+  `mem_config` and a config-file reload switched the live tokenizer and then rebuilt the index;
+  when another task held a write transaction past the rebuild's wait, the rebuild was refused
+  after the switch, so queries were tokenized one way against an index built the other way.
+  The switch now happens only once the rebuild is admitted, with the tokenizer configured at
+  that moment. A refused save answers 200 with `fts_rebuild.rebuilt_rows` `null` and a warning
+  that says whether the value was persisted or applied for this run only, that search still
+  uses the old tokenizer, and how to retry; the ONNX batch-size publish and the search-cache
+  invalidation now run whatever the reranker swap or the rebuild does. Rebuild FTS
+  (`POST /api/fts-rebuild`, which now builds for the configured tokenizer), or the same
+  `PATCH` sent again through the API, retries; a later config reload retries a refused
+  background rebuild. `mem_config` reports the refusal instead of failing, and says when a
+  newer setting superseded its own instead of calling its tokenizer unavailable. A save that
+  also changes the reranker no longer exposes its tokenizer while the reranker is validated, so
+  a rebuild in that moment cannot build for a value the save then rolls back. Rebuild FTS and a
+  finished background rebuild now invalidate the search cache.
+
 - **An append reads the file its gates were run for, not one a link put there since
   (#3327, part of #2819).** Every append resolves its target, runs its scope gates on that path
   (`confirm_project_shared`, the write guard), takes its locks, and then reads the file for the

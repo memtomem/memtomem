@@ -1392,8 +1392,8 @@ class SqliteBackend(
     def set_fts_tokenizer(self, name: str) -> None:
         """Switch this backend's FTS tokenizer; the caller rebuilds the index.
 
-        Synchronous on purpose: the runtime config fanout in
-        ``web/hot_reload.py`` must apply it without yielding.
+        A running server switches through ``rebuild_fts(tokenizer=...)``
+        instead, which calls this only once the rebuild is admitted (#3193).
 
         It switches this backend only. Another backend open on the same
         database — another component stack in this process, or another
@@ -3178,10 +3178,21 @@ class SqliteBackend(
             )
         self._move_ai_summary_cache(db, old_summary, new_summary)
 
-    async def rebuild_fts(self) -> int:
+    async def rebuild_fts(self, *, tokenizer: str | Callable[[], str] | None = None) -> int:
         """Rebuild the FTS5 index from the chunks table with this backend's tokenizer.
 
         Returns the number of rows rebuilt.
+
+        ``tokenizer`` switches the backend to that tokenizer first, but only
+        once the rebuild is admitted: after the writer wait and the idle check
+        pass, with no ``await`` before the worker is dispatched. A refusal
+        before that point leaves the live tokenizer as it was, so queries keep
+        matching the index that is there (#3193). A callable is called at
+        admission, so a caller that queued behind other writers gets the value
+        current then, not the one current when it queued. The wait is the only
+        source of ``TransactionOwnedError`` here, so a caller that catches it
+        knows the switch did not happen. A failure after admission leaves the
+        new tokenizer in place over the old index.
 
         Runs the heavy I/O in a worker thread via :func:`asyncio.to_thread`
         so the event loop stays responsive during the rebuild, and streams
@@ -3209,7 +3220,13 @@ class SqliteBackend(
         """
         await self._wait_for_writer_idle(wait=WRITER_WAIT_S)
         self._require_transaction_idle("rebuild_fts")
+        # ``close()`` drains readers before it takes the writer, so neither
+        # check above refuses while it does.
+        if getattr(self, "_closing", False):
+            raise StorageError("Database is closing")
         assert self._db is not None
+        if tokenizer is not None:
+            self.set_fts_tokenizer(tokenizer() if callable(tokenizer) else tokenizer)
         db_path = str(Path(self._config.sqlite_path).expanduser())
 
         def _run() -> int:

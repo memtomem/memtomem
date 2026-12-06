@@ -29,6 +29,7 @@ def install_app(monkeypatch, config):
         storage=SimpleNamespace(
             rebuild_fts=AsyncMock(return_value=3),
             set_fts_tokenizer=MagicMock(),
+            fts_tokenizer="kiwipiepy",
             fts_tokenizer_effective="kiwipiepy",
         ),
         embedder=SimpleNamespace(config=config.embedding),
@@ -224,12 +225,16 @@ async def test_success_preserves_persistence_and_fanout(
         save.assert_not_called()
         assert "(runtime only — not persisted)" in response
         assert not config_path.exists()
-    app.search_pipeline.invalidate_cache.assert_called_once_with()
     if key == "search.tokenizer":
-        app.storage.set_fts_tokenizer.assert_called_once_with(actual)
-        app.storage.rebuild_fts.assert_awaited_once_with()
+        # Once before the rebuild, once after it.
+        assert app.search_pipeline.invalidate_cache.call_count == 2
+        # The switch is the rebuild's, to the value configured at admission (#3193).
+        app.storage.set_fts_tokenizer.assert_not_called()
+        app.storage.rebuild_fts.assert_awaited_once()
+        assert app.storage.rebuild_fts.await_args.kwargs["tokenizer"]() == actual
         assert "FTS index rebuilt with kiwipiepy (3 chunks)." in response
     else:
+        app.search_pipeline.invalidate_cache.assert_called_once_with()
         app.storage.set_fts_tokenizer.assert_not_called()
         app.storage.rebuild_fts.assert_not_called()
     if key == "embedding.onnx_batch_size":
