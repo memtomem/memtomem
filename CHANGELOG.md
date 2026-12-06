@@ -57,6 +57,25 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **An append reads the file its gates were run for, not one a link put there since
+  (#3327, part of #2819).** Every append resolves its target, runs its scope gates on that path
+  (`confirm_project_shared`, the write guard), takes its locks, and then reads the file for the
+  privacy preflight. That read opened the path by name, so a leaf replaced by a symlink after the
+  gates, or a parent directory replaced by a link into another tier, carried the read and with it
+  the append and its re-index into a file nobody judged: `mem_add` aimed at a user file could
+  write a `project_shared` file without its confirmation. The read is now bound to the resolved
+  path: walked from the root by descriptor without following a link where the platform allows it
+  (Linux, macOS), otherwise checked against the path of the file the descriptor holds (Windows,
+  where a new file is still created by path).
+  When the read finds the path changed (a link or a non-directory on it, or a descriptor that
+  holds another file), the write is refused before anything is read, with nothing written or
+  held; the web routes answer 409. A change the read cannot see this way, such as a missing file
+  under a relinked directory on Windows, is still refused by the preflight's own check, as
+  before. Not covered: a link present only while the gates run and gone before the read, since
+  the gates look the path up on their own; where the platform cannot name an open file, the
+  read is the unbound one it was; on a filesystem with no inode numbers the append's open keeps
+  its narrower path checks; and the tag merge after a web or CLI add looks the path up again.
+
 - **An index pass stores its chunks under the key it read the file under (#3305).** The pass
   takes one resolution of the path it read and keys the file by it, but `upsert_chunks`
   resolved each chunk's path again when it wrote. A file replaced by a symlink for the length
