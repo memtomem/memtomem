@@ -530,9 +530,14 @@ class TestConfiguredLiveMismatch:
     def _tokenizer_warnings(report: dict) -> list[dict]:
         return [w for w in report["warnings"] if w["kind"].startswith("tokenizer_")]
 
-    def test_a_pending_switch_to_kiwipiepy_is_not_a_fallback(self, monkeypatch, backend):
-        """Configured kiwipiepy, backend still unicode61: nothing fell back."""
-        TestFallbackWarning._installed(monkeypatch, True)
+    @pytest.mark.parametrize("available", [True, False])
+    def test_a_pending_switch_to_kiwipiepy_is_not_a_fallback(self, monkeypatch, backend, available):
+        """Configured kiwipiepy, backend still unicode61: nothing fell back.
+
+        Whether the module can be found here does not change it: a unicode61
+        backend has nothing to fall back from.
+        """
+        TestFallbackWarning._installed(monkeypatch, available)
         backend.set_fts_tokenizer("unicode61")
 
         report = self._report(monkeypatch, "kiwipiepy", backend)

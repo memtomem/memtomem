@@ -123,8 +123,8 @@ forms, and a Korean query with a particle or an ending, such as `예산을` or `
 misses the notes that were indexed the other way. A bare stem such as `예산` still finds
 both, so a quick test can look fine. Ask Hermes for memtomem status: a
 `tokenizer_fallback` warning means this server is affected, and so does a
-`tokenizer_switch_pending` warning whose detail says kiwipiepy has fallen back or is not
-installed.
+`tokenizer_switch_pending` warning whose detail says kiwipiepy has fallen back or its module
+cannot be found.
 
 The steps below are for a store that is already set to `kiwipiepy`: memtomem status shows
 `search.tokenizer:    kiwipiepy`. They do not switch a `unicode61` store, and the rebuild
