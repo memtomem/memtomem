@@ -1042,8 +1042,13 @@ async def add_memory(
                 append_warning,
                 appended_valve_text,
                 refuse_changed_append,
+                unverified_read_detail,
             )
-            from memtomem.tools.memory_writer import SourceChangedError, read_for_append
+            from memtomem.tools.memory_writer import (
+                SourceChangedError,
+                SourcePathChangedError,
+                read_for_append,
+            )
             from memtomem.web.routes import system as _sys
 
             needs_valve = guard.decision == "bypassed"
@@ -1051,6 +1056,8 @@ async def add_memory(
                 judged = await _asyncio.to_thread(read_for_append, target)
             except UnsupportedSourceError as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
+            except SourcePathChangedError as exc:
+                raise index_blocked_http(unverified_read_detail("add", target)) from exc
             preflight = await _asyncio.to_thread(
                 index_engine.preflight_mutation,
                 target,

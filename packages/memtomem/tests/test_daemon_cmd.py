@@ -6,6 +6,7 @@ The commands against a real daemon are in ``test_server_daemon.py``.
 from __future__ import annotations
 
 import json
+import signal
 
 import pytest
 from click.testing import CliRunner
@@ -45,6 +46,8 @@ def test_stop_signals_nothing_when_daemons_cannot_be_listed(
 ) -> None:
     sent: list[tuple[int, int]] = []
     monkeypatch.setattr("memtomem.cli.upgrade_cmd.os.kill", lambda *a: sent.append(a))
+    # On Linux a stop signals through a pidfd (#3926).
+    monkeypatch.setattr(signal, "pidfd_send_signal", lambda *a: sent.append(a), raising=False)
     result = CliRunner().invoke(cli, ["daemon", "stop"])
     assert result.exit_code == 1
     assert sent == []

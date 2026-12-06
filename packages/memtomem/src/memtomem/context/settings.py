@@ -60,6 +60,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
+from memtomem._file_access import stat_if_present
 from memtomem.context._abandon import abandon_sync_on_exit, sync_is_abandoned
 from memtomem.context._atomic import _file_lock, _lock_path_for, atomic_write_text
 from memtomem.context._host_homes import (
@@ -1372,6 +1373,8 @@ def _is_under_project_root(target: Path, project_root: Path) -> bool:
     try:
         resolved_target = target.resolve(strict=False)
         resolved_root = project_root.resolve(strict=False)
+    except PermissionError:
+        raise
     except (OSError, RuntimeError):
         return False
     return resolved_target.is_relative_to(resolved_root)
@@ -1400,7 +1403,7 @@ def host_write_targets(project_root: Path, *, scope: str) -> list[Path]:
     for gen in SETTINGS_GENERATORS.values():
         if not gen.is_available(project_root):
             continue
-        if not gen.canonical_source(project_root).exists():
+        if stat_if_present(gen.canonical_source(project_root)) is None:
             continue
         target = gen.target_file(project_root, scope)
         if target is None:
@@ -1410,10 +1413,11 @@ def host_write_targets(project_root: Path, *, scope: str) -> list[Path]:
     return pending
 
 
-def _safe_load_json(path: Path) -> dict | object:
+def _safe_load_json(path: Path, *, require_access: bool = False) -> dict | object:
     """Load JSON from *path*, returning :data:`_MALFORMED` on parse error,
     unreadable file, or a valid-JSON root that is not an object.
 
+    With ``require_access``, permission errors propagate to the calling surface.
     The non-dict root case matters: a settings file containing ``[]`` /
     ``"text"`` / ``42`` used to flow into the merge layer and raise
     ``AttributeError`` deep inside it, aborting EVERY runtime instead of
@@ -1424,6 +1428,10 @@ def _safe_load_json(path: Path) -> dict | object:
     """
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
+    except PermissionError:
+        if require_access:
+            raise
+        return _MALFORMED
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return _MALFORMED
     return raw if isinstance(raw, dict) else _MALFORMED
@@ -1432,7 +1440,8 @@ def _safe_load_json(path: Path) -> dict | object:
 def _load_canonical_settings(path: Path) -> tuple[str, dict] | object:
     """Read the canonical once, returning its text and the object parsed from it.
 
-    Same failure contract as :func:`_safe_load_json` (:data:`_MALFORMED`), but
+    As in :func:`_safe_load_json` with ``require_access=True``, permission errors
+    propagate and malformed input yields :data:`_MALFORMED`. Here
     the text is kept so Gate A scans the exact buffer that was parsed. A scan
     of a re-serialized value would miss what parsing drops, such as a secret in
     a duplicate key that a later key of the same name shadows.
@@ -1440,6 +1449,8 @@ def _load_canonical_settings(path: Path) -> tuple[str, dict] | object:
     try:
         text = path.read_text(encoding="utf-8")
         raw = json.loads(text)
+    except PermissionError:
+        raise
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return _MALFORMED
     return (text, raw) if isinstance(raw, dict) else _MALFORMED
@@ -1497,7 +1508,15 @@ def _settings_privacy_refusal_row(hits: int) -> SettingsSyncResult:
     )
 
 
-def _read_with_mtime(path: Path) -> tuple[dict | None | object, int]:
+def settings_file_mtime_ns(path: Path) -> int | None:
+    """Nanosecond mtime of a regular file, or None if missing or not a file."""
+    info = stat_if_present(path)
+    return info.st_mtime_ns if info is not None and stat.S_ISREG(info.st_mode) else None
+
+
+def _read_with_mtime(
+    path: Path, *, require_access: bool = False
+) -> tuple[dict | None | object, int]:
     """Read JSON + capture mtime in nanoseconds for concurrent-write guard.
 
     Returns ``(None, 0)`` when *path* does not exist and
@@ -1505,23 +1524,25 @@ def _read_with_mtime(path: Path) -> tuple[dict | None | object, int]:
     precision matches :mod:`memtomem.web.hot_reload` and detects
     sub-second writes that ``st_mtime`` (float seconds) misses.
     """
-    if not path.is_file():
+    mtime_ns = settings_file_mtime_ns(path)
+    if mtime_ns is None:
         return None, 0
-    mtime_ns = path.stat().st_mtime_ns
-    data = _safe_load_json(path)
+    data = _safe_load_json(path, require_access=require_access)
     return data, mtime_ns
 
 
 def _read_settings_target(name: str, path: Path) -> tuple[dict | None | object, int]:
     """Read a runtime settings target using that runtime's on-disk format."""
     if name != "kimi_settings":
-        return _read_with_mtime(path)
-    if not path.is_file():
+        return _read_with_mtime(path, require_access=True)
+    mtime_ns = settings_file_mtime_ns(path)
+    if mtime_ns is None:
         return None, 0
-    mtime_ns = path.stat().st_mtime_ns
     try:
         text = path.read_text(encoding="utf-8")
         tomllib.loads(text)
+    except PermissionError:
+        raise
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
         # Unreadable / undecodable / unparseable: degrade to the same
         # per-target error status as malformed JSON targets (#1229).
@@ -1585,6 +1606,8 @@ def _settings_write_destination(path: Path) -> Path:
     try:
         reached = os.stat(path)
         destination = Path(os.path.realpath(path, strict=True))
+    except PermissionError:
+        raise
     except FileNotFoundError:
         raise _SettingsLinkError("it points at a file that does not exist") from None
     except OSError as exc:
@@ -1594,6 +1617,181 @@ def _settings_write_destination(path: Path) -> Path:
     if not stat.S_ISREG(reached.st_mode):
         raise _SettingsLinkError("it points at a directory or another non-regular file")
     return destination
+
+
+class SettingsLinkError(ValueError):
+    """A configured settings path is a symbolic link that cannot be written through.
+
+    Raised by :func:`settings_write_path` for the writers other than the sync
+    (settings-copy, settings-migrate, the web rule routes, #3023). The message
+    names only the configured path: the link's destination can sit anywhere,
+    and a surface that shows it would disclose a path outside the project and
+    HOME. ``why`` is the reason alone, without any path, for surfaces that name
+    the file their own way.
+    """
+
+    def __init__(self, path: Path, why: str) -> None:
+        self.path = path
+        self.why = why
+        super().__init__(
+            f"{path} is a symbolic link that cannot be written through: {why}. The link "
+            f"and the file it points to were left untouched. Fix or remove the link, "
+            f"then retry."
+        )
+
+
+def settings_write_path(path: Path) -> Path:
+    """The file a write to the configured settings *path* lands on.
+
+    :func:`_settings_write_destination` for the writers that check every leg
+    before their first write: a non-link *path* unchanged, a link's
+    destination otherwise. Only the final component is followed, as the sync
+    follows it. Raises :class:`SettingsLinkError` for a link that cannot be
+    written through.
+    """
+    try:
+        return _settings_write_destination(path)
+    except _SettingsLinkError as exc:
+        raise SettingsLinkError(path, str(exc)) from None
+
+
+#: How a refusal names each of a project's settings files: fixed text, never
+#: a host path (a link's destination can sit outside the project and HOME).
+_SETTINGS_FILE_LABELS = {
+    "canonical": f"the canonical settings ({CANONICAL_SETTINGS_FILE})",
+    "project_shared": "the project_shared tier (.claude/settings.json)",
+    "project_local": "the project_local tier (.claude/settings.local.json)",
+}
+
+
+class SettingsAliasError(ValueError):
+    """A settings write would land on another settings file of the project.
+
+    A symlinked file is written through to its destination (#3023), so a tier
+    linked to the canonical, or to another tier, would let a writer edit that
+    file under the wrong role: strip canonical definitions in a migration's
+    clean-up, or write the tracked ``project_shared`` file as a private tier,
+    past the consent and privacy scan that file gets. ``why`` names the other
+    file by its fixed label only.
+    """
+
+    def __init__(self, path: Path, other: str) -> None:
+        self.path = path
+        self.why = (
+            f"is the same file as {_SETTINGS_FILE_LABELS[other]} of this project, through "
+            f"a symbolic link; writing it would edit that file under another file's "
+            f"safeguards, so nothing was written. Replace the link with a regular file"
+        )
+        super().__init__(f"{path} {self.why}.")
+
+
+def _settings_entry(path: Path) -> str:
+    """*path* as a directory entry: its parent resolved, its last name kept.
+
+    Two spellings of one entry (``/tmp/x/a`` and ``/private/tmp/x/a`` on
+    macOS, a home reached through a symlinked ancestor) come out equal, while
+    a symlink *at* the entry is not followed — that is what tells "the same
+    path" from "a link to that file".
+    """
+    absolute = os.path.abspath(path)
+    return os.path.join(os.path.realpath(os.path.dirname(absolute)), os.path.basename(absolute))
+
+
+def check_settings_alias(path: Path, write_path: Path, project_root: Path, role: str) -> None:
+    """Refuse a write whose file is another settings file of the project.
+
+    *role* is what *path* is configured as: ``"canonical"`` or a tier scope.
+    *write_path* (its destination) is compared, by ``os.path.realpath``, with
+    the project's other settings files — the canonical and the two project
+    tiers, each followed through its own link — and
+    :class:`SettingsAliasError` is raised on a match. One rule for every
+    pairing, checked before the first write and again under the locks.
+
+    The user tier is not among the files compared against: a project-side
+    file linked to it lands outside the project, which the host-write gates
+    already judge. Leaving it out also keeps this check off ``$HOME``, so a
+    worker thread running it reads no ambient home (#2211). A user tier
+    linked to a project file is still refused, as *path*.
+
+    An entry configured at the very same path is not an alias: with the
+    project rooted at HOME, the user and project_shared tiers are one entry
+    (however HOME is spelled), and writing it was never a link's doing.
+    """
+    mine = os.path.realpath(write_path)
+    entry = _settings_entry(path)
+    others = {
+        "canonical": project_root / CANONICAL_SETTINGS_FILE,
+        "project_shared": resolve_scope_path(project_root, "project_shared"),
+        "project_local": resolve_scope_path(project_root, "project_local"),
+    }
+    for other, other_path in others.items():
+        if other == role or _settings_entry(other_path) == entry:
+            continue
+        if os.path.realpath(other_path) == mine:
+            raise SettingsAliasError(path, other)
+
+
+def settings_lock_paths(*legs: tuple[Path, Path]) -> list[Path]:
+    """Sidecar lock paths for settings writes, in the order to take them.
+
+    Each leg is ``(configured path, write path)``. The configured path's
+    sidecar is the key every writer of that path takes; a symlinked leg also
+    takes its destination's, which is the key a writer configured with the
+    destination takes, so two paths aliasing one file exclude each other.
+    Sorted by their text and de-duplicated, the order
+    :func:`generate_all_settings` takes its pair in: every holder acquires in
+    one global order, so no wait cycle can form between them.
+    """
+    return sorted(
+        {_lock_path_for(path) for leg in legs for path in leg},
+        key=str,
+    )
+
+
+def _lock_unavailable_warning(configured: tuple[Path, ...], retry_hint: str) -> str:
+    """Warning for a sidecar lock that could not be established.
+
+    ``_file_lock`` raises ``OSError`` when the lock's file or directory cannot
+    be made or opened. A symlinked leg's sidecar sits beside the link's
+    destination, often in a dotfiles repository, which makes that directory a
+    new place for it to fail (#3023). The text names the configured paths only.
+    """
+    return (
+        f"a settings lock file could not be created or opened beside "
+        f"{' / '.join(str(p) for p in configured)} or the file a symbolic link there "
+        f"points to; nothing was written. Fix that directory, then retry. {retry_hint}"
+    )
+
+
+def _moved_leg_warning(
+    legs: tuple[tuple[Path, Path, str], ...], retry_hint: str, project_root: Path
+) -> str | None:
+    """Why the legs cannot be written now, read again under their locks.
+
+    Each leg is ``(configured path, planned write path, role)``, *role* being
+    ``"canonical"`` or a tier scope. A link that no longer names the planned
+    file names one whose sidecar is not held (and which no host gate judged);
+    one that can no longer be written through would be replaced; a leg that
+    now lands on another settings file of the project
+    (:func:`check_settings_alias`, which reads every link again) would be
+    written under the wrong file's safeguards. Either way nothing is written.
+    ``None`` when every leg still names its planned file.
+    """
+    for configured, planned, role in legs:
+        try:
+            current = settings_write_path(configured)
+        except SettingsLinkError as exc:
+            return f"{exc} Nothing was written."
+        if current != planned:
+            return (
+                f"{configured} was repointed while this write waited for its lock; "
+                f"nothing was written. {retry_hint}"
+            )
+        try:
+            check_settings_alias(configured, current, project_root, role)
+        except SettingsAliasError as exc:
+            return str(exc)
+    return None
 
 
 def _normalize_settings_target(name: str, data: dict) -> str:
@@ -1703,7 +1901,7 @@ def generate_all_settings(
             continue
 
         canonical_path = gen.canonical_source(project_root)
-        if not canonical_path.exists():
+        if stat_if_present(canonical_path) is None:
             results[name] = SettingsSyncResult(
                 status="skipped",
                 reason="no canonical source (.memtomem/settings.json)",
@@ -1813,7 +2011,7 @@ def generate_all_settings(
                 # this lock would prune the freshly stamped, owned tier rule
                 # as "no longer emitted". Same-literal statuses keep every
                 # stable state's result shape unchanged.
-                if not canonical_path.exists():
+                if stat_if_present(canonical_path) is None:
                     results[name] = SettingsSyncResult(
                         status="skipped",
                         reason="no canonical source (.memtomem/settings.json)",
@@ -1894,7 +2092,8 @@ def generate_all_settings(
                     continue
 
                 # Step 3: mtime check (concurrent-write guard)
-                if write_path.is_file() and write_path.stat().st_mtime_ns != existing_mtime_ns:
+                current_mtime_ns = settings_file_mtime_ns(write_path)
+                if current_mtime_ns is not None and current_mtime_ns != existing_mtime_ns:
                     results[name] = SettingsSyncResult(
                         status="aborted",
                         reason=f"{target_path} was modified by another "
@@ -1960,14 +2159,14 @@ def diff_settings(
             continue
 
         canonical_path = gen.canonical_source(project_root)
-        if not canonical_path.exists():
+        if stat_if_present(canonical_path) is None:
             results[name] = SettingsSyncResult(
                 status="skipped",
                 reason="no canonical source",
             )
             continue
 
-        raw = _safe_load_json(canonical_path)
+        raw = _safe_load_json(canonical_path, require_access=True)
         if raw is _MALFORMED:
             results[name] = SettingsSyncResult(
                 status="error",

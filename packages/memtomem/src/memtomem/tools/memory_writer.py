@@ -128,9 +128,10 @@ class JudgedSource:
     ``data`` is the bytes read, ``b""`` for a file that did not exist.
     ``identity`` is the read descriptor's ``(st_dev, st_ino)``, ``None`` when
     the filesystem cannot answer or there was no file. ``existed`` is whether
-    the read found a file. ``source_path`` is the path's resolution right after
-    the read: the preflight judges the bytes under it, and a new file is
-    created exactly there.
+    the read found a file. ``source_path`` is the path the read was bound to,
+    the caller's resolution (#2819), or, where the read could not be bound,
+    the path's resolution right after it: the preflight judges the bytes under
+    it, and a new file is created exactly there.
     """
 
     data: bytes
@@ -1560,34 +1561,101 @@ def _pre_image_of(f: IO[bytes], *, bounded: bool) -> PreImage:
 def read_for_append(file_path: Path) -> JudgedSource:
     """Read ``file_path`` for an append that may create it: what the preflight judges.
 
-    The bytes and identity come off one descriptor, as :func:`read_pre_image`
-    takes them, or ``b""`` and no identity when there is no file yet: a file
-    that does not exist holds nothing. A path that opens as something other
-    than a regular file raises ``UnsupportedSourceError``; one that does not
-    open raises its own ``OSError``. The size is not limited: the preflight
-    judges the whole file, and a refusal there holds the source's chunks,
-    which a size refusal ahead of it would skip. The append refuses a file
-    past the size the indexer reads at its own open (:func:`append_blocks`,
-    #3916). The resolution
-    follows at once and is the path the preflight judges the bytes under
-    (``source_path``); a resolution that raises ``OSError`` gives ``file_path``
-    as given. Call it as one worker-thread call, so
-    the caller has no ``await`` between the read and the resolution.
+    ``file_path`` is the resolution the caller computed and ran its gates on
+    (the scope, the tier's confirmation, the write guard). The read is bound
+    to that path, never to whatever stands on it by now (#2819, #3327): a
+    caller takes its locks after its gates, so another process can put a link
+    on the path in between, and a read that followed it would hand the
+    preflight, the append (#3289) and the re-index (#3320) a file in a scope
+    nobody judged.
+
+    - Where :data:`_WALKS`, the path is walked from its root one component at a
+      time by descriptor, each opened ``O_NOFOLLOW``, and the leaf is opened
+      ``O_NOFOLLOW`` under the last one, as :func:`read_bound_pre_image` reads
+      a stored key. A link or a non-directory anywhere on the path raises
+      :class:`SourcePathChangedError` with nothing read.
+    - Otherwise (no ``dir_fd``, as on Windows) the path is opened, and the
+      path of the file the descriptor holds, asked of the descriptor itself,
+      must name ``file_path`` before anything is read off it
+      (:func:`_read_append_by_handle`). Where the platform cannot name it, the
+      read is not bound: it is the read by path this replaced, judged under
+      its resolution right after.
+
+    A missing leaf, or a missing directory on the path, is a new file:
+    ``b""``, no identity. The bytes and identity come off one descriptor; the
+    size is not limited: the preflight judges the whole file, and a refusal
+    there holds the source's chunks, which a size refusal ahead of it would
+    skip. The append refuses a file past the size the indexer reads at its
+    own open (:func:`append_blocks`, #3916). A path that opens as something
+    other than a regular file raises ``UnsupportedSourceError``; one that is
+    not absolute raises :class:`SourcePathChangedError`.
+
+    ``source_path`` is ``file_path`` itself, the path the read was bound to
+    (except in the unbound read above): no resolution is taken after the read,
+    so a new file is created exactly where the caller judged it.
+
+    What this does not bind: a link on the path only while the caller's gates
+    ran and gone before this read, since the gates look the path up on their
+    own; and, on Windows, a directory on the path of a new file replaced
+    between this read and the create (:func:`_create_judged_by_path`).
     """
+    if not file_path.is_absolute():
+        raise SourcePathChangedError(
+            f"{file_path.name}: the path to read is not absolute; nothing was written"
+        )
+    source_path = file_path
     try:
-        pre: PreImage | None = read_pre_image(file_path, bounded=False)
+        if _WALKS:
+            pre: PreImage | None = _read_by_walk(file_path, bounded=False)
+        else:
+            pre, source_path = _read_append_by_handle(file_path)
     except FileNotFoundError:
         pre = None
-    try:
-        source_path = resolve_path(file_path)
-    except OSError:
-        source_path = file_path
     return JudgedSource(
         data=b"" if pre is None else pre.data,
         identity=None if pre is None else pre.identity,
         existed=pre is not None,
         source_path=source_path,
     )
+
+
+def _read_append_by_handle(path: Path) -> tuple[PreImage, Path]:
+    """:func:`read_for_append`'s read without a walk: the bytes and the path to judge them under.
+
+    Opened by path, so the descriptor is asked which file it holds, and that
+    must name ``path`` (:func:`_path_form`) before anything is read off it.
+    Where the platform cannot say, the read is the unbound read by path, and
+    its resolution right after is the path returned (an ``OSError`` gives
+    ``path``), so bytes that came through a link are judged and held under the
+    file they came from. Unlike :func:`_read_by_handle`, which a chunk rewrite
+    uses, that is not a refusal: an append must keep working on a filesystem
+    that cannot name a handle.
+
+    A directory standing at the path, which Windows answers with ``EACCES`` at
+    the open, is a path that changed, as :func:`_open_existing` reads it;
+    a genuine permission error raises as it came.
+    """
+    try:
+        f = open(path, "rb", opener=_open_read_only)
+    except OSError as exc:
+        _refuse_changed_path(path, exc)
+        if isinstance(exc, PermissionError) and os.path.isdir(path):
+            raise SourcePathChangedError(_CHANGED_PATH.format(key=path.name)) from exc
+        raise
+    with f:
+        held = _descriptor_path(f.fileno())
+        if held is None:
+            pre = _pre_image_of(f, bounded=False)
+            try:
+                return pre, resolve_path(path)
+            except OSError:
+                return pre, path
+        if _path_form(held) != _path_form(str(path)):
+            raise SourcePathChangedError(
+                f"{path.name}: the file that was opened is not the one at this path; "
+                "nothing was written"
+            )
+        return _pre_image_of(f, bounded=False), path
 
 
 def read_bound_pre_image(key: Path) -> tuple[PreImage, Path]:
@@ -1628,7 +1696,7 @@ def read_bound_pre_image(key: Path) -> tuple[PreImage, Path]:
     if not key.is_absolute():
         raise SourcePathChangedError(f"{key} is not an absolute path; nothing was written")
     if _WALKS:
-        pre = _read_by_walk(key)
+        pre = _read_by_walk(key, bounded=True)
         return pre, _walked_resolution(key)
     return _read_by_handle(key), key
 
@@ -1744,8 +1812,12 @@ def _windows_handle_path(fd: int) -> str | None:
     return buf.value
 
 
-def _read_by_walk(key: Path) -> PreImage:
-    """:func:`read_bound_pre_image`'s read, by descriptor from the root, following no link."""
+def _read_by_walk(key: Path, *, bounded: bool) -> PreImage:
+    """Read ``key`` by descriptor from the root, following no link.
+
+    For :func:`read_bound_pre_image` (``bounded``, a rewrite's size limit) and
+    :func:`read_for_append` (unbounded: the preflight judges the whole file).
+    """
     try:
         dir_fd = os.open(key.anchor, _O_WALK | _O_DIRECTORY)
     except OSError as exc:
@@ -1785,7 +1857,7 @@ def _read_by_walk(key: Path) -> PreImage:
         raw.close()
         raise
     with f:
-        return _pre_image_of(f, bounded=True)
+        return _pre_image_of(f, bounded=bounded)
 
 
 _CHANGED_PATH = "{key}: a link or a non-directory stands on its path; nothing was written"

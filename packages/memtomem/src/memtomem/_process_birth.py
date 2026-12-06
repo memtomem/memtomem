@@ -27,6 +27,19 @@ payload — not that it still holds the lock. It is a practical identity, not a 
   closes the window between the check and the signal there, since Windows does not
   reuse a pid while any handle to the old process is open.
 
+**Between the check and the signal** (#3926). On Linux 5.3+, when Python exposes both
+``os.pidfd_open`` and ``signal.pidfd_send_signal``, :func:`pinned_process` opens a pidfd
+before it reads the token and signals through it. The descriptor stays bound to the
+process it was opened for even when the number passes to another process, so no signal
+sent through it reaches whoever holds the number now: a pid reused after the open
+usually reads a different token and is refused, and when it does not (the same-tick
+collision above) the signal still goes to the descriptor's process, which has exited
+(once it is reaped, the send fails with ``ESRCH``). On Windows the handle does the same.
+Where no pidfd is offered — macOS, a kernel before 5.3 (``ENOSYS``), a syscall filter
+that blocks ``pidfd_open`` (``ENOSYS`` or ``EPERM``), a Python without those functions —
+the stop signals the number, and a pid reused between the check and the signal remains
+a residual window.
+
 Other platforms have no reader: :func:`process_birth` returns ``None`` and nothing is
 signalled.
 
@@ -37,7 +50,9 @@ server's startup path can import it on every OS.
 from __future__ import annotations
 
 import contextlib
+import errno
 import os
+import signal
 import sys
 from collections.abc import Iterator
 from pathlib import Path
@@ -260,22 +275,65 @@ def _windows_birth(pid: int) -> str | None:
 
 # ── signalling ──────────────────────────────────────────────────────────
 
+# ``pidfd_open`` errors read as "this platform offers no pidfd", and the stop signals the
+# number as on macOS: ``ENOSYS`` (a kernel before 5.3, or a syscall filter) and ``EPERM``
+# (``pidfd_open(2)`` lists no permission check; a seccomp filter is one source of it).
+# Any other failure to open one refuses the signal instead of falling back to the number
+# on a kernel that has pidfd.
+_PIDFD_UNAVAILABLE = frozenset({errno.ENOSYS, errno.EPERM})
+
+
+def _pidfd_open(pid: int) -> int | None:
+    """A pidfd for *pid*, or ``None`` where this platform has no pidfd API. May raise."""
+    if (
+        sys.platform == "linux"
+        and hasattr(os, "pidfd_open")
+        and hasattr(signal, "pidfd_send_signal")
+    ):
+        return os.pidfd_open(pid)
+    return None
+
 
 class PinnedProcess:
     """A process verified as the one that recorded *birth*, for the length of a block.
 
     On Windows the handle opened for the check stays open until the block ends, so the
     pid cannot be reused while it is signalled, waited on and escalated; :meth:`still_recorded`
-    asks that same handle. POSIX has no portable way to hold a pid (``pidfd`` is
-    Linux-only), so there it reads the token again, and a pid reused between that read
-    and the signal remains a residual window.
+    asks that same handle. On Linux with pidfd, :meth:`send_signal` signals through the
+    descriptor opened before the check (see the module). Elsewhere it signals the number,
+    and :meth:`still_recorded` reads the token again; a pid reused between that read and
+    the signal remains a residual window.
     """
 
-    def __init__(self, pid: int, birth: str, *, kernel32: Any = None, handle: Any = None):
+    def __init__(
+        self,
+        pid: int,
+        birth: str,
+        *,
+        kernel32: Any = None,
+        handle: Any = None,
+        pidfd: int | None = None,
+    ):
         self.pid = pid
         self.birth = birth
         self._kernel32 = kernel32
         self._handle = handle
+        self._pidfd = pidfd
+        self._released = False
+
+    def send_signal(self, sig: int) -> None:
+        """Send *sig*: through the pidfd when one is held, else to the number.
+
+        Raises what ``os.kill`` raises (``ProcessLookupError`` for a process that is gone,
+        ``PermissionError``, other ``OSError``). A failed pidfd send is never retried by
+        number, and a target used after its block sends nothing.
+        """
+        if self._released:
+            raise RuntimeError("a pinned process is signalled only inside its block")
+        if sys.platform == "linux" and self._pidfd is not None:
+            signal.pidfd_send_signal(self._pidfd, sig)
+            return
+        os.kill(self.pid, sig)
 
     def still_recorded(self) -> bool:
         """Whether the process is still running and still the recorded generation."""
@@ -299,7 +357,32 @@ def pinned_process(pid: int | None, birth: str | None) -> Iterator[PinnedProcess
         yield None
         return
     if not _IS_WINDOWS:
-        yield PinnedProcess(pid, birth) if is_recorded_process(pid, birth) else None
+        # The descriptor first, the token second (#3926). The token decides whether to
+        # send at all; the descriptor decides where a send goes: to the process that held
+        # the pid when it opened, never to one that takes the pid later. (A later process
+        # that matches the token, the same-tick collision of the module docstring, is
+        # therefore not reached either.)
+        refused = False
+        pidfd: int | None = None
+        try:
+            pidfd = _pidfd_open(pid)
+        except OSError as exc:
+            refused = exc.errno not in _PIDFD_UNAVAILABLE
+        except OverflowError:
+            # ``_valid_pid`` admits a Windows DWORD; Linux's ``pid_t`` is signed.
+            refused = True
+        if refused:
+            yield None
+            return
+        target: PinnedProcess | None = None
+        try:
+            target = PinnedProcess(pid, birth, pidfd=pidfd)
+            yield target if is_recorded_process(pid, birth) else None
+        finally:
+            if target is not None:
+                target._released = True
+            if pidfd is not None:
+                os.close(pidfd)
         return
     try:
         kernel32 = _kernel32()
@@ -310,11 +393,16 @@ def pinned_process(pid: int | None, birth: str | None) -> Iterator[PinnedProcess
     if not handle:
         yield None
         return
+    pinned: PinnedProcess | None = None
     try:
         try:
             verified = _windows_token(kernel32, handle) == birth
         except _QUERY_ERRORS:
             verified = False
-        yield PinnedProcess(pid, birth, kernel32=kernel32, handle=handle) if verified else None
+        if verified:
+            pinned = PinnedProcess(pid, birth, kernel32=kernel32, handle=handle)
+        yield pinned
     finally:
+        if pinned is not None:
+            pinned._released = True
         kernel32.CloseHandle(handle)

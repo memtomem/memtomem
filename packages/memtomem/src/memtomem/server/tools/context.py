@@ -16,6 +16,8 @@ import asyncio
 from pathlib import Path
 from typing import cast
 
+from memtomem._file_access import inaccessible_path_message
+from memtomem.errors import ConfigPathAccessError
 from memtomem._runtime_paths import scrub_text
 from memtomem.config import TargetScope
 from memtomem.context.error_redact import (
@@ -107,7 +109,7 @@ def _redact_reason(reason: str | None, *roots: Path) -> str:
     return scrub_text(_redact_reason_unescaped(reason, *roots))
 
 
-def _resolve_mcp_scope(override: str | None = None) -> str:
+def _resolve_mcp_scope(override: str | None = None, *, require_access: bool = False) -> str:
     """Return the resolved ``hooks.target_scope`` for an MCP tool call.
 
     A per-call override wins. Otherwise this builds a fresh config and
@@ -125,8 +127,11 @@ def _resolve_mcp_scope(override: str | None = None) -> str:
             )
         return override
     cfg = Mem2MemConfig()
-    load_config_d(cfg, quiet=True)
-    load_config_overrides(cfg, migrate=False)
+    try:
+        load_config_d(cfg, quiet=True, require_access=require_access)
+        load_config_overrides(cfg, migrate=False, require_access=require_access)
+    except ConfigPathAccessError as exc:
+        raise ValueError(_redact_reason(str(exc))) from exc
     return cfg.hooks.target_scope
 
 
@@ -384,6 +389,14 @@ async def mem_context_diff(
             to infer from, so callers must pass ``scope`` explicitly to
             target a non-default tier.
     """
+    root = _tool_project_root(ctx)
+    try:
+        return await _context_diff(root, include, scope)
+    except PermissionError as exc:
+        return f"Error: {_redact_reason(inaccessible_path_message(exc.filename), root)}"
+
+
+async def _context_diff(root: Path, include: str, scope: str) -> str:
     from memtomem.context.agents import diff_agents
     from memtomem.context.commands import diff_commands
     from memtomem.context.detector import detect_agent_files
@@ -392,7 +405,6 @@ async def mem_context_diff(
     from memtomem.context.skills import diff_skills
 
     inc = _parse_include(include)
-    root = _tool_project_root(ctx)
     artifact_scope = _resolve_artifact_mcp_scope(scope)
     ctx_path = root / CONTEXT_FILENAME
 
@@ -470,7 +482,7 @@ async def mem_context_diff(
         # on unrelated misconfiguration. Artifact-only callers (no
         # ``settings`` in ``include``) must not pay that cost or see
         # that failure.
-        settings_scope = _resolve_mcp_scope(scope.strip() or None)
+        settings_scope = _resolve_mcp_scope(scope.strip() or None, require_access=True)
         # Cross-tier duplicate-hook warnings, matching the CLI
         # ``_print_settings_diff`` which prints them before the rows.
         dup_warnings = _settings_dup_tier_warnings(root, settings_scope)

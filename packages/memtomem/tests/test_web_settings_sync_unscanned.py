@@ -460,7 +460,7 @@ async def test_a_tier_under_an_unsearchable_directory_is_reported(
 ) -> None:
     """#2476: such a tier used to raise; since then it is skipped, and the
     skip must be reported rather than silent. The selected target is the user
-    tier, which stays readable (an unreadable *target* still raises, by design)."""
+    tier, which stays readable while the diagnostic lists the unsearchable tiers."""
     _write_canonical_hook(project_root)
     claude_dir = project_root / ".claude"
     _write(claude_dir / "settings.json", json.dumps({"hooks": {}}))
@@ -474,3 +474,30 @@ async def test_a_tier_under_an_unsearchable_directory_is_reported(
     rows = _rows_by_tier(response.json())
     assert rows["project_shared"]["reason"] == "unreadable", rows
     assert rows["project_local"]["reason"] == "unreadable", rows
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or getattr(os, "geteuid", lambda: 0)() == 0,
+    reason="requires enforced POSIX mode bits",
+)
+@pytest.mark.parametrize("method", ["GET", "POST"])
+@pytest.mark.parametrize("denied", [".claude", ".memtomem", ".claude/settings.local.json"])
+async def test_required_settings_path_returns_permission_error(
+    client, project_root, method, denied
+):
+    _write_canonical_hook(project_root)
+    target = project_root / ".claude/settings.local.json"
+    _write(target, '{"keep":true}')
+    path = project_root / denied
+    mode = path.stat().st_mode
+    path.chmod(0)
+    try:
+        response = await client.request(method, "/api/settings-sync?target_scope=project_local")
+    finally:
+        path.chmod(mode)
+    assert response.status_code == 403, response.text
+    detail = response.json()["detail"]
+    assert detail["error_kind"] == "permission"
+    assert "not accessible" in detail["message"] and denied in detail["message"]
+    assert str(project_root) not in response.text
+    assert target.read_text() == '{"keep":true}'
