@@ -84,6 +84,10 @@ reviewed all four pairs at or above 0.92 and found three near-copies. The
 0.90–0.92 band added three plausible near-copies and one false positive.
 [Maintainer's corpus review and three-heading conflict comparison](https://github.com/memtomem/memtomem/issues/2468#issuecomment-5697241689)
 
+The [stored-vector candidate review](./STORED_DEDUP_REVIEW.md) breaks down
+the earlier operational sample by score band and compares the old and new
+probes on published skill files whose source text can be inspected.
+
 This fixture holds the heading shape constant and isolates each pair from
 other neighbours. Estimating precision or recall in use would require
 independently labelled notes sampled at their natural frequency, with
