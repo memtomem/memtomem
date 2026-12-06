@@ -903,7 +903,7 @@ class IndexEngine:
         # walk did, or it would re-exclude what discovery kept (#2486).
         walk_root = path if path.is_dir() else None
 
-        async def _bounded(fp: Path) -> IndexFileResult:
+        async def _bounded(fp: Path, on_mutation: Callable[[], None]) -> IndexFileResult:
             # ``engine_serialized=False``: take this file's L2 sidecar but not
             # L3, so the run stays ``_FILE_CONCURRENCY``-way parallel while
             # still serializing per file against other processes and other
@@ -921,6 +921,7 @@ class IndexEngine:
                 engine_serialized=False,
                 walk_root=walk_root,
                 index_roots=index_roots,
+                on_mutation=on_mutation,
             )
             return result
 
@@ -941,19 +942,30 @@ class IndexEngine:
         # so a stopped worker never drops a file without a trace.
         raw_results: list[IndexFileResult | BaseException | None] = [None] * len(files)
         cursor = 0
+        unreported_mutations = False
 
         async def _worker() -> None:
-            nonlocal cursor
+            nonlocal cursor, unreported_mutations
+            mutated = False
+
+            def note_mutation() -> None:
+                nonlocal mutated
+                mutated = True
+
             while cursor < len(files):
                 i = cursor
                 cursor += 1
+                mutated = False
                 try:
-                    raw_results[i] = await _bounded(files[i])
+                    raw_results[i] = await _bounded(files[i], note_mutation)
                 except asyncio.CancelledError as exc:
                     raw_results[i] = exc
                     raise
                 except Exception as exc:
                     raw_results[i] = exc
+                finally:
+                    if mutated and not isinstance(raw_results[i], dict):
+                        unreported_mutations = True
 
         async with asyncio.TaskGroup() as workers:
             for _ in range(min(_FILE_CONCURRENCY, len(files))):
@@ -1059,8 +1071,9 @@ class IndexEngine:
             namespaces_restored_from_name=tally.restored_from_name,
             day_file_names_undecoded=tally.undecoded_names,
             chunks_missing_vectors=missing_vectors,
-            mutated=any(r.get("mutated", False) for r in file_results),
+            mutated=unreported_mutations or any(r.get("mutated", False) for r in file_results),
             scope_held=any(r.get("scope_held", False) for r in file_results),
+            unreported_mutations=unreported_mutations,
         )
 
     async def resolve_namespaces_for(
@@ -1381,6 +1394,7 @@ class IndexEngine:
         relink_key: str | None = None,
         append_region: AppendRegion | None = None,
         written_source: WrittenSource | None = None,
+        on_mutation: Callable[[], None] | None = None,
     ) -> tuple[IndexFileResult, float]:
         """Run ``_index_file`` under the L2 sidecar → L3 ``_index_lock`` pair.
 
@@ -1389,6 +1403,10 @@ class IndexEngine:
         (#1574 item 6, #2105). Returns the raw per-file result plus the
         duration (ms) of the indexing work itself — measured inside the locks,
         so lock-wait time is excluded.
+
+        Bulk callers can observe a durable mutation even when later work
+        raises before the file returns its result. The observer may run more
+        than once for a file and must not raise.
 
         ``engine_serialized=False`` takes the sidecar (L2) but NOT
         ``_index_lock`` (L3) — the bulk path, whose files run
@@ -1502,6 +1520,7 @@ class IndexEngine:
                     written_source=written_source,
                     opened=opened,
                     read_key=hold_key,
+                    on_mutation=on_mutation,
                 )
             except PrivacyRejection as exc:
                 await self._hold_blocked_source(path, exc)
@@ -1520,6 +1539,8 @@ class IndexEngine:
             finally:
                 if opened is not None:
                     opened.close()
+            if result.get("mutated") and on_mutation is not None:
+                on_mutation()
             # A held source is visible again only after the current contents
             # have been validated/indexed. Receipt hits take this path without
             # embedding; failed, excluded and unreadable paths keep the hold.
@@ -1552,6 +1573,8 @@ class IndexEngine:
                     released = False
                 if released:
                     result["mutated"] = True
+                    if on_mutation is not None:
+                        on_mutation()
             return result, (time.monotonic() - start) * 1000
 
         # Engine-wide file-pipeline slot, ALWAYS acquired above L2 (#2105).
@@ -2799,6 +2822,7 @@ class IndexEngine:
         written_source: WrittenSource | None = None,
         opened: IO[bytes] | None = None,
         read_key: str | None = None,
+        on_mutation: Callable[[], None] | None = None,
     ) -> IndexFileResult:
         # ``read_key`` is the source's key as ``_index_file_locked`` took it,
         # before the ``stat`` below: where the read finds something other than a
@@ -3707,6 +3731,15 @@ class IndexEngine:
                         receipt_policy,
                         self._embedder.dimension,
                     )
+        # Both metadata mutators report changes, not just attempted updates.
+        # Notify the bulk worker now that the transaction has committed, before
+        # logging and the asynchronous summary refresh can lose the result.
+        mutated = bool(
+            diff_result.to_delete or persisted_upserts or ranges_changed or metadata_changed
+        )
+        if mutated and on_mutation is not None:
+            on_mutation()
+
         logger.info(
             "source_index completed pid=%d source=%s generation=%s chunk_ms=%.1f "
             "total_ms=%.1f embedded=%d reused=%d read_ms=%.1f embed_ms=%.1f db_ms=%.1f policy=%s",
@@ -3721,15 +3754,6 @@ class IndexEngine:
             embed_ms,
             (time.monotonic() - database_started) * 1000,
             receipt_policy[:12],
-        )
-
-        # Both metadata mutators return the count of rows they actually
-        # changed, so a run whose diff bucketed rows as metadata-only but
-        # found every column already current still reports ``mutated=False``
-        # (#2141). ``to_delete``/``to_upsert`` are non-empty only when there
-        # is real work, so their length is signal enough.
-        mutated = bool(
-            diff_result.to_delete or persisted_upserts or ranges_changed or metadata_changed
         )
 
         # The namespace write is committed as of here. Capture the decision
