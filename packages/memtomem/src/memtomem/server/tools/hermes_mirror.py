@@ -160,13 +160,25 @@ def _expired(stage: str) -> RetryableError:
 
 
 def _destination_refusal(
-    app: AppContext, base: Path, dest: Path, owner: str, mirror_target: str
+    app: AppContext,
+    base: Path,
+    dest: Path,
+    owner: str,
+    mirror_target: str,
+    *,
+    checked: list[Path] | None = None,
 ) -> str | None:
     """Why ``dest`` may not take the mirror file, judged on the path as given.
 
     ``refuse_replace_target`` judges the leaf link and the read-only and exclude
     rules on the lexical path; ``resolve_scope_target`` then must land exactly
     on it, so a link anywhere under ``hermes-mirror/`` refuses too.
+
+    With no refusal, the resolution that was compared is appended to
+    ``checked`` when given: the path the render's preflight reads, bound to it
+    (``read_for_append``, #2819). ``dest`` equals it under ``Path`` equality,
+    which on Windows ignores case, while the read compares the open file's own
+    path case kept.
     """
     why = refuse_replace_target(dest, app.index_engine)
     if why == "symlink":
@@ -186,6 +198,8 @@ def _destination_refusal(
         return f"Error: {exc}"
     if resolved != dest:
         return f"Error: {_SYMLINK_TARGET_DETAIL}"
+    if checked is not None:
+        checked.append(resolved)
     return None
 
 
@@ -229,9 +243,20 @@ async def _commit(
 
 
 async def _render(
-    app: AppContext, *, owner: str, mirror_target: str, dest: Path, session_id: str | None
+    app: AppContext,
+    *,
+    owner: str,
+    mirror_target: str,
+    dest: Path,
+    checked_dest: Path,
+    session_id: str | None,
 ) -> dict[str, Any]:
-    """Render the target if it is pending; the caller holds the file's locks."""
+    """Render the target if it is pending; the caller holds the file's locks.
+
+    ``checked_dest`` is ``dest``'s resolution as the caller's last
+    :func:`_destination_refusal` compared it, under these locks: the preflight
+    reads that path.
+    """
     from memtomem.context._atomic import atomic_write_text
     from memtomem.indexing.engine import PrivacyRejection
     from memtomem.tools.memory_mutation import preflight_refusal
@@ -264,7 +289,7 @@ async def _render(
             out.update(rendered=True)
             return out
         refusal, _ = await preflight_refusal(
-            app.index_engine, dest, op=_OP_LABEL, needs_valve=False, surface="mcp"
+            app.index_engine, checked_dest, op=_OP_LABEL, needs_valve=False, surface="mcp"
         )
         if refusal is not None:
             return failed(refusal)
@@ -447,7 +472,8 @@ async def mem_hermes_mirror_apply(
             raise RetryableError(
                 "another writer holds the mirror file; nothing was stored"
             ) from None
-        refusal = _destination_refusal(app, base, dest, owner, target)
+        checked: list[Path] = []
+        refusal = _destination_refusal(app, base, dest, owner, target, checked=checked)
         if refusal:
             return refusal
         committed = await _commit(
@@ -467,7 +493,12 @@ async def mem_hermes_mirror_apply(
                     "this mirror target. Nothing was stored."
                 )
         rendered = await _render(
-            app, owner=owner, mirror_target=target, dest=dest, session_id=session_id
+            app,
+            owner=owner,
+            mirror_target=target,
+            dest=dest,
+            checked_dest=checked[0],
+            session_id=session_id,
         )
 
     previous: str | None = None

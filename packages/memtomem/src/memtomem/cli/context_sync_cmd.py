@@ -6,6 +6,8 @@ from pathlib import Path
 
 import click
 
+from memtomem.cli._errors import translate_path_access_errors
+
 from memtomem.cli._context_facade import context_cmd as _ctx
 from memtomem.cli.context_options import _LABEL_OPTION, _SCOPE_OPTION, _SYNC_INCLUDE_OPTION
 from memtomem.context._runtime_targets import KNOWN_RUNTIMES
@@ -168,6 +170,7 @@ def sync_cmd(
     click.secho("Pushed.", fg="green")
 
 
+@translate_path_access_errors()
 def _run_sync_legs(
     root: Path,
     *,

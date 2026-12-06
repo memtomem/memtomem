@@ -381,13 +381,15 @@ async def preflight_refusal(
     """
     from memtomem.tools.memory_writer import JudgedSource, read_for_append
 
+    # Nothing was read on a refusal below, so nothing was judged: the callers
+    # use ``judged`` only when there is no refusal.
+    unread = JudgedSource(data=b"", identity=None, existed=True, source_path=path)
     try:
         judged = await asyncio.to_thread(read_for_append, path)
     except UnsupportedSourceError as exc:
-        # Nothing was read, so nothing was judged: the callers use ``judged``
-        # only when there is no refusal.
-        unread = JudgedSource(data=b"", identity=None, existed=True, source_path=path)
         return f"Error: {exc}", unread
+    except SourcePathChangedError:
+        return f"Error: {unverified_read_detail(op, path)}", unread
     preflight = await asyncio.to_thread(
         index_engine.preflight_mutation, path, judged.data, source_path=judged.source_path
     )
@@ -397,6 +399,20 @@ async def preflight_refusal(
     if preflight.relinked:
         await index_engine.hold_relinked_mutation(path, preflight)
     return preflight.blocker(op, path.name, needs_valve=needs_valve), judged
+
+
+def unverified_read_detail(op: str, path: Path) -> str:
+    """The refusal for an append whose read found a link or a non-directory on its path.
+
+    ``memory_writer.read_for_append`` binds the read to the path the caller
+    resolved and gated (#2819), so the path changed after that check: the
+    write is refused before anything is read, judged or held. Names the file
+    by its name only, never the path a link leads to.
+    """
+    return (
+        f"{op} refused: {path.name} changed on its path after it was checked, so it could "
+        "not be verified for reading; nothing was written."
+    )
 
 
 async def refuse_changed_append(index_engine, path: Path, judged: JudgedSource, *, op: str) -> str:

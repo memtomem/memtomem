@@ -188,8 +188,9 @@ async def test_a_pipe_at_the_mirror_file_leaves_the_operation_accepted(mirror, m
     """The refusal speaks of the file only: the operation is already stored (#3805)."""
     await mirror(op="add", content="First.", ts=1)
     file = _file(mirror)
-    reads, rescues, read = _read_after(_put_fifo, memory_writer.read_pre_image)
-    monkeypatch.setattr(memory_writer, "read_pre_image", read)
+    # The render's preflight reads through the append's reader (#2819).
+    reads, rescues, read = _read_after(_put_fifo, memory_writer.read_for_append)
+    monkeypatch.setattr(memory_writer, "read_for_append", read)
 
     reply = json.loads(await mirror(op="add", content="Second.", ts=2))
 
@@ -207,6 +208,51 @@ async def test_a_pipe_at_the_mirror_file_leaves_the_operation_accepted(mirror, m
     file.unlink()
     assert json.loads(await mirror(op="reconcile"))["rendered"] is True
     assert "Second." in file.read_text(encoding="utf-8")
+
+
+async def test_the_render_reads_the_destination_its_last_check_resolved(mirror, monkeypatch):
+    """The preflight is bound to the resolution the under-lock check compared (#2819).
+
+    Not to the lexical ``dest``: the two are equal as ``Path`` objects, which on
+    Windows ignores case, while the bound read compares the open file's own
+    path with case kept.
+    """
+    import memtomem.server.tools.hermes_mirror as hm
+
+    await mirror(op="add", content="First.", ts=1)
+    checked: list[Path] = []
+    real_resolve = hm.resolve_scope_target
+
+    def resolve(*args, **kwargs):
+        checked.append(real_resolve(*args, **kwargs))
+        return checked[-1]
+
+    reads: list[Path] = []
+    real_read = memory_writer.read_for_append
+
+    def read(path):
+        reads.append(path)
+        return real_read(path)
+
+    monkeypatch.setattr(hm, "resolve_scope_target", resolve)
+    monkeypatch.setattr(memory_writer, "read_for_append", read)
+
+    reply = json.loads(await mirror(op="add", content="Second.", ts=2))
+
+    assert reply["rendered"] is True, reply
+    assert len(checked) == 2 and len(reads) == 1
+    assert reads[0] is checked[-1]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="a case-only rename needs Windows")
+async def test_a_mirror_file_renamed_in_another_case_still_renders(mirror):
+    await mirror(op="add", content="First.", ts=1)
+    file = _file(mirror)
+    file.rename(file.with_name(file.name.upper()))
+
+    reply = json.loads(await mirror(op="add", content="Second.", ts=2))
+
+    assert reply["rendered"] is True, reply
 
 
 async def test_a_cancelled_write_holds_the_lock_until_its_thread_is_done(mirror, monkeypatch):

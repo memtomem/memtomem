@@ -19,8 +19,9 @@ always the model id: fastembed downloads many built-in models from its
 ``sources.hf`` mirror (``sentence-transformers/all-MiniLM-L6-v2`` caches
 under ``models--qdrant--all-MiniLM-L6-v2-onnx``), and the model file name
 comes from the catalog too (``BAAI/bge-small-en-v1.5`` ships
-``model_optimized.onnx``) (#2585). ``Path.exists`` follows symlinks, so the
-underlying blobs must be there too.
+``model_optimized.onnx``) (#2585). The underlying blobs of symlinked files
+must be there too. Readiness checks file presence. The GTE loader verifies
+the contents once when it constructs the reranker.
 
 A cache written by fastembed 0.8 or earlier can hold a model a second way.
 Those versions downloaded a tarball from Google Cloud Storage when the
@@ -41,8 +42,8 @@ fastembed only reads that directory when no Hugging Face snapshot is found
 locally. Online it then downloads from Hugging Face again, and uses the
 directory only if that fails, so the next load is a download and readiness
 does not count the directory. With ``HF_HUB_OFFLINE`` set it goes straight to
-the directory, for every catalog entry (including the custom ``BAAI/bge-m3``,
-or a reranker), and readiness counts a complete one (#2594).
+the directory for unpinned catalog entries (including the custom ``BAAI/bge-m3``
+and built-in rerankers), and readiness counts a complete one (#2594).
 
 This is an approximation of fastembed's loader, kept small on purpose: the
 answer only picks the ``downloading`` or ``loading`` label while a load runs.
@@ -68,13 +69,14 @@ Approximate-size lookups for the readiness banner live in the sibling
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from typing import NamedTuple
 
 # Re-exported for backwards compatibility with the readiness endpoint
 # import site. Source of truth is ``embedding/aliases.py``.
 from memtomem.embedding.aliases import approx_size_mb as approx_size_mb
+from memtomem.embedding.fastembed_cache import fastembed_offline
+from memtomem.embedding.gte_reranker import GTE_MULTILINGUAL_RERANKER, GTE_REVISION, GTE_SHA256
 
 # Files a snapshot needs besides its model files, by how the model is loaded.
 #
@@ -129,7 +131,7 @@ def _gcs_dir_name(catalog_model: str, deprecated_tar_struct: bool) -> str:
 
 
 def _pinned_spec(model_id: str) -> _CacheSpec | None:
-    # Same predicates the loader uses to decide whether to pin (onnx.py), so
+    # Same predicates the embedder and reranker use to decide whether to pin, so
     # readiness checks the revision the loader will actually open.
     from memtomem.embedding.profiles import (
         E5_MODEL,
@@ -146,6 +148,8 @@ def _pinned_spec(model_id: str) -> _CacheSpec | None:
         return _CacheSpec(
             MINILM_REPO, MINILM_REVISION, ("model.onnx",), markers=_PINNED_MARKER_FILES
         )
+    if model_id.lower() == GTE_MULTILINGUAL_RERANKER:
+        return _CacheSpec(GTE_MULTILINGUAL_RERANKER, GTE_REVISION, tuple(GTE_SHA256), markers=())
     return None
 
 
@@ -161,16 +165,12 @@ def _catalog_spec(model_id: str) -> _CacheSpec | None:
             _register_custom_models_if_needed,
             _static_catalog_ids,
         )
-        from memtomem.search.reranker.fastembed import ensure_custom_reranker_registered
     except ImportError:
         return None
 
     # The embedder registers E5 and bge-m3 on first load; until then the
     # catalog lacks them, and bge-m3's ``model.onnx_data`` would go unchecked.
-    # A reranker memtomem registers is likewise absent until its first load,
-    # and without its entry the probe looks for the wrong model file (#2650).
     _register_custom_models_if_needed()
-    ensure_custom_reranker_registered(model_id)
     wanted = model_id.lower()
     for cls in (TextEmbedding, TextCrossEncoder):
         for desc in cls.list_supported_models():
@@ -207,18 +207,18 @@ def _snapshot_complete(
 ) -> bool:
     if not snap.is_dir():
         return False
-    if not all((snap / name).exists() for name in markers):
+    if not all((snap / name).is_file() for name in markers):
         return False
     if model_files is None:
-        return any((snap / name).exists() for name in _FALLBACK_MODEL_FILES)
-    return all((snap / name).exists() for name in model_files)
+        return any((snap / name).is_file() for name in _FALLBACK_MODEL_FILES)
+    return all((snap / name).is_file() for name in model_files)
 
 
 def model_snapshot_present(cache_dir: Path, model_id: str) -> bool:
     """Return True iff a complete fastembed snapshot for ``model_id`` exists.
 
     Resolves the repository, revision and model files the loader will use:
-    the pinned ones for E5 and MiniLM (``embedding/profiles.py``), else
+    the pinned ones for E5, MiniLM and the multilingual GTE reranker, else
     fastembed's catalog entry (``sources.hf``, ``model_file``,
     ``additional_files``), else the model id with a flat or nested
     ``model.onnx``. With ``HF_HUB_OFFLINE`` set, a catalog model is also
@@ -234,16 +234,11 @@ def model_snapshot_present(cache_dir: Path, model_id: str) -> bool:
     spec = _cache_spec(model_id)
     if _hf_snapshot_present(cache_dir, spec):
         return True
-    if spec.gcs_dir is None or not _hf_offline():
+    if spec.gcs_dir is None or not fastembed_offline():
         return False
     # fastembed unpacks into ``tmp/`` and renames the finished directory into
     # place, so a partial download never shows up under this name.
     return _snapshot_complete(cache_dir / spec.gcs_dir, spec.model_files, spec.markers)
-
-
-def _hf_offline() -> bool:
-    """``HF_HUB_OFFLINE`` parsed the way ``ModelManagement.download_model`` does."""
-    return os.environ.get("HF_HUB_OFFLINE", "").strip().upper() in {"1", "TRUE", "YES", "ON"}
 
 
 def _hf_snapshot_present(cache_dir: Path, spec: _CacheSpec) -> bool:

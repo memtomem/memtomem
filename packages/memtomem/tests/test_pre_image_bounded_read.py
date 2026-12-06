@@ -398,8 +398,9 @@ async def test_an_append_to_a_fifo_is_refused(bm25_only_components, monkeypatch,
     comp, mem_dir = bm25_only_components
     source = await surfaces._write_and_index(comp, mem_dir.resolve(), THREE)
     rows = await _rows(comp, source)
-    reads, rescued, read = _read_after(_put_fifo, memory_writer.read_pre_image)
-    monkeypatch.setattr(memory_writer, "read_pre_image", read)
+    # The append's own reader (#2819: bound to the path, no longer ``read_pre_image``).
+    reads, rescued, read = _read_after(_put_fifo, memory_writer.read_for_append)
+    monkeypatch.setattr(memory_writer, "read_for_append", read)
 
     status, text = await _append(comp, caller, source)
 
