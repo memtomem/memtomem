@@ -409,8 +409,14 @@ def resolve_scope_target(
     asked. For ``user`` it is asked only when resolving changed the path, so an
     ordinary day file does not depend on every registered root resolving.
 
-    The check is made when the target is chosen; nothing binds it to the
-    later ``open``, so a link swapped in between is not caught.
+    The check is made when the target is chosen. The writer's read is bound to
+    the returned path (``memory_writer.read_for_append``, #2819), and its
+    append and re-index to the file that read found, so a link put on the path
+    after this check refuses the write. Not seen: a link present only while
+    the gates run and gone before the read, since the gates look the path up
+    on their own; and what ``read_for_append`` and the writer state they do
+    not bind (a platform that cannot name an open file, a new file on Windows,
+    a filesystem with no inode numbers).
 
     Raises:
         MemoryScopeError: When the resolved target is outside ``base``,

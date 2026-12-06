@@ -903,10 +903,17 @@ _UNRESOLVABLE_FILE_ERROR = "Error: file= could not be resolved; nothing was writ
 _UNRESOLVABLE_ROOTS_ERROR = (
     "Error: a configured memory directory could not be resolved; nothing was written."
 )
-_OTHER_TIER_SPELLING_ERROR = (
-    "Error: file= is spelled as one memory tier but lies in another (another case or "
-    "Unicode form of a registered tier, or a shared tier registered inside a local one); "
-    "nothing was written. Spell the target as its tier is registered."
+_TIER_MISMATCH_ERROR = (
+    "Error: file= lies in a memory tier other than the one its path would be indexed as, so "
+    "the gates and later edits would disagree about it; nothing was written. A path spelled "
+    "in another case or Unicode form than its tier's registration, or a tier registered "
+    "inside another tier, can cause this."
+)
+_UNREGISTERED_TIER_ERROR = (
+    "Error: file= is shaped as a project memory tier, but no registered tier directory owns "
+    "it, so its tier is unknown; nothing was written. indexing.project_memory_dirs takes a "
+    "tier's own <project>/.memtomem/memories or memories.local directory, or a subdirectory "
+    "of it that contains file=; a project directory listed there is not a tier."
 )
 _UNKNOWN_TIER_ERROR = (
     "Error: could not tell which memory tier file= is in; nothing was written. Spell the "
@@ -1128,8 +1135,12 @@ def _judge_explicit_file(
 
     try:
         resolve_target_scope(target, app.config.indexing.memory_dirs, pmdirs)
-    except (TierWouldNotRoundTrip, UnregisteredProjectTarget):
-        return _OTHER_TIER_SPELLING_ERROR
+    except TierWouldNotRoundTrip:
+        # The refusal states the disagreement, not its cause: which spelling or
+        # registration would resolve it is not something this check proves.
+        return _TIER_MISMATCH_ERROR
+    except UnregisteredProjectTarget:
+        return _UNREGISTERED_TIER_ERROR
     except TargetTierUnknown:
         return _UNKNOWN_TIER_ERROR
     return target, cast(TargetScope, inferred_scope), inferred_root

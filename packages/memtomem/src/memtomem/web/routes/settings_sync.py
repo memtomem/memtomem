@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import logging
+import time
 from pathlib import Path
 from typing import Any
 
@@ -15,7 +17,7 @@ from pydantic import BaseModel
 
 from memtomem._file_access import inaccessible_path_message
 from memtomem.config import TargetScope
-from memtomem.context._atomic import _file_lock, _lock_path_for
+from memtomem.context._atomic import _file_lock
 from memtomem.context._abandon import sync_is_abandoned
 from memtomem.context.privacy_scan import (
     PrivacyBlockedError,
@@ -27,6 +29,8 @@ from memtomem.context.projects import compute_scope_id
 from memtomem.context.settings import (
     _SETTINGS_LOCK_BUDGET_S,
     CANONICAL_SETTINGS_FILE,
+    SettingsLinkError,
+    _is_under_project_root,
     abandon_sync_on_exit,
     pinned_host_homes,
     resolve_scope_path,
@@ -39,6 +43,10 @@ from memtomem.context.settings import (
     _stamp_status_markers,
     _write_json,
     generate_all_settings,
+    SettingsAliasError,
+    check_settings_alias,
+    settings_lock_paths,
+    settings_write_path,
 )
 from memtomem.context.settings_copy import (
     AmbiguousHookSelectorError,
@@ -130,8 +138,92 @@ def _mtime_ns(path: Path) -> str | None:
     return str(path.stat().st_mtime_ns) if path.is_file() else None
 
 
+class _SettingsWriteRefused(Exception):
+    """A rule route's write to a settings file was refused; nothing was written.
+
+    The three outcomes a symlinked settings file adds to these routes (#3023).
+    ``why`` names no host path: the route names the file by its display path
+    (:func:`_refused_response`), so the link's destination, which can sit
+    outside both the project and HOME, never reaches the response.
+    """
+
+    def __init__(self, reason_code: str, why: str) -> None:
+        super().__init__(why)
+        self.reason_code = reason_code
+        self.why = why
+
+
+def _link_unwritable(exc: SettingsLinkError) -> _SettingsWriteRefused:
+    return _SettingsWriteRefused(
+        "settings_link_unwritable",
+        f"is a symbolic link that cannot be written through: {exc.why}. The link and the "
+        f"file it points to were left untouched. Fix or remove the link, then retry.",
+    )
+
+
+def _alias_refused(exc: SettingsAliasError) -> _SettingsWriteRefused:
+    return _SettingsWriteRefused("settings_link_aliases_settings", f"{exc.why}.")
+
+
+def _rule_write_path(path: Path, project_root: Path, *, role: str) -> Path:
+    """The file a rule route's write to *path* lands on, or a refusal.
+
+    *path* itself, or the destination of a symlink at it, so the write keeps
+    the link (#3023). *role* is what *path* is — ``"canonical"`` or a tier
+    scope — and the refusals judge the role, not a reading of the path:
+
+    * a file that lands on another settings file of the project
+      (:func:`check_settings_alias`) would be edited under the wrong file's
+      safeguards;
+    * a project-side file (the canonical, a project tier) linked outside the
+      project would make the write a host write, and these routes have no
+      host-write confirmation to ask with. The user tier was a host write
+      already and is written wherever its link points.
+    """
+    try:
+        write_path = settings_write_path(path)
+    except SettingsLinkError as exc:
+        raise _link_unwritable(exc) from None
+    try:
+        check_settings_alias(path, write_path, project_root, role)
+    except SettingsAliasError as exc:
+        raise _alias_refused(exc) from None
+    if (
+        role != "user"
+        and write_path != path
+        and not _is_under_project_root(write_path, project_root)
+    ):
+        raise _SettingsWriteRefused(
+            "settings_link_outside_project",
+            "is a symbolic link to a file outside this project, and this action cannot "
+            "ask to confirm a write there, so nothing was written. Edit the file the link "
+            "points to directly, or replace the link with a regular file.",
+        )
+    return write_path
+
+
+def _refused_response(exc: _SettingsWriteRefused, display_path: str) -> JSONResponse:
+    """409 status-keyed envelope for a refused rule write, the shape the hooks
+    panel routes to its ``reason`` toast (``settings-hooks-watchdog.js``)."""
+    return JSONResponse(
+        status_code=409,
+        content={
+            "status": "aborted",
+            "reason": f"{display_path} {exc.why}",
+            "error_kind": "conflict",
+            "reason_code": exc.reason_code,
+        },
+    )
+
+
 def _locked_cas_write(
-    path: Path, expected_mtime_ns: int | None, doc: dict
+    path: Path,
+    expected_mtime_ns: int | None,
+    doc: dict,
+    *,
+    write_path: Path | None = None,
+    project_root: Path | None = None,
+    role: str | None = None,
 ) -> tuple[bool, int | None]:
     """Commit *doc* to *path* under the cross-process sidecar ``_file_lock``,
     but only if *path*'s ``st_mtime_ns`` still equals *expected_mtime_ns*
@@ -151,6 +243,19 @@ def _locked_cas_write(
     change captured at the unlocked read is detected and refused (no clobber);
     a change after our locked recheck cannot occur while we hold the lock.
 
+    *write_path* is the file the route read: *path*, or the destination of a
+    symlink at it (:func:`_rule_write_path`), which is what gets written so
+    the link survives (#3023). Its sidecar is taken beside *path*'s, in the
+    order every settings writer takes them (``settings_lock_paths``) and within
+    one budget. Under the locks the link is read again: a link repointed since
+    the route read names another file — one the mtime compare cannot tell
+    apart when the two mtimes match — so that is the stale arm; a link that can
+    no longer be written through, or a sidecar that cannot be opened, raises
+    :class:`_SettingsWriteRefused`. Omitted, *write_path* is read here. With
+    *project_root* and *role* the alias rule (:func:`check_settings_alias`) is
+    applied again under the locks, since another settings file's link can be
+    repointed onto this one while the route waits.
+
     Run via ``asyncio.to_thread`` so the bounded ``portalocker`` wait never
     stalls the event loop (the #1145 shape — mirrors ``apply_settings_sync`` /
     ``copy_hook_to_project``). That bounds the *wait* only, and a thread cannot
@@ -160,21 +265,53 @@ def _locked_cas_write(
     the file was absent at read time (a fresh canonical create); a file
     appearing cross-process between the read and the lock is then also caught.
     """
-    with _file_lock(_lock_path_for(path), timeout=_SETTINGS_LOCK_BUDGET_S):
+    if write_path is None:
+        try:
+            write_path = settings_write_path(path)
+        except SettingsLinkError as exc:
+            raise _link_unwritable(exc) from None
+    deadline = time.monotonic() + _SETTINGS_LOCK_BUDGET_S
+    with contextlib.ExitStack() as held:
+        for lock_path in settings_lock_paths((path, write_path)):
+            try:
+                held.enter_context(
+                    _file_lock(lock_path, timeout=max(0.0, deadline - time.monotonic()))
+                )
+            except TimeoutError:
+                raise
+            except OSError as exc:
+                logger.warning("settings lock %s unavailable", lock_path, exc_info=True)
+                raise _SettingsWriteRefused(
+                    "settings_lock_unavailable",
+                    "could not be written: a lock file beside it, or beside the file its "
+                    "symbolic link points to, could not be created or opened. Nothing was "
+                    "written. Fix that directory, then retry.",
+                ) from exc
         # Waiting for this lock is the longest this call can take, so it is
         # where a caller most plausibly gave up (#2247). One write, no legs to
         # leave half-done: checking here suppresses it entirely.
-        current = path.stat().st_mtime_ns if path.is_file() else None
         if sync_is_abandoned():
             # Reported as the no-write arm. Nothing reads it — the only way to
             # reach here is a caller that already returned 503 — so inventing a
             # third arm for a value no one can observe buys nothing.
+            return False, write_path.stat().st_mtime_ns if write_path.is_file() else None
+        try:
+            now = settings_write_path(path)
+        except SettingsLinkError as exc:
+            raise _link_unwritable(exc) from None
+        # On a repoint the token reported is the file *path* names now, the one
+        # a client refreshing from the 409 will read next.
+        current = now.stat().st_mtime_ns if now.is_file() else None
+        if now != write_path or current != expected_mtime_ns:
             return False, current
-        if current != expected_mtime_ns:
-            return False, current
-        path.parent.mkdir(parents=True, exist_ok=True)
-        _write_json(path, doc)
-        return True, path.stat().st_mtime_ns
+        if project_root is not None and role is not None:
+            try:
+                check_settings_alias(path, now, project_root, role)
+            except SettingsAliasError as exc:
+                raise _alias_refused(exc) from None
+        write_path.parent.mkdir(parents=True, exist_ok=True)
+        _write_json(write_path, doc)
+        return True, write_path.stat().st_mtime_ns
 
 
 def _stale_mtime_response(current_mtime_ns: int | None) -> JSONResponse:
@@ -975,14 +1112,21 @@ async def resolve_conflict(
                         reason_code="privacy_blocked",
                     )
 
+                # The file the write will land on, settled before it is read:
+                # the target, or the destination of a symlink at it (#3023).
+                try:
+                    target_file = _rule_write_path(target_path, project_root, role=target_scope)
+                except _SettingsWriteRefused as exc:
+                    return _refused_response(exc, _TIER_DISPLAY_PATHS[target_scope])
+
                 # Read target + mtime guard. ``st_mtime_ns`` matches
                 # ``hot_reload.py`` precision and detects sub-second writes
                 # that ``st_mtime`` (float seconds) misses.
-                if not target_path.is_file():
+                if not target_file.is_file():
                     raise _error(404, "missing", "Target settings file does not exist")
 
-                mtime_ns = target_path.stat().st_mtime_ns
-                target = _safe_load_json(target_path)
+                mtime_ns = target_file.stat().st_mtime_ns
+                target = _safe_load_json(target_file)
                 if not isinstance(target, dict):
                     raise _error(422, "parse", "Target settings is not valid JSON")
 
@@ -1014,7 +1158,9 @@ async def resolve_conflict(
                             content={
                                 "status": "aborted",
                                 "reason": "Target rule changed. Refresh and retry.",
-                                "mtime_ns": str(target_path.stat().st_mtime_ns),
+                                # The file this resolve read: the configured
+                                # link may no longer name one (#3023).
+                                "mtime_ns": _mtime_ns(target_file),
                                 "error_kind": "conflict",
                                 "reason_code": "stale_rule",
                             },
@@ -1043,10 +1189,19 @@ async def resolve_conflict(
                 # this request can no longer wait for stops before it writes
                 # (#2247). No ``pinned_host_homes``: ``target_path`` was
                 # resolved on the loop above, so the worker follows no ``$HOME``.
-                with abandon_sync_on_exit():
-                    wrote, current_mtime_ns = await asyncio.to_thread(
-                        _locked_cas_write, target_path, mtime_ns, target
-                    )
+                try:
+                    with abandon_sync_on_exit():
+                        wrote, current_mtime_ns = await asyncio.to_thread(
+                            _locked_cas_write,
+                            target_path,
+                            mtime_ns,
+                            target,
+                            write_path=target_file,
+                            project_root=project_root,
+                            role=target_scope,
+                        )
+                except _SettingsWriteRefused as exc:
+                    return _refused_response(exc, _TIER_DISPLAY_PATHS[target_scope])
                 if not wrote:
                     return _stale_mtime_response(current_mtime_ns)
                 return {
@@ -1185,11 +1340,19 @@ async def delete_target_rule(
     try:
         async with asyncio.timeout(60):
             async with _gateway_lock:
-                if not target_path.is_file():
+                # The file the write will land on, settled before it is read
+                # (#3023): a link that cannot be written through is a refusal,
+                # not a missing file.
+                try:
+                    target_file = _rule_write_path(target_path, project_root, role=target_scope)
+                except _SettingsWriteRefused as exc:
+                    return _refused_response(exc, _TIER_DISPLAY_PATHS[target_scope])
+                if not target_file.is_file():
                     raise _error(404, "missing", "Target settings file does not exist")
+                # Against the file this delete writes, the one just settled.
                 stale = _check_rule_action_freshness(
                     body,
-                    target_path=target_path,
+                    target_path=target_file,
                     canonical_path=canonical_path,
                     check_canonical=False,
                 )
@@ -1198,8 +1361,8 @@ async def delete_target_rule(
                 # mtime baseline for the locked compare-and-swap below, captured
                 # at this read (the freshness check above compares the CLIENT's
                 # mtime, not ours).
-                target_mtime_ns = target_path.stat().st_mtime_ns
-                target = _load_settings_record(target_path, label="Target")
+                target_mtime_ns = target_file.stat().st_mtime_ns
+                target = _load_settings_record(target_file, label="Target")
                 match = _target_rule_for_action(
                     target,
                     body,
@@ -1222,10 +1385,19 @@ async def delete_target_rule(
                 # ``_gateway_lock`` can't see it). Scoped so a worker outliving
                 # this request's timeout stops before writing (#2247);
                 # ``target_path`` is loop-resolved, so no home pin is needed.
-                with abandon_sync_on_exit():
-                    wrote, current_mtime_ns = await asyncio.to_thread(
-                        _locked_cas_write, target_path, target_mtime_ns, target
-                    )
+                try:
+                    with abandon_sync_on_exit():
+                        wrote, current_mtime_ns = await asyncio.to_thread(
+                            _locked_cas_write,
+                            target_path,
+                            target_mtime_ns,
+                            target,
+                            write_path=target_file,
+                            project_root=project_root,
+                            role=target_scope,
+                        )
+                except _SettingsWriteRefused as exc:
+                    return _refused_response(exc, _TIER_DISPLAY_PATHS[target_scope])
                 if not wrote:
                     return _stale_mtime_response(current_mtime_ns)
                 return _ok_envelope(
@@ -1257,8 +1429,18 @@ async def promote_target_rule(
             async with _gateway_lock:
                 if not target_path.is_file():
                     raise _error(404, "missing", "Target settings file does not exist")
+                # The canonical file the promote will write, settled before the
+                # client's freshness token is checked against it and before the
+                # consent round-trip, so a doomed promote never asks for one:
+                # the canonical, or the destination of a symlink at it (#3023).
+                try:
+                    canonical_file = _rule_write_path(
+                        canonical_path, project_root, role="canonical"
+                    )
+                except _SettingsWriteRefused as exc:
+                    return _refused_response(exc, _CANONICAL_DISPLAY_PATH)
                 stale = _check_rule_action_freshness(
-                    body, target_path=target_path, canonical_path=canonical_path
+                    body, target_path=target_path, canonical_path=canonical_file
                 )
                 if stale:
                     return JSONResponse(status_code=409, content=stale)
@@ -1335,10 +1517,10 @@ async def promote_target_rule(
                 # when the canonical does not exist yet — a fresh create the CAS
                 # still guards against a cross-process file appearing).
                 canonical_mtime_ns = (
-                    canonical_path.stat().st_mtime_ns if canonical_path.is_file() else None
+                    canonical_file.stat().st_mtime_ns if canonical_file.is_file() else None
                 )
-                if canonical_path.is_file():
-                    canonical = _load_settings_record(canonical_path, label="Canonical")
+                if canonical_file.is_file():
+                    canonical = _load_settings_record(canonical_file, label="Canonical")
                 else:
                     canonical = {}
                 canonical_hooks = _hooks_record(canonical, label="Canonical", create=True)
@@ -1379,10 +1561,19 @@ async def promote_target_rule(
                 # rather than clobber. Scoped so a worker outliving this
                 # request's timeout stops before writing (#2247);
                 # ``canonical_path`` is loop-resolved, so no home pin is needed.
-                with abandon_sync_on_exit():
-                    wrote, current_mtime_ns = await asyncio.to_thread(
-                        _locked_cas_write, canonical_path, canonical_mtime_ns, canonical
-                    )
+                try:
+                    with abandon_sync_on_exit():
+                        wrote, current_mtime_ns = await asyncio.to_thread(
+                            _locked_cas_write,
+                            canonical_path,
+                            canonical_mtime_ns,
+                            canonical,
+                            write_path=canonical_file,
+                            project_root=project_root,
+                            role="canonical",
+                        )
+                except _SettingsWriteRefused as exc:
+                    return _refused_response(exc, _CANONICAL_DISPLAY_PATH)
                 if not wrote:
                     return _stale_mtime_response(current_mtime_ns)
                 return _ok_envelope(
@@ -1554,6 +1745,26 @@ async def copy_hook_to_project(
         raise _error(
             404, "missing", _sanitize_transfer_message(str(exc), project_root, dst_root)
         ) from exc
+    except SettingsLinkError as exc:
+        # A destination file is a symbolic link that cannot be written through
+        # (#3023). The message names the configured path only — under the
+        # destination root or HOME, both stripped here — never the link's
+        # destination.
+        raise _error(
+            409,
+            "conflict",
+            _sanitize_transfer_message(str(exc), project_root, dst_root),
+            reason_code="settings_link_unwritable",
+        ) from exc
+    except SettingsAliasError as exc:
+        # A destination leg is another settings file of that project through a
+        # symbolic link (#3023); same envelope as the rule routes' refusal.
+        raise _error(
+            409,
+            "conflict",
+            _sanitize_transfer_message(str(exc), project_root, dst_root),
+            reason_code="settings_link_aliases_settings",
+        ) from exc
     except (AmbiguousHookSelectorError, ValueError) as exc:
         raise _error(
             400, "validation", _sanitize_transfer_message(str(exc), project_root, dst_root)
@@ -1600,13 +1811,18 @@ async def copy_hook_to_project(
             action="copy",
             audit_context={"event": body.event, "dst_scope": body.to_target_scope},
         )
-    if plan.pending_target_write and body.to_target_scope == "user" and not body.allow_host_writes:
+    # Host writes are judged on where each pending write lands (#3023): the
+    # user tier, unless linked into the destination project, and a project-tier
+    # file or canonical linked outside it. The engine refuses any host write it
+    # finds pending under its locks that is not among the ones confirmed here.
+    host_writes = plan.host_write_paths
+    if host_writes and not body.allow_host_writes:
         return needs_confirmation_envelope(
-            "The destination tier is the user tier — a host path outside "
-            "any project root. Re-POST with allow_host_writes=true after "
-            "confirming with the user.",
+            "This copy writes files outside the destination project (the user tier, or "
+            "a settings file linked outside it). Re-POST with allow_host_writes=true "
+            "after confirming with the user.",
             confirm="allow_host_writes",
-            host_targets=[str(plan.dst_target_path)],
+            host_targets=[str(path) for path in host_writes],
             plan=_serialize_hook_copy_plan(plan),
         )
 
@@ -1625,7 +1841,10 @@ async def copy_hook_to_project(
                 # home pin: ``plan`` carries paths resolved on the loop.
                 with abandon_sync_on_exit():
                     result = await asyncio.to_thread(
-                        apply_hook_copy, plan, surface="web_context_settings_hook_copy"
+                        apply_hook_copy,
+                        plan,
+                        surface="web_context_settings_hook_copy",
+                        approved_host_paths=frozenset(host_writes.values()),
                     )
     except TimeoutError:
         # Honest about what the timeout does and does not undo (the

@@ -4369,9 +4369,11 @@ class IndexEngine:
         write itself would already be on disk. See :class:`MutationPreflight`
         for the other two answers.
 
-        ``source_path`` is the path ``pre_image`` was read from, resolved with
-        the read (``memory_writer.read_for_append`` for an append,
-        ``memory_writer.read_bound_pre_image`` for a rewrite). The bytes are judged
+        ``source_path`` is the path ``pre_image`` was read from, as the read
+        bound it (``memory_writer.read_for_append`` for an append: the caller's
+        resolution, #2819, or the resolution after an unbound read;
+        ``memory_writer.read_bound_pre_image`` for a rewrite: the stored key's
+        resolution). The bytes are judged
         under it, and a refusal holds its stored key: resolved here or later, a
         path replaced by a symlink after the read would judge the bytes under
         the link target's scope (#3191) and hold the target, leaving the refused

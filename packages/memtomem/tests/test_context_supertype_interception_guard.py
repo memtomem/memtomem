@@ -1689,6 +1689,24 @@ INTERCEPT_SITES: dict[tuple[str, str, tuple[str, ...], int], _Row] = {
         "no_recovery_callee",
         "settings resolve; " + _NONSKILL,
     ),
+    ("context/settings_migrate.py", "apply_migration", ("OSError",), 0): (
+        _U,
+        "no_recovery_callee",
+        "settings sidecar lock that could not be established (TimeoutError "
+        "re-raised first); " + _NONSKILL,
+    ),
+    ("context/settings_copy.py", "apply_hook_copy", ("OSError",), 0): (
+        _U,
+        "no_recovery_callee",
+        "settings sidecar lock that could not be established (TimeoutError "
+        "re-raised first); " + _NONSKILL,
+    ),
+    ("web/routes/settings_sync.py", "_locked_cas_write", ("OSError",), 0): (
+        _U,
+        "no_recovery_callee",
+        "settings sidecar lock that could not be established (TimeoutError "
+        "re-raised first); " + _NONSKILL,
+    ),
     # ── context/skills.py ────────────────────────────────────────────────
     ("context/skills.py", "_stage_skill", ("BaseException",), 0): (
         _R,
