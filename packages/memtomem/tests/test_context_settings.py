@@ -890,8 +890,8 @@ class TestClaudeSettingsMergeConcurrent:
 
         orig_read_with_mtime = settings_mod._read_with_mtime
 
-        def patched_read_with_mtime(path):
-            result = orig_read_with_mtime(path)
+        def patched_read_with_mtime(path, **kwargs):
+            result = orig_read_with_mtime(path, **kwargs)
             if path == target:
                 target.write_text(
                     json.dumps({"hooks": {}, "_bumped": True}) + "\n", encoding="utf-8"
