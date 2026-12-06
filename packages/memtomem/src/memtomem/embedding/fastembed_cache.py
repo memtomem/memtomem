@@ -24,6 +24,11 @@ _DEFAULT_CACHE_PATH = "~/.memtomem/cache/fastembed"
 _DEFAULT_CACHE_MODE = 0o777 if os.name == "nt" else 0o700
 
 
+def fastembed_offline() -> bool:
+    """Read ``HF_HUB_OFFLINE`` the same way as FastEmbed's model loader."""
+    return os.environ.get("HF_HUB_OFFLINE", "").strip().upper() in {"1", "TRUE", "YES", "ON"}
+
+
 def resolve_fastembed_cache_dir() -> Path:
     """Return the directory fastembed should use for model snapshots.
 
