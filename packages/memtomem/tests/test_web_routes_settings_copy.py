@@ -468,3 +468,56 @@ async def test_gate_a_422_string_before_consent(client, tmp_path, cwd_root) -> N
     assert str(cwd_root.resolve()) not in detail
     assert str(other) not in detail
     assert not (other / CANONICAL_SETTINGS_FILE).exists()
+
+
+# ── symlinked destination files (#3023) ─────────────────────────────
+
+
+@pytest.mark.asyncio
+@pytest.mark.requires_symlinks
+async def test_unwritable_destination_link_is_a_conflict(client, tmp_path) -> None:
+    """A destination tier that is a dangling symlink is refused before either
+    leg is written, as a 409 that names the tier, not where the link points."""
+    other = _other_project(tmp_path)
+    scope_id = await _register(client, other)
+    hidden = tmp_path / "secret-location"
+    (other / ".claude" / "settings.local.json").symlink_to(hidden / "gone.json")
+
+    resp = await client.post(COPY_URL, json=_body(scope_id, confirm_project_shared=True))
+
+    assert resp.status_code == 409, resp.text
+    detail = resp.json()["detail"]
+    assert detail["reason_code"] == "settings_link_unwritable"
+    assert detail["error_kind"] == "conflict"
+    assert "secret-location" not in resp.text
+    assert not (other / CANONICAL_SETTINGS_FILE).exists()
+    assert not hidden.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.requires_symlinks
+async def test_project_tier_linked_into_home_asks_for_host_writes(client, tmp_path, home) -> None:
+    """A project_local tier linked into HOME is a host write: the copy asks for
+    ``allow_host_writes`` naming the configured path, then writes through the
+    link rather than replacing it."""
+    other = _other_project(tmp_path)
+    scope_id = await _register(client, other)
+    destination = home / "dotfiles" / "local.json"
+    destination.parent.mkdir()
+    destination.write_text('{"hooks": {}}\n', encoding="utf-8")
+    link = other / ".claude" / "settings.local.json"
+    link.symlink_to(destination)
+    body = _body(scope_id, confirm_project_shared=True)
+
+    first = await client.post(COPY_URL, json=body)
+    envelope = first.json()
+    assert envelope["status"] == "needs_confirmation", envelope
+    assert envelope["confirm"] == "allow_host_writes"
+    assert envelope["host_targets"] == [str(link)]
+    assert destination.read_text(encoding="utf-8") == '{"hooks": {}}\n'
+
+    second = await client.post(COPY_URL, json={**body, "allow_host_writes": True})
+    assert second.status_code == 200, second.text
+    assert second.json()["status"] == "ok", second.json()
+    assert link.is_symlink()
+    assert "mm session start" in destination.read_text(encoding="utf-8")

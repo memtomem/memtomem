@@ -111,11 +111,11 @@ class TestTheRoute:
         worker_done = threading.Event()
         real_helper = settings_sync._locked_cas_write
 
-        def _blocking_helper(path, expected_mtime_ns, doc):
+        def _blocking_helper(path, expected_mtime_ns, doc, **kwargs):
             entered.set()
             release.wait(timeout=10)
             try:
-                return real_helper(path, expected_mtime_ns, doc)
+                return real_helper(path, expected_mtime_ns, doc, **kwargs)
             finally:
                 worker_done.set()
 
