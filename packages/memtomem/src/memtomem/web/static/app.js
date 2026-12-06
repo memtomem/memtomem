@@ -4253,12 +4253,23 @@ const _NOTE_HTML_ATTRS = [
 
 // The only sanitizer for a note's rendered Markdown (GHSA-2522-j4wr-cx3x).
 function sanitizeNoteHtml(html) {
-  return DOMPurify.sanitize(html, {
+  const note = DOMPurify.sanitize(html, {
     ALLOWED_TAGS: _NOTE_HTML_TAGS,
     ALLOWED_ATTR: _NOTE_HTML_ATTRS,
     ALLOW_DATA_ATTR: false,
     ALLOW_ARIA_ATTR: false,
+    RETURN_DOM: true,
   });
+
+  // Note headings have no anchor IDs. Keep the link text, but don't let a
+  // same-document fragment change the hash that drives the app's tab router.
+  const currentDocument = location.href.split('#', 1)[0];
+  const destination = document.createElement('a');
+  for (const link of note.querySelectorAll('a[href*="#"]')) {
+    destination.href = link.getAttribute('href');
+    if (destination.href.split('#', 1)[0] === currentDocument) link.removeAttribute('href');
+  }
+  return note.innerHTML;
 }
 
 // Sanitized HTML of ``content`` as Markdown, with ``span`` (from
@@ -6870,6 +6881,7 @@ async function browseSource(path, limit = 100, enterMobileDetail = false) {
           if (!ok) return;
           try {
             await api('DELETE', `/api/chunks/${c.id}`);
+            _invalidateSourceChunks(path);
             card.remove();
             // The card can take the last open editor with it.
             _flushBrowserRefresh();
@@ -6879,7 +6891,12 @@ async function browseSource(path, limit = 100, enterMobileDetail = false) {
             const remaining = content.querySelectorAll('.chunk-card').length;
             if (countEl) countEl.textContent = t('settings.ns.group_chunks', { count: remaining });
             STATE.lastResults = STATE.lastResults.filter(r => String(r.chunk.id) !== String(c.id));
-            renderResults(STATE.lastResults);
+            renderResults(STATE.lastResults, undefined, { keepDetail: true });
+            if (STATE.selectedChunkId && String(STATE.selectedChunkId) === String(c.id)) {
+              clearDetail();
+            } else if (STATE.selectedChunkId && qs('d-file')?.textContent === path) {
+              _updateSourceNav();
+            }
             _markDataStale();
             loadStats();
           } catch (err) {
@@ -9709,15 +9726,27 @@ qs('d-editor').addEventListener('input', _updateWordCount);
 
 // Cache of all chunks for the current source file (for full navigation)
 let _sourceChunksCache = { file: null, chunks: [] };
+const _sourceCacheGen = new Map();
+let _sourceNavSeq = 0;
+
+function _invalidateSourceChunks(sourceFile) {
+  _sourceCacheGen.set(sourceFile, (_sourceCacheGen.get(sourceFile) || 0) + 1);
+  if (_sourceChunksCache.file === sourceFile) {
+    _sourceChunksCache = { file: null, chunks: [] };
+  }
+}
 
 async function _loadSourceChunks(sourceFile) {
   if (_sourceChunksCache.file === sourceFile && _sourceChunksCache.chunks.length) {
     return _sourceChunksCache.chunks;
   }
+  const gen = _sourceCacheGen.get(sourceFile) || 0;
   try {
     const data = await api('GET', `/api/chunks?source=${encodeURIComponent(sourceFile)}&limit=500`);
-    _sourceChunksCache = { file: sourceFile, chunks: data.chunks || [] };
-    return _sourceChunksCache.chunks;
+    const chunks = data.chunks || [];
+    if ((_sourceCacheGen.get(sourceFile) || 0) !== gen) return [];
+    _sourceChunksCache = { file: sourceFile, chunks };
+    return chunks;
   } catch {
     return [];
   }
@@ -9732,13 +9761,15 @@ async function _updateSourceNav() {
   const nextBtn = qs('d-next-btn');
   const posEl   = qs('d-source-pos');
   if (!prevBtn) return;
+  const seq = ++_sourceNavSeq;
   const sf = qs('d-file')?.textContent;
-  if (!sf || !STATE.selectedChunkId) {
+  const chunkId = STATE.selectedChunkId;
+  if (!sf || !chunkId) {
     prevBtn.disabled = true; nextBtn.disabled = true; posEl.textContent = ''; return;
   }
   const chunks = await _loadSourceChunks(sf);
-  // Another file opened while the listing loaded: this answer is not its.
-  if (qs('d-file')?.textContent !== sf) return;
+  // Superseded by a newer nav update, file switch, or detail change/close.
+  if (seq !== _sourceNavSeq || qs('d-file')?.textContent !== sf || STATE.selectedChunkId !== chunkId) return;
   const idx = _getSourceIdx(chunks);
   prevBtn.disabled = idx <= 0;
   nextBtn.disabled = idx < 0 || idx >= chunks.length - 1;
@@ -9748,7 +9779,9 @@ async function _updateSourceNav() {
 qs('d-prev-btn').addEventListener('click', async () => {
   const sf = qs('d-file')?.textContent;
   if (!sf) return;
+  const gen = _sourceCacheGen.get(sf);
   const chunks = await _loadSourceChunks(sf);
+  if (_sourceCacheGen.get(sf) !== gen) return;
   const idx = _getSourceIdx(chunks);
   if (idx <= 0) return;
   const c = chunks[idx - 1];
@@ -9759,7 +9792,9 @@ qs('d-prev-btn').addEventListener('click', async () => {
 qs('d-next-btn').addEventListener('click', async () => {
   const sf = qs('d-file')?.textContent;
   if (!sf) return;
+  const gen = _sourceCacheGen.get(sf);
   const chunks = await _loadSourceChunks(sf);
+  if (_sourceCacheGen.get(sf) !== gen) return;
   const idx = _getSourceIdx(chunks);
   if (idx < 0 || idx >= chunks.length - 1) return;
   const c = chunks[idx + 1];

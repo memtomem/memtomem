@@ -1154,6 +1154,7 @@ async def _mem_add_core(
     confirmation_surface: str = "mem_add",
     file_name: str | None = None,
     new_file_only: bool = False,
+    before_append: Callable[[], Awaitable[None]] | None = None,
     on_appended: Callable[[str], None] | None = None,
     ledger_tool: str = "mem_add",
 ) -> tuple[str, "IndexingStats | None"]:
@@ -1210,6 +1211,10 @@ async def _mem_add_core(
     #3474). The check reads the
     preflight's view of the file under the lock; a file created after it is
     refused by the writer's exclusive create.
+
+    ``before_append`` runs under the final target's lock after the refusal
+    checks, immediately before the writer opens the file. It can raise to
+    stop the append if the caller cannot claim the write.
 
     ``on_appended`` is called once with the text this call appended, under the
     file lock, right after the append and before the re-index.
@@ -1590,6 +1595,8 @@ async def _mem_add_core(
                     # path (#3289): a ``mkdir`` here would follow a parent relinked
                     # since the preflight.
                     try:
+                        if before_append is not None:
+                            await before_append()
                         appended = await asyncio.to_thread(
                             append_entry, target, content, title=title, tags=tags, judged=judged
                         )

@@ -10,6 +10,7 @@ the replace-writers refuse.
 
 from __future__ import annotations
 
+import json
 import os
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -267,15 +268,16 @@ async def test_an_appender_still_writes_a_target_that_is_not_excluded(
     assert _snapshot(mem_dir) != files_before
 
 
-async def test_review_approve_refuses_before_claiming(day_file, monkeypatch):
+@pytest.mark.parametrize("surface", ["cli", "mcp"])
+async def test_review_approve_refuses_before_claiming(day_file, monkeypatch, surface):
     """Claim and release each record a transition, so the refusal precedes both."""
     import click
 
     from memtomem.cli.review_cmd import _decide
     from memtomem.formation import propose_memory_candidate
+    from memtomem.server.tools.formation import mem_candidate_review
 
     comp, mem_dir, source = day_file
-    _patch_cli_components(monkeypatch, comp)
     candidate, _created = await propose_memory_candidate(
         comp.storage,
         "Decision: a durable fact",
@@ -293,10 +295,17 @@ async def test_review_approve_refuses_before_claiming(day_file, monkeypatch):
     claim = AsyncMock(wraps=comp.storage.claim_memory_candidate)
     monkeypatch.setattr(comp.storage, "claim_memory_candidate", claim)
 
-    with pytest.raises(click.ClickException) as excinfo:
-        await _decide(candidate["id"], "approved", "alice", "")
-
-    assert excinfo.value.message == EXCLUDED_TARGET_DETAIL
+    if surface == "cli":
+        _patch_cli_components(monkeypatch, comp)
+        with pytest.raises(click.ClickException) as excinfo:
+            await _decide(candidate["id"], "approved", "alice", "")
+        assert excinfo.value.message == EXCLUDED_TARGET_DETAIL
+    else:
+        ctx = StubCtx(AppContext.from_components(comp))
+        result = json.loads(
+            await mem_candidate_review(candidate["id"], "approve", "alice", ctx=ctx)
+        )
+        assert result == {"ok": False, "reason": f"Error: {EXCLUDED_TARGET_DETAIL}"}
     claim.assert_not_awaited()
     assert _snapshot(mem_dir) == files_before
     assert _rows(comp) == rows_before
