@@ -803,11 +803,13 @@ def _web_stop() -> None:
                 subprocess.run(["taskkill", "/F", "/PID", str(pid), "/T"], check=False)
                 _wait_for_pid_file_release(2)
         else:
+            # On Linux the signals go through the pidfd ``pinned_process`` opened before
+            # its check (#3926); elsewhere to the number.
             try:
-                os.kill(pid, signal.SIGTERM)
+                target.send_signal(signal.SIGTERM)
             except ProcessLookupError:
                 pass
-            except PermissionError as exc:
+            except OSError as exc:
                 raise click.ClickException(f"cannot signal pid {pid}: {exc}") from exc
             # ``== "alive"``, not ``!= "dead"``: this gates a SIGKILL, and the
             # probe's third answer means "could not tell". Escalating on it would
@@ -819,7 +821,15 @@ def _web_stop() -> None:
                 and probe_pid(pid) == "alive"
                 and target.still_recorded()
             ):
-                os.kill(pid, signal.SIGKILL)
+                try:
+                    target.send_signal(signal.SIGKILL)
+                except ProcessLookupError:
+                    pass  # exited since the check; the liveness re-check below decides
+                except OSError as exc:
+                    raise click.ClickException(
+                        f"pid {pid} did not exit after SIGTERM, and SIGKILL could not be "
+                        f"sent: {exc}"
+                    ) from exc
                 _wait_for_pid_file_release(2)
 
     final_state = check_web_liveness()

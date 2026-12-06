@@ -52,6 +52,7 @@ from memtomem.config_signature import (
     get_config_mtime_ns as _get_config_mtime_ns,
 )
 from memtomem.embedding.runtime import publish_onnx_batch_size
+from memtomem.errors import TransactionOwnedError
 from memtomem._settlement import settle_shielded_result
 from memtomem.search.reranker.base import close_reranker_safely
 
@@ -396,9 +397,9 @@ async def apply_runtime_config_changes(
 ) -> None:
     """Propagate runtime-mutable config changes to live components.
 
-    * ``search.tokenizer`` changed → switch *storage*'s tokenizer
-      (``set_fts_tokenizer``) + run ``storage.rebuild_fts()`` (backgrounded
-      when there is an ``app``).
+    * ``search.tokenizer`` changed, or differs from *storage*'s live one → run
+      ``storage.rebuild_fts()`` (backgrounded when there is an ``app``), which
+      switches the tokenizer only once it is admitted (#3193).
     * ``rerank`` changed → rebuild the live reranker attached to the search
       pipeline.
     * ``embedding.onnx_batch_size`` changed → publish it to the live ONNX
@@ -421,8 +422,8 @@ async def apply_runtime_config_changes(
     # Deliberately *not* offloaded, unlike the pre-commit validation in
     # ``reload_if_stale``. This call runs after the caller installed the new
     # config, and the head of this function — ``configure_chunk_budget`` (no
-    # await inside it), the ONNX batch publish, ``set_fts_tokenizer`` — must reach
-    # the runtime without yielding: a suspension here lets a second reload
+    # await inside it), the ONNX batch publish, scheduling the FTS rebuild — must
+    # reach the runtime without yielding: a suspension here lets a second reload
     # commit and run its own fanout in between, after which neither ordering is
     # recoverable (the loser's values land on top, or are dropped while the
     # winner never applied them because it diffed against the loser's config).
@@ -448,13 +449,44 @@ async def apply_runtime_config_changes(
         embedder = getattr(app.state, "embedder", None)
         publish_onnx_batch_size(embedder, new_cfg.embedding.onnx_batch_size)
 
-    if tokenizer_changed and storage is not None:
-        storage.set_fts_tokenizer(new_cfg.search.tokenizer)
+    if storage is not None and (
+        tokenizer_changed or _tokenizer_needs_heal(storage, new_cfg, app=app)
+    ):
+        # No switch here: the rebuild switches once it is admitted, with the
+        # value configured then, so a refused rebuild leaves the live
+        # tokenizer on the index it matches (#3193).
         await _schedule_fts_rebuild(storage, new_cfg.search.tokenizer, app=app)
 
     if search_pipeline is not None:
         await _sync_reranker(old_cfg, new_cfg, search_pipeline, app=app)
         search_pipeline.invalidate_cache()
+
+
+def _tokenizer_needs_heal(storage: Any, new_cfg: Any, *, app: FastAPI | None) -> bool:
+    """Whether the live tokenizer lags the config with no rebuild on its way.
+
+    A rebuild refused while another task held the writer leaves the live
+    tokenizer behind the config (#3193). The next reload retries it, but not
+    while a rebuild task is still in flight: that one reads the config when it
+    is admitted.
+    """
+    live = getattr(storage, "fts_tokenizer", None)
+    wanted = getattr(getattr(new_cfg, "search", None), "tokenizer", None)
+    if not isinstance(live, str) or not isinstance(wanted, str) or live == wanted:
+        return False
+    in_flight = getattr(app.state, "fts_rebuild_task", None) if app is not None else None
+    return in_flight is None or in_flight.done()
+
+
+def configured_fts_tokenizer(state: Any, storage: Any) -> str:
+    """``search.tokenizer`` of the config installed on ``state``, else the live one.
+
+    The rebuild paths call it when the rebuild is admitted, so a pass that
+    queued behind other writers builds for the config current then, not the
+    one current when it queued.
+    """
+    tokenizer = getattr(getattr(getattr(state, "config", None), "search", None), "tokenizer", None)
+    return tokenizer if isinstance(tokenizer, str) else storage.fts_tokenizer
 
 
 async def _sync_reranker(
@@ -584,14 +616,39 @@ async def _schedule_fts_rebuild(
     path runs the rebuild inline instead: the caller's await *is* the
     settlement. Only the web hot-reload passes an app; this branch is for
     focused tests and non-web callers.
+
+    Each pass switches the tokenizer only once it is admitted (#3193). With an
+    app it switches to the config installed on the app at that moment, so a
+    queued pass cannot undo a newer setting; without one, to ``tokenizer``.
+    A background pass invalidates the app's search cache when it finishes:
+    results cached while it waited were ranked against the old index. An
+    inline pass leaves that to its caller, which invalidates after it returns.
     """
+
+    def _target(queued: str):
+        if app is None:
+            return queued
+        return lambda: configured_fts_tokenizer(app.state, storage)
 
     async def _run_one(target: str) -> None:
         try:
-            count = await storage.rebuild_fts()
+            count = await storage.rebuild_fts(tokenizer=_target(target))
+        except TransactionOwnedError:
+            logger.warning(
+                "FTS rebuild after a search.tokenizer change was refused: another write was "
+                "still in progress. search.tokenizer is configured as %s; the live "
+                "tokenizer is still %s. The next config reload or Rebuild FTS "
+                "(POST /api/fts-rebuild) retries.",
+                configured_fts_tokenizer(app.state, storage) if app is not None else target,
+                storage.fts_tokenizer,
+            )
+            return
         except Exception:
             logger.warning("FTS rebuild after tokenizer change failed", exc_info=True)
             return
+        pipeline = getattr(app.state, "search_pipeline", None) if app is not None else None
+        if pipeline is not None:
+            pipeline.invalidate_cache()
         # ``target`` is only what was queued; name what the rows were built with.
         built = storage.fts_tokenizer_effective
         warning = fts_rebuild_fallback_warning(storage)

@@ -288,7 +288,12 @@ class TestApplyFresh:
         assert tier["permissions"] == {"allow": ["Bash"]}
 
     def test_user_tier_destination_home_isolated(self, src_project, dst_project, fake_home):
-        result = apply_hook_copy(_plan(src_project, dst_project, scope="user"))
+        plan = _plan(src_project, dst_project, scope="user")
+        # The user tier is a host write: the engine writes it only when the
+        # caller's confirmation covered it (#3023).
+        result = apply_hook_copy(
+            plan, approved_host_paths=frozenset(plan.host_write_paths.values())
+        )
         assert result.canonical_written and result.target_written
         tier = _read_doc(fake_home / ".claude" / "settings.json")
         [t_rule] = tier["hooks"]["PostToolUse"]
