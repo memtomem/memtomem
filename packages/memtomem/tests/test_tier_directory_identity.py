@@ -462,6 +462,54 @@ async def test_mcp_mem_add_names_the_spelling_for_a_case_alias(bm25_only_compone
 
 
 @pytest.mark.asyncio
+async def test_mcp_mem_add_names_the_spelling_for_an_alias_of_a_nested_local_tier(
+    bm25_only_components,
+):
+    """Read as the outer shared tier by its spelling; a respelling still reaches it."""
+    from memtomem.server.tools import memory_crud
+
+    comp, mem = bm25_only_components
+    _need_case_folding(mem)
+    shared = _register(comp, mem / "proj" / ".memtomem" / "memories")
+    local = _register(comp, shared / "child" / ".memtomem" / "memories.local")
+    file = "proj/.memtomem/memories/child/.MEMTOMEM/MEMORIES.LOCAL/notes.md"
+    alias = mem / file
+
+    result = await memory_crud.mem_add(
+        "NEW ENTRY", file=file, idempotency_key="n1", ctx=_mcp_ctx(comp)
+    )
+
+    assert result.startswith("Error:"), result
+    assert not (local / "notes.md").exists()
+    if alias.resolve().parts != (local / "notes.md").resolve().parts:
+        assert "another case or Unicode form of a registered memory tier" in result, result
+        assert "however it is spelled" not in result, result
+
+
+@pytest.mark.asyncio
+async def test_mcp_mem_add_asks_for_the_tier_directory_when_a_project_dir_is_registered(
+    bm25_only_components,
+):
+    """A registered directory with no tier marker owns no tier: register the tier itself."""
+    from memtomem.server.tools import memory_crud
+
+    comp, mem = bm25_only_components
+    proj = mem.parent / "proj"
+    _register(comp, proj)
+    target = proj / ".memtomem" / "memories" / "notes.md"
+
+    result = await memory_crud.mem_add(
+        "NEW ENTRY", file=str(target), idempotency_key="u1", ctx=_mcp_ctx(comp)
+    )
+
+    assert result.startswith("Error:"), result
+    assert "no registered tier directory owns it" in result, result
+    assert "not the project directory above it" in result, result
+    assert str(proj) not in result, result
+    assert not target.exists()
+
+
+@pytest.mark.asyncio
 async def test_mcp_mem_batch_add_refuses_an_alias_of_an_absent_tier(bm25_only_components):
     from memtomem.server.tools import memory_crud
 

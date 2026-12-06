@@ -905,8 +905,8 @@ _UNRESOLVABLE_ROOTS_ERROR = (
 )
 _ALIAS_SPELLING_ERROR = (
     "Error: file= is another case or Unicode form of a registered memory tier, so it would "
-    "be indexed as the user tier while it lies in that tier; nothing was written. Spell the "
-    "target as its tier is registered."
+    "be indexed under a different tier than the one that holds it; nothing was written. "
+    "Spell the target as its tier is registered."
 )
 _NESTED_TIER_ERROR = (
     "Error: file= lies in a memory tier nested inside another registered directory (for "
@@ -916,13 +916,28 @@ _NESTED_TIER_ERROR = (
     "directory, outside any other."
 )
 _UNREGISTERED_TIER_ERROR = (
-    "Error: file= is a project memory tier path that no indexing.project_memory_dirs entry "
-    "covers; nothing was written. Register the tier or choose a file outside it."
+    "Error: file= is shaped as a project memory tier, but no registered tier directory owns "
+    "it; nothing was written. List the tier's own <project>/.memtomem/memories or "
+    "memories.local directory in indexing.project_memory_dirs (not the project directory "
+    "above it), or choose a file outside it."
 )
 _UNKNOWN_TIER_ERROR = (
     "Error: could not tell which memory tier file= is in; nothing was written. Spell the "
     "target as its tier is registered, and check indexing.project_memory_dirs."
 )
+
+
+def _has_folded_only_tier_marker(path: PurePath) -> bool:
+    """Whether a ``.memtomem/<memories|memories.local>`` pair in ``path`` is one only once folded."""
+    from memtomem.memory_scope import _fold
+
+    parts = path.parts
+    leaves = ("memories", "memories.local")
+    for i in range(1, len(parts)):
+        folded_pair = _fold(parts[i - 1]) == ".memtomem" and _fold(parts[i]) in leaves
+        if folded_pair and not (parts[i - 1] == ".memtomem" and parts[i] in leaves):
+            return True
+    return False
 
 
 def _same_spelling(spelled: PurePath, resolved: PurePath) -> bool:
@@ -1140,9 +1155,13 @@ def _judge_explicit_file(
     try:
         resolve_target_scope(target, app.config.indexing.memory_dirs, pmdirs)
     except TierWouldNotRoundTrip:
-        # Read as ``user`` by its spelling: a respelling reaches the tier. Read
-        # as another project tier: the nesting, not the spelling, is the cause.
-        return _ALIAS_SPELLING_ERROR if inferred_scope == "user" else _NESTED_TIER_ERROR
+        # A respelling reaches the tier when the path is read as ``user`` by its
+        # spelling, or when one of its tier markers is one only once case and
+        # Unicode form are folded (an alias of a tier nested inside another
+        # can be read as the outer tier). Otherwise the nesting is the cause.
+        if inferred_scope == "user" or _has_folded_only_tier_marker(target):
+            return _ALIAS_SPELLING_ERROR
+        return _NESTED_TIER_ERROR
     except UnregisteredProjectTarget:
         return _UNREGISTERED_TIER_ERROR
     except TargetTierUnknown:
