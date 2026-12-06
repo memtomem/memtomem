@@ -11,13 +11,16 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import sys
 import warnings
 from pathlib import Path
 
 import pytest
+from click.testing import CliRunner
 
 from memtomem import config as _cfg
+from memtomem.cli import cli
 from memtomem.config import (
     Mem2MemConfig,
     assign_section_fields,
@@ -104,7 +107,7 @@ def test_config_json_stale_removed_field_skipped_not_fatal(
 
     Regression for #1520 item 3: ``context_gateway.user_tier_enabled`` was
     removed without ever gaining a read site. A persisted config.json that
-    still carries it must not break startup — the ``hasattr`` guard in
+    still carries it must not break startup — the declared-field guard in
     ``load_config_overrides`` skips unknown field names within a known
     section, and sibling valid fields still apply.
     """
@@ -124,6 +127,99 @@ def test_config_json_stale_removed_field_skipped_not_fatal(
     load_config_overrides(cfg)
     assert not hasattr(cfg.context_gateway, "user_tier_enabled")
     assert cfg.context_gateway.experimental_claude_projects_scan is True
+
+
+# Attributes of every section model that are not declared fields (#3842).
+# ``model_fields_set`` and ``model_extra`` are properties without a setter,
+# assigning ``__pydantic_fields_set__`` breaks the next assignment, and
+# ``model_config`` is the class-level model configuration.
+_NON_FIELD_ATTRIBUTES = (
+    "model_fields_set",
+    "model_extra",
+    "__pydantic_fields_set__",
+    "model_config",
+)
+
+
+def _section_with_non_field_key(key: str) -> str:
+    # The bad key comes first, so the valid sibling is applied after it.
+    return json.dumps({"indexing": {key: 1, "max_chunk_tokens": 777}})
+
+
+@pytest.mark.parametrize("key", _NON_FIELD_ATTRIBUTES)
+def test_config_json_non_field_attribute_key_is_skipped(
+    key: str,
+    override_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A section key naming a model attribute is treated as an unknown key."""
+    _clear_all_memtomem_env(monkeypatch)
+    override_path.write_text(_section_with_non_field_key(key), encoding="utf-8")
+    cfg = Mem2MemConfig()
+    with caplog.at_level(logging.DEBUG, logger="memtomem.config"):
+        load_config_overrides(cfg, migrate=False)
+    assert cfg.indexing.max_chunk_tokens == 777
+    assert "max_chunk_tokens" in cfg.indexing.model_fields_set
+    assert not any(f"indexing.{key}" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.parametrize("key", _NON_FIELD_ATTRIBUTES)
+def test_config_d_non_field_attribute_key_is_skipped_with_warning(
+    key: str,
+    config_d_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _clear_all_memtomem_env(monkeypatch)
+    (config_d_dir / "a.json").write_text(_section_with_non_field_key(key), encoding="utf-8")
+    cfg = Mem2MemConfig()
+    with caplog.at_level(logging.WARNING, logger="memtomem.config"):
+        load_config_d(cfg)
+    assert cfg.indexing.max_chunk_tokens == 777
+    assert "max_chunk_tokens" in cfg.indexing.model_fields_set
+    assert any(
+        f"Unknown config field 'indexing.{key}'" in record.getMessage() for record in caplog.records
+    )
+
+
+@pytest.mark.parametrize("key", _NON_FIELD_ATTRIBUTES)
+def test_config_d_strict_non_field_attribute_key_is_an_unknown_field(
+    key: str, config_d_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from memtomem.errors import ConfigFragmentError
+
+    _clear_all_memtomem_env(monkeypatch)
+    (config_d_dir / "a.json").write_text(_section_with_non_field_key(key), encoding="utf-8")
+    expected = re.escape(f"Unknown config field 'indexing.{key}'")
+    with pytest.raises(ConfigFragmentError, match=expected):
+        load_config_d(Mem2MemConfig(), strict=True)
+
+
+def test_config_show_survives_a_non_field_attribute_key(
+    tmp_path: Path,
+    override_path: Path,
+    config_d_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``mm config show`` is the command that ended in a traceback (#3842)."""
+    _clear_all_memtomem_env(monkeypatch)
+    set_home(monkeypatch, tmp_path)
+    override_path.write_text(
+        json.dumps(
+            {
+                "indexing": {
+                    "model_fields_set": 1,
+                    "project_memory_dirs": [],
+                    "max_chunk_tokens": 777,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    result = CliRunner().invoke(cli, ["config", "show", "--json"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["indexing"]["max_chunk_tokens"] == 777
 
 
 def test_config_json_cross_field_invariant_reverts_section(
