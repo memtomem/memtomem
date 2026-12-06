@@ -825,6 +825,11 @@ def _web_stop() -> None:
                     target.send_signal(signal.SIGKILL)
                 except ProcessLookupError:
                     pass  # exited since the check; the liveness re-check below decides
+                except OSError as exc:
+                    raise click.ClickException(
+                        f"pid {pid} did not exit after SIGTERM, and SIGKILL could not be "
+                        f"sent: {exc}"
+                    ) from exc
                 _wait_for_pid_file_release(2)
 
     final_state = check_web_liveness()

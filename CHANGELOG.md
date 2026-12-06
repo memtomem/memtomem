@@ -231,8 +231,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   kernel before 5.3, a syscall filter that blocks `pidfd_open` with `ENOSYS` or `EPERM`, or a
   Python without those functions — the stop signals the number as before, and the window
   remains. Two processes that started in the same clock tick under the same pid still share a
-  token, as before. A `SIGTERM` the system refuses through the pidfd is reported
-  ("cannot signal pid …"), and no failed pidfd signal is retried by number.
+  token, as before. A signal the system refuses through the pidfd is reported ("cannot signal
+  pid …" for `SIGTERM`, "did not exit after SIGTERM, and SIGKILL could not be sent" for the
+  escalation; `mm daemon stop` goes on to the next daemon), and no failed pidfd signal is
+  retried by number.
 
 - **A configured memory directory that is a symlink loop no longer stops indexing, `mm memory
   doctor` or the file watcher on Python 3.12 (#2843).** 3.12's `Path.resolve()` raises

@@ -661,6 +661,68 @@ def test_a_signal_the_descriptor_cannot_send_is_reported_not_retried_by_number(
     assert live_helper.poll() is None
 
 
+def _refuse_sigkill_on_the_descriptor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[tuple[int, int]]:
+    """Record every signal; the pidfd send accepts ``SIGTERM`` and fails on ``SIGKILL``."""
+    sent, _runs = _record_signals(monkeypatch)
+    recorded = signal.pidfd_send_signal  # type: ignore[attr-defined]
+
+    def refuse_kill(fd: int, sig: int, siginfo: object = None, flags: int = 0) -> None:
+        if sig == signal.SIGKILL:
+            raise OSError(errno.ENOSYS, os.strerror(errno.ENOSYS))
+        recorded(fd, sig)
+
+    monkeypatch.setattr(signal, "pidfd_send_signal", refuse_kill)
+    return sent
+
+
+@linux_pidfd
+def test_a_sigkill_the_descriptor_cannot_send_is_returned_as_the_stops_error(
+    term_ignoring_helper: subprocess.Popen[bytes], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``mm daemon stop`` goes on to the next daemon and ``mm upgrade`` collects the error,
+    instead of an exception leaving ``_terminate_pid``."""
+    from memtomem._process_birth import process_birth
+
+    helper = term_ignoring_helper
+    birth = process_birth(helper.pid)
+    sent = _refuse_sigkill_on_the_descriptor(monkeypatch)
+
+    killed, error = upgrade_cmd._terminate_pid(helper.pid, birth, 0, recorded_in="test")
+
+    assert sent == [(helper.pid, signal.SIGTERM)], "no SIGKILL, and none by number"
+    assert killed == [helper.pid]
+    assert error is not None
+    assert error.startswith(f"pid {helper.pid} did not exit after SIGTERM, and SIGKILL ")
+    assert helper.poll() is None
+
+
+@linux_pidfd
+def test_web_stop_reports_a_sigkill_the_descriptor_cannot_send(
+    term_ignoring_helper: subprocess.Popen[bytes],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from memtomem._process_birth import process_birth
+
+    helper = term_ignoring_helper
+    runtime = _isolate_runtime(monkeypatch, tmp_path)
+    pid_file = runtime / "web.pid"
+    birth = process_birth(helper.pid)
+    assert birth
+    pid_file.write_text(_payload_for(helper.pid, birth), encoding="utf-8")
+    sent = _refuse_sigkill_on_the_descriptor(monkeypatch)
+
+    with _held(pid_file):
+        result = CliRunner().invoke(web, ["stop"], catch_exceptions=False)
+
+    assert sent == [(helper.pid, signal.SIGTERM)]
+    assert result.exit_code == 1, result.output
+    assert f"pid {helper.pid} did not exit after SIGTERM, and SIGKILL " in result.output
+    assert helper.poll() is None
+
+
 # ── the writers record the token ────────────────────────────────────────
 
 

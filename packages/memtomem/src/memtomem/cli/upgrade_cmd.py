@@ -532,6 +532,13 @@ def _signal_verified(
             target.send_signal(signal.SIGKILL)
         except ProcessLookupError:
             pass
+        except OSError as exc:
+            # Refused (a syscall filter on the pidfd send, or a denial): returned like
+            # every other failure, so a caller stopping several processes goes on.
+            return [pid], (
+                f"pid {pid} did not exit after SIGTERM, and SIGKILL could not be sent: "
+                f"{exc}. Stop the process manually and retry."
+            )
         # Brief settle so the kernel actually reaps it before we
         # try to unlink the lock file.
         time.sleep(0.5)
