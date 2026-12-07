@@ -53,6 +53,7 @@ from memtomem.server.tools._provenance import (
 from memtomem.source_provenance import (
     EXCLUDED_TARGET_DETAIL,
     READ_ONLY_TARGET_DETAIL,
+    mirror_render_too_large_detail,
     refuse_replace_target,
 )
 from memtomem.storage.base import WRITER_WAIT_S
@@ -258,7 +259,7 @@ async def _render(
     reads that path.
     """
     from memtomem.context._atomic import atomic_write_text
-    from memtomem.indexing.engine import PrivacyRejection
+    from memtomem.indexing.engine import _MAX_INDEX_FILE_BYTES, PrivacyRejection
     from memtomem.tools.memory_mutation import preflight_refusal
 
     storage = app.storage
@@ -294,6 +295,13 @@ async def _render(
         if refusal is not None:
             return failed(refusal)
         text = render_mirror_markdown(mirror_target, entries)
+        # The re-index skips a file past the size it reads and leaves the old rows, so a
+        # render past it would replace the file and still fail (#3986). Checked before the
+        # write: the mirror file and its index entries stay as they are, the target stays
+        # pending. ``atomic_write_text`` writes the UTF-8 bytes as they are, so their
+        # length is the file's size; landing on the limit is fine, as for the indexer.
+        if len(text.encode("utf-8")) > _MAX_INDEX_FILE_BYTES:
+            return failed(mirror_render_too_large_detail(_MAX_INDEX_FILE_BYTES, mirror_target))
         try:
             await _write_draining(atomic_write_text, dest, text)
             stats = await app.index_engine.index_file(dest, ingress_guarded=True, lock_held=True)

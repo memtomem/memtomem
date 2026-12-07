@@ -555,3 +555,193 @@ async def test_the_reply_revision_is_the_one_this_call_committed(mirror):
     replay = json.loads(await mirror(op="add", content="One.", ts=1))
     assert (first["accepted_revision"], second["accepted_revision"]) == (1, 2)
     assert replay["accepted_revision"] == 2 and replay["changed"] is False
+
+
+# A render past the size the indexer reads (#3986). The limit is the engine's constant,
+# patched down here, so the render's check and the indexer move together.
+
+
+def _candidate(*entries: tuple[str, int]) -> bytes:
+    """The bytes a render writes for these ``(content, ts)`` entries, in snapshot order."""
+    rows = sorted(
+        (MirrorEntry(entry_key(content), content, ts) for content, ts in entries),
+        key=lambda entry: (entry.ts, entry.entry_key),
+    )
+    return render_mirror_markdown("memory", rows).encode("utf-8")
+
+
+def _limit(monkeypatch, value: int) -> None:
+    import memtomem.indexing.engine as engine
+
+    monkeypatch.setattr(engine, "_MAX_INDEX_FILE_BYTES", value)
+
+
+def _spy_index(mirror, monkeypatch) -> list[object]:
+    engine = mirror.app.index_engine
+    real_index_file = engine.index_file
+    calls: list[object] = []
+
+    async def spy(*args, **kwargs):
+        calls.append(args[0] if args else kwargs.get("file_path"))
+        return await real_index_file(*args, **kwargs)
+
+    monkeypatch.setattr(engine, "index_file", spy)
+    return calls
+
+
+async def _pending(mirror) -> bool:
+    state = await mirror.comp.storage.hermes_mirror_target_state(OWNER, "memory")
+    return bool(state["render_pending"])
+
+
+async def test_a_render_past_the_index_limit_leaves_the_file_and_its_index(mirror, monkeypatch):
+    await mirror(op="add", content="Kept fact.", ts=1)
+    file = _file(mirror)
+    saved = file.read_bytes()
+    indexed = await _indexed_text(mirror)
+    _limit(monkeypatch, len(saved) + 64)
+
+    reply = json.loads(await mirror(op="add", content="x" * 200, ts=2))
+
+    # The file first: the defect was the overwrite, whatever the reply said.
+    assert file.read_bytes() == saved
+    assert await _indexed_text(mirror) == indexed
+    assert reply["applied"] is True and reply["accepted_revision"] == 2
+    assert reply["rendered"] is False and reply["rendered_revision"] == 1
+    assert reply["render_error"].startswith("source_too_large: the memory mirror ")
+    assert "othing was" not in reply["render_error"]
+    assert await _pending(mirror)
+
+    # The remedy the refusal names: shorter entries. The new render differs from every
+    # earlier one, so a recovery that skipped the index would leave "Short." unsearchable.
+    fixed = json.loads(
+        await mirror(op="replace", previous_content="x" * 200, content="Short.", ts=3)
+    )
+    assert fixed["rendered"] is True and fixed["rendered_revision"] == 3
+    assert file.read_bytes() == _candidate(("Kept fact.", 1), ("Short.", 3))
+    now_indexed = await _indexed_text(mirror)
+    assert "Short." in now_indexed and "Kept fact." in now_indexed
+    assert "x" * 200 not in now_indexed
+    assert not await _pending(mirror)
+
+
+# Hangul and an accent: more bytes than characters, so a guard counting characters
+# would let the one-byte-over render through.
+_MULTIBYTE = "한글 메모 é " * 40
+
+
+async def _add_at_boundary(mirror, monkeypatch, slack: int):
+    await mirror(op="add", content="First.", ts=1)
+    saved = _file(mirror).read_bytes()
+    candidate = _candidate(("First.", 1), (_MULTIBYTE, 2))
+    assert len(candidate.decode("utf-8")) < len(candidate) - 1
+    _limit(monkeypatch, len(candidate) + slack)
+    calls = _spy_index(mirror, monkeypatch)
+    reply = json.loads(await mirror(op="add", content=_MULTIBYTE, ts=2))
+    return saved, candidate, calls, reply
+
+
+async def test_a_render_exactly_at_the_index_limit_is_written(mirror, monkeypatch):
+    _, candidate, calls, reply = await _add_at_boundary(mirror, monkeypatch, 0)
+    assert _file(mirror).read_bytes() == candidate
+    assert reply["rendered"] is True and reply["render_error"] is None
+    assert len(calls) == 1
+    assert "한글 메모" in await _indexed_text(mirror)
+
+
+async def test_a_render_one_byte_past_the_index_limit_is_refused(mirror, monkeypatch):
+    saved, _, calls, reply = await _add_at_boundary(mirror, monkeypatch, -1)
+    assert _file(mirror).read_bytes() == saved
+    assert reply["rendered"] is False
+    assert reply["render_error"].startswith("source_too_large:")
+    assert calls == []
+    assert "한글 메모" not in await _indexed_text(mirror)
+
+
+async def test_a_held_existing_file_answers_before_the_size_limit(mirror, monkeypatch):
+    """The privacy preflight on the file as it is still decides first, and holds it."""
+    from memtomem.storage.sqlite_helpers import norm_path
+
+    await mirror(op="add", content="Visible.", ts=1)
+    file = _file(mirror)
+    flagged = file.read_bytes() + f"\nleaked {_secret()}\n".encode()
+    file.write_bytes(flagged)
+    _limit(monkeypatch, len(flagged) + 8)
+    assert len(_candidate(("Visible.", 1), ("y" * 200, 2))) > len(flagged) + 8
+
+    reply = json.loads(await mirror(op="add", content="y" * 200, ts=2))
+
+    assert file.read_bytes() == flagged
+    assert reply["rendered"] is False
+    assert reply["render_error"].startswith(
+        "Error: hermes_mirror_apply refused: memory.md holds content matching 1 privacy"
+    )
+    assert await mirror.comp.storage.is_source_held(Path(norm_path(file)))
+
+
+async def test_a_purge_whose_survivors_pass_the_limit_leaves_the_file(mirror, monkeypatch):
+    await mirror(op="add", content="Purged entry.", ts=1)
+    await mirror(op="add", content="z" * 300, ts=3)
+    file = _file(mirror)
+    saved = file.read_bytes()
+    indexed = await _indexed_text(mirror)
+    _limit(monkeypatch, len(_candidate(("z" * 300, 3))) - 1)
+
+    reply = json.loads(await mirror(op="purge", ts=2))
+
+    assert file.read_bytes() == saved
+    assert await _indexed_text(mirror) == indexed
+    assert reply["applied"] is True and reply["live_entries"] == 1
+    assert reply["rendered"] is False
+    assert reply["render_error"].startswith("source_too_large:")
+    assert await _pending(mirror)
+
+
+async def test_a_target_the_old_render_overwrote_recovers_once_its_entries_fit(mirror, monkeypatch):
+    await mirror(op="add", content="Older row.", ts=1)
+    file = _file(mirror)
+    indexed = await _indexed_text(mirror)
+    assert "Older row." in indexed
+    _limit(monkeypatch, len(file.read_bytes()) + 64)
+    refused = json.loads(await mirror(op="add", content="w" * 300, ts=2))
+    assert refused["rendered"] is False and await _pending(mirror)
+    # What the render before #3986 left: the oversized file on disk beside older rows.
+    oversized = _candidate(("Older row.", 1), ("w" * 300, 2))
+    file.write_bytes(oversized)
+
+    calls = _spy_index(mirror, monkeypatch)
+    # A candidate other than the seeded bytes, so an overwrite would show in the file.
+    grown = json.loads(await mirror(op="add", content="v" * 300, ts=3))
+    assert file.read_bytes() == oversized
+    again = json.loads(await mirror(op="reconcile"))
+    for reply in (grown, again):
+        assert reply["rendered"] is False
+        assert reply["render_error"].startswith("source_too_large:")
+    assert file.read_bytes() == oversized
+    assert calls == []
+    assert await _indexed_text(mirror) == indexed
+
+    # Shrinking past entries still over the limit renders nothing; the first render that
+    # fits replaces the oversized file, whose preflight read it as it is. It drops the
+    # only entry the index held, so stale rows surviving the recovery would show.
+    for ts, previous in ((4, "Older row."), (5, "v" * 300)):
+        shrinking = json.loads(await mirror(op="remove", previous_content=previous, ts=ts))
+        assert shrinking["rendered"] is False and file.read_bytes() == oversized
+    fixed = json.loads(
+        await mirror(op="replace", previous_content="w" * 300, content="Fits.", ts=6)
+    )
+    assert fixed["rendered"] is True
+    assert file.read_bytes() == _candidate(("Fits.", 6))
+    now_indexed = await _indexed_text(mirror)
+    assert "Fits." in now_indexed and "Older row." not in now_indexed
+    assert len(calls) == 1
+    assert not await _pending(mirror)
+
+
+def test_the_mirror_size_refusal_names_its_code_and_the_target():
+    from memtomem.source_provenance import mirror_render_too_large_detail
+
+    text = mirror_render_too_large_detail(10 * 1024 * 1024, "user")
+    assert text.startswith("source_too_large: the user mirror ")
+    assert "(max 10 MB)" in text
+    assert "othing was" not in text
