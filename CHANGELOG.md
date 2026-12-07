@@ -22,6 +22,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   older indexer replaces marked receipts with unmarked ones, and an older MCP server still
   serves the unguarded removal. Upgrade every process that writes to the store and restart
   older MCP servers.
+- **`MemtomemHybridStore(path=)` refuses a path its constructor cannot normalise with
+  `TargetTierUnknown` (#3983).** An unknown `~user` (on POSIX) raised `RuntimeError` from the
+  constructor's own `expanduser().resolve()`, before the tier gate ran. It is now the refusal
+  `resolve_target_scope` and `MemtomemBaseStore(root=)` give since #3268, and its message
+  names no path. Errors the store raises after that step are unchanged.
 
 ## [0.7.17] — 2026-12-07
 

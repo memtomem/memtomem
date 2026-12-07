@@ -38,6 +38,7 @@ except ImportError as exc:
 from memtomem import privacy
 from memtomem.config import Mem2MemConfig, load_config_d, load_config_overrides
 from memtomem.integrations.langgraph import resolve_target_scope
+from memtomem.memory_scope import TargetTierUnknown
 from memtomem.storage.hybrid_store import HybridDatabase, encode, validate_filter
 
 logger = logging.getLogger(__name__)
@@ -110,7 +111,15 @@ class MemtomemHybridStore(BaseStore):
         confirm_project_shared: bool = False,
         force_unsafe: bool = False,
     ):
-        self.path = Path(path).expanduser().resolve()
+        # A failure to normalise ``path`` (an unknown ``~user`` on POSIX) is the
+        # refusal ``resolve_target_scope`` gives a target it cannot resolve,
+        # naming no path.
+        try:
+            self.path = Path(path).expanduser().resolve()
+        except (OSError, RuntimeError, ValueError):
+            raise TargetTierUnknown(
+                "path= could not be resolved, so which memory tier it is in is unknown."
+            ) from None
         self.index = dict(index or {})
         self.fields = self.index.get("fields", ["$"])
         if not isinstance(self.fields, list) or not all(
