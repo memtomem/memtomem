@@ -64,8 +64,12 @@ def is_non_file_target(configured: str | Path) -> bool:
     get no per-store pid name and no shared daemon, even when a ``file:`` URI
     points at a database on disk.
     """
-    raw = str(configured)
-    return raw == ":memory:" or raw.startswith("file:")
+    return str(configured) == ":memory:" or is_file_uri_target(configured)
+
+
+def is_file_uri_target(configured: str | Path) -> bool:
+    """Whether ``configured`` is spelled as a ``file:`` URI."""
+    return str(configured).startswith("file:")
 
 
 def resolve_store_path(configured: str | Path) -> Path:

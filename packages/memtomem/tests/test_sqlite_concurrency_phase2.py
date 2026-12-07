@@ -50,7 +50,7 @@ import pytest
 
 import memtomem
 from memtomem.config import StorageConfig
-from memtomem.errors import StorageError, TransactionOwnedError
+from memtomem.errors import ConfigError, StorageError, TransactionOwnedError
 from memtomem.models import Chunk, ChunkMetadata, ChunkType
 from memtomem.storage.base import WRITER_WAIT_S
 from memtomem.storage.sqlite_backend import SqliteBackend
@@ -1289,19 +1289,180 @@ async def test_private_readers_open_the_writers_file_after_a_symlink_retarget(tm
         await backend.close()
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="a ':' in a file name is an NTFS stream")
-async def test_a_file_uri_target_keeps_its_configured_spelling(
+@pytest.mark.parametrize(
+    "spelling", ["file:literal.db", "file:{abs}/x.db", "file:x.db?mode=memory"]
+)
+async def test_a_file_uri_target_is_refused_before_anything_is_opened(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, spelling: str
+):
+    """``file:`` names no store a reader can reopen, so ``initialize()`` refuses it."""
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    configured = spelling.format(abs=(tmp_path / "abs").as_posix())
+    backend = SqliteBackend(StorageConfig(sqlite_path=configured), dimension=4)
+    with pytest.raises(ConfigError) as refused:
+        await backend.initialize()
+    from memtomem.storage.sqlite_backend import FILE_URI_STORE_REFUSAL
+
+    assert refused.value.public_message == FILE_URI_STORE_REFUSAL
+    assert "file:" not in FILE_URI_STORE_REFUSAL.replace("`file:`", "")
+    assert backend._db is None
+    assert backend._reader_target is None
+    assert list(tmp_path.rglob("*")) == [work]
+    await backend.close()
+
+
+async def test_rebuild_fts_rebuilds_the_writers_store_after_a_chdir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    """Readers reopen a ``file:`` target as configured, so URI options are never dropped."""
-    monkeypatch.chdir(tmp_path)
-    backend = SqliteBackend(StorageConfig(sqlite_path="file:literal.db"), dimension=4)
+    """``rebuild_fts`` opens the file the writer opened, not ``sqlite_path`` spelled again."""
+    home, elsewhere = tmp_path / "home", tmp_path / "elsewhere"
+    home.mkdir()
+    elsewhere.mkdir()
+    monkeypatch.chdir(home)
+    backend = SqliteBackend(StorageConfig(sqlite_path="relative.db"), dimension=4)
     await backend.initialize()
     try:
-        assert backend._reader_target == "file:literal.db"
-        assert backend._db is not None
-        assert {_main_file(c) for c in backend._read_pool} == {_main_file(backend._db)}
+        await backend.upsert_chunks([_make_chunk("in the store", source=tmp_path / "a.md")])
+        monkeypatch.chdir(elsewhere)
+        assert await backend.rebuild_fts() == 1
+        assert list(elsewhere.iterdir()) == []
     finally:
+        monkeypatch.chdir(home)
+        await backend.close()
+
+
+async def test_the_watcher_journal_writes_the_writers_store_after_a_chdir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """The watcher's journal writer opens the file the writer opened, not the spelling."""
+    home, elsewhere = tmp_path / "home", tmp_path / "elsewhere"
+    home.mkdir()
+    elsewhere.mkdir()
+    monkeypatch.chdir(home)
+    source = tmp_path / "a.md"
+    backend = SqliteBackend(StorageConfig(sqlite_path="relative.db"), dimension=4)
+    await backend.initialize()
+    try:
+        await backend.upsert_chunks([_make_chunk("in the store", source=source)])
+        monkeypatch.chdir(elsewhere)
+        assert backend.queue_source_check_sync(source) is True
+        assert list(elsewhere.iterdir()) == []
+        assert await backend.is_source_pending(source)
+    finally:
+        monkeypatch.chdir(home)
+        await backend.close()
+
+
+async def test_the_watcher_journal_refuses_after_a_refused_reinitialize(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """A late journal call never falls back to a spelling ``initialize()`` refused."""
+    monkeypatch.chdir(tmp_path)
+    source = tmp_path / "a.md"
+    backend = SqliteBackend(StorageConfig(sqlite_path=str(tmp_path / "store.db")), dimension=4)
+    await backend.initialize()
+    await backend.upsert_chunks([_make_chunk("in the store", source=source)])
+    await backend.close()
+    with pytest.raises(StorageError, match="not initialized"):
+        backend.queue_source_check_sync(source)
+    backend._config = StorageConfig(sqlite_path="file:other.db")
+    with pytest.raises(ConfigError):
+        await backend.initialize()
+    with pytest.raises(StorageError, match="not initialized"):
+        backend.queue_source_check_sync(source)
+    assert not (tmp_path / "file:other.db").exists()
+    await backend.close()
+
+
+async def test_a_refused_reinitialize_does_not_reopen_a_closing_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """The refusal comes before ``initialize()`` clears ``_closing``, so leases stay refused."""
+    monkeypatch.chdir(tmp_path)
+    backend = SqliteBackend(StorageConfig(sqlite_path=str(tmp_path / "store.db")), dimension=4)
+    await backend.initialize()
+    reader_leased = asyncio.Event()
+    release_reader = asyncio.Event()
+
+    async def slow_reader() -> None:
+        async with backend._lease_read_db():
+            reader_leased.set()
+            await release_reader.wait()
+
+    reader_task = asyncio.create_task(slow_reader())
+    await reader_leased.wait()
+    close_task = asyncio.create_task(backend.close())
+    await asyncio.sleep(0.02)
+    assert not close_task.done()
+    try:
+        backend._config = StorageConfig(sqlite_path="file:other.db")
+        with pytest.raises(ConfigError):
+            await backend.initialize()
+        with pytest.raises(StorageError, match="Database is closing"):
+            async with backend._lease_read_db():
+                pass
+    finally:
+        release_reader.set()
+        await reader_task
+        await close_task
+
+
+async def test_a_failed_initialize_leaves_no_target_for_the_journal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """A start that fails after the journal is wired refuses it until a start succeeds."""
+    import memtomem.storage.sqlite_backend as backend_module
+
+    source = tmp_path / "a.md"
+    backend = SqliteBackend(StorageConfig(sqlite_path=str(tmp_path / "store.db")), dimension=4)
+    await backend.initialize()
+    await backend.upsert_chunks([_make_chunk("in the store", source=source)])
+    await backend.close()
+
+    def _fail(_db: sqlite3.Connection) -> None:
+        raise sqlite3.OperationalError("injected")
+
+    monkeypatch.setattr(backend_module, "rekey_legacy_source_keys", _fail)
+    with pytest.raises(StorageError):
+        await backend.initialize()
+    assert backend._holds is not None
+    with pytest.raises(StorageError, match="not initialized"):
+        backend.queue_source_check_sync(source)
+
+    monkeypatch.undo()
+    await backend.initialize()
+    try:
+        assert backend.queue_source_check_sync(source) is True
+    finally:
+        await backend.close()
+
+
+async def test_a_refused_reinitialize_leaves_an_open_backend_as_it_was(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Refusing a ``file:`` re-initialize changes nothing on a backend still open."""
+    home, elsewhere = tmp_path / "home", tmp_path / "elsewhere"
+    home.mkdir()
+    elsewhere.mkdir()
+    monkeypatch.chdir(home)
+    source = tmp_path / "a.md"
+    backend = SqliteBackend(StorageConfig(sqlite_path="relative.db"), dimension=4)
+    await backend.initialize()
+    try:
+        await backend.upsert_chunks([_make_chunk("in the store", source=source)])
+        target = backend._reader_target
+        backend._config = StorageConfig(sqlite_path="file:other.db")
+        with pytest.raises(ConfigError):
+            await backend.initialize()
+        assert backend._reader_target == target
+        monkeypatch.chdir(elsewhere)
+        assert await _owner_and_sync_private_counts(backend) == (1, 1)
+        assert backend.queue_source_check_sync(source) is True
+        assert list(elsewhere.iterdir()) == []
+    finally:
+        monkeypatch.chdir(home)
         await backend.close()
 
 

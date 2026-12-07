@@ -451,3 +451,20 @@ def test_unreadable_counts_are_not_treated_as_empty(home, runner, monkeypatch) -
     assert "currently holds no chunks" not in status.output
     cancelled = runner.invoke(cli, ["embedding-reset", "--mode", "apply-current"], input="n\n")
     assert "This will DELETE all vectors" in cancelled.output
+
+
+def test_a_file_uri_store_is_refused_without_a_traceback(home, runner: CliRunner) -> None:
+    """A ``file:`` sqlite_path is refused with its remedy, as a CLI error (#3977)."""
+    config = home / ".memtomem" / "config.json"
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text(json.dumps({"storage": {"sqlite_path": "file:literal.db"}}), encoding="utf-8")
+
+    result = runner.invoke(cli, ["embedding-reset", "--mode", "status"])
+
+    assert result.exit_code == 1, result.output
+    assert isinstance(result.exception, SystemExit), result.exception
+    from memtomem.storage.sqlite_backend import FILE_URI_STORE_REFUSAL
+
+    assert FILE_URI_STORE_REFUSAL in result.output
+    assert "Hint: check the active configuration with `mm config show`" in result.output
+    assert not (home / "file:literal.db").exists()

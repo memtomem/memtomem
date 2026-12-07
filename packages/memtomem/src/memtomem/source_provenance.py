@@ -77,6 +77,21 @@ def append_too_large_detail(limit: int) -> str:
     )
 
 
+def mirror_render_too_large_detail(limit: int, mirror_target: str) -> str:
+    """The refusal for a Hermes mirror render that would pass ``limit`` (#3986).
+
+    The operation that asked for the render may already be stored, and a
+    reconcile changes no entry, so the text speaks only of the file and its
+    search entries. ``mirror_target`` is the validated target name.
+    """
+    return (
+        f"source_too_large: the {mirror_target} mirror would be larger than the indexer reads "
+        f"(max {limit // 1024 // 1024} MB), so the mirror file and its search entries were left "
+        "unchanged. The mirror's entries are kept and the render stays pending; it renders once "
+        f"they fit. Remove or shorten entries in Hermes's {mirror_target} memory."
+    )
+
+
 class UnsupportedSourceError(OSError):
     """A source read refused for what the path holds; the message is the caller-facing detail.
 

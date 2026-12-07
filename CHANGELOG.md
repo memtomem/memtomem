@@ -22,6 +22,31 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   older indexer replaces marked receipts with unmarked ones, and an older MCP server still
   serves the unguarded removal. Upgrade every process that writes to the store and restart
   older MCP servers.
+- **A Hermes mirror render past the 10 MB index limit no longer replaces the file (#3986).**
+  `mem_hermes_mirror_apply` caps each entry, not their number, so a target's render could
+  pass the largest file the indexer reads. The render replaced the file anyway, the re-index
+  skipped it, and the previous render's search entries stayed beside bytes that no longer
+  held them; every later write or reconcile rewrote the file and failed again until the
+  entries fit. The render now checks its size first and answers `rendered: false` with a
+  `source_too_large` error naming the target, leaving the mirror file and its search entries
+  unchanged. The mirror's entries are kept and the target stays pending, so it renders once
+  removed or shortened Hermes entries make it fit. A target an earlier version already
+  overwrote keeps its oversized file until then.
+- **A `file:` URI as `storage.sqlite_path` is refused at startup, and the FTS rebuild and the
+  watcher's delete journal open the store their process opened (#3977).** Upgrade note: a
+  configuration that names a `file:` store stops starting until it is changed. memtomem
+  opens the database without asking for URI parsing (`uri=True`), so on the SQLite build
+  measured (3.50.4) a `file:` value names a file literally called `file:…`, relative to the
+  working directory. Connections opened later spelled it again and, after a change of
+  working directory, read or wrote another file. Storage startup now refuses such a value
+  before opening anything; `mm reset` refuses it before its liveness probes, and
+  `mm embedding-reset` reports it without a traceback.
+  To keep using an existing store, set `storage.sqlite_path` to the absolute path of that
+  file. Separately, the FTS rebuild that a tokenizer switch runs and the watcher's delete
+  journal resolved a relative `sqlite_path` against the working directory of the moment; both
+  now open the file their own storage opened at startup. That is the running server's file
+  for the MCP tools and the Web UI; `mm config set search.tokenizer` opens its own storage, so
+  a relative path still resolves against the directory that command runs in.
 - **`MemtomemHybridStore(path=)` refuses a path its constructor cannot normalise with
   `TargetTierUnknown` (#3983).** An unknown `~user` (on POSIX) raised `RuntimeError` from the
   constructor's own `expanduser().resolve()`, before the tier gate ran. It is now the refusal
