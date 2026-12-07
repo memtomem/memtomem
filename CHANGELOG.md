@@ -28,8 +28,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   opens the database without asking for URI parsing (`uri=True`), so on the SQLite build
   measured (3.50.4) a `file:` value names a file literally called `file:…`, relative to the
   working directory. Connections opened later spelled it again and, after a change of
-  working directory, read or wrote another file. Storage startup now refuses such a value before opening anything; `mm reset` refuses
-  it before its liveness probes, and `mm embedding-reset` reports it without a traceback.
+  working directory, read or wrote another file. Storage startup now refuses such a value
+  before opening anything; `mm reset` refuses it before its liveness probes, and
+  `mm embedding-reset` reports it without a traceback.
   To keep using an existing store, set `storage.sqlite_path` to the absolute path of that
   file. Separately, the FTS rebuild that a tokenizer switch runs and the watcher's delete
   journal resolved a relative `sqlite_path` against the working directory of the moment; both
