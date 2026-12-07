@@ -22,6 +22,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   older indexer replaces marked receipts with unmarked ones, and an older MCP server still
   serves the unguarded removal. Upgrade every process that writes to the store and restart
   older MCP servers.
+- **A Hermes mirror render past the 10 MB index limit no longer replaces the file (#3986).**
+  `mem_hermes_mirror_apply` caps each entry, not their number, so a target's render could
+  pass the largest file the indexer reads. The render replaced the file anyway, the re-index
+  skipped it, and the previous render's search entries stayed beside bytes that no longer
+  held them; every later write or reconcile rewrote the file and failed again until the
+  entries fit. The render now checks its size first and answers `rendered: false` with a
+  `source_too_large` error naming the target, leaving the mirror file and its search entries
+  unchanged. The mirror's entries are kept and the target stays pending, so it renders once
+  removed or shortened Hermes entries make it fit. A target an earlier version already
+  overwrote keeps its oversized file until then.
 - **A `file:` URI as `storage.sqlite_path` is refused at startup, and the FTS rebuild and the
   watcher's delete journal open the store their process opened (#3977).** Upgrade note: a
   configuration that names a `file:` store stops starting until it is changed. memtomem
