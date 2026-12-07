@@ -24,6 +24,8 @@ import sys
 import time
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
+from typing import NoReturn
 
 import pytest
 
@@ -175,8 +177,42 @@ def _spawn_server(env: dict[str, str]) -> subprocess.Popen:
     )
 
 
-def _wait_for_pid_file(proc: subprocess.Popen, pid_file: Path, *, timeout: float = 10.0) -> None:
+def _has_pid_line(text: str | None) -> bool:
+    """Whether *text* starts with a complete pid line.
+
+    The newline is required so that a first line still being written
+    (``"123"`` of ``"12345\\n"``) is not taken for a pid.
+    """
+    if text is None:
+        return False
+    first, newline, _ = text.partition("\n")
+    return bool(newline) and first.isascii() and first.isdigit()
+
+
+def _pid_file_snapshot(pid_file: Path) -> str | None:
+    """Read *pid_file* once, or ``None`` when it does not exist."""
+    try:
+        return pid_file.read_text()
+    except FileNotFoundError:
+        return None
+
+
+def _wait_for_pid_file(
+    proc: subprocess.Popen,
+    pid_file: Path,
+    *,
+    timeout: float = 10.0,
+    stamped: bool = False,
+) -> None:
     """Poll until ``pid_file`` materialises or fail with the server's stderr.
+
+    Existence alone does not mean the pid is in the file: ``lock_pid_file``
+    creates it empty, and the server writes the pid only after taking the
+    lock (#3974). A caller that reads the content passes ``stamped=True`` to
+    wait for a complete first line instead. That mode reads the file through
+    a fresh handle, so it is POSIX-only: the Windows range lock blocks the
+    read while the server holds it (#819). The default mode never opens the
+    file.
 
     The failure paths drain stderr through :func:`_kill_and_read_stderr`,
     never a bare ``read()``: a still-running server (or a grandchild
@@ -184,17 +220,35 @@ def _wait_for_pid_file(proc: subprocess.Popen, pid_file: Path, *, timeout: float
     so the read would block forever and the whole CI job would hang until
     the workflow timeout instead of reporting this failure.
     """
+
+    def ready() -> bool:
+        if stamped:
+            return _has_pid_line(_pid_file_snapshot(pid_file))
+        return pid_file.exists()
+
     deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline and not pid_file.exists():
+    while time.monotonic() < deadline and not ready():
         if proc.poll() is not None:
             stderr = _kill_and_read_stderr(proc)
             pytest.fail(
                 f"Server died before writing pid file (rc={proc.returncode}). stderr:\n{stderr}"
             )
         time.sleep(0.1)
-    if not pid_file.exists():
+    if not stamped:
+        if not pid_file.exists():
+            stderr = _kill_and_read_stderr(proc)
+            pytest.fail(f"pid file did not appear within {timeout}s. stderr:\n{stderr}")
+        return
+    # One snapshot decides and describes: a separate existence check could see
+    # a file that is unlinked before the read.
+    text = _pid_file_snapshot(pid_file)
+    if not _has_pid_line(text):
+        content = "<missing>" if text is None else repr(text)
         stderr = _kill_and_read_stderr(proc)
-        pytest.fail(f"pid file did not appear within {timeout}s. stderr:\n{stderr}")
+        pytest.fail(
+            f"pid file has no complete pid line within {timeout}s "
+            f"(content: {content}). stderr:\n{stderr}"
+        )
 
 
 def _kill_and_read_stderr(proc: subprocess.Popen, *, timeout: float = 20.0) -> str | None:
@@ -253,6 +307,118 @@ def _cleanup_proc(proc: subprocess.Popen) -> None:
                 stream.close()
             except Exception:
                 pass
+
+
+class _LiveProc:
+    """Stand-in for a server that is still running: ``poll()`` reports no exit."""
+
+    def poll(self) -> None:
+        return None
+
+
+class _FakeClock:
+    """``monotonic``/``sleep`` pair: each sleep advances the clock exactly."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+        self.sleeps: list[float] = []
+        self.on_sleep: list = []
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
+        for hook in self.on_sleep:
+            hook()
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> _FakeClock:
+    """Swap this module's ``time`` binding, not the shared ``time`` module.
+
+    Only the helpers here see the fake, so another thread's ``time.sleep``
+    cannot advance the clock or fire a hook.
+    """
+    fake = _FakeClock()
+    monkeypatch.setattr(
+        sys.modules[__name__],
+        "time",
+        SimpleNamespace(monotonic=fake.monotonic, sleep=fake.sleep),
+    )
+    return fake
+
+
+class _UnreadablePath:
+    """A pid path that exists but fails the test if anything opens it.
+
+    On Windows the running server's range lock blocks reads from other
+    handles (#819), so the existence-only wait must never open the file.
+    """
+
+    def __init__(self, real: Path) -> None:
+        self._real = real
+
+    def exists(self) -> bool:
+        return self._real.exists()
+
+    def _refuse(self, *args: object, **kwargs: object) -> NoReturn:
+        raise AssertionError("the existence-only wait opened the pid file")
+
+    read_text = read_bytes = open = _refuse
+
+    def __fspath__(self) -> str:
+        self._refuse()
+
+
+def test_wait_for_pid_file_stamped_waits_for_the_pid_line(
+    tmp_path: Path, clock: _FakeClock
+) -> None:
+    """#3974: the server creates its pid file empty and stamps it after the lock.
+
+    ``lock_pid_file`` opens the path ``"a+"`` (creating it empty) and only then
+    does ``_claim_store_pid_file`` write the pid, so a poll between the two sees
+    an existing, empty file. The fake clock lands the stamp during the helper's
+    first poll sleep: a helper that returns on existence alone never sleeps and
+    hands the caller the empty file, which the content read below indexes into.
+    """
+    pid_file = tmp_path / "server-abc.pid"
+    pid_file.touch()  # what ``lock_pid_file``'s ``"a+"`` open leaves behind
+    clock.on_sleep.append(lambda: pid_file.write_text("4242\n\n2026-12-07T00:00:00+00:00\ntoken\n"))
+
+    _wait_for_pid_file(_LiveProc(), pid_file, stamped=True)  # type: ignore[arg-type]
+
+    assert pid_file.read_text().splitlines()[0] == "4242"
+    assert clock.sleeps == [0.1], "the helper must have polled until the stamp landed"
+
+
+def test_wait_for_pid_file_default_accepts_an_existing_empty_file(
+    tmp_path: Path, clock: _FakeClock
+) -> None:
+    """The existence-only callers keep their behaviour: no read, no wait."""
+    pid_file = tmp_path / "server-abc.pid"
+    pid_file.touch()
+
+    _wait_for_pid_file(_LiveProc(), _UnreadablePath(pid_file))  # type: ignore[arg-type]
+
+    assert clock.sleeps == []
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (None, False),
+        ("", False),
+        ("123", False),
+        ("abc\n", False),
+        ("\n12\n", False),
+        ("123\n", True),
+        ("123\n\n2026-12-07T00:00:00+00:00\ntoken\n", True),
+    ],
+)
+def test_has_pid_line_requires_a_terminated_pid_line(text: str | None, expected: bool) -> None:
+    assert _has_pid_line(text) is expected
 
 
 @pytest.mark.skipif(
@@ -507,7 +673,8 @@ def test_two_servers_on_different_stores_do_not_contend(tmp_path: Path) -> None:
     try:
         _wait_for_pid_file(proc1, pid1)
         proc2 = _spawn_server(_env_for(db2))
-        _wait_for_pid_file(proc2, pid2)
+        # The content read below needs the pid, not just the file (#3974).
+        _wait_for_pid_file(proc2, pid2, stamped=os.name != "nt")
 
         assert proc1.poll() is None, "first server must stay alive"
         assert proc2.poll() is None, "second server must stay alive"
