@@ -177,13 +177,20 @@ def state_as_stored(db: Any, source_key: str, dimension: int) -> tuple[str, int]
     return digest([list(row[:-1]) for row in rows]), len(rows)
 
 
-def receipt_as_stored(db: Any, source_key: str) -> tuple[str, str] | None:
-    """``(source_hash, state_hash)`` recorded for ``source_key``, matched as stored."""
+def receipt_as_stored(db: Any, source_key: str) -> tuple[str, str, bool] | None:
+    """``(source_hash, state_hash, keyed_by_pass)`` recorded for ``source_key``, matched as stored.
+
+    ``keyed_by_pass`` is false for a receipt written by code that did not mark
+    its receipts, a peer process still running such code included. Such code
+    may have filed it under another source's key (#3991, #4002), so a caller
+    that certifies stored rows must not rely on it.
+    """
     row = db.execute(
-        "SELECT source_hash, state_hash FROM source_index_receipts WHERE source_file=?",
+        "SELECT source_hash, state_hash, keyed_by_pass FROM source_index_receipts"
+        " WHERE source_file=?",
         (source_key,),
     ).fetchone()
-    return None if row is None else (row[0], row[1])
+    return None if row is None else (row[0], row[1], row[2] == 1)
 
 
 def reusable(db: Any, source_key: str, source_hash: str, policy: str, dimension: int) -> int | None:
@@ -191,13 +198,17 @@ def reusable(db: Any, source_key: str, source_hash: str, policy: str, dimension:
 
     ``source_key`` is the index pass's key, matched as stored: resolving the
     path here would read another source's receipt and rows if the leaf were
-    swapped for a link during the call (#3991).
+    swapped for a link during the call (#3991). A receipt without the
+    ``keyed_by_pass`` mark is never reused, so the pass re-records it: normally
+    the policy already differs after the upgrade, but its code identity is only
+    the version when the source fingerprint is unavailable (#4002).
     """
     row = db.execute(
-        "SELECT source_hash, policy, state_hash FROM source_index_receipts WHERE source_file=?",
+        "SELECT source_hash, policy, state_hash, keyed_by_pass FROM source_index_receipts"
+        " WHERE source_file=?",
         (source_key,),
     ).fetchone()
-    if row is None or row[0] != source_hash or row[1] != policy:
+    if row is None or row[0] != source_hash or row[1] != policy or row[3] != 1:
         return None
     current = state_as_stored(db, source_key, dimension)
     return current[1] if current is not None and current[0] == row[2] else None
@@ -213,6 +224,7 @@ def record(db: Any, source_key: str, source_hash: str, policy: str, dimension: i
     if current is not None:
         db.execute(
             """INSERT OR REPLACE INTO source_index_receipts
-            (source_file, source_hash, policy, state_hash) VALUES (?, ?, ?, ?)""",
+            (source_file, source_hash, policy, state_hash, keyed_by_pass)
+            VALUES (?, ?, ?, ?, 1)""",
             (source_key, source_hash, policy, current[0]),
         )

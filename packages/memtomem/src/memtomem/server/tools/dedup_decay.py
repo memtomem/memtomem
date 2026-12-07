@@ -532,6 +532,17 @@ async def _check_pair(app: AppContext, keep_uuid: UUID, keep_id: str, removed: C
             receipt = receipt_as_stored(db, key)
             if receipt is None:
                 return _refusal(role, key, "has no index receipt", receipt_remedy)
+            if not receipt[2]:
+                # Written by code that did not mark its receipts, which includes
+                # every version that could file one under another source's key
+                # with that source's rows certified (#3991, #4002).
+                return _refusal(
+                    role,
+                    key,
+                    "has an index receipt from a version that did not mark its receipts, "
+                    "so it cannot be relied on",
+                    receipt_remedy,
+                )
             if read["content_hash"] != receipt[0]:
                 return _refusal(role, key, "changed since it was indexed", receipt_remedy)
             rows = state_as_stored(db, key, dimension)
@@ -580,7 +591,8 @@ async def mem_dedup_remove(
     Removes remove_id's lines from its file and re-indexes it, as mem_delete does
     for a file on disk, only when both members' files and rows still match what was
     last indexed, the two are in different files, and neither file has another
-    hard-linked name. A member whose file is missing is refused.
+    hard-linked name, and both files have an index receipt marked by the version
+    that wrote it. A member whose file is missing is refused.
     It does not judge whether the two say the same thing: read both first. A change
     to the kept file after the check is not seen.
 

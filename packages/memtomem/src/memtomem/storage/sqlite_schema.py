@@ -184,6 +184,19 @@ def create_tables(
             policy TEXT NOT NULL, state_hash TEXT NOT NULL
         )
     """)
+    # Provenance of a receipt (#4002). ``record`` writes 1. A receipt without
+    # it came from code that did not write the mark, which includes every
+    # version that could misfile a receipt under another source's key (#3991).
+    # Rows from older code, including a peer process still running it against
+    # this store, keep NULL: older code names four columns. Nullable and
+    # unstamped, so older code still opens the store. Added by ALTER rather
+    # than a pre-check, so that two processes opening the same store at once
+    # both succeed.
+    try:
+        db.execute("ALTER TABLE source_index_receipts ADD COLUMN keyed_by_pass INTEGER")
+    except sqlite3.OperationalError as e:
+        if "duplicate column" not in str(e).lower():
+            raise
 
     # A held source retains its chunks but must be invisible to older search
     # code. The schema fence above prevents an older binary from opening this
