@@ -952,8 +952,7 @@ async def add_memory(
 
     from memtomem.context._atomic import (
         _CRUD_SIDECAR_LOCK_BUDGET_S,
-        async_file_lock,
-        memory_lock_path,
+        async_writable_memory_file_lock,
     )
 
     tags = req.tags or []
@@ -969,7 +968,7 @@ async def add_memory(
     # no AppContext L1 lock; L2's in-process guard serializes web handlers too.
     # ``lock_held=True`` skips the nested engine acquire.
     try:
-        async with async_file_lock(memory_lock_path(target), timeout=_CRUD_SIDECAR_LOCK_BUDGET_S):
+        async with async_writable_memory_file_lock(target, timeout=_CRUD_SIDECAR_LOCK_BUDGET_S):
             # #2488: an excluded target would take the append and then re-index
             # to zeroed stats. Ahead of the overridable mix refusal.
             if index_engine.is_excluded(target):

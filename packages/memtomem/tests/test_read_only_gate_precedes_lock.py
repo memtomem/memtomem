@@ -46,6 +46,7 @@ SRC = Path(__file__).resolve().parents[1] / "src" / "memtomem"
 _ACQUIRE_NAMES = {
     "async_file_lock",
     "async_memory_file_lock",
+    "async_writable_memory_file_lock",
     "async_detached_source_lock",
     "async_existing_memory_file_lock",
 }
@@ -89,7 +90,10 @@ _MUST_GATE = {
 
 #: Acquires that are deliberately ungated, each with the reason.
 _EXEMPT = {
-    # Indexing a protected root is supposed to happen; its sidecar is #2501.
+    # Lock implementations have no configuration. Their callers enforce write policy.
+    ("context/_atomic.py", "async_writable_memory_file_lock"),
+    ("context/_atomic.py", "async_memory_file_lock"),
+    # Indexing a protected root only opens an adjacent sidecar that already exists.
     ("indexing/engine.py", "_locked_index"),
     # The artifact Store and namespace coordination are separate domains with
     # their own roots — read-only memory roots do not govern them.

@@ -150,8 +150,9 @@ locations it can derive. It inventories only pid files attributable to the
 store being deleted (plus the transitional bare `server.pid`) and leaves other
 stores' `server-*.pid` files alone. Retained registry and lifecycle-lock
 sidecars are volatile and self-clean. So are the empty lock files under
-`source-locks/`, one per file indexed from outside the memory directories. Do not use a wildcard runtime-directory
-deletion: it can erase active liveness evidence or another store's state.
+`source-locks/`, one per resolved source lock key for indexing and memory-file
+mutations. Wildcard deletion of the runtime directory can erase active liveness
+evidence or another store's state.
 
 Startup *presence markers* under `<runtime dir>/presence/` (#2230 — one per
 running server, written before it opens any store) are treated differently

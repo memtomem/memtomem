@@ -7897,7 +7897,9 @@ class TestChunkCrudCrossProcessLock:
         entire route performs — ``ensure_index_row_absent`` is pure storage —
         so an empty directory is a complete assertion here.
         """
-        src = tmp_path / "gone" / "note.md"  # parent 'gone/' never created
+        source_root = tmp_path / "sources"
+        source_root.mkdir()
+        src = source_root / "gone" / "note.md"  # parent 'gone/' never created
         chunk = self._chunk_on(src)
         # Route pre-check, the unlocked probe and the under-lock re-fetch in
         # ``locked_source_chunk``, then ``ensure_index_row_absent``'s own
@@ -7911,8 +7913,8 @@ class TestChunkCrudCrossProcessLock:
         assert resp.status_code == 200, resp.text
         assert resp.json()["deleted"] == 1
         app.state.storage.delete_chunks.assert_awaited_once_with([chunk.id], finalize_emptied=True)
-        assert not (tmp_path / "gone").exists()
-        assert not any(tmp_path.iterdir()), f"stray artifacts: {list(tmp_path.iterdir())}"
+        assert not src.parent.exists()
+        assert list(source_root.iterdir()) == []
 
     async def test_edit_chunk_refuses_a_span_that_holds_no_cross_process_lock(
         self, app, client: AsyncClient, tmp_path: Path
@@ -7930,7 +7932,9 @@ class TestChunkCrudCrossProcessLock:
         this is a state the operator can act on, and it does not clear on its
         own the way a held sidecar does.
         """
-        src = tmp_path / "gone" / "note.md"
+        source_root = tmp_path / "sources"
+        source_root.mkdir()
+        src = source_root / "gone" / "note.md"
         chunk = self._chunk_on(src)
         app.state.storage.get_chunk = AsyncMock(return_value=chunk)
 
@@ -7938,8 +7942,8 @@ class TestChunkCrudCrossProcessLock:
 
         assert resp.status_code == 409, resp.text
         assert "source directory has been removed" in resp.json()["detail"]
-        assert not (tmp_path / "gone").exists()
-        assert not any(tmp_path.iterdir()), f"stray artifacts: {list(tmp_path.iterdir())}"
+        assert not src.parent.exists()
+        assert list(source_root.iterdir()) == []
 
     async def test_edit_chunk_still_edits_when_the_lock_is_real(
         self, app, client: AsyncClient, tmp_path: Path

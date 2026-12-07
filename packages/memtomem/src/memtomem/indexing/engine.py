@@ -1641,7 +1641,8 @@ class IndexEngine:
         # (#2130). The work path stays as the caller discovered it (see
         # ``_index_file_locked``); only the key is canonical. The sidecar's
         # parent IS the file's resolved parent, so it answers #1566 too.
-        lock_path = None if path is None else memory_lock_path(path)
+        source = None if path is None else resolve_path(path.expanduser())
+        lock_path = None if source is None else memory_lock_path(source)
 
         # Skip the sidecar when the caller already holds it (lock_held) or
         # when the parent dir is gone (#1566: a delete-by-source pass for a
@@ -1652,27 +1653,23 @@ class IndexEngine:
         # which would otherwise hold no lock at all; a migrate sidecar for a
         # missing-parent path lives in that same missing parent, so no live
         # pair-op can be mid-flight.
-        if path is None or lock_path is None or not lock_path.parent.is_dir():
+        if source is None or lock_path is None:
             async with self._index_lock:
                 return await run()
         lock_started = time.monotonic()
         async with contextlib.AsyncExitStack() as held:
-            if self._source_dir_is_managed(lock_path.parent, index_roots):
-                await held.enter_async_context(
-                    async_file_lock(lock_path, timeout=_MEMORY_SIDECAR_LOCK_BUDGET_S)
-                )
+            await held.enter_async_context(
+                async_detached_source_lock(source, timeout=_MEMORY_SIDECAR_LOCK_BUDGET_S)
+            )
+            if not lock_path.parent.is_dir():
+                async with self._index_lock:
+                    return await run()
+            remaining = max(_MEMORY_SIDECAR_LOCK_BUDGET_S - (time.monotonic() - lock_started), 0.0)
+            if self.can_create_source_sidecar(lock_path.parent, index_roots):
+                await held.enter_async_context(async_file_lock(lock_path, timeout=remaining))
             else:
-                # Any path can be indexed. Outside the directories memtomem
-                # keeps memory files in, the sidecar is not created: the
-                # detached lock is taken, then the sidecar only if some writer
-                # already left one (the lock-order block in
-                # ``context/_atomic.py`` has the rule and what it leaves open).
                 await held.enter_async_context(
-                    async_detached_source_lock(path, timeout=_MEMORY_SIDECAR_LOCK_BUDGET_S)
-                )
-                remaining = _MEMORY_SIDECAR_LOCK_BUDGET_S - (time.monotonic() - lock_started)
-                await held.enter_async_context(
-                    async_existing_memory_file_lock(path, timeout=max(remaining, 0.0))
+                    async_existing_memory_file_lock(source, timeout=remaining)
                 )
             logger.debug(
                 "source_index lock_acquired pid=%d lock_ms=%.1f",
@@ -1685,7 +1682,7 @@ class IndexEngine:
                 return await run()
 
     def _source_dir_is_managed(self, directory: Path, index_roots: IndexRoots | None) -> bool:
-        """Whether files that resolve into ``directory`` are locked beside themselves.
+        """Whether this resolved directory belongs to a managed source root.
 
         :meth:`is_managed_source` asked of the source's resolved directory
         rather than of the source. For a file the two agree: a path is under a
@@ -1700,7 +1697,7 @@ class IndexEngine:
         root that is a link and was pointed elsewhere during the walk, nor one
         path moved between ``memory_dirs`` and ``project_memory_dirs``: for the
         rest of that walk a directory the memo already called managed keeps
-        its sidecars, as :class:`IndexRoots` keeps each root as first asked.
+        that classification, as :class:`IndexRoots` keeps each root as first asked.
         Seeing either would mean resolving the roots again for every file. A
         call with no walk memo (one file, the watcher) always asks afresh.
         """
@@ -1764,6 +1761,16 @@ class IndexEngine:
         is why an unavailable mount does not turn this into an error path.
         """
         return _is_under_any_root(file_path, self._config.read_only_memory_dirs)
+
+    def can_create_source_sidecar(
+        self, directory: Path, index_roots: IndexRoots | None = None
+    ) -> bool:
+        """Whether indexing or a namespace change may create a lock in this directory."""
+        # A root can move from writable to read-only without changing the walk's
+        # combined root list. Recheck the protection even on a managed-directory cache hit.
+        return self._source_dir_is_managed(directory, index_roots) and not self.is_read_only_source(
+            directory
+        )
 
     def is_managed_source(self, file_path: Path, stored: ChunkMetadata | None = None) -> bool:
         """True when ``file_path`` resolves under a directory memtomem keeps memory files in.

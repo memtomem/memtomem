@@ -44,7 +44,7 @@ def _mock_components(legacy_namespaces, existing_new_namespaces=(), chunk_counts
     )
     # The rename service asks the engine where each source's lock lives; the
     # candidate list here is empty, so the answer is never used.
-    index_engine = SimpleNamespace(is_managed_source=lambda _path: True)
+    index_engine = SimpleNamespace(can_create_source_sidecar=lambda _path: True)
     return SimpleNamespace(storage=storage, index_engine=index_engine)
 
 

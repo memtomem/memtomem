@@ -1475,8 +1475,7 @@ async def _mem_add_core(
     # both. ``lock_held=True`` skips index_file's nested sidecar acquire.
     from memtomem.context._atomic import (
         _CRUD_SIDECAR_LOCK_BUDGET_S,
-        memory_lock_path,
-        async_file_lock,
+        async_writable_memory_file_lock,
     )
 
     # The gauge spans capture -> append -> index -> provenance event, not
@@ -1508,8 +1507,8 @@ async def _mem_add_core(
             try:
                 async with (
                     app.get_memory_file_lock(target),
-                    async_file_lock(
-                        memory_lock_path(target),
+                    async_writable_memory_file_lock(
+                        target,
                         timeout=_CRUD_SIDECAR_LOCK_BUDGET_S,
                     ),
                 ):
@@ -2875,8 +2874,7 @@ async def mem_batch_add(
     # these entries, same as the single-entry mem_add path above.
     from memtomem.context._atomic import (
         _CRUD_SIDECAR_LOCK_BUDGET_S,
-        memory_lock_path,
-        async_file_lock,
+        async_writable_memory_file_lock,
     )
 
     # Same gauge span as ``_mem_add_core``: capture through provenance
@@ -2901,8 +2899,8 @@ async def mem_batch_add(
             try:
                 async with (
                     app.get_memory_file_lock(target),
-                    async_file_lock(
-                        memory_lock_path(target),
+                    async_writable_memory_file_lock(
+                        target,
                         timeout=_CRUD_SIDECAR_LOCK_BUDGET_S,
                     ),
                 ):

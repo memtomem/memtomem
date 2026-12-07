@@ -8,7 +8,7 @@
 
 ## Proposal
 
-Keep the adjacent lock for managed memory files. Leave cleanup to an
+Keep the adjacent lock for writable managed memory files. Leave cleanup to an
 operator who can keep every participant stopped for the whole operation.
 The [indexing guide](../guides/configuration.md#lock-sidecars-namelock)
 gives the ignore rule for users who only want a clean Git status.
@@ -43,20 +43,25 @@ passing `--all-stopped` each leave concurrent CLI startup possible.
 
 ### Relocation
 
-Files in a registered memory directory, project memory tier, read-only
-root or upload directory use an adjacent sidecar at the resolved source. This gives
-peers accessing a shared directory the same lock file where the filesystem
-supports advisory locking. It also requires write access to the directory
-to create the sidecar, a limitation tracked in
-[#2501](https://github.com/memtomem/memtomem/issues/2501).
+Writable managed sources retain the adjacent sidecar, including on a shared
+filesystem. For [#2501](https://github.com/memtomem/memtomem/issues/2501),
+indexing and namespace changes in a read-only root take the existing runtime
+lock first and open an adjacent sidecar only if one already exists. Every
+current memory-file writer, including synchronous repair, takes the same
+runtime key before it can create its first sidecar. A bulk mutation acquires
+distinct runtime keys in sorted order before acquiring any adjacent sidecars.
+A missing parent still withholds permission to write source bytes.
 
-Outside managed roots, indexing and namespace mutations already take a
-per-user runtime lock keyed by the resolved path, then the adjacent sidecar
-if one exists. A writer can still create its first adjacent sidecar while
-another process holds only the detached lock. Extending that sequence to
-managed files would leave a gap during a mixed-version upgrade. The
-[lock-order rules](../../packages/memtomem/src/memtomem/context/_atomic.py)
-document the order for both single-file and multi-file operations.
+This protocol covers readers and writers that disagree about a root but share
+a runtime and resolve the source to the same path. An older writer knows only the adjacent name. On its first write
+there is no shared lock object if a protected reader has already observed that
+name absent. Separate hosts, mount namespaces and users have the same limit.
+Keep these writers quiescent while switching versions or roles, or establish
+the adjacent sidecars on the writable side before starting concurrent access.
+An existing sidecar is locked in place, including over a read-only mount when
+the filesystem supports locking the read-only descriptor. Runtime locks never
+replace the shared sidecar for writable sources. A general relocation that
+supports an uncoordinated rolling upgrade is still deferred.
 
 **Revisit relocation for managed files** when a design for a concrete
 case such as #2501 meets the following conditions.
