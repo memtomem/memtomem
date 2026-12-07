@@ -11,12 +11,12 @@ retrieval and write-time indexing. Install the safe base plugin first.
 The hooks use the memtomem CLI, pinned to the same reviewed core release:
 
 ```sh
-uv tool install --python 3.12 memtomem==0.7.16
+uv tool install --python 3.12 memtomem==0.7.17
 ```
 
 That command installs no extras. If your store uses a local ONNX model (the
-`mm init` English and Korean presets do), install `'memtomem[onnx]==0.7.16'`
-or `'memtomem[all]==0.7.16'` instead; a base-only `mm` reports the missing
+`mm init` English and Korean presets do), install `'memtomem[onnx]==0.7.17'`
+or `'memtomem[all]==0.7.17'` instead; a base-only `mm` reports the missing
 ONNX dependencies rather than indexing.
 
 The command needs a Python 3.12 that uv can find or download. Where uv may not
@@ -25,11 +25,11 @@ offline, and no Python 3.12 is installed, it stops with
 `No interpreter found for Python 3.12`. Then install a Python 3.12 first
 (`uv python install 3.12` downloads one under `"manual"`, not under
 `"never"`), or install with the Python you have, such as
-`uv tool install --python 3.13 memtomem==0.7.16` with your version in place
+`uv tool install --python 3.13 memtomem==0.7.17` with your version in place
 of `3.13`. Keep the exact version the command above pins either way: the
 dispatcher checks the `mm` version at session start.
 
-Already have memtomem installed as a uv tool? Run `mm upgrade --version 0.7.16`
+Already have memtomem installed as a uv tool? Run `mm upgrade --version 0.7.17`
 instead of reinstalling; the
 [CLI reference](https://github.com/memtomem/memtomem/blob/main/docs/guides/reference/data-config-cli.md#cli-reference)
 covers what it preserves and stops.

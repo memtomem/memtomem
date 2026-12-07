@@ -5,6 +5,48 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+## [0.7.17] — 2026-12-07
+
+### Upgrading
+
+- **The plugins move their pin to 0.7.17 in the same release; a plugin from 0.7.16 that
+  starts the server and is not updated keeps launching 0.7.16.** This release delivers Claude
+  `0.5.55`, Codex `0.3.53`, `memtomem-automation` `0.3.31`, OpenCode `0.3.47`, Hermes
+  `0.1.33`, Antigravity `0.2.30`, Cursor `0.1.7`, OpenClaw `0.1.9` and Kimi `0.2.41`, a skills
+  bundle that starts no server. The Hermes memory provider stays `0.2.2`. The Hermes catalog
+  entries install a pinned commit, so `hermes plugins install` keeps installing what that
+  commit carries until the catalog moves its pin. npm serves OpenCode `0.3.47` only after its
+  own tagged release. No Claude plugin directory release is made with 0.7.17, so that
+  directory keeps serving an older version. The Cursor plugin installs as a local copy of this
+  repository's directory and the Antigravity plugin installs from this repository; neither is in
+  a marketplace yet (see `packages/memtomem-cursor-plugin/README.md` and
+  `packages/memtomem-antigravity-plugin/README.md`).
+- **Claude automation plugin users: upgrade the CLI too, with `mm upgrade`.**
+  `memtomem-automation` 0.3.31 runs prompt search, write-time indexing and stop-time flushing
+  only when the `mm` on your `PATH` reports exactly 0.7.17. For a `uv tool` install run
+  `mm upgrade --version 0.7.17`; otherwise upgrade memtomem in the environment that supplies
+  that `mm`. Confirm with `mm --version`, then start a new Claude Code session.
+- **Manual MCP registrations and any other entry that launches an exact release keep serving
+  that release: move its pin to 0.7.17.** The Claude plugin now launches
+  `uvx --python 3.12 --from 'memtomem[onnx]==0.7.17' memtomem-server`; see 0.7.16's Upgrading
+  notes for which entries this covers and how to check a Claude registration.
+- **Stop running memtomem processes before upgrading from 0.7.16 or earlier (#3490).** From
+  0.7.17, `mm web stop`, `mm daemon stop` and `mm upgrade` signal only a process whose pid file
+  records a start token, which earlier releases do not write; see the Fixed entry.
+- The entries below change what a 0.7.16 caller sees. Each names its entry; read it before
+  relying on the old behavior.
+  - Writes refused by tier ownership (#3268) and by the index size limit (#3916, #3843).
+  - Write timeouts that no longer say to retry (#3621).
+  - A tokenizer save whose FTS rebuild is refused (#3193).
+  - A refused `mm upgrade` plan (#3928).
+  - Setup and init preconditions (#3797, #3796, #3523) and config keys ignored as unknown
+    (#3842).
+  - Refusal and error texts: `mem_do` replies (#3870, #3871, #3900), context settings
+    commands (#3969), symlinked settings files (#3023), the budget migration preview (#3938).
+  - The multilingual reranker's pinned revision (#3970).
+  - Windows live-collection credentials (#3856).
+  - Environments with the `onnx` or `all` extra keep their installed filelock (Security).
+
 ### Added
 
 - **A serial-novel continuity kit example (`examples/serial-novel/`).**
@@ -20,8 +62,32 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   lets Hermes skip the model call. Several novels run as separate folders and
   jobs. The example includes a synthetic eight-episode sample, ten retrieval
   cases and tests, which are skipped on Windows because the kit uses `fcntl`.
+- **Context Gateway can push skills, subagents or commands to the runtimes you select
+  (#2299).** The Push dialog starts with every supported runtime checked, and the file counts
+  and overwrite warning follow the selection. The selection applies to one push and carries
+  through host-write confirmation and privacy retries. The three artifact sync endpoints take
+  an optional `runtimes` list, using the IDs of `mm context sync --runtime`; leaving it out
+  keeps the full fan-out. An empty list or an unknown ID answers 422. Settings, MCP servers and
+  Push All refuse an explicit runtime filter before writing.
+- **`GET /api/sessions/{id}/entities` lists the entities a session wrote (dev mode) (#2133).**
+  It returns the distinct entity types and values currently indexed for the visible chunks a
+  session wrote, as `{session_id, status, reason, entities}`. An ended session with complete
+  write provenance and a finished entity backfill but no writes returns `entities: []`. An active session, unfinished or stale entity backfill, or
+  missing or incomplete write provenance returns `status` `incomplete`, a `reason` and
+  `entities: null`, never a partial list. An unknown session returns 404. ADR-0034 is now
+  Accepted.
+- **Notebook 07: one LangGraph graph with three memory layers (#3869).** A Korean, model-free
+  lab keeps thread state in a checkpointer, app memory ranked by the search pipeline
+  (`MemtomemPipelineStore`), and reviewed Markdown read through `MemtomemStore` apart in one
+  graph. It needs `langchain-memtomem`.
 
 ### Changed
+
+- **The lockfile moves runtime and development packages forward (#3999, #4000).** Source
+  checkouts and CI install from it. Among the updates: fastapi 0.165.1, langfuse 5.3.0, opentelemetry-api
+  1.45.3, pydantic-settings 2.16.4, httpx2 2.17.1, playwright 1.65.3, cryptography 51.0.0 and
+  cffi 2.1.1. No memtomem package declares a different requirement, so an installed
+  environment keeps what it has until its dependencies are resolved again.
 
 - **`mem_do` help for the `context` category points at `context_compose` (#3839).** The name
   suggests it is one of the context actions, but it assembles Pinned Context and is listed
@@ -65,7 +131,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   The switch now happens only once the rebuild is admitted, with the tokenizer configured at
   that moment. A refused save answers 200 with `fts_rebuild.rebuilt_rows` `null` and a warning
   that says whether the value was persisted or applied for this run only, that search still
-  uses the old tokenizer, and how to retry; the ONNX batch-size publish and the search-cache
+  uses the old tokenizer, and how to retry. That holds for the running process: a persisted
+  value is read at the next start, over an index still built the old way, so complete the
+  rebuild before restarting; the ONNX batch-size publish and the search-cache
   invalidation now run whatever the reranker swap or the rebuild does. Rebuild FTS
   (`POST /api/fts-rebuild`, which now builds for the configured tokenizer), or the same
   `PATCH` sent again through the API, retries; a later config reload retries a refused
@@ -150,9 +218,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   way. `MemtomemBaseStore`, which indexes nothing, treats a `root=` owned by a shared tier as
   `project_shared` and asks for `confirm_project_shared`. Every surface refuses a target
   spelled like a registered tier that the filesystem cannot prove to be, or not to be, the same
-  directory (for example when neither exists yet). `resolve_target_scope` raises the new `TargetTierUnknown` for
-  that, and for a target or configured directory that cannot be resolved, where it used to
-  raise `RuntimeError`. Not changed: the indexer still labels files already in a nested shared
+  directory (for example when neither exists yet). MCP `mem_add(file=)` and `mem_batch_add` state
+  the disagreement they found and name case or Unicode form and nested registrations as possible
+  causes; a path shaped like a project tier that no registered tier directory owns and no
+  configured user memory directory covers (for example a project root registered in place of
+  its tier directory) gets its own refusal, which says `indexing.project_memory_dirs` takes a tier's own directory or a
+  subdirectory of it, not a project directory; that case raises `UnregisteredProjectTarget`. A
+  path outside every configured directory still gets the path-validation refusal.
+  `resolve_target_scope` raises the new `TargetTierUnknown` for a target spelled like a
+  registered tier that cannot be proved either way, and for a target or configured directory
+  that cannot be resolved, where it used to raise `RuntimeError`. Not changed: the indexer still labels files already in a nested shared
   tier as `project_local`; a `memory_dirs[0]` that is another spelling of a registered tier is
   not caught; and an alias that differs by more than case and Unicode form, such as a bind
   mount, is not recognised.
@@ -260,11 +335,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   it unindexed. The file is now listed under `Written, indexing not confirmed` with the message the
   tool would have shown, the import finishes, and a retryable failure says to re-index that file
   with `mem_index` (importing again would rewrite it from the source).
-- **`mm init` no longer says it could not ask uv when the environment path is what is wrong
-  (#3905).** In a source checkout or a project, when uv named the workspace root but the
-  environment path was not a directory, was a symlink to a missing target, could not be read, or
-  changed while it was being checked, the extras were reported as not checked behind "could not
-  ask uv which environment …". The message now says the environment `uv run --directory <dir>`
+- **`mm init` says the environment path is what is wrong, not that it could not ask uv
+  (#3905).** In a source checkout or a project, when uv names the workspace root but the
+  environment path is not a directory, is a symlink to a missing target, cannot be read, or
+  changes while it is being checked, the extras stay not checked; in 0.7.16 some of those cases
+  were instead checked against the wizard's own interpreter (#3523). The message now says the environment `uv run --directory <dir>`
   uses is not usable, followed by the same reason. When uv itself could not be asked, the message
   is unchanged. In both cases the extras stay not checked, and `mm init --non-interactive` still
   refuses a config that needs a required one.
@@ -284,9 +359,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   version or later; an older `mm upgrade` reads the first three lines as before. Linux, macOS
   and Windows have a reader; elsewhere nothing is signalled.
 - **On Linux, `mm web stop`, `mm daemon stop` and `mm upgrade` signal through a pidfd opened
-  before the start-token check (#3926).** The check and a numeric `kill` were two steps, so a
-  process that exited and had its pid reused between them received `SIGTERM`, or `SIGKILL` at
-  the escalation. On Linux 5.3+ (with Python's `os.pidfd_open` and `signal.pidfd_send_signal`)
+  before the start-token check (#3926).** Without it the start-token check (previous entry) and
+  a numeric `kill` would be two steps, so a process that exited and had its pid reused between
+  them could receive `SIGTERM`, or `SIGKILL` at the escalation. On Linux 5.3+ (with Python's `os.pidfd_open` and `signal.pidfd_send_signal`)
   the stop now opens a pidfd first, reads the token, and sends both signals through that
   descriptor, which stays bound to the process it was opened for even when the number passes to
   another one, so no signal reaches whoever holds the number now. A pid reused after the open
@@ -296,8 +371,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   for example) sends nothing; retry. Where no pidfd is offered — macOS, a
   kernel before 5.3, a syscall filter that blocks `pidfd_open` with `ENOSYS` or `EPERM`, or a
   Python without those functions — the stop signals the number as before, and the window
-  remains. Two processes that started in the same clock tick under the same pid still share a
-  token, as before. A signal the system refuses through the pidfd is reported ("cannot signal
+  remains. Two processes that started in the same clock tick under the same pid share a token,
+  a limit of the start token itself. A signal the system refuses through the pidfd is reported ("cannot signal
   pid …" for `SIGTERM`, "did not exit after SIGTERM, and SIGKILL could not be sent" for the
   escalation; `mm daemon stop` goes on to the next daemon), and no failed pidfd signal is
   retried by number.
@@ -425,7 +500,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   which has no descriptor-relative open (and on a Python without `O_PATH` or `O_SEARCH`), the
   read opens the path and then asks the open file which path it holds
   (`GetFinalPathNameByHandleW` on Windows): a file reached through a link is refused even if the
-  link is gone by then. Where the platform cannot say which file it opened, the rewrite is
+  link is gone by then. An open that fails because a file stands where a directory was, or
+  because of a link loop on the path, gets the same refusal instead of a raw error; on Windows a
+  loop is recognised only while the path or one of its parents still shows as a link or junction
+  when the failure is checked. Where the platform cannot say which file it opened, the rewrite is
   refused.
 
 - **`mm mem init --scope project_local` confirms with Git that the tier directory is ignored
@@ -436,8 +514,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   stops before registration unless Git reports it ignored. That also stops a `!` rule that brings
   the directory back, a rule that ignores only the files inside it, and a tier with a file already
   tracked, and it stops when `git` is missing, does not accept the `.git`, fails, or does not
-  answer within 20 seconds. The answer is for the repository at the project root as Git sees it
-  from the caller's environment, at the time of the run. A run still appends the standard block
+  answer within 20 seconds. The answer is for the repository at the project root, at the time
+  of the run: Git runs with the caller's configuration but without `GIT_DIR`, `GIT_WORK_TREE`,
+  `GIT_COMMON_DIR` and `GIT_INDEX_FILE`. A run still appends the standard block
   when the comment is missing, but it does not repair a file that has the comment without the
   lines: the message names the line to add. A project registered that way earlier is refused on
   its next run unless another rule ignores the directory, and its registration stays as it was.
@@ -482,6 +561,101 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   putting it back, inside that step is not seen; and a link inside a read-only root that points
   out is protected only by the old question, which resolves its directory during the step.
 
+- **A sidecar lock whose time budget is already spent still takes a free lock (#3849).** The
+  shared async sidecar acquire used by indexing an unmanaged source waited for its in-process
+  guard with `asyncio.wait_for`, which, with a budget of zero or less, cancels the acquire
+  before it starts, so a caller with no time left was refused by a lock nobody held. The
+  budget now bounds the waiting only: a free lock is taken whatever is left, and a held one is
+  refused with the existing "in-process contention" or "held by another process" message.
+- **`mm context memory-migrate` takes a free sidecar lock after its lock budget is spent
+  (#3890).** The batch shares one deadline across its sidecar locks. Once that deadline passed,
+  it refused the migrate before asking the next lock, saying a writer held a file even when
+  none did. Each further lock is now asked with no time left to wait: a free one is taken and a
+  held one refuses the batch.
+- **The multilingual reranker loads one reviewed INT8 export and checks its files before
+  use (#3970).** `onnx-community/gte-multilingual-reranker-base` now loads
+  `onnx/model_int8.onnx` from revision `ee64367e`, and the graph, tokenizer and config files
+  are checked against SHA-256 digests. A complete, verified cached copy of that revision works
+  without a Hub connection (a cache of another revision does not count); missing files are
+  downloaded from the pinned revision unless `HF_HUB_OFFLINE=1` is set. If
+  the snapshot cannot be loaded or a digest does not match, search logs the failure and
+  continues with reranking skipped.
+- **Context settings sync, generate and diff name a path they cannot access instead of treating
+  it as missing (#3969).** On Python 3.14, `Path.exists()` returns false for a path the OS
+  denies, so a permission-denied settings file, canonical source or config fragment read as
+  absent or malformed. `mm context generate`, `diff` and `sync` now stop with "Path is not
+  accessible: <path>", MCP context diff returns that as an `Error:`, and `GET`/`POST
+  /api/settings-sync` answer 403 with `detail.error_kind` `permission`. The denied target is left
+  as it was; a sync writes target by target, so targets written before it stay written. Scope lookup for these commands refuses an inaccessible config file.
+- **The budget migration's plan preview no longer waits on a named pipe or reads a source past
+  the index size limit (#3938).** The preview read each candidate whole, outside any index
+  pass, so a pipe at a candidate's path blocked it and an oversized file was previewed as if
+  it could be re-indexed. It now uses the index pass's reader: an entry it opens and finds is not
+  a regular file gets `error` `SourceNotRegular`, one past the limit gets `SourceTooLarge`,
+  neither gets a `source_sha256`, and the preview moves on to the next source. An open that fails keeps
+  its exception's name as the error.
+- **A config section key that names a Pydantic model attribute is ignored as unknown instead of
+  stopping config loading (#3842).** Keys such as `model_fields_set` or `model_extra` passed
+  the loaders' `hasattr` check and assigning them raised `AttributeError`, so `mm config show`
+  ended in a traceback. `config.json` and `config.d` now accept declared fields only; any
+  other key is treated like an unknown key: silent in `config.json`, an "Unknown config field"
+  warning in a `config.d` fragment, and `ConfigFragmentError` for a strict fragment load.
+- **A store path that cannot be encoded as UTF-8 falls back to the store-agnostic pid file
+  (#3971).** On POSIX, undecodable filename bytes become surrogate code points, and hashing
+  them for the per-store `server-<digest>.pid` name raised `UnicodeEncodeError`. Such a path
+  now has no digest: the server uses the bare `server.pid`, and liveness probes scan every
+  `server-*.pid`, as for other paths that have no digest.
+- **A recursive `mem_index` whose worker fails after committing a file's changes marks the
+  session's write record incomplete (#3943).** The per-file error hid a committed write, so
+  the session's provenance looked complete and the search cache was not invalidated when that
+  write was the only change. The run now reports it as mutated, the captured session is marked
+  incomplete before its write ticket is released, and the cache is invalidated. The run's
+  counts and chunk IDs still leave that file out.
+- **Approving a formation candidate into a daily file claims it only after the write passes
+  preflight (#2491).** MCP approval moved a candidate from `pending` to `writing` before
+  checking whether its daily file could take the entry, so an excluded file left two audit
+  rows for a write that never started. The claim is now made under the target's lock, after
+  namespace retargeting and preflight, just before the append. A refusal from the writer after
+  the claim still releases the candidate for retry.
+- **A write with an explicit destination project checks for duplicates in that project
+  (#3629).** When a caller such as consolidation apply supplied the destination project, the
+  note was written to that project's tier, but the duplicate check looked in the server's own
+  project. Both now use the destination project.
+- **Previous/Next in the search detail view follows a write in Sources (#3755, #3760).**
+  Deleting a chunk card refreshes the navigation: a detail that still shows the deleted chunk
+  closes, and any other open detail on that file recomputes its position and keeps its draft.
+  A listing of the source read before a save or delete, arriving late, no longer brings the
+  old chunks back; a write invalidates only the files it touched.
+- **A saved search restores the namespace and tag filter it was saved with (#3931).** The Save
+  button and the ☆ star stored different fields, and both readers ignored the namespace, so a
+  saved search ran in whatever namespace the Search tab held, and a star-saved one also lost
+  its tag filter. Both now store and restore the query, type filter, tag filter and namespace.
+  A saved namespace that is no longer listed falls back to All Namespaces with a warning
+  naming it. Entries saved earlier with the Save button carry no namespace and keep the
+  current one.
+- **Namespace dropdowns apply only the newest list, and a saved search with a namespace waits
+  for it (#3951).**
+  An older response could refill a dropdown with stale options after a newer one. A saved
+  search that recorded a non-empty namespace now waits for the list; a newer search or restore
+  supersedes it. If the list fails to
+  load, it shows a retry message instead of running without its namespace.
+- **Enter follows a focused link in a rendered note (#3837).** This applies to the search
+  detail view and the related-chunks preview. A link to a fragment of the page itself (such as
+  `#home`) keeps its text but loses its target: rendered headings have no anchors to jump to.
+- **The Web UI's single-key shortcuts let Ctrl, Cmd and Alt combinations through (#3838).**
+  With a search result open, Ctrl/Cmd+C copied the whole chunk instead of the selected text.
+  Combinations with a modifier now reach the browser or their own handlers.
+- **Filtering the Sources tree no longer discards an open editor (#3750).** When a refresh
+  filters out the file being edited, its editor and unsaved draft stay; selecting the file
+  again brings back the same editor, which still saves to the original chunk.
+- **On mobile, returning to an open Sources file refreshes chunk cards that went stale
+  (#3752).** An unsaved draft stays in place until editing ends. If the refresh fails, the
+  Back to sources button stays available so the file can be reopened.
+- **Search result and source preview strings follow the UI language (#3416).** The context
+  toggle, the view-source and tag-filter tooltips, the keyword-degraded badge and its label,
+  and the preview's line and size line are translated in English and Korean. The funnel stage
+  names (BM25, Dense, RRF, Final) and context line markers stay as they are.
+
 ### Security
 
 - **filelock moves from 4.2.10 to 4.3.3 in the lockfile, the fix for 30 advisories published
@@ -492,6 +666,25 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   later in the Python environment that runs memtomem. With `flock` disabled, filelock 4.3.3
   still did not grant huggingface-hub's shared-blob lock within 20 seconds, the same as
   4.2.10, so the guard added for #3261 stays.
+- **The vendored DOMPurify moves from 3.4.17 to 3.5.1 (GHSA-qm7q-q8h9-jg8q,
+  GHSA-hrxw-jjj6-2g2j).** Both advisories are `SAFE_FOR_TEMPLATES` bypasses that appear when
+  sanitized output is parsed again. The Web UI uses DOMPurify only to sanitize rendered notes,
+  with tag and attribute allowlists. 3.4.18 fixed the first advisory; the second affects every
+  release below 3.5.0.
+
+### Documentation
+
+- **`mm schedule add --cron` help and the `mem_schedule_register` cron description list the
+  optional seconds and year fields (#3557).** Both said "five fields", while the validator
+  accepts the six- and seven-field forms that the installed `croniter` supports. The
+  automation guide says the same. Times are UTC.
+- **A Korean landing page, `README.ko.md`, linked from `README.md`.** It sums up the session
+  loop, the file-ownership and privacy guarantees and the three `mm init` presets, then links
+  the Korean guides.
+- **The configuration guide says when a memory-file lock sidecar can be removed by hand
+  (ADR-0047, #2395).** Stop every process that can use it, on every host and user of a shared
+  directory, and keep them stopped until cleanup finishes; the next operation recreates it.
+  Other tools use the same naming pattern, so treat `.*.lock` only as an ignore rule.
 
 ## [0.7.16] — 2026-12-02
 

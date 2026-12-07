@@ -36,7 +36,7 @@ the command cannot run, the user runs it.
    into its own cache):
 
    ```bash
-   uvx --python 3.12 --from 'memtomem[onnx]==0.7.16' mm mem init --dry-run --json --scope project_local
+   uvx --python 3.12 --from 'memtomem[onnx]==0.7.17' mm mem init --dry-run --json --scope project_local
    ```
 
    Count the output lines that parse as a JSON object; other lines, such as `uvx` install
@@ -62,7 +62,7 @@ the command cannot run, the user runs it.
 4. Run the command from that same working directory, also when the report said `ready`:
 
    ```bash
-   uvx --python 3.12 --from 'memtomem[onnx]==0.7.16' mm mem init --scope project_local
+   uvx --python 3.12 --from 'memtomem[onnx]==0.7.17' mm mem init --scope project_local
    ```
 
    A user who already has the CLI installed can run `mm mem init --scope project_local` from

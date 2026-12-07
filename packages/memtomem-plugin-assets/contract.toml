@@ -1,5 +1,5 @@
 [core]
-version = "0.7.16"
+version = "0.7.17"
 tool_mode = "core"
 mcp_extras = ["onnx"]
 # Registered tools the bundled server configs expose on top of tool_mode, through
@@ -8,16 +8,16 @@ mcp_extras = ["onnx"]
 extra_tools = ["mem_update_coverage"]
 
 [plugins]
-claude_version = "0.5.54"
-codex_version = "0.3.52"
-automation_version = "0.3.30"
+claude_version = "0.5.55"
+codex_version = "0.3.53"
+automation_version = "0.3.31"
 opencode_version = "0.3.47"
-kimi_version = "0.2.40"
-hermes_version = "0.1.32"
+kimi_version = "0.2.41"
+hermes_version = "0.1.33"
 hermes_memory_version = "0.2.2"
-antigravity_version = "0.2.29"
-cursor_version = "0.1.6"
-openclaw_version = "0.1.8"
+antigravity_version = "0.2.30"
+cursor_version = "0.1.7"
+openclaw_version = "0.1.9"
 
 [opencode]
 package = "opencode-memtomem"
