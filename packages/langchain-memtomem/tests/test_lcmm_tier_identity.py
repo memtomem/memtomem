@@ -222,10 +222,24 @@ def test_a_relative_root_whose_loop_fallback_fails_is_refused(
 def test_a_symlink_loop_root_is_still_normalised_as_before(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Python 3.12's ``resolve`` raises ``RuntimeError`` for a loop; ``norm_path`` answers it."""
+    """Python 3.12's ``resolve`` raises ``RuntimeError`` for a loop; ``norm_path`` answers it.
+
+    Its answer there is ``os.path.realpath``'s, stubbed to a path unlike the
+    input, so a store that kept the input as typed fails here.
+    """
+    import os
+
     _resolve_raises(monkeypatch, "marker-3983", RuntimeError("Symlink loop"))
+    answer = str(tmp_path.resolve() / "realpath-answer")
+    real_realpath = os.path.realpath
+
+    def realpath(path, *args, **kwargs):
+        if "marker-3983" in os.fspath(path):
+            return answer
+        return real_realpath(path, *args, **kwargs)
+
+    monkeypatch.setattr(os.path, "realpath", realpath)
 
     store = MemtomemPipelineStore(tmp_path / "marker-3983")
 
-    assert store.root.is_absolute()
-    assert store.root.name == "marker-3983"
+    assert store.root == Path(answer)
