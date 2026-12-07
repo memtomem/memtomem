@@ -188,6 +188,11 @@ How it behaves:
   check, or indexing failed) is kept: the provider asks for the file to be rendered again after
   the first failure wait, and the next write renders it too. Until then a removed entry can
   still be found by search.
+- With a memtomem server newer than 0.7.17, a target whose entries together would render past
+  the largest file memtomem indexes (10 MB) is not rendered (`source_too_large` in the reply):
+  the file and its search entries are left as they are, and the target renders once its
+  entries fit: remove or shorten entries in that Hermes memory target to bring it back. A
+  server from 0.7.8 through 0.7.17 replaces the file anyway and then fails to index it.
 - The server's processing budget does not cover the wait for memtomem's database writer
   (up to 5 s) or SQLite's own lock wait; a write whose budget ran out by then is refused, not
   stored.
@@ -201,9 +206,9 @@ turn mirroring off, end the Hermes sessions, then call
 "op": "purge", "ts": <now>})` on the memtomem server. The hash is the folder name under
 `hermes-mirror/`; `<now>` is the current time in nanoseconds **on the machine Hermes runs on**
 (`python3 -c 'import time; print(time.time_ns())'`), because memtomem compares it with the times
-the provider stamped on its writes. That deletes every row stamped at or before `<now>`, rewrites
-the file and its search entries without them, and refuses any write stamped earlier that is still
-on its way; a write stamped later is kept, and the next write after it starts the target again. `"op": "reconcile"` (no `ts`) re-renders a target's file, for example
+the provider stamped on its writes. That deletes every row stamped at or before `<now>` and
+refuses any write stamped earlier that is still on its way, then renders the target's file
+again from the rows left, as every write does (a render can be held back, as listed above); a write stamped later is kept, and the next write after it starts the target again. `"op": "reconcile"` (no `ts`) re-renders a target's file, for example
 after it was edited or deleted by hand.
 
 ## Sharing the connection with the model
