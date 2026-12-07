@@ -7,10 +7,10 @@ All notable changes to `langchain-memtomem` are recorded here. The format follow
 
 ### Fixed
 
-- `MemtomemPipelineStore(root=)` and `MemtomemPipelineStore.open(root)` refuse a root whose
-  normalisation in the constructor fails instead of raising `RuntimeError` or keeping the root
-  as typed (#3983): an unknown `~user` on POSIX, or a relative root under a deleted working
-  directory, which was kept relative. With memtomem 0.7.17 or later the refusal is memtomem's
+- `MemtomemPipelineStore(root=)` and `MemtomemPipelineStore.open(root)` refuse a root the
+  constructor cannot normalise to an absolute path (#3983): an unknown `~user` on POSIX, which
+  raised `RuntimeError`, or a relative root that cannot be resolved (under a deleted working
+  directory, say), which was kept relative and so named wherever the process stood later. With memtomem 0.7.17 or later the refusal is memtomem's
   `TargetTierUnknown`, the error `open` already raises when the root's tier cannot be told;
   with memtomem before 0.7.17 (the supported range starts at 0.7.9), which lacks that name, it
   is `ValueError`. The message names no path. Errors the store raises after that step are

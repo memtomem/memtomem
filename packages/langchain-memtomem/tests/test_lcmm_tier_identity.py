@@ -176,23 +176,47 @@ def _resolve_raises(monkeypatch: pytest.MonkeyPatch, marker: str, exc: Exception
 async def test_a_root_whose_resolution_fails_is_refused_without_naming_it(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """``norm_path`` keeps an unresolvable path as typed; the store must not.
+    """``norm_path`` keeps an unresolvable path as typed; a relative one is refused.
 
-    A relative root under a deleted working directory is one such path: it
-    would otherwise be kept relative, and land wherever the process stands
-    when the store opens.
+    A relative root under a deleted working directory is one such path: kept,
+    it would land wherever the process stands when the store opens.
     """
+    monkeypatch.chdir(tmp_path)
     _resolve_raises(monkeypatch, "marker-3983", FileNotFoundError(2, "gone"))
 
     with pytest.raises(Exception) as constructed:
-        MemtomemPipelineStore(tmp_path / "marker-3983")
+        MemtomemPipelineStore("marker-3983")
     with pytest.raises(Exception) as opened:
-        await MemtomemPipelineStore.open(tmp_path / "marker-3983")
+        await MemtomemPipelineStore.open("marker-3983")
 
     for exc_info in (constructed, opened):
         assert type(exc_info.value).__name__ == "TargetTierUnknown"
         assert "marker-3983" not in str(exc_info.value)
     assert not (tmp_path / "marker-3983").exists()
+
+
+def test_a_relative_root_whose_loop_fallback_fails_is_refused(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Python 3.12's loop ``RuntimeError``, then ``realpath`` failing too: still refused."""
+    import os
+
+    monkeypatch.chdir(tmp_path)
+    _resolve_raises(monkeypatch, "marker-3983", RuntimeError("Symlink loop"))
+    real_realpath = os.path.realpath
+
+    def realpath(path, *args, **kwargs):
+        if "marker-3983" in os.fspath(path):
+            raise FileNotFoundError(2, "gone")
+        return real_realpath(path, *args, **kwargs)
+
+    monkeypatch.setattr(os.path, "realpath", realpath)
+
+    with pytest.raises(Exception) as exc_info:
+        MemtomemPipelineStore("marker-3983")
+
+    assert type(exc_info.value).__name__ == "TargetTierUnknown"
+    assert "marker-3983" not in str(exc_info.value)
 
 
 def test_a_symlink_loop_root_is_still_normalised_as_before(
