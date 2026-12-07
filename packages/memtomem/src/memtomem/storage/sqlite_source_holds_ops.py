@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import AsyncContextManager, AsyncIterator, Callable, ContextManager
 
-from memtomem.errors import TransactionOwnedError
+from memtomem.errors import StorageError, TransactionOwnedError
 from memtomem.models import CONSOLIDATED_SUFFIX, ORIGIN_CONSOLIDATION_POLICY
 from memtomem.storage.source_holds import (
     ABSENCE_HOLD_REASONS,
@@ -54,7 +54,7 @@ class SourceHoldOps:
         lease_read_db: Callable[[], AsyncContextManager[sqlite3.Connection]] | None = None,
         lease_txn_read_db: Callable[[], AsyncContextManager[sqlite3.Connection]] | None = None,
         check_schema_current: Callable[..., None] | None = None,
-        sqlite_path_getter: Callable[[], str | Path] | None = None,
+        sqlite_path_getter: Callable[[], str | Path | None] | None = None,
     ) -> None:
         self._get_db = get_db
         self._commit = commit
@@ -473,8 +473,13 @@ class SourceHoldOps:
         # A contended writer must not park watchdog's observer thread for a
         # full debounce window per event. The event still enters the queue if
         # this best-effort journal write times out.
-        sqlite_path = self._sqlite_path_getter() if self._sqlite_path_getter is not None else ""
-        db = sqlite3.connect(str(Path(sqlite_path).expanduser()), timeout=0.05)
+        # The file the backend's writer opened, never ``sqlite_path`` spelled
+        # again: after a chdir that would name another store, and an empty name
+        # would open a private temporary database.
+        target = self._sqlite_path_getter() if self._sqlite_path_getter is not None else None
+        if not target:
+            raise StorageError("Database not initialized. Call initialize() first.")
+        db = sqlite3.connect(str(target), timeout=0.05)
         try:
             if self._check_schema_current_fn is not None:
                 self._check_schema_current_fn(db, force=True)

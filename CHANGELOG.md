@@ -22,6 +22,20 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   older indexer replaces marked receipts with unmarked ones, and an older MCP server still
   serves the unguarded removal. Upgrade every process that writes to the store and restart
   older MCP servers.
+- **A `file:` URI as `storage.sqlite_path` is refused at startup, and the FTS rebuild and the
+  watcher's delete journal open the store their process opened (#3977).** Upgrade note: a
+  configuration that names a `file:` store stops starting until it is changed. memtomem
+  opens the database without asking for URI parsing (`uri=True`), so on the SQLite build
+  measured (3.50.4) a `file:` value names a file literally called `file:…`, relative to the
+  working directory. Connections opened later spelled it again and, after a change of
+  working directory, read or wrote another file. Storage startup now refuses such a value before opening anything; `mm reset` refuses
+  it before its liveness probes, and `mm embedding-reset` reports it without a traceback.
+  To keep using an existing store, set `storage.sqlite_path` to the absolute path of that
+  file. Separately, the FTS rebuild that a tokenizer switch runs and the watcher's delete
+  journal resolved a relative `sqlite_path` against the working directory of the moment; both
+  now open the file their own storage opened at startup. That is the running server's file
+  for the MCP tools and the Web UI; `mm config set search.tokenizer` opens its own storage, so
+  a relative path still resolves against the directory that command runs in.
 
 ## [0.7.17] — 2026-12-07
 

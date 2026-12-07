@@ -417,8 +417,9 @@ def _backup_db(db_path: Path) -> Path:
 async def _run(
     yes: bool, *, backup: bool = False, force: bool = False, as_json: bool = False
 ) -> None:
+    from memtomem._store_identity import is_file_uri_target
     from memtomem.config import Mem2MemConfig, load_config_d, load_config_overrides
-    from memtomem.storage.sqlite_backend import SqliteBackend
+    from memtomem.storage.sqlite_backend import FILE_URI_STORE_REFUSAL, SqliteBackend
 
     cfg = Mem2MemConfig()
     load_config_d(cfg)
@@ -428,6 +429,14 @@ async def _run(
     # construction below still applies the same storage config.
     load_config_overrides(cfg, migrate=False)
     db_path = Path(cfg.storage.sqlite_path).expanduser()
+    if is_file_uri_target(db_path):
+        # The backend refuses it too, but only after the probes below have
+        # opened the name: refuse first, in this command's own error shape.
+        _refuse(
+            FILE_URI_STORE_REFUSAL,
+            "Re-run `mm init`, or edit storage.sqlite_path in ~/.memtomem/config.json, then retry.",
+            as_json=as_json,
+        )
 
     def _make_backend() -> SqliteBackend:
         return SqliteBackend(
