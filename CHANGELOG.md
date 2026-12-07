@@ -5,6 +5,24 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Fixed
+
+- **`mem_dedup_remove` relies only on index receipts marked by the version that wrote them
+  (#4002).** A receipt filed under another file's key by #3991's race stays in the
+  store after an upgrade. Once that file came to hold the same bytes, the removal check
+  accepted its stale rows as the kept copy and could delete the last copy of the text on
+  disk. Receipts now carry a mark that this version writes and earlier ones, 0.7.17 included,
+  do not. The removal check refuses a receipt without the mark, and an index pass does not
+  reuse one. The next index pass from this version that records a receipt, by the watcher or
+  a plain `mm index <file>`, re-records it; until then `mem_dedup_remove` refuses the file and
+  names that remedy. Passes that record no receipt leave the refusal in place: appends, the
+  pass that releases a hold left by a lost project tier, and every pass while
+  `indexing.enrich_chunk_context` or `indexing.auto_summarize` is on, under which the refusal
+  points to `mem_delete` instead. Two kinds of older process sharing the store undo this: an
+  older indexer replaces marked receipts with unmarked ones, and an older MCP server still
+  serves the unguarded removal. Upgrade every process that writes to the store and restart
+  older MCP servers.
+
 ## [0.7.17] — 2026-12-07
 
 ### Upgrading
