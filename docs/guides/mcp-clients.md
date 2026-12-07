@@ -126,7 +126,7 @@ Both write to `~/.claude.json` — no need to edit that file by hand.
 
 These commands reuse the persistent environment that provides `mm`. If you
 intentionally do not install memtomem, replace `memtomem-server` with `uvx
---python 3.12 --isolated --from "memtomem[all]==0.7.16" memtomem-server`. That
+--python 3.12 --isolated --from "memtomem[all]==0.7.17" memtomem-server`. That
 launch needs a Python 3.12 that uv can find or download. Where uv may not
 download Python on its own (`python-downloads = "never"` or `"manual"` in its
 configuration) and only a newer Python is installed, it stops with `No interpreter
@@ -138,7 +138,7 @@ For the safe plugin experience (bundled MCP server plus nine focused skills),
 install `/plugin install memtomem@memtomem`. Prompt retrieval and write-time
 indexing are a separate opt-in `/plugin install memtomem-automation@memtomem`.
 Note that both manual commands above differ from the plugin's pinned launch
-command (`uvx --python 3.12 --from 'memtomem[onnx]==0.7.16' memtomem-server`), so Claude Code
+command (`uvx --python 3.12 --from 'memtomem[onnx]==0.7.17' memtomem-server`), so Claude Code
 does not suppress the plugin's copy: installing the plugin on top of a manual entry can run
 **two** servers against the same store, and `/mcp` shows which are connected.
 The [Claude Code integration guide](integrations/claude-code.md) shows how to
@@ -373,7 +373,7 @@ Call mem_status to check the memtomem connection status
 ## 8. OpenCode
 
 This page pins `opencode-memtomem@0.3.47`, the npm plugin built for this core
-version (bundling core `0.7.16`). It becomes installable only after the release
+version (bundling core `0.7.17`). It becomes installable only after the release
 workflow that its versioned `opencode-v*` tag starts has published it, and that happens
 after the version bump merges, so a page read from `main` in between can name a
 version npm does not serve yet. Before copying the configuration below, run
@@ -396,7 +396,7 @@ skills — configure the released MCP server directly instead:
   "mcp": {
     "memtomem": {
       "type": "local",
-      "command": ["uvx", "--python", "3.12", "--isolated", "--from", "memtomem[all]==0.7.16", "memtomem-server"],
+      "command": ["uvx", "--python", "3.12", "--isolated", "--from", "memtomem[all]==0.7.17", "memtomem-server"],
       "enabled": true,
       "timeout": 60000,
       "environment": {"MEMTOMEM_TOOL_MODE": "core", "MEMTOMEM_EXTRA_TOOLS": "mem_update_coverage"}
@@ -1097,7 +1097,7 @@ host's check can see a duplicate differs:
 
 The `--mcp-client`, `--reconcile` and `--apply` options below need memtomem
 0.7.1 or later (`mm --version`). Without `mm` on your `PATH`, as in a uvx-only
-setup, run each command as `uvx --from 'memtomem==0.7.16' mm doctor …`:
+setup, run each command as `uvx --from 'memtomem==0.7.17' mm doctor …`:
 
 ```bash
 mm doctor --mcp-client claude
@@ -1187,7 +1187,7 @@ checks predict configuration behavior; they do not prove process count or store 
 3. Verify the install is reachable: `mm --version` (or `uvx --from memtomem mm --version` for uvx-only setups) — side-effect-free
 4. From inside the editor, ask it to call the `mem_status` tool — a successful response confirms the MCP handshake reached the server
 
-> Running `uvx --python 3.12 --isolated --from "memtomem[all]==0.7.16" memtomem-server`
+> Running `uvx --python 3.12 --isolated --from "memtomem[all]==0.7.17" memtomem-server`
 > bare in a terminal prints
 > a setup hint (MCP client configuration plus the network-transport
 > examples from §12) and exits — it is **not** a "does it serve?" smoke

@@ -16,7 +16,7 @@ Native Windows has not yet been verified.
 ## Install
 
 This page pins `opencode-memtomem@0.3.47`, the npm release built for this
-core version (bundling core `0.7.16`). It becomes installable only after the
+core version (bundling core `0.7.17`). It becomes installable only after the
 release workflow that its versioned `opencode-v*` tag starts has published it, and that
 happens after the version bump merges, so a page read from `main` in between
 can name a version npm does not serve yet. Before copying the configuration
@@ -64,7 +64,7 @@ instead:
   "mcp": {
     "memtomem": {
       "type": "local",
-      "command": ["uvx", "--python", "3.12", "--isolated", "--from", "memtomem[all]==0.7.16", "memtomem-server"],
+      "command": ["uvx", "--python", "3.12", "--isolated", "--from", "memtomem[all]==0.7.17", "memtomem-server"],
       "enabled": true,
       "timeout": 60000,
       "environment": {"MEMTOMEM_TOOL_MODE": "core", "MEMTOMEM_EXTRA_TOOLS": "mem_update_coverage"}
@@ -90,7 +90,7 @@ Restart OpenCode and call `memtomem_mem_status` to verify this path.
 
 | Surface | Included behavior |
 |---|---|
-| MCP | Exact-pinned `memtomem[onnx]==0.7.16`, core tool mode (plugin); `[all]` no-install runtime (manual MCP) |
+| MCP | Exact-pinned `memtomem[onnx]==0.7.17`, core tool mode (plugin); `[all]` no-install runtime (manual MCP) |
 | Commands | `memtomem-search`, `recall`, `status`, `remember`, `index`, `setup`, `handoff`, `brief`, `harvest` |
 | Skills | Read-only `search`, `recall`, and `status` |
 

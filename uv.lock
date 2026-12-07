@@ -1257,7 +1257,7 @@ wheels = [
 
 [[package]]
 name = "memtomem"
-version = "0.7.16"
+version = "0.7.17"
 source = { editable = "packages/memtomem" }
 dependencies = [
     { name = "anyio" },
