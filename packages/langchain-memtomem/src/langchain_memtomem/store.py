@@ -252,8 +252,17 @@ class MemtomemPipelineStore(BaseStore):
         # filesystem that folds Unicode forms (macOS) folded to NFC. Hits and
         # the orphan sweep compare paths against this root, so it has to be
         # the same spelling the index stores.
+        # ``norm_path`` keeps a path it cannot resolve as typed, so the root is
+        # resolved here first and a failure is refused. A ``RuntimeError`` from
+        # ``resolve`` itself is Python 3.12's symlink loop, which ``norm_path``
+        # answers; from ``expanduser`` it is an unknown ``~user``.
         try:
-            self.root = Path(norm_path(Path(root).expanduser()))
+            expanded = Path(root).expanduser()
+            try:
+                resolved = expanded.resolve()
+            except RuntimeError:
+                resolved = expanded
+            self.root = Path(norm_path(resolved))
         except (OSError, RuntimeError, ValueError):
             raise _root_tier_unknown() from None
         self.records_dir = self.root / "records"

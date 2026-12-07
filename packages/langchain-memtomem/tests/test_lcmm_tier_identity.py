@@ -160,3 +160,48 @@ def test_the_package_imports_against_a_core_without_target_tier_unknown(
 
     assert result.returncode == 0, result.stderr
     assert result.stdout.split() == ["ValueError", "False"]
+
+
+def _resolve_raises(monkeypatch: pytest.MonkeyPatch, marker: str, exc: Exception) -> None:
+    real = Path.resolve
+
+    def resolve(self: Path, strict: bool = False) -> Path:
+        if marker in str(self):
+            raise exc
+        return real(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+
+
+async def test_a_root_whose_resolution_fails_is_refused_without_naming_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """``norm_path`` keeps an unresolvable path as typed; the store must not.
+
+    A relative root under a deleted working directory is one such path: it
+    would otherwise be kept relative, and land wherever the process stands
+    when the store opens.
+    """
+    _resolve_raises(monkeypatch, "marker-3983", FileNotFoundError(2, "gone"))
+
+    with pytest.raises(Exception) as constructed:
+        MemtomemPipelineStore(tmp_path / "marker-3983")
+    with pytest.raises(Exception) as opened:
+        await MemtomemPipelineStore.open(tmp_path / "marker-3983")
+
+    for exc_info in (constructed, opened):
+        assert type(exc_info.value).__name__ == "TargetTierUnknown"
+        assert "marker-3983" not in str(exc_info.value)
+    assert not (tmp_path / "marker-3983").exists()
+
+
+def test_a_symlink_loop_root_is_still_normalised_as_before(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Python 3.12's ``resolve`` raises ``RuntimeError`` for a loop; ``norm_path`` answers it."""
+    _resolve_raises(monkeypatch, "marker-3983", RuntimeError("Symlink loop"))
+
+    store = MemtomemPipelineStore(tmp_path / "marker-3983")
+
+    assert store.root.is_absolute()
+    assert store.root.name == "marker-3983"
