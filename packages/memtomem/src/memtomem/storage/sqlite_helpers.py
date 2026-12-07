@@ -225,7 +225,7 @@ def twin_candidates(key: str, stored: Iterable[str]) -> list[str]:
     )
 
 
-def _source_identity(key: str) -> tuple[int, int] | None:
+def _source_identity(key: str | Path) -> tuple[int, int] | None:
     """``(st_dev, st_ino)`` of the entry at ``key``, not following a leaf symlink.
 
     ``None`` when there is no entry, or the filesystem reports no inode
@@ -332,6 +332,42 @@ def norm_dir_prefix(d: str | Path) -> str:
     if not base.endswith(os.sep):
         base += os.sep
     return base
+
+
+def root_relative_path(target: str, root: str) -> str | None:
+    """Return the suffix of a normalized path under a root, or '' for the root itself.
+
+    Keep the target's spelling, including for stored keys whose leaf may now
+    be missing or relinked. A caseless prefix only identifies a candidate.
+    Each differently spelled directory component must name the same entry on
+    disk. Using lstat prevents a new symlink at an old spelling from claiming
+    another root's rows. Equal components need no lookup, so a missing child
+    can still be attributed to its existing parent.
+    """
+    prefix = root if root.endswith(os.sep) else root + os.sep
+    if target.startswith(prefix):
+        return target[len(prefix) :]
+    directory = target + os.sep
+    if directory == prefix:
+        return ""
+    if (
+        directory.isascii()
+        and prefix.isascii()
+        and not directory.lower().startswith(prefix.lower())
+    ):
+        return None
+
+    root_parts, target_parts = Path(root).parts, Path(target).parts
+    if not root_parts or len(target_parts) < len(root_parts):
+        return None
+    for depth, (left, right) in enumerate(zip(root_parts, target_parts), 1):
+        if left != right:
+            if _caseless(left) != _caseless(right) and _uppercased(left) != _uppercased(right):
+                return None
+            identity = _source_identity(Path(*root_parts[:depth]))
+            if identity is None or identity != _source_identity(Path(*target_parts[:depth])):
+                return None
+    return os.sep.join(target_parts[len(root_parts) :])
 
 
 def _identity_match(

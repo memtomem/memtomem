@@ -6212,6 +6212,21 @@ class TestNonUserTierRootsOwnTheirSources:
         assert src["memory_dir"] is None
         assert src["kind"] is None
 
+    async def test_stored_case_spelling_in_sources_and_home(
+        self, app, client: AsyncClient, tmp_path: Path
+    ) -> None:
+        root, other = tmp_path / "Vault", tmp_path / "vault"
+        root.mkdir()
+        other.mkdir(exist_ok=True)
+        source = other / "note.md"
+        app.state.config.indexing.read_only_memory_dirs = [root]
+        app.state.storage.get_source_files_with_counts.return_value = [self._row(source)]
+
+        expected = str(root.resolve()) if root.samefile(other) else None
+        for endpoint, field in [("/api/sources", "sources"), ("/api/stats", "home_sources")]:
+            row = (await client.get(endpoint)).json()[field][0]
+            assert (row["path"], row["memory_dir"]) == (str(source), expected)
+
     async def test_stats_home_sources_attribute_read_only_root(
         self, app, client: AsyncClient, tmp_path: Path
     ) -> None:

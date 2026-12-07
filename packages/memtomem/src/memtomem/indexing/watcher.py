@@ -28,6 +28,7 @@ from memtomem.storage.sqlite_helpers import (
     is_under_any_root,
     norm_path,
     resolve_path,
+    root_relative_path,
     stored_key_moved,
 )
 
@@ -578,7 +579,9 @@ class FileWatcher:
         Only the first drop per root per episode is a warning; the rest are
         debug lines, since the rescan covers them all.
         """
-        roots = [r for r in self._configured_roots() if path.is_relative_to(r)]
+        roots = [
+            r for r in self._configured_roots() if root_relative_path(str(path), str(r)) is not None
+        ]
         if not roots:
             # The root was removed after the event fired; nothing to recover.
             logger.warning(
