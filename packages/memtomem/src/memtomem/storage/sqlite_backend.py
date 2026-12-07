@@ -23,10 +23,11 @@ from uuid import UUID
 
 import sqlite_vec
 
-from memtomem._store_identity import is_non_file_target
+from memtomem._store_identity import is_file_uri_target
 from memtomem.embedding.identity import embedding_identity_complete
 from memtomem.config import StorageConfig
 from memtomem.errors import (
+    ConfigError,
     EmbeddingDimensionMismatchError,
     EmbeddingPolicyChangedError,
     SchemaDowngradeError,
@@ -223,6 +224,17 @@ def _is_missing_module_error(exc: sqlite3.OperationalError) -> bool:
     return "no such module" in str(exc).lower()
 
 
+# The backend opens ``sqlite_path`` without URI parsing, so on a build where URI
+# filenames are off a ``file:`` spelling is a literal name relative to the cwd,
+# and on one where they are on, the name ``database_list`` reports drops the
+# URI's options. Neither can be pinned for the connections opened after the
+# writer, and whether URI filenames are on cannot be read reliably (#3977).
+FILE_URI_STORE_REFUSAL = (
+    "storage.sqlite_path is a `file:` URI, which memtomem does not support: "
+    "set it to the absolute filesystem path of the database."
+)
+
+
 def _classify_startup_error(exc: BaseException, stage: str) -> StorageStartupError:
     sqlite_code = getattr(exc, "sqlite_errorcode", None)
     base_code = sqlite_code & 0xFF if isinstance(sqlite_code, int) else None
@@ -375,9 +387,10 @@ class SqliteBackend(
         # Readers opened for one owner lease on an exhausted pool (#2863), by
         # ``id(conn)`` while open, so their SQL is offloaded as a pooled reader's is.
         self._private_readers: set[int] = set()
-        # What every reader opens. For a file path, the file the writer opened, as
-        # SQLite names it: spelling ``sqlite_path`` again could name another file
-        # after a chdir or a symlink retarget.
+        # What every connection opened after the writer opens: the readers, the
+        # FTS rebuild and the watcher's journal writer. For a file path, the file
+        # the writer opened, as SQLite names it: spelling ``sqlite_path`` again
+        # could name another file after a chdir or a symlink retarget.
         self._reader_target: str | None = None
         self._active_readers: int = 0
         self._readers_drained: asyncio.Event = asyncio.Event()
@@ -409,8 +422,13 @@ class SqliteBackend(
         self._schema_superseded_public: str | None = None
 
     async def initialize(self) -> None:
-        self._closing = False
         db_path = Path(self._config.sqlite_path).expanduser()
+        if is_file_uri_target(db_path):
+            # Before anything is created or opened and before any state changes,
+            # and outside the ``try`` below, which would reclassify it as a
+            # storage failure.
+            raise ConfigError.vetted(FILE_URI_STORE_REFUSAL)
+        self._closing = False
         self._reader_target = None
         stage = "parent"
         try:
@@ -418,17 +436,13 @@ class SqliteBackend(
 
             stage = "open"
             self._db = sqlite3.connect(str(db_path), timeout=10)
-            # SQLite's absolute, symlink-resolved name for the file it opened. A
-            # ``file:`` target keeps its configured spelling: with URI filenames on,
-            # that name would drop the URI's options. ``:memory:`` reports "".
+            # SQLite's absolute, symlink-resolved name for the file it opened.
+            # ``:memory:`` reports "".
             opened = next(
                 (row[2] for row in self._db.execute("PRAGMA database_list") if row[1] == "main"),
                 "",
             )
-            if opened and not is_non_file_target(db_path):
-                self._reader_target = opened
-            else:
-                self._reader_target = str(db_path)
+            self._reader_target = opened or str(db_path)
             self._db.create_function(
                 "memtomem_source_match", 2, match_source_filter_value, deterministic=True
             )
@@ -494,7 +508,7 @@ class SqliteBackend(
                 lease_read_db=self._lease_read_db,
                 lease_txn_read_db=self._lease_txn_read_db,
                 check_schema_current=self._check_schema_current,
-                sqlite_path_getter=lambda: self._config.sqlite_path,
+                sqlite_path_getter=lambda: self._reader_target,
             )
             self._ns = NamespaceOps(
                 self._get_db,
@@ -629,6 +643,7 @@ class SqliteBackend(
             except Exception:
                 logger.debug("Failed to close partial write connection", exc_info=True)
             self._db = None
+        self._reader_target = None
 
     def _get_db(self) -> sqlite3.Connection:
         if getattr(self, "_closing", False):
@@ -1210,6 +1225,9 @@ class SqliteBackend(
                 logger.debug("WAL checkpoint failed during close", exc_info=True)
             self._db.close()
             self._db = None
+        # A watcher callback that outlives ``stop()`` reaches the journal writer
+        # through this; once closed, it is refused instead of reopening the store.
+        self._reader_target = None
         if cancelled:
             raise asyncio.CancelledError
 
@@ -3227,7 +3245,9 @@ class SqliteBackend(
         assert self._db is not None
         if tokenizer is not None:
             self.set_fts_tokenizer(tokenizer() if callable(tokenizer) else tokenizer)
-        db_path = str(Path(self._config.sqlite_path).expanduser())
+        db_path = self._reader_target
+        if db_path is None:
+            raise StorageError("Database not initialized. Call initialize() first.")
 
         def _run() -> int:
             conn = sqlite3.connect(db_path, timeout=10)
