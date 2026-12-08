@@ -7,6 +7,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **The `memtomem-memory` Hermes provider warns about a mirror target too large to render
+  and stops asking for it again (#4017).** Since #3986 the server answers such a render
+  `rendered: false` with a `source_too_large` error. The provider treated it like any other
+  unrendered reply: it asked for a re-render after every cooldown for as long as the session
+  ran, the server refused each one after reading and rendering the whole target, and nothing
+  told the Hermes user. The provider now warns once per Hermes process, memtomem entry name,
+  profile and target, naming the remedy (remove or shorten entries in that target until they
+  fit), logs the error by name, and asks for no re-render; each write tries the render
+  again. A re-render already scheduled for an earlier, different failure stays scheduled.
 - **`mm init` names the `onnx` extra that a kept fastembed reranker needs when the environment
   already exists (#3776).** A rerun without `--fresh` keeps the `rerank` section of the
   existing `config.json` when the wizard does not set one, as the minimal preset does not. The
