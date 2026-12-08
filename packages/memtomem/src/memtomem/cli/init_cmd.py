@@ -1368,11 +1368,37 @@ def _step_provider_dirs(state: dict) -> None:
     click.echo()
 
 
+def _file_uri_db_path(value: str) -> bool:
+    """Whether storage would refuse ``value`` as a ``file:`` URI (#4012).
+
+    The same transform and predicate as ``SqliteBackend.initialize()``: ``Path``
+    normalizes ``./file:x`` to ``file:x``. A ``~user`` that cannot be expanded is
+    judged unexpanded, which is not a ``file:`` URI.
+    """
+    from memtomem._store_identity import is_file_uri_target
+
+    try:
+        path = Path(value).expanduser()
+    except RuntimeError:
+        path = Path(value)
+    return is_file_uri_target(path)
+
+
 def _step_storage(state: dict) -> None:
+    from memtomem.storage.sqlite_backend import FILE_URI_STORE_REFUSAL
+
     step_header(state, "Storage")
     config_dir = Path("~/.memtomem").expanduser()
     db_default = str(config_dir / "memtomem.db")
-    state["db_path"] = nav_prompt("  SQLite DB path", default=db_default)
+    while True:
+        value = nav_prompt("  SQLite DB path", default=db_default)
+        if _file_uri_db_path(value):
+            # Storage would refuse it at the first open (#3977); ask again rather
+            # than save it.
+            click.echo(click.style(f"  {FILE_URI_STORE_REFUSAL}", fg="red"))
+            continue
+        break
+    state["db_path"] = value
     click.echo()
 
 
@@ -2634,10 +2660,14 @@ def _collect_missing_extras(state: dict) -> list[str]:
     return _check_extras(state)[0]
 
 
-def _check_extras(state: dict) -> tuple[list[str], str | None]:
+def _check_extras(state: dict, needed: list[str] | None = None) -> tuple[list[str], str | None]:
     """Return ``(missing, unchecked)``: the ordered missing extras the chosen
     config will need, and ``None`` — or, when they could not be checked, an
     empty list and the reason.
+
+    *needed* is the extras to check, in :func:`_extras_needed` order; by default
+    those of the wizard's selections. The summary passes those of the config as
+    written (:func:`_effective_extras_state`), which a rerun's merge can extend.
 
     Source/project install: probes the interpreter of the environment
     ``uv run --directory <dir>`` uses — the one ``Next steps`` will actually
@@ -2688,7 +2718,9 @@ def _check_extras(state: dict) -> tuple[list[str], str | None]:
         have_kiwipiepy = _have_module("kiwipiepy")
 
     have = {"onnx": have_fastembed, "korean": have_kiwipiepy, "web": have_web}
-    missing = [x for x in _extras_needed(state) if not have[x]]
+    if needed is None:
+        needed = _extras_needed(state)
+    missing = [x for x in needed if not have[x]]
     warned = state.get("_extras_warned_inline") or set()
     return [x for x in missing if x not in warned], None
 
@@ -2735,41 +2767,46 @@ def _extras_needed(state: dict) -> list[str]:
 _REQUIRED_EXTRAS_FOR_NON_INTERACTIVE: frozenset[str] = frozenset({"onnx", "korean"})
 
 
-def _extras_of_written_config(state: dict, config_path: Path) -> list[str]:
-    """The extras the config just written and the printed Next steps need
-    (``web``, for ``mm web``), by :func:`_extras_needed`'s rules applied to the config
-    the runtime will load, not the wizard state: a rerun's merge keeps a reranker
-    the wizard did not set (#3511). The canonical builder applies
-    the loader's coercion, defaults and section rollback; only its read of the
-    fields those rules name is done here. The builder call and the check that
-    *config_path* is the loader's file are those of
+def _effective_extras_state(state: dict, config_path: Path) -> dict:
+    """The fields :func:`_extras_needed` reads, taken from the config the runtime
+    will load rather than the wizard state: a rerun's merge keeps a reranker the
+    wizard did not set (#3511, #3776). ``_extras_needed`` of the result is what the
+    config just written and the printed Next steps (``web``, for ``mm web``) need.
+    The canonical builder applies the loader's coercion, defaults and section
+    rollback; only its read of the fields those rules name is done here. The
+    builder call and the check that *config_path* is the loader's file are those of
     :func:`_emit_remote_inference_summary`. When the file is not the loader's or
-    the load fails, this hint, unlike that summary, falls back to the wizard
-    state."""
+    the load fails, the result, unlike that summary, is the wizard state.
+
+    Any load failure falls back, whatever it raises: this read only sizes an
+    advisory hint, and it runs before the extras check, so a failure here must not
+    cost the run that check. The failure is not lost: the summary's own load for
+    :func:`_emit_remote_inference_summary`, later and unchanged, is where a config
+    the loader refuses (a fail-closed :class:`~memtomem.errors.ConfigError`, or the
+    ``RecursionError`` the JSON decoder raises on a deep enough nesting) stops
+    ``mm init``."""
     from memtomem.config import _override_path
     from memtomem.config_signature import build_fresh_config
 
     try:
         if config_path.resolve() != _override_path().resolve():
-            raise ValueError("config written outside the loader's path")
+            return state
         config = build_fresh_config(
             migrate=False, strict_overrides=False, quiet=True, validate_profile=False
         )
-    except (OSError, ValueError):
-        effective = state
-    else:
-        rerank = config.rerank
-        # ``_extras_needed`` reads a wizard reranker, always fastembed and always
-        # with a model; the runtime imports fastembed for any model id, even "".
-        fastembed_rerank = rerank.enabled and rerank.provider.lower() == "fastembed"
-        effective = {
-            # Case-folded as the embedder factory reads it.
-            "provider": config.embedding.provider.lower(),
-            "rerank_enabled": fastembed_rerank,
-            "rerank_model": fastembed_rerank,
-            "tokenizer": config.search.tokenizer,
-        }
-    return _extras_needed(effective)
+    except Exception:
+        return state
+    rerank = config.rerank
+    # ``_extras_needed`` reads a wizard reranker, always fastembed and always
+    # with a model; the runtime imports fastembed for any model id, even "".
+    fastembed_rerank = rerank.enabled and rerank.provider.lower() == "fastembed"
+    return {
+        # Case-folded as the embedder factory reads it.
+        "provider": config.embedding.provider.lower(),
+        "rerank_enabled": fastembed_rerank,
+        "rerank_model": fastembed_rerank,
+        "tokenizer": config.search.tokenizer,
+    }
 
 
 def _emit_cwd_runtime_mismatch_banner(state: dict) -> None:
@@ -2809,7 +2846,9 @@ def _emit_cwd_runtime_mismatch_banner(state: dict) -> None:
     )
 
 
-def _emit_missing_extras_warning(missing: list[str], state: dict) -> None:
+def _emit_missing_extras_warning(
+    missing: list[str], state: dict, *, provider: str | None = None
+) -> None:
     """Print an actionable warning about missing extras, or nothing.
 
     Silent when ``missing`` is empty so the common "already installed" path
@@ -2823,7 +2862,11 @@ def _emit_missing_extras_warning(missing: list[str], state: dict) -> None:
     and ``uvx`` runs a ``uvx`` re-invocation from ``memtomem[all]``, both
     whichever extras are missing (see :func:`_extra_install_hint`). On a
     ``uvx`` run this line is the only one that prints the command;
-    :func:`_install_extras` says only that there is nothing to install into."""
+    :func:`_install_extras` says only that there is nothing to install into.
+
+    *provider* is the embedding provider the warning describes, by default the
+    wizard's; the summary passes the one the written config loads, so ``onnx``
+    is said to be needed by the embedder or by a reranker accordingly."""
     if not missing:
         return
     click.echo()
@@ -2832,7 +2875,9 @@ def _emit_missing_extras_warning(missing: list[str], state: dict) -> None:
         fg="yellow",
         bold=True,
     )
-    embeds_with_onnx = state.get("provider") == "onnx"
+    if provider is None:
+        provider = state.get("provider")
+    embeds_with_onnx = provider == "onnx"
     if "onnx" in missing and "web" in missing:
         if embeds_with_onnx:
             click.echo(
@@ -3268,7 +3313,9 @@ def _write_config_and_summary(
     # with the extras its config and Next steps need (#3511, #3820), and a
     # checkout too when its root does not show them requested (#3526). Otherwise probe the
     # workspace venv (if present) or in-process and emit the regular
-    # warning. Issue #360 Phase 1.
+    # warning. Issue #360 Phase 1. Both branches read the extras from the config
+    # as written, which a rerun's merge can extend past the wizard's selections
+    # (#3511, #3776).
     #
     # Before either branch: cwd-vs-runtime mismatch banner (#360 Phase 2).
     # Source/project cwd + non-workspace runtime → explain why the wizard
@@ -3288,6 +3335,8 @@ def _write_config_and_summary(
         install_type_lit = "uvx"
     else:
         install_type_lit = "tool"
+    effective = _effective_extras_state(state, config_path)
+    needed = _extras_needed(effective)
     if _workspace_needs_sync(state):
         click.echo()
         if source_install:
@@ -3295,7 +3344,6 @@ def _write_config_and_summary(
             # memtomem's own root requests `memtomem[all]`; a root that does not show
             # the extras requested gets them named before the sync (#3526).
             root = profile.cwd_install_dir
-            needed = _extras_of_written_config(state, config_path)
             if needed and root is not None and _workspace_requests_extras(root, needed) is False:
                 names = ", ".join(f'"{name}"' for name in needed)
                 click.secho(
@@ -3311,7 +3359,6 @@ def _write_config_and_summary(
             # probed here and the requirement may already be `memtomem[all]`, so
             # the edit is conditional. `web` is always named: Next steps run
             # `mm web` (#3820).
-            needed = _extras_of_written_config(state, config_path)
             if needed:
                 names = ", ".join(f'"{name}"' for name in needed)
                 pyproject = scrub_text(str(profile.cwd_install_dir / "pyproject.toml"))
@@ -3323,13 +3370,17 @@ def _write_config_and_summary(
                 )
         click.secho(f"  {sync_line}", fg="yellow")
     else:
-        missing, unchecked = _check_extras(state)
+        missing, unchecked = _check_extras(state, needed)
         if unchecked is not None:
             click.echo()
             # The reason carries workspace and environment paths.
             click.secho(f"  Extras not checked: {scrub_text(unchecked)}.", fg="yellow")
         elif missing:
-            installed = _install_extras(install_type_lit, missing, confirm=False)
+            # A scripted run is not asked to install: the extras the config keeps
+            # from an earlier run were not checked by the pre-write gate, which reads
+            # the flags. The uvx branch only prints a line, so it still runs.
+            offer = not state.get("non_interactive") or install_type_lit == "uvx"
+            installed = offer and _install_extras(install_type_lit, missing, confirm=False)
             if installed:
                 click.echo()
                 click.secho(
@@ -3337,7 +3388,7 @@ def _write_config_and_summary(
                     fg="green",
                 )
             else:
-                _emit_missing_extras_warning(missing, state)
+                _emit_missing_extras_warning(missing, state, provider=effective.get("provider"))
 
     # Before anything is indexed: which configured endpoints will receive note
     # text. Read from the merged effective config, not the wizard's choices,
@@ -3997,6 +4048,12 @@ def init(
             validate_default_namespace_write(namespace)
         except ValueError as exc:
             raise click.BadParameter(str(exc), param_hint="'--namespace'") from exc
+    # Storage refuses a `file:` sqlite_path (#3977): refuse it here, before it is saved
+    # and before any branch runs a step (#4012).
+    if db_path is not None and _file_uri_db_path(db_path):
+        from memtomem.storage.sqlite_backend import FILE_URI_STORE_REFUSAL
+
+        raise click.BadParameter(FILE_URI_STORE_REFUSAL, param_hint="'--db-path'")
 
     # Explicit requests are checked before wizard steps can create memory
     # directories or settings. --mcp skip / kimi do not inspect Claude.

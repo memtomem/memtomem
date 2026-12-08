@@ -188,6 +188,15 @@ How it behaves:
   check, or indexing failed) is kept: the provider asks for the file to be rendered again after
   the first failure wait, and the next write renders it too. Until then a removed entry can
   still be found by search.
+- With a memtomem server newer than 0.7.17: if indexing starts skipping the mirror file after
+  memtomem checked its location (an exclude pattern added meanwhile, for example with
+  `mem_config`), the file is rewritten but not re-indexed: its existing search entries are left as
+  they were, the target stays pending, and the reply says `rendered: false` with
+  `source_excluded`. The provider's own re-render is then refused while the exclusion stands, and
+  dropped. Once the running server no longer excludes the file (a pattern removed by editing the
+  config file reaches a running MCP server only after it restarts), ask for a reconcile or make a
+  new write to that Hermes memory target to render it again. A server from 0.7.8 through 0.7.17
+  can answer `rendered: true` in this case.
 - With a memtomem server newer than 0.7.17, a target whose entries together would render past
   the largest file memtomem indexes (10 MB) is not rendered (`source_too_large` in the reply):
   the file and its search entries are left as they are, and the target renders once its

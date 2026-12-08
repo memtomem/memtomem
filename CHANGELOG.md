@@ -7,6 +7,17 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **`mm init` names the `onnx` extra that a kept fastembed reranker needs when the environment
+  already exists (#3776).** A rerun without `--fresh` keeps the `rerank` section of the
+  existing `config.json` when the wizard does not set one, as the minimal preset does not. The
+  summary for a project without `.venv` already read the extras from the config as written;
+  the summary for an existing environment (a project or checkout with `.venv`, or a `uv tool`,
+  `uvx` or PyPI install) read them from the wizard's choices and left `onnx` out while
+  fastembed was missing and the reranker still enabled. It now reads them from the written
+  config too, and says whether the embedder or a reranker needs `onnx` by the provider that
+  config loads. A `--non-interactive` run no longer offers to install missing extras when its
+  stdin is a terminal, for `web` as well; it prints the warning. Its pre-write check still
+  refuses only for the required extras (`onnx`, `korean`) that its preset and flags select.
 - **`mem_dedup_remove` relies only on index receipts marked by the version that wrote them
   (#4002).** A receipt filed under another file's key by #3991's race stays in the
   store after an upgrade. Once that file came to hold the same bytes, the removal check
@@ -22,6 +33,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   older indexer replaces marked receipts with unmarked ones, and an older MCP server still
   serves the unguarded removal. Upgrade every process that writes to the store and restart
   older MCP servers.
+- **A Hermes mirror render whose re-index skips the file as excluded is no longer reported as
+  rendered (#4018).** An exclude pattern installed after `mem_hermes_mirror_apply` checked the
+  destination under its locks (for example with `mem_config`) made the re-index skip the
+  rewritten file with no error, and the render answered `rendered: true` and cleared the
+  pending flag while the previous render's search entries stayed. It now answers
+  `rendered: false` with a `source_excluded` error and keeps the target pending; the file's
+  existing search entries are left as they were, not purged. The render also treats any index pass that
+  does not report the file as current as not rendered.
 - **A Hermes mirror render past the 10 MB index limit no longer replaces the file (#3986).**
   `mem_hermes_mirror_apply` caps each entry, not their number, so a target's render could
   pass the largest file the indexer reads. The render replaced the file anyway, the re-index
@@ -47,6 +66,17 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   now open the file their own storage opened at startup. That is the running server's file
   for the MCP tools and the Web UI; `mm config set search.tokenizer` opens its own storage, so
   a relative path still resolves against the directory that command runs in.
+- **`MemtomemHybridStore(path=)` refuses a path its constructor cannot normalise with
+  `TargetTierUnknown` (#3983).** An unknown `~user` (on POSIX) raised `RuntimeError` from the
+  constructor's own `expanduser().resolve()`, before the tier gate ran. It is now the refusal
+  `resolve_target_scope` and `MemtomemBaseStore(root=)` give since #3268, and its message
+  names no path. Errors the store raises after that step are unchanged.
+- **`mm init` refuses a `file:` SQLite DB path instead of saving one storage then refuses
+  (#4012).** `--db-path file:…` exits 2 with the storage refusal's text before any step
+  runs or anything is written, and the Advanced wizard's `SQLite DB path` prompt asks
+  again. Previously a preset-based setup saved such a flag value, and the Advanced wizard
+  (which does not use the flag) saved such a prompt answer; init reported success, and
+  the first command that opened storage failed.
 
 ## [0.7.17] — 2026-12-07
 

@@ -78,6 +78,53 @@ def _make_chunk(
     )
 
 
+# Longer than a worker that a failing test leaves parked can take to return: those wait
+# at most ``release.wait(10)``. (The private-reader test's ``release.wait(30)`` is
+# released and joined in its own ``finally``, before teardown.) Such a lease still ends
+# inside the budget, so it is neither reported as a leak nor has its connection closed
+# under the worker.
+READER_SETTLE_S = 30.0
+
+
+async def _close_reporting_reader_leaks(
+    backend: SqliteBackend, *, settle_timeout: float = READER_SETTLE_S
+) -> str | None:
+    """Close ``backend`` even when a test leaked reader bookkeeping, and describe the leak.
+
+    ``close()`` waits for ``_readers_drained`` and holds a cancel until it is set, so a
+    leaked count would hang teardown instead of reporting the test's own failure. Give
+    in-flight readers ``settle_timeout`` to finish, record what is still out of balance,
+    reset it so that ``close()`` finishes, and close. A cancel during the settle
+    propagates without a reset or a close: a worker may still own its connection then.
+    """
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + settle_timeout
+    # Re-checked after each wake: a task left running by the test can take a new lease,
+    # and clear the event again, before this one resumes.
+    while not backend._readers_drained.is_set():
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            break
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(backend._readers_drained.wait(), remaining)
+    leaks = []
+    if backend._active_readers != 0:
+        leaks.append(f"_active_readers={backend._active_readers}")
+    if backend._in_use_readers:
+        leaks.append(f"_in_use_readers={sorted(backend._in_use_readers)}")
+    if backend._private_readers:
+        leaks.append(f"_private_readers={sorted(backend._private_readers)}")
+    if not backend._readers_drained.is_set():
+        leaks.append("_readers_drained unset")
+    if leaks:
+        backend._active_readers = 0
+        backend._in_use_readers.clear()
+        backend._private_readers.clear()
+        backend._readers_drained.set()
+    await backend.close()
+    return ", ".join(leaks) or None
+
+
 @pytest.fixture
 async def storage(tmp_path: Path):
     cfg = StorageConfig(sqlite_path=str(tmp_path / "phase2_concurrency.db"))
@@ -86,7 +133,9 @@ async def storage(tmp_path: Path):
     try:
         yield backend
     finally:
-        await backend.close()
+        leak = await _close_reporting_reader_leaks(backend)
+        if leak is not None:
+            pytest.fail(f"reader-count imbalance after the test: {leak}")
 
 
 async def _until(predicate, timeout: float = 2.0) -> None:
@@ -1576,3 +1625,195 @@ async def test_cancelled_owner_keeps_its_private_reader_until_the_worker_returns
         assert not storage._private_readers
         assert storage._active_readers == len(pool)
     _assert_writer_idle(storage)
+
+
+@pytest.fixture
+async def spied_backend(tmp_path: Path):
+    """A fresh backend whose ``close()`` records the drain state it is entered with.
+
+    The spy refuses to wait on an unset ``_readers_drained`` (raising instead), so a
+    helper that failed to reset the state makes these tests fail rather than hang.
+    Teardown resets the synthetic state and closes through the real ``close()``, so a
+    failing test does not leave the store open.
+    """
+    backend = SqliteBackend(
+        StorageConfig(sqlite_path=str(tmp_path / "leak_helper.db")), dimension=4
+    )
+    await backend.initialize()
+    real_close = backend.close
+    calls: list[dict] = []
+
+    async def spied_close() -> None:
+        calls.append(
+            {
+                "drained": backend._readers_drained.is_set(),
+                "active": backend._active_readers,
+                "in_use": set(backend._in_use_readers),
+                "private": set(backend._private_readers),
+            }
+        )
+        if not backend._readers_drained.is_set():
+            raise AssertionError("close() entered with _readers_drained unset")
+        await real_close()
+
+    backend.close = spied_close  # type: ignore[method-assign]
+    try:
+        yield backend, calls
+    finally:
+        backend._active_readers = 0
+        backend._in_use_readers.clear()
+        backend._private_readers.clear()
+        backend._readers_drained.set()
+        if backend._db is not None:
+            await real_close()
+
+
+async def _settling_helper(backend: SqliteBackend) -> asyncio.Task[str | None]:
+    """Start the helper and return once it waits on the drain event.
+
+    A helper that never reaches the wait is cancelled and joined before the failure is
+    raised, and one that already ended surfaces its own exception.
+    """
+    helper = asyncio.create_task(_close_reporting_reader_leaks(backend, settle_timeout=30))
+    try:
+        await _until(
+            lambda: helper.done() or backend._readers_drained._waiters  # type: ignore[attr-defined]
+        )
+        if helper.done():
+            helper.result()  # an early exception is raised here, not hidden
+            raise AssertionError("the helper returned without waiting on the drain event")
+    except BaseException:
+        await _finish(helper)
+        raise
+    return helper
+
+
+async def _finish(helper: asyncio.Task) -> None:
+    """Cancel and join a helper a failing test left behind, without waiting past 5 s."""
+    if not helper.done():
+        helper.cancel()
+    await asyncio.wait({helper}, timeout=5)
+    if helper.done() and not helper.cancelled():
+        helper.exception()  # retrieved, so it is not logged as never retrieved
+
+
+def _leak_active(backend: SqliteBackend) -> None:
+    backend._increment_active_readers()
+
+
+def _leak_in_use(backend: SqliteBackend) -> None:
+    backend._in_use_readers.add(12345)
+
+
+def _leak_private(backend: SqliteBackend) -> None:
+    backend._private_readers.add(67890)
+
+
+def _leak_event(backend: SqliteBackend) -> None:
+    backend._readers_drained.clear()
+
+
+@pytest.mark.parametrize(
+    ("leak", "expected"),
+    [
+        # The increment also clears the event, which is what close() waits on.
+        (_leak_active, "_active_readers=1, _readers_drained unset"),
+        (_leak_in_use, "_in_use_readers=[12345]"),
+        (_leak_private, "_private_readers=[67890]"),
+        (_leak_event, "_readers_drained unset"),
+    ],
+    ids=["active", "in_use", "private", "event"],
+)
+async def test_teardown_helper_reports_and_resets_each_reader_leak(
+    spied_backend, leak, expected: str
+):
+    """#3978: a leaked reader count is reported and reset, so teardown's close() finishes."""
+    backend, calls = spied_backend
+    leak(backend)
+    helper = asyncio.create_task(_close_reporting_reader_leaks(backend, settle_timeout=0.05))
+    try:
+        # ``asyncio.wait`` is bounded even for a helper that held a cancel until the
+        # event is set, which ``asyncio.wait_for`` would wait out.
+        done, _ = await asyncio.wait({helper}, timeout=10)
+        assert helper in done, "the helper did not finish inside its settle budget"
+        assert helper.result() == expected
+        assert calls == [{"drained": True, "active": 0, "in_use": set(), "private": set()}]
+        assert backend._db is None
+    finally:
+        if not helper.done():
+            backend._readers_drained.set()  # let a stuck helper end before it is joined
+        await _finish(helper)
+
+
+async def test_teardown_helper_reports_nothing_for_a_clean_store(spied_backend):
+    backend, calls = spied_backend
+
+    assert await _close_reporting_reader_leaks(backend, settle_timeout=0.05) is None
+    assert len(calls) == 1
+    assert backend._db is None
+
+
+async def test_teardown_helper_cancelled_while_settling_neither_resets_nor_closes(
+    spied_backend,
+):
+    """A worker may still own its connection while the helper settles; a cancel leaves it."""
+    backend, calls = spied_backend
+    backend._increment_active_readers()
+    helper = await _settling_helper(backend)
+    try:
+        helper.cancel()
+        # ``asyncio.wait`` neither cancels nor awaits past its timeout, so a helper that
+        # held the cancel fails here instead of hanging the test.
+        done, _ = await asyncio.wait({helper}, timeout=5)
+        assert helper in done, "the helper held the cancel"
+        assert helper.cancelled()
+
+        assert calls == []
+        assert backend._active_readers == 1
+        assert not backend._readers_drained.is_set()
+        assert backend._db is not None
+    finally:
+        await _finish(helper)
+
+
+async def test_teardown_helper_waits_for_a_lease_that_drains_while_it_settles(
+    spied_backend,
+):
+    """A lease that ends inside the settle budget is neither reported nor reset."""
+    backend, calls = spied_backend
+    backend._increment_active_readers()
+    helper = await _settling_helper(backend)
+    try:
+        backend._decrement_active_readers()
+        done, _ = await asyncio.wait({helper}, timeout=5)
+        assert helper in done, "the helper did not wake when the lease drained"
+        assert helper.result() is None
+        assert len(calls) == 1
+        assert backend._db is None
+    finally:
+        await _finish(helper)
+
+
+async def test_teardown_helper_keeps_waiting_when_a_new_lease_clears_the_event(
+    spied_backend,
+):
+    """The wake is re-checked: a lease taken before the helper resumes is still waited for."""
+    backend, calls = spied_backend
+    backend._increment_active_readers()
+    helper = await _settling_helper(backend)
+    try:
+        # Released and re-taken in one loop turn: the event is set, which wakes the
+        # helper's wait, and cleared again before the helper runs.
+        backend._decrement_active_readers()
+        backend._increment_active_readers()
+        await asyncio.sleep(0.05)
+        assert not helper.done(), "the helper took a re-taken lease for a leak"
+        assert calls == []
+
+        backend._decrement_active_readers()
+        done, _ = await asyncio.wait({helper}, timeout=5)
+        assert helper in done, "the helper did not wake when the lease drained"
+        assert helper.result() is None
+        assert len(calls) == 1
+    finally:
+        await _finish(helper)

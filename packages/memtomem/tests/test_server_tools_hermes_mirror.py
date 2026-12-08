@@ -745,3 +745,75 @@ def test_the_mirror_size_refusal_names_its_code_and_the_target():
     assert text.startswith("source_too_large: the user mirror ")
     assert "(max 10 MB)" in text
     assert "othing was" not in text
+
+
+@pytest.mark.parametrize("stage", ["index_file", "_index_file_locked"])
+async def test_an_exclusion_installed_before_the_reindex_keeps_the_target_pending(
+    mirror, monkeypatch, stage
+):
+    """An exclude pattern that lands after the destination check skips the re-index (#4018).
+
+    The wrapper installs the pattern on the running engine's config just before the engine
+    reads it: a live policy change, as ``mem_config`` makes, not an edit of the config
+    file on disk (which a running MCP server applies only after a restart).
+    ``index_file`` reaches the public early return; ``_index_file_locked`` the guard
+    under the file's locks.
+    """
+    await mirror(op="add", content="Old fact.", ts=1)
+    engine = mirror.app.index_engine
+    patterns = engine._config.exclude_patterns
+    real = getattr(engine, stage)
+
+    async def excluding(*args, **kwargs):
+        if "hermes-mirror/" not in patterns:
+            patterns.append("hermes-mirror/")
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(engine, stage, excluding)
+    reply = json.loads(
+        await mirror(op="replace", previous_content="Old fact.", content="New fact.", ts=2)
+    )
+
+    assert reply["applied"] is True and reply["accepted_revision"] == 2
+    assert reply["rendered"] is False and reply["rendered_revision"] == 1
+    assert reply["render_error"].startswith("source_excluded: ")
+    assert "othing was" not in reply["render_error"]
+    assert await _pending(mirror)
+    assert "New fact." in _file(mirror).read_text(encoding="utf-8")
+    indexed = await _indexed_text(mirror)
+    assert "Old fact." in indexed and "New fact." not in indexed
+
+    # Once the running engine no longer excludes the file, a reconcile renders it.
+    monkeypatch.setattr(engine, stage, real)
+    patterns.remove("hermes-mirror/")
+    fixed = json.loads(await mirror(op="reconcile"))
+    assert fixed["rendered"] is True and fixed["rendered_revision"] == 2
+    indexed = await _indexed_text(mirror)
+    assert "New fact." in indexed and "Old fact." not in indexed
+    assert not await _pending(mirror)
+
+
+async def test_an_index_that_reports_no_current_file_is_a_failed_render(mirror, monkeypatch):
+    engine = mirror.app.index_engine
+    real_index_file = engine.index_file
+
+    async def not_current(*args, **kwargs):
+        stats = await real_index_file(*args, **kwargs)
+        from dataclasses import replace
+
+        return replace(stats, current_files=0)
+
+    monkeypatch.setattr(engine, "index_file", not_current)
+    reply = json.loads(await mirror(op="add", content="Written, not confirmed.", ts=1))
+    assert reply["applied"] is True and reply["rendered"] is False
+    assert reply["render_error"] == "the file was written but its index update did not complete"
+    assert await _pending(mirror)
+
+
+def test_the_mirror_exclusion_detail_names_its_code_and_the_target():
+    from memtomem.source_provenance import mirror_render_excluded_detail
+
+    text = mirror_render_excluded_detail("user")
+    assert text.startswith("source_excluded: indexing started skipping the user mirror file")
+    assert "othing was" not in text
+    assert "purge" not in text
