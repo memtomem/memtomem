@@ -461,7 +461,16 @@ async def collect_status_report(app: AppContext) -> dict:
         _resolve_project_context_root,
     )
 
-    project_root = _resolve_project_context_root(app)
+    from memtomem.errors import ProjectDirUnavailable
+
+    # A looping registered directory makes the lookup refuse (#3987); the
+    # report says so instead of failing, and claims no project context.
+    project_context_unavailable = False
+    try:
+        project_root = _resolve_project_context_root(app)
+    except ProjectDirUnavailable:
+        project_root = None
+        project_context_unavailable = True
     bound_root = getattr(app, "bound_project_root", None)
 
     stored = getattr(app.storage, "stored_embedding_info", None)
@@ -580,15 +589,35 @@ async def collect_status_report(app: AppContext) -> dict:
     )
     # A binding is not re-checked per call (see ``mem_project_bind``), so this
     # report is where an unregistration that has not reached it yet shows.
-    if bound_root is not None and (
-        _resolve_project_context_from_dirs(config.indexing.project_memory_dirs, anchor=bound_root)
-        != bound_root
-    ):
+    if bound_root is not None:
+        try:
+            rechecked = _resolve_project_context_from_dirs(
+                config.indexing.project_memory_dirs, anchor=bound_root
+            )
+        except ProjectDirUnavailable:
+            # Whether the bound root is still registered cannot be told; the
+            # binding itself still holds, so it is not reported unregistered.
+            rechecked = bound_root
+            project_context_unavailable = True
+        if rechecked != bound_root:
+            warnings.append(
+                {
+                    "kind": "bound_project_unregistered",
+                    "detail": f"bound project root {bound_root} has no registered project tier",
+                    "fix": "restart the server, or re-register with mm mem init in that project",
+                }
+            )
+    if project_context_unavailable:
         warnings.append(
             {
-                "kind": "bound_project_unregistered",
-                "detail": f"bound project root {bound_root} has no registered project tier",
-                "fix": "restart the server, or re-register with mm mem init in that project",
+                "kind": "project_dir_unavailable",
+                "detail": (
+                    "an indexing.project_memory_dirs entry is a symbolic link loop, so "
+                    "project scope cannot be judged against the registered directories: "
+                    "project-context lookups and project-tier registration checks refuse "
+                    "until it is repaired (a bound project root is kept)"
+                ),
+                "fix": "repair the link, or remove the entry from indexing.project_memory_dirs",
             }
         )
     if config.scheduler.enabled and not config.health_watchdog.enabled:
@@ -731,7 +760,13 @@ async def collect_status_report(app: AppContext) -> dict:
         "runtime": {
             "cwd": str(cwd) if cwd is not None else None,
             "project_context_root": str(project_root) if project_root is not None else None,
-            "project_context_source": "bound" if bound_root is not None else "cwd",
+            "project_context_source": (
+                "bound"
+                if bound_root is not None
+                else "unavailable"
+                if project_context_unavailable
+                else "cwd"
+            ),
             **_shared_daemon_runtime(),
         },
         "index": {
@@ -1109,6 +1144,8 @@ def iter_status_lines(data: dict) -> list[StatusLine]:
                 _shorten_status_path(str(runtime["project_context_root"]))
                 + (" (bound)" if runtime.get("project_context_source") == "bound" else "")
                 if runtime.get("project_context_root")
+                else "(unavailable: see warnings)"
+                if runtime.get("project_context_source") == "unavailable"
                 else "(none registered for CWD)"
             ),
         ),

@@ -341,6 +341,17 @@ def create_app(lifespan=None, mode: WebMode = "prod") -> FastAPI:
         msg = re.sub(r"(?:[A-Za-z]:)?(?:[/\\][\w.\-]+){2,}", "<path>", str(exc))
         return JSONResponse(status_code=409, content={"detail": msg})
 
+    # A looping registered project directory (#3987) is the same kind of
+    # conflict. It is a ``RuntimeError``, not a ``ConfigError``, so it needs
+    # its own handler; its message names no path.
+    from memtomem.errors import ProjectDirUnavailable
+
+    @app.exception_handler(ProjectDirUnavailable)
+    async def project_dir_unavailable_handler(
+        request: Request, exc: ProjectDirUnavailable
+    ) -> JSONResponse:
+        return JSONResponse(status_code=409, content={"detail": str(exc)})
+
     @app.exception_handler(KeyError)
     async def key_error_handler(request: Request, exc: KeyError) -> JSONResponse:
         return JSONResponse(status_code=404, content={"detail": "Not found"})
