@@ -1368,11 +1368,37 @@ def _step_provider_dirs(state: dict) -> None:
     click.echo()
 
 
+def _file_uri_db_path(value: str) -> bool:
+    """Whether storage would refuse ``value`` as a ``file:`` URI (#4012).
+
+    The same transform and predicate as ``SqliteBackend.initialize()``: ``Path``
+    normalizes ``./file:x`` to ``file:x``. A ``~user`` that cannot be expanded is
+    judged unexpanded, which is not a ``file:`` URI.
+    """
+    from memtomem._store_identity import is_file_uri_target
+
+    try:
+        path = Path(value).expanduser()
+    except RuntimeError:
+        path = Path(value)
+    return is_file_uri_target(path)
+
+
 def _step_storage(state: dict) -> None:
+    from memtomem.storage.sqlite_backend import FILE_URI_STORE_REFUSAL
+
     step_header(state, "Storage")
     config_dir = Path("~/.memtomem").expanduser()
     db_default = str(config_dir / "memtomem.db")
-    state["db_path"] = nav_prompt("  SQLite DB path", default=db_default)
+    while True:
+        value = nav_prompt("  SQLite DB path", default=db_default)
+        if _file_uri_db_path(value):
+            # Storage would refuse it at the first open (#3977); ask again rather
+            # than save it.
+            click.echo(click.style(f"  {FILE_URI_STORE_REFUSAL}", fg="red"))
+            continue
+        break
+    state["db_path"] = value
     click.echo()
 
 
@@ -3997,6 +4023,12 @@ def init(
             validate_default_namespace_write(namespace)
         except ValueError as exc:
             raise click.BadParameter(str(exc), param_hint="'--namespace'") from exc
+    # Storage refuses a `file:` sqlite_path (#3977): refuse it here, before it is saved
+    # and before any branch runs a step (#4012).
+    if db_path is not None and _file_uri_db_path(db_path):
+        from memtomem.storage.sqlite_backend import FILE_URI_STORE_REFUSAL
+
+        raise click.BadParameter(FILE_URI_STORE_REFUSAL, param_hint="'--db-path'")
 
     # Explicit requests are checked before wizard steps can create memory
     # directories or settings. --mcp skip / kimi do not inspect Claude.
