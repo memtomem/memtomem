@@ -26,9 +26,9 @@ from __future__ import annotations
 import json
 import re
 import time
-from urllib.parse import parse_qs, urlparse
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 from playwright.sync_api import Page, Request, Route, expect
@@ -46,6 +46,7 @@ A_INDEXED = "A indexed"
 A_SOURCE = "a source"
 BASE_HASH = "a" * 64
 DRAFT = "A as edited"
+DRAFT_AGAIN = "A edited after the refusal"
 HITS = 2
 
 ENVELOPE = {
@@ -66,7 +67,6 @@ SHARED_REDACTION = {
 # compared against ``t()`` in the page, so a locale edit fails loudly here
 # rather than silently changing what the specs read.
 SHARED_TITLE = "Save to Shared Memory"
-BYPASS_TITLE = "Redaction guard blocked write"
 SUCCESS = {"detail": "Chunk saved.", "card": "Chunk updated."}
 FAILED_PREFIX = {"detail": "Save failed: ", "card": "Update failed: "}
 
@@ -106,10 +106,11 @@ _FETCH_TRACE = """
 """
 
 # Installed after boot, before Save. The modal counter counts only real
-# hidden → shown transitions; the title is asserted on the visible dialog. A record's ``oldValue`` is the state before it;
-# the state after it is the next record's ``oldValue``, or the live attribute
-# for the last one. So an open and close delivered in one callback still
-# count, and a redundant ``hidden = true`` does not.
+# hidden → shown transitions; the title is asserted on the visible dialog.
+# A record's ``oldValue`` is the state before it; the state after it is the
+# next record's ``oldValue``, or the live attribute for the last one. So an
+# open and close delivered in one callback still count, and a redundant
+# ``hidden = true`` does not.
 _OBSERVERS = """
 () => {
   window.__modalOpens = 0;
@@ -152,7 +153,7 @@ class Harness:
     page: Page
     script: list[tuple[str, bool]]
     saved: bool = False
-    held: list[Route] = field(default_factory=list)
+    held: list[tuple[Route, str]] = field(default_factory=list)
     unexpected: list[dict[str, Any]] = field(default_factory=list)
     routed: list[Any] = field(default_factory=list)
     listings: list[str] = field(default_factory=list)
@@ -235,7 +236,7 @@ class Harness:
         kind, hold = self.script[self._step]
         self._step += 1
         if hold:
-            self.held.append(route)
+            self.held.append((route, kind))
             return
         self._answer(route, kind)
 
@@ -263,7 +264,8 @@ class Harness:
             self.page.wait_for_timeout(20)
 
     def release(self) -> None:
-        self._answer(self.held.pop(0), "write")
+        route, kind = self.held.pop(0)
+        self._answer(route, kind)
 
 
 def _is_patch_on_a(request: Request) -> bool:
@@ -276,6 +278,11 @@ def _patches(page: Page) -> list[dict[str, Any]]:
     for p in trace:
         assert p["method"] == "PATCH" and p["url"].endswith(f"/api/chunks/{A}"), p
     return [p["body"] for p in trace]
+
+
+def _dialog_button(page: Page, name: str):
+    """A button of the confirm dialog, by the name a user reads on it."""
+    return page.locator("#confirm-modal").get_by_role("button", name=name, exact=True)
 
 
 def _modal_opens(page: Page) -> int:
@@ -411,7 +418,6 @@ def _setup(page: Page, mm_web_url: str, entry_name: str, script: list[tuple[str,
     harness.install()
     goto_after_i18n_init(page, mm_web_url, probe_key="confirm.chunk_edit_shared_title", lang="en")
     assert _t(page, "confirm.chunk_edit_shared_title") == SHARED_TITLE
-    assert _t(page, "confirm.redaction_blocked_title") == BYPASS_TITLE
     assert _t(page, "toast.chunk_saved") == SUCCESS["detail"]
     assert _t(page, "toast.chunk_updated") == SUCCESS["card"]
     entry = Entry(page, entry_name)
@@ -478,7 +484,7 @@ def test_shared_tier_save_confirmed_writes_after_the_disclosure(
     entry.click_save()
     _expect_disclosure(page, entry)
     with page.expect_request(_is_patch_on_a):
-        page.locator("#confirm-ok-btn").click()
+        _dialog_button(page, "Save").click()
     harness.wait_held(1)
     expect(page.locator("#confirm-modal")).to_be_hidden()
     entry.expect_busy()
@@ -510,7 +516,7 @@ def test_shared_tier_save_declined_sends_nothing_more_and_restores_save(
 
     entry.click_save()
     _expect_disclosure(page, entry)
-    page.locator("#confirm-cancel-btn").click()
+    _dialog_button(page, "Cancel").click()
     expect(page.locator("#confirm-modal")).to_be_hidden()
     entry.expect_restored()
 
@@ -527,7 +533,7 @@ def test_shared_tier_save_declined_sends_nothing_more_and_restores_save(
     entry.click_save()
     expect(page.locator("#confirm-modal")).to_be_visible()
     assert _same(_patches(page), [FIRST_BODY, FIRST_BODY])
-    page.locator("#confirm-cancel-btn").click()
+    _dialog_button(page, "Cancel").click()
     expect(page.locator("#confirm-modal")).to_be_hidden()
     entry.expect_restored()
     _expect_final_trace(page, harness, [FIRST_BODY, FIRST_BODY])
@@ -539,13 +545,16 @@ def test_shared_tier_redaction_is_refused_without_a_bypass_offer(
     page: Page, mm_web_url: str, entry_name: str
 ) -> None:
     harness, entry = _setup(
-        page, mm_web_url, entry_name, [("envelope", False), ("redaction", False)]
+        page,
+        mm_web_url,
+        entry_name,
+        [("envelope", False), ("redaction", False), ("envelope", False)],
     )
 
     entry.click_save()
     _expect_disclosure(page, entry)
     with page.expect_request(_is_patch_on_a):
-        page.locator("#confirm-ok-btn").click()
+        _dialog_button(page, "Save").click()
     # Settles on the refusal toast, or on a second dialog — the bypass offer
     # this case exists to rule out — whichever comes first.
     page.wait_for_function(
@@ -561,7 +570,18 @@ def test_shared_tier_redaction_is_refused_without_a_bypass_offer(
     assert "cannot override it" in refusal
     assert _toasts(page, "error") == [f"{FAILED_PREFIX[entry_name]}{refusal}"]
     assert _toasts(page, "success") == []
-    _expect_final_trace(page, harness, [FIRST_BODY, CONFIRMED_BODY])
-    assert _modal_opens(page) == 1
     if entry_name == "detail":
         assert _history(page) is None
+    assert _modal_opens(page) == 1
+
+    # Save must work again, not only look enabled: a card handler that dropped
+    # its base, or a detail handler that kept its in-flight guard, would send
+    # nothing here.
+    entry.editor.fill(DRAFT_AGAIN)
+    entry.click_save()
+    expect(page.locator("#confirm-modal")).to_be_visible()
+    _dialog_button(page, "Cancel").click()
+    expect(page.locator("#confirm-modal")).to_be_hidden()
+    again = {"new_content": DRAFT_AGAIN, "base_hash": BASE_HASH}
+    _expect_final_trace(page, harness, [FIRST_BODY, CONFIRMED_BODY, again])
+    assert _modal_opens(page) == 2
