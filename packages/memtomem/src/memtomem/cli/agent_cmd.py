@@ -566,8 +566,9 @@ async def _run_share(chunk_id: str, target: str, force_unsafe: bool = False) -> 
                     )
                     raise click.ClickException(refusal.removeprefix("Error: ")) from exc
                 except AppendRefusedError as exc:
-                    # Nothing was written (#3916, #3985). A size refusal comes before the
-                    # create; a hard-link refusal after it leaves the copy empty.
+                    # None of this append was written (#3916, #3985). A refusal after the
+                    # create (size or hard link, on its descriptor) leaves the new file
+                    # without this append's bytes.
                     raise click.ClickException(str(exc)) from exc
                 try:
                     stats = await comp.index_engine.index_file(

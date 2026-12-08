@@ -441,8 +441,8 @@ def append_blocks(file_path: Path, blocks: Sequence[str], *, judged: JudgedSourc
     appeared refuses, so while the names stay put no two of them write. A name
     linked and the old one removed between another writer's ``fstat`` and its
     write is not seen. This includes a file this call created, which another
-    process can link before the ``fstat``; it is left empty, as a size refusal
-    there leaves it.
+    process can link before the ``fstat``; it stays, holding none of this
+    append's bytes, as it does after a size refusal on that descriptor.
     """
     if not blocks:
         return Appended("", WrittenSource(judged.source_path, judged.identity))
