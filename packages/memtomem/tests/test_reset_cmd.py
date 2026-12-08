@@ -1410,3 +1410,49 @@ def _child_reset_parked_inside(home_str: str, rt_str: str, method: str, q, relea
     setattr(SqliteBackend, method, parked)
     result = CliRunner().invoke(_cli, ["reset", "-y"])
     q.put(("done", result.exit_code))
+
+
+class TestFileUriStore:
+    """A ``file:`` sqlite_path is refused before any probe opens it (#3977)."""
+
+    @staticmethod
+    def _configure(home: Path, monkeypatch) -> None:
+        config = home / ".memtomem" / "config.json"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text(
+            json.dumps({"storage": {"sqlite_path": "file:literal.db"}}), encoding="utf-8"
+        )
+
+        def _never(*_args, **_kwargs):
+            raise AssertionError("a probe ran before the file: refusal")
+
+        for probe in (
+            "check_server_liveness",
+            "check_web_liveness",
+            "check_db_lock",
+            "_probe_registry_liveness",
+            "_acquire_barrier_or_refuse",
+        ):
+            monkeypatch.setattr(reset_cmd, probe, _never)
+
+    def test_json_refusal_is_the_ok_false_envelope(self, home, monkeypatch):
+        self._configure(home, monkeypatch)
+        result = CliRunner().invoke(cli, ["reset", "-y", "--json"])
+
+        assert result.exit_code == 1, result.output
+        data = json.loads(result.output)
+        assert data["ok"] is False
+        from memtomem.storage.sqlite_backend import FILE_URI_STORE_REFUSAL
+
+        assert FILE_URI_STORE_REFUSAL in data["reason"]
+        assert not (home / "file:literal.db").exists()
+
+    def test_text_refusal_exits_two(self, home, monkeypatch):
+        self._configure(home, monkeypatch)
+        result = CliRunner().invoke(cli, ["reset", "-y"])
+
+        assert result.exit_code == 2, result.output
+        from memtomem.storage.sqlite_backend import FILE_URI_STORE_REFUSAL
+
+        assert FILE_URI_STORE_REFUSAL in result.output
+        assert not (home / "file:literal.db").exists()

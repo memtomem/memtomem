@@ -57,7 +57,16 @@ def embedding_reset(mode: str, assume_yes: bool) -> None:
     # remove.
     if assume_yes and mode != "apply-current":
         raise click.UsageError("--yes requires --mode apply-current.")
-    asyncio.run(_run(mode, assume_yes=assume_yes))
+    from memtomem.errors import ConfigError
+
+    try:
+        asyncio.run(_run(mode, assume_yes=assume_yes))
+    except ConfigError as exc:
+        # A configuration the storage layer refuses at open, such as a ``file:``
+        # sqlite_path (#3977): the message and its remedy, not a traceback.
+        from memtomem.cli._errors import raise_cli_error
+
+        raise_cli_error(exc)
 
 
 async def _run(mode: str, *, assume_yes: bool = False) -> None:
