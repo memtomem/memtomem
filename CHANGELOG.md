@@ -47,6 +47,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   now open the file their own storage opened at startup. That is the running server's file
   for the MCP tools and the Web UI; `mm config set search.tokenizer` opens its own storage, so
   a relative path still resolves against the directory that command runs in.
+- **`mm init` refuses a `file:` SQLite DB path instead of saving one storage then refuses
+  (#4012).** `--db-path file:…` exits 2 with the storage refusal's text before any step
+  runs or anything is written, and the Advanced wizard's `SQLite DB path` prompt asks
+  again. Previously a preset-based setup saved such a flag value, and the Advanced wizard
+  (which does not use the flag) saved such a prompt answer; init reported success, and
+  the first command that opened storage failed.
 
 ## [0.7.17] — 2026-12-07
 
