@@ -337,8 +337,8 @@ class FileWatcher:
             config.watcher_debounce_ms if debounce_ms is None else debounce_ms
         ) / 1000.0
         self._max_wait_s = config.watcher_max_wait_ms / 1000.0
-        self._retry_attempts: dict[Path, int] = {}
-        self._retry_after: dict[Path, float] = {}
+        self._retry_attempts: dict[str, int] = {}
+        self._retry_after: dict[str, float] = {}
         self._observer: BaseObserver | None = None
         # Track what the live observer actually is instead of deriving it from
         # ``_config``: callers may replace or mutate the config before asking
@@ -399,10 +399,12 @@ class FileWatcher:
         # ``_rescan_attempts`` counts retryable failures per root, not drops.
         # ``_dropped_paths`` holds the dropped paths themselves per root, taken
         # together with ``_rescan_due`` and replayed as events (#2532).
-        self._rescan_due: dict[Path, int] = {}
-        self._dropped_paths: dict[Path, set[Path]] = {}
-        self._rescanning: Path | None = None
-        self._rescan_attempts: dict[Path, int] = {}
+        # WindowsPath folds names even on case-sensitive directories. Use
+        # the event spelling through rescan, replay and retry bookkeeping.
+        self._rescan_due: dict[str, int] = {}
+        self._dropped_paths: dict[str, set[str]] = {}
+        self._rescanning: str | None = None
+        self._rescan_attempts: dict[str, int] = {}
         # Serializes every change to the observer/handler/task triple:
         # ``start``, ``stop`` and ``reconfigure``. It used to guard only
         # ``reconfigure``, which was enough while the only start and stop
@@ -589,10 +591,10 @@ class FileWatcher:
                 path,
             )
             return
-        root = max(roots, key=lambda r: len(r.parts))
+        root = str(max(roots, key=lambda r: len(r.parts)))
         drops = self._rescan_due.get(root, 0)
         self._rescan_due[root] = drops + 1
-        self._dropped_paths.setdefault(root, set()).add(path)
+        self._dropped_paths.setdefault(root, set()).add(str(path))
         if drops == 0:
             logger.warning(
                 "File watcher queue full, dropping event for %s; will rescan %s "
@@ -782,7 +784,7 @@ class FileWatcher:
                         logger.debug("Could not restore file watch for %s", path, exc_info=True)
                         continue
                     root_ids[path] = identity
-                    self._rescan_due.setdefault(path, 0)
+                    self._rescan_due.setdefault(str(path), 0)
                     logger.info("Restored file watching for %s; queued a catch-up scan", path)
 
     async def _replay_pending_checks(self) -> None:
@@ -1181,7 +1183,7 @@ class FileWatcher:
                 self._watches = replacement_watches
                 self._watch_root_ids = root_ids
                 for path in recovered:
-                    self._rescan_due.setdefault(path, 0)
+                    self._rescan_due.setdefault(str(path), 0)
                 handler._supported = config.supported_extensions
                 self._config = config
                 self._recheck_wakeup.set()
@@ -1220,7 +1222,7 @@ class FileWatcher:
                 root_ids[path] = self._watch_root_ids.get(path, root_ids[path])
             for path in added:
                 if path in self._watch_root_ids:
-                    self._rescan_due.setdefault(path, 0)
+                    self._rescan_due.setdefault(str(path), 0)
             self._watch_root_ids = root_ids
             handler._supported = config.supported_extensions
             self._config = config
@@ -1297,7 +1299,7 @@ class FileWatcher:
                     "A file deleted meanwhile is not purged while its path stays missing: "
                     "review such files with `mm gc orphan-sources`, and add `--apply` only "
                     "once the deletions are confirmed",
-                    ", ".join(str(r) for r in unfinished),
+                    ", ".join(unfinished),
                 )
             if self._observer:
                 self._observer.stop()
@@ -1508,7 +1510,7 @@ class FileWatcher:
         overflow is rescanned at the same point, after the batch (#2530), and
         its dropped paths join ``pending`` for the next window (#2532).
         """
-        pending: set[Path] = set()
+        pending: set[str] = set()
         loop = asyncio.get_running_loop()
         first: float | None = None
         last = loop.time()
@@ -1552,10 +1554,11 @@ class FileWatcher:
                 if first is None:
                     first = loop.time()
                 last = loop.time()
-                pending.add(file_path)
+                key = str(file_path)
+                pending.add(key)
                 # A new edit must not inherit an old generation's backoff.
-                self._retry_after.pop(file_path, None)
-                self._retry_attempts.pop(file_path, None)
+                self._retry_after.pop(key, None)
+                self._retry_attempts.pop(key, None)
             except TimeoutError:
                 now = loop.time()
                 ready = {p for p in pending if self._retry_after.get(p, 0) <= now}
@@ -1586,7 +1589,7 @@ class FileWatcher:
                 first = loop.time() if pending else None
                 last = loop.time()
 
-    async def _rescan_overflowed_roots(self, pending: set[Path]) -> None:
+    async def _rescan_overflowed_roots(self, pending: set[str]) -> None:
         """Walk roots after a queue overflow (#2530) or a restored watch (#2857).
 
         Each root is taken off ``_rescan_due`` as its walk starts, so drops
@@ -1609,7 +1612,7 @@ class FileWatcher:
             dropped = self._dropped_paths.pop(root, set())
             # Per root, not once per pass: a reconfigure can remove a root
             # while an earlier root's walk is awaited.
-            if root not in self._configured_roots():
+            if not any(root_relative_path(root, str(r)) == "" for r in self._configured_roots()):
                 self._rescan_attempts.pop(root, None)
                 logger.info("Skipped rescan of %s: no longer a configured root", root)
                 continue
@@ -1621,7 +1624,7 @@ class FileWatcher:
             attempt = self._rescan_attempts.get(root, 0) + 1
             self._rescanning = root
             # Left set if this is cancelled, so ``stop`` can name the root.
-            failure = await self._rescan_root(root, drops, len(dropped))
+            failure = await self._rescan_root(Path(root), drops, len(dropped))
             self._rescanning = None
             if failure is None:
                 self._rescan_attempts.pop(root, None)
@@ -1680,7 +1683,7 @@ class FileWatcher:
             return "; ".join(stats.retryable_errors)
         return None
 
-    async def _flush_batch(self, pending: set[Path]) -> set[Path]:
+    async def _flush_batch(self, pending: set[str]) -> set[str]:
         """Reindex every file in *pending*; return the set to retry next window.
 
         ``_reindex`` returns a path when its sidecar acquire timed out (a CRUD
@@ -1691,15 +1694,14 @@ class FileWatcher:
         event (#1587). The next ``_debounce_s`` timeout is the natural retry
         backoff.
         """
-        batch = list(pending)
         results = await asyncio.gather(
-            *(self._reindex(p) for p in batch),
+            *(self._reindex(Path(p)) for p in pending),
             return_exceptions=True,
         )
-        retry: set[Path] = set()
-        for path, result in zip(batch, results):
+        retry: set[str] = set()
+        for result in results:
             if isinstance(result, Path):
-                retry.add(result)
+                retry.add(str(result))
             elif isinstance(result, BaseException) and not isinstance(result, Exception):
                 # Re-raise CancelledError / KeyboardInterrupt / SystemExit —
                 # ``return_exceptions=True`` captured them but they must not be

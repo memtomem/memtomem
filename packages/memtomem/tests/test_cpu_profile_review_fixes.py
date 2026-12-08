@@ -871,11 +871,11 @@ async def test_fully_backed_off_window_does_not_call_flush_at_all():
     """
     watcher = FileWatcher(Mock(), IndexingConfig(), debounce_ms=20)
     blocked = Path("/blocked.md")
-    flushed: list[set[Path]] = []
+    flushed: list[set[str]] = []
 
     async def _flush(pending):
         flushed.append(set(pending))
-        return {blocked} & set(pending)  # blocked always needs a retry
+        return {str(blocked)} & set(pending)  # blocked always needs a retry
 
     watcher._flush_batch = _flush  # type: ignore[method-assign]
     task = asyncio.create_task(watcher._process_events())
@@ -883,11 +883,11 @@ async def test_fully_backed_off_window_does_not_call_flush_at_all():
         await watcher._queue.put(blocked)
         # One real flush, then ~1.6-2.4s of backoff at attempt 1.
         await asyncio.wait_for(_until(lambda: len(flushed) >= 1), 2)
-        assert watcher._retry_after.get(blocked, 0) > 0
+        assert watcher._retry_after.get(str(blocked), 0) > 0
 
         # Several debounce intervals of backoff must add no further calls.
         await asyncio.sleep(0.2)
-        assert flushed == [{blocked}], f"woke up to flush nothing: {flushed}"
+        assert flushed == [{str(blocked)}], f"woke up to flush nothing: {flushed}"
     finally:
         watcher._retry_after.clear()
         watcher._retry_attempts.clear()
@@ -900,11 +900,11 @@ async def test_a_ready_path_is_flushed_while_another_is_backed_off():
     """The backoff is per path, so it must not gate an unrelated edit."""
     watcher = FileWatcher(Mock(), IndexingConfig(), debounce_ms=20)
     blocked, fresh = Path("/blocked.md"), Path("/fresh.md")
-    flushed: list[set[Path]] = []
+    flushed: list[set[str]] = []
 
     async def _flush(pending):
         flushed.append(set(pending))
-        return {blocked} & set(pending)
+        return {str(blocked)} & set(pending)
 
     watcher._flush_batch = _flush  # type: ignore[method-assign]
     task = asyncio.create_task(watcher._process_events())
@@ -912,9 +912,9 @@ async def test_a_ready_path_is_flushed_while_another_is_backed_off():
         await watcher._queue.put(blocked)
         await asyncio.wait_for(_until(lambda: len(flushed) >= 1), 2)
         await watcher._queue.put(fresh)
-        await asyncio.wait_for(_until(lambda: any(fresh in batch for batch in flushed)), 1)
+        await asyncio.wait_for(_until(lambda: any(str(fresh) in batch for batch in flushed)), 1)
         # ``blocked`` is still backed off, so it must not ride along.
-        assert not any(blocked in batch for batch in flushed[1:])
+        assert not any(str(blocked) in batch for batch in flushed[1:])
     finally:
         watcher._retry_after.clear()
         watcher._retry_attempts.clear()
@@ -927,8 +927,8 @@ async def test_retry_deadlines_do_not_survive_a_restart():
     """Backoff is per-run scheduling state, not a durable fact."""
     watcher = FileWatcher(Mock(), IndexingConfig(), debounce_ms=20)
     stale = Path("/stale.md")
-    watcher._retry_after[stale] = 1e12
-    watcher._retry_attempts[stale] = 5
+    watcher._retry_after[str(stale)] = 1e12
+    watcher._retry_attempts[str(stale)] = 5
 
     task = asyncio.create_task(watcher._process_events())
     try:

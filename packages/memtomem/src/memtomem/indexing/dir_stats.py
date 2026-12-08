@@ -16,7 +16,12 @@ from memtomem.config import (
     provider_for_category,
 )
 from memtomem.storage.sqlite_helpers import norm_dir_prefix as _norm_dir_prefix
-from memtomem.storage.sqlite_helpers import fold_path_form, resolve_path, root_relative_path
+from memtomem.storage.sqlite_helpers import (
+    RootMatchCache,
+    fold_path_form,
+    resolve_path,
+    root_relative_path,
+)
 
 if TYPE_CHECKING:
     from memtomem.storage.base import StorageBackend
@@ -311,6 +316,7 @@ def resolve_owning_memory_dir(
     configured_dirs: Iterable[str | Path] | IndexRoots,
     *,
     root_prefixes: Sequence[str] | None = None,
+    memo: RootMatchCache | None = None,
 ) -> Path | None:
     """Return the configured ``memory_dir`` that contains ``source_path``.
 
@@ -342,7 +348,7 @@ def resolve_owning_memory_dir(
     by_prefix: dict[str, str | Path] = {}
     for d, prefix in zip(dirs, prefixes, strict=True):
         by_prefix.setdefault(prefix, d)
-    owner = _longest_owning_prefix(target, by_prefix)
+    owner = _longest_owning_prefix(target, by_prefix, memo=memo)
     return Path(by_prefix[owner]).expanduser() if owner is not None else None
 
 
@@ -354,6 +360,7 @@ def _under_nested_worktree(
     walk_root: Path | None = None,
     root_prefixes: Sequence[str] | None = None,
     owning: Path | None = _OWNER_NOT_COMPUTED,
+    memo: RootMatchCache | None = None,
 ) -> bool:
     """True when a git worktree sits between ``file_path`` and its bound.
 
@@ -397,7 +404,9 @@ def _under_nested_worktree(
     walk's memo; a failure is still caught here like any other.
     """
     if owning is _OWNER_NOT_COMPUTED:
-        owning = resolve_owning_memory_dir(file_path, memory_dirs, root_prefixes=root_prefixes)
+        owning = resolve_owning_memory_dir(
+            file_path, memory_dirs, root_prefixes=root_prefixes, memo=memo
+        )
     roots = memory_dirs if isinstance(memory_dirs, IndexRoots) else None
     try:
         target = Path(file_path).expanduser().resolve()
@@ -412,7 +421,7 @@ def _under_nested_worktree(
         else:
             bound = None
         if bound is not None:
-            suffix = root_relative_path(str(target), str(bound))
+            suffix = root_relative_path(str(target), str(bound), memo=memo)
             if suffix is None:
                 if owning is not None:
                     return False
@@ -455,7 +464,9 @@ def _dir_creation_time_iso(p: Path) -> str | None:
     return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
 
 
-def _longest_owning_prefix(target: str, prefixes: Iterable[str]) -> str | None:
+def _longest_owning_prefix(
+    target: str, prefixes: Iterable[str], *, memo: RootMatchCache | None = None
+) -> str | None:
     """Return the deepest directory containing ``target``, keeping the first spelling on ties.
 
     ``target`` is a :func:`norm_path` string, or a stored key in its
@@ -470,31 +481,44 @@ def _longest_owning_prefix(target: str, prefixes: Iterable[str]) -> str | None:
     best_depth = -1
     for prefix in prefixes:
         depth = prefix.count(os.sep)
-        if depth > best_depth and root_relative_path(target, prefix):
+        if depth > best_depth and root_relative_path(target, prefix, memo=memo):
             best, best_depth = prefix, depth
     return best
 
 
-def _bucket_prefix(prefix: str, prefixes: Iterable[str]) -> str:
+def _bucket_prefix(prefix: str, prefixes: Iterable[str], memo: RootMatchCache) -> str:
     """Use the first configured spelling when a directory is listed more than once."""
-    return next((p for p in prefixes if root_relative_path(prefix, p) == ""), prefix)
+    return next((p for p in prefixes if root_relative_path(prefix, p, memo=memo) == ""), prefix)
 
 
-def swept_on_remove(target: str, removed_prefix: str, surviving_prefixes: Iterable[str]) -> bool:
+def swept_on_remove(
+    target: str,
+    removed_prefix: str,
+    surviving_prefixes: Iterable[str],
+    *,
+    memo: RootMatchCache | None = None,
+) -> bool:
     """True when removing the root at ``removed_prefix`` should delete ``target``.
 
     A source is swept when it lies under the removed root and no index root
     that survives the removal still contains it. A surviving root that
     contains the source (a nested root, an ancestor, or the same path listed
     in another tier) would index it again on its next walk or watcher event,
-    so deleting it would only make it disappear for a while (#2534). ``target``
-    is a stored key in its :func:`fold_path_form`, which the sweep deletes as
-    stored (#2878); the prefixes are :func:`norm_dir_prefix` forms, as in
-    :func:`_longest_owning_prefix`.
+    so deleting it would only make it disappear for a while (#2534). Pass the
+    stored key and the resolved roots in their original spellings. Legacy keys
+    still match a literal Unicode-form-folded prefix (#2878), but filesystem
+    identity must be checked at the original addresses.
     """
-    return (
-        bool(root_relative_path(target, removed_prefix))
-        and _longest_owning_prefix(target, surviving_prefixes) is None
+    folded = fold_path_form(target)
+
+    def under(root: str, *, allow_unknown: bool) -> bool:
+        prefix = os.path.join(fold_path_form(root), "")
+        return folded.startswith(prefix) or bool(
+            root_relative_path(target, root, memo=memo, allow_unknown=allow_unknown)
+        )
+
+    return under(removed_prefix, allow_unknown=False) and not any(
+        under(root, allow_unknown=True) for root in surviving_prefixes
     )
 
 
@@ -570,7 +594,8 @@ def _count_files_on_disk(
         else [norm_dir_prefix(r) for r in roots]
     )
     prefixes = list(roots_prefixes)
-    own_prefix = _bucket_prefix(own_prefix, prefixes)
+    memo = RootMatchCache()
+    own_prefix = _bucket_prefix(own_prefix, prefixes, memo)
     if own_prefix not in prefixes:
         prefixes.append(own_prefix)
     try:
@@ -579,8 +604,10 @@ def _count_files_on_disk(
             for fp in p.rglob("*")
             if fp.is_file()
             and fp.suffix in extensions
-            and _longest_owning_prefix(norm_path(fp), prefixes) == own_prefix
-            and not _under_nested_worktree(fp, roots, worktree_cache, root_prefixes=roots_prefixes)
+            and _longest_owning_prefix(norm_path(fp), prefixes, memo=memo) == own_prefix
+            and not _under_nested_worktree(
+                fp, roots, worktree_cache, root_prefixes=roots_prefixes, memo=memo
+            )
         )
     except OSError:
         return 0
@@ -667,6 +694,7 @@ async def memory_dir_stats(
     rows = await storage.get_source_files_with_counts()
     dir_list = list(memory_dirs)
     prefixes = [norm_dir_prefix(d) for d in dir_list]
+    memo = RootMatchCache()
 
     file_counts: list[int]
     if supported_extensions:
@@ -699,7 +727,7 @@ async def memory_dir_stats(
         source_path, count, last_updated = row[0], row[1], row[2]
         # The stored key, not where it resolves now: the remove sweep deletes
         # by the same key, so the dialog's count matches it (#2878).
-        owner = _longest_owning_prefix(fold_path_form(str(source_path)), prefixes)
+        owner = _longest_owning_prefix(fold_path_form(str(source_path)), prefixes, memo=memo)
         if owner is None:
             continue
         bucket = buckets[owner]
@@ -732,7 +760,7 @@ async def memory_dir_stats(
             held_sources,
             local_chunks,
             local_sources,
-        ) = buckets[_bucket_prefix(prefix, prefixes)]
+        ) = buckets[_bucket_prefix(prefix, prefixes, memo)]
 
         category = categorize_memory_dir(d)
         out.append(

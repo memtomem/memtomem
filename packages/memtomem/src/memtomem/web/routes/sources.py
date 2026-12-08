@@ -12,7 +12,12 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from memtomem.config import MemoryDirKind, TargetScope, memory_dir_kind
 from memtomem.indexing.engine import norm_dir_prefix
 from memtomem.indexing.summarizer import regenerate_for_paths
-from memtomem.storage.sqlite_helpers import fold_path_form, norm_path, root_relative_path
+from memtomem.storage.sqlite_helpers import (
+    RootMatchCache,
+    fold_path_form,
+    norm_path,
+    root_relative_path,
+)
 from memtomem.web.deps import (
     get_config,
     get_search_pipeline,
@@ -142,6 +147,7 @@ async def list_sources(
         key=lambda t: -t[0].count(os.sep),
     )
 
+    memo = RootMatchCache()
     all_sources: list[SourceOut] = []
     for p, cnt, last_indexed_iso, ns_csv, avg_tok, min_tok, max_tok in sorted(rows):
         # Grouped by the stored key, the rule the remove sweep and the status
@@ -151,7 +157,7 @@ async def list_sources(
             (
                 (dir_path, dir_kind)
                 for prefix, dir_path, dir_kind in indexed_dirs
-                if root_relative_path(target, prefix)
+                if root_relative_path(target, prefix, memo=memo)
             ),
             None,
         )
