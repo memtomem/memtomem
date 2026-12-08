@@ -84,6 +84,22 @@ _SURFACE_PUT = "langchain_memtomem_put"
 _SURFACE_REPAIR = "langchain_memtomem_repair"
 
 
+def _root_tier_unknown() -> Exception:
+    """The refusal for a ``root`` that cannot be resolved, naming no path.
+
+    ``TargetTierUnknown`` is what ``resolve_target_scope`` raises for the same
+    condition, but memtomem has it only from 0.7.17 and this package's floor is
+    0.7.9, so the name is looked up here, when refusing; an older core gets the
+    store's own ``ValueError``.
+    """
+    message = "root= could not be resolved, so which memory tier it is in is unknown."
+    try:
+        from memtomem.integrations.langgraph import TargetTierUnknown
+    except ImportError:
+        return ValueError(message)
+    return TargetTierUnknown(message)
+
+
 class StoreIndexError(RuntimeError):
     """The index step of a ``put`` did not take; the record was written."""
 
@@ -236,7 +252,15 @@ class MemtomemPipelineStore(BaseStore):
         # filesystem that folds Unicode forms (macOS) folded to NFC. Hits and
         # the orphan sweep compare paths against this root, so it has to be
         # the same spelling the index stores.
-        self.root = Path(norm_path(Path(root).expanduser()))
+        try:
+            self.root = Path(norm_path(Path(root).expanduser()))
+        except (OSError, RuntimeError, ValueError):
+            raise _root_tier_unknown() from None
+        # ``norm_path`` keeps a path it cannot resolve as typed. A relative one
+        # (under a deleted working directory, say) would name wherever the
+        # process stands when the store opens, so it is refused.
+        if not self.root.is_absolute():
+            raise _root_tier_unknown()
         self.records_dir = self.root / "records"
         self.projections_dir = self.root / "projections"
         self.max_chunks_per_search = max_chunks_per_search

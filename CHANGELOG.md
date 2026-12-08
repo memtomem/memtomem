@@ -47,6 +47,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   now open the file their own storage opened at startup. That is the running server's file
   for the MCP tools and the Web UI; `mm config set search.tokenizer` opens its own storage, so
   a relative path still resolves against the directory that command runs in.
+- **`MemtomemHybridStore(path=)` refuses a path its constructor cannot normalise with
+  `TargetTierUnknown` (#3983).** An unknown `~user` (on POSIX) raised `RuntimeError` from the
+  constructor's own `expanduser().resolve()`, before the tier gate ran. It is now the refusal
+  `resolve_target_scope` and `MemtomemBaseStore(root=)` give since #3268, and its message
+  names no path. Errors the store raises after that step are unchanged.
 - **`mm init` refuses a `file:` SQLite DB path instead of saving one storage then refuses
   (#4012).** `--db-path file:…` exits 2 with the storage refusal's text before any step
   runs or anything is written, and the Advanced wizard's `SQLite DB path` prompt asks
