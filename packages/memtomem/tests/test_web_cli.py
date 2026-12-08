@@ -454,7 +454,7 @@ def test_web_background_spawns_internal_foreground_child(
         return FakeChild()
 
     monkeypatch.setattr(web_cmd.subprocess, "Popen", fake_popen)
-    monkeypatch.setattr(web_cmd, "_wait_for_readiness", lambda *args, **kwargs: True)
+    monkeypatch.setattr(web_cmd, "_wait_for_readiness", lambda *args, **kwargs: ("ready", None))
 
     runner = CliRunner()
     with patch("memtomem.cli.web._missing_web_deps", return_value=None):
@@ -1128,7 +1128,7 @@ def test_failed_background_start_keeps_a_live_holders_files(
             return 1
 
     monkeypatch.setattr(web_cmd.subprocess, "Popen", lambda argv, **kwargs: FakeChild())
-    monkeypatch.setattr(web_cmd, "_wait_for_readiness", lambda *args, **kwargs: False)
+    monkeypatch.setattr(web_cmd, "_wait_for_readiness", lambda *args, **kwargs: ("exited", 1))
     try:
         with patch("memtomem.cli.web._missing_web_deps", return_value=None):
             result = CliRunner().invoke(
@@ -1156,14 +1156,14 @@ def test_failed_background_start_removes_an_unheld_pid_file(
             return 1
 
     monkeypatch.setattr(web_cmd.subprocess, "Popen", lambda argv, **kwargs: FakeChild())
-    monkeypatch.setattr(web_cmd, "_wait_for_readiness", lambda *args, **kwargs: False)
+    monkeypatch.setattr(web_cmd, "_wait_for_readiness", lambda *args, **kwargs: ("exited", 1))
     with patch("memtomem.cli.web._missing_web_deps", return_value=None):
         result = CliRunner().invoke(
             web, ["-b", "--port", "18080", "--log-file", str(tmp_path / "web.log")]
         )
 
     assert result.exit_code == 1, result.output
-    assert "did not start" in result.output
+    assert "exited during startup (exit code 1)" in result.output
     assert "left in place" not in result.output
     assert not pid_file.exists()
     assert info_file.exists()
@@ -1279,3 +1279,190 @@ def test_stale_unlink_failure_escapes_control_characters(
     assert result.exit_code == 1, result.output
     assert "\x1b" not in result.output and "\x07" not in result.output
     assert "\\x1b" in result.output
+
+
+# ── #4013: a ConfigError at lifespan startup, and an early-exiting child ──
+
+_CONFIG_HINT = "check the active configuration with `mm config show`"
+
+
+def _run_foreground_with_startup_error(error: object) -> object:
+    """Run foreground ``mm web`` whose lifespan failed and kept ``error``."""
+    app = MagicMock()
+    app.state.startup_config_error = error
+    with contextlib.ExitStack() as stack:
+        for p in _patch_web_stack(_make_server_mock(started=False)):
+            stack.enter_context(p)
+        stack.enter_context(patch("memtomem.web.app.create_app", return_value=app))
+        return CliRunner().invoke(web, ["--host", "127.0.0.1", "--port", "9999"])
+
+
+def test_foreground_renders_a_startup_config_errors_public_message() -> None:
+    from memtomem.errors import ConfigError
+
+    exc = ConfigError("diagnostic text /home/alice/x", public_message="public text")
+    result = _run_foreground_with_startup_error(exc)
+
+    assert result.exit_code == 1
+    error_line = result.output[result.output.index("Error: ") :]
+    assert error_line.startswith("Error: public text\n")
+    assert _CONFIG_HINT in error_line
+    assert "diagnostic text" not in result.output
+    assert "failed during startup" not in result.output
+
+
+def test_foreground_escapes_an_unvetted_startup_config_error() -> None:
+    from memtomem.errors import ConfigError
+
+    exc = ConfigError("Invalid config section [indexing] in /cfg/\x07x.json: bad")
+    result = _run_foreground_with_startup_error(exc)
+
+    assert result.exit_code == 1
+    # A BEL, not an ANSI sequence: Click strips CSI from non-terminal output,
+    # which would hide a missing escape.
+    assert "\x07" not in result.output
+    assert "Invalid config section [indexing] in /cfg/" in result.output
+    assert _CONFIG_HINT in result.output
+
+
+def test_foreground_keeps_the_generic_line_without_a_config_error() -> None:
+    result = _run_foreground_with_startup_error(None)
+
+    assert result.exit_code == 1
+    assert "Web UI failed during startup. See the startup log above." in result.output
+
+
+class _ScriptedChild:
+    pid = 4242
+
+    def __init__(self, codes: list[int | None]) -> None:
+        self._codes = codes
+
+    def poll(self) -> int | None:
+        return self._codes.pop(0) if len(self._codes) > 1 else self._codes[0]
+
+
+@pytest.mark.parametrize("code", [0, 1])
+def test_wait_reports_a_child_that_exits_before_readiness(
+    monkeypatch: pytest.MonkeyPatch, code: int
+) -> None:
+    monkeypatch.setattr(web_cmd, "_readiness_ok", lambda *args: False)
+    monkeypatch.setattr(web_cmd.time, "sleep", lambda _s: None)
+    child = _ScriptedChild([None, code])
+
+    result = web_cmd._wait_for_readiness("127.0.0.1", 1, timeout=30, child=child)  # type: ignore[arg-type]
+
+    assert result == ("exited", code)
+
+
+def test_wait_reports_ready(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(web_cmd, "_readiness_ok", lambda *args: True)
+    child = _ScriptedChild([None])
+
+    result = web_cmd._wait_for_readiness("127.0.0.1", 1, timeout=30, child=child)  # type: ignore[arg-type]
+
+    assert result == ("ready", None)
+
+
+def test_wait_reports_a_timeout_when_no_exit_was_observed_in_time() -> None:
+    """The child's exit is only visible after the deadline, so this is a timeout."""
+    child = _ScriptedChild([1])
+
+    result = web_cmd._wait_for_readiness("127.0.0.1", 1, timeout=0, child=child)  # type: ignore[arg-type]
+
+    assert result == ("timeout", None)
+
+
+def _background_start(monkeypatch, tmp_path, *, waited, poll_code):
+    class FakeChild:
+        pid = 13579
+
+        def poll(self) -> int | None:
+            return poll_code
+
+        def terminate(self) -> None:
+            pass
+
+        def wait(self, timeout=None) -> int:
+            return 0
+
+    monkeypatch.setattr(web_cmd.subprocess, "Popen", lambda argv, **kwargs: FakeChild())
+    monkeypatch.setattr(web_cmd, "_wait_for_readiness", lambda *args, **kwargs: waited)
+    monkeypatch.setattr(web_cmd, "_cleanup_after_failed_start", lambda: None)
+    with patch("memtomem.cli.web._missing_web_deps", return_value=None):
+        return CliRunner().invoke(
+            web, ["-b", "--port", "18080", "--log-file", str(tmp_path / "web.log")]
+        )
+
+
+def test_background_reports_a_child_that_exited_during_startup(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    result = _background_start(monkeypatch, tmp_path, waited=("exited", 1), poll_code=1)
+
+    assert result.exit_code == 1, result.output
+    assert "Web UI exited during startup (exit code 1). See log:" in result.output
+    assert "did not start within" not in result.output
+
+
+def test_background_timeout_is_not_reclassified_by_a_later_exit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The wait saw no exit before its deadline; a child that exits afterwards
+    (here: ``poll()`` already answers 1) is still reported as a timeout."""
+    result = _background_start(monkeypatch, tmp_path, waited=("timeout", None), poll_code=1)
+
+    assert result.exit_code == 1, result.output
+    assert "Web UI did not start within 30s. See log:" in result.output
+    assert "exited during startup" not in result.output
+
+
+def test_background_times_out_a_live_child_and_cleans_up(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A child that stays alive and never answers readiness is a timeout: it is
+    terminated and reaped, and the stale pid file is removed."""
+    pid_file, _info_file = _stale_web_files(monkeypatch, tmp_path)
+    events: list[str] = []
+
+    class FakeClock:
+        now = 1000.0
+
+        def monotonic(self) -> float:
+            return self.now
+
+        def sleep(self, seconds: float) -> None:
+            self.now += seconds
+
+    class LiveChild:
+        pid = 13579
+        terminated = False
+
+        def poll(self) -> int | None:
+            return -15 if self.terminated else None
+
+        def terminate(self) -> None:
+            self.terminated = True
+            events.append("terminate")
+
+        def wait(self, timeout=None) -> int:
+            events.append("wait")
+            return -15
+
+    child = LiveChild()
+    probes: list[int] = []
+    monkeypatch.setattr(web_cmd, "time", FakeClock())
+    monkeypatch.setattr(web_cmd.subprocess, "Popen", lambda argv, **kwargs: child)
+    monkeypatch.setattr(web_cmd, "_readiness_ok", lambda *args: probes.append(1) or False)
+    with patch("memtomem.cli.web._missing_web_deps", return_value=None):
+        result = CliRunner().invoke(
+            web,
+            ["-b", "--port", "18080", "--timeout", "5", "--log-file", str(tmp_path / "web.log")],
+        )
+
+    assert result.exit_code == 1, result.output
+    assert "Web UI did not start within 5s. See log:" in result.output
+    assert "exited during startup" not in result.output
+    assert probes, "the readiness loop never ran"
+    assert events == ["terminate", "wait"]
+    assert not pid_file.exists()
