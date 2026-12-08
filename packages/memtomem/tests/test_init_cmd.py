@@ -3612,7 +3612,12 @@ class TestProjectInstallE2E:
 
         from memtomem.cli import init_cmd
 
+        def no_probe(*args: object) -> object:
+            raise AssertionError("an environment was probed for a summary that syncs first")
+
         monkeypatch.setattr(init_cmd.sys, "executable", "/usr/local/bin/python")
+        monkeypatch.setattr(init_cmd, "_probe_workspace_extras", no_probe)
+        monkeypatch.setattr(init_cmd, "_inproc_have_extras", no_probe)
         set_home(monkeypatch, tmp_path)
 
         state = self._project_state(tmp_path, with_venv=False)
@@ -3787,6 +3792,279 @@ class TestProjectInstallE2E:
         lines = unstyle(capsys.readouterr().out).splitlines()
         sync = lines.index(self._sync_line(tmp_path))
         assert lines[sync - 1] == self._extras_line(tmp_path, '"onnx", "web"')
+
+    _KEPT_RERANK = {
+        "enabled": True,
+        "provider": "fastembed",
+        "model": "Xenova/ms-marco-MiniLM-L-6-v2",
+    }
+
+    @staticmethod
+    def _present_env_state(
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        install: str,
+        *,
+        have_web: bool = True,
+        stub_install: bool = True,
+    ) -> dict:
+        """Minimal-preset wizard state for an environment that exists and has no
+        fastembed: a project with a ``.venv``, or a ``uv tool`` install."""
+        from memtomem.cli import init_cmd
+
+        monkeypatch.setattr(init_cmd.sys, "executable", "/usr/local/bin/python")
+        if stub_install:
+            monkeypatch.setattr(init_cmd, "_install_extras", lambda *a, **kw: False)
+        if install == "project":
+            web = {"fastapi", "uvicorn"} if have_web else set()
+            monkeypatch.setattr(init_cmd, "_probe_workspace_extras", lambda py: set(web))
+            state = TestProjectInstallE2E._project_state(tmp_path, with_venv=True)
+        else:
+            monkeypatch.setattr(init_cmd, "_inproc_have_extras", lambda: (False, have_web))
+            state = _make_init_state(tmp_path)
+            state["_profile"] = _make_test_profile(kind="pypi", mm_binary_origin="uv-tool")
+        init_cmd._apply_preset(state, "minimal")
+        assert state["provider"] != "onnx" and not state["rerank_enabled"]
+        return state
+
+    @staticmethod
+    def _write_prior_config(base: Path, data: dict) -> Path:
+        config_path = base / ".memtomem" / "config.json"
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        config_path.write_text(json.dumps(data), encoding="utf-8")
+        return config_path
+
+    @pytest.mark.parametrize("install", ["project", "tool"])
+    @pytest.mark.parametrize(
+        ("prior_enabled", "expected"),
+        [
+            pytest.param(
+                True,
+                [
+                    "  [!] Missing extras: onnx",
+                    "      Reranking keeps the original order while it is missing.",
+                ],
+                id="enabled",
+            ),
+            pytest.param(False, [], id="disabled"),
+        ],
+    )
+    def test_present_env_missing_extras_include_a_kept_reranker(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        install: str,
+        prior_enabled: bool,
+        expected: list[str],
+    ) -> None:
+        """With an environment present, the missing-extras check reads the extras
+        from the config as written, as the no-``.venv`` line does: a rerun's merge
+        keeps a reranker the wizard did not set (#3776)."""
+        from click import unstyle
+
+        from memtomem.cli import init_cmd
+
+        set_home(monkeypatch, tmp_path)
+        rerank = {**self._KEPT_RERANK, "enabled": prior_enabled}
+        config_path = self._write_prior_config(tmp_path, {"rerank": rerank})
+        state = self._present_env_state(tmp_path, monkeypatch, install)
+        assert init_cmd._workspace_needs_sync(state) is False
+
+        init_cmd._write_config_and_summary(state, tmp_path)
+
+        assert json.loads(config_path.read_text(encoding="utf-8"))["rerank"] == rerank
+        lines = unstyle(capsys.readouterr().out).splitlines()
+        warned = [i for i, ln in enumerate(lines) if "Missing extras:" in ln]
+        if not expected:
+            assert warned == []
+        else:
+            assert len(warned) == 1
+            assert lines[warned[0] : warned[0] + 2] == expected
+
+    def test_present_env_missing_extras_wording_follows_the_loaded_provider(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """An embedder the runtime loads from the environment is described as one,
+        not as a reranker."""
+        from click import unstyle
+
+        from memtomem.cli import init_cmd
+
+        set_home(monkeypatch, tmp_path)
+        monkeypatch.setenv("MEMTOMEM_EMBEDDING__PROVIDER", "ONNX")
+        state = self._present_env_state(tmp_path, monkeypatch, "project")
+
+        init_cmd._write_config_and_summary(state, tmp_path)
+
+        lines = unstyle(capsys.readouterr().out).splitlines()
+        warned = lines.index("  [!] Missing extras: onnx")
+        assert lines[warned + 1] == (
+            "      'mm add', 'mm search' and 'mm index' will fail while it is missing."
+        )
+
+    @pytest.mark.parametrize("refusal", ["config-error", "recursion-error"])
+    def test_present_env_load_failure_keeps_the_extras_check_and_fails_after(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        refusal: str,
+    ) -> None:
+        """A config the loader refuses, whatever it raises, leaves the extras check on
+        the wizard's selections, and the run still fails at the remote-endpoint check
+        after it, as before: a fail-closed protection setting (``ConfigError``) and a
+        fragment nested past the JSON decoder's limit (``RecursionError``)."""
+        from click import unstyle
+
+        from memtomem.cli import init_cmd
+        from memtomem.errors import ConfigError
+
+        set_home(monkeypatch, tmp_path)
+        expected: type[BaseException]
+        if refusal == "config-error":
+            self._write_prior_config(tmp_path, {"indexing": {"read_only_memory_dirs": "/vault"}})
+            expected = ConfigError
+        else:
+            fragments = tmp_path / ".memtomem" / "config.d"
+            fragments.mkdir(parents=True)
+            depth = 100_000
+            (fragments / "deep.json").write_text(
+                '{"a":' * depth + "1" + "}" * depth, encoding="utf-8"
+            )
+            expected = RecursionError
+        state = self._present_env_state(tmp_path, monkeypatch, "tool", have_web=False)
+
+        with pytest.raises(expected):
+            init_cmd._write_config_and_summary(state, tmp_path)
+
+        lines = unstyle(capsys.readouterr().out).splitlines()
+        assert [ln for ln in lines if "Missing extras:" in ln] == ["  [!] Missing extras: web"]
+
+    def test_present_env_missing_extras_outside_the_loaders_file_read_the_wizard(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """A config written where the loader does not read describes nothing the
+        runtime loads: the check runs on the wizard's selections, and nothing loads."""
+        from click import unstyle
+
+        from memtomem import config_signature
+        from memtomem.cli import init_cmd
+
+        home = tmp_path / "home"
+        other = tmp_path / "other"
+        home.mkdir()
+        set_home(monkeypatch, home)
+        self._write_prior_config(other, {"rerank": self._KEPT_RERANK})
+        state = self._present_env_state(tmp_path, monkeypatch, "tool", have_web=False)
+        state["db_path"] = str(other / "memtomem.db")
+        loads: list[object] = []
+        real = config_signature.build_fresh_config
+
+        def counting(**kwargs: object) -> object:
+            loads.append(kwargs)
+            return real(**kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(config_signature, "build_fresh_config", counting)
+
+        init_cmd._write_config_and_summary(state, other)
+
+        assert loads == []
+        lines = unstyle(capsys.readouterr().out).splitlines()
+        assert [ln for ln in lines if "Missing extras:" in ln] == ["  [!] Missing extras: web"]
+        assert not [ln for ln in lines if "Could not check for remote inference" in ln]
+
+    @pytest.mark.parametrize(
+        ("prior", "have_web", "missing"),
+        [
+            pytest.param({"rerank": _KEPT_RERANK}, True, "onnx", id="kept-reranker"),
+            pytest.param({}, False, "web", id="web-only"),
+        ],
+    )
+    def test_present_env_scripted_tty_run_does_not_offer_the_install(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        prior: dict,
+        have_web: bool,
+        missing: str,
+    ) -> None:
+        """A ``--non-interactive`` run whose stdin is a terminal gets the warning, not
+        an install prompt: for an extra a kept reranker needs, and for ``web``."""
+        from click import unstyle
+
+        from memtomem.cli import init_cmd
+
+        set_home(monkeypatch, tmp_path)
+        self._write_prior_config(tmp_path, prior)
+        # The real install helper, which prompts on a terminal.
+        state = self._present_env_state(
+            tmp_path, monkeypatch, "tool", have_web=have_web, stub_install=False
+        )
+        state["non_interactive"] = True
+        monkeypatch.setattr(init_cmd.sys.stdin, "isatty", lambda: True)
+        monkeypatch.setattr(init_cmd, "_maybe_seed_initial_index", lambda paths, state: False)
+
+        def prompted(*args: object, **kwargs: object) -> bool:
+            raise AssertionError("a --non-interactive run prompted to install")
+
+        monkeypatch.setattr(init_cmd, "nav_confirm", prompted)
+
+        init_cmd._write_config_and_summary(state, tmp_path)
+
+        lines = unstyle(capsys.readouterr().out).splitlines()
+        assert [ln for ln in lines if "Missing extras:" in ln] == [
+            f"  [!] Missing extras: {missing}"
+        ]
+
+    def test_scripted_minimal_rerun_names_a_kept_reranker_extra(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The reported rerun end to end: ``mm init --non-interactive --preset minimal``
+        passes the gate, keeps the reranker, and names the extra it needs."""
+        import os
+
+        from click import unstyle
+        from click.testing import CliRunner
+
+        from memtomem.cli import _claude_mcp, init_cmd
+
+        set_home(monkeypatch, tmp_path)
+        for name in list(os.environ):
+            if name.upper().startswith("MEMTOMEM_"):
+                monkeypatch.delenv(name)
+        monkeypatch.setattr(_claude_mcp, "inspect_claude_mcp", lambda: _claude_mcp.Report())
+        monkeypatch.setattr(
+            init_cmd,
+            "_runtime_profile",
+            lambda: _make_test_profile(kind="pypi", mm_binary_origin="uv-tool"),
+        )
+        monkeypatch.setattr(init_cmd, "_inproc_have_extras", lambda: (False, True))
+        config_path = self._write_prior_config(tmp_path, {"rerank": self._KEPT_RERANK})
+
+        result = CliRunner().invoke(
+            init_cmd.init,
+            [
+                "--non-interactive",
+                "--preset",
+                "minimal",
+                "--memory-dir",
+                str(tmp_path / "mem"),
+                "--mcp",
+                "skip",
+            ],
+        )
+
+        assert result.exit_code == 0, result.output
+        assert json.loads(config_path.read_text(encoding="utf-8"))["rerank"] == self._KEPT_RERANK
+        assert "  [!] Missing extras: onnx" in unstyle(result.output).splitlines()
 
     @pytest.mark.parametrize("provider", ["none", "ollama", "openai"])
     def test_project_missing_venv_names_web_for_a_config_with_no_extra(
@@ -9253,6 +9531,11 @@ class TestNonInteractiveExtrasValidation:
         assert (tmp_path / ".memtomem" / "config.json").exists()
         lines = unstyle(result.output).splitlines()
         assert "  [!] Missing extras: web" in lines
+        # A scripted run is not offered an install, but the uvx line still prints.
+        assert (
+            "  (uvx is ephemeral — nothing to install into; re-run with the command below.)"
+            in lines
+        )
         assert [line for line in lines if '--from "memtomem[' in line] == [
             '      → uvx --python 3.12 --from "memtomem[all]" memtomem init '
             "--non-interactive <same options>"

@@ -7,6 +7,17 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **`mm init` names the `onnx` extra that a kept fastembed reranker needs when the environment
+  already exists (#3776).** A rerun without `--fresh` keeps the `rerank` section of the
+  existing `config.json` when the wizard does not set one, as the minimal preset does not. The
+  summary for a project without `.venv` already read the extras from the config as written;
+  the summary for an existing environment (a project or checkout with `.venv`, or a `uv tool`,
+  `uvx` or PyPI install) read them from the wizard's choices and left `onnx` out while
+  fastembed was missing and the reranker still enabled. It now reads them from the written
+  config too, and says whether the embedder or a reranker needs `onnx` by the provider that
+  config loads. A `--non-interactive` run no longer offers to install missing extras when its
+  stdin is a terminal, for `web` as well; it prints the warning. Its pre-write check still
+  refuses only for the required extras (`onnx`, `korean`) that its preset and flags select.
 - **`mem_dedup_remove` relies only on index receipts marked by the version that wrote them
   (#4002).** A receipt filed under another file's key by #3991's race stays in the
   store after an upgrade. Once that file came to hold the same bytes, the removal check
