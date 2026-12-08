@@ -19,6 +19,11 @@ One call, in order:
 4. Render and index the file, still under the locks. A failure here leaves the
    operation committed and the target marked pending; the reply says
    ``rendered: false`` and the next call or ``op="reconcile"`` renders again.
+   An exclusion installed after the check under the lock makes the re-index
+   skip the rewritten file: that is such a failure, and the file's existing
+   search entries are left as they were. While the exclusion stands, a call is
+   refused at step 1; once it clears, a reconcile or the next accepted write
+   retries the render.
 
 A parent directory swapped for a link after the check under the lock is not
 caught, the same as for every other memory writer: the sidecar serializes
@@ -53,6 +58,7 @@ from memtomem.server.tools._provenance import (
 from memtomem.source_provenance import (
     EXCLUDED_TARGET_DETAIL,
     READ_ONLY_TARGET_DETAIL,
+    mirror_render_excluded_detail,
     mirror_render_too_large_detail,
     refuse_replace_target,
 )
@@ -316,8 +322,17 @@ async def _render(
         return failed(exc.mutation_detail(_OP_LABEL, outcome="appended", surface="mcp"))
     except Exception as exc:  # the operation is committed; report, never raise
         return failed(f"{type(exc).__name__}: {getattr(exc, 'public_message', None) or exc}")
+    if stats.excluded_files:
+        # An exclusion installed since ``_destination_refusal`` passed under these locks:
+        # the engine skipped the rewritten file with no error and left its rows (#4018).
+        # They are not purged: the exclusion purge does not check for shared chunks.
+        return failed(mirror_render_excluded_detail(mirror_target))
     if stats.errors or stats.retryable_errors or stats.scope_held:
         return failed("; ".join(stats.errors) or "the file's index update did not complete")
+    if not stats.current_files:
+        # The engine's own answer to "was the file this call wrote indexed" (#3168);
+        # several holds and refusals report no error at all.
+        return failed("the file was written but its index update did not complete")
     try:
         # Indexing can succeed while the file stays held from search: the engine defers a
         # hold release it could not take under contention and reports no error for it.
