@@ -43,8 +43,8 @@ from memtomem.source_provenance import (
     SOURCE_READ_ONLY_DETAIL,
     STALE_SOURCE_PROVENANCE_DETAIL,
     UNMANAGED_SOURCE_DETAIL,
-    AppendTooLargeError,
-    RewriteTooLargeError,
+    AppendRefusedError,
+    RewriteRefusedError,
     StaleSourceProvenanceError,
     UnsupportedSourceError,
     excluded_after_write_notice,
@@ -800,9 +800,9 @@ async def _mutate_file_and_reindex(
                 # No byte was written. In particular, do not reindex here: doing
                 # so could erase the stale row and bless an unrelated replacement.
                 return None, f"Error: {STALE_SOURCE_PROVENANCE_DETAIL}"
-            if isinstance(exc, RewriteTooLargeError) and not mutation_completed:
-                # Refused at the rewrite's own read or before its write (#3843).
-                # Restoring the pre-image would overwrite whatever grew the file.
+            if isinstance(exc, RewriteRefusedError) and not mutation_completed:
+                # Refused at the rewrite's own read or before its write (#3843, #3985).
+                # Restoring the pre-image would overwrite what another writer put there.
                 return None, f"Error: {exc}"
             if isinstance(exc, SourceChangedError) and not mutation_completed:
                 # The write refused before putting a byte on disk (#2367), so there
@@ -1618,7 +1618,7 @@ async def _mem_add_core(
                             await _release_idempotency_claim(app, ledger_tool, idempotency_key)
                         refusal = await _changed_append_refusal(app, target, judged, op="mem_add")
                         return (refusal, None)
-                    except AppendTooLargeError as exc:
+                    except AppendRefusedError as exc:
                         # Nothing was written, and the file is the one judged: no hold.
                         if idempotency_key is not None:
                             await _release_idempotency_claim(app, ledger_tool, idempotency_key)
@@ -2982,7 +2982,7 @@ async def mem_batch_add(
                         return await _changed_append_refusal(
                             app, target, judged, op="mem_batch_add"
                         )
-                    except AppendTooLargeError as exc:
+                    except AppendRefusedError as exc:
                         if idempotency_key is not None:
                             await _release_idempotency_claim(app, "mem_batch_add", idempotency_key)
                         return f"Error: {exc}"
