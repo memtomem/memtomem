@@ -968,6 +968,8 @@ async def test_reader_lease_outlives_a_cancel_of_every_task(storage: SqliteBacke
             other.cancel()
     await asyncio.gather(task, return_exceptions=True)
     assert finished.is_set(), "the reader task ended while its worker was still running"
+    # close() also clears the pool's lease records, which would hide a leaked lease.
+    assert not storage._in_use_readers, "the cancelled reader did not return its pooled connection"
     await storage.close()
     assert not worker_error
 
