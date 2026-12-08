@@ -92,6 +92,28 @@ def mirror_render_too_large_detail(limit: int, mirror_target: str) -> str:
     )
 
 
+def mirror_render_excluded_detail(mirror_target: str) -> str:
+    """The render error for a Hermes mirror file that indexing started skipping (#4018).
+
+    The destination passed its exclusion check under the file's locks; an
+    exclusion installed after that check (a live config change such as
+    ``mem_config``) made the re-index skip the rewritten file. The operation is
+    stored and the file is written, so the text does not say nothing was
+    written. The skipped pass leaves the file's rows as they were, whatever
+    they were. ``mirror_target`` is the validated target name.
+    """
+    return (
+        f"source_excluded: indexing started skipping the {mirror_target} mirror file (an exclude "
+        "pattern, a built-in rule, or a nested git worktree) after its destination was checked, "
+        "so the file was rewritten, the index pass skipped it, and any existing search entries "
+        "for it were left untouched. The mirror's entries are kept and the render stays "
+        "pending. If an exclude pattern or a nested worktree matched, remove the pattern or "
+        "register the worktree as its own memory directory; once the running server applies "
+        "that, a reconcile or the next accepted write retries the render. While a built-in rule "
+        "matches, the rewritten contents stay unindexed."
+    )
+
+
 class UnsupportedSourceError(OSError):
     """A source read refused for what the path holds; the message is the caller-facing detail.
 

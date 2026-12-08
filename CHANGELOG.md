@@ -33,6 +33,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   older indexer replaces marked receipts with unmarked ones, and an older MCP server still
   serves the unguarded removal. Upgrade every process that writes to the store and restart
   older MCP servers.
+- **A Hermes mirror render whose re-index skips the file as excluded is no longer reported as
+  rendered (#4018).** An exclude pattern installed after `mem_hermes_mirror_apply` checked the
+  destination under its locks (for example with `mem_config`) made the re-index skip the
+  rewritten file with no error, and the render answered `rendered: true` and cleared the
+  pending flag while the previous render's search entries stayed. It now answers
+  `rendered: false` with a `source_excluded` error and keeps the target pending; the file's
+  existing search entries are left as they were, not purged. The render also treats any index pass that
+  does not report the file as current as not rendered.
 - **A Hermes mirror render past the 10 MB index limit no longer replaces the file (#3986).**
   `mem_hermes_mirror_apply` caps each entry, not their number, so a target's render could
   pass the largest file the indexer reads. The render replaced the file anyway, the re-index
