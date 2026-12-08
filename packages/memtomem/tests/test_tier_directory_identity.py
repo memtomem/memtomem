@@ -769,6 +769,20 @@ def test_hybridstore_refuses_a_path_in_a_shared_tier_nested_in_a_local_one(tmp_p
     assert not path.exists()
 
 
+@POSIX_ONLY
+def test_hybridstore_refuses_an_unexpandable_path_without_naming_it(monkeypatch):
+    pytest.importorskip("langgraph")
+    from memtomem.integrations.langgraph_hybrid_store import MemtomemHybridStore
+
+    _register_env(monkeypatch)
+
+    with pytest.raises(Exception) as exc_info:
+        MemtomemHybridStore(UNKNOWN_USER_ROOT / "hybrid.db")
+
+    assert _raised(exc_info) == "TargetTierUnknown"
+    assert "no_such_user" not in str(exc_info.value)
+
+
 # ---------------------------------------------------------------------------
 # project_tier_owning: deterministic cases on every platform
 # ---------------------------------------------------------------------------
