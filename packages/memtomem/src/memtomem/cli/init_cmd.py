@@ -2756,8 +2756,9 @@ def _effective_extras_state(state: dict, config_path: Path) -> dict:
     advisory hint, and it runs before the extras check, so a failure here must not
     cost the run that check. The failure is not lost: the summary's own load for
     :func:`_emit_remote_inference_summary`, later and unchanged, is where a config
-    the loader refuses (a fail-closed :class:`~memtomem.errors.ConfigError`, a
-    ``RecursionError`` from a deeply nested fragment) stops ``mm init``."""
+    the loader refuses (a fail-closed :class:`~memtomem.errors.ConfigError`, or the
+    ``RecursionError`` the JSON decoder raises on a deep enough nesting) stops
+    ``mm init``."""
     from memtomem.config import _override_path
     from memtomem.config_signature import build_fresh_config
 

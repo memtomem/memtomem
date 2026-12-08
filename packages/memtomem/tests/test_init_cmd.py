@@ -3916,10 +3916,14 @@ class TestProjectInstallE2E:
     ) -> None:
         """A config the loader refuses, whatever it raises, leaves the extras check on
         the wizard's selections, and the run still fails at the remote-endpoint check
-        after it, as before: a fail-closed protection setting (``ConfigError``) and a
-        fragment nested past the JSON decoder's limit (``RecursionError``)."""
+        after it, as before: a fail-closed protection setting (``ConfigError``, from
+        real config data) and an error that is not one of the loader's own
+        (``RecursionError``, raised by the loader stub: how deep a JSON nesting must
+        be to raise it depends on the interpreter, measured as 100 000 levels on
+        CPython 3.13.9 and between 100 000 and 1 000 000 on 3.14.10)."""
         from click import unstyle
 
+        from memtomem import config_signature
         from memtomem.cli import init_cmd
         from memtomem.errors import ConfigError
 
@@ -3929,12 +3933,11 @@ class TestProjectInstallE2E:
             self._write_prior_config(tmp_path, {"indexing": {"read_only_memory_dirs": "/vault"}})
             expected = ConfigError
         else:
-            fragments = tmp_path / ".memtomem" / "config.d"
-            fragments.mkdir(parents=True)
-            depth = 100_000
-            (fragments / "deep.json").write_text(
-                '{"a":' * depth + "1" + "}" * depth, encoding="utf-8"
-            )
+
+            def too_deep(**_: object) -> None:
+                raise RecursionError("maximum recursion depth exceeded")
+
+            monkeypatch.setattr(config_signature, "build_fresh_config", too_deep)
             expected = RecursionError
         state = self._present_env_state(tmp_path, monkeypatch, "tool", have_web=False)
 
