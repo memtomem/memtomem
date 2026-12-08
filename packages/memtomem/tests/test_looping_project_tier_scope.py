@@ -27,6 +27,7 @@ injected, so that case runs on every platform.
 from __future__ import annotations
 
 import errno
+import json
 import logging
 import os
 import shutil
@@ -439,6 +440,40 @@ def test_a_resolution_that_lands_on_a_loop_refuses(tmp_path, monkeypatch):
         _resolve_project_context_from_dirs([_tier(a)], anchor=a)
 
 
+@POSIX_SYMLINKS
+def test_a_spelling_that_starts_looping_during_resolution_refuses(tmp_path, monkeypatch):
+    """The first probe passes, ``resolve()`` returns a healthy path, the spelling now loops.
+
+    A ``..`` after a link that starts looping in between can erase the loop from
+    the result, so the spelling is probed again after resolving.
+    """
+    a = tmp_path / "A"
+    _tier(a).mkdir(parents=True)
+    healthy_elsewhere = tmp_path / "elsewhere"
+    healthy_elsewhere.mkdir()
+    real_stat = os.stat
+    real_resolve = Path.resolve
+    resolved: list[Path] = []
+
+    def _stat(path, *args, **kwargs):
+        if os.fspath(path) == os.fspath(_tier(a)) and resolved:
+            raise OSError(errno.ELOOP, "Too many levels of symbolic links")
+        return real_stat(path, *args, **kwargs)
+
+    def _resolve(self, *args, **kwargs):
+        if self == _tier(a):
+            resolved.append(self)
+            return healthy_elsewhere
+        return real_resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite_helpers.os, "stat", _stat)
+    monkeypatch.setattr(Path, "resolve", _resolve)
+
+    with pytest.raises(ProjectDirUnavailable):
+        _resolve_project_context_from_dirs([_tier(a)], anchor=a)
+    assert resolved == [_tier(a)]
+
+
 def test_a_windows_loop_error_refuses_the_lookup(tmp_path, monkeypatch):
     """Windows fails a link loop with ERROR_CANT_RESOLVE_FILENAME (1921), not ``ELOOP``."""
     a, b = tmp_path / "A", tmp_path / "B"
@@ -489,6 +524,67 @@ async def test_the_refusal_logs_no_path_from_the_312_error(
     assert out == REFUSAL
     assert "Symlink loop from" not in caplog.text
     assert str(tmp_path) not in caplog.text
+
+
+@POSIX_SYMLINKS
+@pytest.mark.asyncio
+async def test_the_watcher_keeps_an_edit_pending_until_the_loop_is_repaired(
+    bm25_only_components, tmp_path, resolution
+):
+    from memtomem.indexing.watcher import FileWatcher
+
+    comp, _ = bm25_only_components
+    base = tmp_path / "projects"
+    healthy = _tier(base / "C")
+    healthy.mkdir(parents=True)
+    note = healthy / "note.md"
+    note.write_text("## C\n\nquokka in a healthy project\n")
+    looping = _tier(base / "A")
+    comp.config.indexing.project_memory_dirs = [_make_loop(looping, "self", base), healthy]
+    watcher = FileWatcher(
+        index_engine=comp.index_engine, config=comp.config.indexing, debounce_ms=100
+    )
+
+    assert await watcher._reindex(note) == note
+    assert await comp.storage.list_chunks_by_source(note) == []
+
+    looping.unlink()
+    looping.mkdir()
+
+    assert await watcher._reindex(note) is None
+    assert await comp.storage.list_chunks_by_source(note)
+
+
+@POSIX_SYMLINKS
+@pytest.mark.parametrize(
+    "argv", [["search", "q", "--format", "json"], ["pinned", "list", "--json"]]
+)
+def test_cli_json_commands_answer_the_refusal_in_their_envelope(tmp_path, monkeypatch, argv):
+    from contextlib import asynccontextmanager
+
+    from click.testing import CliRunner
+
+    from memtomem.cli import cli
+
+    base = tmp_path / "projects"
+    registered = _make_loop(_tier(base / "A"), "self", base)
+
+    @asynccontextmanager
+    async def fake_components():
+        yield SimpleNamespace(
+            config=SimpleNamespace(
+                indexing=SimpleNamespace(project_memory_dirs=[registered], memory_dirs=[])
+            ),
+        )
+
+    monkeypatch.setattr("memtomem.cli._bootstrap.cli_components", fake_components)
+    monkeypatch.chdir(tmp_path)
+
+    result = CliRunner().invoke(cli, argv)
+
+    assert result.exit_code != 0, result.output
+    assert json.loads(result.stdout) == {"error": PROJECT_DIR_UNAVAILABLE_MESSAGE}
+    assert str(tmp_path) not in result.output
 
 
 # ---------------------------------------------------------------------------
@@ -544,7 +640,10 @@ async def test_memory_dir_status_lists_the_roots_with_every_source_hidden(
     """A diagnostic listing: totals still read, and nothing counts as listed."""
     comp, mem_dir = bm25_only_components
     (mem_dir / "note.md").write_text("## User\n\nwombat in the user tier\n")
+    held = mem_dir / "held.md"
+    held.write_text("## Held\n\nnumbat held back from the tree\n")
     await comp.index_engine.index_path(mem_dir)
+    assert await comp.storage.hold_source(held, "source_missing")
     base = tmp_path / "projects"
     comp.config.indexing.project_memory_dirs = [_make_loop(_tier(base / "A"), "self", base)]
 
@@ -557,7 +656,11 @@ async def test_memory_dir_status_lists_the_roots_with_every_source_hidden(
     [user] = [d for d in body["dirs"] if d["tier"] == "user"]
     assert user["chunk_count"] > 0
     assert user["hidden_chunk_count"] == user["chunk_count"]
-    assert user["held_chunk_count"] == 0
+    assert user["hidden_source_file_count"] == user["source_file_count"] == 2
+    # The held set does not depend on the registrations, so it is still counted.
+    assert user["held_source_file_count"] == 1
+    assert 0 < user["held_chunk_count"] < user["chunk_count"]
+    assert user["project_local_chunk_count"] == 0
     assert any(d["tier"] == "project" for d in body["dirs"])
     assert sources.status_code == 409, sources.text
     assert sources.json() == {"detail": PROJECT_DIR_UNAVAILABLE_MESSAGE}

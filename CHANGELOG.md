@@ -38,7 +38,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   that project; project-scope writes check the tier's registration and refuse there too. This is
   a behaviour change on 3.13+: until the loop is repaired, these calls refuse where they used to
   answer, and so does indexing a project-tier file. A queued debounce entry stays queued,
-  within its retry budget, instead of being dropped.
+  within its retry budget, instead of being dropped, and the file watcher keeps an edit
+  pending until the link is repaired. CLI commands run with `--json` answer the refusal in
+  their `{"error": ...}` envelope.
 - **`mem_dedup_remove` relies only on index receipts marked by the version that wrote them
   (#4002).** A receipt filed under another file's key by #3991's race stays in the
   store after an upgrade. Once that file came to hold the same bytes, the removal check

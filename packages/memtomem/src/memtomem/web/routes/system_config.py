@@ -1354,6 +1354,13 @@ async def memory_dirs_status(
     ``project_local_*`` the ``project_local`` tier (#2567); a held draft is in
     both. The delete count still includes hidden chunks, because the sweep
     removes them.
+
+    When a registered project directory is a symlink loop (#3987), no source's
+    tier can be judged and ``GET /api/sources`` refuses with 409. This route
+    still answers, adding ``visibility_unavailable`` with that refusal's
+    message: every source counts as hidden (``hidden_*`` equals the totals),
+    ``held_*`` is still counted, and ``project_local_*`` reads 0 because the
+    tier is unknown, not because there is none.
     """
     from memtomem.errors import ProjectDirUnavailable
     from memtomem.indexing.engine import memory_dir_stats, norm_dir_prefix, remove_sweeps_nothing

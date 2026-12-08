@@ -3371,7 +3371,11 @@ def resolve_registered_project_dir(d: Path | str) -> Path:
         resolved = spelled.resolve()
     except RuntimeError:
         raise ProjectDirUnavailable() from None
-    if is_link_loop(resolved):
+    # Both again after resolving: a link that starts looping between the first
+    # probe and ``resolve()`` can be erased from the result by a ``..`` after
+    # it, so the resolution alone may look healthy. A relink after this point
+    # is not seen, as for any path check.
+    if is_link_loop(spelled) or is_link_loop(resolved):
         raise ProjectDirUnavailable()
     return resolved
 
