@@ -628,9 +628,11 @@ def test_two_servers_on_different_stores_do_not_contend(tmp_path: Path) -> None:
     contend for the first one's lock.
 
     Both subprocesses land in one runtime directory (same user) but point
-    ``MEMTOMEM_STORAGE__SQLITE_PATH`` at different databases. Expected:
-    two distinct ``server-*.pid`` files, both servers alive, and the
-    second server's stderr free of the same-store contention warning.
+    ``MEMTOMEM_STORAGE__SQLITE_PATH`` at different databases. Asserted:
+    two distinct ``server-*.pid`` files, both servers alive, and on POSIX
+    each file holding its own server's pid. That the same-store contention
+    warning stays silent across stores is pinned in-process by
+    ``TestContentionWarningScope``.
 
     The real subprocesses inherit the suite's private stable-anchor equivalent
     on every platform; the XDG/TMP variables below deliberately differ from
@@ -671,26 +673,31 @@ def test_two_servers_on_different_stores_do_not_contend(tmp_path: Path) -> None:
     proc1 = _spawn_server(first_env)
     proc2 = None
     try:
-        _wait_for_pid_file(proc1, pid1)
+        # The content reads below need the pid, not just the file (#3974).
+        _wait_for_pid_file(proc1, pid1, stamped=os.name != "nt")
         proc2 = _spawn_server(_env_for(db2))
-        # The content read below needs the pid, not just the file (#3974).
         _wait_for_pid_file(proc2, pid2, stamped=os.name != "nt")
 
         assert proc1.poll() is None, "first server must stay alive"
         assert proc2.poll() is None, "second server must stay alive"
 
-        # Two distinct pid files, both written: with one shared name the
-        # second server would have found the first one's lock held and
-        # taken the contention branch, which never writes a pid. That the
-        # warning itself stays silent across stores is pinned in-process
-        # by ``TestContentionWarningScope`` (a subprocess's stderr is not
+        # Two distinct pid files exist on every platform, and on POSIX each
+        # holds its own server's pid: with one shared name, one of the two
+        # servers would have found the other's lock held and taken the
+        # contention branch, which never writes a pid. That the warning
+        # itself stays silent across stores is pinned in-process by
+        # ``TestContentionWarningScope`` (a subprocess's stderr is not
         # reliably capturable after teardown on Windows).
         assert pid1.exists() and pid2.exists()
         if os.name != "nt":
             # The Windows mandatory range lock (``msvcrt.locking``) blocks
             # reads from other handles while the server holds its lock
-            # (#819), so the content check is POSIX-only; the two distinct
+            # (#819), so the content checks are POSIX-only; the two distinct
             # files above are the cross-platform half.
+            assert pid1.read_text().splitlines()[0] == str(proc1.pid), (
+                "the first server's pid file must still hold its own pid "
+                "after a second server on a different store has started"
+            )
             assert pid2.read_text().splitlines()[0] == str(proc2.pid), (
                 "the second server must own its own pid file, not fall "
                 "through to the first one's contention branch"
