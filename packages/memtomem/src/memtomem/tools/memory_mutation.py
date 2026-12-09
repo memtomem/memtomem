@@ -91,10 +91,9 @@ async def locked_source_chunk(
     or changed. The read takes no SQLite lock, so another process's writer does
     not hold it up. Exactly one ``yield`` runs on every path.
 
-    The re-fetch reads the writer rather than a pool connection: its ``scope``
-    decides the caller's Gate-B check and its line range what the caller cuts
-    from the file, and a pool connection can serve a snapshot from before a
-    commit made while the lock was awaited (#3202).
+    The re-fetch uses the writer after acquiring the lock. Its ``scope`` decides
+    the caller's Gate-B check and its line range determines what the caller
+    cuts from the file (#3202).
 
     The span is ``async_memory_file_lock``, not a bare sidecar acquire: this
     helper is reached for a *delete* as well as an edit, and a chunk can

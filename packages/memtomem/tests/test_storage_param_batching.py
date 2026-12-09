@@ -391,8 +391,8 @@ class TestGetEmbeddingsForChunks:
             pytest.skip("store has no vector table")
         ids = _seed(storage, Path("/tmp/vectors-split.md"), 7)
         monkeypatch.setattr(sqlite_backend, "_SQL_MAX_PARAMS", 3)
-        counting = _Counting(storage._get_read_db(), "WHERE c.id IN")
-        monkeypatch.setattr(storage, "_get_read_db", lambda: counting)
+        counting = _Counting(storage._read_pool[0], "WHERE c.id IN")
+        monkeypatch.setattr(storage, "_read_pool", [counting])
 
         found = await storage.get_embeddings_for_chunks(ids)
 
@@ -423,8 +423,8 @@ class TestGetChunkRowsByHashes:
         ids = _seed(storage, Path("/tmp/import-split.md"), 7)
         hashes = _hashes(storage, Path("/tmp/import-split.md"))
         monkeypatch.setattr(sqlite_backend, "_SQL_MAX_PARAMS", 3)
-        counting = _Counting(storage._get_read_db(), "WHERE content_hash IN")
-        monkeypatch.setattr(storage, "_get_read_db", lambda: counting)
+        counting = _Counting(storage._read_pool[0], "WHERE content_hash IN")
+        monkeypatch.setattr(storage, "_read_pool", [counting])
 
         found = await storage.get_chunk_rows_by_hashes(hashes)
 
@@ -446,8 +446,8 @@ class TestGetImportanceScores:
     async def test_splits_the_lookup_at_the_configured_size(self, storage, monkeypatch):
         ids = _seed(storage, Path("/tmp/importance-split.md"), 7)
         monkeypatch.setattr(sqlite_backend, "_SQL_MAX_PARAMS", 3)
-        counting = _Counting(storage._get_read_db(), "FROM chunks WHERE id IN")
-        monkeypatch.setattr(storage, "_get_read_db", lambda: counting)
+        counting = _Counting(storage._read_pool[0], "FROM chunks WHERE id IN")
+        monkeypatch.setattr(storage, "_read_pool", [counting])
 
         scores = await storage.get_importance_scores(ids)
 
@@ -481,8 +481,8 @@ class TestGetExtractedChunkIds:
         ids = _seed(storage, Path("/tmp/entities-split.md"), 7)
         self._extract(storage, ids)
         monkeypatch.setattr(sqlite_backend, "_SQL_MAX_PARAMS", 3)
-        counting = _Counting(storage._get_read_db(), "FROM chunk_entities WHERE chunk_id IN")
-        monkeypatch.setattr(storage, "_get_read_db", lambda: counting)
+        counting = _Counting(storage._read_pool[0], "FROM chunk_entities WHERE chunk_id IN")
+        monkeypatch.setattr(storage, "_read_pool", [counting])
 
         extracted = await storage.get_extracted_chunk_ids(ids)
 
@@ -504,8 +504,8 @@ class TestGetAccessCounts:
     async def test_splits_the_lookup_at_the_configured_size(self, storage, monkeypatch):
         ids = _seed(storage, Path("/tmp/access-split.md"), 7)
         monkeypatch.setattr(sqlite_backend, "_SQL_MAX_PARAMS", 3)
-        counting = _Counting(storage._get_read_db(), "SELECT id, access_count FROM chunks")
-        monkeypatch.setattr(storage, "_get_read_db", lambda: counting)
+        counting = _Counting(storage._read_pool[0], "SELECT id, access_count FROM chunks")
+        monkeypatch.setattr(storage, "_read_pool", [counting])
 
         counts = await storage.get_access_counts([UUID(cid) for cid in ids])
 

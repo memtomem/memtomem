@@ -360,7 +360,7 @@ class _KnnRecordingDB:
     ],
 )
 async def test_a_sparse_boundary_escalates_only_when_asked(
-    bm25_only_components, escalate, exhaustive, inner_ks
+    bm25_only_components, monkeypatch, escalate, exhaustive, inner_ks
 ):
     """150 hidden rows and one visible: fewer than ``top_k`` rows survive the filter
     whatever the first KNN pool (K=100) holds, so an escalating search always tries
@@ -374,8 +374,8 @@ async def test_a_sparse_boundary_escalates_only_when_asked(
     await comp.storage.upsert_chunks(rows)
 
     ks: list[int] = []
-    inner = comp.storage._get_read_db()
-    comp.storage._get_read_db = lambda: _KnnRecordingDB(inner, ks)  # type: ignore[method-assign]
+    reader = _KnnRecordingDB(comp.storage._read_pool[0], ks)
+    monkeypatch.setattr(comp.storage, "_read_pool", [reader])
     hidden = NamespaceFilter.parse(None, system_prefixes=("archive:",))
 
     results = await comp.storage.dense_search(
