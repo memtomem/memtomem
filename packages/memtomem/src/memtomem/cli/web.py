@@ -404,7 +404,7 @@ def _run_foreground(config: _WebRunConfig) -> None:
         if config.trusted_hosts:
             app_instance.state.csrf_trusted_hosts = frozenset(config.trusted_hosts)
         web_config = uvicorn.Config(
-            app_instance,
+            _escape_startup_failure(app_instance),
             host=config.host,
             port=config.port,
         )
@@ -420,6 +420,32 @@ def _run_foreground(config: _WebRunConfig) -> None:
 
     with _web_pid_lock(config.port):
         asyncio.run(start_server())
+
+
+def _escape_startup_failure(app: Any) -> Any:
+    """Wrap *app* so a lifespan startup failure reaches uvicorn's log escaped (#4027).
+
+    Starlette sends ``lifespan.startup.failed`` with the formatted traceback as its
+    ``message``, and uvicorn logs that text as is. The traceback carries the
+    exception's text, which can hold a configured path with control characters.
+    Only that message is replaced, by a copy with control characters escaped and
+    line breaks kept; every other message and scope passes through unchanged.
+    """
+
+    async def wrapped(scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] != "lifespan":
+            await app(scope, receive, send)
+            return
+
+        async def escaping_send(message: Any) -> None:
+            text = message.get("message")
+            if message["type"] == "lifespan.startup.failed" and isinstance(text, str) and text:
+                message = {**message, "message": _shown_lines(text)}
+            await send(message)
+
+        await app(scope, receive, escaping_send)
+
+    return wrapped
 
 
 def _startup_failure(app_instance: Any) -> click.ClickException:
@@ -603,13 +629,18 @@ def _spawn_background(config: _WebRunConfig, log_file: Path | None) -> None:
         # so only a file nobody holds is removed (#2610).
         cleanup_note = _cleanup_after_failed_start()
         if state == "exited":
-            message = f"Web UI exited during startup (exit code {exit_code}). See log: {log_path}"
+            message = (
+                f"Web UI exited during startup (exit code {exit_code}). See log: {_shown(log_path)}"
+            )
         else:
-            message = f"Web UI did not start within {timeout:g}s. See log: {log_path}"
+            message = f"Web UI did not start within {timeout:g}s. See log: {_shown(log_path)}"
         if cleanup_note:
             message = f"{message}\n{cleanup_note}"
         if tail:
-            message = f"{message}\n\nLast log output:\n{tail.rstrip()}"
+            # Trimmed after escaping, and of line feeds only: a trailing control
+            # character is shown as its escape rather than dropped.
+            shown_tail = _shown_lines(tail, crlf=True).rstrip("\n")
+            message = f"{message}\n\nLast log output:\n{shown_tail}"
         raise click.ClickException(message)
 
     click.echo(f"started pid={child.pid} port={port} log={log_path}")
@@ -661,6 +692,22 @@ def _shown(value: object) -> str:
     from memtomem._runtime_paths import scrub_text
 
     return scrub_text(str(value))
+
+
+def _shown_lines(text: str, *, crlf: bool = False) -> str:
+    """*text* with control characters escaped line by line, line feeds kept (#4027).
+
+    Splits on ``"\\n"`` only: ``str.splitlines`` would also split on vertical tab,
+    form feed, ``\\x1c``-``\\x1e``, NEL and the Unicode separators, turning them into
+    line breaks instead of escapes. ``crlf`` folds each ``"\\r\\n"`` pair into one line
+    break first, for a log a Windows child wrote in text mode; any other carriage
+    return is escaped, so it cannot rewind a line.
+    """
+    from memtomem._runtime_paths import scrub_text
+
+    if crlf:
+        text = text.replace("\r\n", "\n")
+    return "\n".join(scrub_text(line) for line in text.split("\n"))
 
 
 def _stale_unlink_failure(pid_file: Path, exc: BaseException) -> str:
