@@ -48,6 +48,31 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   config loads. A `--non-interactive` run no longer offers to install missing extras when its
   stdin is a terminal, for `web` as well; it prints the warning. Its pre-write check still
   refuses only for the required extras (`onnx`, `korean`) that its preset and flags select.
+- **A registered project directory that is a symlink loop now makes project-scoped calls
+  refuse cleanly, on every Python (#3987).** On Python 3.12, one looping
+  `indexing.project_memory_dirs` entry, in any project, made `mem_search`, `mem_status`,
+  project-scope `mem_add` / `mem_batch_add`, Pinned Context and the other tools that look up
+  the project context fail with `internal error (RuntimeError: Symlink loop from '<path>')`,
+  naming a path that may be another project's. On 3.13+ the loop was resolved instead: a tier
+  that loops outside its `.memtomem` directory lost its spelling, the current project dropped
+  out of the lookup, and a search with an explicit `scope="project_shared"` returned other
+  projects' rows. Which project a broken link belonged to is not inferred. The project-context
+  lookup and the registration checks (`classify_scope`, the project-tier write check, tier
+  ownership) now refuse with a message that names no path and says to repair the link or
+  remove the entry. A web route that reaches that refusal answers 409 with the same message;
+  on 3.13+ `/api/bootstrap` instead serves its snapshot with no project context, and
+  `/api/memory-dirs/status` still lists the roots, counts every source as hidden (the Sources
+  tree refuses) and adds the message as `visibility_unavailable`. The Home dashboard still
+  renders its other panels, shows the counts `/api/stats` refused as "—", and shows the
+  repair message in place of the recent sources.
+  `mem_status` reports the condition as a `project_dir_unavailable` warning instead of failing.
+  A server bound with `mem_project_bind` keeps its project context, so its searches still read
+  that project; project-scope writes check the tier's registration and refuse there too. This is
+  a behaviour change on 3.13+: until the loop is repaired, these calls refuse where they used to
+  answer, and so does indexing a project-tier file. A queued debounce entry stays queued,
+  within its retry budget, instead of being dropped, and the file watcher keeps an edit
+  pending until the link is repaired. CLI commands run with `--json` answer the refusal in
+  their `{"error": ...}` envelope.
 - **A memory file with more than one hard-linked name is not written in place (#3985).**
   Each name of a hard-linked file took its own lock, so memtomem writers going through two
   names did not wait for each other: an entry appended through one name could be lost under a
