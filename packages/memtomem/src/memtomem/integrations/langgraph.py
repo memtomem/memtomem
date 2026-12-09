@@ -722,7 +722,7 @@ class MemtomemStore:
                     preflight_refusal,
                     refuse_changed_append,
                 )
-                from memtomem.source_provenance import AppendTooLargeError
+                from memtomem.source_provenance import AppendRefusedError
                 from memtomem.tools.memory_writer import SourceChangedError
 
                 # The re-index after the append judges the whole file: refuse a
@@ -742,8 +742,8 @@ class MemtomemStore:
                     )
                     comp.search_pipeline.invalidate_cache()
                     return {"error": "index_blocked", "detail": refusal, "written": False}
-                except AppendTooLargeError as exc:
-                    # Nothing was written, and the file is the one judged (#3916).
+                except AppendRefusedError as exc:
+                    # Nothing was written, and the file is the one judged (#3916, #3985).
                     return {"error": "index_blocked", "detail": f"Error: {exc}", "written": False}
                 try:
                     stats = await comp.index_engine.index_file(
