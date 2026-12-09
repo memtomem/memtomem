@@ -15,6 +15,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **`mm init` refuses its generated SQLite DB path when the home directory makes it a
+  `file:` path (#4022).** With a relative home directory starting with `file:`, the
+  default `~/.memtomem/memtomem.db` became `file:home/.memtomem/memtomem.db`; the preset
+  paths saved it, and storage then refused it at the first open. Without `--db-path`,
+  `--non-interactive` and `--preset` now exit 2 with the storage refusal's text before any
+  step runs or anything is written, and the setup-style picker asks again when a preset is
+  chosen. The Advanced wizard still asks for the path. The message names setting the home
+  directory to an absolute path; off Windows it also offers `--db-path` (and, in the
+  picker, Advanced).
 - **Hermes memory mirror reads see newly committed entries and revisions when all SQLite
   readers are busy (#2760).** Snapshot and target-state reads now lease a reader for their
   query. Previously they could reuse a connection with an unfinished statement and return
