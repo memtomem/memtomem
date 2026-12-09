@@ -5,6 +5,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Changed
+
+- **A plain index pass checks unchanged sources faster (#2759).** It verifies each chunk
+  using its stored content hash and metadata. After upgrading, the next plain index pass
+  re-chunks each source once to renew its receipt. Unchanged chunks keep their embeddings.
+  Until that pass, `mem_dedup_remove` refuses a source with an old receipt; run
+  `mm index <file>` to renew it.
+
 ### Fixed
 
 - **The `memtomem-memory` Hermes provider warns about a mirror target too large to render
