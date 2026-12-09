@@ -1472,7 +1472,7 @@ def test_background_times_out_a_live_child_and_cleans_up(
 
 
 def test_shown_lines_escapes_controls_and_keeps_line_breaks() -> None:
-    text = "a\x07b\nc\x1b]0;t\x07\nd\re\x0bf\x85g h\nünï"
+    text = "a\x07b\nc\x1b]0;t\x07\nd\re\x0bf\x85g\u2028h\nünï"
 
     shown = web_cmd._shown_lines(text)
 
@@ -1608,7 +1608,6 @@ def test_other_messages_and_scopes_pass_through_unchanged() -> None:
 
 _FAILING_LIFESPAN_SCRIPT = """
 import contextlib
-import sys
 from unittest.mock import patch
 
 from starlette.applications import Starlette
