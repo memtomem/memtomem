@@ -117,9 +117,13 @@ def is_handled_failure(e: Exception) -> bool:
     ``StorageStartupError``. Text mode prints that same wrapped message, so
     the envelope carries nothing text mode would not.
     """
-    from memtomem.errors import Mem2MemError
+    from memtomem.errors import Mem2MemError, ProjectDirUnavailable
 
     if isinstance(e, Mem2MemError):
+        return True
+    if isinstance(e, ProjectDirUnavailable):
+        # A looping registered project directory (#3987): a configuration
+        # state a script must be able to read, with a message naming no path.
         return True
     if isinstance(e, sqlite3.OperationalError):
         # SQLite raises OperationalError for environmental failures and for
