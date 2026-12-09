@@ -15,6 +15,21 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **Budget migration, `mm uninstall` and the provenance key no longer act on a file that
+  `storage.sqlite_path` only names by its spelling (#4014).** Since #3977 the store refuses a
+  `file:` value. The budget migration resolved such a value to an absolute literal path first,
+  so the refusal never saw it: both steps now refuse it before the tokenizer is opened or
+  anything is created, on the expanded spelling as the store checks it, and
+  `python -m memtomem.indexing.budget_migration` reports it, and a value with a NUL character,
+  as a usage error before reading the manifest. `mm uninstall` probed, listed and deleted
+  whatever a relative or `file:` value named in the directory it ran in; it now refuses with
+  exit 2, before any probe, when the value is a `file:` URI, `:memory:`, a relative path, a
+  `~user` path that cannot be expanded or a value with a NUL character, and names the kind of
+  value and the remedy (an absolute path) without echoing it. It does not fall back to the
+  default store, which a custom path leaves out of the inventory. The storage backend makes
+  the path absolute once, before it opens the database, and reports that path as `db_path`, so
+  the export/import provenance key stays next to the database after a working directory
+  change; a symlinked database keeps its key beside the configured name.
 - **`mm init` refuses its generated SQLite DB path when the home directory makes it a
   `file:` path (#4022).** With a relative home directory starting with `file:`, the
   default `~/.memtomem/memtomem.db` became `file:home/.memtomem/memtomem.db`; the preset

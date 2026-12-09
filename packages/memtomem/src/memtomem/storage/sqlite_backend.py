@@ -392,6 +392,9 @@ class SqliteBackend(
         # the writer opened, as SQLite names it: spelling ``sqlite_path`` again
         # could name another file after a chdir or a symlink retarget.
         self._reader_target: str | None = None
+        # The path ``initialize`` opened, made absolute once against the cwd
+        # it read (symlinks not resolved): what ``db_path`` reports while open.
+        self._opened_path: Path | None = None
         self._active_readers: int = 0
         self._readers_drained: asyncio.Event = asyncio.Event()
         self._readers_drained.set()
@@ -430,12 +433,20 @@ class SqliteBackend(
             raise ConfigError.vetted(FILE_URI_STORE_REFUSAL)
         self._closing = False
         self._reader_target = None
+        self._opened_path = None
         stage = "parent"
         try:
+            # One read of the cwd decides every use below and ``db_path``: a
+            # relative spelling joined to the cwd again later could name another
+            # directory (#4014). Inside the ``try``, so a removed cwd is
+            # classified like any other startup failure.
+            if str(db_path) != ":memory:":
+                db_path = db_path.absolute()
             db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
 
             stage = "open"
             self._db = sqlite3.connect(str(db_path), timeout=10)
+            self._opened_path = db_path
             # SQLite's absolute, symlink-resolved name for the file it opened.
             # ``:memory:`` reports "".
             opened = next(
@@ -643,6 +654,7 @@ class SqliteBackend(
                 logger.debug("Failed to close partial write connection", exc_info=True)
             self._db = None
         self._reader_target = None
+        self._opened_path = None
 
     def _get_db(self) -> sqlite3.Connection:
         if getattr(self, "_closing", False):
@@ -1185,6 +1197,7 @@ class SqliteBackend(
         # A watcher callback that outlives ``stop()`` reaches the journal writer
         # through this; once closed, it is refused instead of reopening the store.
         self._reader_target = None
+        self._opened_path = None
         if cancelled:
             raise asyncio.CancelledError
 
@@ -1339,10 +1352,16 @@ class SqliteBackend(
     def db_path(self) -> Path:
         """Filesystem path of the SQLite database file (``~`` expanded).
 
-        Mirrors how :meth:`initialize` resolves ``sqlite_path``. Used by the
-        export/import provenance marker to locate its sidecar key next to the
-        DB (``memtomem.provenance.key_path_for_db``).
+        While open, the path :meth:`initialize` opened: made absolute against
+        the working directory it had then, so a later chdir does not move it,
+        and not symlink-resolved, so the key of a symlinked database stays
+        beside the configured name (#4014). Before :meth:`initialize` and after
+        :meth:`close`, the configured spelling. Used by the export/import
+        provenance marker to locate its sidecar key next to the DB
+        (``memtomem.provenance.key_path_for_db``).
         """
+        if self._opened_path is not None:
+            return self._opened_path
         return Path(self._config.sqlite_path).expanduser()
 
     @property

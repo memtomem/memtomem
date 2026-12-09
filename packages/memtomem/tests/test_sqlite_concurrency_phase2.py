@@ -1520,7 +1520,11 @@ async def test_a_refused_reinitialize_leaves_an_open_backend_as_it_was(
 async def test_pooled_readers_open_the_file_the_writer_opened(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    """The pool is bound to the writer's file even if the cwd changes as the writer opens."""
+    """The pool is bound to the writer's file even if the cwd changes as the writer opens.
+
+    ``initialize`` makes the path absolute before the open (#4014), so the writer
+    opens in the directory it started in, and the pool and ``db_path`` follow it.
+    """
     import memtomem.storage.sqlite_backend as backend_module
 
     home, elsewhere = tmp_path / "home", tmp_path / "elsewhere"
@@ -1546,12 +1550,99 @@ async def test_pooled_readers_open_the_file_the_writer_opened(
         assert moved == [True]
         assert backend._db is not None
         writer_file = _main_file(backend._db)
-        assert Path(writer_file).parent == elsewhere.resolve()
+        assert Path(writer_file).parent == home.resolve()
         assert {_main_file(c) for c in backend._read_pool} == {writer_file}
-        assert list(home.iterdir()) == []
+        assert backend.db_path.parent.resolve() == home.resolve()
+        assert list(elsewhere.iterdir()) == []
     finally:
         monkeypatch.chdir(home)
         await backend.close()
+
+
+# ---- db_path names the file initialize opened (#4014) ----------------------
+#
+# ``db_path`` places the export/import provenance key next to the database.
+# Spelled from ``sqlite_path`` again, a relative value named another directory's
+# key after a chdir.
+
+
+async def test_db_path_names_the_file_initialize_opened_after_a_chdir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from memtomem.provenance import key_path_for_db
+
+    home, elsewhere = tmp_path / "home", tmp_path / "elsewhere"
+    home.mkdir()
+    elsewhere.mkdir()
+    monkeypatch.chdir(home)
+    backend = SqliteBackend(StorageConfig(sqlite_path="relative.db"), dimension=4)
+    await backend.initialize()
+    try:
+        monkeypatch.chdir(elsewhere)
+        assert backend.db_path.is_absolute()
+        assert backend.db_path.name == "relative.db"
+        assert backend.db_path.parent.resolve() == home.resolve()
+        assert key_path_for_db(backend.db_path).parent.resolve() == home.resolve()
+        assert Path(_main_file(backend._db)).parent == home.resolve()
+    finally:
+        monkeypatch.chdir(home)
+        await backend.close()
+    # Closed, it is the configured spelling again.
+    assert backend.db_path == Path("relative.db")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlink semantics")
+async def test_db_path_keeps_a_symlinked_database_files_own_name(tmp_path: Path):
+    """The key stays beside the configured name, not beside the link's target."""
+    from memtomem.provenance import key_path_for_db
+
+    real_dir, link_dir = tmp_path / "real", tmp_path / "links"
+    real_dir.mkdir()
+    link_dir.mkdir()
+    sqlite3.connect(real_dir / "store.db").close()
+    link = link_dir / "linked.db"
+    link.symlink_to(real_dir / "store.db")
+    backend = SqliteBackend(StorageConfig(sqlite_path=str(link)), dimension=4)
+    await backend.initialize()
+    try:
+        assert backend.db_path == link
+        assert key_path_for_db(backend.db_path) == link_dir / "linked.provenance_key"
+    finally:
+        await backend.close()
+
+
+async def test_db_path_of_an_in_memory_store_opens_no_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.chdir(tmp_path)
+    backend = SqliteBackend(StorageConfig(sqlite_path=":memory:"), dimension=4)
+    await backend.initialize()
+    try:
+        assert backend.db_path == Path(":memory:")
+        assert _main_file(backend._db) == ""
+        assert list(tmp_path.iterdir()) == []
+    finally:
+        await backend.close()
+
+
+async def test_db_path_after_a_failed_initialize_is_the_configured_spelling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """A failure after the writer opened clears the opened path with the writer."""
+    import memtomem.storage.sqlite_backend as backend_module
+    from memtomem.errors import StorageStartupError
+
+    monkeypatch.chdir(tmp_path)
+
+    def no_extension(conn):
+        raise sqlite3.OperationalError("extension refused")
+
+    monkeypatch.setattr(backend_module.sqlite_vec, "load", no_extension)
+    backend = SqliteBackend(StorageConfig(sqlite_path="store.db"), dimension=4)
+    with pytest.raises(StorageStartupError):
+        await backend.initialize()
+    assert backend._db is None
+    assert backend.db_path == Path("store.db")
 
 
 async def test_private_owner_reader_runs_its_sql_in_a_worker_thread(storage: SqliteBackend):
