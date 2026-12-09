@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import contextvars
 import importlib.util
 import json
 import logging
@@ -1505,6 +1506,111 @@ def test_an_unrendered_reply_schedules_one_reconcile(mod: Any, hermes: Any, fake
     assert "deadline_ms" not in hermes.mirror_calls[2].arguments["params"]
 
 
+def _too_large(fakes: Any, target: str, extra: str = "") -> Any:
+    # The server's own text (#3986): its prefix is the contract the provider reads (#4017).
+    from memtomem.source_provenance import mirror_render_too_large_detail
+
+    detail = mirror_render_too_large_detail(10 * 1024 * 1024, target) + extra
+    return fakes.mirror_reply(rendered=False, render_error=detail)
+
+
+def _send_now(mod: Any, provider: Any, target: str, op: str = "add") -> str:
+    """One mirror op answered on this thread, with no worker: the reply's whole handling,
+    reconcile scheduling included, has finished when this returns."""
+    params = {"owner": provider._mirror.owner, "target": target, "op": op}
+    if op != "reconcile":
+        params["ts"] = time.time_ns()
+    mirror_op = mod._MirrorOp(params, contextvars.copy_context())
+    return mod._send_mirror_op(mod._registry(), provider._mirror, mirror_op)
+
+
+def test_a_too_large_render_is_warned_per_target_and_not_reconciled(
+    mod: Any, hermes: Any, fakes: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG, logger=_LOGGER)
+    sentinel = "zq-sentinel-entry-4017"
+    hermes.respond_mirror(
+        _too_large(fakes, "memory", sentinel),
+        _too_large(fakes, "memory", sentinel),
+        _too_large(fakes, "user", sentinel),
+    )
+    provider = mirroring(mod, hermes)
+
+    results = [_send_now(mod, provider, t) for t in ("memory", "memory", "user")]
+
+    assert results == ["done", "done", "done"]
+    assert provider._mirror.reconcile_due == {}
+    assert provider._mirror.counts["render_too_large"] == 3
+    warnings = [
+        r.getMessage() for r in caplog.records if r.name == _LOGGER and r.levelno == logging.WARNING
+    ]
+    assert len(warnings) == 2, warnings
+    assert "'memory'" in warnings[0] and "'user'" in warnings[1]
+    assert all("Remove or shorten entries" in w for w in warnings)
+    logged = "\n".join(r.getMessage() for r in caplog.records if r.name == _LOGGER)
+    assert '"error": "source_too_large"' in logged
+    assert sentinel not in logged
+
+
+def test_a_too_large_warning_is_per_profile(
+    mod: Any, hermes: Any, fakes: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.WARNING, logger=_LOGGER)
+    hermes.advertise()
+    hermes.config.setdefault("memory", {})["memtomem-memory"] = {"mirror_writes": True}
+    hermes.respond_mirror(*(_too_large(fakes, "memory") for _ in range(3)))
+    providers = []
+    for home in ("/tmp/profile-a", "/tmp/profile-b", "/tmp/profile-a"):
+        provider = mod.MemtomemMemoryProvider()
+        provider.initialize("s", hermes_home=home, platform="cli")
+        providers.append(provider)
+
+    for provider in providers:
+        assert _send_now(mod, provider, "memory") == "done"
+
+    warnings = [r for r in caplog.records if r.name == _LOGGER and "too large" in r.getMessage()]
+    # Profile b warns on its own; a second provider of profile a does not warn again.
+    assert len(warnings) == 2
+
+
+def test_a_too_large_render_leaves_a_reconcile_already_due(
+    mod: Any, hermes: Any, fakes: Any
+) -> None:
+    hermes.respond_mirror(_too_large(fakes, "memory"))
+    provider = mirroring(mod, hermes)
+    due = (time.monotonic() + 60, contextvars.copy_context())
+    provider._mirror.reconcile_due["memory"] = due
+
+    assert _send_now(mod, provider, "memory") == "done"
+
+    assert provider._mirror.reconcile_due == {"memory": due}
+
+
+def test_a_too_large_reconcile_does_not_ask_for_another(mod: Any, hermes: Any, fakes: Any) -> None:
+    hermes.respond_mirror(_too_large(fakes, "memory"))
+    provider = mirroring(mod, hermes)
+
+    assert _send_now(mod, provider, "memory", op="reconcile") == "done"
+
+    assert provider._mirror.reconcile_due == {}
+
+
+@pytest.mark.parametrize(
+    "render_error",
+    ["source_too_large", " source_too_large: x", "source_too_largex: x", "OSError: disk"],
+)
+def test_other_unrendered_replies_still_ask_for_a_reconcile(
+    mod: Any, hermes: Any, fakes: Any, render_error: str
+) -> None:
+    hermes.respond_mirror(fakes.mirror_reply(rendered=False, render_error=render_error))
+    provider = mirroring(mod, hermes)
+
+    assert _send_now(mod, provider, "memory") == "done"
+
+    assert list(provider._mirror.reconcile_due) == ["memory"]
+    assert provider._mirror.counts["render_too_large"] == 0
+
+
 def test_a_revoked_grant_stops_queued_writes(mod: Any, hermes: Any) -> None:
     provider = mirroring(mod, hermes)
     hermes.config["plugins"]["entries"]["memtomem-memory"]["mcp_allowlist"] = []
@@ -1687,6 +1793,7 @@ def test_mirror_logs_never_carry_server_text(
     ("render_error", "logged"),
     [
         ("OSError: disk full", "OSError"),
+        ("source_too_large: the memory mirror would be larger", "source_too_large"),
         ("private_entry_7731", "other"),
         ("private_entry_7731: failed", "other"),
         ("Error: the file is held", "other"),

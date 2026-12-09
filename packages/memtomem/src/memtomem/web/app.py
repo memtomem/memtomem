@@ -209,6 +209,9 @@ def create_app(lifespan=None, mode: WebMode = "prod") -> FastAPI:
     app.state.web_mode = mode
     app.state.startup_state = "not_started"
     app.state.startup_reason_code = None
+    # A ``ConfigError`` that failed startup, kept for ``mm web`` to render as
+    # the configuration message instead of a generic startup failure (#4013).
+    app.state.startup_config_error = None
     # Serializes the file-watcher recovery ``POST /api/embedding-reset``
     # performs (#2188). Created here rather than in the lifespan so that every
     # app has one from construction — two concurrent resets must not both get
@@ -504,6 +507,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     body_cancelled = False
     app.state.startup_state = "starting"
     app.state.startup_reason_code = None
+    app.state.startup_config_error = None
 
     try:
         # Take the shared lifecycle barrier BEFORE storage opens, the same
@@ -657,6 +661,11 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         body_cancelled = isinstance(exc, asyncio.CancelledError)
         app.state.startup_state = "failed"
         app.state.startup_reason_code = getattr(exc, "reason_code", "startup_unavailable")
+        if not published:
+            from memtomem.errors import ConfigError
+
+            if isinstance(exc, ConfigError):
+                app.state.startup_config_error = exc
         raise
     finally:
         if watcher is not None:
