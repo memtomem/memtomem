@@ -18,6 +18,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   config loads. A `--non-interactive` run no longer offers to install missing extras when its
   stdin is a terminal, for `web` as well; it prints the warning. Its pre-write check still
   refuses only for the required extras (`onnx`, `korean`) that its preset and flags select.
+- **A memory file with more than one hard-linked name is not written in place (#3985).**
+  Each name of a hard-linked file took its own lock, so memtomem writers going through two
+  names did not wait for each other: an entry appended through one name could be lost under a
+  chunk edit or delete through the other, and two appends could together take the file past
+  the 10 MB index limit. Appends, chunk edits and deletes that remove source lines now refuse a
+  file whose open descriptor reports more than one link, with a `source_hard_linked` error
+  that names the count; nothing is written. The rollback of an edit that failed for another
+  reason does not write such a file back either: it is reported as a failed rollback, and the
+  file keeps whatever the edit left. Upgrade note: a memory file hard-linked on purpose now
+  refuses those writes until only one name is left. Keep one name, remove the others and retry
+  through the name kept; reindex it first if the entries were indexed under a removed name.
+  Index-only deletes, reads and search are unaffected, and so are writers that replace the
+  file instead of writing it in place, such as the Hermes mirror render.
 - **`mem_dedup_remove` relies only on index receipts marked by the version that wrote them
   (#4002).** A receipt filed under another file's key by #3991's race stays in the
   store after an upgrade. Once that file came to hold the same bytes, the removal check
