@@ -19,7 +19,7 @@ from memtomem.memory_scope import NS_RETARGET_ATTEMPTS, MemoryScopeError, entry_
 from memtomem.memory_scope import NS_RETARGET_EXHAUSTED_ERROR as _NS_RETARGET_EXHAUSTED
 from memtomem.server import mcp
 from memtomem.server.context import AppContext, CtxType, _get_app_initialized
-from memtomem.server.error_handler import tool_handler
+from memtomem.server.error_handler import public_error_reply, tool_handler
 from memtomem.server.helpers import _announce_dim_mismatch_once, _check_embedding_mismatch
 from memtomem.server.tool_registry import register
 from memtomem.server.tools._id_access import caller_boundary, in_boundary
@@ -260,17 +260,22 @@ async def _refusal_unless_key_held(
     of something it did (a preflight's hold): it follows the answer as ``Also:``,
     ahead of the replay marker, which stays last.
 
-    A ledger read that fails answers the refusal as well, logged: the refusal is
-    already a true answer for this call, and an error in its place would drop
-    what it reports (a preflight's failed hold among them).
+    A ledger read that fails raises, as the fast-path lookup's would: the
+    caller then sees the store's own error (a superseded schema's restart
+    instruction, say), not advice about the target file. For an
+    ``effect_reported`` refusal the error is answered here instead, in the tool
+    handler's words, with the refusal after it as ``Also:``, so what the
+    preflight did is still reported.
     """
     if key is None:
         return refusal
     try:
         state, stored = await app.storage.idempotency_peek(tool, key)
-    except Exception:
-        logger.warning("idempotency ledger read failed; answering the refusal", exc_info=True)
-        return refusal
+    except Exception as exc:
+        if not effect_reported:
+            raise
+        logger.error("idempotency ledger read failed after a preflight refusal", exc_info=True)
+        return f"{public_error_reply(exc)}\n\nAlso: {refusal}"
     also = f"\n\nAlso: {refusal}" if effect_reported else ""
     if state == "completed":
         assert stored is not None  # completed rows always carry a result

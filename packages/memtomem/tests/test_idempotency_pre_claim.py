@@ -24,7 +24,7 @@ import pytest
 
 from helpers import StubCtx, append_judged
 from memtomem import privacy
-from memtomem.errors import StorageError
+from memtomem.errors import SchemaDowngradeError, StorageError
 from memtomem.memory_scope import MemoryScopeError, day_file_name
 from memtomem.server.context import AppContext
 from memtomem.server.tools import memory_crud
@@ -32,6 +32,7 @@ from memtomem.server.tools.memory_crud import (
     _REPLAY_MARKER,
     _idempotency_in_progress_error,
     _mem_add_core,
+    mem_add,
     mem_batch_add,
 )
 
@@ -364,6 +365,10 @@ async def _call(tool: str, ctx, kwargs: dict[str, Any], key: str | None) -> str:
     )
 
 
+async def _unreadable_ledger(*_a, **_k):
+    raise StorageError("ledger unreadable")
+
+
 def _ctx(comp):
     return StubCtx(AppContext.from_components(comp))
 
@@ -469,19 +474,70 @@ class TestPreClaimRefusalReadsTheLedger:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("tool", TOOLS)
-    async def test_a_failed_ledger_read_keeps_a_preflight_refusal(
+    async def test_a_failed_ledger_read_reports_the_error_and_the_preflight(
         self, bm25_only_components, tmp_path, monkeypatch, tool
     ):
-        """The refusal reports what the preflight did; an error in its place would not."""
+        """The store's error leads; the preflight's refusal, which reports a hold, follows."""
         comp, mem_dir = bm25_only_components
         arranged = _preflight_stub(comp, mem_dir, tmp_path, monkeypatch)
-
-        async def broken(*_a, **_k):
-            raise StorageError("ledger unreadable")
-
-        monkeypatch.setattr(comp.storage, "idempotency_peek", broken)
+        monkeypatch.setattr(comp.storage, "idempotency_peek", _unreadable_ledger)
         result = await _call(tool, _ctx(comp), arranged.kwargs, _KEY)
-        assert result == "Error: preflight-refused"
+        assert result == "Error: ledger unreadable\n\nAlso: Error: preflight-refused"
+
+    @pytest.mark.asyncio
+    async def test_a_failed_ledger_read_raises_from_the_core(
+        self, bm25_only_components, tmp_path, monkeypatch
+    ):
+        """Any other refusal is not answered in place of the store's error."""
+        comp, mem_dir = bm25_only_components
+        arranged = _size(comp, mem_dir, tmp_path, monkeypatch)
+        monkeypatch.setattr(comp.storage, "idempotency_peek", _unreadable_ledger)
+        with pytest.raises(StorageError, match="ledger unreadable"):
+            await _call("mem_add", _ctx(comp), arranged.kwargs, _KEY)
+
+    @pytest.mark.asyncio
+    async def test_a_failed_ledger_read_is_the_batch_tools_error(
+        self, bm25_only_components, tmp_path, monkeypatch
+    ):
+        comp, mem_dir = bm25_only_components
+        arranged = _size(comp, mem_dir, tmp_path, monkeypatch)
+        monkeypatch.setattr(comp.storage, "idempotency_peek", _unreadable_ledger)
+        result = await _call("mem_batch_add", _ctx(comp), arranged.kwargs, _KEY)
+        assert result == "Error: ledger unreadable"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("arrange", "expected"),
+        [
+            (_size, "Error: restart on the newer release"),
+            (
+                _preflight_stub,
+                "Error: restart on the newer release\n\nAlso: Error: preflight-refused",
+            ),
+        ],
+        ids=["size", "preflight"],
+    )
+    async def test_a_superseded_schema_shows_its_restart_guidance_through_the_tool(
+        self, bm25_only_components, tmp_path, monkeypatch, arrange, expected
+    ):
+        """The public message, not the diagnostic text, through the decorated ``mem_add``."""
+        comp, mem_dir = bm25_only_components
+        arranged = arrange(comp, mem_dir, tmp_path, monkeypatch)
+
+        async def superseded(*_a, **_k):
+            raise SchemaDowngradeError(
+                "diagnostic text naming internals", public_message="restart on the newer release"
+            )
+
+        monkeypatch.setattr(comp.storage, "idempotency_peek", superseded)
+        result = await mem_add(  # type: ignore[arg-type]
+            content="a fresh entry body",
+            title="T",
+            idempotency_key=_KEY,
+            ctx=_ctx(comp),
+            **arranged.kwargs,
+        )
+        assert result == expected
 
 
 class TestRealPreflightHold:

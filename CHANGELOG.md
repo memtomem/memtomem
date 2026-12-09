@@ -26,10 +26,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   reads the ledger again (a timed-out file lock keeps its own "retry" answer) and answers
   "in progress" while the key is pending and the replay once it is completed. A free key
   still gets the refusal, and so does a ledger that is not read: while a task in this process
-  owns the write transaction, while the connection holds a transaction no task owns, or when
-  the read fails. A refusal from the target file's preflight follows that answer as `Also:`,
-  since its text is the only report of a hold the preflight placed on the file's chunks, or
-  failed to place.
+  owns the write transaction, or while the connection holds a transaction no task owns. A read
+  that fails reports the store's error, as the first lookup would. When "in progress", the
+  replay or that error is answered in place of a refusal from the target file's preflight,
+  the refusal follows it as `Also:`, since its text is the only report of a hold the
+  preflight placed on the file's chunks, or failed to place.
 - **Hermes memory mirror reads see newly committed entries and revisions when all SQLite
   readers are busy (#2760).** Snapshot and target-state reads now lease a reader for their
   query. Previously they could reuse a connection with an unfinished statement and return
