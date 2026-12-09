@@ -205,6 +205,26 @@ async def test_mem_status_reports_the_unavailable_context(
 
 @POSIX_SYMLINKS
 @pytest.mark.asyncio
+async def test_mem_status_survives_a_client_cwd_through_the_loop(
+    bm25_only_components, tmp_path, resolution
+):
+    """3.12 raises, naming the path, for a cwd that runs through a loop; status reports on."""
+    comp, _ = bm25_only_components
+    p = await _projects(comp, tmp_path, "self", "own")
+    app = AppContext.from_components(comp)
+    app.client_cwd = _tier(p.a) / "sub"
+
+    data = await collect_status_report(app)
+    text = await mem_status(ctx=StubCtx(app))
+
+    assert not text.startswith("Error"), text
+    assert data["runtime"]["project_context_source"] == "unavailable"
+    if resolution == "emulated-3.12" or sys.version_info < (3, 13):
+        assert data["runtime"]["cwd"] is None
+
+
+@POSIX_SYMLINKS
+@pytest.mark.asyncio
 async def test_a_bound_server_reads_on_and_refuses_project_writes(
     bm25_only_components, tmp_path, monkeypatch, resolution
 ):
@@ -472,6 +492,35 @@ def test_a_spelling_that_starts_looping_during_resolution_refuses(tmp_path, monk
     with pytest.raises(ProjectDirUnavailable):
         _resolve_project_context_from_dirs([_tier(a)], anchor=a)
     assert resolved == [_tier(a)]
+
+
+@POSIX_SYMLINKS
+def test_a_cwd_that_cannot_be_resolved_does_not_hide_a_loop(tmp_path, monkeypatch, resolution):
+    """A deleted cwd gives ``None``; the registrations are judged before that answer."""
+    from memtomem.runtime import project_context
+
+    base = tmp_path / "projects"
+    registered = _make_loop(_tier(base / "A"), "self", base)
+
+    def _gone():
+        raise FileNotFoundError(errno.ENOENT, "No such file or directory")
+
+    monkeypatch.setattr(project_context.os, "getcwd", _gone)
+
+    with pytest.raises(ProjectDirUnavailable):
+        _resolve_project_context_from_dirs([registered])
+
+
+@POSIX_SYMLINKS
+@pytest.mark.parametrize("kind", LOOP_KINDS)
+def test_an_anchor_through_the_looping_tier_refuses_without_a_path(tmp_path, resolution, kind):
+    base = tmp_path / "projects"
+    registered = _make_loop(_tier(base / "A"), kind, base)
+
+    with pytest.raises(ProjectDirUnavailable) as raised:
+        _resolve_project_context_from_dirs([registered], anchor=registered / "sub")
+
+    assert str(tmp_path) not in str(raised.value)
 
 
 def test_a_windows_loop_error_refuses_the_lookup(tmp_path, monkeypatch):

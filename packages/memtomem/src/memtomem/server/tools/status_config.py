@@ -454,7 +454,9 @@ async def collect_status_report(app: AppContext) -> dict:
     try:
         client_cwd = client_cwd_of(app)
         cwd = (client_cwd if client_cwd is not None else Path(os.getcwd())).resolve()
-    except OSError:
+    except (OSError, RuntimeError):
+        # ``RuntimeError``: Python 3.12 for a cwd that runs through a symlink
+        # loop, naming the path; the report shows the cwd as unavailable (#3987).
         cwd = None
     from memtomem.server.tools.search import (
         _resolve_project_context_from_dirs,

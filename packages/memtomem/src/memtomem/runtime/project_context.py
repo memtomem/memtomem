@@ -44,31 +44,34 @@ def _resolve_project_context_from_dirs(
     ``anchor`` replaces the cwd as the path a registered root must contain;
     ``mem_project_bind`` passes the path it was given.
 
-    Once the cwd or ``anchor`` is resolved, raises
-    :class:`~memtomem.errors.ProjectDirUnavailable` when any registered
-    directory is a symlink loop, whichever project it is in (#3987). Its project cannot be
-    told: a loop's resolution can leave the ``.memtomem`` spelling, and
-    skipping the entry could return ``None``, which an explicit scope filter
-    reads as every project. A directory that does not exist yet still counts by
-    its spelling, and one that cannot be resolved for another ``OSError`` is
-    still skipped.
+    Raises :class:`~memtomem.errors.ProjectDirUnavailable` when any registered
+    directory is a symlink loop, whichever project it is in (#3987). Its project
+    cannot be told: a loop's resolution can leave the ``.memtomem`` spelling,
+    and skipping the entry could return ``None``, which an explicit scope
+    filter reads as every project. The registrations are judged before the cwd
+    or ``anchor`` is resolved, so neither a cwd that cannot be resolved (which
+    gives ``None``) nor an anchor that runs through a loop gets in first. A
+    directory that does not exist yet still counts by its spelling, and one
+    that cannot be resolved for another ``OSError`` is still skipped.
     """
     from memtomem.config import resolve_registered_project_dir
 
     project_dirs = list(project_memory_dirs)
     if not project_dirs:
         return None
+    registered: list[Path] = []
+    for d in project_dirs:
+        try:
+            registered.append(resolve_registered_project_dir(d))
+        except OSError:
+            continue
     try:
         cwd = (anchor if anchor is not None else Path(os.getcwd())).resolve()
     except OSError:
         return None
     best_root: Path | None = None
     best_depth = -1
-    for d in project_dirs:
-        try:
-            resolved = resolve_registered_project_dir(d)
-        except OSError:
-            continue
+    for resolved in registered:
         # ``resolved`` is expected to be ``<root>/.memtomem/memories``
         # or ``<root>/.memtomem/memories.local``. Project root is
         # grandparent.

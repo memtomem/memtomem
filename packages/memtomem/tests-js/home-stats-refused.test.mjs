@@ -6,7 +6,10 @@ import { bootApp } from './setup/jsdom-app.mjs';
 // nothing then). The Home dashboard loads its panels in one Promise.all, so
 // an unhandled refusal discarded every other response — including the
 // diagnostic /api/memory-dirs/status and /api/bootstrap answers. Only that
-// refusal is tolerated; any other stats failure still fails the dashboard.
+// refusal is tolerated, and its message is shown; any other stats failure
+// still fails the dashboard.
+
+const REFUSAL = 'An indexing.project_memory_dirs entry is a symbolic link loop';
 
 function respond(body, status = 200) {
   return {
@@ -24,7 +27,7 @@ function stubFetch(window, statsStatus) {
     const url = typeof input === 'string' ? input : input?.url;
     const pathname = (url || '').split('?')[0];
     if (pathname === '/api/stats') {
-      return respond({ detail: 'An indexing.project_memory_dirs entry is a symbolic link loop' }, statsStatus);
+      return respond({ detail: REFUSAL }, statsStatus);
     }
     if (pathname === '/api/memory-dirs/status') {
       return respond({ dirs: [], visibility_unavailable: 'loop' });
@@ -34,7 +37,7 @@ function stubFetch(window, statsStatus) {
 }
 
 describe('Home dashboard when /api/stats is refused (#3987)', () => {
-  it('renders the other panels on a 409 and reads the cards as empty', async () => {
+  it('renders the other panels on a 409 and shows the repair message', async () => {
     const dom = await bootApp({ scripts: ['i18n.js', 'app.js'] });
     const { window } = dom;
     await window.I18N.init();
@@ -43,11 +46,15 @@ describe('Home dashboard when /api/stats is refused (#3987)', () => {
     await window.loadDashboard();
 
     const doc = window.document;
-    expect(doc.getElementById('home-chunks').textContent).toBe('0');
-    expect(doc.getElementById('home-sources').textContent).toBe('0');
+    // The counts the refusal left unknown are not shown as an empty index.
+    expect(doc.getElementById('home-chunks').textContent).toBe('—');
+    expect(doc.getElementById('home-sources').textContent).toBe('—');
+    expect(doc.getElementById('home-total-size').textContent).toBe('—');
+    const recent = doc.getElementById('home-recent-list').textContent;
+    expect(recent).toContain(REFUSAL);
     const failed = window.t('home.state.load_failed');
+    expect(recent).not.toContain(failed);
     expect(doc.getElementById('home-health-info').textContent).not.toContain(failed);
-    expect(doc.getElementById('home-recent-list').textContent).not.toContain(failed);
   });
 
   it('still fails the dashboard on any other stats error', async () => {
