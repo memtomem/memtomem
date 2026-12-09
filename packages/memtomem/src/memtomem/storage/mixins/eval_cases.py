@@ -502,11 +502,8 @@ class EvalCaseMixin:
 
     async def get_eval_case(self, case_id_or_name: str) -> dict[str, Any]:
         """One case with its labels, looked up by case_id then by name."""
-        # The writer, not a pool reader: ``promote_search_run`` and
-        # ``set_eval_case_status`` return this read straight after their own
-        # commit, and a pool connection another thread still has a statement
-        # open on keeps serving the snapshot from before that commit. Waits for
-        # another task's transaction rather than being refused (#3182).
+        # Promotion and status updates read the new case back on the writer.
+        # A replay also reads here and waits for another task's transaction (#3182).
         db = await self._get_db_after_wait(wait=WRITER_WAIT_S)
         case_id = self._resolve_case_id(db, case_id_or_name)
         row = db.execute(
@@ -934,8 +931,7 @@ class EvalCaseMixin:
         """Validate a case's ``filters`` against the portable vocabulary.
 
         Public wrapper over :func:`validate_portable_filters` that supplies this
-        backend's own read connection (needed for the project-scope check), so
-        callers such as the replay engine don't reach into ``_get_read_db``.
+        backend's own leased read connection for the project-scope check.
         Raises :class:`~memtomem.errors.EvalCaseError` on any violation.
         """
         with self._lease_read_db_sync() as db:

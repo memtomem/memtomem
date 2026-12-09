@@ -15,6 +15,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **Hermes memory mirror reads see newly committed entries and revisions when all SQLite
+  readers are busy (#2760).** Snapshot and target-state reads now lease a reader for their
+  query. Previously they could reuse a connection with an unfinished statement and return
+  an older revision or report that a newly created target was missing.
 - **The `memtomem-memory` Hermes provider warns about a mirror target too large to render
   and stops asking for it again (#4017).** Since #3986 the server answers such a render
   `rendered: false` with a `source_too_large` error. The provider treated it like any other

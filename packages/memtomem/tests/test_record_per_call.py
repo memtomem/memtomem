@@ -227,12 +227,9 @@ class TestMemAddDuplicateCheckWritesNothing:
         # recorded check would have had four chunks to count.
         hits, _ = await real_search(note, top_k=5, record=False)
         assert len(hits) >= 4, hits
-        accessed = (
-            storage._get_read_db()
-            .execute("SELECT COUNT(*) FROM chunks WHERE access_count > 0")
-            .fetchone()[0]
-        )
-        assert accessed == 0
+        async with storage._lease_read_db() as db:
+            row = db.execute("SELECT COUNT(*) FROM chunks WHERE access_count > 0").fetchone()
+        assert row[0] == 0
         assert await storage.get_search_runs() == []
 
 
@@ -266,12 +263,9 @@ class TestProcedureListWritesNothing:
             await _drain_bg(pipeline)
             assert out.startswith("Procedures: 3 found"), out
 
-        accessed = (
-            storage._get_read_db()
-            .execute("SELECT COUNT(*) FROM chunks WHERE access_count > 0")
-            .fetchone()[0]
-        )
-        assert accessed == 0
+        async with storage._lease_read_db() as db:
+            row = db.execute("SELECT COUNT(*) FROM chunks WHERE access_count > 0").fetchone()
+        assert row[0] == 0
         assert await storage.get_search_runs() == []
 
 

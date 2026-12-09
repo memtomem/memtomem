@@ -20,15 +20,13 @@ class TestReadPool:
         assert len(storage._read_pool) == 3
 
     @pytest.mark.asyncio
-    async def test_get_read_db_round_robins(self, storage):
-        """_get_read_db() should cycle through pool connections."""
-        c1 = storage._get_read_db()
-        c2 = storage._get_read_db()
-        c3 = storage._get_read_db()
-        c4 = storage._get_read_db()  # wraps around
-        assert c1 is not c2
-        assert c2 is not c3
-        assert c4 is c1  # round-robin
+    async def test_read_leases_round_robin(self, storage):
+        readers = []
+        for _ in range(4):
+            async with storage._lease_read_db() as db:
+                readers.append(db)
+        assert len(set(readers[:3])) == 3
+        assert readers[3] is readers[0]
 
     @pytest.mark.asyncio
     async def test_read_pool_used_for_search(self, storage):

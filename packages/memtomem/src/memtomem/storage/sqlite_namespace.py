@@ -5,13 +5,11 @@ from __future__ import annotations
 import logging
 import re
 import sqlite3
-from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
     AsyncContextManager,
-    AsyncIterator,
     Awaitable,
     Callable,
     Sequence,
@@ -155,9 +153,8 @@ class NamespaceOps:
         get_db: Callable[[], sqlite3.Connection],
         has_vec_table: Callable[[], bool],
         in_transaction: Callable[[], bool],
-        get_read_db: Callable[[], sqlite3.Connection],
         *,
-        lease_read_db: Callable[[], AsyncContextManager[sqlite3.Connection]] | None = None,
+        lease_txn_read_db: Callable[[], AsyncContextManager[sqlite3.Connection]],
         get_db_after_wait: Callable[[], Awaitable[sqlite3.Connection]] | None = None,
     ) -> None:
         self._get_db = get_db
@@ -165,13 +162,7 @@ class NamespaceOps:
         # being refused at once (#3182), then read as ``get_db`` does. Without
         # one, those reads use ``get_db`` directly.
         self._get_db_after_wait_cb = get_db_after_wait
-        # Read-only counters route here when the current task holds no
-        # transaction: the ownership-guarded writer connection refuses reads
-        # while any *other* task owns a transaction, which silently starved
-        # the hidden-namespace search hint for the whole transaction span.
-        # Required (no default), matching the two callables below.
-        self._get_read_db = get_read_db
-        self._lease_read_db_cb = lease_read_db
+        self._lease_txn_read_db = lease_txn_read_db
         # Live lookup so reset_embedding_meta()'s flag flip is visible here
         # without re-construction. Required (no default) — sole caller is
         # SqliteBackend.initialize(); a default would silently regress the
@@ -187,17 +178,6 @@ class NamespaceOps:
         if self._get_db_after_wait_cb is None:
             return self._get_db()
         return await self._get_db_after_wait_cb()
-
-    @asynccontextmanager
-    async def _lease_txn_read_db(self) -> AsyncIterator[sqlite3.Connection]:
-        if self._in_transaction():
-            yield self._get_db()
-            return
-        if self._lease_read_db_cb is not None:
-            async with self._lease_read_db_cb() as db:
-                yield db
-            return
-        yield self._get_read_db()
 
     async def list_namespaces(self) -> list[tuple[str, int]]:
         async with self._lease_txn_read_db() as db:
@@ -234,10 +214,8 @@ class NamespaceOps:
         the listed one: two reads could see a rename land between them. Only
         this namespace's sources are checked against the rule.
 
-        ``writer=True`` reads the writer, for a receipt read straight after its
-        own write committed: a pool connection another thread still has a
-        statement open on keeps serving the snapshot from before it (the same
-        reason :meth:`count_chunks_by_namespace` reads the writer).
+        ``writer=True`` reads the receipt on the connection that committed
+        the rename, as :meth:`count_chunks_by_namespace` does.
         """
         sql = (
             f"SELECT * FROM (WITH {_LISTED_ONE_NS_CTE} "  # nosec B608
@@ -256,9 +234,8 @@ class NamespaceOps:
 
         The rename receipt needs the target's resulting total; going through
         ``list_namespaces`` for it aggregates the whole ``chunks`` table to
-        read a single bucket. It reads the writer: the receipt is read straight
-        after the rename commits, and a pool connection another thread still
-        has a statement open on keeps serving the snapshot from before it.
+        read a single bucket. Read the receipt on the writer immediately after
+        the rename commits.
         """
         db = self._get_db()
         row = db.execute("SELECT COUNT(*) FROM chunks WHERE namespace=?", (namespace,)).fetchone()
