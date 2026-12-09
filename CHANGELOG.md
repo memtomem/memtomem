@@ -7,6 +7,17 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **`mm init` names the `onnx` extra that a kept fastembed reranker needs when the environment
+  already exists (#3776).** A rerun without `--fresh` keeps the `rerank` section of the
+  existing `config.json` when the wizard does not set one, as the minimal preset does not. The
+  summary for a project without `.venv` already read the extras from the config as written;
+  the summary for an existing environment (a project or checkout with `.venv`, or a `uv tool`,
+  `uvx` or PyPI install) read them from the wizard's choices and left `onnx` out while
+  fastembed was missing and the reranker still enabled. It now reads them from the written
+  config too, and says whether the embedder or a reranker needs `onnx` by the provider that
+  config loads. A `--non-interactive` run no longer offers to install missing extras when its
+  stdin is a terminal, for `web` as well; it prints the warning. Its pre-write check still
+  refuses only for the required extras (`onnx`, `korean`) that its preset and flags select.
 - **`mm web` ends with the configuration message when storage refuses its configuration at
   startup (#4013).** A `ConfigError` raised while the Web UI opened storage, such as the
   `file:` `storage.sqlite_path` refusal (#3977), was followed by
@@ -31,6 +42,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   older indexer replaces marked receipts with unmarked ones, and an older MCP server still
   serves the unguarded removal. Upgrade every process that writes to the store and restart
   older MCP servers.
+- **A Hermes mirror render whose re-index skips the file as excluded is no longer reported as
+  rendered (#4018).** An exclude pattern installed after `mem_hermes_mirror_apply` checked the
+  destination under its locks (for example with `mem_config`) made the re-index skip the
+  rewritten file with no error, and the render answered `rendered: true` and cleared the
+  pending flag while the previous render's search entries stayed. It now answers
+  `rendered: false` with a `source_excluded` error and keeps the target pending; the file's
+  existing search entries are left as they were, not purged. The render also treats any index pass that
+  does not report the file as current as not rendered.
 - **A Hermes mirror render past the 10 MB index limit no longer replaces the file (#3986).**
   `mem_hermes_mirror_apply` caps each entry, not their number, so a target's render could
   pass the largest file the indexer reads. The render replaced the file anyway, the re-index
