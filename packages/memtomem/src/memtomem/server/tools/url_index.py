@@ -119,6 +119,10 @@ async def mem_fetch(
                     valve_text=fetched_text,
                 )
             except PrivacyRejection as exc:
+                # The engine commits a redaction hold over the page's older
+                # chunks before it raises, and no event names that change.
+                if exc.held:
+                    await mark_provenance_incomplete(app, provenance_session_id)
                 app.search_pipeline.invalidate_cache()
                 remedy = privacy_remedy(
                     "mcp", path=exc.path, bypassable=exc.scope != "project_shared"

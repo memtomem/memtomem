@@ -25,9 +25,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   as whole. Each tool now flags the session, and drops the search cache, when a cancellation
   or an error ends it after its append or once its re-index has started, before its write
   ticket is released, as `mem_index` has done since #3895. A `mem_batch_add` that replies
-  with the timed-out-after-append error now flags it too. A batch of only empty entries
-  flags conservatively once its re-index has started, even when that re-index changes
-  nothing.
+  with the timed-out-after-append error now flags it too, and so does a `mem_fetch`
+  refused by the redaction guard after it held the page's older chunks. A batch of only
+  empty entries flags conservatively once its re-index has started, even when that re-index
+  changes nothing.
 - **Hermes memory mirror reads see newly committed entries and revisions when all SQLite
   readers are busy (#2760).** Snapshot and target-state reads now lease a reader for their
   query. Previously they could reuse a connection with an unfinished statement and return

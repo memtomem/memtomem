@@ -1059,3 +1059,48 @@ class TestAllEmptyBatchRewrite:
 
         await _end(app)
         assert _at_end(app.storage, session_id)["provenance_incomplete"] is True
+
+
+class TestFetchRefusalAfterAHold:
+    """A refused re-fetch holds the page's older chunks before it raises."""
+
+    @pytest.mark.asyncio
+    async def test_a_refusal_that_held_older_chunks_flags_the_session(self, write_app, monkeypatch):
+        from memtomem.server.tools.url_index import mem_fetch
+
+        app, mem_dir = write_app
+        session_id = await _start(app)
+        saved = mem_dir / "_fetched" / "page.md"
+
+        async def fake_fetch(url, output_dir, **_kw):
+            saved.parent.mkdir(parents=True, exist_ok=True)
+            text = "# Page\n\nA clean fetched version.\n"
+            saved.write_text(text, encoding="utf-8")
+            return saved, text
+
+        monkeypatch.setattr("memtomem.indexing.url_fetcher.fetch_url_with_text", fake_fetch)
+        ctx = StubCtx(app)
+        first = await mem_fetch(url="https://example.com/page", ctx=ctx)  # type: ignore[arg-type]
+        assert first.startswith("Fetched and indexed"), first
+
+        # The race: the fetch guarded clean text, and another writer changed the
+        # file before the indexer read it. The secret is assembled at runtime.
+        real = app.index_engine.index_file
+
+        async def changed_before_the_read(path, *args, **kwargs):
+            Path(path).write_text("# Page\n\naws " + "AKIA" + "IOSFODNN7EXAMPLE\n", "utf-8")
+            return await real(path, *args, **kwargs)
+
+        monkeypatch.setattr(app.index_engine, "index_file", changed_before_the_read)
+        tickets = _spy_flag(monkeypatch, app)
+        second = await mem_fetch(url="https://example.com/page", ctx=ctx)  # type: ignore[arg-type]
+        assert "NOT indexed" in second, second
+        # The older chunks are held now: a visible change no event names.
+        from memtomem.storage.source_holds import REDACTION_BLOCKED_HOLD
+
+        rows = app.storage._get_db().execute("SELECT reason FROM held_sources").fetchall()
+        assert [row[0] for row in rows] == [REDACTION_BLOCKED_HOLD]
+
+        assert tickets and tickets[0] >= 1
+        await _end(app)
+        assert _at_end(app.storage, session_id)["provenance_incomplete"] is True
