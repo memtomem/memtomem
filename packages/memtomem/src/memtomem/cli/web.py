@@ -425,10 +425,10 @@ def _run_foreground(config: _WebRunConfig) -> None:
 def _startup_failure(app_instance: Any) -> click.ClickException:
     """The error a foreground ``mm web`` ends with when its lifespan failed (#4013).
 
-    A ``ConfigError`` the lifespan kept is shown with the configuration hint,
-    as other commands show one: its public message when it has one, otherwise
-    its text with control characters escaped. Any other failure keeps the
-    generic line; uvicorn has already logged it above.
+    For a ``ConfigError`` the lifespan kept, the message is its public message
+    when it has one, otherwise its text with control characters escaped. The
+    configuration hint other commands print follows it. Any other failure keeps
+    the generic line; uvicorn has already logged it above.
     """
     from memtomem.cli._errors import _hint_for
     from memtomem.errors import ConfigError

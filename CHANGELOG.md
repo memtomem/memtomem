@@ -10,8 +10,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 - **`mm web` ends with the configuration message when storage refuses its configuration at
   startup (#4013).** A `ConfigError` raised while the Web UI opened storage, such as the
   `file:` `storage.sqlite_path` refusal (#3977), was followed by
-  `Web UI failed during startup. See the startup log above.` The final line is now the
-  configuration message, with the configuration hint other commands print. `mm web
+  `Web UI failed during startup. See the startup log above.` The final error is now the
+  configuration message, followed by the configuration hint other commands print. `mm web
   --background` said `did not start within 30s` for a child that had exited within a second
   or two; it now says `Web UI exited during startup (exit code N)` when its wait sees the
   child exit, and keeps the timeout text when the wait ends without seeing one. Uvicorn's

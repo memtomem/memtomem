@@ -1321,7 +1321,7 @@ def test_foreground_escapes_an_unvetted_startup_config_error() -> None:
     # A BEL, not an ANSI sequence: Click strips CSI from non-terminal output,
     # which would hide a missing escape.
     assert "\x07" not in result.output
-    assert "Invalid config section [indexing] in /cfg/" in result.output
+    assert "Invalid config section [indexing] in /cfg/\\x07x.json: bad" in result.output
     assert _CONFIG_HINT in result.output
 
 
@@ -1408,8 +1408,8 @@ def test_background_reports_a_child_that_exited_during_startup(
 def test_background_timeout_is_not_reclassified_by_a_later_exit(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """The wait saw no exit before its deadline; a child that exits afterwards
-    (here: ``poll()`` already answers 1) is still reported as a timeout."""
+    """The wait reported a timeout; an exit first seen by the cleanup's
+    ``poll()`` (here it answers 1) leaves that timeout in place."""
     result = _background_start(monkeypatch, tmp_path, waited=("timeout", None), poll_code=1)
 
     assert result.exit_code == 1, result.output
