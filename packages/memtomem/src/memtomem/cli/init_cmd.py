@@ -1384,12 +1384,39 @@ def _file_uri_db_path(value: str) -> bool:
     return is_file_uri_target(path)
 
 
+def _default_db_path() -> str:
+    """The SQLite DB path init saves when none is given: under the home directory."""
+    return str(Path("~/.memtomem").expanduser() / "memtomem.db")
+
+
+def _default_db_path_refusal() -> str | None:
+    """Why the generated default cannot be saved, or ``None`` when it can (#4022).
+
+    A relative home directory that starts with ``file:`` makes the default a
+    ``file:`` path, which storage refuses at the first open (#3977). On Windows
+    the config directory under that home cannot be created either, so only the
+    home directory is named as the way out there.
+    """
+    default = _default_db_path()
+    if not _file_uri_db_path(default):
+        return None
+    from memtomem.storage.sqlite_backend import FILE_URI_STORE_REFUSAL
+
+    way_out = "Set the home directory to an absolute path"
+    if sys.platform != "win32":
+        way_out += ", or pass --db-path with an absolute path"
+    return (
+        f"{FILE_URI_STORE_REFUSAL}\n"
+        f"  The default path {scrub_text(default)} is under the home directory, which is "
+        f"a relative path starting with `file:`. {way_out}."
+    )
+
+
 def _step_storage(state: dict) -> None:
     from memtomem.storage.sqlite_backend import FILE_URI_STORE_REFUSAL
 
     step_header(state, "Storage")
-    config_dir = Path("~/.memtomem").expanduser()
-    db_default = str(config_dir / "memtomem.db")
+    db_default = _default_db_path()
     while True:
         value = nav_prompt("  SQLite DB path", default=db_default)
         if _file_uri_db_path(value):
@@ -3622,6 +3649,16 @@ def _step_preset_picker(state: dict) -> None:
     if choice == advanced_idx:
         raise _AdvancedSelected()
 
+    if not state.get("_db_path_flag"):
+        refusal = _default_db_path_refusal()
+        if refusal is not None:
+            # Every preset saves the generated default; Advanced asks for the path.
+            click.echo(click.style(f"  {refusal}", fg="red"))
+            if sys.platform != "win32":
+                click.echo(f"  Choose [{advanced_idx}] Advanced to type a database path.")
+            click.echo()
+            raise StepRetry()
+
     state["_preset_choice"] = ordered[choice - 1]
     _apply_preset(state, state["_preset_choice"])
 
@@ -3654,7 +3691,7 @@ def _apply_preset(state: dict, preset_name: str) -> None:
     state["enable_auto_ns"] = spec.enable_auto_ns
     state["default_ns"] = spec.default_namespace
     state["decay_enabled"] = spec.decay_enabled
-    state["db_path"] = str(Path("~/.memtomem").expanduser() / "memtomem.db")
+    state["db_path"] = _default_db_path()
     state["settings_hooks"] = False
     state["_preset_applied"] = preset_name
 
@@ -4054,6 +4091,14 @@ def init(
         from memtomem.storage.sqlite_backend import FILE_URI_STORE_REFUSAL
 
         raise click.BadParameter(FILE_URI_STORE_REFUSAL, param_hint="'--db-path'")
+    # The non-interactive and --preset branches save the generated default when
+    # --db-path is absent (#4022); --non-interactive wins over --advanced. The
+    # picker checks it after a preset is chosen, and Advanced asks for the path.
+    state["_db_path_flag"] = db_path is not None
+    if db_path is None and (non_interactive or preset is not None):
+        refusal = _default_db_path_refusal()
+        if refusal is not None:
+            raise click.UsageError(refusal)
 
     # Explicit requests are checked before wizard steps can create memory
     # directories or settings. --mcp skip / kimi do not inspect Claude.
