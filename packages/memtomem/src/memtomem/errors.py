@@ -1,6 +1,9 @@
 """Custom exceptions for memtomem."""
 
-from typing import Self
+from typing import TYPE_CHECKING, Self
+
+if TYPE_CHECKING:
+    from memtomem.tools.memory_writer import RestoreOutcome
 
 
 class Mem2MemError(Exception):
@@ -211,6 +214,31 @@ class ConfigPathAccessError(ConfigError):
     """A configuration input cannot be inspected to determine which settings apply."""
 
 
+PROJECT_DIR_UNAVAILABLE_MESSAGE = (
+    "An indexing.project_memory_dirs entry is a symbolic link loop, so which project "
+    "memory belongs to cannot be judged. Repair the link, or remove the entry from "
+    "indexing.project_memory_dirs."
+)
+
+
+class ProjectDirUnavailable(RuntimeError):
+    """A registered project directory is a symbolic link loop (#3987).
+
+    Raised where project scope is judged against ``project_memory_dirs``: the
+    project-context lookup and the registration checks. Which project a broken
+    link belonged to is not inferred, so the judgement refuses instead. The
+    message names no path, since the entry may be another project's.
+
+    A :class:`RuntimeError` on purpose, not a :class:`ConfigError`: the
+    refusals that already catch Python 3.12's ``RuntimeError`` for a loop keep
+    catching it, and handlers that remember a ``ConfigError`` and carry on
+    (``PinnedContextStore``'s user-base check) do not swallow it.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(PROJECT_DIR_UNAVAILABLE_MESSAGE)
+
+
 class FeedbackConflictError(ValueError):
     """Raised when relevance feedback would silently overwrite a different judgment.
 
@@ -331,7 +359,18 @@ class NamespaceResolutionError(IndexingError, RetryableError):
     the path for the next debounce window; the startup backfill re-walks the
     affected root with bounded backoff, issue #2021). A comment saying
     "treat this as retryable" would leave all of those to be remembered.
+
+    ``restore_outcome`` is what a rollback did after this error, when the
+    raiser attached it: ``tools/memory_mutation.mutate_source_and_reindex``
+    does, on every path past its write, so the web edit route can say
+    "nothing was changed" only after a restore (#4033). ``None`` means no
+    outcome was attached, not that nothing was written: the MCP twin
+    re-raises this type after a clean restore without setting it.
     """
+
+    # Quoted whole: without ``from __future__ import annotations`` a class-body
+    # annotation is evaluated, and the name is imported for type checking only.
+    restore_outcome: "RestoreOutcome | None" = None
 
 
 class ConfigFragmentError(Mem2MemError):

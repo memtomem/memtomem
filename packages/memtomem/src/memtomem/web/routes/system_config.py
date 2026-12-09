@@ -8,7 +8,7 @@ import logging
 import os
 import subprocess
 import sys
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -1354,16 +1354,42 @@ async def memory_dirs_status(
     ``project_local_*`` the ``project_local`` tier (#2567); a held draft is in
     both. The delete count still includes hidden chunks, because the sweep
     removes them.
-    """
-    from memtomem.indexing.engine import memory_dir_stats, norm_dir_prefix, remove_sweeps_nothing
-    from memtomem.web.source_visibility import load_source_visibility
 
-    visibility = await load_source_visibility(storage, config)
+    When a registered project directory is a symlink loop (#3987), no source's
+    tier can be judged and ``GET /api/sources`` refuses with 409. This route
+    still answers, adding ``visibility_unavailable`` with that refusal's
+    message: every source counts as hidden (``hidden_*`` equals the totals),
+    ``held_*`` is still counted, and ``project_local_*`` reads 0 because the
+    tier is unknown, not because there is none.
+    """
+    from memtomem.errors import ProjectDirUnavailable
+    from memtomem.indexing.engine import memory_dir_stats, norm_dir_prefix, remove_sweeps_nothing
+    from memtomem.storage.sqlite_visibility import hidden_source_paths
+    from memtomem.web.source_visibility import HELD, load_source_visibility
+
+    visibility_unavailable: str | None = None
+    try:
+        visibility = await load_source_visibility(storage, config)
+
+        def hidden_reasons(path: Path) -> Collection[str]:
+            return visibility.check(path)[0]
+
+    except ProjectDirUnavailable as exc:
+        # A looping registered project directory (#3987): no source's tier can
+        # be judged, and ``GET /api/sources`` refuses, so the tree lists
+        # nothing and every source counts as hidden. Held sources are still
+        # known; ``project_local_*`` is not, and reads 0.
+        visibility_unavailable = str(exc)
+        held = frozenset(str(path) for path in await hidden_source_paths(storage))
+
+        def hidden_reasons(path: Path) -> Collection[str]:
+            return (HELD, "unavailable") if str(path) in held else ("unavailable",)
+
     stats = await memory_dir_stats(
         storage,
         config.indexing.all_index_roots(),
         supported_extensions=config.indexing.supported_extensions,
-        hidden_reasons=lambda path: visibility.check(path)[0],
+        hidden_reasons=hidden_reasons,
     )
 
     def _resolved(dirs: Iterable[Path]) -> set[str]:
@@ -1398,6 +1424,8 @@ async def memory_dirs_status(
             if not remove_sweeps_nothing(norm_dir_prefix(key), surviving):
                 delete_count = entry["chunk_count"]
         entry["delete_chunk_count"] = delete_count
+    if visibility_unavailable is not None:
+        return {"dirs": stats, "visibility_unavailable": visibility_unavailable}
     return {"dirs": stats}
 
 

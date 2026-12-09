@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import sqlite3
 import struct
@@ -86,6 +87,28 @@ def resolve_path(p: Path) -> Path:
         return p.resolve()
     except RuntimeError:
         return Path(os.path.realpath(p))
+
+
+# Windows reports a link that loops as ERROR_CANT_RESOLVE_FILENAME, not
+# ``ELOOP``; 3.12's ``Path.resolve()`` raised for both.
+WINERROR_CANT_RESOLVE_FILENAME = 1921
+
+
+def is_link_loop(path: Path) -> bool:
+    """True when following ``path`` fails as a symlink loop does.
+
+    The kernel's answer, so a loop that a later ``..`` in the spelling would
+    lexically erase from a non-strict resolution is still seen. A chain of more
+    links than the kernel follows answers the same way.
+    """
+    try:
+        os.stat(path)
+    except OSError as exc:
+        return (
+            exc.errno == errno.ELOOP
+            or getattr(exc, "winerror", None) == WINERROR_CANT_RESOLVE_FILENAME
+        )
+    return False
 
 
 def join_path_base(base: PurePath, path: PurePath, raw: str) -> PurePath:

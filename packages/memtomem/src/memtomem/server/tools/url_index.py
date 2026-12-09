@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 
 from memtomem.constants import writable_namespace_arg
 from memtomem.errors import ConfigError
@@ -12,6 +13,7 @@ from memtomem.server.error_handler import tool_handler
 from memtomem.server.tool_registry import register
 from memtomem.server.tools._provenance import (
     capture_session_and_namespace,
+    mark_provenance_incomplete,
     record_write_provenance,
 )
 
@@ -103,47 +105,67 @@ async def mem_fetch(
     async with app.write_in_flight():
         # One ``_session_lock`` acquisition for both — see ``_mem_add_core``.
         provenance_session_id, effective_ns = await capture_session_and_namespace(app, namespace)
+        # From the index on, an exit that skips the provenance event — a
+        # cancellation included, which ``except Exception`` would let past — may
+        # leave committed chunks no event names (#3939). Flag inside the gauge,
+        # as ``mem_index`` does: the ticket is released after this.
         try:
-            stats = await app.index_engine.index_file(
-                file_path,
-                namespace=effective_ns,
-                ingress_guarded=True,
-                force_unsafe=force_unsafe,
-                valve_text=fetched_text,
+            try:
+                stats = await app.index_engine.index_file(
+                    file_path,
+                    namespace=effective_ns,
+                    ingress_guarded=True,
+                    force_unsafe=force_unsafe,
+                    valve_text=fetched_text,
+                )
+            except PrivacyRejection as exc:
+                # The engine commits a redaction hold over the page's older
+                # chunks before it raises, and no event names that change.
+                # ``held`` is True once the hold ran, even over no rows; as in
+                # ``mem_add_import``, that can only weaken the session's claim.
+                if exc.held:
+                    await mark_provenance_incomplete(app, provenance_session_id)
+                app.search_pipeline.invalidate_cache()
+                remedy = privacy_remedy(
+                    "mcp", path=exc.path, bypassable=exc.scope != "project_shared"
+                )
+                # Nothing was indexed, so there is no provenance to record.
+                return (
+                    f"Fetched but NOT indexed — blocked by the redaction guard: {url}\n"
+                    f"- Saved to: {file_path}\n"
+                    f"- Secret-pattern hits: {exc.hit_count}. Review the file. {remedy}"
+                )
+
+            # Apply tags if provided
+            if tags and stats.indexed_chunks > 0:
+                chunks = await app.storage.list_chunks_by_source(file_path)
+                updated = []
+                for c in chunks:
+                    merged = set(c.metadata.tags) | set(tags)
+                    if merged != set(c.metadata.tags):
+                        c.metadata = c.metadata.__class__(
+                            **{
+                                **{
+                                    f: getattr(c.metadata, f)
+                                    for f in c.metadata.__dataclass_fields__
+                                },
+                                "tags": tuple(sorted(merged)),
+                            }
+                        )
+                        updated.append(c)
+                if updated:
+                    await app.storage.upsert_chunks(updated)
+
+            await record_write_provenance(
+                app,
+                session_id=provenance_session_id,
+                event_type="fetch",
+                stats=stats,
             )
-        except PrivacyRejection as exc:
+        except (Exception, asyncio.CancelledError):
+            await mark_provenance_incomplete(app, provenance_session_id)
             app.search_pipeline.invalidate_cache()
-            remedy = privacy_remedy("mcp", path=exc.path, bypassable=exc.scope != "project_shared")
-            # Nothing was indexed, so there is no provenance to record.
-            return (
-                f"Fetched but NOT indexed — blocked by the redaction guard: {url}\n"
-                f"- Saved to: {file_path}\n"
-                f"- Secret-pattern hits: {exc.hit_count}. Review the file. {remedy}"
-            )
-
-        # Apply tags if provided
-        if tags and stats.indexed_chunks > 0:
-            chunks = await app.storage.list_chunks_by_source(file_path)
-            updated = []
-            for c in chunks:
-                merged = set(c.metadata.tags) | set(tags)
-                if merged != set(c.metadata.tags):
-                    c.metadata = c.metadata.__class__(
-                        **{
-                            **{f: getattr(c.metadata, f) for f in c.metadata.__dataclass_fields__},
-                            "tags": tuple(sorted(merged)),
-                        }
-                    )
-                    updated.append(c)
-            if updated:
-                await app.storage.upsert_chunks(updated)
-
-        await record_write_provenance(
-            app,
-            session_id=provenance_session_id,
-            event_type="fetch",
-            stats=stats,
-        )
+            raise
 
     app.search_pipeline.invalidate_cache()
 

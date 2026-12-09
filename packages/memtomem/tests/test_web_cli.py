@@ -1466,3 +1466,194 @@ def test_background_times_out_a_live_child_and_cleans_up(
     assert probes, "the readiness loop never ran"
     assert events == ["terminate", "wait"]
     assert not pid_file.exists()
+
+
+# ── #4027: control characters in the startup traceback and the log tail ──
+
+
+def test_shown_lines_escapes_controls_and_keeps_line_breaks() -> None:
+    text = "a\x07b\nc\x1b]0;t\x07\nd\re\x0bf\x85g\u2028h\nünï"
+
+    shown = web_cmd._shown_lines(text)
+
+    assert shown.split("\n") == [
+        "a\\x07b",
+        "c\\x1b]0;t\\x07",
+        "d\\x0de\\x0bf\\xc2\\x85g\\xe2\\x80\\xa8h",
+        "ünï",
+    ]
+
+
+def test_shown_lines_folds_crlf_only_when_asked() -> None:
+    assert web_cmd._shown_lines("a\r\nb", crlf=True) == "a\nb"
+    assert web_cmd._shown_lines("a\r\nb") == "a\\x0d\nb"
+    # A lone CR is escaped either way, so it cannot rewind the line.
+    assert web_cmd._shown_lines("a\rb\r", crlf=True) == "a\\x0db\\x0d"
+
+
+def _exited_background_start(monkeypatch: pytest.MonkeyPatch, log_file: Path):
+    class ExitedChild:
+        pid = 13579
+
+        def poll(self) -> int | None:
+            return 1
+
+    monkeypatch.setattr(web_cmd.subprocess, "Popen", lambda argv, **kwargs: ExitedChild())
+    monkeypatch.setattr(web_cmd, "_wait_for_readiness", lambda *args, **kwargs: ("exited", 1))
+    monkeypatch.setattr(web_cmd, "_cleanup_after_failed_start", lambda: None)
+    with patch("memtomem.cli.web._missing_web_deps", return_value=None):
+        return CliRunner().invoke(web, ["-b", "--port", "18080", "--log-file", str(log_file)])
+
+
+def test_background_escapes_the_log_tail(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    log_file = tmp_path / "web.log"
+    log_file.write_bytes(
+        b"Traceback (most recent call last):\r\n"
+        b"ConfigError: Invalid config section [indexing] in /cfg/\x07x.json: bad\r\n"
+        b"\x1b]0;retitled\x07\r\n"
+        b"last\x0b"
+    )
+
+    result = _exited_background_start(monkeypatch, log_file)
+
+    assert result.exit_code == 1, result.output
+    # BEL and OSC, not CSI alone: Click strips CSI from non-terminal output.
+    assert "\x07" not in result.output and "\x1b" not in result.output
+    tail = result.output[result.output.index("Last log output:\n") :].split("\n")
+    assert tail[1:5] == [
+        "Traceback (most recent call last):",
+        "ConfigError: Invalid config section [indexing] in /cfg/\\x07x.json: bad",
+        "\\x1b]0;retitled\\x07",
+        # A trailing control character is escaped, not trimmed away.
+        "last\\x0b",
+    ]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows file names cannot hold a BEL")
+def test_background_escapes_the_log_path(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    log_dir = tmp_path / "lo\x07gs"
+    log_dir.mkdir()
+
+    result = _exited_background_start(monkeypatch, log_dir / "web.log")
+
+    assert result.exit_code == 1, result.output
+    assert "\x07" not in result.output
+    assert "See log: " + str(tmp_path / "lo\\x07gs" / "web.log") in result.output
+
+
+def _lifespan_messages(app_messages: list[dict]) -> list[dict]:
+    import asyncio
+
+    async def app(scope, receive, send):
+        for message in app_messages:
+            await send(message)
+
+    sent: list[dict] = []
+
+    async def send(message):
+        sent.append(message)
+
+    async def receive():
+        return {}
+
+    wrapped = web_cmd._escape_startup_failure(app)
+    asyncio.run(wrapped({"type": "lifespan"}, receive, send))
+    return sent
+
+
+def test_startup_failure_message_is_escaped_with_its_line_breaks() -> None:
+    failed = {
+        "type": "lifespan.startup.failed",
+        "message": "Traceback:\nConfigError: /cfg/\x07x\x1b[2J\ry.json\n",
+    }
+
+    (sent,) = _lifespan_messages([failed])
+
+    assert sent == {
+        "type": "lifespan.startup.failed",
+        "message": "Traceback:\nConfigError: /cfg/\\x07x\\x1b[2J\\x0dy.json\n",
+    }
+    assert failed["message"].count("\x07") == 1, "the app's own message object is not mutated"
+
+
+def test_other_messages_and_scopes_pass_through_unchanged() -> None:
+    import asyncio
+
+    messages = [
+        {"type": "lifespan.startup.complete"},
+        {"type": "lifespan.startup.failed"},
+        {"type": "lifespan.startup.failed", "message": ""},
+        {"type": "lifespan.shutdown.failed", "message": "raw \x07"},
+    ]
+    sent = _lifespan_messages(messages)
+    assert len(sent) == len(messages)
+    assert all(a is b for a, b in zip(sent, messages))
+
+    http_message = {"type": "http.response.body", "body": b"\x07"}
+    seen: list[object] = []
+
+    async def app(scope, receive, send):
+        seen.append(send)
+        await send(http_message)
+
+    async def send(message):
+        seen.append(message)
+
+    async def receive():
+        return {}
+
+    asyncio.run(web_cmd._escape_startup_failure(app)({"type": "http"}, receive, send))
+    assert seen == [send, http_message] and seen[0] is send
+
+
+_FAILING_LIFESPAN_SCRIPT = """
+import contextlib
+from unittest.mock import patch
+
+from starlette.applications import Starlette
+
+from memtomem.cli import cli
+from memtomem.errors import ConfigError
+
+
+@contextlib.asynccontextmanager
+async def lifespan(app):
+    raise ConfigError("Invalid config section [indexing] in /cfg/\\x07x.json: bad")
+    yield
+
+
+def create_app(**kwargs):
+    return Starlette(lifespan=lifespan)
+
+
+with patch("memtomem.web.app.create_app", create_app):
+    cli(["web", "--host", "127.0.0.1", "--port", "0"], prog_name="mm")
+"""
+
+
+def test_foreground_startup_traceback_is_escaped(tmp_path: Path) -> None:
+    """Real uvicorn, in a child: its ``Config`` reconfigures logging process-wide."""
+    import subprocess
+
+    from _subprocess_env import subprocess_env
+
+    home = tmp_path / "home"
+    home.mkdir()
+    proc = subprocess.run(
+        [sys.executable, "-c", _FAILING_LIFESPAN_SCRIPT],
+        env=subprocess_env(HOME=str(home), USERPROFILE=str(home)),
+        cwd=tmp_path,
+        capture_output=True,
+        timeout=60,
+    )
+    stderr = proc.stderr.decode("utf-8", errors="replace")
+
+    assert proc.returncode == 1, stderr
+    assert "Traceback (most recent call last):" in stderr
+    # The exception line itself, not the echoed ``raise`` source line, which
+    # spells the BEL as a backslash escape on the base too.
+    assert (
+        "memtomem.errors.ConfigError: Invalid config section [indexing] in /cfg/\\x07x.json: bad"
+        in stderr.splitlines()
+    )
+    assert "\x07" not in stderr

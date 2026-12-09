@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import errno
 import json
 import logging
 import os
@@ -2748,8 +2749,69 @@ class TestSimilarChunks:
 
 class TestEditChunkNamespaceLookupFailure:
     """The web twin of the MCP ``mem_edit`` re-raise: a re-index that cannot
-    read the file's stored namespace is transient and rolled back, so the
-    route answers 503 rather than the 500 its generic handler would give."""
+    read the file's stored namespace is transient, so when the rollback
+    restored the file the route answers 503 rather than the 500 its generic
+    handler would give. When the rollback did not restore it, the route says
+    what the restore found instead of "nothing was changed" (#4033): 500 when
+    it failed, 409 when the source was replaced, a removal-worded 503 when the
+    source was gone."""
+
+    @staticmethod
+    def _edit_target(app, tmp_path: Path) -> Path:
+        """A one-span source and its chunk, wired into the mocked storage."""
+        source = tmp_path / "memory.md"
+        source.write_text("## Cache strategy\n\nOld body line.\n", encoding="utf-8")
+        chunk = _make_test_chunk(source=str(source))
+        chunk = chunk.__class__(
+            content=_indexed_body(source, 1, 3),
+            metadata=chunk.metadata.__class__(
+                source_file=source,
+                heading_hierarchy=("## Cache strategy",),
+                tags=chunk.metadata.tags,
+                namespace=chunk.metadata.namespace,
+                start_line=1,
+                end_line=3,
+                source_span_hash=_fixture_span_hash(source, 1, 3),
+            ),
+            id=chunk.id,
+            content_hash=chunk.content_hash,
+            embedding=chunk.embedding,
+            created_at=chunk.created_at,
+            updated_at=chunk.updated_at,
+        )
+        app.state.storage.get_chunk.return_value = chunk
+        return source
+
+    @staticmethod
+    def _fail_first_index(app, source: Path, sabotage):
+        """The first ``index_file`` call (the edit's re-index) runs *sabotage*
+        and raises the returned ``NamespaceResolutionError``, whose text names
+        *source* so that a response echoing it would show the path. Later calls
+        (the rollback re-index) do neither, so they cannot undo or repeat what
+        the first call did to the file. The caller reads ``restore_outcome``
+        off the returned exception."""
+        from memtomem.errors import NamespaceResolutionError
+
+        error = NamespaceResolutionError(f"store down for {source}")
+        calls = 0
+
+        async def index_file(*_args, **_kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                sabotage()
+                raise error
+            return IndexingStats(
+                total_files=1,
+                total_chunks=0,
+                indexed_chunks=0,
+                skipped_chunks=0,
+                deleted_chunks=0,
+                duration_ms=0.0,
+            )
+
+        app.state.index_engine.index_file = AsyncMock(side_effect=index_file)
+        return error
 
     async def test_edit_route_maps_the_failure_to_503(
         self, app, client: AsyncClient, tmp_path: Path
@@ -2780,14 +2842,14 @@ class TestEditChunkNamespaceLookupFailure:
         app.state.index_engine.index_file = AsyncMock(
             side_effect=NamespaceResolutionError("store down")
         )
-        before = source.read_text(encoding="utf-8")
+        before = source.read_bytes()
 
         resp = await client.patch(f"/api/chunks/{CHUNK_ID}", json={"new_content": "Replaced."})
 
         assert resp.status_code == 503, resp.text
         assert "Retry" in resp.json()["detail"]
         # 503 says "nothing was changed" — the rollback is what makes that true.
-        assert source.read_text(encoding="utf-8") == before
+        assert source.read_bytes() == before
 
     async def test_a_permanent_edit_failure_is_still_500(
         self, app, client: AsyncClient, tmp_path: Path
@@ -2821,6 +2883,146 @@ class TestEditChunkNamespaceLookupFailure:
         resp = await client.patch(f"/api/chunks/{CHUNK_ID}", json={"new_content": "Replaced."})
 
         assert resp.status_code == 500, resp.text
+
+    async def test_a_failed_restore_does_not_say_nothing_was_changed(
+        self, app, client: AsyncClient, tmp_path: Path, monkeypatch
+    ):
+        """#4033: the restore raised (any ``OSError``), so the file may hold
+        the edit. The answer must say so, and must not invite a blind retry."""
+        from memtomem.tools import memory_mutation
+        from memtomem.tools.memory_writer import RestoreOutcome
+
+        source = self._edit_target(app, tmp_path)
+        self._fail_first_index(app, source, lambda: None)
+        monkeypatch.setattr(
+            memory_mutation, "restore_pre_image_quietly", lambda *_: RestoreOutcome.failed
+        )
+
+        resp = await client.patch(f"/api/chunks/{CHUNK_ID}", json={"new_content": "Replaced."})
+        assert str(source) not in resp.text  # path-free
+
+        assert resp.status_code == 500, resp.text
+        detail = resp.json()["detail"]
+        assert "nothing was changed" not in detail
+        assert "rollback failed" in detail and "may still hold the edit" in detail
+        # The patched restore wrote nothing back: the edit is what is on disk.
+        assert "Replaced." in source.read_text(encoding="utf-8")
+
+    async def test_a_hard_link_made_after_the_write_is_reported_as_a_failed_restore(
+        self, app, client: AsyncClient, tmp_path: Path
+    ):
+        """#4033 via #4031's refusal, unpatched: a second name linked after the
+        forward write makes the real restore refuse to write back."""
+        links = tmp_path / "links"
+        links.mkdir()
+        probe = links / "probe"
+        probe.write_bytes(b"")
+        try:
+            os.link(probe, links / "probe-2")
+        except OSError as exc:
+            if exc.errno in (errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EXDEV):
+                pytest.skip(f"this filesystem refuses hard links: {exc}")
+            raise
+        source = self._edit_target(app, tmp_path)
+        self._fail_first_index(app, source, lambda: os.link(source, links / "second.md"))
+
+        resp = await client.patch(f"/api/chunks/{CHUNK_ID}", json={"new_content": "Replaced."})
+        assert str(source) not in resp.text  # path-free
+
+        assert resp.status_code == 500, resp.text
+        detail = resp.json()["detail"]
+        assert "nothing was changed" not in detail
+        assert "rollback failed" in detail
+        assert "Replaced." in source.read_text(encoding="utf-8")
+        assert os.stat(source).st_nlink == 2
+
+    async def test_a_source_replaced_after_the_write_is_reported_as_left_as_found(
+        self, app, client: AsyncClient, tmp_path: Path
+    ):
+        """#4033: another file answers to the path now. A directory stands in
+        for it, which the restore recognises on every platform (``EISDIR`` on
+        POSIX, ``EACCES`` on Windows) without relying on inode identity."""
+        source = self._edit_target(app, tmp_path)
+        moved = tmp_path / "moved.md"
+
+        def replace_with_directory() -> None:
+            os.replace(source, moved)
+            source.mkdir()
+
+        self._fail_first_index(app, source, replace_with_directory)
+
+        resp = await client.patch(f"/api/chunks/{CHUNK_ID}", json={"new_content": "Replaced."})
+        assert str(source) not in resp.text  # path-free
+
+        assert resp.status_code == 409, resp.text
+        detail = resp.json()["detail"]
+        assert "nothing was changed" not in detail
+        assert "replaced by another process" in detail and "as found" in detail
+        assert source.is_dir() and not any(source.iterdir())
+        # The file the edit went to keeps it: the rollback could not reach it.
+        assert "Replaced." in moved.read_text(encoding="utf-8")
+
+    async def test_a_regular_file_replacement_is_reported_as_left_as_found(
+        self, app, client: AsyncClient, tmp_path: Path
+    ):
+        """The regular-file variant, which the restore tells apart only by the
+        identity the pre-image read captured; skipped where it captures none."""
+        from memtomem.tools.memory_writer import read_pre_image
+
+        source = self._edit_target(app, tmp_path)
+        if read_pre_image(source).identity is None:
+            pytest.skip("this filesystem reports no file identity")
+        replacement = tmp_path / "replacement.md"
+        replacement_bytes = b"## Someone else's file\r\n"
+        replacement.write_bytes(replacement_bytes)
+        self._fail_first_index(app, source, lambda: os.replace(replacement, source))
+
+        resp = await client.patch(f"/api/chunks/{CHUNK_ID}", json={"new_content": "Replaced."})
+        assert str(source) not in resp.text  # path-free
+
+        assert resp.status_code == 409, resp.text
+        assert "nothing was changed" not in resp.json()["detail"]
+        assert source.read_bytes() == replacement_bytes
+
+    async def test_a_source_moved_away_after_the_write_is_not_reported_as_unchanged(
+        self, app, client: AsyncClient, tmp_path: Path
+    ):
+        """#4033: the source was moved away with the edit in it, and nothing is
+        recreated at the path. Still 503, but without "nothing was changed"."""
+        source = self._edit_target(app, tmp_path)
+        moved = tmp_path / "moved.md"
+        self._fail_first_index(app, source, lambda: os.replace(source, moved))
+
+        resp = await client.patch(f"/api/chunks/{CHUNK_ID}", json={"new_content": "Replaced."})
+        assert str(source) not in resp.text  # path-free
+
+        assert resp.status_code == 503, resp.text
+        detail = resp.json()["detail"]
+        assert "nothing was changed" not in detail
+        assert "missing when the rollback ran" in detail
+        assert "moved file may hold the edit" in detail
+        assert not source.exists()
+        assert "Replaced." in moved.read_text(encoding="utf-8")
+
+    async def test_the_restored_case_carries_its_outcome(
+        self, app, client: AsyncClient, tmp_path: Path
+    ):
+        """The discriminating twin of the cases above, through the same
+        first-call-only fixture: a real restore answers the shared 503, and the
+        outcome reached the route rather than defaulting to ``None``."""
+        from memtomem.tools.memory_writer import RestoreOutcome
+
+        source = self._edit_target(app, tmp_path)
+        before = source.read_bytes()
+        error = self._fail_first_index(app, source, lambda: None)
+
+        resp = await client.patch(f"/api/chunks/{CHUNK_ID}", json={"new_content": "Replaced."})
+        assert str(source) not in resp.text  # path-free
+
+        assert error.restore_outcome is RestoreOutcome.restored
+        assert resp.status_code == 503, resp.text
+        assert "nothing was changed" in resp.json()["detail"]
+        assert source.read_bytes() == before
 
 
 class TestDeleteChunk:
