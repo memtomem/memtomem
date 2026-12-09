@@ -150,6 +150,34 @@ def test_unverified_survivor_keeps_a_missing_source(tmp_path, monkeypatch, other
     assert swept_on_remove(key, str(survivor), []) is owned
 
 
+@pytest.mark.usefixtures("folds_unicode_forms")
+def test_removing_a_case_alias_keeps_a_possibly_folded_key(tmp_path, monkeypatch):
+    base = tmp_path.resolve()
+    original = base / "CAFE\u0301" / "a.md"
+    key = sqlite_helpers.norm_path(original)
+    stored_root, removed = str(base / "CAFÉ"), str(base / "café")
+    assert key == str(Path(stored_root) / "a.md")
+    assert key != str(original)
+    # Both NFC spellings reach the same entry, even when the original NFD
+    # directory that supplied the stored key is a separate entry.
+    identities = {stored_root: (1, 2), removed: (1, 2)}
+    monkeypatch.setattr(sqlite_helpers, "_source_identity", identities.__getitem__)
+    memo = sqlite_helpers.RootMatchCache()
+    assert root_relative_path(key, removed, memo=memo) == "a.md"
+    assert not swept_on_remove(key, str(base), [removed], memo=memo)
+    assert swept_on_remove(key, stored_root, [], memo=memo)
+    assert not swept_on_remove(key, removed, [], memo=memo)
+
+
+def test_removing_a_case_alias_only_checks_differently_spelled_root_components(
+    tmp_path, monkeypatch
+):
+    removed, stored = tmp_path / "café" / "notes", tmp_path / "café" / "NOTES"
+    identities = {str(removed): (1, 1), str(stored): (1, 1)}
+    monkeypatch.setattr(sqlite_helpers, "_source_identity", identities.__getitem__)
+    assert swept_on_remove(str(stored / "résumé.md"), str(removed), [])
+
+
 def test_verified_aliases_use_registration_order_on_every_host(tmp_path, monkeypatch):
     named, alias = str(tmp_path / "Vault"), str(tmp_path / "vault")
     identities = {named: (1, 1), alias: (1, 1)}

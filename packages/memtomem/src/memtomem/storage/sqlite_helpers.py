@@ -15,6 +15,7 @@ from functools import cache, lru_cache
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path, PurePath
+from typing import Literal
 
 from memtomem.models import NamespaceFilter, has_namespace_prefix
 
@@ -353,8 +354,15 @@ class RootMatchCache:
         self.identity = cache(_source_identity)
 
 
+SweepRootRole = Literal["removed", "surviving"]
+
+
 def root_relative_path(
-    target: str, root: str, *, memo: RootMatchCache | None = None, allow_unknown: bool = False
+    target: str,
+    root: str,
+    *,
+    memo: RootMatchCache | None = None,
+    sweep_role: SweepRootRole | None = None,
 ) -> str | None:
     """Return the suffix of a normalized path under a root, or '' for the root itself.
 
@@ -363,9 +371,9 @@ def root_relative_path(
     Each differently spelled directory component must name the same entry on
     disk. Using lstat prevents a new symlink at an old spelling from claiming
     another root's rows. Equal components need no lookup, so a missing child
-    can still be attributed to its existing parent. A deleting caller sets
-    ``allow_unknown`` for surviving roots: a possible owner with unavailable
-    identity keeps the row. A known mismatch in any component rules it out.
+    can still be attributed to its existing parent. In a remove sweep, a
+    surviving root with unavailable identity keeps the row. The removed root
+    can claim a case alias only if each differing key component is form-stable.
     """
     prefix = root if root.endswith(os.sep) else root + os.sep
     if target.startswith(prefix):
@@ -387,6 +395,10 @@ def root_relative_path(
     differences = []
     for depth, (left, right) in enumerate(zip(root_parts, target_parts), 1):
         if left != right:
+            # The stored NFC spelling can reach a different directory from
+            # the NFD name that produced it, even when both NFC aliases agree.
+            if sweep_role == "removed" and not unicodedata.is_normalized("NFD", right):
+                return None
             if _caseless(left) != _caseless(right) and _uppercased(left) != _uppercased(right):
                 return None
             differences.append(depth)
@@ -398,7 +410,7 @@ def root_relative_path(
         root_id = identity(str(Path(*root_parts[:depth])))
         target_id = identity(str(Path(*target_parts[:depth])))
         if root_id is None or target_id is None:
-            if not allow_unknown:
+            if sweep_role != "surviving":
                 return None
         elif root_id != target_id:
             return None

@@ -25,6 +25,7 @@ from memtomem.storage.sqlite_helpers import (
 
 if TYPE_CHECKING:
     from memtomem.storage.base import StorageBackend
+    from memtomem.storage.sqlite_helpers import SweepRootRole
 
 # Re-exported (not redefined) so the four call sites that import it from this
 # module keep working while ``config`` can validate read-only roots with the
@@ -511,14 +512,14 @@ def swept_on_remove(
     """
     folded = fold_path_form(target)
 
-    def under(root: str, *, allow_unknown: bool) -> bool:
+    def under(root: str, role: SweepRootRole) -> bool:
         prefix = os.path.join(fold_path_form(root), "")
         return folded.startswith(prefix) or bool(
-            root_relative_path(target, root, memo=memo, allow_unknown=allow_unknown)
+            root_relative_path(target, root, memo=memo, sweep_role=role)
         )
 
-    return under(removed_prefix, allow_unknown=False) and not any(
-        under(root, allow_unknown=True) for root in surviving_prefixes
+    return under(removed_prefix, "removed") and not any(
+        under(root, "surviving") for root in surviving_prefixes
     )
 
 
