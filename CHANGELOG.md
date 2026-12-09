@@ -25,6 +25,37 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   409 and says the replacement was left as found; a source missing when the rollback ran
   answers 503 and says it was not recreated and a moved file may hold the edit. A restored
   file, or a lookup that failed before the write, keeps the 503.
+- **A cancelled `mem_add`, `mem_batch_add` or `mem_fetch` no longer leaves a session looking
+  complete (#3939).** These tools caught only `Exception` (`mem_fetch` only a redaction
+  refusal) around their re-index, and a cancellation or an error raised by a later step
+  escaped before the provenance event was recorded. A cancellation once the chunks were
+  committed, and for `mem_fetch` an error raised by its re-index or tag merge, ended the
+  call before it recorded the session's `write-v1` event, without setting
+  `provenance_incomplete`, so a drained `mem_session_end` reported the session's provenance
+  as whole. Each tool now flags the session, and drops the search cache, when a cancellation
+  or an error ends it after its append or once its re-index has started, before its write
+  ticket is released, as `mem_index` has done since #3895. A `mem_batch_add` that replies
+  with the timed-out-after-append error now flags it too, and so does a `mem_fetch`
+  refused by the redaction guard once the engine has placed its redaction hold on the page,
+  including, conservatively, a hold with no older chunks to hide. A batch of only empty
+  entries flags conservatively once its re-index has started, even when that re-index
+  changes nothing.
+- **The watcher's delete journal no longer creates an empty database where the store file
+  was removed (#4015).** The journal opened its short-lived writer on the file the backend's
+  writer opened, with permission to create it: a delete callback that arrived while the
+  backend was still open, after the store file was removed from disk, left a new empty
+  database at that path. It now opens that file read-write only, so a missing store is an
+  error the watcher already treats as best-effort, and nothing is created. An in-memory
+  store, which has no file, is refused with a message saying so.
+- **`mm init` refuses its generated SQLite DB path when the home directory makes it a
+  `file:` path (#4022).** With a relative home directory starting with `file:`, the
+  default `~/.memtomem/memtomem.db` became `file:home/.memtomem/memtomem.db`; the preset
+  paths saved it, and storage then refused it at the first open. Without `--db-path`,
+  `--non-interactive` and `--preset` now exit 2 with the storage refusal's text before any
+  step runs or anything is written, and the setup-style picker asks again when a preset is
+  chosen. The Advanced wizard still asks for the path. The message names setting the home
+  directory to an absolute path; off Windows it also offers `--db-path` (and, in the
+  picker, Advanced).
 - **Hermes memory mirror reads see newly committed entries and revisions when all SQLite
   readers are busy (#2760).** Snapshot and target-state reads now lease a reader for their
   query. Previously they could reuse a connection with an unfinished statement and return
@@ -49,6 +80,31 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   config loads. A `--non-interactive` run no longer offers to install missing extras when its
   stdin is a terminal, for `web` as well; it prints the warning. Its pre-write check still
   refuses only for the required extras (`onnx`, `korean`) that its preset and flags select.
+- **A registered project directory that is a symlink loop now makes project-scoped calls
+  refuse cleanly, on every Python (#3987).** On Python 3.12, one looping
+  `indexing.project_memory_dirs` entry, in any project, made `mem_search`, `mem_status`,
+  project-scope `mem_add` / `mem_batch_add`, Pinned Context and the other tools that look up
+  the project context fail with `internal error (RuntimeError: Symlink loop from '<path>')`,
+  naming a path that may be another project's. On 3.13+ the loop was resolved instead: a tier
+  that loops outside its `.memtomem` directory lost its spelling, the current project dropped
+  out of the lookup, and a search with an explicit `scope="project_shared"` returned other
+  projects' rows. Which project a broken link belonged to is not inferred. The project-context
+  lookup and the registration checks (`classify_scope`, the project-tier write check, tier
+  ownership) now refuse with a message that names no path and says to repair the link or
+  remove the entry. A web route that reaches that refusal answers 409 with the same message;
+  on 3.13+ `/api/bootstrap` instead serves its snapshot with no project context, and
+  `/api/memory-dirs/status` still lists the roots, counts every source as hidden (the Sources
+  tree refuses) and adds the message as `visibility_unavailable`. The Home dashboard still
+  renders its other panels, shows the counts `/api/stats` refused as "—", and shows the
+  repair message in place of the recent sources.
+  `mem_status` reports the condition as a `project_dir_unavailable` warning instead of failing.
+  A server bound with `mem_project_bind` keeps its project context, so its searches still read
+  that project; project-scope writes check the tier's registration and refuse there too. This is
+  a behaviour change on 3.13+: until the loop is repaired, these calls refuse where they used to
+  answer, and so does indexing a project-tier file. A queued debounce entry stays queued,
+  within its retry budget, instead of being dropped, and the file watcher keeps an edit
+  pending until the link is repaired. CLI commands run with `--json` answer the refusal in
+  their `{"error": ...}` envelope.
 - **A memory file with more than one hard-linked name is not written in place (#3985).**
   Each name of a hard-linked file took its own lock, so memtomem writers going through two
   names did not wait for each other: an entry appended through one name could be lost under a

@@ -14,10 +14,10 @@ the exception, not 3.12's spelling of the path; on 3.12 the real ``resolve``
 raises first. Each loop is built two ways: a link to itself, and a link to
 another link that loops (whose resolution leaves the configured spelling).
 
-Not covered: a looping ``project_memory_dirs`` entry reached through the
-project-context lookup or the registration check of ``classify_scope``. Those
-judge scope, and a loop that resolves away from its ``.memtomem`` spelling
-would drop the registration there, so on Python 3.12 they still raise.
+Not covered here: a looping ``project_memory_dirs`` entry reached through the
+project-context lookup or the registration checks. Those judge scope, so they
+refuse instead of tolerating the loop (#3987);
+``test_looping_project_tier_scope.py`` covers them.
 """
 
 from __future__ import annotations
@@ -379,8 +379,8 @@ async def test_the_drain_also_keeps_a_source_windows_reports_as_unresolvable(
     3.12's ``Path.resolve()`` raised for both, which kept the entry queued. The
     Windows error is injected for one path so every platform runs the case.
     """
-    from memtomem.cli import indexing as cli_indexing
     from memtomem.cli.indexing import _make_indexer
+    from memtomem.storage import sqlite_helpers
     from memtomem.indexing import debounce
 
     comp, mem_dir = bm25_only_components
@@ -396,7 +396,7 @@ async def test_the_drain_also_keeps_a_source_windows_reports_as_unresolvable(
             raise exc
         return real_stat(path, *args, **kwargs)
 
-    monkeypatch.setattr(cli_indexing.os, "stat", _stat)
+    monkeypatch.setattr(sqlite_helpers.os, "stat", _stat)
 
     result = await debounce.drain_all(indexer=_make_indexer(comp), queue_file=queue_file)
 

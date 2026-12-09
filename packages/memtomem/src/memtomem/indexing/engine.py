@@ -42,6 +42,7 @@ from memtomem.embedding.probe import embed_document_probe
 from memtomem.errors import (
     EmbeddingError,
     NamespaceResolutionError,
+    ProjectDirUnavailable,
     RetryableError,
     StorageError,
     TransactionOwnedError,
@@ -1033,8 +1034,10 @@ class IndexEngine:
                 # transient — the watcher already re-queues on it and
                 # ``mm index`` drives its hook retry off
                 # ``retryable_errors`` — but ``TimeoutError`` is not a
-                # ``RetryableError`` subclass, so name it (#2105).
-                if isinstance(r, RetryableError | TimeoutError):
+                # ``RetryableError`` subclass, so name it (#2105). A looping
+                # registered project directory refuses the file's scope until
+                # the link is repaired, so it is retried too (#3987).
+                if isinstance(r, RetryableError | TimeoutError | ProjectDirUnavailable):
                     retryable_errors.append(msg)
 
         # Aggregate new_chunk_ids across all files — preserves per-file order
@@ -4119,8 +4122,9 @@ class IndexEngine:
                         # ``TimeoutError`` included for the same reason as the
                         # non-stream branch: a sidecar budget overrun is
                         # transient, and the two branches promise one error
-                        # shape (#2105).
-                        if isinstance(exc, RetryableError | TimeoutError):
+                        # shape (#2105), and so does a looping registered
+                        # project directory (#3987).
+                        if isinstance(exc, RetryableError | TimeoutError | ProjectDirUnavailable):
                             retryable_errors.append(f"{fp.name}: {exc}")
                 except BaseException:
                     # Generator was closed (HTTPException, client disconnect,

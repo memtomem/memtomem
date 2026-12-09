@@ -2708,12 +2708,23 @@ async function loadDashboard() {
   // the rest of the dashboard fails to load. Defined in settings-config.js,
   // which the tests-js harness does not load alongside app.js.
   if (typeof _loadHomeInference === 'function') _loadHomeInference();
+  let statsRefusal = null;
   try {
     // /api/sessions and /api/scratch are dev-only — gated below. The
     // namespaces list endpoint is prod-mounted via namespaces_read so
     // the donut + count card render real values in both tiers.
     const [stats, nsData, configData, embStatus, timelineData, memDirsResp, bootstrap] = await Promise.all([
-      api('GET', '/api/stats'),
+      // A looping registered project directory (#3987) refuses the listed
+      // counts with 409. The other panels still load; the counts it refused
+      // read "—" and its repair message takes the recent-sources list below.
+      // Other failures still fail the dashboard.
+      api('GET', '/api/stats').catch((err) => {
+        if (err && err.status === 409) {
+          statsRefusal = err;
+          return {};
+        }
+        throw err;
+      }),
       api('GET', '/api/namespaces').catch(() => ({ namespaces: [] })),
       api('GET', '/api/config'),
       api('GET', '/api/embedding-status').catch(() => null),
@@ -2761,6 +2772,12 @@ async function loadDashboard() {
         : allSources.reduce((sum, s) => sum + (s.file_size || 0), 0)
     );
     qs('home-total-size').textContent = formatBytes(totalSize) || '0 B';
+    if (statsRefusal) {
+      ['home-chunks', 'home-sources', 'home-total-size'].forEach(id => {
+        const el = qs(id);
+        if (el) el.textContent = '—';
+      });
+    }
 
     // Harness stats (sessions + scratch) — dev-only routers. In prod we
     // render zeroes rather than fire 404s on every Home render.
@@ -2795,6 +2812,10 @@ async function loadDashboard() {
 
     // E. Recent Sources (improved)
     _renderHomeRecent(recentSources);
+    if (statsRefusal) {
+      const recentList = qs('home-recent-list');
+      if (recentList) recentList.innerHTML = emptyState('⚠', statsRefusal.message);
+    }
 
     // H. Storage Health — use DB-stored values when available
     _renderStorageHealth(configData, allSources, embStatus);
