@@ -15,6 +15,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **`mm web` escapes control characters in the startup traceback and the background log tail
+  (#4027).** When the Web UI failed at startup, uvicorn printed the lifespan traceback as
+  Starlette formatted it, and `mm web -b` quoted the last 4000 bytes of the child's log as
+  read. An exception text holding a configured path with a control character reached the
+  terminal raw through both. The traceback's failure message and the quoted log tail now
+  show each control character as an escape (`\x07`), with their line breaks kept, and the
+  `See log:` path is escaped the same way. Only the startup failure message is rewritten;
+  uvicorn's other log lines are not escaped.
 - **After an edit was written, the web chunk Save says "nothing was changed" only when the
   rollback restored the file (#4033).** When an edit was written and its re-index then
   failed to read the file's stored namespace, `PATCH /api/chunks/{id}` answered 503 with
