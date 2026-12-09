@@ -211,6 +211,31 @@ class ConfigPathAccessError(ConfigError):
     """A configuration input cannot be inspected to determine which settings apply."""
 
 
+PROJECT_DIR_UNAVAILABLE_MESSAGE = (
+    "An indexing.project_memory_dirs entry is a symbolic link loop, so which project "
+    "memory belongs to cannot be judged. Repair the link, or remove the entry from "
+    "indexing.project_memory_dirs."
+)
+
+
+class ProjectDirUnavailable(RuntimeError):
+    """A registered project directory is a symbolic link loop (#3987).
+
+    Raised where project scope is judged against ``project_memory_dirs``: the
+    project-context lookup and the registration checks. Which project a broken
+    link belonged to is not inferred, so the judgement refuses instead. The
+    message names no path, since the entry may be another project's.
+
+    A :class:`RuntimeError` on purpose, not a :class:`ConfigError`: the
+    refusals that already catch Python 3.12's ``RuntimeError`` for a loop keep
+    catching it, and handlers that remember a ``ConfigError`` and carry on
+    (``PinnedContextStore``'s user-base check) do not swallow it.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(PROJECT_DIR_UNAVAILABLE_MESSAGE)
+
+
 class FeedbackConflictError(ValueError):
     """Raised when relevance feedback would silently overwrite a different judgment.
 
