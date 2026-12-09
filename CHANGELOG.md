@@ -15,6 +15,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **A cancelled `mem_add`, `mem_batch_add` or `mem_fetch` no longer leaves a session looking
+  complete (#3939).** These tools caught only `Exception` (`mem_fetch` only a redaction
+  refusal) around their re-index, and a cancellation or an error raised by a later step
+  escaped before the provenance event was recorded. A cancellation once the chunks were
+  committed, and for `mem_fetch` an error raised by its re-index or tag merge, ended the
+  call before it recorded the session's `write-v1` event, without setting
+  `provenance_incomplete`, so a drained `mem_session_end` reported the session's provenance
+  as whole. Each tool now flags the session, and drops the search cache, when a cancellation
+  or an error ends it after its append or once its re-index has started, before its write
+  ticket is released, as `mem_index` has done since #3895. A `mem_batch_add` that replies
+  with the timed-out-after-append error now flags it too. A batch of only empty entries
+  flags conservatively once its re-index has started, even when that re-index changes
+  nothing.
 - **Hermes memory mirror reads see newly committed entries and revisions when all SQLite
   readers are busy (#2760).** Snapshot and target-state reads now lease a reader for their
   query. Previously they could reuse a connection with an unfinished statement and return
