@@ -187,7 +187,7 @@ How it behaves:
 - A change memtomem accepted but could not render or index yet (the file is held by a privacy
   check, or indexing failed) is kept: the provider asks for the file to be rendered again after
   the first failure wait, and the next write renders it too. Until then a removed entry can
-  still be found by search.
+  still be found by search. A target that is too large to render (below) is not asked for again.
 - With a memtomem server newer than 0.7.17: if indexing starts skipping the mirror file after
   memtomem checked its location (an exclude pattern added meanwhile, for example with
   `mem_config`), the file is rewritten but not re-indexed: its existing search entries are left as
@@ -202,6 +202,12 @@ How it behaves:
   the file and its search entries are left as they are, and the target renders once its
   entries fit: remove or shorten entries in that Hermes memory target to bring it back. A
   server from 0.7.8 through 0.7.17 replaces the file anyway and then fails to index it.
+  The provider warns with that remedy once per Hermes process, memtomem entry name, profile
+  and target, and does not ask for the target to be rendered again, since only a write can
+  make it fit and every write tries the render. A re-render it already asked for after an
+  earlier, different failure stays scheduled.
+  If the write that made it fit could not finish its render, send the target an
+  `"op": "reconcile"` call (shown after this list).
 - The server's processing budget does not cover the wait for memtomem's database writer
   (up to 5 s) or SQLite's own lock wait; a write whose budget ran out by then is refused, not
   stored.
@@ -319,7 +325,8 @@ The provider logs at DEBUG through Hermes's logging, under the logger `memtomem_
 JSON object per event: `initialize`, `prefetch` (outcome and hook time), `probe`, `rpc_done`
 (chunk ids and sources), `rpc_error`, `rpc_unparsed`, `rpc_incompatible`, `preflight`,
 `on_session_switch`, `shutdown`, and for mirroring `mirror_applied`, `mirror_not_rendered`,
-`mirror_rpc_error` and one `mirror_<reason>` event per skipped or dropped write. No log line at
+`mirror_rpc_error` and one `mirror_<reason>` event per skipped or dropped write, or per
+render reply that reports the target too large to render (`mirror_render_too_large`). No log line at
 any level contains the text of your message or of a memory entry. Warnings name the
 configuration key to change.
 
