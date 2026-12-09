@@ -23,7 +23,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   one created even when setup then completed. Both writes now happen right after
   `~/.memtomem/config.json` is written, and only for the last answer given; a run that ends
   before that writes neither. Going back to the directory step and entering the same new path
-  asks "Create it?" again, and a path containing a NUL character is asked for again. A failure
+  asks "Create it?" again, and a path that can never be a directory (one containing a NUL
+  character, or under an existing file) is asked for again. A failure
   to create the directory or write the hooks is now reported after the config is saved, and
   the run goes on, instead of offering retry, back or quit inside the step. Later steps see
   only what already exists: a memory directory still waiting to be created no longer makes

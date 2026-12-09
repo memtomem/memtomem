@@ -180,14 +180,19 @@ class TestAppliedAfterTheConfig:
         memory_dir = tmp_path / "memories"
         # What exists when the report after the config write runs: the writes come
         # before it, so a report that raises cannot skip them.
-        seen_at_report: list[tuple[bool, bool, bool]] = []
+        seen_at_report: list[tuple[bool, bool, bool, bool]] = []
         from memtomem.cli import init_cmd
 
         real_report = init_cmd._emit_preserved_block
 
         def report(*a: object, **k: object) -> None:
             seen_at_report.append(
-                (_config(tmp_path).is_file(), memory_dir.is_dir(), _canonical(tmp_path).is_file())
+                (
+                    _config(tmp_path).is_file(),
+                    memory_dir.is_dir(),
+                    _canonical(tmp_path).is_file(),
+                    _claude_settings(tmp_path).is_file(),
+                )
             )
             real_report(*a, **k)  # type: ignore[arg-type]
 
@@ -201,7 +206,7 @@ class TestAppliedAfterTheConfig:
         assert memory_dir.is_dir()
         assert _canonical(tmp_path).is_file()
         assert len(calls) == 1
-        assert seen_at_report == [(True, True, True)]
+        assert seen_at_report == [(True, True, True, True)]
         assert out.index("  Config: ") < out.index(f"  Created {memory_dir}")
         assert out.index("  Config: ") < out.index("Created .memtomem/settings.json")
 
@@ -241,6 +246,23 @@ class TestAppliedAfterTheConfig:
 
         assert result.exit_code == 0, result.output
         assert "A directory path cannot contain a NUL character." in result.output
+        assert "Setup complete" in result.output
+        assert memory_dir.is_dir()
+        assert _primary_memory_dir(tmp_path) == memory_dir.resolve()
+
+    def test_a_path_under_a_file_is_asked_again_before_anything_is_saved(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _setup(tmp_path, monkeypatch)
+        blocker = tmp_path / "notes.md"
+        blocker.write_text("not a directory\n", encoding="utf-8")
+        memory_dir = tmp_path / "memories"
+        answers = ["1", "n", str(blocker / "child"), str(memory_dir), "y", *_MIDDLE, "n", "3"]
+        result = _invoke(["--advanced"], answers)
+
+        assert result.exit_code == 0, result.output
+        assert f"'{blocker}' is not a directory" in result.output
+        assert result.output.count("doesn't exist. Create it?") == 1, result.output
         assert "Setup complete" in result.output
         assert memory_dir.is_dir()
         assert _primary_memory_dir(tmp_path) == memory_dir.resolve()

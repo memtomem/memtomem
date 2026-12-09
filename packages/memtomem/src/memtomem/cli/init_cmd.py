@@ -1047,20 +1047,44 @@ def _step_reranker(state: dict) -> None:
     click.echo()
 
 
+def _non_directory_ancestor(path: Path) -> Path | None:
+    """The nearest existing ancestor of *path* when it is not a directory (a regular
+    file, say), else ``None``. Under such an ancestor ``mkdir`` can never succeed.
+    An ancestor that cannot be inspected is not judged here: the create step reports
+    whatever ``mkdir`` then raises."""
+    for parent in path.parents:
+        try:
+            if parent.exists():
+                return None if parent.is_dir() else parent
+        except OSError:
+            return None
+    return None
+
+
 def _step_memory_dir(state: dict) -> None:
     step_header(state, "Memory Directory")
     # Every visit decides afresh: going back and choosing another path must not
     # leave the earlier path to be created (#4023).
     state.pop("_create_memory_dir", None)
     click.echo("  Where are the files you want to index?")
+    # A path that can never be a directory is asked for again here, so it is neither
+    # saved to the config nor left to fail after the config is written (#4023).
     while True:
         memory_dir = nav_prompt("  Directory", default="~/memories")
-        # The OS cannot name such a path; asked again here so it is neither saved to
-        # the config nor left to fail after the config is written (#4023).
-        if "\x00" not in memory_dir:
+        if "\x00" in memory_dir:
+            click.secho("  A directory path cannot contain a NUL character.", fg="red")
+            continue
+        memory_path = Path(memory_dir).expanduser()
+        if memory_path.exists():
             break
-        click.secho("  A directory path cannot contain a NUL character.", fg="red")
-    memory_path = Path(memory_dir).expanduser()
+        blocking = _non_directory_ancestor(memory_path)
+        if blocking is None:
+            break
+        click.secho(
+            f"  '{scrub_text(str(blocking))}' is not a directory, so no directory can be "
+            "created under it.",
+            fg="red",
+        )
     if not memory_path.exists():
         create = nav_confirm(f"  '{memory_dir}' doesn't exist. Create it?", default=True)
         if create:
