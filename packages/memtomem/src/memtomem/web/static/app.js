@@ -2713,7 +2713,14 @@ async function loadDashboard() {
     // namespaces list endpoint is prod-mounted via namespaces_read so
     // the donut + count card render real values in both tiers.
     const [stats, nsData, configData, embStatus, timelineData, memDirsResp, bootstrap] = await Promise.all([
-      api('GET', '/api/stats'),
+      // A looping registered project directory (#3987) refuses the listed
+      // counts with 409: the Sources tree lists nothing then, so the cards
+      // read empty while the other panels still load. Other failures still
+      // fail the dashboard.
+      api('GET', '/api/stats').catch((err) => {
+        if (err && err.status === 409) return {};
+        throw err;
+      }),
       api('GET', '/api/namespaces').catch(() => ({ namespaces: [] })),
       api('GET', '/api/config'),
       api('GET', '/api/embedding-status').catch(() => null),

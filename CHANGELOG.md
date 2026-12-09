@@ -32,7 +32,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   remove the entry. A web route that reaches that refusal answers 409 with the same message;
   on 3.13+ `/api/bootstrap` instead serves its snapshot with no project context, and
   `/api/memory-dirs/status` still lists the roots, counts every source as hidden (the Sources
-  tree refuses) and adds the message as `visibility_unavailable`.
+  tree refuses) and adds the message as `visibility_unavailable`. The Home dashboard reads
+  the refused `/api/stats` as empty and still renders its other panels.
   `mem_status` reports the condition as a `project_dir_unavailable` warning instead of failing.
   A server bound with `mem_project_bind` keeps its project context, so its searches still read
   that project; project-scope writes check the tier's registration and refuse there too. This is
