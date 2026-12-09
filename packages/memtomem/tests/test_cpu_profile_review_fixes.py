@@ -301,7 +301,7 @@ def test_state_refuses_a_row_missing_its_vector(tmp_path):
 
 
 def test_state_hash_excludes_the_completeness_column(tmp_path):
-    """The validity flag must not become part of the pinned state."""
+    """Pin the chunk hash and metadata. The body and completeness flag are excluded."""
     source = tmp_path / "a.md"
     db = _receipt_db(with_vec=False)
     rowid = _insert_chunk(db, source, "c1")
@@ -309,13 +309,54 @@ def test_state_hash_excludes_the_completeness_column(tmp_path):
     state = source_receipt.state(db, source, 0)
     assert state is not None
     rows = db.execute(
-        "SELECT rowid, id, content, content_hash, heading_hierarchy, retrieval_context,"
+        "SELECT rowid, id, content_hash, heading_hierarchy, retrieval_context,"
         " namespace, tags, valid_from_unix, valid_to_unix, scope, project_root, start_line,"
         " end_line, source_read_only, source_span_hash, redaction_count"
         " FROM chunks WHERE source_file=? ORDER BY id",
         (norm_path(source),),
     ).fetchall()
     assert state[0] == source_receipt.digest([list(row) for row in rows])
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("write", ["update", "replace", "move_back"])
+async def test_receipt_refuses_new_spelling_of_same_chunk_hash(bm25_only_components, write):
+    comp, directory = bm25_only_components
+    source = directory / "coffee.md"
+    source.write_text("Café", encoding="utf-8")
+    assert not (await comp.index_engine.index_file(source)).errors
+    key = norm_path(source)
+    db = comp.storage._get_db()
+    source_hash, policy = db.execute(
+        "SELECT source_hash, policy FROM source_index_receipts WHERE source_file=?", (key,)
+    ).fetchone()
+    rowid, body = db.execute(
+        "SELECT rowid, content FROM chunks WHERE source_file=?", (key,)
+    ).fetchone()
+    new_body = body.replace("é", "e\u0301")
+    assert new_body != body
+
+    # Upserts write the body even when only metadata changed. Keep that receipt.
+    db.execute("UPDATE chunks SET content=content WHERE rowid=?", (rowid,))
+    assert source_receipt.reusable(db, key, source_hash, policy, 0) == 1
+
+    if write == "replace":
+        # A replacement can reuse the certified rowid and every pinned field.
+        db.execute("CREATE TEMP TABLE replacement AS SELECT * FROM chunks WHERE rowid=?", (rowid,))
+        db.execute("UPDATE replacement SET content=?", (new_body,))
+        columns = [row[1] for row in db.execute("PRAGMA table_info(chunks)")]
+        db.execute(
+            f"INSERT OR REPLACE INTO chunks (rowid, {', '.join(columns)}) SELECT ?, * FROM replacement",
+            (rowid,),
+        )
+    elif write == "move_back":
+        db.execute("UPDATE chunks SET source_file='elsewhere' WHERE rowid=?", (rowid,))
+        db.execute("UPDATE chunks SET content=? WHERE rowid=?", (new_body, rowid))
+        db.execute("UPDATE chunks SET source_file=? WHERE rowid=?", (key, rowid))
+    else:
+        db.execute("UPDATE chunks SET content=? WHERE rowid=?", (new_body, rowid))
+
+    assert source_receipt.reusable(db, key, source_hash, policy, 0) is None
 
 
 def test_content_hash_matches_plain_sha256():

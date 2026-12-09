@@ -28,7 +28,7 @@ from memtomem.source_provenance import (
     ReadOnlySourceError,
     UNMANAGED_SOURCE_DETAIL,
     UnmanagedSourceError,
-    RewriteTooLargeError,
+    RewriteRefusedError,
     StaleSourceProvenanceError,
     UnsupportedSourceError,
     excluded_after_write_notice,
@@ -1084,10 +1084,10 @@ async def delete_chunk(
                     raise HTTPException(
                         status_code=409, detail=STALE_SOURCE_PROVENANCE_DETAIL
                     ) from exc
-                except RewriteTooLargeError as exc:
+                except RewriteRefusedError as exc:
                     # Ahead of the ``OSError`` arm below, whose 503 invites a
                     # retry that meets the same file. Raised inside the rewrite
-                    # before a byte was written (#3843).
+                    # before a byte was written (#3843, #3985).
                     mutation_attempted = False
                     raise HTTPException(status_code=409, detail=str(exc)) from exc
                 except ValueError as exc:

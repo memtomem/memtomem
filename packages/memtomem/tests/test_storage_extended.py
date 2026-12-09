@@ -1515,7 +1515,7 @@ async def test_get_chunks_batch_splits_into_statements_of_the_configured_size(st
     await storage.upsert_chunks(stored)
 
     monkeypatch.setattr(sqlite_backend, "_SQL_MAX_PARAMS", 3)
-    real_db = storage._get_read_db()
+    real_db = storage._read_pool[0]
     seen: list[int] = []
 
     class _Counting:
@@ -1527,7 +1527,7 @@ async def test_get_chunks_batch_splits_into_statements_of_the_configured_size(st
                 seen.append(len(params))
             return real_db.execute(sql, params)
 
-    monkeypatch.setattr(storage, "_get_read_db", lambda: _Counting())
+    monkeypatch.setattr(storage, "_read_pool", [_Counting()])
 
     found = await storage.get_chunks_batch([c.id for c in stored])
 
@@ -1549,7 +1549,7 @@ async def test_get_chunks_batch_binds_repeated_ids_once(storage, monkeypatch):
     await storage.upsert_chunks([chunk])
 
     monkeypatch.setattr(sqlite_backend, "_SQL_MAX_PARAMS", 900)
-    real_db = storage._get_read_db()
+    real_db = storage._read_pool[0]
     seen: list[int] = []
 
     class _Counting:
@@ -1561,7 +1561,7 @@ async def test_get_chunks_batch_binds_repeated_ids_once(storage, monkeypatch):
                 seen.append(len(params))
             return real_db.execute(sql, params)
 
-    monkeypatch.setattr(storage, "_get_read_db", lambda: _Counting())
+    monkeypatch.setattr(storage, "_read_pool", [_Counting()])
 
     found = await storage.get_chunks_batch([chunk.id] * 2000)
 

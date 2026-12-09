@@ -3,7 +3,7 @@
 These methods used to read through ``_get_db``: inside ``transaction()`` they saw
 the owner's uncommitted writes, and from any other task they were refused with
 ``TransactionOwnedError`` until the owner finished. They now read through
-``_get_txn_read_db``, which keeps the first behavior and replaces the second
+``_lease_txn_read_db``, which keeps the first behavior and replaces the second
 with a read of the last committed state.
 """
 
@@ -129,9 +129,8 @@ def pool_reader_mid_statement(storage, monkeypatch):
     """Pin the pool to one connection with another reader's statement still open.
 
     SQLite keeps a connection's read transaction, and so its snapshot, until
-    every statement on it is finished. Pool connections are shared across
-    threads, so a read can land on a connection where another thread is still
-    iterating a result, and see nothing committed since that statement began.
+    every statement on it is finished. Bypass checkout here to pin an old
+    snapshot on the pool and distinguish writer reads from pooled reads.
     """
     reader = storage._read_pool[0]
     monkeypatch.setattr(storage, "_read_pool", [reader])

@@ -3346,10 +3346,47 @@ _PROJECT_SCOPE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 
+def resolve_registered_project_dir(d: Path | str) -> Path:
+    """One ``project_memory_dirs`` entry resolved, for judging project scope.
+
+    Raises :class:`~memtomem.errors.ProjectDirUnavailable` when the entry is a
+    symlink loop (#3987): following its configured spelling or its resolution
+    fails as a loop does, or Python 3.12's ``resolve()`` raises for one. Which
+    project a looping entry belonged to is not inferred — its resolution can
+    leave the ``.memtomem`` spelling and drop the registration, and a context
+    of ``None`` under an explicit scope filter reads every project's rows — so
+    the judgement refuses. The error names no path, and the 3.12 error, which
+    does, is suppressed as its context, so a logged traceback does not print it.
+    Another resolution error propagates as before, and so does a ``~user`` that
+    cannot be expanded.
+    """
+    from memtomem.errors import ProjectDirUnavailable
+    from memtomem.storage.sqlite_helpers import is_link_loop
+
+    spelled = Path(str(d)).expanduser()
+    if is_link_loop(spelled):
+        raise ProjectDirUnavailable()
+    try:
+        resolved = spelled.resolve()
+    except RuntimeError:
+        raise ProjectDirUnavailable() from None
+    # Both again after resolving: a link that starts looping between the first
+    # probe and ``resolve()`` can be erased from the result by a ``..`` after
+    # it, so the resolution alone may look healthy. A relink after this point
+    # is not seen, as for any path check.
+    if is_link_loop(spelled) or is_link_loop(resolved):
+        raise ProjectDirUnavailable()
+    return resolved
+
+
 def resolve_project_memory_dirs(dirs: Iterable[Path | str]) -> frozenset[Path]:
     """Resolve the registered project roots once, for a batch of
-    :func:`classify_scope` calls that share one config."""
-    return frozenset(Path(str(d)).expanduser().resolve() for d in dirs)
+    :func:`classify_scope` calls that share one config.
+
+    Raises :class:`~memtomem.errors.ProjectDirUnavailable` for a looping entry
+    (:func:`resolve_registered_project_dir`).
+    """
+    return frozenset(resolve_registered_project_dir(d) for d in dirs)
 
 
 def classify_scope(

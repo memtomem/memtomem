@@ -299,9 +299,15 @@ async def get_bootstrap_state(request: Request) -> dict[str, Any]:
             str(Path(p).expanduser().resolve()) for p in config.indexing.read_only_memory_dirs
         ]
         db_path = str(Path(config.storage.sqlite_path).expanduser().resolve())
+        from memtomem.errors import ProjectDirUnavailable
         from memtomem.runtime.project_context import _resolve_project_context_from_dirs
 
-        root = _resolve_project_context_from_dirs(config.indexing.project_memory_dirs)
+        # A looping registered directory refuses the lookup (#3987); this
+        # snapshot is for diagnosis, so it is still served, with no context.
+        try:
+            root = _resolve_project_context_from_dirs(config.indexing.project_memory_dirs)
+        except ProjectDirUnavailable:
+            root = None
         project_context_root = str(root) if root is not None else None
     if storage is not None:
         mismatch = getattr(storage, "embedding_mismatch", None) is not None

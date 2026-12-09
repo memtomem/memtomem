@@ -20,7 +20,7 @@ from watchdog.observers import Observer
 from watchdog.observers.polling import PollingObserver
 
 from memtomem.config import IndexingConfig
-from memtomem.errors import NamespaceResolutionError, RetryableError
+from memtomem.errors import NamespaceResolutionError, ProjectDirUnavailable, RetryableError
 from memtomem.storage.base import WRITER_WAIT_S
 from memtomem.storage.source_holds import RELINKED_HOLD
 from memtomem.storage.sqlite_helpers import (
@@ -1846,6 +1846,12 @@ class FileWatcher:
             # and the index wrote nothing (#3180). The retry holds the leaf's
             # own rows (``_hold_relinked_leaf``) before indexing through the link.
             logger.warning("Auto-reindex deferred for %s: %s", file_path.name, exc)
+            return file_path
+        except ProjectDirUnavailable as exc:
+            # A registered project directory is a symlink loop (#3987), so the
+            # file's scope cannot be judged. Repairing the link ends it; the
+            # edit stays pending until then instead of being dropped.
+            logger.warning("Auto-reindex deferred for %s: %s; will retry", file_path.name, exc)
             return file_path
         except Exception as exc:
             logger.error("Auto-reindex failed for %s: %s", file_path, exc)

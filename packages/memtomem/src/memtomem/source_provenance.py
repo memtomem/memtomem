@@ -124,23 +124,59 @@ class UnsupportedSourceError(OSError):
     """
 
 
-class RewriteTooLargeError(UnsupportedSourceError):
-    """A rewrite refused at its own read or before its write: the size limit, nothing written.
+def hard_linked_source_detail(links: int) -> str:
+    """The refusal for an in-place write to a file with ``links`` hard-linked names (#3985).
+
+    No symlink advice: the explicit-file appenders refuse a symlinked path, and
+    an edit by chunk ID refuses a stored source that became a link, so a name
+    turned into a symlink would stay unwritable.
+    """
+    return (
+        f"source_hard_linked: the source file has {links} hard-linked names, and memtomem "
+        "does not keep writes through different names from overwriting each other, so nothing "
+        "was written. Keep one name and remove the others, then retry through the name you "
+        "kept; if the entries to change were indexed under a removed name, reindex the kept "
+        "name first."
+    )
+
+
+class RewriteRefusedError(UnsupportedSourceError):
+    """A rewrite refused at its own read or before its write, with nothing written.
 
     Raised inside the rewrite, after the pre-image was read, so the callers'
-    rollback must not restore that pre-image: the file may have grown since,
-    and restoring would overwrite what another writer added.
+    rollback must not restore that pre-image: the file may have changed since,
+    and restoring would overwrite what another writer put there. The callers
+    catch this class; the subclasses say why.
     """
 
 
-class AppendTooLargeError(UnsupportedSourceError):
-    """An append refused at its own open: the size limit, nothing written (#3916).
+class RewriteTooLargeError(RewriteRefusedError):
+    """A rewrite refused for the size limit (#3843)."""
+
+
+class RewriteHardLinkedError(RewriteRefusedError):
+    """A rewrite refused because the file has more than one hard-linked name (#3985)."""
+
+
+class AppendRefusedError(UnsupportedSourceError):
+    """An append refused at its own open, with nothing written.
+
+    Not a ``SourceChangedError``: the file is the one that was judged, so the
+    callers neither hold it as relinked nor roll anything back. The callers
+    catch this class; the subclasses say why.
+    """
+
+
+class AppendTooLargeError(AppendRefusedError):
+    """An append refused for the size limit (#3916).
 
     The re-index after an append skips a source past the size the indexer
-    reads, so the entry would be on disk and not searchable. Not a
-    ``SourceChangedError``: the file is the one that was judged, so the
-    callers neither hold it as relinked nor roll anything back.
+    reads, so the entry would be on disk and not searchable.
     """
+
+
+class AppendHardLinkedError(AppendRefusedError):
+    """An append refused because the file has more than one hard-linked name (#3985)."""
 
 
 EXCLUDED_SOURCE_DETAIL = (

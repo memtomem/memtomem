@@ -158,8 +158,10 @@ def state_as_stored(db: Any, source_key: str, dimension: int) -> tuple[str, int]
     vector_term = (
         " OR NOT EXISTS (SELECT 1 FROM chunks_vec v WHERE v.rowid=c.rowid)" if dimension else ""
     )
+    # The stored hash covers NFC-normalized content. SQLite invalidates the
+    # receipt on a body change even when the two spellings hash alike.
     rows = db.execute(
-        f"""SELECT c.rowid, c.id, c.content, c.content_hash, c.heading_hierarchy,
+        f"""SELECT c.rowid, c.id, c.content_hash, c.heading_hierarchy,
         c.retrieval_context, c.namespace, c.tags, c.valid_from_unix, c.valid_to_unix,
         c.scope, c.project_root, c.start_line, c.end_line, c.source_read_only,
         c.source_span_hash, c.redaction_count,

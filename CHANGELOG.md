@@ -5,8 +5,38 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Changed
+
+- **A plain index pass checks unchanged sources faster (#2759).** It verifies each chunk
+  using its stored content hash and metadata. After upgrading, the next plain index pass
+  re-chunks each source once to renew its receipt. Unchanged chunks keep their embeddings.
+  Until that pass, `mem_dedup_remove` refuses a source with an old receipt; run
+  `mm index <file>` to renew it.
+
 ### Fixed
 
+- **`mm init` refuses its generated SQLite DB path when the home directory makes it a
+  `file:` path (#4022).** With a relative home directory starting with `file:`, the
+  default `~/.memtomem/memtomem.db` became `file:home/.memtomem/memtomem.db`; the preset
+  paths saved it, and storage then refused it at the first open. Without `--db-path`,
+  `--non-interactive` and `--preset` now exit 2 with the storage refusal's text before any
+  step runs or anything is written, and the setup-style picker asks again when a preset is
+  chosen. The Advanced wizard still asks for the path. The message names setting the home
+  directory to an absolute path; off Windows it also offers `--db-path` (and, in the
+  picker, Advanced).
+- **Hermes memory mirror reads see newly committed entries and revisions when all SQLite
+  readers are busy (#2760).** Snapshot and target-state reads now lease a reader for their
+  query. Previously they could reuse a connection with an unfinished statement and return
+  an older revision or report that a newly created target was missing.
+- **The `memtomem-memory` Hermes provider warns about a mirror target too large to render
+  and stops asking for it again (#4017).** Since #3986 the server answers such a render
+  `rendered: false` with a `source_too_large` error. The provider treated it like any other
+  unrendered reply: it asked for a re-render after every cooldown for as long as the session
+  ran, the server refused each one after reading and rendering the whole target, and nothing
+  told the Hermes user. The provider now warns once per Hermes process, memtomem entry name,
+  profile and target, naming the remedy (remove or shorten entries in that target until they
+  fit), logs the error by name, and asks for no re-render; each write tries the render
+  again. A re-render already scheduled for an earlier, different failure stays scheduled.
 - **`mm init` names the `onnx` extra that a kept fastembed reranker needs when the environment
   already exists (#3776).** A rerun without `--fresh` keeps the `rerank` section of the
   existing `config.json` when the wizard does not set one, as the minimal preset does not. The
@@ -18,6 +48,53 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   config loads. A `--non-interactive` run no longer offers to install missing extras when its
   stdin is a terminal, for `web` as well; it prints the warning. Its pre-write check still
   refuses only for the required extras (`onnx`, `korean`) that its preset and flags select.
+- **A registered project directory that is a symlink loop now makes project-scoped calls
+  refuse cleanly, on every Python (#3987).** On Python 3.12, one looping
+  `indexing.project_memory_dirs` entry, in any project, made `mem_search`, `mem_status`,
+  project-scope `mem_add` / `mem_batch_add`, Pinned Context and the other tools that look up
+  the project context fail with `internal error (RuntimeError: Symlink loop from '<path>')`,
+  naming a path that may be another project's. On 3.13+ the loop was resolved instead: a tier
+  that loops outside its `.memtomem` directory lost its spelling, the current project dropped
+  out of the lookup, and a search with an explicit `scope="project_shared"` returned other
+  projects' rows. Which project a broken link belonged to is not inferred. The project-context
+  lookup and the registration checks (`classify_scope`, the project-tier write check, tier
+  ownership) now refuse with a message that names no path and says to repair the link or
+  remove the entry. A web route that reaches that refusal answers 409 with the same message;
+  on 3.13+ `/api/bootstrap` instead serves its snapshot with no project context, and
+  `/api/memory-dirs/status` still lists the roots, counts every source as hidden (the Sources
+  tree refuses) and adds the message as `visibility_unavailable`. The Home dashboard still
+  renders its other panels, shows the counts `/api/stats` refused as "—", and shows the
+  repair message in place of the recent sources.
+  `mem_status` reports the condition as a `project_dir_unavailable` warning instead of failing.
+  A server bound with `mem_project_bind` keeps its project context, so its searches still read
+  that project; project-scope writes check the tier's registration and refuse there too. This is
+  a behaviour change on 3.13+: until the loop is repaired, these calls refuse where they used to
+  answer, and so does indexing a project-tier file. A queued debounce entry stays queued,
+  within its retry budget, instead of being dropped, and the file watcher keeps an edit
+  pending until the link is repaired. CLI commands run with `--json` answer the refusal in
+  their `{"error": ...}` envelope.
+- **A memory file with more than one hard-linked name is not written in place (#3985).**
+  Each name of a hard-linked file took its own lock, so memtomem writers going through two
+  names did not wait for each other: an entry appended through one name could be lost under a
+  chunk edit or delete through the other, and two appends could together take the file past
+  the 10 MB index limit. Appends, chunk edits and deletes that remove source lines now refuse a
+  file whose open descriptor reports more than one link, with a `source_hard_linked` error
+  that names the count; nothing is written. The rollback of an edit that failed for another
+  reason does not write such a file back either: it is reported as a failed rollback, and the
+  file keeps whatever the edit left. Upgrade note: a memory file hard-linked on purpose now
+  refuses those writes until only one name is left. Keep one name, remove the others and retry
+  through the name kept; reindex it first if the entries were indexed under a removed name.
+  Index-only deletes, reads and search are unaffected, and so are writers that replace the
+  file instead of writing it in place, such as the Hermes mirror render.
+- **`mm web` ends with the configuration message when storage refuses its configuration at
+  startup (#4013).** A `ConfigError` raised while the Web UI opened storage, such as the
+  `file:` `storage.sqlite_path` refusal (#3977), was followed by
+  `Web UI failed during startup. See the startup log above.` The final error is now the
+  configuration message, followed by the configuration hint other commands print. `mm web
+  --background` said `did not start within 30s` for a child that had exited within a second
+  or two; it now says `Web UI exited during startup (exit code N)` when its wait sees the
+  child exit, and keeps the timeout text when the wait ends without seeing one. Uvicorn's
+  startup traceback is still printed above the final line.
 - **`mem_dedup_remove` relies only on index receipts marked by the version that wrote them
   (#4002).** A receipt filed under another file's key by #3991's race stays in the
   store after an upgrade. Once that file came to hold the same bytes, the removal check

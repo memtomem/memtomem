@@ -22,12 +22,15 @@ from uuid import uuid4
 
 from memtomem.source_provenance import (
     SOURCE_NOT_REGULAR_DETAIL,
+    AppendHardLinkedError,
     AppendTooLargeError,
+    RewriteHardLinkedError,
     RewriteTooLargeError,
     StaleSourceProvenanceError,
     UnsupportedSourceError,
     append_source_too_large_detail,
     append_too_large_detail,
+    hard_linked_source_detail,
     rewrite_too_large_detail,
     source_span_hash,
     source_too_large_detail,
@@ -58,7 +61,10 @@ class RestoreOutcome(StrEnum):
     """A different file now answers to the path — it was left exactly as found."""
 
     failed = "failed"
-    """The restore itself failed; logged, never raised. The file may hold the mutation."""
+    """The restore failed, or was not done on a hard-linked file; logged, never raised.
+
+    The file may hold the mutation.
+    """
 
 
 @dataclass(frozen=True, slots=True)
@@ -424,8 +430,19 @@ def append_blocks(file_path: Path, blocks: Sequence[str], *, judged: JudgedSourc
     open descriptor right before the write, since the file can have grown
     since the preflight read it. The ``fstat`` and the write are still two
     operations: a writer that does not take this source's sidecar (another
-    program, or a memtomem writer through a hard-linked alias, whose sidecar
-    is another path's) can grow the file between them.
+    program) can grow the file between them.
+
+    **A file with more than one hard-linked name is not written** (#3985),
+    judged on the same descriptor before the size: each name takes its own
+    sidecar (:func:`~memtomem.context._atomic.memory_lock_path` resolves
+    symlinks, and a hard link has nothing to resolve to), so writers through
+    two names would not exclude each other. The count is the one this ``fstat``
+    reads: a cooperating writer whose ``fstat`` comes after a second name
+    appeared refuses, so while the names stay put no two of them write. A name
+    linked and the old one removed between another writer's ``fstat`` and its
+    write is not seen. This includes a file this call created, which another
+    process can link before the ``fstat``; it stays, holding none of this
+    append's bytes, as it does after a size refusal on that descriptor.
     """
     if not blocks:
         return Appended("", WrittenSource(judged.source_path, judged.identity))
@@ -439,6 +456,8 @@ def append_blocks(file_path: Path, blocks: Sequence[str], *, judged: JudgedSourc
         handle = _create_judged(judged.source_path)
     with handle:
         info = os.fstat(handle.fileno())
+        if info.st_nlink > 1:
+            raise AppendHardLinkedError(hard_linked_source_detail(info.st_nlink))
         _refuse_too_large_append(info.st_size, size)
         handle.write(text)
     identity = None if info.st_ino == 0 else (info.st_dev, info.st_ino)
@@ -594,8 +613,10 @@ def _open_same_file(
     removed since is not recreated. The descriptor must be a regular file with
     ``identity``: a symlink put at the path since leads to another inode and
     is refused, while a path that led through a link all along opens the same
-    inode and keeps working. Same inode through another link passes, as it
-    does for :func:`_rewrite_in_place`.
+    inode and keeps working. Same inode through another hard-linked name passes
+    the open, as it does for :func:`_rewrite_in_place`; the append then refuses
+    such a file on this descriptor (:func:`append_blocks`), while the re-index
+    read reads it.
 
     Where the filesystem gives no identity (``st_ino == 0``), the path is
     required to resolve to ``source_path`` before the open and after it: the
@@ -989,6 +1010,13 @@ def _rewrite_in_place(
     keeps the inode). The result's on-disk size is checked before anything is
     truncated. Both raise :class:`RewriteTooLargeError` with nothing written,
     which the callers do not roll back over.
+
+    **A file with more than one hard-linked name is neither read nor written**
+    (#3985), judged on this descriptor before the read. Each name takes its own
+    sidecar, so an append through another name could land between this read
+    and the truncate and be lost. The count is the one this ``fstat`` reads, as
+    in :func:`append_blocks`, with the same limit for names that move while a
+    writer runs. :class:`RewriteHardLinkedError`, not rolled back over either.
     """
     # Imported here: the engine imports this module.
     from memtomem.indexing.engine import _MAX_INDEX_FILE_BYTES
@@ -1005,6 +1033,8 @@ def _rewrite_in_place(
             raise SourceReplacedError(
                 f"{file_path} is no longer the file that was read; nothing was written"
             )
+        if info.st_nlink > 1:
+            raise RewriteHardLinkedError(hard_linked_source_detail(info.st_nlink))
         if info.st_size > limit:
             raise RewriteTooLargeError(source_too_large_detail(limit))
         data = handle.buffer.read(limit + 1)
@@ -1918,6 +1948,13 @@ def restore_pre_image_quietly(file_path: Path, pre_image: PreImage) -> RestoreOu
     Symlinks are deliberately followed on both reads (no ``O_NOFOLLOW``): a
     symlinked memory file works today, and the identity compared is the target's
     at both ends.
+
+    **A file with more than one hard-linked name is not written back** (#3985)
+    and reports ``failed``: the file may hold whatever the forward write left.
+    Each name takes its own sidecar, and the truncate and the write are two
+    steps, so a span through another name can read the file empty in between
+    and later restore that. The rule is the forward writers' own
+    (:func:`_rewrite_in_place`), applied to the only in-place write left.
     """
     try:
         handle = open(file_path, "r+b")
@@ -1949,6 +1986,13 @@ def restore_pre_image_quietly(file_path: Path, pre_image: PreImage) -> RestoreOu
                 pre_image.identity is not None and (info.st_dev, info.st_ino) != pre_image.identity
             ):
                 return RestoreOutcome.source_replaced
+            if info.st_nlink > 1:
+                logger.warning(
+                    "not restoring %s while unwinding an error: it has %d hard-linked names",
+                    file_path,
+                    info.st_nlink,
+                )
+                return RestoreOutcome.failed
             handle.truncate(0)
             handle.write(pre_image.data)
     except Exception:  # noqa: BLE001 - reported, never raised over the body's error
