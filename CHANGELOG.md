@@ -15,6 +15,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **The watcher's delete journal no longer creates an empty database where the store file
+  was removed (#4015).** The journal opened its short-lived writer on the file the backend's
+  writer opened, with permission to create it: a delete callback that arrived while the
+  backend was still open, after the store file was removed from disk, left a new empty
+  database at that path. It now opens that file read-write only, so a missing store is an
+  error the watcher already treats as best-effort, and nothing is created. An in-memory
+  store, which has no file, is refused with a message saying so.
 - **`mm init` refuses its generated SQLite DB path when the home directory makes it a
   `file:` path (#4022).** With a relative home directory starting with `file:`, the
   default `~/.memtomem/memtomem.db` became `file:home/.memtomem/memtomem.db`; the preset
