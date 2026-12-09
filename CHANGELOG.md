@@ -5,13 +5,29 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Changed
+
+- **A plain index pass checks unchanged sources faster (#2759).** It verifies each chunk
+  using its stored content hash and metadata. After upgrading, the next plain index pass
+  re-chunks each source once to renew its receipt. Unchanged chunks keep their embeddings.
+  Until that pass, `mem_dedup_remove` refuses a source with an old receipt; run
+  `mm index <file>` to renew it.
+
 ### Fixed
 
 - **Hermes memory mirror reads see newly committed entries and revisions when all SQLite
   readers are busy (#2760).** Snapshot and target-state reads now lease a reader for their
   query. Previously they could reuse a connection with an unfinished statement and return
   an older revision or report that a newly created target was missing.
-
+- **The `memtomem-memory` Hermes provider warns about a mirror target too large to render
+  and stops asking for it again (#4017).** Since #3986 the server answers such a render
+  `rendered: false` with a `source_too_large` error. The provider treated it like any other
+  unrendered reply: it asked for a re-render after every cooldown for as long as the session
+  ran, the server refused each one after reading and rendering the whole target, and nothing
+  told the Hermes user. The provider now warns once per Hermes process, memtomem entry name,
+  profile and target, naming the remedy (remove or shorten entries in that target until they
+  fit), logs the error by name, and asks for no re-render; each write tries the render
+  again. A re-render already scheduled for an earlier, different failure stays scheduled.
 - **`mm init` names the `onnx` extra that a kept fastembed reranker needs when the environment
   already exists (#3776).** A rerun without `--fresh` keeps the `rerank` section of the
   existing `config.json` when the wizard does not set one, as the minimal preset does not. The
@@ -23,6 +39,28 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   config loads. A `--non-interactive` run no longer offers to install missing extras when its
   stdin is a terminal, for `web` as well; it prints the warning. Its pre-write check still
   refuses only for the required extras (`onnx`, `korean`) that its preset and flags select.
+- **A memory file with more than one hard-linked name is not written in place (#3985).**
+  Each name of a hard-linked file took its own lock, so memtomem writers going through two
+  names did not wait for each other: an entry appended through one name could be lost under a
+  chunk edit or delete through the other, and two appends could together take the file past
+  the 10 MB index limit. Appends, chunk edits and deletes that remove source lines now refuse a
+  file whose open descriptor reports more than one link, with a `source_hard_linked` error
+  that names the count; nothing is written. The rollback of an edit that failed for another
+  reason does not write such a file back either: it is reported as a failed rollback, and the
+  file keeps whatever the edit left. Upgrade note: a memory file hard-linked on purpose now
+  refuses those writes until only one name is left. Keep one name, remove the others and retry
+  through the name kept; reindex it first if the entries were indexed under a removed name.
+  Index-only deletes, reads and search are unaffected, and so are writers that replace the
+  file instead of writing it in place, such as the Hermes mirror render.
+- **`mm web` ends with the configuration message when storage refuses its configuration at
+  startup (#4013).** A `ConfigError` raised while the Web UI opened storage, such as the
+  `file:` `storage.sqlite_path` refusal (#3977), was followed by
+  `Web UI failed during startup. See the startup log above.` The final error is now the
+  configuration message, followed by the configuration hint other commands print. `mm web
+  --background` said `did not start within 30s` for a child that had exited within a second
+  or two; it now says `Web UI exited during startup (exit code N)` when its wait sees the
+  child exit, and keeps the timeout text when the wait ends without seeing one. Uvicorn's
+  startup traceback is still printed above the final line.
 - **`mem_dedup_remove` relies only on index receipts marked by the version that wrote them
   (#4002).** A receipt filed under another file's key by #3991's race stays in the
   store after an upgrade. Once that file came to hold the same bytes, the removal check

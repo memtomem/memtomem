@@ -416,10 +416,28 @@ def _run_foreground(config: _WebRunConfig) -> None:
         )
         await asyncio.gather(serve_task, opener_task)
         if not web_server.started:
-            raise click.ClickException("Web UI failed during startup. See the startup log above.")
+            raise _startup_failure(app_instance)
 
     with _web_pid_lock(config.port):
         asyncio.run(start_server())
+
+
+def _startup_failure(app_instance: Any) -> click.ClickException:
+    """The error a foreground ``mm web`` ends with when its lifespan failed (#4013).
+
+    For a ``ConfigError`` the lifespan kept, the message is its public message
+    when it has one, otherwise its text with control characters escaped. The
+    configuration hint other commands print follows it. Any other failure keeps
+    the generic line; uvicorn has already logged it above.
+    """
+    from memtomem.cli._errors import _hint_for
+    from memtomem.errors import ConfigError
+
+    exc = getattr(app_instance.state, "startup_config_error", None)
+    if not isinstance(exc, ConfigError):
+        return click.ClickException("Web UI failed during startup. See the startup log above.")
+    message = exc.public_message or _shown(exc)
+    return click.ClickException(f"{message}\n  Hint: {_hint_for(exc)}")
 
 
 def _connect_host(host: str) -> str:
@@ -465,21 +483,33 @@ def _readiness_ok(host: str, port: int) -> bool:
         conn.close()
 
 
+_StartupWait = tuple[Literal["ready", "exited", "timeout"], int | None]
+
+
 def _wait_for_readiness(
     host: str,
     port: int,
     *,
     timeout: float,
     child: subprocess.Popen[bytes],
-) -> bool:
+) -> _StartupWait:
+    """Wait for the background child to answer readiness.
+
+    Returns ``("ready", None)``, ``("exited", code)`` when one of this loop's
+    own ``poll()`` calls saw the child exit, or ``("timeout", None)`` once the
+    loop has ended without seeing one, whatever a later ``poll()`` says
+    (#4013). The clock is read before each poll, so a poll delayed past the
+    deadline can still report an exit; that exit is real, and it is reported.
+    """
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if child.poll() is not None:
-            return False
+        code = child.poll()
+        if code is not None:
+            return ("exited", code)
         if _readiness_ok(host, port):
-            return True
+            return ("ready", None)
         time.sleep(0.1)
-    return False
+    return ("timeout", None)
 
 
 def _tail_file(path: Path, *, limit: int = 4000) -> str:
@@ -556,7 +586,8 @@ def _spawn_background(config: _WebRunConfig, log_file: Path | None) -> None:
         )
 
     timeout = float(config.timeout if config.timeout > 0 else 30)
-    if not _wait_for_readiness(config.host, port, timeout=timeout, child=child):
+    state, exit_code = _wait_for_readiness(config.host, port, timeout=timeout, child=child)
+    if state != "ready":
         tail = _tail_file(log_path)
         if child.poll() is None:
             with contextlib.suppress(OSError):
@@ -571,7 +602,10 @@ def _spawn_background(config: _WebRunConfig, log_file: Path | None) -> None:
         # The child may have failed *because* another Web UI holds web.pid,
         # so only a file nobody holds is removed (#2610).
         cleanup_note = _cleanup_after_failed_start()
-        message = f"Web UI did not start within {timeout:g}s. See log: {log_path}"
+        if state == "exited":
+            message = f"Web UI exited during startup (exit code {exit_code}). See log: {log_path}"
+        else:
+            message = f"Web UI did not start within {timeout:g}s. See log: {log_path}"
         if cleanup_note:
             message = f"{message}\n{cleanup_note}"
         if tail:

@@ -32,7 +32,7 @@ from memtomem.source_provenance import (
     EXCLUDED_AFTER_APPEND_NOTICE,
     ExcludedSourceError,
     ReadOnlySourceError,
-    RewriteTooLargeError,
+    RewriteRefusedError,
     SourceMissingError,
     StaleSourceProvenanceError,
     UnmanagedSourceError,
@@ -230,7 +230,10 @@ async def mutate_source_and_reindex(
     through a key that now names another file (#2923). A refusal of the
     result after the write restores the pre-image and re-raises with
     ``mutation_outcome="rolled_back"``, without the rollback re-index that would
-    lift the hold the refusal placed.
+    lift the hold the refusal placed; a restore that could not run (a failure,
+    a file with more than one hard-linked name, #3985) re-raises with
+    ``"not_rolled_back"``, and one that found the file changed with
+    ``"superseded"`` (:func:`outcome_after_restore`).
 
     ``mutate=None`` is for a chunk stored ``source_read_only`` (#3793), as in
     the MCP twin: every gate above runs, and in place of the write
@@ -315,9 +318,9 @@ async def mutate_source_and_reindex(
             # No byte was written. In particular, do not reindex here: doing
             # so could erase the stale row and bless an unrelated replacement.
             raise
-        if isinstance(exc, RewriteTooLargeError) and not mutation_completed:
-            # Refused at the rewrite's own read or before its write (#3843).
-            # Restoring the pre-image would overwrite whatever grew the file.
+        if isinstance(exc, RewriteRefusedError) and not mutation_completed:
+            # Refused at the rewrite's own read or before its write (#3843, #3985).
+            # Restoring the pre-image would overwrite what another writer put there.
             raise
         if isinstance(exc, SourceChangedError) and not mutation_completed:
             # The write refused before putting a byte on disk (#2367), so there

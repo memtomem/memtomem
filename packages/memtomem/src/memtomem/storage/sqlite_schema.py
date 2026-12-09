@@ -253,6 +253,27 @@ def create_tables(
         )
     """)
 
+    # Receipts pin the NFC content_hash, which can stay the same across a
+    # byte-level edit. Invalidate the destination's receipt on write so reuse
+    # and dedup removal can still check the rows without reading every body.
+    # An insert (including a replacement) or a move back to a previous source
+    # can also restore a certified rowid with a different spelling.
+    db.execute("""
+        CREATE TRIGGER IF NOT EXISTS invalidate_receipt_on_chunk_update
+        AFTER UPDATE OF content, source_file ON chunks
+        WHEN NEW.content IS NOT OLD.content OR NEW.source_file IS NOT OLD.source_file
+        BEGIN
+            DELETE FROM source_index_receipts WHERE source_file = NEW.source_file;
+        END
+    """)
+    db.execute("""
+        CREATE TRIGGER IF NOT EXISTS invalidate_receipt_on_chunk_insert
+        AFTER INSERT ON chunks
+        BEGIN
+            DELETE FROM source_index_receipts WHERE source_file = NEW.source_file;
+        END
+    """)
+
     # Idempotent migration: add namespace column to existing DBs
     try:
         db.execute("ALTER TABLE chunks ADD COLUMN namespace TEXT NOT NULL DEFAULT 'default'")
