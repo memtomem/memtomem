@@ -40,6 +40,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   through the name kept; reindex it first if the entries were indexed under a removed name.
   Index-only deletes, reads and search are unaffected, and so are writers that replace the
   file instead of writing it in place, such as the Hermes mirror render.
+- **`mm web` ends with the configuration message when storage refuses its configuration at
+  startup (#4013).** A `ConfigError` raised while the Web UI opened storage, such as the
+  `file:` `storage.sqlite_path` refusal (#3977), was followed by
+  `Web UI failed during startup. See the startup log above.` The final error is now the
+  configuration message, followed by the configuration hint other commands print. `mm web
+  --background` said `did not start within 30s` for a child that had exited within a second
+  or two; it now says `Web UI exited during startup (exit code N)` when its wait sees the
+  child exit, and keeps the timeout text when the wait ends without seeing one. Uvicorn's
+  startup traceback is still printed above the final line.
 - **`mem_dedup_remove` relies only on index receipts marked by the version that wrote them
   (#4002).** A receipt filed under another file's key by #3991's race stays in the
   store after an upgrade. Once that file came to hold the same bytes, the removal check
