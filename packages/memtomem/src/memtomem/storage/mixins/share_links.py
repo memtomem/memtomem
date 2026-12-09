@@ -57,7 +57,7 @@ class ShareLinkMixin:
     """Mixin providing ``chunk_links`` writer + reader.
 
     Requires ``self._get_db()`` (writers, single-row readers) and
-    ``self._get_read_db()`` (batch reader).
+    ``self._lease_read_db()`` (batch reader).
     """
 
     async def add_chunk_link(

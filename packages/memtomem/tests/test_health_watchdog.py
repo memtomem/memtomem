@@ -112,7 +112,7 @@ def mock_app():
     # can be tested without pinning which one it picked. Which accessor each
     # check must use is pinned separately, in ``TestConnectionRouting``.
     app.storage._get_db.return_value = db
-    app.storage._get_read_db.return_value = db
+    app.storage._lease_read_db.return_value.__aenter__.return_value = db
     app.storage.get_held_sources = AsyncMock(return_value=[])
     app.storage.get_pending_source_checks = AsyncMock(return_value=[])
     app.search_pipeline._search_cache = {}
@@ -173,7 +173,7 @@ class TestConnectionRouting:
         app = MagicMock()
         writer, reader = MagicMock(name="writer"), MagicMock(name="reader")
         app.storage._get_db.return_value = writer
-        app.storage._get_read_db.return_value = reader
+        app.storage._lease_read_db.return_value.__aenter__.return_value = reader
         return app, writer, reader
 
     @pytest.mark.asyncio
@@ -224,7 +224,7 @@ class TestConnectionRouting:
         from memtomem.server.health_checks import check_sqlite_connectivity
 
         app, _writer, _reader = split_app
-        app.storage._get_read_db.side_effect = TransactionOwnedError(
+        app.storage._lease_read_db.side_effect = TransactionOwnedError(
             "SQLite transaction is owned by another task; retry after it completes"
         )
         snap = await check_sqlite_connectivity(app)
@@ -238,7 +238,7 @@ class TestConnectionRouting:
         from memtomem.server.health_checks import check_sqlite_connectivity
 
         app, _writer, _reader = split_app
-        app.storage._get_read_db.side_effect = StorageError("database disk image is malformed")
+        app.storage._lease_read_db.side_effect = StorageError("database disk image is malformed")
         snap = await check_sqlite_connectivity(app)
         assert snap.status == "critical"
 

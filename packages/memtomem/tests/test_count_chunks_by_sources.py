@@ -156,7 +156,7 @@ class TestBatching:
             _insert_rows(storage, source, 1)
 
         monkeypatch.setattr(sqlite_backend, "_SQL_MAX_PARAMS", 3)
-        real_db = storage._get_read_db()
+        real_db = storage._read_pool[0]
         seen: list[int] = []
 
         class _Counting:
@@ -168,7 +168,7 @@ class TestBatching:
                     seen.append(len(params))
                 return real_db.execute(sql, params)
 
-        monkeypatch.setattr(storage, "_get_read_db", lambda: _Counting())
+        monkeypatch.setattr(storage, "_read_pool", [_Counting()])
 
         counts = await storage.count_chunks_by_sources(sources)
 

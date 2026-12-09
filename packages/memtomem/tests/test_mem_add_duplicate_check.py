@@ -279,12 +279,9 @@ class TestScopeOfTheCheck:
         await _add(comp, _note("vecmarkALPHA", "First"), title="First", file="1.md")
         result = await _add(comp, _note("vecmarkALPHA", "Second"), title="Second", file="2.md")
         assert len(_warned(result)) == 1, result
-        accessed = (
-            comp.storage._get_read_db()
-            .execute("SELECT COUNT(*) FROM chunks WHERE access_count > 0")
-            .fetchone()[0]
-        )
-        assert accessed == 0
+        async with comp.storage._lease_read_db() as db:
+            row = db.execute("SELECT COUNT(*) FROM chunks WHERE access_count > 0").fetchone()
+        assert row[0] == 0
         assert await comp.storage.get_search_runs() == []
 
 

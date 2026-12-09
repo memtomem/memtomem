@@ -3219,7 +3219,7 @@ class IndexEngine:
         ):
             receipt_policy = digest(
                 {
-                    "version": 1,
+                    "version": 2,  # Stored state pins content_hash in place of the chunk body.
                     # Code identity. Without it a receipt hit returns before
                     # ``chunk_content`` ever runs, so a chunker fix shipped in
                     # a new release would never reach an unchanged source —

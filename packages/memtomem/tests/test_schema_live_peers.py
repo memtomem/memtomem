@@ -328,7 +328,8 @@ class TestRunningProcessStops:
 
     async def test_writer_and_reader_refuse_after_migration(self, storage) -> None:
         storage._get_db()
-        storage._get_read_db()
+        async with storage._lease_read_db():
+            pass
         _migrate_past(storage._config.sqlite_path)
 
         with pytest.raises(SchemaDowngradeError, match="restart it on the newer release"):
@@ -339,7 +340,8 @@ class TestRunningProcessStops:
     async def test_read_pool_refuses_on_its_own(self, storage) -> None:
         _migrate_past(storage._config.sqlite_path)
         with pytest.raises(SchemaDowngradeError):
-            storage._get_read_db()
+            async with storage._lease_read_db():
+                pass
 
     async def test_refusal_is_sticky(self, storage) -> None:
         path = storage._config.sqlite_path
@@ -402,7 +404,8 @@ class TestRunningProcessStops:
         finally:
             db.close()
         storage._get_db()
-        storage._get_read_db()
+        async with storage._lease_read_db():
+            pass
 
 
 class TestMigrationTrace:
