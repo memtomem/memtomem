@@ -121,6 +121,8 @@ async def mem_fetch(
             except PrivacyRejection as exc:
                 # The engine commits a redaction hold over the page's older
                 # chunks before it raises, and no event names that change.
+                # ``held`` is True once the hold ran, even over no rows; as in
+                # ``mem_add_import``, that can only weaken the session's claim.
                 if exc.held:
                     await mark_provenance_incomplete(app, provenance_session_id)
                 app.search_pipeline.invalidate_cache()

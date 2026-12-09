@@ -26,8 +26,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   or an error ends it after its append or once its re-index has started, before its write
   ticket is released, as `mem_index` has done since #3895. A `mem_batch_add` that replies
   with the timed-out-after-append error now flags it too, and so does a `mem_fetch`
-  refused by the redaction guard after it held the page's older chunks. A batch of only
-  empty entries flags conservatively once its re-index has started, even when that re-index
+  refused by the redaction guard once the engine has placed its redaction hold on the page,
+  including, conservatively, a hold with no older chunks to hide. A batch of only empty
+  entries flags conservatively once its re-index has started, even when that re-index
   changes nothing.
 - **`mm init` refuses its generated SQLite DB path when the home directory makes it a
   `file:` path (#4022).** With a relative home directory starting with `file:`, the
