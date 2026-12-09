@@ -29,7 +29,7 @@ from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
-from memtomem.config import TargetScope, classify_scope
+from memtomem.config import TargetScope, classify_scope, resolve_registered_project_dir
 from memtomem.constants import InvalidNameError, validate_writable_namespace
 from memtomem.errors import ConfigError
 from memtomem.models import stored_namespace
@@ -141,8 +141,10 @@ def _same_directory(a: Path, b: Path) -> bool | None:
 
 
 def _resolved_roots(project_memory_dirs: Iterable[Path | str]) -> list[Path]:
+    # A looping entry raises ``ProjectDirUnavailable``, a ``RuntimeError``, on
+    # every Python (#3987); before, 3.13 kept its unopenable resolution here.
     try:
-        return [Path(str(d)).expanduser().resolve() for d in project_memory_dirs]
+        return [resolve_registered_project_dir(d) for d in project_memory_dirs]
     except (OSError, RuntimeError, ValueError):
         raise TargetTierUnknown(
             "An indexing.project_memory_dirs entry could not be resolved, so which "
@@ -1050,9 +1052,12 @@ def is_project_tier_registered(target_dir: Path, project_memory_dirs) -> bool:
     Both sides expand ``~`` and resolve symlinks so the comparison is
     canonical. Empty / ``None`` registries return ``False`` for any
     project-tier path.
+
+    Raises :class:`~memtomem.errors.ProjectDirUnavailable` when a registered
+    directory is a symlink loop (#3987).
     """
     if not project_memory_dirs:
         return False
     target = target_dir.expanduser().resolve()
-    registered = {Path(d).expanduser().resolve() for d in project_memory_dirs}
+    registered = {resolve_registered_project_dir(d) for d in project_memory_dirs}
     return target in registered
