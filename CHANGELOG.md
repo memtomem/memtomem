@@ -15,6 +15,21 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **A keyed `mem_add` or `mem_batch_add` that is refused before its idempotency claim says
+  when another call holds the key (#3984).** Both tools answer most refusals before they take
+  the claim, so those refusals never have to release one, but the claim is also what tells a
+  call with the same `idempotency_key` aimed at another file that the key is in use. Such a
+  call that missed the first ledger lookup while the other call was still writing got its
+  own file's refusal, with that file's remedy (for example `source_too_large … Split the
+  file`), instead of "already in progress; retry shortly", or instead of the other call's
+  result once it had finished. Every refusal between the first lookup and the claim now
+  reads the ledger again (a timed-out file lock keeps its own "retry" answer) and answers
+  "in progress" while the key is pending and the replay once it is completed. A free key
+  still gets the refusal, and so does a ledger that is not read: while a task in this process
+  owns the write transaction, while the connection holds a transaction no task owns, or when
+  the read fails. A refusal from the target file's preflight follows that answer as `Also:`,
+  since its text is the only report of a hold the preflight placed on the file's chunks, or
+  failed to place.
 - **Hermes memory mirror reads see newly committed entries and revisions when all SQLite
   readers are busy (#2760).** Snapshot and target-state reads now lease a reader for their
   query. Previously they could reuse a connection with an unfinished statement and return
