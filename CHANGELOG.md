@@ -15,6 +15,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **After an edit was written, the web chunk Save says "nothing was changed" only when the
+  rollback restored the file (#4033).** When an edit was written and its re-index then
+  failed to read the file's stored namespace, `PATCH /api/chunks/{id}` answered 503 with
+  "nothing was changed. Retry" whatever the rollback had done. It now answers by the
+  restore's outcome, as `mem_edit` already does: a restore that failed (including the
+  refusal to write back through a file with more than one hard-linked name, #3985) answers
+  500 and says the file may still hold the edit; a source another process replaced answers
+  409 and says the replacement was left as found; a source missing when the rollback ran
+  answers 503 and says it was not recreated and a moved file may hold the edit. A restored
+  file, or a lookup that failed before the write, keeps the 503.
 - **A cancelled `mem_add`, `mem_batch_add` or `mem_fetch` no longer leaves a session looking
   complete (#3939).** These tools caught only `Exception` (`mem_fetch` only a redaction
   refusal) around their re-index, and a cancellation or an error raised by a later step
