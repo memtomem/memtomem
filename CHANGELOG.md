@@ -11,11 +11,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   startup (#4013).** A `ConfigError` raised while the Web UI opened storage, such as the
   `file:` `storage.sqlite_path` refusal (#3977), was followed by
   `Web UI failed during startup. See the startup log above.` The final line is now the
-  configuration message and its hint, as other commands print it. `mm web --background`
-  said `did not start within 30s` for a child that had exited within a second or two; it now
-  says `Web UI exited during startup (exit code N)` when its wait sees the child exit, and
-  keeps the timeout text when no exit was seen before the deadline. Uvicorn's startup
-  traceback is still printed above the final line.
+  configuration message, with the configuration hint other commands print. `mm web
+  --background` said `did not start within 30s` for a child that had exited within a second
+  or two; it now says `Web UI exited during startup (exit code N)` when its wait sees the
+  child exit, and keeps the timeout text when the wait ends without seeing one. Uvicorn's
+  startup traceback is still printed above the final line.
 - **`mem_dedup_remove` relies only on index receipts marked by the version that wrote them
   (#4002).** A receipt filed under another file's key by #3991's race stays in the
   store after an upgrade. Once that file came to hold the same bytes, the removal check

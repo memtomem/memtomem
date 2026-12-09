@@ -495,10 +495,11 @@ def _wait_for_readiness(
 ) -> _StartupWait:
     """Wait for the background child to answer readiness.
 
-    Returns ``("ready", None)``, ``("exited", code)`` when the child was seen
-    to exit during the wait, or ``("timeout", None)``. Only what this loop
-    observed decides the answer: a child that exits after the deadline is a
-    timeout, whatever a later ``poll()`` says (#4013).
+    Returns ``("ready", None)``, ``("exited", code)`` when one of this loop's
+    own ``poll()`` calls saw the child exit, or ``("timeout", None)`` once the
+    loop has ended without seeing one, whatever a later ``poll()`` says
+    (#4013). The clock is read before each poll, so a poll delayed past the
+    deadline can still report an exit; that exit is real, and it is reported.
     """
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:

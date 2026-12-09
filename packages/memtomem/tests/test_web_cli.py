@@ -1365,7 +1365,7 @@ def test_wait_reports_ready(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_wait_reports_a_timeout_when_no_exit_was_observed_in_time() -> None:
-    """The child's exit is only visible after the deadline, so this is a timeout."""
+    """The wait ends before any poll, so the exit is never seen: a timeout."""
     child = _ScriptedChild([1])
 
     result = web_cmd._wait_for_readiness("127.0.0.1", 1, timeout=0, child=child)  # type: ignore[arg-type]
