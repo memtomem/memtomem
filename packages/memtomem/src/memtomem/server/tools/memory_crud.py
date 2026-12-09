@@ -414,10 +414,8 @@ async def _locked_chunk(
                 async with async_memory_file_lock(
                     source_file, timeout=_CRUD_SIDECAR_LOCK_BUDGET_S
                 ) as cross_process_held:
-                    # The writer, not a pool reader: this row's scope decides the
-                    # Gate-B check and its line range what the caller cuts from the
-                    # file, and a pool connection can serve a snapshot from before
-                    # a commit made while we waited for the locks (#3202).
+                    # Re-read on the writer under the locks. This row's scope decides
+                    # the Gate-B check and its line range what the caller cuts (#3202).
                     try:
                         fresh = await app.storage.get_chunk(
                             uid, exclude_withheld=True, read_writer=True
@@ -465,9 +463,8 @@ async def _gated_delete_transaction(app: AppContext) -> AsyncIterator[None]:
     """One writer transaction for a bulk delete's Gate-B probe and the delete itself.
 
     Nothing can commit while the body holds the writer, so the scopes the probe
-    reads are the rows the delete removes, and the probe reads the writer, not
-    a pool connection that can still hold a snapshot from before a commit
-    (#3202). Waits up to ``WRITER_WAIT_S`` for another task's transaction. A
+    reads on that connection are the rows the delete removes (#3202).
+    Waits up to ``WRITER_WAIT_S`` for another task's transaction. A
     busy writer, here or in another process, is a retryable refusal; the
     transaction rolls back on it, so nothing was deleted.
     """

@@ -58,15 +58,14 @@ class _RecordingDB:
 
 
 def _record(
+    monkeypatch,
     storage,
     ks: list[int],
     fail_on_call: int | None = None,
     message: str = CAP_ERROR,
 ) -> None:
-    inner = storage._get_read_db()
-    storage._get_read_db = lambda: _RecordingDB(  # type: ignore[method-assign]
-        inner, ks, fail_on_call, message
-    )
+    reader = _RecordingDB(storage._read_pool[0], ks, fail_on_call, message)
+    monkeypatch.setattr(storage, "_read_pool", [reader])
 
 
 async def _seed_escalating_store(storage, *, matching_near: int) -> None:
@@ -102,7 +101,7 @@ class TestKnnCapClamp:
         await _seed_escalating_store(storage, matching_near=0)
 
         ks: list[int] = []
-        _record(storage, ks)
+        _record(monkeypatch, storage, ks)
         results = await storage.dense_search(
             NEAR, top_k=5, namespace_filter=NamespaceFilter(namespaces=("wanted",))
         )
@@ -133,7 +132,7 @@ class TestKnnCapClamp:
 
 class TestEscalationFailureDegrades:
     @pytest.mark.asyncio
-    async def test_failed_escalation_keeps_the_earlier_candidates(self, storage):
+    async def test_failed_escalation_keeps_the_earlier_candidates(self, storage, monkeypatch):
         """A later attempt blowing up must not discard what the first one found.
 
         Before #2119 the exception propagated and the pipeline logged "Dense
@@ -143,7 +142,7 @@ class TestEscalationFailureDegrades:
         await _seed_escalating_store(storage, matching_near=2)
 
         ks: list[int] = []
-        _record(storage, ks, fail_on_call=2)
+        _record(monkeypatch, storage, ks, fail_on_call=2)
         results = await storage.dense_search(
             NEAR, top_k=5, namespace_filter=NamespaceFilter(namespaces=("wanted",))
         )
@@ -153,7 +152,7 @@ class TestEscalationFailureDegrades:
         assert all(r.chunk.metadata.namespace == "wanted" for r in results)
 
     @pytest.mark.asyncio
-    async def test_unrelated_sqlite_failure_is_not_absorbed(self, storage):
+    async def test_unrelated_sqlite_failure_is_not_absorbed(self, storage, monkeypatch):
         """Only the k-cap error may be answered with stale candidates.
 
         A corrupt page or a failed read is not a recall problem. Degrading on it
@@ -163,19 +162,19 @@ class TestEscalationFailureDegrades:
         await _seed_escalating_store(storage, matching_near=2)
 
         ks: list[int] = []
-        _record(storage, ks, fail_on_call=2, message=UNRELATED_ERROR)
+        _record(monkeypatch, storage, ks, fail_on_call=2, message=UNRELATED_ERROR)
         with pytest.raises(sqlite3.OperationalError, match="malformed"):
             await storage.dense_search(
                 NEAR, top_k=5, namespace_filter=NamespaceFilter(namespaces=("wanted",))
             )
 
     @pytest.mark.asyncio
-    async def test_first_attempt_failure_still_raises(self, storage):
+    async def test_first_attempt_failure_still_raises(self, storage, monkeypatch):
         """With nothing in hand there is nothing to degrade to — surface it."""
         await _seed_escalating_store(storage, matching_near=0)
 
         ks: list[int] = []
-        _record(storage, ks, fail_on_call=1)
+        _record(monkeypatch, storage, ks, fail_on_call=1)
         with pytest.raises(sqlite3.OperationalError):
             await storage.dense_search(
                 NEAR, top_k=5, namespace_filter=NamespaceFilter(namespaces=("wanted",))
@@ -213,7 +212,7 @@ class TestExhaustiveAboveCap:
         await storage.upsert_chunks(chunks)
 
         ks: list[int] = []
-        _record(storage, ks)
+        _record(monkeypatch, storage, ks)
         results = await storage.dense_search([0.2] * 1024, top_k=5, exhaustive=True)
 
         assert ks == [120], f"exhaustive must scan every embedding once, got {ks}"
@@ -222,17 +221,17 @@ class TestExhaustiveAboveCap:
 
 class TestEmptyVectorTable:
     @pytest.mark.asyncio
-    async def test_no_query_is_issued_when_there_is_nothing_to_search(self, storage):
+    async def test_no_query_is_issued_when_there_is_nothing_to_search(self, storage, monkeypatch):
         """An empty ``chunks_vec`` must cost zero KNN round-trips, not three."""
         ks: list[int] = []
-        _record(storage, ks)
+        _record(monkeypatch, storage, ks)
         results = await storage.dense_search(NEAR, top_k=5)
 
         assert results == []
         assert ks == [], f"empty table must not be probed at all, got {ks}"
 
     @pytest.mark.asyncio
-    async def test_wrong_width_still_raises_on_an_empty_table(self, storage):
+    async def test_wrong_width_still_raises_on_an_empty_table(self, storage, monkeypatch):
         """The early return must not swallow a dimension mismatch.
 
         ``chunks_vec`` is empty-but-live after ``reset_embedding_meta`` while
@@ -242,7 +241,7 @@ class TestEmptyVectorTable:
         ``dense_error`` to report.
         """
         ks: list[int] = []
-        _record(storage, ks)
+        _record(monkeypatch, storage, ks)
         with pytest.raises(ValueError, match="dimension mismatch"):
             await storage.dense_search([0.1] * 512, top_k=5)
 
@@ -277,17 +276,17 @@ async def test_vec_row_count_memoized_until_another_connection_commits(storage):
     chunk = _make_chunk(content="memo seed", embedding=NEAR)
     await storage.upsert_chunks([chunk])
 
-    read_db = storage._get_read_db()
-    counting = _CountingDB(read_db)
+    async with storage._lease_read_db() as read_db:
+        counting = _CountingDB(read_db)
 
-    assert storage._cached_vec_row_count(counting) == 1
-    assert storage._cached_vec_row_count(counting) == 1
-    assert counting.count_queries == 1  # second call served from the memo
+        assert storage._cached_vec_row_count(counting) == 1
+        assert storage._cached_vec_row_count(counting) == 1
+        assert counting.count_queries == 1  # second call served from the memo
 
-    # A commit on the *writer* connection bumps the reader's data_version.
-    await storage.upsert_chunks([_make_chunk(content="second", source="b.md", embedding=FAR)])
-    assert storage._cached_vec_row_count(counting) == 2
-    assert counting.count_queries == 2
+        # A commit on the *writer* connection bumps the reader's data_version.
+        await storage.upsert_chunks([_make_chunk(content="second", source="b.md", embedding=FAR)])
+        assert storage._cached_vec_row_count(counting) == 2
+        assert counting.count_queries == 2
 
 
 async def test_dense_search_sees_rows_committed_after_the_memo_warmed(storage):

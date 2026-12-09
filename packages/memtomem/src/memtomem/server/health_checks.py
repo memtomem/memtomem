@@ -7,18 +7,15 @@ Organized into three tiers by cost: heartbeat (cheap), diagnostic (moderate), de
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
 import logging
-import sqlite3
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, AsyncIterator
+from typing import TYPE_CHECKING
 
 from memtomem.errors import TransactionOwnedError
 from memtomem.runtime.project_context import _resolve_project_context_from_dirs
 from memtomem.server.health_store import HealthSnapshot
 from memtomem.storage.orphan_detect import RetainRule, orphan_candidate_sources, source_state
-from memtomem.storage.sqlite_backend import SqliteBackend
 
 if TYPE_CHECKING:
     from memtomem.server.context import AppContext
@@ -30,15 +27,6 @@ _WAL_CRITICAL_BYTES = 50 * 1024 * 1024  # 50 MB
 _WAL_WARNING_BYTES = 20 * 1024 * 1024  # 20 MB
 
 
-@asynccontextmanager
-async def _lease_storage_reader(storage: object) -> AsyncIterator[sqlite3.Connection]:
-    if isinstance(storage, SqliteBackend) or "_lease_read_db" in getattr(storage, "__dict__", {}):
-        async with storage._lease_read_db() as db:  # type: ignore[attr-defined]
-            yield db
-        return
-    yield storage._get_read_db()  # type: ignore[attr-defined]
-
-
 # ---------------------------------------------------------------------------
 # Heartbeat tier — ~60s interval, near-zero cost
 # ---------------------------------------------------------------------------
@@ -48,7 +36,7 @@ async def check_sqlite_connectivity(app: AppContext) -> HealthSnapshot:
     """PRAGMA quick_check(1) on main DB."""
     now = time.time()
     try:
-        async with _lease_storage_reader(app.storage) as db:
+        async with app.storage._lease_read_db() as db:
             result = db.execute("PRAGMA quick_check(1)").fetchone()
         ok = result and result[0] == "ok"
         return HealthSnapshot(
@@ -59,7 +47,7 @@ async def check_sqlite_connectivity(app: AppContext) -> HealthSnapshot:
             created_at=now,
         )
     except TransactionOwnedError as exc:
-        # Reachable when the read pool is empty and ``_get_read_db`` falls back
+        # Reachable when the read pool is empty and the lease falls back
         # to the guarded writer: another task is mid-transaction. That is the
         # store working, not failing — reporting it critical raised a database
         # alarm every time a write happened to overlap the heartbeat (#2185).
@@ -153,7 +141,7 @@ async def check_dead_memory_pct(app: AppContext) -> HealthSnapshot:
     now = time.time()
     # Pure read on a 5-minute cadence: the read pool, not the writer connection
     # every write has to contend for.
-    async with _lease_storage_reader(app.storage) as db:
+    async with app.storage._lease_read_db() as db:
         row = db.execute(
             "SELECT COUNT(*), SUM(CASE WHEN access_count = 0 THEN 1 ELSE 0 END) FROM chunks"
         ).fetchone()
@@ -290,7 +278,7 @@ async def check_trend_comparison(app: AppContext, store: HealthStore) -> HealthS
 async def check_db_fragmentation(app: AppContext) -> HealthSnapshot:
     """Check SQLite page usage and freelist."""
     now = time.time()
-    async with _lease_storage_reader(app.storage) as db:
+    async with app.storage._lease_read_db() as db:
         page_count = db.execute("PRAGMA page_count").fetchone()[0]
         freelist = db.execute("PRAGMA freelist_count").fetchone()[0]
         page_size = db.execute("PRAGMA page_size").fetchone()[0]

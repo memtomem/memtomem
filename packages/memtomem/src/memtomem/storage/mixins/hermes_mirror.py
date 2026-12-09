@@ -175,17 +175,17 @@ class HermesMirrorMixin:
         returned revision. Order is ``(ts, entry_key)``: total even when two
         processes produced the same ``ts``.
         """
-        db = self._get_txn_read_db()  # type: ignore[attr-defined]
-        rows = db.execute(
-            "SELECT t.revision, e.entry_key, e.content, e.ts "
-            "FROM (SELECT ? AS owner, ? AS target) k "
-            "LEFT JOIN hermes_mirror_targets t "
-            "ON t.owner = k.owner AND t.target = k.target "
-            "LEFT JOIN hermes_mirror_entries e "
-            "ON e.owner = k.owner AND e.target = k.target AND e.tombstone = 0 "
-            "ORDER BY e.ts, e.entry_key",
-            (owner, target),
-        ).fetchall()
+        async with self._lease_txn_read_db() as db:  # type: ignore[attr-defined]
+            rows = db.execute(
+                "SELECT t.revision, e.entry_key, e.content, e.ts "
+                "FROM (SELECT ? AS owner, ? AS target) k "
+                "LEFT JOIN hermes_mirror_targets t "
+                "ON t.owner = k.owner AND t.target = k.target "
+                "LEFT JOIN hermes_mirror_entries e "
+                "ON e.owner = k.owner AND e.target = k.target AND e.tombstone = 0 "
+                "ORDER BY e.ts, e.entry_key",
+                (owner, target),
+            ).fetchall()
         revision = int(rows[0][0]) if rows and rows[0][0] is not None else 0
         entries = [MirrorEntry(r[1], r[2], int(r[3])) for r in rows if r[1] is not None]
         return revision, entries
@@ -226,12 +226,12 @@ class HermesMirrorMixin:
 
     async def hermes_mirror_target_state(self, owner: str, target: str) -> dict[str, Any] | None:
         """The target's bookkeeping row, or ``None`` before its first change."""
-        db = self._get_txn_read_db()  # type: ignore[attr-defined]
-        row = db.execute(
-            "SELECT revision, rendered_revision, render_pending, purged_at "
-            "FROM hermes_mirror_targets WHERE owner = ? AND target = ?",
-            (owner, target),
-        ).fetchone()
+        async with self._lease_txn_read_db() as db:  # type: ignore[attr-defined]
+            row = db.execute(
+                "SELECT revision, rendered_revision, render_pending, purged_at "
+                "FROM hermes_mirror_targets WHERE owner = ? AND target = ?",
+                (owner, target),
+            ).fetchone()
         if row is None:
             return None
         return {

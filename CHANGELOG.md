@@ -7,6 +7,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **Hermes memory mirror reads see newly committed entries and revisions when all SQLite
+  readers are busy (#2760).** Snapshot and target-state reads now lease a reader for their
+  query. Previously they could reuse a connection with an unfinished statement and return
+  an older revision or report that a newly created target was missing.
+
 - **`mm init` names the `onnx` extra that a kept fastembed reranker needs when the environment
   already exists (#3776).** A rerun without `--fresh` keeps the `rerank` section of the
   existing `config.json` when the wizard does not set one, as the minimal preset does not. The
