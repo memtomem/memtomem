@@ -15,6 +15,21 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **A cancelled `mem_add`, `mem_batch_add` or `mem_fetch` no longer leaves a session looking
+  complete (#3939).** These tools caught only `Exception` (`mem_fetch` only a redaction
+  refusal) around their re-index, and a cancellation or an error raised by a later step
+  escaped before the provenance event was recorded. A cancellation once the chunks were
+  committed, and for `mem_fetch` an error raised by its re-index or tag merge, ended the
+  call before it recorded the session's `write-v1` event, without setting
+  `provenance_incomplete`, so a drained `mem_session_end` reported the session's provenance
+  as whole. Each tool now flags the session, and drops the search cache, when a cancellation
+  or an error ends it after its append or once its re-index has started, before its write
+  ticket is released, as `mem_index` has done since #3895. A `mem_batch_add` that replies
+  with the timed-out-after-append error now flags it too, and so does a `mem_fetch`
+  refused by the redaction guard once the engine has placed its redaction hold on the page,
+  including, conservatively, a hold with no older chunks to hide. A batch of only empty
+  entries flags conservatively once its re-index has started, even when that re-index
+  changes nothing.
 - **The watcher's delete journal no longer creates an empty database where the store file
   was removed (#4015).** The journal opened its short-lived writer on the file the backend's
   writer opened, with permission to create it: a delete callback that arrived while the

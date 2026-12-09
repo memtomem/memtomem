@@ -770,3 +770,337 @@ def test_no_tool_calls_the_removed_capture_helper():
             if isinstance(node, ast.alias) and node.name == "capture_session_for_untracked_write":
                 offenders.append(f"{path.name}:import")
     assert offenders == []
+
+
+# ── a cancelled or failed write tool after its index commit (#3939) ──────
+
+
+@pytest.fixture
+async def write_app(bm25_only_components):
+    comp, mem_dir = bm25_only_components
+    app = AppContext.from_components(comp)
+    _watch_ends(app.storage)
+    return app, mem_dir
+
+
+def _fake_fetch(monkeypatch, mem_dir: Path) -> Path:
+    saved = mem_dir / "_fetched" / "page.md"
+
+    async def fake_fetch(url, output_dir, **_kw):
+        saved.parent.mkdir(parents=True, exist_ok=True)
+        text = "# Page\n\nA fetched page body.\n"
+        saved.write_text(text, encoding="utf-8")
+        return saved, text
+
+    monkeypatch.setattr("memtomem.indexing.url_fetcher.fetch_url_with_text", fake_fetch)
+    return saved
+
+
+def _tool_call(app, mem_dir: Path, tool: str, monkeypatch):
+    """The tool's coroutine, and the file its chunks land in."""
+    from memtomem.server.tools.memory_crud import mem_add, mem_batch_add
+    from memtomem.server.tools.url_index import mem_fetch
+
+    ctx = StubCtx(app)
+    if tool == "mem_add":
+        coro = mem_add(content="An added entry.", file="added.md", ctx=ctx)  # type: ignore[arg-type]
+        return coro, mem_dir / "added.md"
+    if tool == "mem_batch_add":
+        coro = mem_batch_add(  # type: ignore[arg-type]
+            entries=[{"key": "k", "value": "A batched entry."}], file="batch.md", ctx=ctx
+        )
+        return coro, mem_dir / "batch.md"
+    saved = _fake_fetch(monkeypatch, mem_dir)
+    return mem_fetch(url="https://example.com/page", ctx=ctx), saved  # type: ignore[arg-type]
+
+
+def _spy_flag(monkeypatch, app) -> list[int]:
+    """Open write tickets at each flag, from either tool module.
+
+    ``raising=False``: ``url_index`` has no such name before #3939.
+    """
+    from memtomem.server.tools import _provenance, memory_crud, url_index
+
+    tickets: list[int] = []
+    real_mark = _provenance.mark_provenance_incomplete
+
+    async def watching_mark(app_, sid):
+        tickets.append(len(app_._open_write_tickets))
+        await real_mark(app_, sid)
+
+    monkeypatch.setattr(memory_crud, "mark_provenance_incomplete", watching_mark)
+    monkeypatch.setattr(url_index, "mark_provenance_incomplete", watching_mark, raising=False)
+    return tickets
+
+
+def _count_invalidations(monkeypatch, app) -> list[None]:
+    invalidated: list[None] = []
+    real_invalidate = app.search_pipeline.invalidate_cache
+
+    def counting_invalidate(*args, **kwargs):
+        invalidated.append(None)
+        return real_invalidate(*args, **kwargs)
+
+    monkeypatch.setattr(app.search_pipeline, "invalidate_cache", counting_invalidate)
+    return invalidated
+
+
+def _block_after_index_returns(monkeypatch, tool: str, reached: asyncio.Event) -> None:
+    """Park the tool on an await that comes after ``index_file`` returned to it."""
+    from memtomem.server.tools import memory_crud, url_index
+
+    async def parked(*args, **kwargs):
+        reached.set()
+        await asyncio.Event().wait()
+
+    if tool == "mem_add":
+        monkeypatch.setattr(memory_crud, "record_write_provenance", parked)
+    elif tool == "mem_batch_add":
+        monkeypatch.setattr(memory_crud, "_written_namespace_label", parked)
+    else:
+        monkeypatch.setattr(url_index, "record_write_provenance", parked)
+
+
+def _block_inside_index_file(monkeypatch, app, reached: asyncio.Event) -> None:
+    """Commit for real, then park before ``index_file`` returns to the tool."""
+    real = app.index_engine.index_file
+
+    async def committed_then_parked(*args, **kwargs):
+        await real(*args, **kwargs)
+        reached.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(app.index_engine, "index_file", committed_then_parked)
+
+
+TOOLS = ["mem_add", "mem_batch_add", "mem_fetch"]
+
+
+class TestCancelledWriteAfterCommit:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("seam", ["inside_index_file", "after_index_file"])
+    @pytest.mark.parametrize("tool", TOOLS)
+    async def test_a_cancel_after_the_commit_flags_before_the_ticket_is_released(
+        self, write_app, monkeypatch, tool, seam
+    ):
+        app, mem_dir = write_app
+        session_id = await _start(app)
+        reached = asyncio.Event()
+        if seam == "inside_index_file":
+            _block_inside_index_file(monkeypatch, app, reached)
+        else:
+            _block_after_index_returns(monkeypatch, tool, reached)
+        tickets = _spy_flag(monkeypatch, app)
+        coro, written = _tool_call(app, mem_dir, tool, monkeypatch)
+        task = asyncio.create_task(coro)
+        try:
+            await _entered(reached)
+            assert await app.storage.list_chunks_by_source(written.resolve())
+            # Counted from here on: the chunks are committed.
+            invalidated = _count_invalidations(monkeypatch, app)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+        assert tickets and tickets[0] >= 1
+        assert invalidated, "the chunks are durable; the cache must not outlive them"
+        assert app._open_write_tickets == set()
+        await _end(app)
+        assert _at_end(app.storage, session_id)["provenance_incomplete"] is True
+
+    @pytest.mark.asyncio
+    async def test_a_mem_add_cancelled_before_its_append_flags_nothing(
+        self, write_app, monkeypatch
+    ):
+        from memtomem.server.tools import memory_crud
+
+        app, mem_dir = write_app
+        session_id = await _start(app)
+        reached = asyncio.Event()
+
+        async def parked(*args, **kwargs):
+            reached.set()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(memory_crud, "_preflight_refusal", parked)
+        coro, written = _tool_call(app, mem_dir, "mem_add", monkeypatch)
+        task = asyncio.create_task(coro)
+        try:
+            await _entered(reached)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+        assert not written.exists()
+        await _end(app)
+        assert not _at_end(app.storage, session_id).get("provenance_incomplete")
+
+    @pytest.mark.asyncio
+    async def test_a_mem_fetch_whose_index_raises_after_the_commit_flags(
+        self, write_app, monkeypatch
+    ):
+        app, mem_dir = write_app
+        session_id = await _start(app)
+        real = app.index_engine.index_file
+
+        async def committed_then_raises(*args, **kwargs):
+            await real(*args, **kwargs)
+            raise RuntimeError("after the commit")
+
+        monkeypatch.setattr(app.index_engine, "index_file", committed_then_raises)
+        coro, saved = _tool_call(app, mem_dir, "mem_fetch", monkeypatch)
+        reply = await coro
+        assert reply.startswith("Error"), reply
+        assert await app.storage.list_chunks_by_source(saved.resolve())
+
+        await _end(app)
+        assert _at_end(app.storage, session_id)["provenance_incomplete"] is True
+
+    @pytest.mark.asyncio
+    async def test_a_batch_timeout_after_the_commit_flags(self, write_app, monkeypatch):
+        from memtomem.server.tools import memory_crud
+
+        app, mem_dir = write_app
+        session_id = await _start(app)
+
+        async def times_out(*args, **kwargs):
+            raise TimeoutError
+
+        monkeypatch.setattr(memory_crud, "_written_namespace_label", times_out)
+        tickets = _spy_flag(monkeypatch, app)
+        invalidated = _count_invalidations(monkeypatch, app)
+        coro, written = _tool_call(app, mem_dir, "mem_batch_add", monkeypatch)
+        reply = await coro
+        assert "the write timed out after that" in reply, reply
+        assert await app.storage.list_chunks_by_source(written.resolve())
+        # The reply branch flags on its own, inside the gauge.
+        assert tickets and tickets[0] >= 1
+        assert invalidated
+        assert app._open_write_tickets == set()
+
+        await _end(app)
+        assert _at_end(app.storage, session_id)["provenance_incomplete"] is True
+
+
+class TestAllEmptyBatchRewrite:
+    """An all-empty batch appends nothing but still re-indexes its file."""
+
+    @staticmethod
+    async def _seed_and_edit(app, mem_dir: Path) -> Path:
+        seed = mem_dir / "seed.md"
+        seed.write_text("# Seed\n\nThe old body.\n", encoding="utf-8")
+        # Under the session's namespace: a seed under another one would be
+        # refused as a namespace mix before the batch reached the index.
+        stats = await app.index_engine.index_file(seed, namespace="agent-runtime:planner")
+        assert stats.indexed_chunks == 1
+        seed.write_text("# Seed\n\nThe new body.\n", encoding="utf-8")
+        return seed
+
+    @staticmethod
+    async def _rewritten(app, seed: Path) -> bool:
+        chunks = await app.storage.list_chunks_by_source(seed.resolve())
+        return any("The new body." in c.content for c in chunks)
+
+    @staticmethod
+    def _empty_batch(app):
+        from memtomem.server.tools.memory_crud import mem_batch_add
+
+        return mem_batch_add(  # type: ignore[arg-type]
+            entries=[{"key": "k", "value": ""}], file="seed.md", ctx=StubCtx(app)
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_raise_after_the_rewrite_flags(self, write_app, monkeypatch):
+        app, mem_dir = write_app
+        session_id = await _start(app)
+        seed = await self._seed_and_edit(app, mem_dir)
+        real = app.index_engine.index_file
+        rewritten: list[bool] = []
+
+        async def rewrites_then_raises(*args, **kwargs):
+            await real(*args, **kwargs)
+            rewritten.append(await self._rewritten(app, seed))
+            raise RuntimeError("after the rewrite")
+
+        monkeypatch.setattr(app.index_engine, "index_file", rewrites_then_raises)
+        reply = await self._empty_batch(app)
+        assert reply.startswith("Error"), reply
+        assert rewritten == [True]
+
+        await _end(app)
+        assert _at_end(app.storage, session_id)["provenance_incomplete"] is True
+
+    @pytest.mark.asyncio
+    async def test_a_cancel_after_the_rewrite_flags(self, write_app, monkeypatch):
+        app, mem_dir = write_app
+        session_id = await _start(app)
+        seed = await self._seed_and_edit(app, mem_dir)
+        reached = asyncio.Event()
+        _block_inside_index_file(monkeypatch, app, reached)
+        task = asyncio.create_task(self._empty_batch(app))
+        try:
+            await _entered(reached)
+            assert await self._rewritten(app, seed)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+        await _end(app)
+        assert _at_end(app.storage, session_id)["provenance_incomplete"] is True
+
+
+class TestFetchRefusalAfterAHold:
+    """A refused re-fetch holds the page's older chunks before it raises."""
+
+    @pytest.mark.asyncio
+    async def test_a_refusal_that_held_older_chunks_flags_the_session(self, write_app, monkeypatch):
+        from memtomem.server.tools.url_index import mem_fetch
+
+        app, mem_dir = write_app
+        session_id = await _start(app)
+        saved = mem_dir / "_fetched" / "page.md"
+
+        async def fake_fetch(url, output_dir, **_kw):
+            saved.parent.mkdir(parents=True, exist_ok=True)
+            text = "# Page\n\nA clean fetched version.\n"
+            saved.write_text(text, encoding="utf-8")
+            return saved, text
+
+        monkeypatch.setattr("memtomem.indexing.url_fetcher.fetch_url_with_text", fake_fetch)
+        ctx = StubCtx(app)
+        first = await mem_fetch(url="https://example.com/page", ctx=ctx)  # type: ignore[arg-type]
+        assert first.startswith("Fetched and indexed"), first
+
+        # The race: the fetch guarded clean text, and another writer changed the
+        # file before the indexer read it. The secret is assembled at runtime.
+        real = app.index_engine.index_file
+
+        async def changed_before_the_read(path, *args, **kwargs):
+            Path(path).write_text("# Page\n\naws " + "AKIA" + "IOSFODNN7EXAMPLE\n", "utf-8")
+            return await real(path, *args, **kwargs)
+
+        monkeypatch.setattr(app.index_engine, "index_file", changed_before_the_read)
+        tickets = _spy_flag(monkeypatch, app)
+        second = await mem_fetch(url="https://example.com/page", ctx=ctx)  # type: ignore[arg-type]
+        assert "NOT indexed" in second, second
+        # The older chunks are held now: a visible change no event names.
+        from memtomem.storage.source_holds import REDACTION_BLOCKED_HOLD
+
+        rows = app.storage._get_db().execute("SELECT reason FROM held_sources").fetchall()
+        assert [row[0] for row in rows] == [REDACTION_BLOCKED_HOLD]
+
+        assert tickets and tickets[0] >= 1
+        await _end(app)
+        assert _at_end(app.storage, session_id)["provenance_incomplete"] is True
