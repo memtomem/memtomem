@@ -171,7 +171,7 @@ async def _decide(candidate_id: str, decision: str, reviewer: str, reason: str) 
     from memtomem.pinned import PinnedContextStore
     from memtomem.server.tools.search import _resolve_project_context_root
     from memtomem.tools.memory_mutation import append_warning, refuse_changed_append
-    from memtomem.source_provenance import AppendTooLargeError
+    from memtomem.source_provenance import AppendRefusedError
     from memtomem.tools.memory_writer import SourceChangedError, append_entry
 
     reviewer = reviewer.strip()
@@ -337,8 +337,8 @@ async def _decide(candidate_id: str, decision: str, reviewer: str, reason: str) 
                                 comp.index_engine, target, judged, op="approve"
                             )
                             raise click.ClickException(refusal.removeprefix("Error: ")) from exc
-                        except AppendTooLargeError as exc:
-                            # Nothing was written (#3916): the claim is released below,
+                        except AppendRefusedError as exc:
+                            # Nothing was written (#3916, #3985): the claim is released below,
                             # as for a preflight refusal.
                             raise click.ClickException(str(exc)) from exc
                         try:

@@ -10,7 +10,9 @@ acknowledgement cannot clear a newer revision's pending flag.
 
 from __future__ import annotations
 
+import asyncio
 import itertools
+from contextlib import closing
 
 import pytest
 
@@ -57,6 +59,31 @@ async def test_a_replayed_write_changes_nothing(storage):
     out = await storage.hermes_mirror_apply(OWNER, TARGET, [add("k1", 10)])
     assert out["changed"] is False
     assert out["revision"] == 1
+
+
+@pytest.mark.parametrize("method", ["hermes_mirror_snapshot", "hermes_mirror_target_state"])
+async def test_mirror_reads_see_a_commit_while_an_older_reader_is_busy(
+    storage, monkeypatch, method
+):
+    monkeypatch.setattr(storage, "_read_pool", storage._read_pool[:1])
+    started = asyncio.Event()
+
+    async def read():
+        started.set()
+        return await getattr(storage, method)(OWNER, TARGET)
+
+    async with storage._lease_read_db() as db:
+        with closing(db.execute("SELECT name FROM sqlite_master")) as cursor:
+            assert cursor.fetchone() is not None
+            await storage.hermes_mirror_apply(OWNER, TARGET, [add("k1", 10)])
+            task = asyncio.create_task(read())
+            await started.wait()
+
+    result = await asyncio.wait_for(task, timeout=2)
+    if method == "hermes_mirror_snapshot":
+        assert result == (1, [("k1", "text-k1", 10)])
+    else:
+        assert result is not None and result["revision"] == 1
 
 
 async def test_an_older_write_loses(storage):
@@ -158,9 +185,15 @@ async def test_mark_rendered_clears_only_the_revision_it_rendered(storage):
 
 
 async def test_writes_compose_inside_an_owner_transaction(storage):
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError, match="owner fails after the write"):
         async with storage.transaction():
             await storage.hermes_mirror_apply(OWNER, TARGET, [add("k1", 10)])
+            assert await live(storage) == [("k1", "text-k1", 10)]
+            assert (await storage.hermes_mirror_target_state(OWNER, TARGET))["revision"] == 1
+            assert await asyncio.create_task(live(storage)) == []
+            assert (
+                await asyncio.create_task(storage.hermes_mirror_target_state(OWNER, TARGET)) is None
+            )
             raise RuntimeError("owner fails after the write")
     assert await live(storage) == []
     assert await storage.hermes_mirror_target_state(OWNER, TARGET) is None

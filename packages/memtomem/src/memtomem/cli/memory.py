@@ -217,7 +217,7 @@ async def _add(
         preflight_refusal,
         refuse_changed_append,
     )
-    from memtomem.source_provenance import AppendTooLargeError
+    from memtomem.source_provenance import AppendRefusedError
     from memtomem.tools.memory_writer import SourceChangedError, append_entry
 
     if namespace is not None:
@@ -482,8 +482,8 @@ async def _add(
                             comp.index_engine, target, judged, op="mm add"
                         )
                         raise click.ClickException(refusal.removeprefix("Error: ")) from exc
-                    except AppendTooLargeError as exc:
-                        # Nothing was written, and the file is the one judged (#3916).
+                    except AppendRefusedError as exc:
+                        # Nothing was written, and the file is the one judged (#3916, #3985).
                         raise click.ClickException(str(exc)) from exc
                     try:
                         stats = await comp.index_engine.index_file(

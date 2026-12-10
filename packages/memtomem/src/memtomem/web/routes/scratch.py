@@ -14,7 +14,7 @@ from memtomem.storage.sqlite_helpers import norm_path
 from memtomem.source_provenance import (
     EXCLUDED_TARGET_DETAIL,
     READ_ONLY_TARGET_DETAIL,
-    AppendTooLargeError,
+    AppendRefusedError,
     UnsupportedSourceError,
 )
 from memtomem.web.deps import get_config, get_index_engine, get_search_pipeline, get_storage
@@ -317,8 +317,8 @@ async def promote_scratch(
                 refusal = await refuse_changed_append(index_engine, target, judged, op="promote")
                 search_pipeline.invalidate_cache()
                 raise index_blocked_http(refusal) from exc
-            except AppendTooLargeError as exc:
-                # Nothing was written, and the file is the one judged: no hold (#3916).
+            except AppendRefusedError as exc:
+                # Nothing was written, and the file is the one judged: no hold (#3916, #3985).
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
             try:
                 stats = await index_engine.index_file(

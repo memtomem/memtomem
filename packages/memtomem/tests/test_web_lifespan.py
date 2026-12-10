@@ -1305,3 +1305,90 @@ async def test_registration_helper_returns_the_handle_when_cancelled(tmp_path, m
     finally:
         proceed.set()
         _release_leftover_registrations()
+
+
+# ── #4013: a ConfigError at startup is kept for ``mm web`` to render ──
+
+
+async def _fail_startup_on(app: FastAPI, *, create_side_effect=None, acquire=None) -> None:
+    """Run one ``_lifespan`` attempt on ``app`` that fails before ``yield``."""
+    import memtomem._instance_registry as reg
+
+    captured: list = []
+    expected = type(create_side_effect) if create_side_effect is not None else reg.BarrierTimeout
+    with (
+        patch.object(
+            reg, "acquire_server_lifecycle_barrier", acquire or _capturing_acquire(captured)
+        ),
+        patch(
+            "memtomem.server.component_factory.create_components",
+            AsyncMock(side_effect=create_side_effect),
+        ),
+        patch("memtomem.server.component_factory.close_components", AsyncMock()),
+    ):
+        with pytest.raises(expected):
+            async with _lifespan(app):
+                pass
+    for handle in captured:
+        handle.release()
+
+
+async def test_a_startup_config_error_is_kept_on_the_app():
+    from memtomem.errors import ConfigError
+
+    exc = ConfigError("storage.sqlite_path is refused")
+    app = FastAPI()
+    await _fail_startup_on(app, create_side_effect=exc)
+
+    assert app.state.startup_state == "failed"
+    assert app.state.startup_config_error is exc
+
+
+async def test_another_startup_failure_keeps_no_config_error():
+    app = FastAPI()
+    await _fail_startup_on(app, create_side_effect=RuntimeError("boom"))
+
+    assert app.state.startup_state == "failed"
+    assert app.state.startup_config_error is None
+
+
+async def test_a_later_attempt_on_the_same_app_clears_the_config_error():
+    """A reused app must not report an earlier attempt's ConfigError when the
+    next attempt fails for another reason."""
+    import memtomem._instance_registry as reg
+    from memtomem.errors import ConfigError
+
+    app = FastAPI()
+    await _fail_startup_on(app, create_side_effect=ConfigError("first attempt"))
+    assert isinstance(app.state.startup_config_error, ConfigError)
+
+    def _refuse(timeout_s=None):
+        raise reg.BarrierTimeout("busy")
+
+    await _fail_startup_on(app, acquire=_refuse)
+    assert app.state.startup_state == "failed"
+    assert app.state.startup_config_error is None
+
+
+async def test_a_config_error_after_startup_is_not_kept_as_a_startup_error():
+    """A ConfigError raised while the app is serving (after ``yield``) did not
+    fail startup, so ``mm web`` must not report it as one."""
+    from memtomem.errors import ConfigError
+
+    comp = _make_components(embedding_broken=None, stored_info=None)
+    fake_watcher = MagicMock()
+    fake_watcher.start = AsyncMock()
+    fake_watcher.stop = AsyncMock()
+    app = FastAPI()
+    with (
+        patch("memtomem.server.component_factory.create_components", AsyncMock(return_value=comp)),
+        patch("memtomem.server.component_factory.close_components", AsyncMock()),
+        patch("memtomem.search.dedup.DedupScanner", MagicMock()),
+        patch("memtomem.indexing.watcher.FileWatcher", lambda *_a, **_kw: fake_watcher),
+    ):
+        with pytest.raises(ConfigError):
+            async with _lifespan(app):
+                assert app.state.startup_state == "ready"
+                raise ConfigError("raised while serving")
+
+    assert app.state.startup_config_error is None

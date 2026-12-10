@@ -7,6 +7,7 @@ make the first command that opens storage fail after a setup that reported succe
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -183,3 +184,163 @@ class TestStoragePrompt:
         assert "Setup complete" in result.output
         assert _refusal_count(result.output) == 1, result.output
         assert Path(_saved_sqlite_path(home)).expanduser() == replacement
+
+
+_POSIX_ONLY = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the config writer creates <home>/.memtomem, and a `file:` name is not a legal "
+    "Windows directory",
+)
+
+
+class TestGeneratedDefault:
+    """A relative home directory starting with ``file:`` makes the generated default
+    ``file:home/.memtomem/memtomem.db`` (#4022)."""
+
+    @staticmethod
+    def _isolate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+        # Relative to the working directory; the directory itself is never created.
+        set_home(monkeypatch, "file:home")
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("KIMI_CODE_HOME", str(tmp_path / "kimi"))
+        monkeypatch.setattr(
+            "memtomem.config._detect_provider_dirs",
+            lambda: {"claude-memory": [], "claude-plans": [], "codex": []},
+        )
+        return tmp_path / "file:home"
+
+    @pytest.mark.parametrize(
+        "args",
+        [
+            pytest.param(["--non-interactive"], id="non-interactive"),
+            pytest.param(["--non-interactive", "--advanced"], id="non-interactive-advanced"),
+            pytest.param(["--non-interactive", "--preset", "minimal"], id="non-interactive-preset"),
+            pytest.param(["--preset", "minimal"], id="preset"),
+        ],
+    )
+    def test_preset_branches_refuse_before_anything(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, args: list[str]
+    ) -> None:
+        home = self._isolate(tmp_path, monkeypatch)
+        monkeypatch.setattr("memtomem.cli.init_cmd._isatty", lambda: True)
+        mem_dir = tmp_path / "mem"
+        result = CliRunner().invoke(
+            cli,
+            ["init", *args, "--provider", "none", "--memory-dir", str(mem_dir), "--mcp", "skip"],
+            input="",
+        )
+        assert result.exit_code == 2, result.output
+        assert _refusal_count(result.output) == 1, result.output
+        assert "Wizard cancelled" not in result.output
+        assert not (home / ".memtomem" / "config.json").exists()
+        assert not mem_dir.exists()
+
+    def test_picker_asks_again_for_a_preset(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        home = self._isolate(tmp_path, monkeypatch)
+        monkeypatch.setattr("memtomem.cli.init_cmd._isatty", lambda: True)
+        result = CliRunner().invoke(cli, ["init", "--mcp", "skip"], input="1\n")
+        assert result.exit_code == 0, result.output
+        assert _refusal_count(result.output) == 1, result.output
+        assert result.output.count("Choose setup style") == 2, result.output
+        assert "Memory Directory" not in result.output
+        assert "Wizard cancelled" in result.output
+        assert not (home / ".memtomem" / "config.json").exists()
+
+    @pytest.mark.parametrize(
+        ("platform", "offered"),
+        [pytest.param("linux", True, id="posix"), pytest.param("win32", False, id="windows")],
+    )
+    def test_refusal_offers_db_path_only_off_windows(
+        self, monkeypatch: pytest.MonkeyPatch, platform: str, offered: bool
+    ) -> None:
+        from memtomem.cli import init_cmd
+
+        set_home(monkeypatch, "file:home")
+        monkeypatch.setattr(init_cmd.sys, "platform", platform)
+        refusal = init_cmd._default_db_path_refusal()
+        assert refusal is not None
+        assert ("--db-path" in refusal) is offered
+        assert "Set the home directory to an absolute path" in refusal
+
+    def test_no_refusal_for_an_ordinary_home(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from memtomem.cli import init_cmd
+
+        set_home(monkeypatch, tmp_path)
+        assert init_cmd._default_db_path_refusal() is None
+
+    @_POSIX_ONLY
+    def test_db_path_flag_is_saved(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        home = self._isolate(tmp_path, monkeypatch)
+        db = tmp_path / "db" / "memtomem.db"
+        result = CliRunner().invoke(
+            cli,
+            [
+                "init",
+                "--non-interactive",
+                "--provider",
+                "none",
+                "--memory-dir",
+                str(tmp_path / "mem"),
+                "--db-path",
+                str(db),
+                "--mcp",
+                "skip",
+            ],
+        )
+        assert result.exit_code == 0, result.output
+        assert _refusal_count(result.output) == 0, result.output
+        assert _saved_sqlite_path(home) == str(db)
+
+    @_POSIX_ONLY
+    def test_picker_preset_with_db_path_flag_is_saved(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        home = self._isolate(tmp_path, monkeypatch)
+        monkeypatch.setattr("memtomem.cli.init_cmd._isatty", lambda: True)
+        db = tmp_path / "db" / "memtomem.db"
+        # Minimal, then the memory directory and its creation.
+        answers = ["1", str(tmp_path / "memories"), "y"]
+        result = CliRunner().invoke(
+            cli, ["init", "--db-path", str(db), "--mcp", "skip"], input="\n".join(answers)
+        )
+        assert result.exit_code == 0, result.output
+        assert "Setup complete" in result.output
+        assert _refusal_count(result.output) == 0, result.output
+        assert _saved_sqlite_path(home) == str(db)
+
+    @_POSIX_ONLY
+    def test_picker_advanced_takes_a_typed_path(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        home = self._isolate(tmp_path, monkeypatch)
+        monkeypatch.setattr("memtomem.cli.init_cmd._isatty", lambda: True)
+        replacement = tmp_path / "replacement.db"
+        # Minimal (refused), Advanced; embedding 1, no reranker, memory dir + create;
+        # storage: Enter takes the refused default, then the replacement; no auto-ns +
+        # default namespace, top_k default + no decay, english, no hooks.
+        answers = [
+            "1",
+            "4",
+            "1",
+            "n",
+            str(tmp_path / "memories"),
+            "y",
+            "",
+            str(replacement),
+            "n",
+            "",
+            "",
+            "n",
+            "1",
+            "n",
+            "",
+        ]
+        result = CliRunner().invoke(cli, ["init", "--mcp", "skip"], input="\n".join(answers))
+        assert result.exit_code == 0, result.output
+        assert "Setup complete" in result.output
+        assert _refusal_count(result.output) == 2, result.output
+        assert _saved_sqlite_path(home) == str(replacement)

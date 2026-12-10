@@ -272,8 +272,7 @@ async def mem_consolidate_apply(
         chunk_uuids = [UUID(cid) for cid in raw_ids]
     except (ValueError, TypeError):
         return f"Error: group {group_id} contains invalid chunk_ids."
-    # The writer, not a pool connection: these rows decide the summary's tier,
-    # and a pool connection can serve a snapshot from before a re-scope (#3229).
+    # Read the current scopes on the writer to decide the summary's tier (#3229).
     chunks_map = (
         await app.storage.get_chunks_batch(chunk_uuids, read_writer=True) if chunk_uuids else {}
     )

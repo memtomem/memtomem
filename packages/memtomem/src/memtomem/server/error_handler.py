@@ -12,6 +12,7 @@ from memtomem.errors import (
     IndexingError,
     Mem2MemError,
     PermanentError,
+    ProjectDirUnavailable,
     RetryableError,
     StorageError,
 )
@@ -26,6 +27,7 @@ _KNOWN_EXCEPTIONS = (
     IndexingError,
     ChunkingError,
     ConfigError,
+    ProjectDirUnavailable,
     KeyError,
     FileNotFoundError,
     TypeError,

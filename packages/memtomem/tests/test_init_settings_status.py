@@ -18,7 +18,8 @@ from .helpers import set_home
 
 
 def _drive_step_settings(tmp_path: Path, monkeypatch, results: dict) -> str:
-    """Run ``_step_settings`` with the interactive bits stubbed and
+    """Run ``_apply_settings_hooks`` (the writes the settings step defers, #4023) with
+    the interactive bits stubbed and
     ``generate_all_settings`` replaced by ``results``; return captured stdout."""
     home = tmp_path / "home"
     # The step early-returns unless ~/.claude exists.
@@ -33,7 +34,7 @@ def _drive_step_settings(tmp_path: Path, monkeypatch, results: dict) -> str:
     monkeypatch.setattr(init_cmd, "step_header", lambda *a, **k: None)
     monkeypatch.setattr(init_cmd, "nav_confirm", lambda *a, **k: True)
 
-    # generate_all_settings is imported *locally* inside _step_settings, so it
+    # generate_all_settings is imported *locally* inside _apply_settings_hooks, so it
     # must be patched on the source module, not on init_cmd.
     monkeypatch.setattr(
         "memtomem.context.settings.generate_all_settings",
@@ -47,7 +48,7 @@ def _drive_step_settings(tmp_path: Path, monkeypatch, results: dict) -> str:
     monkeypatch.setattr(click, "secho", lambda msg="", *a, **k: buf.append(msg))
 
     state: dict = {"step_index": 0, "total_steps": 1}
-    init_cmd._step_settings(state)
+    init_cmd._apply_settings_hooks(state)
     return "\n".join(str(x) for x in buf)
 
 
@@ -80,7 +81,7 @@ def test_unknown_status_is_not_swallowed(tmp_path, monkeypatch):
 
 def test_ok_and_skipped_still_reported(tmp_path, monkeypatch):
     # Build the target from ``tmp_path`` and expect the same ``str(target)`` the
-    # ok-branch renders (``_step_settings`` does ``f"Merged → {r.target}"``).
+    # ok-branch renders (``_apply_settings_hooks`` does ``f"Merged → {r.target}"``).
     # A hardcoded ``"/tmp/claude.json"`` literal mismatched the backslash
     # separator on Windows (``str(Path("/tmp/claude.json"))`` → ``\tmp\claude.json``),
     # failing the assertion on windows-latest.
@@ -136,7 +137,7 @@ def test_privacy_refusal_is_reported_without_a_traceback(tmp_path, monkeypatch):
         return privacy.snapshot()["by_tool"].get("cli_init_settings", {}).get("blocked", 0)
 
     before = blocked()
-    init_cmd._step_settings({"step_index": 0, "total_steps": 1})
+    init_cmd._apply_settings_hooks({"step_index": 0, "total_steps": 1})
 
     out = "\n".join(str(x) for x in buf)
     assert blocked() == before + 1

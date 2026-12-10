@@ -159,8 +159,32 @@ def preserve_metadata(chunks: list[Chunk], previous: list[Chunk]) -> list[Chunk]
     return chunks
 
 
+def _expanded_store_path(config: Any) -> Path:
+    """``sqlite_path`` expanded once, or raise ``ValueError`` (#3977, #4014).
+
+    A ``file:`` value is refused on the expanded spelling, as
+    ``SqliteBackend.initialize`` refuses it: resolved first, it becomes an
+    absolute literal path that the backend no longer recognises as one. The
+    caller resolves the value returned here, not a second expansion.
+    """
+    from memtomem._store_identity import is_file_uri_target
+    from memtomem.storage.sqlite_backend import FILE_URI_STORE_REFUSAL
+
+    if "\x00" in str(config.storage.sqlite_path):
+        # ``resolve()`` and every open would raise on it, after the manifest is read.
+        raise ValueError("storage.sqlite_path contains a NUL character")
+    try:
+        expanded = Path(config.storage.sqlite_path).expanduser()
+    except (RuntimeError, ValueError) as exc:  # unknown ``~user``; unencodable name
+        # Not the value itself: it can carry control characters.
+        raise ValueError("storage.sqlite_path cannot be expanded to a path") from exc
+    if is_file_uri_target(expanded):
+        raise ValueError(FILE_URI_STORE_REFUSAL)
+    return expanded
+
+
 def make_plan(config: Any, omitted: set[str]) -> dict[str, Any]:
-    path = config.storage.sqlite_path.expanduser().resolve()
+    path = _expanded_store_path(config).resolve()
     plan = audit(path, config.indexing, omitted)
     plan.update(
         version=1,
@@ -227,6 +251,8 @@ class ReviewedEngine(IndexEngine):
 async def apply_plan(config: Any, plan: dict[str, Any], report: Path) -> dict[str, Any]:
     from memtomem.runtime.components import close_components, create_components
 
+    # Before the tokenizer is opened and before anything is created.
+    expanded = _expanded_store_path(config)
     manifest_id = plan["manifest_id"]
     if digest({k: v for k, v in plan.items() if k != "manifest_id"}) != manifest_id:
         raise ValueError("manifest digest mismatch")
@@ -238,7 +264,7 @@ async def apply_plan(config: Any, plan: dict[str, Any], report: Path) -> dict[st
     budget = TokenBudget(config.indexing)
     if budget.fingerprint != plan["tokenizer_sha256"]:
         raise ValueError("tokenizer changed since preview")
-    db_path = config.storage.sqlite_path.expanduser().resolve()
+    db_path = expanded.resolve()
     if str(db_path) != plan["db_path"]:
         raise ValueError("database path changed")
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
@@ -320,6 +346,10 @@ def main() -> None:
     parser.add_argument("--omit-source", action="append", default=[])
     args = parser.parse_args()
     config = build_fresh_config(migrate=False)
+    try:
+        _expanded_store_path(config)
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.mode == "plan":
         plan = make_plan(config, {str(Path(p).expanduser().resolve()) for p in args.omit_source})
         private_json(args.manifest, plan)

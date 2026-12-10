@@ -392,6 +392,9 @@ class SqliteBackend(
         # the writer opened, as SQLite names it: spelling ``sqlite_path`` again
         # could name another file after a chdir or a symlink retarget.
         self._reader_target: str | None = None
+        # The path ``initialize`` opened, made absolute once against the cwd
+        # it read (symlinks not resolved): what ``db_path`` reports while open.
+        self._opened_path: Path | None = None
         self._active_readers: int = 0
         self._readers_drained: asyncio.Event = asyncio.Event()
         self._readers_drained.set()
@@ -430,12 +433,20 @@ class SqliteBackend(
             raise ConfigError.vetted(FILE_URI_STORE_REFUSAL)
         self._closing = False
         self._reader_target = None
+        self._opened_path = None
         stage = "parent"
         try:
+            # One read of the cwd decides every use below and ``db_path``: a
+            # relative spelling joined to the cwd again later could name another
+            # directory (#4014). Inside the ``try``, so a removed cwd is
+            # classified like any other startup failure.
+            if str(db_path) != ":memory:":
+                db_path = db_path.absolute()
             db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
 
             stage = "open"
             self._db = sqlite3.connect(str(db_path), timeout=10)
+            self._opened_path = db_path
             # SQLite's absolute, symlink-resolved name for the file it opened.
             # ``:memory:`` reports "".
             opened = next(
@@ -514,8 +525,7 @@ class SqliteBackend(
                 self._get_db,
                 lambda: self._has_vec_table,
                 lambda: self._in_transaction,
-                self._get_read_db,
-                lease_read_db=self._lease_read_db,
+                lease_txn_read_db=self._lease_txn_read_db,
                 get_db_after_wait=lambda: self._get_db_after_wait(wait=WRITER_WAIT_S),
             )
 
@@ -644,6 +654,7 @@ class SqliteBackend(
                 logger.debug("Failed to close partial write connection", exc_info=True)
             self._db = None
         self._reader_target = None
+        self._opened_path = None
 
     def _get_db(self) -> sqlite3.Connection:
         if getattr(self, "_closing", False):
@@ -866,38 +877,6 @@ class SqliteBackend(
                 if not all_waiters:
                     break
 
-    def _get_read_db(self) -> sqlite3.Connection:
-        """Return a read-only connection from the pool (round-robin, thread-safe)."""
-        if getattr(self, "_closing", False):
-            raise StorageError("Database is closing")
-        if not self._read_pool:
-            return self._get_db()
-        with self._read_pool_lock:
-            pool_len = len(self._read_pool)
-            conn: sqlite3.Connection | None = None
-            for _ in range(pool_len):
-                candidate = self._read_pool[self._read_pool_idx % pool_len]
-                self._read_pool_idx += 1
-                if id(candidate) not in self._in_use_readers:
-                    conn = candidate
-                    break
-            if conn is None:
-                conn = self._read_pool[self._read_pool_idx % pool_len]
-                self._read_pool_idx += 1
-        # Reads too: an older reader cannot hide held/pending sources (#2498).
-        self._check_schema_current(conn)
-        return conn
-
-    def _get_txn_read_db(self) -> sqlite3.Connection:
-        """Reader for a method that does not write but may run inside ``transaction()``.
-
-        While the current task owns the transaction this is the writer, so the
-        read still sees that task's uncommitted writes, as it did when these
-        methods read through ``_get_db``. Otherwise it is a pool reader: the read
-        no longer waits on, or is refused by, another task's transaction.
-        """
-        return self._get_db() if self._in_transaction else self._get_read_db()
-
     @asynccontextmanager
     async def _lease_read_db(
         self, *, deadline: float | None = None
@@ -931,15 +910,6 @@ class SqliteBackend(
                 "search deadline exceeded before a read connection was taken; "
                 "no results were returned"
             )
-        if "_get_read_db" in self.__dict__ or not self._read_pool:
-            direct_conn = self._get_read_db()
-            self._increment_active_readers()
-            try:
-                yield direct_conn
-            finally:
-                self._decrement_active_readers()
-            return
-
         conn: sqlite3.Connection | None = None
         private = False
         while conn is None:
@@ -1075,8 +1045,8 @@ class SqliteBackend(
         """Synchronous read-pool lease for sync callers (e.g. eval fingerprint readers)."""
         if getattr(self, "_closing", False):
             raise StorageError("Database is closing")
-        if "_get_read_db" in self.__dict__ or not self._read_pool:
-            direct_conn = self._get_read_db()
+        if not self._read_pool:
+            direct_conn = self._get_db()
             self._increment_active_readers()
             try:
                 yield direct_conn
@@ -1127,9 +1097,8 @@ class SqliteBackend(
 
         Pool connections, and the private reader an owner leases on an
         exhausted pool, are opened with ``check_same_thread=False`` and
-        ``PRAGMA query_only=ON``. If a test cleared ``_read_pool`` or
-        substituted a thread-affine connection via ``_get_read_db``, fall back
-        to running inline on the current thread.
+        ``PRAGMA query_only=ON``. Run the writer inline on the current thread
+        when the pool is empty or the caller is reading its own transaction.
 
         Cancellation waits for the worker. A thread cannot be stopped, so
         letting the cancel unwind the caller's lease at once would hand ``db``
@@ -1173,7 +1142,7 @@ class SqliteBackend(
         which covers the shared writer connection, the other pool readers,
         and other processes (CLI index runs, a second server). It does NOT
         move for this connection's own writes, so the memo is bypassed on the
-        writer connection (the no-read-pool fallback path of _get_read_db).
+        writer connection (the fallback when there are no pooled readers).
         """
         if db is self._db:
             return db.execute("SELECT count(*) FROM chunks_vec").fetchone()[0] or 0
@@ -1228,6 +1197,7 @@ class SqliteBackend(
         # A watcher callback that outlives ``stop()`` reaches the journal writer
         # through this; once closed, it is refused instead of reopening the store.
         self._reader_target = None
+        self._opened_path = None
         if cancelled:
             raise asyncio.CancelledError
 
@@ -1382,10 +1352,16 @@ class SqliteBackend(
     def db_path(self) -> Path:
         """Filesystem path of the SQLite database file (``~`` expanded).
 
-        Mirrors how :meth:`initialize` resolves ``sqlite_path``. Used by the
-        export/import provenance marker to locate its sidecar key next to the
-        DB (``memtomem.provenance.key_path_for_db``).
+        While open, the path :meth:`initialize` opened: made absolute against
+        the working directory it had then, so a later chdir does not move it,
+        and not symlink-resolved, so the key of a symlinked database stays
+        beside the configured name (#4014). Before :meth:`initialize` and after
+        :meth:`close`, the configured spelling. Used by the export/import
+        provenance marker to locate its sidecar key next to the DB
+        (``memtomem.provenance.key_path_for_db``).
         """
+        if self._opened_path is not None:
+            return self._opened_path
         return Path(self._config.sqlite_path).expanduser()
 
     @property
@@ -2508,10 +2484,8 @@ class SqliteBackend(
         ``read_writer=True`` is the read for a caller about to act on the row:
         the re-fetch under a source's locks, whose scope decides the Gate-B
         consent check and whose line range decides what is cut from the file.
-        A pool connection another thread still has a statement open on serves
-        the snapshot from before later commits (#3202). The writer is read once
-        no other task owns it, waiting up to ``WRITER_WAIT_S`` and then raising
-        ``TransactionOwnedError``.
+        It reads on the writer after any other owner finishes (#3202), waiting
+        up to ``WRITER_WAIT_S`` and then raising ``TransactionOwnedError``.
         """
         withheld = f" AND {NOT_WITHHELD_CHUNKS}" if exclude_withheld else ""
         sql = f"SELECT * FROM chunks WHERE id=?{withheld}"  # nosec B608
@@ -2542,8 +2516,8 @@ class SqliteBackend(
         placeholder each and collapse in the returned mapping anyway.
         ``exclude_withheld`` is :meth:`get_chunk`'s, applied in each query.
         Inside the caller's own ``transaction()`` this reads the writer, so a
-        write gate taken under that lock sees the rows as they are now, not a
-        pool connection's older snapshot. ``read_writer`` is :meth:`get_chunk`'s,
+        write gate taken under that lock sees this task's uncommitted writes.
+        ``read_writer`` is :meth:`get_chunk`'s,
         for a caller outside a transaction about to act on the rows.
         """
         if not chunk_ids:
@@ -3006,8 +2980,7 @@ class SqliteBackend(
         in the same default namespace as user memories, so the
         namespace string alone does not imply the trust tier. A caller that
         owns ``transaction()`` reads the writer, so the probe sees the rows the
-        delete it guards removes; a pool connection can still hold a snapshot
-        from before a commit (#3202).
+        delete it guards removes (#3202).
         """
         async with self._lease_txn_read_db() as db:
             rows = db.execute(

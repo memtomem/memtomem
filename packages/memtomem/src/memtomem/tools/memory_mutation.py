@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING
 
 from memtomem.context import _atomic
 from memtomem.context._atomic import async_memory_file_lock
-from memtomem.errors import StorageError
+from memtomem.errors import NamespaceResolutionError, StorageError
 from memtomem.search.visibility import chunk_in_scope_boundary
 from memtomem.storage.sqlite_errors import is_writer_busy
 from memtomem.storage.sqlite_helpers import fold_path_form
@@ -32,7 +32,7 @@ from memtomem.source_provenance import (
     EXCLUDED_AFTER_APPEND_NOTICE,
     ExcludedSourceError,
     ReadOnlySourceError,
-    RewriteTooLargeError,
+    RewriteRefusedError,
     SourceMissingError,
     StaleSourceProvenanceError,
     UnmanagedSourceError,
@@ -91,10 +91,9 @@ async def locked_source_chunk(
     or changed. The read takes no SQLite lock, so another process's writer does
     not hold it up. Exactly one ``yield`` runs on every path.
 
-    The re-fetch reads the writer rather than a pool connection: its ``scope``
-    decides the caller's Gate-B check and its line range what the caller cuts
-    from the file, and a pool connection can serve a snapshot from before a
-    commit made while the lock was awaited (#3202).
+    The re-fetch uses the writer after acquiring the lock. Its ``scope`` decides
+    the caller's Gate-B check and its line range determines what the caller
+    cuts from the file (#3202).
 
     The span is ``async_memory_file_lock``, not a bare sidecar acquire: this
     helper is reached for a *delete* as well as an edit, and a chunk can
@@ -205,7 +204,9 @@ async def mutate_source_and_reindex(
     (``web/routes/chunks.py``) classifies on its type, and a restore's own
     ``ENOENT`` arriving in its place would answer 500 to a transient failure the
     caller should have been told to retry. What the restore did is said in the
-    log, where the route's handler already points.
+    log; for a ``NamespaceResolutionError`` it is also attached to the
+    re-raised exception (below), because the route's answer to that type
+    depends on it (#4033).
 
     ``mutate`` receives the pre-image so the write it performs can refuse on the
     same identity the rollback would check (#2367); a mutation that refuses says
@@ -231,7 +232,14 @@ async def mutate_source_and_reindex(
     through a key that now names another file (#2923). A refusal of the
     result after the write restores the pre-image and re-raises with
     ``mutation_outcome="rolled_back"``, without the rollback re-index that would
-    lift the hold the refusal placed.
+    lift the hold the refusal placed; a restore that could not run (a failure,
+    a file with more than one hard-linked name, #3985) re-raises with
+    ``"not_rolled_back"``, and one that found the file changed with
+    ``"superseded"`` (:func:`outcome_after_restore`). A
+    :class:`~memtomem.errors.NamespaceResolutionError` from past the write
+    carries the restore's :class:`RestoreOutcome` as ``restore_outcome``, so
+    the route can tell a restored file from one it may not have restored
+    (#4033).
 
     ``mutate=None`` is for a chunk stored ``source_read_only`` (#3793), as in
     the MCP twin: every gate above runs, and in place of the write
@@ -316,9 +324,9 @@ async def mutate_source_and_reindex(
             # No byte was written. In particular, do not reindex here: doing
             # so could erase the stale row and bless an unrelated replacement.
             raise
-        if isinstance(exc, RewriteTooLargeError) and not mutation_completed:
-            # Refused at the rewrite's own read or before its write (#3843).
-            # Restoring the pre-image would overwrite whatever grew the file.
+        if isinstance(exc, RewriteRefusedError) and not mutation_completed:
+            # Refused at the rewrite's own read or before its write (#3843, #3985).
+            # Restoring the pre-image would overwrite what another writer put there.
             raise
         if isinstance(exc, SourceChangedError) and not mutation_completed:
             # The write refused before putting a byte on disk (#2367), so there
@@ -341,6 +349,9 @@ async def mutate_source_and_reindex(
             # the store; re-indexing it would only lift the hold just placed.
             exc.mutation_outcome = outcome_after_restore(outcome)
         else:
+            if isinstance(exc, NamespaceResolutionError):
+                # The route says "nothing was changed" only after a restore (#4033).
+                exc.restore_outcome = outcome
             try:
                 await index_engine.index_file(source_file, ingress_guarded=True, lock_held=True)
             except Exception:

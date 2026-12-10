@@ -303,8 +303,9 @@ def _lock_path_for(data_path: Path) -> Path:
 def memory_lock_path(data_path: Path) -> Path:
     """L2 sidecar path for a MEMORY file — always keyed on the resolved path.
 
-    The memory-file domain's invariant is **one physical file, one sidecar**.
-    ``IndexEngine`` resolves before keying (``_index_file_locked``), so a
+    The memory-file domain's invariant is **one resolved path, one sidecar**,
+    so a symlinked alias shares its target's sidecar (hard links do not, see
+    below). ``IndexEngine`` resolves before keying (``_index_file_locked``), so a
     caller that keys on an unresolved path takes a *different* lockfile for the
     same file whenever a symlink is involved: a CRUD span holding
     ``.alias.md.lock`` does not exclude an indexer holding ``.target.md.lock``,
@@ -316,6 +317,13 @@ def memory_lock_path(data_path: Path) -> Path:
     classifies ``MEMORY_L2``. ``expanduser`` because config-derived memory dirs
     may still carry a ``~``; ``resolve`` is non-strict, so a day file that does
     not exist yet still gets its parents resolved.
+
+    **Hard links are not unified.** A hard-linked name has no target to resolve
+    to, so each name of such a file gets its own sidecar and writers through
+    two names do not exclude each other. The in-place writers refuse a file
+    whose descriptor reports more than one link instead (``append_blocks``,
+    ``_rewrite_in_place`` and ``restore_pre_image_quietly`` in
+    ``tools/memory_writer.py``, #3985).
 
     NOT for the context-artifact domain: ``canonical_lock_path`` deliberately
     resolves only the root and keys on the artifact NAME, so flat ``<name>.md``
@@ -371,10 +379,12 @@ def memory_lock_path(data_path: Path) -> Path:
 #       falling back to L3 where the sidecar is skipped — L3 is engine-wide,
 #       so holding it per file would serialize the run and holding it across
 #       the run would put every L2 acquire under it. Every L2 acquire in this
-#       domain keys on the RESOLVED path via ``memory_lock_path``, so one
-#       physical file has one sidecar even when a caller reaches it through a
-#       symlinked alias (#2130); the prelude guard enforces that on every site
-#       it classifies MEMORY_L2.
+#       domain keys on the RESOLVED path via ``memory_lock_path``, so a file
+#       has one sidecar even when a caller reaches it through a symlinked
+#       alias (#2130); the prelude guard enforces that on every site
+#       it classifies MEMORY_L2. Hard-linked names are NOT unified by that key
+#       (each resolves to itself); the in-place memory writers refuse a file
+#       with more than one link instead (#3985, ``memory_lock_path``).
 #   L4  storage / embedder / LLM — leaves; must never acquire L0–L3.
 #
 # L2d precedes L2 for memory files. Every participant takes the same per-user

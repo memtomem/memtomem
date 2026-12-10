@@ -39,7 +39,7 @@ import threading
 import time
 import types
 import uuid
-from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
+from typing import Any, Callable, Deque, Dict, List, Optional, Tuple, Union
 
 from agent.memory_provider import (
     MemoryProvider,
@@ -440,7 +440,12 @@ def _event(event: str, **fields: Any) -> None:
         logger.debug("%s", json.dumps(record, sort_keys=True, default=str, ensure_ascii=False))
 
 
-def _warn_once(registry: types.ModuleType, admission: _Admission, key: str, message: str) -> None:
+def _warn_once(
+    registry: types.ModuleType,
+    admission: _Admission,
+    key: Union[str, Tuple[str, ...]],
+    message: str,
+) -> None:
     """One WARNING per admission (entry name) per key, for the life of the process.
 
     Callers put the profile key in ``key``, so each profile sees its own configuration warning.
@@ -722,10 +727,24 @@ class _Mirror:
         self.disabled = False
         self.flush_until = 0.0
 
-    def count(self, registry: types.ModuleType, reason: str, message: str, n: int = 1) -> None:
-        """Warn once per profile and reason, then count (a reader of ``counts`` sees the log)."""
+    def count(
+        self,
+        registry: types.ModuleType,
+        reason: str,
+        message: str,
+        n: int = 1,
+        target: Optional[str] = None,
+    ) -> None:
+        """Warn once per profile and reason (and ``target``, if given), then count by reason.
+
+        A reader of ``counts`` sees the log. A per-target key is a tuple, so no profile path
+        can spell another warning's key.
+        """
         admission = _admission_for(registry, self.server)
-        _warn_once(registry, admission, f"{self.profile_key}:mirror:{reason}", message)
+        key: Union[str, Tuple[str, ...]] = f"{self.profile_key}:mirror:{reason}"
+        if target is not None:
+            key = (self.profile_key, "mirror", reason, target)
+        _warn_once(registry, admission, key, message)
         total = self.counts[reason] + n
         _event("mirror_" + reason, n=n, total=total, server=self.server, **self.base)
         self.counts[reason] = total
@@ -798,6 +817,8 @@ def _refusal_kind(text: str) -> str:
     return "refused"
 
 
+_TOO_LARGE_RENDER = "source_too_large"
+
 _KNOWN_ERROR_TYPES = frozenset(
     {
         "OSError",
@@ -813,12 +834,15 @@ _KNOWN_ERROR_TYPES = frozenset(
         "EmbeddingError",
         "MemoryScopeError",
         "ConfigError",
+        # Not an exception name: the stable prefix of the server's refusal of a render past
+        # the index size limit (#3986), read by ``_send_mirror_op``.
+        _TOO_LARGE_RENDER,
     }
 )
 
 
 def _error_type(text: Any) -> str:
-    """A ``render_error``'s exception name if it is one of a fixed set, else ``"other"``.
+    """A ``render_error``'s exception name or known prefix if on a fixed set, else ``"other"``.
 
     Server text can quote entry text or paths, and an identifier-shaped prefix is not proof
     of an exception name, so only names on this list are logged.
@@ -952,6 +976,21 @@ def _send_mirror_op(registry: types.ModuleType, mirror: _Mirror, op: _MirrorOp) 
                 **mirror.base,
             )
             target = str(params.get("target"))
+            if str(reply.get("render_error") or "").startswith(_TOO_LARGE_RENDER + ":"):
+                # Only removing or shortening entries makes the target fit, and every write
+                # renders it, so a reconcile would only be refused again (#4017). A reconcile
+                # already due for an earlier, different failure is left as it is.
+                mirror.count(
+                    registry,
+                    "render_too_large",
+                    f"the Hermes {target!r} memory is too large for memtomem to index, so its "
+                    "mirror and search entries were not updated. Remove or shorten entries in "
+                    "that target until they fit; each write tries the render again. If the "
+                    "write that made them fit could not finish its render, send the target a "
+                    "reconcile (see the provider README)",
+                    target=target,
+                )
+                return "done"
             with mirror.cond:
                 if target not in mirror.reconcile_due:
                     due = time.monotonic() + mirror.schedule[0]

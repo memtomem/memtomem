@@ -92,8 +92,13 @@ All databases, config, session state, and uploaded files live under
 SQLite database file can be relocated, via `storage.sqlite_path` in
 `config.json` or the `MEMTOMEM_STORAGE__SQLITE_PATH` environment variable
 (`mm uninstall` cleans up a custom DB path and its `-wal`/`-shm`/`-journal`
-siblings too). If the CLI is unavailable, stop every memtomem process and move
-the state aside rather than deleting it.
+siblings too). That path must be absolute once `~` is expanded: `mm uninstall`
+refuses and deletes nothing for a relative path, whose file depends on the
+directory memtomem ran in, for any `file:` URI, which memtomem does not open as
+a store, and for `:memory:`, which names no file. Set the effective value to the
+database's absolute path — the environment variable takes precedence over
+`config.json` when both are set — and rerun. If the CLI is unavailable, stop
+every memtomem process and move the state aside rather than deleting it.
 
 Find the database path **before** you move anything — `config.json` is inside
 the directory you are about to relocate. It can come from three places, highest
