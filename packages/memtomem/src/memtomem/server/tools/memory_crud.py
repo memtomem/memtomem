@@ -1540,244 +1540,254 @@ async def _mem_add_core(
             preexisting_open_fence_notice,
         )
 
-        for _attempt in range(NS_RETARGET_ATTEMPTS):
-            # Re-asked each attempt, not only before the loop: a retarget moves
-            # ``target`` to a different day file, and the next acquire resolves
-            # and locks *that* one.
-            if app.index_engine.is_read_only_source(target):
-                return await refused(f"Error: {READ_ONLY_TARGET_DETAIL}")
-            # Set once the append returns: from then on a timeout is not lock
-            # contention (see the ``except TimeoutError`` below).
-            appended_durable = False
-            try:
-                async with (
-                    app.get_memory_file_lock(target),
-                    async_file_lock(
-                        memory_lock_path(target),
-                        timeout=_CRUD_SIDECAR_LOCK_BUDGET_S,
-                    ),
-                ):
-                    # Resolve the session-derived namespace *inside* the lock: waiting on
-                    # the lock is a suspension point, and the active session can change
-                    # during it — the entry must land under the namespace active at write
-                    # time, not one captured before the wait.
-                    #
-                    # The session id is captured in the *same* lock acquisition as the
-                    # namespace, not separately: a transition landing between the two
-                    # reads would file this write's chunks under the new session's
-                    # namespace and its provenance under the old session's id.
-                    provenance_session_id, effective_ns = await capture_session_and_namespace(
-                        app, namespace
-                    )
-                    try:
-                        retarget = _day_file_retarget(
-                            app,
-                            target=target,
-                            day_base=day_base,
-                            date_str=date_str,
-                            effective_ns=effective_ns,
-                            scope=effective_scope,
-                        )
-                    except MemoryScopeError as exc:
-                        return await refused(f"Error: {exc}")
-                    if retarget is not None:
-                        target = retarget
-                        continue
-                    # #2488: an excluded target would take the append and then re-index
-                    # to zeroed stats — the entry unindexed, any old chunks still
-                    # served. Ahead of the mix refusal: that one is overridable, this
-                    # one is not, so it must not be masked by it.
-                    if app.index_engine.is_excluded(target):
-                        return await refused(f"Error: {EXCLUDED_TARGET_DETAIL}")
-                    if app.index_engine.is_read_only_source(target):
-                        return await refused(f"Error: {READ_ONLY_TARGET_DETAIL}")
-                    # Issue #2005: refuse before appending when the file already holds
-                    # other namespaces — re-chunking would restamp their chunks with
-                    # this write's namespace. Ahead of the claim, not after it: a
-                    # refusal is an ordinary outcome, and releasing a won claim is
-                    # best-effort (see ``_release_idempotency_claim``), so claiming
-                    # first would let a swallowed release strand the key as pending
-                    # for the ledger's full TTL. ``refused`` still answers for a key
-                    # another call holds (#3984).
-                    mix_err = await _namespace_mix_refusal(
-                        app, target, effective_ns, allow_namespace_mix=allow_namespace_mix
-                    )
-                    if mix_err is not None:
-                        return await refused(mix_err)
-                    # The re-index after the append judges the whole file, so a
-                    # file whose content may not be indexed is refused here,
-                    # before anything durable — and, like the mix refusal, before
-                    # the claim. ``force_unsafe`` covers this write only when the
-                    # file holds nothing flagged or masked.
-                    needs_valve = guard.decision == "bypassed"
-                    refusal, judged = await _preflight_refusal(
-                        app, target, op="mem_add", needs_valve=needs_valve
-                    )
-                    if refusal is not None:
-                        return await refused(refusal, effect_reported=True)
-                    if new_file_only and judged.existed:
-                        return await refused(
-                            f"Error: {target} already exists; nothing was written. "
-                            "Retry to write to a new file."
-                        )
-                    # A file the preflight read already past the size the indexer
-                    # reads would take an entry it never indexes (#3916). Ahead of
-                    # the claim, like the refusals above; the append's own open
-                    # decides the rest (a file grown since, an entry that crosses).
-                    size_err = append_size_refusal(len(judged.data), 0)
-                    if size_err is not None:
-                        return await refused(f"Error: {size_err}")
-                    # Idempotency claim under the lock (issue #1573). The claim is a
-                    # global (tool, key) row, not a file lock, so it also blocks a
-                    # concurrent same-key call that targets a *different* file: exactly
-                    # one caller wins the write, the rest replay or get "in progress".
-                    if idempotency_key is not None:
-                        state, stored = await app.storage.idempotency_claim(
-                            ledger_tool, idempotency_key
-                        )
-                        if state == "completed":
-                            assert stored is not None  # completed rows always carry a result
-                            return (stored + _REPLAY_MARKER, None)
-                        if state == "pending":
-                            return (_idempotency_in_progress_error(idempotency_key), None)
-                    # Release the claim only for a failure *before* the append is
-                    # durable (the append itself) — nothing landed, so the key must
-                    # stay re-runnable. Once the append lands we NEVER release: a keyed
-                    # retry must not re-append. If index_file (below) raises, the claim
-                    # is left pending (retry gets "in progress", not a duplicate) and
-                    # the watcher / ``mm index --force`` recovers the un-indexed entry.
-                    # The append makes any missing directory itself, under the judged
-                    # path (#3289): a ``mkdir`` here would follow a parent relinked
-                    # since the preflight.
-                    try:
-                        if before_append is not None:
-                            await before_append()
-                        appended = await asyncio.to_thread(
-                            append_entry, target, content, title=title, tags=tags, judged=judged
-                        )
-                    except SourceChangedError:
-                        # The path stopped holding the judged file before the open:
-                        # nothing was written. A refusal, so ``stats is None``.
-                        if idempotency_key is not None:
-                            await _release_idempotency_claim(app, ledger_tool, idempotency_key)
-                        refusal = await _changed_append_refusal(app, target, judged, op="mem_add")
-                        return (refusal, None)
-                    except AppendRefusedError as exc:
-                        # Nothing was written, and the file is the one judged: no hold.
-                        if idempotency_key is not None:
-                            await _release_idempotency_claim(app, ledger_tool, idempotency_key)
-                        return (f"Error: {exc}", None)
-                    except Exception:
-                        if idempotency_key is not None:
-                            await _release_idempotency_claim(app, ledger_tool, idempotency_key)
-                        raise
-                    appended_durable = True
-                    if on_appended is not None:
-                        on_appended(appended.text)
-                    # Re-index the whole file via the standard pipeline so the watcher
-                    # (which also calls index_file) produces identical hashes → no dups.
-                    # The append is already durable, so a failure here leaves
-                    # content on disk that this session created but has no
-                    # provenance event for — the watcher or ``mm index`` will
-                    # index it later, outside the session. Say so before the
-                    # error propagates, or the session reports a complete
-                    # record of a write it half-performed.
-                    try:
-                        stats = await app.index_engine.index_file(
-                            target,
-                            namespace=effective_ns,
-                            ingress_guarded=True,
-                            force_unsafe=needs_valve,
-                            # Bound to the judged file plus this append: the
-                            # valve covers nothing another writer added since.
-                            valve_text=(
-                                appended_valve_text(judged.data, appended.text)
-                                if needs_valve
-                                else None
-                            ),
-                            lock_held=True,
-                            # The engine reads the file the append went through,
-                            # by identity, or nothing: a path that stopped holding
-                            # it since is held, not followed (#3320).
-                            written_source=appended.source,
-                            # ``judged.data`` was read under this lock right before
-                            # the append, so the engine can say which chunks it became.
-                            append_region=append_region(judged.data, appended.text),
-                        )
-                    except PrivacyRejection as exc:
-                        # The entry is on disk and the result may not be indexed
-                        # (e.g. a title the ingress never scanned). Raised, not
-                        # returned: ``stats is None`` tells callers nothing landed
-                        # (formation, agent share and scratch release or retry on
-                        # it), and here something did. The claim stays pending, as
-                        # for any failure after the durable append.
-                        await mark_provenance_incomplete(app, provenance_session_id)
-                        app.search_pipeline.invalidate_cache()
-                        exc.mutation_outcome = "appended"
-                        raise
-                    except Exception:
-                        await mark_provenance_incomplete(app, provenance_session_id)
-                        raise
-                    await _flag_imprecise_write(app, provenance_session_id, stats)
-                    display_ns = await _written_namespace_label(app, target, effective_ns, stats)
-                    result = (
-                        f"Memory added to {target}\n"
-                        f"- Namespace: {display_ns}\n"
-                        f"- Chunks indexed: {stats.indexed_chunks}\n"
-                        f"{_entry_chunks_line(stats)}\n"
-                        f"- File: {target}"
-                    )
-                    # A fact of this write, not an advisory tail: stored with the
-                    # base result, so a replay reports it too (#3165).
-                    if stats.excluded_files:
-                        result += f"\n- {EXCLUDED_AFTER_APPEND_NOTICE}"
-                    if stats.relinked_files:
-                        result += "\n- " + relinked_after_write_notice(
-                            "entry", fold_path_form(str(judged.source_path))
-                        )
-                    # Indexed, but after a fence the file already left open (#3632).
-                    elif not stats.excluded_files and (
-                        fence_note := preexisting_open_fence_notice(judged, appended)
+        # Set once the append returns: from then on a timeout is not lock
+        # contention (see the ``except TimeoutError`` below), and an exit that
+        # skips the provenance event leaves a write it does not name.
+        appended_durable = False
+        # Any exit from here on, a cancellation included, that comes after
+        # ``appended_durable`` flags the session before the gauge's ticket is
+        # released (#3939): ``except Exception`` alone lets a ``CancelledError``
+        # past, and a teardown would then read the row as complete.
+        try:
+            for _attempt in range(NS_RETARGET_ATTEMPTS):
+                # Re-asked each attempt, not only before the loop: a retarget moves
+                # ``target`` to a different day file, and the next acquire resolves
+                # and locks *that* one.
+                if app.index_engine.is_read_only_source(target):
+                    return await refused(f"Error: {READ_ONLY_TARGET_DETAIL}")
+                try:
+                    async with (
+                        app.get_memory_file_lock(target),
+                        async_file_lock(
+                            memory_lock_path(target),
+                            timeout=_CRUD_SIDECAR_LOCK_BUDGET_S,
+                        ),
                     ):
-                        result += f"\n- {fence_note}"
-                    # Fill in the won claim with the base result, under the lock. Only
-                    # the deterministic base message is stored — the advisory tails
-                    # below are non-deterministic and original-only. A complete failure
-                    # leaves the row pending (never released — the append is durable),
-                    # so a retry replays/blocks instead of duplicating.
-                    if idempotency_key is not None:
+                        # Resolve the session-derived namespace *inside* the lock: waiting on
+                        # the lock is a suspension point, and the active session can change
+                        # during it — the entry must land under the namespace active at write
+                        # time, not one captured before the wait.
+                        #
+                        # The session id is captured in the *same* lock acquisition as the
+                        # namespace, not separately: a transition landing between the two
+                        # reads would file this write's chunks under the new session's
+                        # namespace and its provenance under the old session's id.
+                        provenance_session_id, effective_ns = await capture_session_and_namespace(
+                            app, namespace
+                        )
                         try:
-                            await app.storage.idempotency_complete(
-                                ledger_tool, idempotency_key, result
+                            retarget = _day_file_retarget(
+                                app,
+                                target=target,
+                                day_base=day_base,
+                                date_str=date_str,
+                                effective_ns=effective_ns,
+                                scope=effective_scope,
                             )
+                        except MemoryScopeError as exc:
+                            return await refused(f"Error: {exc}")
+                        if retarget is not None:
+                            target = retarget
+                            continue
+                        # #2488: an excluded target would take the append and then re-index
+                        # to zeroed stats — the entry unindexed, any old chunks still
+                        # served. Ahead of the mix refusal: that one is overridable, this
+                        # one is not, so it must not be masked by it.
+                        if app.index_engine.is_excluded(target):
+                            return await refused(f"Error: {EXCLUDED_TARGET_DETAIL}")
+                        if app.index_engine.is_read_only_source(target):
+                            return await refused(f"Error: {READ_ONLY_TARGET_DETAIL}")
+                        # Issue #2005: refuse before appending when the file already holds
+                        # other namespaces — re-chunking would restamp their chunks with
+                        # this write's namespace. Ahead of the claim, not after it: a
+                        # refusal is an ordinary outcome, and releasing a won claim is
+                        # best-effort (see ``_release_idempotency_claim``), so claiming
+                        # first would let a swallowed release strand the key as pending
+                        # for the ledger's full TTL. ``refused`` still answers for a key
+                        # another call holds (#3984).
+                        mix_err = await _namespace_mix_refusal(
+                            app, target, effective_ns, allow_namespace_mix=allow_namespace_mix
+                        )
+                        if mix_err is not None:
+                            return await refused(mix_err)
+                        # The re-index after the append judges the whole file, so a
+                        # file whose content may not be indexed is refused here,
+                        # before anything durable — and, like the mix refusal, before
+                        # the claim. ``force_unsafe`` covers this write only when the
+                        # file holds nothing flagged or masked.
+                        needs_valve = guard.decision == "bypassed"
+                        refusal, judged = await _preflight_refusal(
+                            app, target, op="mem_add", needs_valve=needs_valve
+                        )
+                        if refusal is not None:
+                            return await refused(refusal, effect_reported=True)
+                        if new_file_only and judged.existed:
+                            return await refused(
+                                f"Error: {target} already exists; nothing was written. "
+                                "Retry to write to a new file."
+                            )
+                        # A file the preflight read already past the size the indexer
+                        # reads would take an entry it never indexes (#3916). Ahead of
+                        # the claim, like the refusals above; the append's own open
+                        # decides the rest (a file grown since, an entry that crosses).
+                        size_err = append_size_refusal(len(judged.data), 0)
+                        if size_err is not None:
+                            return await refused(f"Error: {size_err}")
+                        # Idempotency claim under the lock (issue #1573). The claim is a
+                        # global (tool, key) row, not a file lock, so it also blocks a
+                        # concurrent same-key call that targets a *different* file: exactly
+                        # one caller wins the write, the rest replay or get "in progress".
+                        if idempotency_key is not None:
+                            state, stored = await app.storage.idempotency_claim(
+                                ledger_tool, idempotency_key
+                            )
+                            if state == "completed":
+                                assert stored is not None  # completed rows always carry a result
+                                return (stored + _REPLAY_MARKER, None)
+                            if state == "pending":
+                                return (_idempotency_in_progress_error(idempotency_key), None)
+                        # Release the claim only for a failure *before* the append is
+                        # durable (the append itself) — nothing landed, so the key must
+                        # stay re-runnable. Once the append lands we NEVER release: a keyed
+                        # retry must not re-append. If index_file (below) raises, the claim
+                        # is left pending (retry gets "in progress", not a duplicate) and
+                        # the watcher / ``mm index --force`` recovers the un-indexed entry.
+                        # The append makes any missing directory itself, under the judged
+                        # path (#3289): a ``mkdir`` here would follow a parent relinked
+                        # since the preflight.
+                        try:
+                            if before_append is not None:
+                                await before_append()
+                            appended = await asyncio.to_thread(
+                                append_entry, target, content, title=title, tags=tags, judged=judged
+                            )
+                        except SourceChangedError:
+                            # The path stopped holding the judged file before the open:
+                            # nothing was written. A refusal, so ``stats is None``.
+                            if idempotency_key is not None:
+                                await _release_idempotency_claim(app, ledger_tool, idempotency_key)
+                            refusal = await _changed_append_refusal(
+                                app, target, judged, op="mem_add"
+                            )
+                            return (refusal, None)
+                        except AppendRefusedError as exc:
+                            # Nothing was written, and the file is the one judged: no hold.
+                            if idempotency_key is not None:
+                                await _release_idempotency_claim(app, ledger_tool, idempotency_key)
+                            return (f"Error: {exc}", None)
                         except Exception:
-                            logger.warning(
-                                "idempotency ledger complete failed; mem_add key left pending "
-                                "(retry blocks until TTL)",
-                                exc_info=True,
+                            if idempotency_key is not None:
+                                await _release_idempotency_claim(app, ledger_tool, idempotency_key)
+                            raise
+                        appended_durable = True
+                        if on_appended is not None:
+                            on_appended(appended.text)
+                        # Re-index the whole file via the standard pipeline so the watcher
+                        # (which also calls index_file) produces identical hashes → no dups.
+                        # The append is already durable, so a failure from here on
+                        # leaves content on disk that this session created but has
+                        # no provenance event for — the watcher or ``mm index`` will
+                        # index it later, outside the session. The handler around
+                        # the loop says so before the error propagates.
+                        try:
+                            stats = await app.index_engine.index_file(
+                                target,
+                                namespace=effective_ns,
+                                ingress_guarded=True,
+                                force_unsafe=needs_valve,
+                                # Bound to the judged file plus this append: the
+                                # valve covers nothing another writer added since.
+                                valve_text=(
+                                    appended_valve_text(judged.data, appended.text)
+                                    if needs_valve
+                                    else None
+                                ),
+                                lock_held=True,
+                                # The engine reads the file the append went through,
+                                # by identity, or nothing: a path that stopped holding
+                                # it since is held, not followed (#3320).
+                                written_source=appended.source,
+                                # ``judged.data`` was read under this lock right before
+                                # the append, so the engine can say which chunks it became.
+                                append_region=append_region(judged.data, appended.text),
                             )
-            except TimeoutError as exc:
-                if appended_durable:
-                    # Raised, not returned: callers read ``stats is None`` as
-                    # "nothing landed", and the entry did (#3621).
-                    raise TimedOutAfterAppendError("mem_add", target, "the entry was") from exc
-                return (
-                    f"Error: {target} is locked by another process (migration in flight?); retry.",
-                    None,
+                        except PrivacyRejection as exc:
+                            # The entry is on disk and the result may not be indexed
+                            # (e.g. a title the ingress never scanned). Raised, not
+                            # returned: ``stats is None`` tells callers nothing landed
+                            # (formation, agent share and scratch release or retry on
+                            # it), and here something did. The claim stays pending, as
+                            # for any failure after the durable append. The handler
+                            # around the loop flags the session.
+                            exc.mutation_outcome = "appended"
+                            raise
+                        await _flag_imprecise_write(app, provenance_session_id, stats)
+                        display_ns = await _written_namespace_label(
+                            app, target, effective_ns, stats
+                        )
+                        result = (
+                            f"Memory added to {target}\n"
+                            f"- Namespace: {display_ns}\n"
+                            f"- Chunks indexed: {stats.indexed_chunks}\n"
+                            f"{_entry_chunks_line(stats)}\n"
+                            f"- File: {target}"
+                        )
+                        # A fact of this write, not an advisory tail: stored with the
+                        # base result, so a replay reports it too (#3165).
+                        if stats.excluded_files:
+                            result += f"\n- {EXCLUDED_AFTER_APPEND_NOTICE}"
+                        if stats.relinked_files:
+                            result += "\n- " + relinked_after_write_notice(
+                                "entry", fold_path_form(str(judged.source_path))
+                            )
+                        # Indexed, but after a fence the file already left open (#3632).
+                        elif not stats.excluded_files and (
+                            fence_note := preexisting_open_fence_notice(judged, appended)
+                        ):
+                            result += f"\n- {fence_note}"
+                        # Fill in the won claim with the base result, under the lock. Only
+                        # the deterministic base message is stored — the advisory tails
+                        # below are non-deterministic and original-only. A complete failure
+                        # leaves the row pending (never released — the append is durable),
+                        # so a retry replays/blocks instead of duplicating.
+                        if idempotency_key is not None:
+                            try:
+                                await app.storage.idempotency_complete(
+                                    ledger_tool, idempotency_key, result
+                                )
+                            except Exception:
+                                logger.warning(
+                                    "idempotency ledger complete failed; mem_add key left pending "
+                                    "(retry blocks until TTL)",
+                                    exc_info=True,
+                                )
+                except TimeoutError as exc:
+                    if appended_durable:
+                        # Raised, not returned: callers read ``stats is None`` as
+                        # "nothing landed", and the entry did (#3621).
+                        raise TimedOutAfterAppendError("mem_add", target, "the entry was") from exc
+                    return (
+                        f"Error: {target} is locked by another process (migration in flight?); retry.",
+                        None,
+                    )
+                app.search_pipeline.invalidate_cache()
+                # After the lock, deliberately: ``add_session_event`` commits, and a
+                # commit inside the CRUD lock span would flush while another process
+                # may still be waiting on the same sidecar.
+                await record_write_provenance(
+                    app,
+                    session_id=provenance_session_id,
+                    event_type=event_type,
+                    stats=stats,
                 )
-            app.search_pipeline.invalidate_cache()
-            # After the lock, deliberately: ``add_session_event`` commits, and a
-            # commit inside the CRUD lock span would flush while another process
-            # may still be waiting on the same sidecar.
-            await record_write_provenance(
-                app,
-                session_id=provenance_session_id,
-                event_type=event_type,
-                stats=stats,
-            )
-            break
-        else:
-            return await refused(NS_RETARGET_EXHAUSTED_ERROR)
+                break
+            else:
+                return await refused(NS_RETARGET_EXHAUSTED_ERROR)
+        except (Exception, asyncio.CancelledError):
+            if appended_durable:
+                await mark_provenance_incomplete(app, provenance_session_id)
+                app.search_pipeline.invalidate_cache()
+            raise
 
     # Semantic duplicate check: warn if very similar content already exists
     try:
@@ -2945,203 +2955,224 @@ async def mem_batch_add(
             preexisting_open_fence_notice,
         )
 
-        for _attempt in range(NS_RETARGET_ATTEMPTS):
-            # Before the sidecar acquire: ``memory_lock_path`` RESOLVES the target, so a day file that is a symlink into a protected root gets its ``.lock`` created inside that root — a write into the directory we are about to refuse to write. The in-lock gate stays authoritative for the final target.
-            if app.index_engine.is_read_only_source(target):
-                return await refused(f"Error: {READ_ONLY_TARGET_DETAIL}")
-            # As in ``_mem_add_core``: set once the append wrote something.
-            appended_durable = False
-            try:
-                async with (
-                    app.get_memory_file_lock(target),
-                    async_file_lock(
-                        memory_lock_path(target),
-                        timeout=_CRUD_SIDECAR_LOCK_BUDGET_S,
-                    ),
-                ):
-                    # Inside the lock for the same write-time-namespace reason as
-                    # ``_mem_add_core`` — the session can change during the lock wait
-                    # — and in one acquisition with the session id for the same
-                    # reason: split, a transition between them would file the chunks
-                    # and their provenance under different sessions.
-                    provenance_session_id, effective_ns = await capture_session_and_namespace(
-                        app, namespace
-                    )
-                    try:
-                        retarget = _day_file_retarget(
-                            app,
-                            target=target,
-                            day_base=day_base,
-                            date_str=date_str,
-                            effective_ns=effective_ns,
-                            scope=effective_scope,
+        # As in ``_mem_add_core``: set once the append wrote something.
+        appended_durable = False
+        # Set right before the re-index. A batch of only empty entries appends
+        # nothing and still re-indexes the file, which can rewrite its chunks, so
+        # an exit after this point is treated as one that may have written —
+        # conservatively, including a cancel while the index waits for its lock.
+        index_entered = False
+        try:
+            for _attempt in range(NS_RETARGET_ATTEMPTS):
+                # Before the sidecar acquire: ``memory_lock_path`` RESOLVES the target, so a day file that is a symlink into a protected root gets its ``.lock`` created inside that root — a write into the directory we are about to refuse to write. The in-lock gate stays authoritative for the final target.
+                if app.index_engine.is_read_only_source(target):
+                    return await refused(f"Error: {READ_ONLY_TARGET_DETAIL}")
+                try:
+                    async with (
+                        app.get_memory_file_lock(target),
+                        async_file_lock(
+                            memory_lock_path(target),
+                            timeout=_CRUD_SIDECAR_LOCK_BUDGET_S,
+                        ),
+                    ):
+                        # Inside the lock for the same write-time-namespace reason as
+                        # ``_mem_add_core`` — the session can change during the lock wait
+                        # — and in one acquisition with the session id for the same
+                        # reason: split, a transition between them would file the chunks
+                        # and their provenance under different sessions.
+                        provenance_session_id, effective_ns = await capture_session_and_namespace(
+                            app, namespace
                         )
-                    except MemoryScopeError as exc:
-                        return await refused(f"Error: {exc}")
-                    if retarget is not None:
-                        target = retarget
-                        continue
-                    # #2488 excluded-target refusal, as in ``_mem_add_core``.
-                    if app.index_engine.is_excluded(target):
-                        return await refused(f"Error: {EXCLUDED_TARGET_DETAIL}")
-                    if app.index_engine.is_read_only_source(target):
-                        return await refused(f"Error: {READ_ONLY_TARGET_DETAIL}")
-                    # Issue #2005 mixed-namespace refusal, same rule and same
-                    # before-the-claim placement as ``_mem_add_core``.
-                    mix_err = await _namespace_mix_refusal(
-                        app, target, effective_ns, allow_namespace_mix=allow_namespace_mix
-                    )
-                    if mix_err is not None:
-                        return await refused(mix_err)
-                    # The re-index after the append judges the whole file, so a
-                    # file whose content may not be indexed is refused here,
-                    # before anything durable — and, like the mix refusal, before
-                    # the claim. ``force_unsafe`` covers this write only when the
-                    # file holds nothing flagged or masked.
-                    needs_valve = any(d[1] == "bypassed" for d in decisions)
-                    refusal, judged = await _preflight_refusal(
-                        app, target, op="mem_batch_add", needs_valve=needs_valve
-                    )
-                    if refusal is not None:
-                        return await refused(refusal, effect_reported=True)
-                    # As in ``_mem_add_core`` (#3916): a file already past the size
-                    # the indexer reads is refused before the claim. A batch of only
-                    # empty entries writes nothing, so it is not refused.
-                    if any(_entry_fields(entry)[1] for entry in entries):
-                        size_err = append_size_refusal(len(judged.data), 0)
-                        if size_err is not None:
-                            return await refused(f"Error: {size_err}")
-                    # Idempotency claim under the lock (issue #1573), same protocol as
-                    # ``_mem_add_core``: the global (tool, key) claim blocks a concurrent
-                    # same-key batch even when it targets a different file. Taken after
-                    # the re-target check and the guard so neither leaves a ledger row.
-                    if idempotency_key is not None:
-                        state, stored = await app.storage.idempotency_claim(
-                            "mem_batch_add", idempotency_key
+                        try:
+                            retarget = _day_file_retarget(
+                                app,
+                                target=target,
+                                day_base=day_base,
+                                date_str=date_str,
+                                effective_ns=effective_ns,
+                                scope=effective_scope,
+                            )
+                        except MemoryScopeError as exc:
+                            return await refused(f"Error: {exc}")
+                        if retarget is not None:
+                            target = retarget
+                            continue
+                        # #2488 excluded-target refusal, as in ``_mem_add_core``.
+                        if app.index_engine.is_excluded(target):
+                            return await refused(f"Error: {EXCLUDED_TARGET_DETAIL}")
+                        if app.index_engine.is_read_only_source(target):
+                            return await refused(f"Error: {READ_ONLY_TARGET_DETAIL}")
+                        # Issue #2005 mixed-namespace refusal, same rule and same
+                        # before-the-claim placement as ``_mem_add_core``.
+                        mix_err = await _namespace_mix_refusal(
+                            app, target, effective_ns, allow_namespace_mix=allow_namespace_mix
                         )
-                        if state == "completed":
-                            assert stored is not None  # completed rows always carry a result
-                            return stored + _REPLAY_MARKER
-                        if state == "pending":
-                            return _idempotency_in_progress_error(idempotency_key)
-                    # Release only for a failure before the append is durable (same rule
-                    # as ``_mem_add_core``); once the single append lands the claim is
-                    # never released, so a keyed retry can't duplicate the batch.
-                    try:
-                        skipped, appended = await asyncio.to_thread(_append_entries, target, judged)
-                    except SourceChangedError:
+                        if mix_err is not None:
+                            return await refused(mix_err)
+                        # The re-index after the append judges the whole file, so a
+                        # file whose content may not be indexed is refused here,
+                        # before anything durable — and, like the mix refusal, before
+                        # the claim. ``force_unsafe`` covers this write only when the
+                        # file holds nothing flagged or masked.
+                        needs_valve = any(d[1] == "bypassed" for d in decisions)
+                        refusal, judged = await _preflight_refusal(
+                            app, target, op="mem_batch_add", needs_valve=needs_valve
+                        )
+                        if refusal is not None:
+                            return await refused(refusal, effect_reported=True)
+                        # As in ``_mem_add_core`` (#3916): a file already past the size
+                        # the indexer reads is refused before the claim. A batch of only
+                        # empty entries writes nothing, so it is not refused.
+                        if any(_entry_fields(entry)[1] for entry in entries):
+                            size_err = append_size_refusal(len(judged.data), 0)
+                            if size_err is not None:
+                                return await refused(f"Error: {size_err}")
+                        # Idempotency claim under the lock (issue #1573), same protocol as
+                        # ``_mem_add_core``: the global (tool, key) claim blocks a concurrent
+                        # same-key batch even when it targets a different file. Taken after
+                        # the re-target check and the guard so neither leaves a ledger row.
                         if idempotency_key is not None:
-                            await _release_idempotency_claim(app, "mem_batch_add", idempotency_key)
-                        return await _changed_append_refusal(
-                            app, target, judged, op="mem_batch_add"
+                            state, stored = await app.storage.idempotency_claim(
+                                "mem_batch_add", idempotency_key
+                            )
+                            if state == "completed":
+                                assert stored is not None  # completed rows always carry a result
+                                return stored + _REPLAY_MARKER
+                            if state == "pending":
+                                return _idempotency_in_progress_error(idempotency_key)
+                        # Release only for a failure before the append is durable (same rule
+                        # as ``_mem_add_core``); once the single append lands the claim is
+                        # never released, so a keyed retry can't duplicate the batch.
+                        try:
+                            skipped, appended = await asyncio.to_thread(
+                                _append_entries, target, judged
+                            )
+                        except SourceChangedError:
+                            if idempotency_key is not None:
+                                await _release_idempotency_claim(
+                                    app, "mem_batch_add", idempotency_key
+                                )
+                            return await _changed_append_refusal(
+                                app, target, judged, op="mem_batch_add"
+                            )
+                        except AppendRefusedError as exc:
+                            if idempotency_key is not None:
+                                await _release_idempotency_claim(
+                                    app, "mem_batch_add", idempotency_key
+                                )
+                            return f"Error: {exc}"
+                        except Exception:
+                            if idempotency_key is not None:
+                                await _release_idempotency_claim(
+                                    app, "mem_batch_add", idempotency_key
+                                )
+                            raise
+                        # A batch of only empty entries returns here having written nothing.
+                        appended_durable = bool(appended.text)
+                        # The append is already durable, so a failure from here on
+                        # leaves content on disk that this session created but has
+                        # no provenance event for — the watcher or ``mm index`` will
+                        # index it later, outside the session. The handler around
+                        # the loop says so before the error propagates.
+                        index_entered = True
+                        try:
+                            stats = await app.index_engine.index_file(
+                                target,
+                                namespace=effective_ns,
+                                ingress_guarded=True,
+                                force_unsafe=needs_valve,
+                                # Bound to the judged file plus this append: the
+                                # valve covers nothing another writer added since.
+                                valve_text=(
+                                    appended_valve_text(judged.data, appended.text)
+                                    if needs_valve
+                                    else None
+                                ),
+                                lock_held=True,
+                                written_source=appended.source,
+                                # One region for every entry: the batch's provenance
+                                # event names the chunks the whole batch became, so
+                                # no reader needs them entry by entry.
+                                append_region=append_region(judged.data, appended.text),
+                            )
+                        except PrivacyRejection as exc:
+                            # The entry is on disk and the result may not be indexed
+                            # (e.g. a title the ingress never scanned). The claim stays
+                            # pending, as for any failure after the durable append.
+                            await mark_provenance_incomplete(app, provenance_session_id)
+                            app.search_pipeline.invalidate_cache()
+                            return exc.mutation_detail(
+                                "mem_batch_add", outcome="appended", surface="mcp"
+                            )
+                        await _flag_imprecise_write(
+                            app, provenance_session_id, stats, appended=bool(appended.text)
                         )
-                    except AppendRefusedError as exc:
-                        if idempotency_key is not None:
-                            await _release_idempotency_claim(app, "mem_batch_add", idempotency_key)
-                        return f"Error: {exc}"
-                    except Exception:
-                        if idempotency_key is not None:
-                            await _release_idempotency_claim(app, "mem_batch_add", idempotency_key)
-                        raise
-                    # A batch of only empty entries returns here having written nothing.
-                    appended_durable = bool(appended.text)
-                    # The append is already durable, so a failure here leaves
-                    # content on disk that this session created but has no
-                    # provenance event for — the watcher or ``mm index`` will
-                    # index it later, outside the session. Say so before the
-                    # error propagates, or the session reports a complete
-                    # record of a write it half-performed.
-                    try:
-                        stats = await app.index_engine.index_file(
-                            target,
-                            namespace=effective_ns,
-                            ingress_guarded=True,
-                            force_unsafe=needs_valve,
-                            # Bound to the judged file plus this append: the
-                            # valve covers nothing another writer added since.
-                            valve_text=(
-                                appended_valve_text(judged.data, appended.text)
-                                if needs_valve
-                                else None
-                            ),
-                            lock_held=True,
-                            written_source=appended.source,
-                            # One region for every entry: the batch's provenance
-                            # event names the chunks the whole batch became, so
-                            # no reader needs them entry by entry.
-                            append_region=append_region(judged.data, appended.text),
+                        display_ns = await _written_namespace_label(
+                            app, target, effective_ns, stats
                         )
-                    except PrivacyRejection as exc:
-                        # The entry is on disk and the result may not be indexed
-                        # (e.g. a title the ingress never scanned). The claim stays
-                        # pending, as for any failure after the durable append.
+                        result = (
+                            f"Batch add complete ({len(entries)} entries) → {target}\n"
+                            f"- Namespace: {display_ns}\n"
+                            f"- Chunks indexed: {stats.indexed_chunks}"
+                        )
+                        if skipped:
+                            result += f"\n- Skipped: {skipped} entries (empty content)"
+                        # Part of the stored base result, as in ``_mem_add_core`` (#3165).
+                        # Not for a batch of only empty entries: it appended nothing.
+                        if stats.excluded_files and appended.text:
+                            result += f"\n- {EXCLUDED_AFTER_APPEND_NOTICE}"
+                        if stats.relinked_files and appended.text:
+                            result += "\n- " + relinked_after_write_notice(
+                                "batch", fold_path_form(str(judged.source_path))
+                            )
+                        # Indexed, but after a fence the file already left open (#3632).
+                        # ``None`` for a batch that appended nothing.
+                        elif not stats.excluded_files and (
+                            fence_note := preexisting_open_fence_notice(judged, appended)
+                        ):
+                            result += f"\n- {fence_note}"
+                        # Fill in the won claim under the lock. A complete failure leaves the
+                        # row pending (never released — the append is durable), so a retry
+                        # replays/blocks instead of duplicating.
+                        if idempotency_key is not None:
+                            try:
+                                await app.storage.idempotency_complete(
+                                    "mem_batch_add", idempotency_key, result
+                                )
+                            except Exception:
+                                logger.warning(
+                                    "idempotency ledger complete failed; mem_batch_add key left "
+                                    "pending (retry blocks until TTL)",
+                                    exc_info=True,
+                                )
+                except TimeoutError:
+                    # A reply, not a raise, so the handler around the loop never
+                    # sees it: flag here, before the ticket is released.
+                    if appended_durable or index_entered:
                         await mark_provenance_incomplete(app, provenance_session_id)
                         app.search_pipeline.invalidate_cache()
-                        return exc.mutation_detail(
-                            "mem_batch_add", outcome="appended", surface="mcp"
-                        )
-                    except Exception:
-                        await mark_provenance_incomplete(app, provenance_session_id)
-                        raise
-                    await _flag_imprecise_write(
-                        app, provenance_session_id, stats, appended=bool(appended.text)
+                    if appended_durable:
+                        written = f"{len(entries) - skipped} of {len(entries)} entries were"
+                        return "Error: " + _timed_out_after_append("mem_batch_add", target, written)
+                    return f"Error: {target} is locked by another process (migration in flight?); retry."
+                app.search_pipeline.invalidate_cache()
+                # A batch of only empty entries wrote nothing, so the re-index's
+                # ids, if any, are another writer's pending text, not this session's.
+                if appended.text:
+                    await record_write_provenance(
+                        app,
+                        session_id=provenance_session_id,
+                        event_type="batch_add",
+                        stats=stats,
                     )
-                    display_ns = await _written_namespace_label(app, target, effective_ns, stats)
-                    result = (
-                        f"Batch add complete ({len(entries)} entries) → {target}\n"
-                        f"- Namespace: {display_ns}\n"
-                        f"- Chunks indexed: {stats.indexed_chunks}"
-                    )
-                    if skipped:
-                        result += f"\n- Skipped: {skipped} entries (empty content)"
-                    # Part of the stored base result, as in ``_mem_add_core`` (#3165).
-                    # Not for a batch of only empty entries: it appended nothing.
-                    if stats.excluded_files and appended.text:
-                        result += f"\n- {EXCLUDED_AFTER_APPEND_NOTICE}"
-                    if stats.relinked_files and appended.text:
-                        result += "\n- " + relinked_after_write_notice(
-                            "batch", fold_path_form(str(judged.source_path))
-                        )
-                    # Indexed, but after a fence the file already left open (#3632).
-                    # ``None`` for a batch that appended nothing.
-                    elif not stats.excluded_files and (
-                        fence_note := preexisting_open_fence_notice(judged, appended)
-                    ):
-                        result += f"\n- {fence_note}"
-                    # Fill in the won claim under the lock. A complete failure leaves the
-                    # row pending (never released — the append is durable), so a retry
-                    # replays/blocks instead of duplicating.
-                    if idempotency_key is not None:
-                        try:
-                            await app.storage.idempotency_complete(
-                                "mem_batch_add", idempotency_key, result
-                            )
-                        except Exception:
-                            logger.warning(
-                                "idempotency ledger complete failed; mem_batch_add key left "
-                                "pending (retry blocks until TTL)",
-                                exc_info=True,
-                            )
-            except TimeoutError:
-                if appended_durable:
-                    written = f"{len(entries) - skipped} of {len(entries)} entries were"
-                    return "Error: " + _timed_out_after_append("mem_batch_add", target, written)
-                return (
-                    f"Error: {target} is locked by another process (migration in flight?); retry."
-                )
-            app.search_pipeline.invalidate_cache()
-            # A batch of only empty entries wrote nothing, so the re-index's
-            # ids, if any, are another writer's pending text, not this session's.
-            if appended.text:
-                await record_write_provenance(
-                    app,
-                    session_id=provenance_session_id,
-                    event_type="batch_add",
-                    stats=stats,
-                )
-            break
-        else:
-            return await refused(NS_RETARGET_EXHAUSTED_ERROR)
+                break
+            else:
+                return await refused(NS_RETARGET_EXHAUSTED_ERROR)
+        except (Exception, asyncio.CancelledError):
+            if appended_durable or index_entered:
+                await mark_provenance_incomplete(app, provenance_session_id)
+                app.search_pipeline.invalidate_cache()
+            raise
 
     return result
 

@@ -39,6 +39,7 @@ from memtomem.tools.memory_writer import (
     IndexedBase,
     NonLfLineBreakError,
     OpenFenceEditError,
+    RestoreOutcome,
     SourceBase,
     SourceChangedError,
     SourcePathChangedError,
@@ -72,6 +73,9 @@ from memtomem.web.routes._writer_wait import (
 )
 from memtomem.web.routes._errors import (
     DEGRADED_SOURCE_EDIT_DETAIL,
+    EDIT_ROLLBACK_FAILED_DETAIL,
+    EDIT_SOURCE_REMOVED_AFTER_WRITE_DETAIL,
+    EDIT_SOURCE_REPLACED_AFTER_WRITE_DETAIL,
     NAMESPACE_LOOKUP_UNAVAILABLE_DETAIL,
     SOURCE_REMOVED_DURING_WRITE_DETAIL,
     SOURCE_REPLACED_DURING_WRITE_DETAIL,
@@ -589,10 +593,9 @@ async def edit_chunk(
             # Before the generic handler below, and the web twin of the MCP
             # ``_mutate_file_and_reindex`` re-raise (#2005 follow-up): the
             # re-index could not read the file's stored namespace, which is
-            # transient. ``mutate_source_and_reindex`` restored the pre-image
-            # before re-raising, so nothing was changed and a retry is the
-            # right response — a 500 would tell the caller to file a bug
-            # instead. Mirrors the 503 the delete route below already answers.
+            # transient. Where the file is as it was, a retry is the right
+            # response — a 500 would tell the caller to file a bug instead.
+            # Mirrors the 503 the delete route below already answers.
             #
             # "Nothing was changed" is a claim about the *file*, not the
             # index: restoring the pre-image runs a rollback re-index, which
@@ -600,13 +603,25 @@ async def edit_chunk(
             # the generic branch below does, and the same reason the MCP twin
             # invalidates on its rollback path.
             #
-            # It is also conditional on the source still being there (#2347):
-            # where an external ``rm``/``mv`` took it mid-edit, the restore
-            # deliberately recreates nothing and says so in the server log, and
-            # the retry this 503 invites answers 404 — the right terminal
-            # answer for a chunk whose file is gone.
+            # The claim holds only where the file is as it was (#4033), so the
+            # answer follows what the rollback reported, as the MCP twin's
+            # does. ``mutate_source_and_reindex`` attaches ``restore_outcome``
+            # on every path past its write, so ``None`` here means the lookup
+            # failed before anything was written.
             search_pipeline.invalidate_cache()
             logger.warning("Namespace lookup failed during chunk edit %s: %s", chunk_id, exc)
+            outcome = exc.restore_outcome
+            if outcome is RestoreOutcome.failed:
+                raise HTTPException(status_code=500, detail=EDIT_ROLLBACK_FAILED_DETAIL) from exc
+            if outcome is RestoreOutcome.source_replaced:
+                raise HTTPException(
+                    status_code=409, detail=EDIT_SOURCE_REPLACED_AFTER_WRITE_DETAIL
+                ) from exc
+            if outcome is RestoreOutcome.source_removed:
+                # Not recreated (#2347), and possibly moved with the edit in it.
+                raise HTTPException(
+                    status_code=503, detail=EDIT_SOURCE_REMOVED_AFTER_WRITE_DETAIL
+                ) from exc
             raise HTTPException(
                 status_code=503, detail=NAMESPACE_LOOKUP_UNAVAILABLE_DETAIL
             ) from exc

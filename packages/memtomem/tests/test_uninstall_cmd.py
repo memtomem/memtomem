@@ -246,6 +246,163 @@ class TestCustomStoragePath:
         assert (custom_dir / "unrelated.txt").exists(), "non-DB siblings must NOT be deleted"
 
 
+class TestStoragePathThatNamesNoOneFile:
+    """A ``sqlite_path`` whose file depends on the working directory is refused (#4014).
+
+    ``mm uninstall`` would otherwise probe, inventory and delete whatever that
+    spelling names in the directory it happens to run in. Falling back to the
+    default store instead would make a store the config never selected deletable.
+    """
+
+    _PROBES = (
+        "_runtime_profile",
+        "_check_server_liveness",
+        "_check_db_lock",
+        "_probe_registry_liveness",
+        "_collect_inventory",
+    )
+
+    def _forbid_probes(self, monkeypatch) -> list[str]:
+        from memtomem.cli import uninstall_cmd
+
+        reached: list[str] = []
+        for name in self._PROBES:
+
+            def probe(*args, _name=name, **kwargs):
+                reached.append(_name)
+                raise AssertionError(f"{_name} ran before the refusal")
+
+            monkeypatch.setattr(uninstall_cmd, name, probe)
+        return reached
+
+    def _seed(self, home: Path, tmp_path: Path, value: str) -> tuple[Path, list[Path]]:
+        """A default store, the configured value, and a work dir holding its lookalikes."""
+        state = _seed_state(home)
+        (state / "config.json").write_text(
+            json.dumps({"storage": {"sqlite_path": value}}), encoding="utf-8"
+        )
+        work = tmp_path / "work"
+        work.mkdir()
+        lookalikes = [work / "foo.db", work / "foo.db-wal", work / "foo.provenance_key"]
+        for path in lookalikes:
+            path.write_bytes(b"not memtomem's")
+        defaults = [state / "memtomem.db", state / "memtomem.db-wal"]
+        return work, lookalikes + defaults
+
+    def _assert_refused(self, result, reached, kept, *, kind: str) -> None:
+        assert result.exit_code == 2, result.output
+        assert reached == []
+        assert kind in result.output
+        assert "Removed:" not in result.output
+        for path in kept:
+            assert path.exists(), f"{path} was removed"
+
+    @pytest.mark.parametrize("value", ["foo.db", "./foo.db"])
+    def test_relative_path_is_refused_and_nothing_is_removed(
+        self, home, tmp_path, monkeypatch, value
+    ):
+        # No probe spies here: on the unchanged code this run deletes the
+        # lookalikes in the working directory, which is the defect itself.
+        work, kept = self._seed(home, tmp_path, value)
+        monkeypatch.chdir(work)
+        result = CliRunner().invoke(cli, ["uninstall", "-y"])
+        self._assert_refused(result, [], kept, kind="relative path")
+        assert "absolute path" in result.output
+
+    def test_file_uri_is_refused_and_nothing_is_removed(self, home, tmp_path, monkeypatch):
+        work, kept = self._seed(home, tmp_path, "file:foo.db")
+        monkeypatch.chdir(work)
+        reached = self._forbid_probes(monkeypatch)
+        result = CliRunner().invoke(cli, ["uninstall", "-y"])
+        self._assert_refused(result, reached, kept, kind="`file:` URI")
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="':' cannot appear in a Windows file name")
+    def test_file_uri_leaves_the_file_its_literal_spelling_names(self, home, tmp_path, monkeypatch):
+        work, kept = self._seed(home, tmp_path, "file:foo.db")
+        literal = work / "file:foo.db"
+        literal.write_bytes(b"sqlite-fake")
+        monkeypatch.chdir(work)
+        result = CliRunner().invoke(cli, ["uninstall", "-y"])
+        self._assert_refused(result, [], [*kept, literal], kind="`file:` URI")
+
+    def test_memory_is_refused_as_naming_no_file(self, home, tmp_path, monkeypatch):
+        work, kept = self._seed(home, tmp_path, ":memory:")
+        monkeypatch.chdir(work)
+        reached = self._forbid_probes(monkeypatch)
+        result = CliRunner().invoke(cli, ["uninstall", "-y"])
+        self._assert_refused(result, reached, kept, kind="`:memory:`")
+        assert "no file on disk" in result.output
+
+    @pytest.mark.skipif(
+        sys.platform == "win32",
+        reason="Windows expands any ~user to a sibling of the profile directory; it never raises",
+    )
+    def test_unexpandable_path_is_refused_not_replaced_by_the_default(
+        self, home, tmp_path, monkeypatch
+    ):
+        work, kept = self._seed(home, tmp_path, "~nosuchuser-memtomem-4014/store.db")
+        monkeypatch.chdir(work)
+        reached = self._forbid_probes(monkeypatch)
+        result = CliRunner().invoke(cli, ["uninstall", "-y"])
+        self._assert_refused(result, reached, kept, kind="cannot be expanded")
+        assert "config unreadable" not in result.output
+
+    @pytest.mark.parametrize("name", ["~bad\x00user/store.db", "/abs/store\x00.db"])
+    def test_a_nul_in_the_path_is_refused_not_a_traceback(self, home, tmp_path, monkeypatch, name):
+        work, kept = self._seed(home, tmp_path, name)
+        monkeypatch.chdir(work)
+        reached = self._forbid_probes(monkeypatch)
+        result = CliRunner().invoke(cli, ["uninstall", "-y"])
+        self._assert_refused(result, reached, kept, kind="NUL character")
+
+    @pytest.mark.skipif(
+        sys.platform == "win32",
+        reason="Windows expands any ~user without looking it up",
+    )
+    def test_an_unencodable_user_name_is_refused_not_a_traceback(self, home, tmp_path, monkeypatch):
+        work, kept = self._seed(home, tmp_path, "~bad\ud800user/store.db")
+        monkeypatch.chdir(work)
+        reached = self._forbid_probes(monkeypatch)
+        result = CliRunner().invoke(cli, ["uninstall", "-y"])
+        self._assert_refused(result, reached, kept, kind="cannot be expanded")
+
+    def test_a_section_variable_is_named_as_the_source(self, home, tmp_path, monkeypatch):
+        work = tmp_path / "work"
+        work.mkdir()
+        monkeypatch.chdir(work)
+        monkeypatch.setenv("MEMTOMEM_STORAGE", json.dumps({"sqlite_path": "foo.db"}))
+        reached = self._forbid_probes(monkeypatch)
+        result = CliRunner().invoke(cli, ["uninstall", "-y"])
+        self._assert_refused(result, reached, [], kind="relative path")
+        assert "MEMTOMEM_STORAGE environment variable" in result.output
+
+    def test_environment_only_relative_path_is_refused_before_the_empty_state_path(
+        self, home, tmp_path, monkeypatch
+    ):
+        work = tmp_path / "work"
+        work.mkdir()
+        lookalike = work / "foo.db"
+        lookalike.write_bytes(b"not memtomem's")
+        monkeypatch.chdir(work)
+        monkeypatch.setenv("MEMTOMEM_STORAGE__SQLITE_PATH", "foo.db")
+        assert not (home / ".memtomem").exists()
+        reached = self._forbid_probes(monkeypatch)
+        result = CliRunner().invoke(cli, ["uninstall", "-y"])
+        self._assert_refused(result, reached, [lookalike], kind="relative path")
+        assert "No memtomem state" not in result.output
+        assert "MEMTOMEM_STORAGE__SQLITE_PATH" in result.output
+
+    def test_the_refusal_does_not_echo_the_configured_value(self, home, tmp_path, monkeypatch):
+        value = "file:foo.db?mode=rwc\x1b[31mINJECTED"
+        work, kept = self._seed(home, tmp_path, value)
+        monkeypatch.chdir(work)
+        result = CliRunner().invoke(cli, ["uninstall", "-y"])
+        self._assert_refused(result, [], kept, kind="`file:` URI")
+        assert "INJECTED" not in result.output
+        assert "mode=rwc" not in result.output
+        assert "\x1b[31m" not in result.output
+
+
 # -------------------------------------------------------------------- 6
 
 

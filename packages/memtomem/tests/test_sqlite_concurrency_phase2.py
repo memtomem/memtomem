@@ -1406,6 +1406,135 @@ async def test_the_watcher_journal_writes_the_writers_store_after_a_chdir(
         await backend.close()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="an open SQLite file cannot be unlinked")
+async def test_the_watcher_journal_does_not_recreate_a_removed_store(tmp_path: Path):
+    """A delete callback after the store file was removed must not leave an empty one (#4015)."""
+    store_dir = tmp_path / "store"
+    store_dir.mkdir()
+    db_path = store_dir / "store.db"
+    source = tmp_path / "a.md"
+    backend = SqliteBackend(StorageConfig(sqlite_path=str(db_path)), dimension=4)
+    await backend.initialize()
+    try:
+        await backend.upsert_chunks([_make_chunk("in the store", source=source)])
+        for name in ("store.db", "store.db-wal", "store.db-shm"):
+            (store_dir / name).unlink(missing_ok=True)
+        with pytest.raises(sqlite3.OperationalError):
+            backend.queue_source_check_sync(source)
+        assert sorted(p.name for p in store_dir.iterdir()) == []
+    finally:
+        await backend.close()
+
+
+async def test_the_watcher_journal_does_not_create_a_missing_target(tmp_path: Path):
+    """The journal opens the writer's file read-write, never with create permission (#4015)."""
+    source = tmp_path / "a.md"
+    backend = SqliteBackend(StorageConfig(sqlite_path=str(tmp_path / "store.db")), dimension=4)
+    await backend.initialize()
+    missing = tmp_path / "gone" / "missing.db"
+    missing.parent.mkdir()
+    real_target = backend._reader_target
+    try:
+        await backend.upsert_chunks([_make_chunk("in the store", source=source)])
+        backend._reader_target = str(missing)
+        with pytest.raises(sqlite3.OperationalError):
+            backend.queue_source_check_sync(source)
+        assert sorted(p.name for p in missing.parent.iterdir()) == []
+    finally:
+        backend._reader_target = real_target
+        await backend.close()
+
+
+async def test_the_watcher_journal_refuses_an_in_memory_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """An in-memory store has no file to journal to; the refusal says so (#4015)."""
+    monkeypatch.chdir(tmp_path)
+    backend = SqliteBackend(StorageConfig(sqlite_path=":memory:"), dimension=4)
+    await backend.initialize()
+    try:
+        with pytest.raises(StorageError, match="no file to journal to"):
+            backend.queue_source_check_sync(tmp_path / "a.md")
+        assert sorted(p.name for p in tmp_path.iterdir()) == []
+    finally:
+        await backend.close()
+
+
+async def test_the_watcher_journal_reopens_a_store_named_with_uri_characters(tmp_path: Path):
+    """Characters a URI would read as delimiters or escapes stay part of the filename."""
+    name = "store #1 %23?.db" if sys.platform != "win32" else "store #1 %23.db"
+    source = tmp_path / "a.md"
+    backend = SqliteBackend(StorageConfig(sqlite_path=str(tmp_path / name)), dimension=4)
+    await backend.initialize()
+    try:
+        await backend.upsert_chunks([_make_chunk("in the store", source=source)])
+        assert backend.queue_source_check_sync(source) is True
+        assert await backend.is_source_pending(source)
+        assert sorted(p.name for p in tmp_path.iterdir() if p.suffix == ".db") == [name]
+    finally:
+        await backend.close()
+
+
+async def test_the_watcher_journal_accepts_a_path_from_its_getter(tmp_path: Path):
+    """The getter is typed ``str | Path | None``; a ``Path`` still journals."""
+    source = tmp_path / "a.md"
+    backend = SqliteBackend(StorageConfig(sqlite_path=str(tmp_path / "store.db")), dimension=4)
+    await backend.initialize()
+    try:
+        await backend.upsert_chunks([_make_chunk("in the store", source=source)])
+        target = Path(backend._reader_target or "")
+        assert target.is_absolute()
+        backend._holds._sqlite_path_getter = lambda: target
+        assert backend.queue_source_check_sync(source) is True
+        assert await backend.is_source_pending(source)
+    finally:
+        await backend.close()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows verbatim path prefix")
+async def test_the_watcher_journal_reopens_a_verbatim_windows_store(tmp_path: Path):
+    """A ``\\\\?\\`` store spelling reaches SQLite unchanged through the journal's URI."""
+    source = tmp_path / "a.md"
+    configured = "\\\\?\\" + str(tmp_path / "store.db")
+    backend = SqliteBackend(StorageConfig(sqlite_path=configured), dimension=4)
+    await backend.initialize()
+    try:
+        assert (backend._reader_target or "").startswith("\\\\?\\")
+        await backend.upsert_chunks([_make_chunk("in the store", source=source)])
+        assert backend.queue_source_check_sync(source) is True
+        assert await backend.is_source_pending(source)
+    finally:
+        await backend.close()
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "C:\\a\\s.db",
+        "\\\\srv\\sh\\x.db",
+        "\\\\localhost\\sh\\x.db",
+        "\\\\?\\C:\\a\\s.db",
+        "\\\\?\\UNC\\srv\\sh\\x.db",
+        "\\\\.\\C:\\a\\s.db",
+        "/a/b.db",
+        "//a/b.db",
+        "/a/s #1 %23?&=é.db",
+    ],
+)
+def test_the_journal_uri_carries_the_target_unchanged_and_no_authority(target: str):
+    """No host can land in the URI authority, and SQLite decodes the path back to the target."""
+    from urllib.parse import unquote, urlsplit
+
+    from memtomem.storage.sqlite_source_holds_ops import _existing_store_uri
+
+    uri = _existing_store_uri(target)
+    assert uri.startswith("file:")
+    assert not uri.startswith("file://")
+    assert uri.endswith("?mode=rw")
+    assert urlsplit(uri).netloc == ""
+    assert unquote(uri[len("file:") : -len("?mode=rw")]) == target
+
+
 async def test_the_watcher_journal_refuses_after_a_refused_reinitialize(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -1520,7 +1649,11 @@ async def test_a_refused_reinitialize_leaves_an_open_backend_as_it_was(
 async def test_pooled_readers_open_the_file_the_writer_opened(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    """The pool is bound to the writer's file even if the cwd changes as the writer opens."""
+    """The pool is bound to the writer's file even if the cwd changes as the writer opens.
+
+    ``initialize`` makes the path absolute before the open (#4014), so the writer
+    opens in the directory it started in, and the pool and ``db_path`` follow it.
+    """
     import memtomem.storage.sqlite_backend as backend_module
 
     home, elsewhere = tmp_path / "home", tmp_path / "elsewhere"
@@ -1546,12 +1679,99 @@ async def test_pooled_readers_open_the_file_the_writer_opened(
         assert moved == [True]
         assert backend._db is not None
         writer_file = _main_file(backend._db)
-        assert Path(writer_file).parent == elsewhere.resolve()
+        assert Path(writer_file).parent == home.resolve()
         assert {_main_file(c) for c in backend._read_pool} == {writer_file}
-        assert list(home.iterdir()) == []
+        assert backend.db_path.parent.resolve() == home.resolve()
+        assert list(elsewhere.iterdir()) == []
     finally:
         monkeypatch.chdir(home)
         await backend.close()
+
+
+# ---- db_path names the file initialize opened (#4014) ----------------------
+#
+# ``db_path`` places the export/import provenance key next to the database.
+# Spelled from ``sqlite_path`` again, a relative value named another directory's
+# key after a chdir.
+
+
+async def test_db_path_names_the_file_initialize_opened_after_a_chdir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from memtomem.provenance import key_path_for_db
+
+    home, elsewhere = tmp_path / "home", tmp_path / "elsewhere"
+    home.mkdir()
+    elsewhere.mkdir()
+    monkeypatch.chdir(home)
+    backend = SqliteBackend(StorageConfig(sqlite_path="relative.db"), dimension=4)
+    await backend.initialize()
+    try:
+        monkeypatch.chdir(elsewhere)
+        assert backend.db_path.is_absolute()
+        assert backend.db_path.name == "relative.db"
+        assert backend.db_path.parent.resolve() == home.resolve()
+        assert key_path_for_db(backend.db_path).parent.resolve() == home.resolve()
+        assert Path(_main_file(backend._db)).parent == home.resolve()
+    finally:
+        monkeypatch.chdir(home)
+        await backend.close()
+    # Closed, it is the configured spelling again.
+    assert backend.db_path == Path("relative.db")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlink semantics")
+async def test_db_path_keeps_a_symlinked_database_files_own_name(tmp_path: Path):
+    """The key stays beside the configured name, not beside the link's target."""
+    from memtomem.provenance import key_path_for_db
+
+    real_dir, link_dir = tmp_path / "real", tmp_path / "links"
+    real_dir.mkdir()
+    link_dir.mkdir()
+    sqlite3.connect(real_dir / "store.db").close()
+    link = link_dir / "linked.db"
+    link.symlink_to(real_dir / "store.db")
+    backend = SqliteBackend(StorageConfig(sqlite_path=str(link)), dimension=4)
+    await backend.initialize()
+    try:
+        assert backend.db_path == link
+        assert key_path_for_db(backend.db_path) == link_dir / "linked.provenance_key"
+    finally:
+        await backend.close()
+
+
+async def test_db_path_of_an_in_memory_store_opens_no_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.chdir(tmp_path)
+    backend = SqliteBackend(StorageConfig(sqlite_path=":memory:"), dimension=4)
+    await backend.initialize()
+    try:
+        assert backend.db_path == Path(":memory:")
+        assert _main_file(backend._db) == ""
+        assert list(tmp_path.iterdir()) == []
+    finally:
+        await backend.close()
+
+
+async def test_db_path_after_a_failed_initialize_is_the_configured_spelling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """A failure after the writer opened clears the opened path with the writer."""
+    import memtomem.storage.sqlite_backend as backend_module
+    from memtomem.errors import StorageStartupError
+
+    monkeypatch.chdir(tmp_path)
+
+    def no_extension(conn):
+        raise sqlite3.OperationalError("extension refused")
+
+    monkeypatch.setattr(backend_module.sqlite_vec, "load", no_extension)
+    backend = SqliteBackend(StorageConfig(sqlite_path="store.db"), dimension=4)
+    with pytest.raises(StorageStartupError):
+        await backend.initialize()
+    assert backend._db is None
+    assert backend.db_path == Path("store.db")
 
 
 async def test_private_owner_reader_runs_its_sql_in_a_worker_thread(storage: SqliteBackend):
