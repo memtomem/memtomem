@@ -359,6 +359,59 @@ class _External:
 # ---- safe config load ----------------------------------------------------
 
 
+class _StorePathRefused(Exception):
+    """The configured ``sqlite_path`` does not name one file this command can find (#4014).
+
+    ``kind`` says why, without the configured value: it can carry URI options
+    or control characters.
+    """
+
+    def __init__(self, kind: str) -> None:
+        super().__init__(kind)
+        self.kind = kind
+
+
+_FILE_URI = "file_uri"
+_MEMORY = "memory"
+_RELATIVE = "relative"
+_UNEXPANDABLE = "unexpandable"
+_NUL = "nul"
+
+
+def _configured_db_path(configured: Path | str) -> Path:
+    """The database file a loaded ``storage.sqlite_path`` names, or raise.
+
+    A ``file:`` URI, ``:memory:``, a relative path and a path whose ``~user``
+    cannot be expanded are refused rather than replaced by the default store:
+    with a custom path configured the default store is not part of the
+    inventory, so substituting it would make a store the config never selected
+    deletable. Expansion happens here, outside the loader's ``except``, so a
+    failure to expand is not taken for an unreadable config.
+    """
+    from memtomem._store_identity import is_file_uri_target
+
+    text = str(configured)
+    if "\x00" in text:
+        # No file name holds one; every probe below would raise on it.
+        raise _StorePathRefused(_NUL)
+    if text == ":memory:":
+        raise _StorePathRefused(_MEMORY)
+    if is_file_uri_target(text):
+        raise _StorePathRefused(_FILE_URI)
+    try:
+        expanded = Path(text).expanduser()
+    except (RuntimeError, ValueError) as exc:
+        # RuntimeError: an unknown ``~user``. ValueError: a name that cannot be
+        # encoded for the lookup (``UnicodeEncodeError`` is one).
+        raise _StorePathRefused(_UNEXPANDABLE) from exc
+    # The backend checks the expanded spelling (``HOME=file:…`` + ``~/x.db``).
+    if is_file_uri_target(expanded):
+        raise _StorePathRefused(_FILE_URI)
+    if not expanded.is_absolute():
+        raise _StorePathRefused(_RELATIVE)
+    return expanded
+
+
 def _load_config_safely() -> tuple[Path, str | None]:
     """Return ``(db_path, error_or_none)``.
 
@@ -366,6 +419,9 @@ def _load_config_safely() -> tuple[Path, str | None]:
     falls back to the default DB path and returns the error message so
     the caller can surface it as a yellow warning. Uninstall is a
     recovery scenario — it must work when config is broken.
+
+    A config that loads but whose ``storage.sqlite_path`` names no one file
+    raises :class:`_StorePathRefused` instead (:func:`_configured_db_path`).
     """
     try:
         from memtomem.config import Mem2MemConfig, load_config_d, load_config_overrides
@@ -377,10 +433,49 @@ def _load_config_safely() -> tuple[Path, str | None]:
         # the .config.json.lock sidecar) right before we delete it. Read-only
         # diagnostic surface, per feedback_doctor_no_migration_loader.
         load_config_overrides(cfg, migrate=False)
-        db_path = Path(cfg.storage.sqlite_path).expanduser()
-        return db_path, None
+        configured = cfg.storage.sqlite_path
     except Exception as exc:  # broad: uninstall must never abort on config
         return _DEFAULT_STATE_DIR / _DEFAULT_DB_NAME, f"{type(exc).__name__}: {exc}"
+    return _configured_db_path(configured), None
+
+
+def _refuse_store_path(kind: str) -> None:
+    """Refusal lines for a ``sqlite_path`` that names no one file (#4014)."""
+    what = {
+        _FILE_URI: "is a `file:` URI, which memtomem does not open as a store",
+        _MEMORY: "is `:memory:`, which names no file on disk",
+        _RELATIVE: "is a relative path, so the file it names depends on the "
+        "directory memtomem ran in",
+        _UNEXPANDABLE: "cannot be expanded to a path",
+        _NUL: "contains a NUL character, which no file name can hold",
+    }[kind]
+    click.secho(f"storage.sqlite_path {what}. Refusing to delete state.", fg="red")
+    from memtomem.config import env_binding_owning
+
+    binding = env_binding_owning("storage", "sqlite_path")
+    if binding is not None:
+        click.secho(
+            f"  The value comes from the {binding.name} environment variable, "
+            "which takes precedence over config.json.",
+            fg="red",
+        )
+    # Only the absolute-path remedy: unsetting the value hands the setting to
+    # whichever layer is next (config.json, config.d, the default), which may
+    # be another store than the one meant.
+    if kind == _MEMORY:
+        click.secho(
+            "  There is no configured database to remove. To remove a database with "
+            "the rest of the state, set storage.sqlite_path to its absolute path "
+            "(the default store is ~/.memtomem/memtomem.db) and rerun `mm uninstall`; "
+            "otherwise remove the remaining state by hand.",
+            fg="red",
+        )
+        return
+    click.secho(
+        "  Set it to the absolute path of the database it was meant to name (the "
+        "default store is ~/.memtomem/memtomem.db), then rerun `mm uninstall`.",
+        fg="red",
+    )
 
 
 # ---- server liveness + DB-lock probes -------------------------------------
@@ -1282,8 +1377,14 @@ def uninstall(keep_config: bool, keep_data: bool, force: bool, yes: bool) -> Non
     manager to uninstall it (the command is printed at the end for your
     install context).
     """
+    try:
+        db_path, config_error = _load_config_safely()
+    except _StorePathRefused as refused:
+        # Before every probe and the empty-state fast path: each of them
+        # would open or test the name in this command's working directory.
+        _refuse_store_path(refused.kind)
+        sys.exit(2)
     profile = _runtime_profile()
-    db_path, config_error = _load_config_safely()
     state_dir = _DEFAULT_STATE_DIR
 
     server = _check_server_liveness(db_path)
