@@ -19,7 +19,7 @@ from memtomem.memory_scope import NS_RETARGET_ATTEMPTS, MemoryScopeError, entry_
 from memtomem.memory_scope import NS_RETARGET_EXHAUSTED_ERROR as _NS_RETARGET_EXHAUSTED
 from memtomem.server import mcp
 from memtomem.server.context import AppContext, CtxType, _get_app_initialized
-from memtomem.server.error_handler import tool_handler
+from memtomem.server.error_handler import public_error_reply, tool_handler
 from memtomem.server.helpers import _announce_dim_mismatch_once, _check_embedding_mismatch
 from memtomem.server.tool_registry import register
 from memtomem.server.tools._id_access import caller_boundary, in_boundary
@@ -239,6 +239,50 @@ def _validate_idempotency_key(key: str) -> str | None:
             f"(max {MAX_IDEMPOTENCY_KEY_LENGTH} chars, got {len(key)})."
         )
     return None
+
+
+async def _refusal_unless_key_held(
+    app: AppContext,
+    tool: str,
+    key: str | None,
+    refusal: str,
+    *,
+    effect_reported: bool = False,
+) -> str:
+    """A keyed write's answer for a refusal met before its idempotency claim (#3984).
+
+    The refusals between the fast-path lookup and the claim come first so that
+    a refusal never has to release a claim. The claim is also what tells a
+    same-key call aimed at another file that the key is held, so the ledger is
+    read again here: "in progress" while the key is pending, the replay once it
+    completed, the refusal while it is free or its state cannot be read without
+    waiting. ``effect_reported`` is for a refusal whose text is the only report
+    of something it did (a preflight's hold): it follows the answer as ``Also:``,
+    ahead of the replay marker, which stays last.
+
+    A ledger read that fails raises, as the fast-path lookup's would: the
+    caller then sees the store's own error (a superseded schema's restart
+    instruction, say), not advice about the target file. For an
+    ``effect_reported`` refusal the error is answered here instead, in the tool
+    handler's words, with the refusal after it as ``Also:``, so what the
+    preflight did is still reported.
+    """
+    if key is None:
+        return refusal
+    try:
+        state, stored = await app.storage.idempotency_peek(tool, key)
+    except Exception as exc:
+        if not effect_reported:
+            raise
+        logger.error("idempotency ledger read failed after a preflight refusal", exc_info=True)
+        return f"{public_error_reply(exc)}\n\nAlso: {refusal}"
+    also = f"\n\nAlso: {refusal}" if effect_reported else ""
+    if state == "completed":
+        assert stored is not None  # completed rows always carry a result
+        return stored + also + _REPLAY_MARKER
+    if state == "pending":
+        return _idempotency_in_progress_error(key) + also
+    return refusal
 
 
 async def _release_idempotency_claim(app: AppContext, tool: str, key: str) -> None:
@@ -1264,12 +1308,19 @@ async def _mem_add_core(
         if stored is not None:
             return (stored + _REPLAY_MARKER, None)
 
+    async def refused(message: str, *, effect_reported: bool = False) -> tuple[str, None]:
+        # Every refusal from here to the claim answers through this (#3984).
+        answer = await _refusal_unless_key_held(
+            app, ledger_tool, idempotency_key, message, effect_reported=effect_reported
+        )
+        return (answer, None)
+
     # Block vector-dependent writes when the server is in degraded mode
     # (see issue #349). Without this gate the subsequent ``index_file``
     # call hits ``upsert_chunks`` and crashes on a missing ``chunks_vec``.
     mismatch_msg = _check_embedding_mismatch(app)
     if mismatch_msg:
-        return (mismatch_msg, None)
+        return await refused(mismatch_msg)
 
     mdirs = app.config.indexing.memory_dirs
     pmdirs = app.config.indexing.project_memory_dirs
@@ -1293,7 +1344,7 @@ async def _mem_add_core(
     if file:
         judged_file = _judge_explicit_file(app, file, scope, project_root_override)
         if isinstance(judged_file, str):
-            return (judged_file, None)
+            return await refused(judged_file)
         effective_project_root: Path | None
         target, effective_scope, effective_project_root = judged_file
     else:
@@ -1310,10 +1361,9 @@ async def _mem_add_core(
             else " (scope inferred from file= path; the target directory is "
             f"a registered project_shared tier under {effective_project_root})"
         )
-        return (
+        return await refused(
             "Error: scope='project_shared' writes to a git-tracked "
-            f"directory. Pass confirm_project_shared=True to proceed.{hint}",
-            None,
+            f"directory. Pass confirm_project_shared=True to proceed.{hint}"
         )
 
     # ADR-0011 §5 Gate B: record the consent that just cleared the gate
@@ -1352,7 +1402,7 @@ async def _mem_add_core(
             # Template already includes its own heading — don't duplicate
             title = None
         except ValueError as exc:
-            return (f"Error: {exc}\n\nAvailable templates:\n{list_templates()}", None)
+            return await refused(f"Error: {exc}\n\nAvailable templates:\n{list_templates()}")
 
     from memtomem.tools.memory_writer import entry_guard_text, entry_open_fence, open_fence_refusal
 
@@ -1362,7 +1412,7 @@ async def _mem_add_core(
     # emitted: it records the consent, not the write).
     fence = entry_open_fence(content, title, tags)
     if fence is not None:
-        return (f"Error: {open_fence_refusal(fence)}", None)
+        return await refused(f"Error: {open_fence_refusal(fence)}")
 
     guard = privacy.enforce_write_guard(
         entry_guard_text(content, title, tags),
@@ -1377,20 +1427,18 @@ async def _mem_add_core(
         },
     )
     if guard.decision == "blocked":
-        return (
+        return await refused(
             f"Error: content matches {len(guard.hits)} privacy pattern(s); "
             "write rejected. Retry with force_unsafe=True to bypass "
-            "(audit-logged).",
-            None,
+            "(audit-logged)."
         )
     if guard.decision == "blocked_project_shared":
-        return (
+        return await refused(
             f"Error: content matches {len(guard.hits)} privacy pattern(s) "
             "and force_unsafe=True is not permitted on scope='project_shared' "
             "(git history is forever). Retry with scope='project_local' "
             "or scope='user' to bypass; manually edit the canonical file "
-            "if a project_shared write is required.",
-            None,
+            "if a project_shared write is required."
         )
 
     if target is None:
@@ -1416,7 +1464,7 @@ async def _mem_add_core(
             try:
                 base = require_user_base(mdirs, pmdirs)
             except ConfigError as exc:
-                return (f"Error: {exc}", None)
+                return await refused(f"Error: {exc}")
         else:
             # ADR-0011 PR-D: keep the destination project for both the
             # tier directory and the post-write duplicate check.
@@ -1428,15 +1476,14 @@ async def _mem_add_core(
                 # which would accept another project's tier it leads to (#3623).
                 base = resolve_project_tier_write_dir(effective_scope, effective_project_root)
             except MemoryScopeError as exc:
-                return (f"Error: {exc}", None)
+                return await refused(f"Error: {exc}")
             # ADR-0011: refuse if the resolved tier directory is not
             # registered — otherwise the row's scope flips to project
             # but the read surface / watcher cannot see it. Mirrors
             # the ``mm context memory-migrate`` registration guard.
             if not is_project_tier_registered(base, pmdirs):
-                return (
-                    f"Error: {project_tier_registration_error(base, effective_scope)}",
-                    None,
+                return await refused(
+                    f"Error: {project_tier_registration_error(base, effective_scope)}"
                 )
         if file_name is not None:
             name = file_name
@@ -1461,7 +1508,7 @@ async def _mem_add_core(
                 base, name, scope=effective_scope, project_memory_dirs=pmdirs
             )
         except MemoryScopeError as exc:
-            return (f"Error: {exc}", None)
+            return await refused(f"Error: {exc}")
 
     assert target is not None
 
@@ -1507,7 +1554,7 @@ async def _mem_add_core(
                 # ``target`` to a different day file, and the next acquire resolves
                 # and locks *that* one.
                 if app.index_engine.is_read_only_source(target):
-                    return (f"Error: {READ_ONLY_TARGET_DETAIL}", None)
+                    return await refused(f"Error: {READ_ONLY_TARGET_DETAIL}")
                 try:
                     async with (
                         app.get_memory_file_lock(target),
@@ -1538,7 +1585,7 @@ async def _mem_add_core(
                                 scope=effective_scope,
                             )
                         except MemoryScopeError as exc:
-                            return (f"Error: {exc}", None)
+                            return await refused(f"Error: {exc}")
                         if retarget is not None:
                             target = retarget
                             continue
@@ -1547,21 +1594,22 @@ async def _mem_add_core(
                         # served. Ahead of the mix refusal: that one is overridable, this
                         # one is not, so it must not be masked by it.
                         if app.index_engine.is_excluded(target):
-                            return (f"Error: {EXCLUDED_TARGET_DETAIL}", None)
+                            return await refused(f"Error: {EXCLUDED_TARGET_DETAIL}")
                         if app.index_engine.is_read_only_source(target):
-                            return (f"Error: {READ_ONLY_TARGET_DETAIL}", None)
+                            return await refused(f"Error: {READ_ONLY_TARGET_DETAIL}")
                         # Issue #2005: refuse before appending when the file already holds
                         # other namespaces — re-chunking would restamp their chunks with
                         # this write's namespace. Ahead of the claim, not after it: a
                         # refusal is an ordinary outcome, and releasing a won claim is
                         # best-effort (see ``_release_idempotency_claim``), so claiming
                         # first would let a swallowed release strand the key as pending
-                        # for the ledger's full TTL.
+                        # for the ledger's full TTL. ``refused`` still answers for a key
+                        # another call holds (#3984).
                         mix_err = await _namespace_mix_refusal(
                             app, target, effective_ns, allow_namespace_mix=allow_namespace_mix
                         )
                         if mix_err is not None:
-                            return (mix_err, None)
+                            return await refused(mix_err)
                         # The re-index after the append judges the whole file, so a
                         # file whose content may not be indexed is refused here,
                         # before anything durable — and, like the mix refusal, before
@@ -1572,12 +1620,11 @@ async def _mem_add_core(
                             app, target, op="mem_add", needs_valve=needs_valve
                         )
                         if refusal is not None:
-                            return (refusal, None)
+                            return await refused(refusal, effect_reported=True)
                         if new_file_only and judged.existed:
-                            return (
+                            return await refused(
                                 f"Error: {target} already exists; nothing was written. "
-                                "Retry to write to a new file.",
-                                None,
+                                "Retry to write to a new file."
                             )
                         # A file the preflight read already past the size the indexer
                         # reads would take an entry it never indexes (#3916). Ahead of
@@ -1585,7 +1632,7 @@ async def _mem_add_core(
                         # decides the rest (a file grown since, an entry that crosses).
                         size_err = append_size_refusal(len(judged.data), 0)
                         if size_err is not None:
-                            return (f"Error: {size_err}", None)
+                            return await refused(f"Error: {size_err}")
                         # Idempotency claim under the lock (issue #1573). The claim is a
                         # global (tool, key) row, not a file lock, so it also blocks a
                         # concurrent same-key call that targets a *different* file: exactly
@@ -1735,7 +1782,7 @@ async def _mem_add_core(
                 )
                 break
             else:
-                return (NS_RETARGET_EXHAUSTED_ERROR, None)
+                return await refused(NS_RETARGET_EXHAUSTED_ERROR)
         except (Exception, asyncio.CancelledError):
             if appended_durable:
                 await mark_provenance_incomplete(app, provenance_session_id)
@@ -2651,6 +2698,13 @@ async def mem_batch_add(
         stored = await app.storage.idempotency_get("mem_batch_add", idempotency_key)
         if stored is not None:
             return stored + _REPLAY_MARKER
+
+    async def refused(message: str, *, effect_reported: bool = False) -> str:
+        # Every refusal from here to the claim answers through this (#3984).
+        return await _refusal_unless_key_held(
+            app, "mem_batch_add", idempotency_key, message, effect_reported=effect_reported
+        )
+
     mdirs = app.config.indexing.memory_dirs
     pmdirs = app.config.indexing.project_memory_dirs
 
@@ -2670,7 +2724,7 @@ async def mem_batch_add(
     if file:
         judged_file = _judge_explicit_file(app, file, scope)
         if isinstance(judged_file, str):
-            return judged_file
+            return await refused(judged_file)
         target, effective_scope, _ = judged_file
     else:
         effective_scope = scope
@@ -2684,7 +2738,7 @@ async def mem_batch_add(
             else " (scope inferred from file= path; the target directory is "
             "a registered project_shared tier)"
         )
-        return (
+        return await refused(
             "Error: scope='project_shared' writes to a git-tracked "
             f"directory. Pass confirm_project_shared=True to proceed.{hint}"
         )
@@ -2728,7 +2782,7 @@ async def mem_batch_add(
         if value and entry_open_fence(value, entry_title, entry_tags) is not None:
             open_fences.append(idx)
     if open_fences:
-        return (
+        return await refused(
             f"Error: items at indices {open_fences} leave a code fence open, so every "
             "entry written to the file after them would be indexed inside that fence. "
             "Whole batch rejected; close the fences and retry."
@@ -2763,7 +2817,7 @@ async def mem_batch_add(
         for _ in blocked_shared:
             privacy.record("blocked_project_shared", "mem_batch_add")
         idxs = [d[0] for d in blocked_shared]
-        return (
+        return await refused(
             f"Error: items at indices {sorted(idxs)} match privacy patterns "
             "and force_unsafe=True is not permitted on scope='project_shared' "
             "(git history is forever). Whole batch rejected. Move flagged "
@@ -2773,7 +2827,7 @@ async def mem_batch_add(
         for _ in blocked:
             privacy.record("blocked", "mem_batch_add")
         idxs = [d[0] for d in blocked]
-        return (
+        return await refused(
             f"Error: items at indices {sorted(idxs)} match privacy patterns; "
             "whole batch rejected. Resubmit with hit items removed, or pass "
             "force_unsafe=True to bypass (audit-logged)."
@@ -2821,20 +2875,22 @@ async def mem_batch_add(
             try:
                 base = require_user_base(mdirs, pmdirs)
             except ConfigError as exc:
-                return f"Error: {exc}"
+                return await refused(f"Error: {exc}")
         else:
             project_root = _resolve_project_context_root(app)
             try:
                 # A linked tier is refused, as in ``_mem_add_core`` (#3623).
                 base = resolve_project_tier_write_dir(effective_scope, project_root)
             except MemoryScopeError as exc:
-                return f"Error: {exc}"
+                return await refused(f"Error: {exc}")
             # ADR-0011 PR-D round 6: refuse if the resolved tier dir is
             # not registered in IndexingConfig.project_memory_dirs.
             # Otherwise the row's scope flips to project but the read
             # surface / watcher cannot see it.
             if not is_project_tier_registered(base, pmdirs):
-                return f"Error: {project_tier_registration_error(base, effective_scope)}"
+                return await refused(
+                    f"Error: {project_tier_registration_error(base, effective_scope)}"
+                )
         # Per-namespace day file (issue #2005) — same contract and same
         # pre-lock-guess/in-lock-retarget split as ``_mem_add_core``.
         day_base = base
@@ -2850,7 +2906,7 @@ async def mem_batch_add(
                 project_memory_dirs=pmdirs,
             )
         except MemoryScopeError as exc:
-            return f"Error: {exc}"
+            return await refused(f"Error: {exc}")
 
     assert target is not None
 
@@ -2910,7 +2966,7 @@ async def mem_batch_add(
             for _attempt in range(NS_RETARGET_ATTEMPTS):
                 # Before the sidecar acquire: ``memory_lock_path`` RESOLVES the target, so a day file that is a symlink into a protected root gets its ``.lock`` created inside that root — a write into the directory we are about to refuse to write. The in-lock gate stays authoritative for the final target.
                 if app.index_engine.is_read_only_source(target):
-                    return f"Error: {READ_ONLY_TARGET_DETAIL}"
+                    return await refused(f"Error: {READ_ONLY_TARGET_DETAIL}")
                 try:
                     async with (
                         app.get_memory_file_lock(target),
@@ -2937,22 +2993,22 @@ async def mem_batch_add(
                                 scope=effective_scope,
                             )
                         except MemoryScopeError as exc:
-                            return f"Error: {exc}"
+                            return await refused(f"Error: {exc}")
                         if retarget is not None:
                             target = retarget
                             continue
                         # #2488 excluded-target refusal, as in ``_mem_add_core``.
                         if app.index_engine.is_excluded(target):
-                            return f"Error: {EXCLUDED_TARGET_DETAIL}"
+                            return await refused(f"Error: {EXCLUDED_TARGET_DETAIL}")
                         if app.index_engine.is_read_only_source(target):
-                            return f"Error: {READ_ONLY_TARGET_DETAIL}"
+                            return await refused(f"Error: {READ_ONLY_TARGET_DETAIL}")
                         # Issue #2005 mixed-namespace refusal, same rule and same
                         # before-the-claim placement as ``_mem_add_core``.
                         mix_err = await _namespace_mix_refusal(
                             app, target, effective_ns, allow_namespace_mix=allow_namespace_mix
                         )
                         if mix_err is not None:
-                            return mix_err
+                            return await refused(mix_err)
                         # The re-index after the append judges the whole file, so a
                         # file whose content may not be indexed is refused here,
                         # before anything durable — and, like the mix refusal, before
@@ -2963,14 +3019,14 @@ async def mem_batch_add(
                             app, target, op="mem_batch_add", needs_valve=needs_valve
                         )
                         if refusal is not None:
-                            return refusal
+                            return await refused(refusal, effect_reported=True)
                         # As in ``_mem_add_core`` (#3916): a file already past the size
                         # the indexer reads is refused before the claim. A batch of only
                         # empty entries writes nothing, so it is not refused.
                         if any(_entry_fields(entry)[1] for entry in entries):
                             size_err = append_size_refusal(len(judged.data), 0)
                             if size_err is not None:
-                                return f"Error: {size_err}"
+                                return await refused(f"Error: {size_err}")
                         # Idempotency claim under the lock (issue #1573), same protocol as
                         # ``_mem_add_core``: the global (tool, key) claim blocks a concurrent
                         # same-key batch even when it targets a different file. Taken after
@@ -3111,7 +3167,7 @@ async def mem_batch_add(
                     )
                 break
             else:
-                return NS_RETARGET_EXHAUSTED_ERROR
+                return await refused(NS_RETARGET_EXHAUSTED_ERROR)
         except (Exception, asyncio.CancelledError):
             if appended_durable or index_entered:
                 await mark_provenance_incomplete(app, provenance_session_id)

@@ -51,6 +51,16 @@ def public_error_text(exc: Exception) -> str:
     return f"internal error ({type(exc).__name__}: {msg})"
 
 
+def public_error_reply(exc: Exception) -> str:
+    """The whole reply :func:`tool_handler` gives for ``exc``, prefix included."""
+    text = public_error_text(exc)
+    if isinstance(exc, RetryableError):
+        return f"Error (retryable): {text}"
+    if isinstance(exc, PermanentError):
+        return f"Error (permanent): {text}"
+    return f"Error: {text}"
+
+
 def tool_handler(fn):
     """Wrap an async tool function with standardised error handling.
 
@@ -64,11 +74,6 @@ def tool_handler(fn):
             return await fn(*args, **kwargs)
         except Exception as exc:
             logger.error("%s failed: %s", fn.__name__, exc, exc_info=True)
-            text = public_error_text(exc)
-            if isinstance(exc, RetryableError):
-                return f"Error (retryable): {text}"
-            if isinstance(exc, PermanentError):
-                return f"Error (permanent): {text}"
-            return f"Error: {text}"
+            return public_error_reply(exc)
 
     return wrapper
