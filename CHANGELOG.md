@@ -30,6 +30,62 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   the path absolute once, before it opens the database, and reports that path as `db_path`, so
   the export/import provenance key stays next to the database after a working directory
   change; a symlinked database keeps its key beside the configured name.
+- **Quitting the interactive `mm init` wizard leaves no memory directory or hook files behind
+  (#4023).** The memory-directory step created the directory as soon as the user agreed, and
+  the Claude Code hooks step wrote `.memtomem/settings.json` and merged it into
+  `~/.claude/settings.json` as soon as the user agreed. Quitting at a later step kept those
+  writes while no config was saved, and going back to choose another directory left the first
+  one created even when setup then completed. Both writes now happen right after
+  `~/.memtomem/config.json` is written, and only for the last answer given; a run that ends
+  before that writes neither. Going back to the directory step and entering the same new path
+  asks "Create it?" again, and a path that can never be a directory (one containing a NUL
+  character, or under an existing file) is asked for again. A failure
+  to create the directory or write the hooks is now reported after the config is saved, and
+  the run goes on, instead of offering retry, back or quit inside the step. Later steps see
+  only what already exists: a memory directory still waiting to be created no longer makes
+  `~/.claude` exist for the hooks step's Claude Code check, and is not found by provider-folder
+  discovery when it is (or would have created) `~/.claude/plans` or `~/.codex/memories`. A
+  later `mm init` checks again once they exist.
+- **`mm web` escapes control characters in the startup traceback and the background log tail
+  (#4027).** When the Web UI failed at startup, uvicorn printed the lifespan traceback as
+  Starlette formatted it, and `mm web -b` quoted the last 4000 bytes of the child's log as
+  read. An exception text holding a configured path with a control character reached the
+  terminal raw through both. The traceback's failure message and the quoted log tail now
+  show each control character as an escape (`\x07`), with their line breaks kept, and the
+  `See log:` path is escaped the same way. Only the startup failure message is rewritten;
+  uvicorn's other log lines are not escaped.
+- **After an edit was written, the web chunk Save says "nothing was changed" only when the
+  rollback restored the file (#4033).** When an edit was written and its re-index then
+  failed to read the file's stored namespace, `PATCH /api/chunks/{id}` answered 503 with
+  "nothing was changed. Retry" whatever the rollback had done. It now answers by the
+  restore's outcome, as `mem_edit` already does: a restore that failed (including the
+  refusal to write back through a file with more than one hard-linked name, #3985) answers
+  500 and says the file may still hold the edit; a source another process replaced answers
+  409 and says the replacement was left as found; a source missing when the rollback ran
+  answers 503 and says it was not recreated and a moved file may hold the edit. A restored
+  file, or a lookup that failed before the write, keeps the 503.
+- **A cancelled `mem_add`, `mem_batch_add` or `mem_fetch` no longer leaves a session looking
+  complete (#3939).** These tools caught only `Exception` (`mem_fetch` only a redaction
+  refusal) around their re-index, and a cancellation or an error raised by a later step
+  escaped before the provenance event was recorded. A cancellation once the chunks were
+  committed, and for `mem_fetch` an error raised by its re-index or tag merge, ended the
+  call before it recorded the session's `write-v1` event, without setting
+  `provenance_incomplete`, so a drained `mem_session_end` reported the session's provenance
+  as whole. Each tool now flags the session, and drops the search cache, when a cancellation
+  or an error ends it after its append or once its re-index has started, before its write
+  ticket is released, as `mem_index` has done since #3895. A `mem_batch_add` that replies
+  with the timed-out-after-append error now flags it too, and so does a `mem_fetch`
+  refused by the redaction guard once the engine has placed its redaction hold on the page,
+  including, conservatively, a hold with no older chunks to hide. A batch of only empty
+  entries flags conservatively once its re-index has started, even when that re-index
+  changes nothing.
+- **The watcher's delete journal no longer creates an empty database where the store file
+  was removed (#4015).** The journal opened its short-lived writer on the file the backend's
+  writer opened, with permission to create it: a delete callback that arrived while the
+  backend was still open, after the store file was removed from disk, left a new empty
+  database at that path. It now opens that file read-write only, so a missing store is an
+  error the watcher already treats as best-effort, and nothing is created. An in-memory
+  store, which has no file, is refused with a message saying so.
 - **`mm init` refuses its generated SQLite DB path when the home directory makes it a
   `file:` path (#4022).** With a relative home directory starting with `file:`, the
   default `~/.memtomem/memtomem.db` became `file:home/.memtomem/memtomem.db`; the preset

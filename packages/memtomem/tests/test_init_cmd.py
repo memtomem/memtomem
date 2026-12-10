@@ -9834,14 +9834,14 @@ class TestBackNavThroughSilentStep:
         memory_dir = tmp_path / "memories"
         # 1) picker: "2" (english, default)
         # 2) memory_dir: tmp path
-        # 3) "Create it?": y  → path now exists
+        # 3) "Create it?": y  → created once the config is saved (#4023)
         # 4) (silent step runs: "No provider memory folders detected" banner)
         # 5) mcp: "b"  → expected to skip silent and land on memory_dir
-        # 6) memory_dir: re-enter same path (no create prompt this time —
-        #    the dir was created in step 3)
+        # 6) memory_dir: re-enter same path; it does not exist yet, so
+        #    "Create it?" is asked again: y
         # 7) (silent step runs again — forward direction, expected)
         # 8) mcp: "3" (skip — don't write to any client config)
-        result = runner.invoke(init, [], input=f"2\n{memory_dir}\ny\nb\n{memory_dir}\n3\n")
+        result = runner.invoke(init, [], input=f"2\n{memory_dir}\ny\nb\n{memory_dir}\ny\n3\n")
         assert result.exit_code == 0, result.output
 
         # Memory Directory header must appear twice: initial visit + after
@@ -9873,7 +9873,7 @@ class TestBackNavThroughSilentStep:
 
         runner = CliRunner()
         memory_dir = tmp_path / "memories"
-        result = runner.invoke(init, [], input=f"2\n{memory_dir}\ny\nb\n{memory_dir}\n3\n")
+        result = runner.invoke(init, [], input=f"2\n{memory_dir}\ny\nb\n{memory_dir}\ny\n3\n")
         assert result.exit_code == 0, result.output
 
         out = result.output
@@ -11110,133 +11110,62 @@ class TestStepEmbeddingOpenAIEgressConfirm:
         assert "OpenAI API key" not in result.output
 
 
-class TestStepMemoryDirFsGuards:
-    """``_step_memory_dir`` must surface ``mkdir`` failures via
-    ``fail_step`` instead of crashing the wizard with an uncaught
-    PermissionError / OSError stack trace (#664). Symmetric to the
-    Ollama-branch guards in ``TestStepEmbeddingOllamaGuards``."""
+class TestStepMemoryDirDefersCreate:
+    """``_step_memory_dir`` records the directory the user agreed to create and
+    creates nothing: the create runs once the config is saved, so a quit at a
+    later step leaves nothing behind (#4023). The apply-time failure path (#664's
+    concern: no crash, no restart from the top) is covered in
+    ``test_init_deferred_writes.py``."""
 
-    def test_mkdir_permission_error_q_cancels(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-    ) -> None:
-        """``mkdir`` raises PermissionError → user picks 'q' → wizard
-        cancels with ``WizardCancel`` instead of crashing on the raw
-        exception."""
-        import click
-        from click.testing import CliRunner
-
-        from memtomem.cli import init_cmd
-        from memtomem.cli.wizard import WizardCancel
-
-        target = tmp_path / "nope"
-
-        def boom(self: Path, *a: object, **kw: object) -> None:
-            raise PermissionError(13, "Permission denied", str(self))
-
-        monkeypatch.setattr(Path, "mkdir", boom)
-
-        captured: dict[str, BaseException | None] = {"exc": None}
-
-        @click.command()
-        def cmd() -> None:
-            try:
-                init_cmd._step_memory_dir({})
-            except WizardCancel as exc:
-                captured["exc"] = exc
-
-        # path → confirm create → fail → q
-        result = CliRunner().invoke(cmd, [], input=f"{target}\nY\nq\n")
-        assert "Could not create" in result.output
-        assert "Permission denied" in result.output
-        assert isinstance(captured["exc"], WizardCancel)
-
-    def test_mkdir_permission_error_r_retries_until_success(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-    ) -> None:
-        """``mkdir`` fails once, succeeds on retry — the wizard does NOT
-        re-prompt the directory path on retry (recovery is local to the
-        mkdir, not the whole step)."""
+    def test_confirm_records_a_pending_create(self, tmp_path: Path) -> None:
         import click
         from click.testing import CliRunner
 
         from memtomem.cli import init_cmd
 
         target = tmp_path / "memories"
-        calls = {"n": 0}
-
-        original_mkdir = Path.mkdir
-
-        def flaky_mkdir(self: Path, *a: object, **kw: object) -> None:
-            calls["n"] += 1
-            if calls["n"] == 1:
-                raise PermissionError(13, "Permission denied", str(self))
-            return original_mkdir(self, *a, **kw)
-
-        monkeypatch.setattr(Path, "mkdir", flaky_mkdir)
-
         state: dict = {}
 
         @click.command()
         def cmd() -> None:
             init_cmd._step_memory_dir(state)
 
-        # path → Y → mkdir fails → r → mkdir succeeds (no re-prompt)
-        result = CliRunner().invoke(cmd, [], input=f"{target}\nY\nr\n")
-        assert result.exit_code == 0
-        assert "Could not create" in result.output
-        assert f"Created {target}" in result.output
-        assert state.get("memory_dir") == str(target)
-        assert calls["n"] == 2
+        result = CliRunner().invoke(cmd, [], input=f"{target}\nY\n")
+        assert result.exit_code == 0, result.output
+        assert f"Will create {target} when setup finishes." in result.output
+        assert not target.exists()
+        assert state["memory_dir"] == str(target)
+        assert state["_create_memory_dir"] == str(target)
 
-    def test_mkdir_failure_does_not_advance_to_next_step(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    def test_a_later_visit_with_an_existing_dir_drops_the_pending_create(
+        self, tmp_path: Path
     ) -> None:
-        """Core #664 invariant: an uncaught crash is replaced by a
-        deliberate cancel. When mkdir fails and the user picks 'q',
-        the next step must NOT run."""
         import click
         from click.testing import CliRunner
 
         from memtomem.cli import init_cmd
-        from memtomem.cli.wizard import run_steps
 
-        target = tmp_path / "nope"
-
-        def boom(self: Path, *a: object, **kw: object) -> None:
-            raise OSError(28, "No space left on device", str(self))
-
-        monkeypatch.setattr(Path, "mkdir", boom)
-
-        next_step_called: list[bool] = []
-
-        def sentinel_next_step(state: dict) -> None:
-            next_step_called.append(True)
+        state: dict = {"_create_memory_dir": str(tmp_path / "first")}
 
         @click.command()
         def cmd() -> None:
-            run_steps([init_cmd._step_memory_dir, sentinel_next_step])
+            init_cmd._step_memory_dir(state)
 
-        result = CliRunner().invoke(cmd, [], input=f"{target}\nY\nq\n")
-        assert "No space left on device" in result.output
-        assert "Wizard cancelled" in result.output
-        assert next_step_called == []
-        assert result.exit_code == 0
+        result = CliRunner().invoke(cmd, [], input=f"{tmp_path}\n")
+        assert result.exit_code == 0, result.output
+        assert "_create_memory_dir" not in state
+        assert state["memory_dir"] == str(tmp_path)
 
 
-class TestStepSettingsFsGuards:
-    """``_step_settings`` must surface ``mkdir`` / ``write_text`` failures
-    via ``fail_step`` instead of crashing on a read-only project root or
-    full disk (#664)."""
+class TestStepSettingsDefersWrites:
+    """``_step_settings`` records the user's answer and writes nothing; the
+    canonical file and the fan-out run once the config is saved (#4023)."""
 
-    def test_write_oserror_q_cancels(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-        """``write_text`` raises OSError → user picks 'q' → wizard
-        cancels cleanly. Without the guard, the wizard would crash with
-        an uncaught stack trace mid-step."""
+    def test_confirm_writes_nothing(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         import click
         from click.testing import CliRunner
 
         from memtomem.cli import init_cmd
-        from memtomem.cli.wizard import WizardCancel
 
         # ``_step_settings`` short-circuits if ``~/.claude`` is missing.
         # Patch ``Path.home`` so the body runs — the ``HOME`` env var isn't
@@ -11245,109 +11174,23 @@ class TestStepSettingsFsGuards:
         (home / ".claude").mkdir(parents=True)
         monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
         monkeypatch.chdir(tmp_path)
-
-        def boom(self: Path, *a: object, **kw: object) -> None:
-            raise PermissionError(13, "Permission denied", str(self))
-
-        monkeypatch.setattr(Path, "write_text", boom)
-
-        captured: dict[str, BaseException | None] = {"exc": None}
-
-        @click.command()
-        def cmd() -> None:
-            try:
-                init_cmd._step_settings({})
-            except WizardCancel as exc:
-                captured["exc"] = exc
-
-        # configure-hooks? Y → write fails → q
-        result = CliRunner().invoke(cmd, [], input="Y\nq\n")
-        assert "Could not write" in result.output
-        assert "Permission denied" in result.output
-        assert isinstance(captured["exc"], WizardCancel)
-
-    def test_write_oserror_r_retries_until_success(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-    ) -> None:
-        """``write_text`` fails once, succeeds on retry — the wizard does
-        NOT re-prompt the hooks confirmation on retry."""
-        import click
-        from click.testing import CliRunner
-
-        from memtomem.cli import init_cmd
-
-        home = tmp_path / "home"
-        (home / ".claude").mkdir(parents=True)
-        monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
-        monkeypatch.chdir(tmp_path)
-
-        calls = {"n": 0}
-        original_write = Path.write_text
-
-        def flaky_write(self: Path, *a: object, **kw: object) -> int:
-            calls["n"] += 1
-            if calls["n"] == 1:
-                raise PermissionError(13, "Permission denied", str(self))
-            return original_write(self, *a, **kw)
-
-        monkeypatch.setattr(Path, "write_text", flaky_write)
-        # ``generate_all_settings`` writes to ~/.claude/settings.json after
-        # the canonical write succeeds; stub it so the test stays scoped to
-        # the guard under test.
+        fanned: list[Path] = []
         monkeypatch.setattr(
             "memtomem.context.settings.generate_all_settings",
-            lambda root, *, scope, **_: {},
+            lambda root, **_: fanned.append(root) or {},
         )
-
         state: dict = {}
 
         @click.command()
         def cmd() -> None:
             init_cmd._step_settings(state)
 
-        # confirm-hooks Y → write fails → r → write succeeds
-        result = CliRunner().invoke(cmd, [], input="Y\nr\n")
-        assert result.exit_code == 0
-        assert "Could not write" in result.output
-        assert state.get("settings_hooks") is True
-        # Two attempts: the first raises, the second writes the file.
-        assert calls["n"] == 2
-
-    def test_write_failure_does_not_advance_to_next_step(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-    ) -> None:
-        """Core #664 invariant for ``_step_settings``: a write failure
-        plus 'q' cancels deliberately — the next step does not run."""
-        import click
-        from click.testing import CliRunner
-
-        from memtomem.cli import init_cmd
-        from memtomem.cli.wizard import run_steps
-
-        home = tmp_path / "home"
-        (home / ".claude").mkdir(parents=True)
-        monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
-        monkeypatch.chdir(tmp_path)
-
-        def boom(self: Path, *a: object, **kw: object) -> None:
-            raise OSError(28, "No space left on device", str(self))
-
-        monkeypatch.setattr(Path, "write_text", boom)
-
-        next_step_called: list[bool] = []
-
-        def sentinel_next_step(state: dict) -> None:
-            next_step_called.append(True)
-
-        @click.command()
-        def cmd() -> None:
-            run_steps([init_cmd._step_settings, sentinel_next_step])
-
-        result = CliRunner().invoke(cmd, [], input="Y\nq\n")
-        assert "No space left on device" in result.output
-        assert "Wizard cancelled" in result.output
-        assert next_step_called == []
-        assert result.exit_code == 0
+        result = CliRunner().invoke(cmd, [], input="Y\n")
+        assert result.exit_code == 0, result.output
+        assert "Hooks will be set up when setup finishes." in result.output
+        assert state["settings_hooks"] is True
+        assert not (tmp_path / ".memtomem").exists()
+        assert fanned == []
 
 
 class TestFastembedCacheHint:
@@ -12193,7 +12036,7 @@ class TestCheckoutPathsPrintedEscaped:
         monkeypatch.setattr(click, "echo", lambda *a, **k: buf.append(str(a[0]) if a else ""))
         monkeypatch.setattr(click, "secho", lambda msg="", *a, **k: buf.append(str(msg)))
 
-        init_cmd._step_settings({})
+        init_cmd._apply_settings_hooks({})
 
         shown = scrub_text(str(weird))
         assert f"  Merged → {scrub_text(str(weird / 'settings.json'))}" in buf
