@@ -15,6 +15,22 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **Quitting the interactive `mm init` wizard leaves no memory directory or hook files behind
+  (#4023).** The memory-directory step created the directory as soon as the user agreed, and
+  the Claude Code hooks step wrote `.memtomem/settings.json` and merged it into
+  `~/.claude/settings.json` as soon as the user agreed. Quitting at a later step kept those
+  writes while no config was saved, and going back to choose another directory left the first
+  one created even when setup then completed. Both writes now happen right after
+  `~/.memtomem/config.json` is written, and only for the last answer given; a run that ends
+  before that writes neither. Going back to the directory step and entering the same new path
+  asks "Create it?" again, and a path that can never be a directory (one containing a NUL
+  character, or under an existing file) is asked for again. A failure
+  to create the directory or write the hooks is now reported after the config is saved, and
+  the run goes on, instead of offering retry, back or quit inside the step. Later steps see
+  only what already exists: a memory directory still waiting to be created no longer makes
+  `~/.claude` exist for the hooks step's Claude Code check, and is not found by provider-folder
+  discovery when it is (or would have created) `~/.claude/plans` or `~/.codex/memories`. A
+  later `mm init` checks again once they exist.
 - **`mm web` escapes control characters in the startup traceback and the background log tail
   (#4027).** When the Web UI failed at startup, uvicorn printed the lifespan traceback as
   Starlette formatted it, and `mm web -b` quoted the last 4000 bytes of the child's log as
