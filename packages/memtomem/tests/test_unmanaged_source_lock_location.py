@@ -34,7 +34,6 @@ from memtomem.context._atomic import (
     async_detached_source_lock,
     async_existing_memory_file_lock,
     async_file_lock,
-    async_writable_memory_file_lock,
     detached_source_lock_key,
     memory_lock_path,
 )
@@ -337,17 +336,26 @@ async def test_a_walk_rechecks_protection_when_the_same_root_changes_role(bm25_o
     assert not comp.index_engine.can_create_source_sidecar(writable, roots)
 
 
-def _try_first_write(source: Path, result) -> None:
-    """A writer in another process with no read-only root configured."""
+def _try_first_add(source: Path, db: Path, result) -> None:
+    """Run the MCP writer in a process that considers the source writable."""
+    from helpers import StubCtx
+    from memtomem.config import Mem2MemConfig
+    from memtomem.runtime import close_components, create_components
+    from memtomem.server.context import AppContext
+    from memtomem.server.tools.memory_crud import mem_add
 
     async def write() -> None:
+        config = Mem2MemConfig()
+        config.storage.sqlite_path = db
+        config.indexing.memory_dirs = [source.parent]
+        config.search.enable_dense = False
+        comp = await create_components(config, load_ambient_config=False)
         try:
-            async with async_writable_memory_file_lock(source, timeout=0):
-                source.write_text("writer entered", encoding="utf-8")
-        except TimeoutError as exc:
-            result.send(str(exc))
-        else:
-            result.send("wrote")
+            _atomic._CRUD_SIDECAR_LOCK_BUDGET_S = 0
+            ctx = StubCtx(AppContext.from_components(comp))
+            result.send(await mem_add(content="first writer entry", file=source.name, ctx=ctx))
+        finally:
+            await close_components(comp)
 
     asyncio.run(write())
 
@@ -360,29 +368,37 @@ async def test_a_protected_index_excludes_the_first_writer_through_an_alias(
     _symlink_or_skip(alias, source)
     real_index = comp.index_engine._index_file
     mp = multiprocessing.get_context("spawn")
+    before = source.read_bytes()
 
-    async def while_locked(*args, **kwargs):
+    def try_add():
         receive, send = mp.Pipe(duplex=False)
         with receive, send:
-            child = mp.Process(target=_try_first_write, args=(alias, send))
+            child = mp.Process(target=_try_first_add, args=(source, tmp_path / "writer.db", send))
             child.start()
             send.close()
             try:
-                assert receive.poll(30), "writer did not report an outcome"
-                assert str(_atomic._detached_lock_path(source)) in receive.recv()
+                assert receive.poll(60), "MCP writer did not report an outcome"
+                message = receive.recv()
             finally:
                 child.join(timeout=5)
                 if child.is_alive():
                     child.terminate()
                     child.join(timeout=5)
             assert child.exitcode == 0
+            return message
+
+    async def while_locked(*args, **kwargs):
+        assert _names(source.parent) == ["note.md"]
+        assert "locked by another process" in await asyncio.to_thread(try_add)
+        assert source.read_bytes() == before
         assert _names(source.parent) == ["note.md"]
         return await real_index(*args, **kwargs)
 
     monkeypatch.setattr(comp.index_engine, "_index_file", while_locked)
-    assert (await _index(comp, source)).indexed_chunks == 1
-    async with async_writable_memory_file_lock(alias, timeout=1):
-        assert memory_lock_path(source).is_file()
+    assert (await _index(comp, alias)).indexed_chunks == 1
+    assert "Memory added" in await asyncio.to_thread(try_add)
+    assert "first writer entry" in source.read_text(encoding="utf-8")
+    assert memory_lock_path(source).is_file()
 
 
 @pytest.mark.parametrize("operation", OPERATIONS)

@@ -859,7 +859,7 @@ means "archived" instead:
 
 ### Lock sidecars (`.<name>.lock`)
 
-Indexing and editing take a **cross-process lock**. For writable managed files
+Indexing takes a **cross-process lock**. For writable managed files
 this includes an empty sibling named `.<name>.lock`. For example,
 `notes.md` is locked through `.notes.md.lock` beside it. Locking the data
 file directly does not work: a writer that replaces the file swaps its
@@ -905,24 +905,22 @@ Sidecars are never indexed themselves:
 **Runtime locks.** `mm index <path>` and the MCP `mem_index` tool accept any
 path. Renaming or assigning a namespace locks whichever files its chunks came
 from. In a read-only or unmanaged directory these operations create no
-adjacent sidecar. They take
-the per-user runtime lock, as do writers, even when another process considers
-the same source writable.
+adjacent sidecar. Memory-file writers that acquire the adjacent sidecar take
+the same per-user runtime lock first. This includes a LangChain projection's
+first write, even if another process indexes that projection as read-only.
 The lock is named by a digest of the resolved source path in
 `/tmp/memtomem-<euid>/source-locks/` on POSIX or `source-locks\` under
 `<LocalAppData>\Temp\memtomem-0\` on Windows. If this lock cannot be
 acquired, the operation fails. Keep the runtime directory available to all
 processes of the user, and keep its locks in place while they are running.
 
-**Sharing and upgrades.** Older versions, other OS users, hosts and services
-with private temporary directories or different mount paths can coordinate
-through an existing regular adjacent sidecar on a filesystem supporting
-advisory locks. For a vault without sidecars, stop older writers before
-upgrading or rolling back. If a peer with a separate runtime can write the
-vault, either keep its writes and protected
-indexing in separate maintenance windows or establish the adjacent locks from
-the writable side before concurrent use. A read-only mount on one host says
-nothing about write access on another.
+**Sharing and upgrades.** Listing a root in `read_only_memory_dirs` explicitly
+selects existing-sidecar-only indexing. Concurrent writes to this root by a
+memtomem process outside the runtime lock's domain are **unsupported**. This
+includes older versions that use only the adjacent lock, other OS users or
+hosts, and processes with different runtime directories or mount paths.
+Pre-creating sidecars from the writable side can mitigate risk for peers
+that use them on a filesystem supporting advisory locks.
 
 **Keep them out of version control.** Add the pattern to the repository's
 `.gitignore`, or to your global excludes file

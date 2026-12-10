@@ -183,6 +183,40 @@ async def test_stale_rows_are_not_served_by_another_instance(root: Path) -> None
         await reader.aclose()
 
 
+async def test_first_put_waits_for_the_projection_runtime_lock(store, monkeypatch) -> None:
+    from memtomem.context._atomic import async_detached_source_lock, memory_lock_path
+
+    paths = store._paths(NS, KEY)
+    sidecar = memory_lock_path(paths.projection)
+    monkeypatch.setattr("langchain_memtomem.store.CRUD_SIDECAR_LOCK_BUDGET_S", 0)
+    async with async_detached_source_lock(paths.projection, timeout=5):
+        assert not sidecar.exists()
+        with pytest.raises(TimeoutError):
+            await store.aput(NS, KEY, A)
+        assert not sidecar.exists()
+        assert _item_files(store) == []
+
+    await store.aput(NS, KEY, A)
+    assert sidecar.is_file()
+    assert (await _state(store)).agrees
+    assert await _keys(store, "apples") == {KEY}
+
+
+async def test_put_on_an_older_core_still_takes_the_adjacent_lock(store, monkeypatch) -> None:
+    from memtomem.runtime import files
+
+    monkeypatch.delattr(files, "async_writable_memory_file_lock")
+    monkeypatch.setattr("langchain_memtomem.store.CRUD_SIDECAR_LOCK_BUDGET_S", 0)
+    paths = store._paths(NS, KEY)
+    async with files.async_file_lock(files.memory_lock_path(paths.projection), timeout=5):
+        with pytest.raises(TimeoutError):
+            await store.aput(NS, KEY, A)
+        assert _item_files(store) == []
+
+    await store.aput(NS, KEY, A)
+    assert (await _state(store)).agrees
+
+
 async def test_disagreeing_item_under_a_held_lock_is_skipped(root: Path) -> None:
     writer = await MemtomemPipelineStore.open(root)
     reader = await MemtomemPipelineStore.open(root)

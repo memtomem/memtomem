@@ -48,7 +48,9 @@ from dataclasses import dataclass
 
 import pytest
 
-_SRC = pathlib.Path(__file__).resolve().parents[1] / "src" / "memtomem"
+_PACKAGES = pathlib.Path(__file__).resolve().parents[2]
+# Keep core registry keys relative to memtomem; adapter keys include langchain_memtomem/.
+_SCAN_ROOTS = (_PACKAGES / "memtomem/src/memtomem", _PACKAGES / "langchain-memtomem/src")
 
 #: The four approved C0 wrappers (``context/_canonical_txn.py``). A reference to
 #: one of these IS an acquisition — including a bare reference passed to an
@@ -199,14 +201,19 @@ class _Site:
         return (self.module, self.qualname, self.occurrence, self.callee)
 
 
-def _scan_files() -> list[pathlib.Path]:
-    """Every production module in the package — the census is package-wide.
+def _scan_files() -> list[tuple[str, pathlib.Path]]:
+    """Registry key and path for every production module in the core and adapter.
 
     Narrowing to ``context/**`` + the gateway surfaces would make the guard's
     own scope a hand-written list, which is the failure mode it exists to
     prevent: a C0 lock taken in a new domain would simply not be seen.
     """
-    return sorted(p for p in _SRC.rglob("*.py") if "__pycache__" not in p.parts)
+    return sorted(
+        (path.relative_to(root).as_posix(), path)
+        for root in _SCAN_ROOTS
+        for path in root.rglob("*.py")
+        if "__pycache__" not in path.parts
+    )
 
 
 def _qualname_index(tree: ast.AST) -> list[tuple[int, int, str]]:
@@ -430,8 +437,7 @@ def _discover() -> tuple[tuple[_Site, ...], dict[str, ast.AST]]:
     """
     sites: list[_Site] = []
     trees: dict[str, ast.AST] = {}
-    for path in _scan_files():
-        rel = path.relative_to(_SRC).as_posix()
+    for rel, path in _scan_files():
         found, tree = sites_in_source(path.read_text(encoding="utf-8"), rel)
         trees[rel] = tree
         sites.extend(found)
@@ -728,6 +734,21 @@ C0_SITES: dict[tuple[str, str, int, str], tuple[str, str, str]] = {
         "Memory FILE lock (L2) — the day file shell ``add`` appends to, held "
         "across the preflight, the append and the re-index so the preflight's "
         "answer still describes the file the re-index reads.",
+    ),
+    (
+        "langchain_memtomem/store.py",
+        "MemtomemPipelineStore._item_lock",
+        0,
+        "async_writable_memory_file_lock",
+    ): (
+        MEMORY_L2,
+        "",
+        "The adapter holds the projection's runtime and adjacent locks through lock_held reindex.",
+    ),
+    ("langchain_memtomem/store.py", "MemtomemPipelineStore._item_lock", 0, "async_file_lock"): (
+        MEMORY_L2,
+        "",
+        "Compatibility with older cores whose protected index still creates the adjacent sidecar.",
     ),
     ("integrations/langgraph.py", "MemtomemStore.add", 0, "async_writable_memory_file_lock"): (
         MEMORY_L2,
@@ -1488,13 +1509,12 @@ def test_sidecar_lock_is_private_to_the_atomic_module() -> None:
     not provide.
     """
     offenders = [
-        f"{path.relative_to(_SRC).as_posix()}:{i}"
-        for path in _scan_files()
+        f"{rel}:{i}"
+        for rel, path in _scan_files()
         for i, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
         # Word-bounded: ``canonical_sidecar_lock`` is a different domain's
         # public wrapper and shares the substring.
-        if re.search(r"\b_sidecar_lock\b", line)
-        and path.relative_to(_SRC).as_posix() != "context/_atomic.py"
+        if re.search(r"\b_sidecar_lock\b", line) and rel != "context/_atomic.py"
     ]
     assert not offenders, (
         "_sidecar_lock is private to context/_atomic.py — take async_file_lock "
@@ -1504,11 +1524,11 @@ def test_sidecar_lock_is_private_to_the_atomic_module() -> None:
 
 def test_only_coordinators_acquire_the_individual_source_lock_phases() -> None:
     offenders = [
-        f"{path.relative_to(_SRC).as_posix()}:{i} {name}"
-        for path in _scan_files()
+        f"{rel}:{i} {name}"
+        for rel, path in _scan_files()
         for i, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
         for name, allowed in _LOCK_PHASE_USERS.items()
-        if path.relative_to(_SRC).as_posix() not in allowed and re.search(rf"\b{name}\b", line)
+        if rel not in allowed and re.search(rf"\b{name}\b", line)
     ]
     assert not offenders, "Source lock phase outside its coordinator:\n  " + "\n  ".join(offenders)
 
