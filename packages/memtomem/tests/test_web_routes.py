@@ -6414,6 +6414,21 @@ class TestNonUserTierRootsOwnTheirSources:
         assert src["memory_dir"] is None
         assert src["kind"] is None
 
+    async def test_stored_case_spelling_in_sources_and_home(
+        self, app, client: AsyncClient, tmp_path: Path
+    ) -> None:
+        root, other = tmp_path / "Vault", tmp_path / "vault"
+        root.mkdir()
+        other.mkdir(exist_ok=True)
+        source = other / "note.md"
+        app.state.config.indexing.read_only_memory_dirs = [root]
+        app.state.storage.get_source_files_with_counts.return_value = [self._row(source)]
+
+        expected = str(root.resolve()) if root.samefile(other) else None
+        for endpoint, field in [("/api/sources", "sources"), ("/api/stats", "home_sources")]:
+            row = (await client.get(endpoint)).json()[field][0]
+            assert (row["path"], row["memory_dir"]) == (str(source), expected)
+
     async def test_stats_home_sources_attribute_read_only_root(
         self, app, client: AsyncClient, tmp_path: Path
     ) -> None:
@@ -6939,6 +6954,30 @@ class TestRemoveMemoryDirChunkCleanup:
         assert resp.status_code == 200, resp.text
         assert resp.json()["deleted_chunks"] == shown == 3
         assert self._deleted(app) == [key]
+
+    @pytest.mark.usefixtures("folds_unicode_forms")
+    async def test_remove_checks_case_identity_at_original_unicode_addresses(
+        self, app, client: AsyncClient, tmp_path: Path, monkeypatch
+    ) -> None:
+        base = tmp_path.resolve()
+        removed, other = base / CAFE_NFD, base / CAFE_NFD.upper()
+        key = other / "stored.md"
+        app.state.config.indexing.memory_dirs = [removed, base / "keep"]
+        self._serve_rows(app, [(key, 4)])
+        # A folding platform can mount a volume with distinct Unicode forms.
+        # Using either normalized spelling as an lstat address fails the test.
+        identities = {str(removed): (1, 1), str(other): (1, 2)}
+        monkeypatch.setattr(
+            "memtomem.storage.sqlite_helpers._source_identity", identities.__getitem__
+        )
+        with patch("memtomem.web.routes.system.save_config_overrides"):
+            resp = await client.post(
+                "/api/memory-dirs/remove", json={"path": str(removed), "delete_chunks": True}
+            )
+
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["deleted_chunks"] == 0
+        assert self._deleted(app) == []
 
     @pytest.mark.requires_symlinks
     async def test_a_key_stored_under_an_alias_spelling_is_outside_the_root(

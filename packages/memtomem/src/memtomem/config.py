@@ -599,14 +599,10 @@ class IndexingConfig(ConfigModel):
         Nesting is rejected in *both* directions: a read-only root inside a
         writable one would be written through the parent, and a writable root
         inside a read-only one would punch a hole in the protected subtree.
-        Comparison goes through :func:`norm_dir_prefix` so ``~`` expansion,
-        symlink aliases, the Unicode-form fold (macOS only) and the
-        trailing-separator rule (so
-        ``/vault`` does not claim ``/vault2``) are the same ones the engine's
-        own predicate uses — a second spelling of this rule would be free to
-        drift from the one that enforces it.
+        Use the indexer's root comparison, including alternate case spellings
+        that the filesystem identifies as the same directory.
         """
-        from memtomem.storage.sqlite_helpers import norm_dir_prefix
+        from memtomem.storage.sqlite_helpers import norm_dir_prefix, root_relative_path
 
         if not self.read_only_memory_dirs:
             return self
@@ -614,7 +610,10 @@ class IndexingConfig(ConfigModel):
         for ro in self.read_only_memory_dirs:
             ro_prefix = norm_dir_prefix(ro)
             for w, w_prefix in writable:
-                if ro_prefix.startswith(w_prefix) or w_prefix.startswith(ro_prefix):
+                if (
+                    root_relative_path(ro_prefix, w_prefix) is not None
+                    or root_relative_path(w_prefix, ro_prefix) is not None
+                ):
                     raise ValueError(
                         f"read_only_memory_dirs entry {ro} overlaps the writable index root "
                         f"{w}. A read-only root must be disjoint from every entry in "

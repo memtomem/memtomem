@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -11,7 +12,12 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from memtomem.config import MemoryDirKind, TargetScope, memory_dir_kind
 from memtomem.indexing.engine import norm_dir_prefix
 from memtomem.indexing.summarizer import regenerate_for_paths
-from memtomem.storage.sqlite_helpers import fold_path_form, norm_path
+from memtomem.storage.sqlite_helpers import (
+    RootMatchCache,
+    fold_path_form,
+    norm_path,
+    root_relative_path,
+)
 from memtomem.web.deps import (
     get_config,
     get_search_pipeline,
@@ -114,10 +120,8 @@ async def list_sources(
     ai_summaries = await storage.get_all_ai_summaries(exclude_hidden=True)
 
     # Pre-compute (prefix, dir_path, kind) once per request so the
-    # per-source classification stays O(D × startswith) instead of
-    # O(D × Path.resolve()). For ~30 dirs × ~300 sources that drops
-    # ~9000 syscalls / Unicode-form folds off the hot path of
-    # ``GET /api/sources``. Sorted by prefix length descending so the
+    # per-source classification need not resolve each configured root.
+    # Sorted by directory depth descending so the
     # first match in the inner loop is the longest-prefix-wins one —
     # matches :func:`resolve_owning_memory_dir`'s tie-break rule for
     # nested configured dirs without repeating the comparison logic.
@@ -140,9 +144,10 @@ async def list_sources(
             (norm_dir_prefix(d), Path(d).expanduser().resolve(), memory_dir_kind(d))
             for d in config.indexing.all_index_roots()
         ),
-        key=lambda t: -len(t[0]),
+        key=lambda t: -t[0].count(os.sep),
     )
 
+    memo = RootMatchCache()
     all_sources: list[SourceOut] = []
     for p, cnt, last_indexed_iso, ns_csv, avg_tok, min_tok, max_tok in sorted(rows):
         # Grouped by the stored key, the rule the remove sweep and the status
@@ -152,7 +157,7 @@ async def list_sources(
             (
                 (dir_path, dir_kind)
                 for prefix, dir_path, dir_kind in indexed_dirs
-                if target.startswith(prefix)
+                if root_relative_path(target, prefix, memo=memo)
             ),
             None,
         )

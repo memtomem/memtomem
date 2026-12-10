@@ -13,6 +13,7 @@ on the read side at ``memtomem.indexing.engine.memory_dir_stats``.
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 from typing import Any
 
@@ -32,7 +33,7 @@ from memtomem.config import (
 )
 from memtomem.embedding.runtime import publish_onnx_batch_size
 from memtomem.search.reranker.factory import create_reranker
-from memtomem.storage.sqlite_helpers import fold_path_form
+from memtomem.storage.sqlite_helpers import RootMatchCache, fold_path_form, root_relative_path
 from memtomem.tools.memory_writer import append_entry
 from memtomem.web import hot_reload as _hot_reload
 from memtomem.web.deps import (
@@ -535,9 +536,10 @@ async def get_stats(
             (norm_dir_prefix(d), str(Path(d).expanduser().resolve()), memory_dir_kind(d))
             for d in config.indexing.all_index_roots()
         ),
-        key=lambda t: -len(t[0]),
+        key=lambda t: -t[0].count(os.sep),
     )
 
+    memo = RootMatchCache()
     all_sources: list[SourceOut] = []
     rows = await storage.get_source_files_with_counts()
     # The Sources tree's rule (held/pending and the ``project_local`` tier), so
@@ -556,7 +558,7 @@ async def get_stats(
             (
                 (dir_path, dir_kind)
                 for prefix, dir_path, dir_kind in indexed_dirs
-                if target.startswith(prefix)
+                if root_relative_path(target, prefix, memo=memo)
             ),
             None,
         )

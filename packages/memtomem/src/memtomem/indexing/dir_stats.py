@@ -16,10 +16,16 @@ from memtomem.config import (
     provider_for_category,
 )
 from memtomem.storage.sqlite_helpers import norm_dir_prefix as _norm_dir_prefix
-from memtomem.storage.sqlite_helpers import resolve_path
+from memtomem.storage.sqlite_helpers import (
+    RootMatchCache,
+    fold_path_form,
+    resolve_path,
+    root_relative_path,
+)
 
 if TYPE_CHECKING:
     from memtomem.storage.base import StorageBackend
+    from memtomem.storage.sqlite_helpers import SweepRootRole
 
 # Re-exported (not redefined) so the four call sites that import it from this
 # module keep working while ``config`` can validate read-only roots with the
@@ -208,7 +214,7 @@ def _is_main_checkout(directory: Path) -> bool:
 #: Memo for one walk, purge or audit. Keys are ``(fact, directory)`` and hold
 #: only facts about a directory that do not depend on which bound asked, so one
 #: memo is safe across every bound :func:`_under_nested_worktree` uses.
-WorktreeMemo = dict[tuple[str, Path], bool]
+WorktreeMemo = dict[tuple[str, str], bool]
 
 
 def _memo_fact(
@@ -216,7 +222,7 @@ def _memo_fact(
 ) -> bool:
     if cache is None:
         return probe(directory)
-    key = (fact, directory)
+    key = (fact, str(directory))
     known = cache.get(key)
     if known is None:
         known = probe(directory)
@@ -253,18 +259,21 @@ class IndexRoots:
 
     def __init__(self, dirs: Iterable[str | Path]) -> None:
         self.dirs: tuple[str | Path, ...] = tuple(dirs)
-        self._prefixes: dict[str | Path, str] = {}
-        self._resolved: dict[str | Path, Path] = {}
-        self._managed_dirs: dict[Path, bool] = {}
+        # WindowsPath equality folds case even in a case-sensitive directory.
+        # Keep each spelling's answer independent until it has been checked.
+        self._prefixes: dict[str, str] = {}
+        self._resolved: dict[str, Path] = {}
+        self._managed_dirs: dict[str, bool] = {}
 
     def prefixes(self) -> list[str]:
         """``norm_dir_prefix`` of each root, in order."""
         out: list[str] = []
         for d in self.dirs:
-            known = self._prefixes.get(d)
+            key = str(d)
+            known = self._prefixes.get(key)
             if known is None:
                 known = norm_dir_prefix(d)
-                self._prefixes[d] = known
+                self._prefixes[key] = known
             out.append(known)
         return out
 
@@ -274,10 +283,11 @@ class IndexRoots:
         A root that is a symlink loop succeeds: 3.12's ``RuntimeError`` gives
         way to the path ``realpath`` stops at, as 3.13+ return (#2843).
         """
-        known = self._resolved.get(d)
+        key = str(d)
+        known = self._resolved.get(key)
         if known is None:
             known = resolve_path(Path(d).expanduser())
-            self._resolved[d] = known
+            self._resolved[key] = known
         return known
 
     def managed_dir(self, directory: Path, judge: Callable[[Path], bool]) -> bool:
@@ -289,10 +299,11 @@ class IndexRoots:
         for every file in them. Kept under the same rules as the two per-root
         answers: a ``judge`` that raises stores nothing.
         """
-        known = self._managed_dirs.get(directory)
+        key = str(directory)
+        known = self._managed_dirs.get(key)
         if known is None:
             known = judge(directory)
-            self._managed_dirs[directory] = known
+            self._managed_dirs[key] = known
         return known
 
 
@@ -306,6 +317,7 @@ def resolve_owning_memory_dir(
     configured_dirs: Iterable[str | Path] | IndexRoots,
     *,
     root_prefixes: Sequence[str] | None = None,
+    memo: RootMatchCache | None = None,
 ) -> Path | None:
     """Return the configured ``memory_dir`` that contains ``source_path``.
 
@@ -334,13 +346,11 @@ def resolve_owning_memory_dir(
         dirs = list(configured_dirs)
         prefixes = [norm_dir_prefix(d) for d in dirs] if root_prefixes is None else root_prefixes
     target = norm_path(Path(source_path).expanduser())
-    best: tuple[int, Path] | None = None
+    by_prefix: dict[str, str | Path] = {}
     for d, prefix in zip(dirs, prefixes, strict=True):
-        if target.startswith(prefix):
-            length = len(prefix)
-            if best is None or length > best[0]:
-                best = (length, Path(d).expanduser())
-    return best[1] if best else None
+        by_prefix.setdefault(prefix, d)
+    owner = _longest_owning_prefix(target, by_prefix, memo=memo)
+    return Path(by_prefix[owner]).expanduser() if owner is not None else None
 
 
 def _under_nested_worktree(
@@ -351,6 +361,7 @@ def _under_nested_worktree(
     walk_root: Path | None = None,
     root_prefixes: Sequence[str] | None = None,
     owning: Path | None = _OWNER_NOT_COMPUTED,
+    memo: RootMatchCache | None = None,
 ) -> bool:
     """True when a git worktree sits between ``file_path`` and its bound.
 
@@ -394,7 +405,9 @@ def _under_nested_worktree(
     walk's memo; a failure is still caught here like any other.
     """
     if owning is _OWNER_NOT_COMPUTED:
-        owning = resolve_owning_memory_dir(file_path, memory_dirs, root_prefixes=root_prefixes)
+        owning = resolve_owning_memory_dir(
+            file_path, memory_dirs, root_prefixes=root_prefixes, memo=memo
+        )
     roots = memory_dirs if isinstance(memory_dirs, IndexRoots) else None
     try:
         target = Path(file_path).expanduser().resolve()
@@ -406,14 +419,16 @@ def _under_nested_worktree(
             )
         elif walk_root is not None:
             bound = Path(walk_root).expanduser().resolve()
-            if not target.is_relative_to(bound):
-                bound = None
         else:
             bound = None
         if bound is not None:
-            # ``ValueError`` when resolving symlinks moved the file out from
-            # under the root it was attributed to lexically.
-            rel = target.relative_to(bound)
+            suffix = root_relative_path(str(target), str(bound), memo=memo)
+            if suffix is None:
+                if owning is not None:
+                    return False
+                bound = None
+            else:
+                rel = Path(suffix)
     except (OSError, ValueError, RuntimeError):
         return False
 
@@ -450,8 +465,10 @@ def _dir_creation_time_iso(p: Path) -> str | None:
     return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
 
 
-def _longest_owning_prefix(target: str, prefixes: Iterable[str]) -> str | None:
-    """Return the longest of ``prefixes`` that ``target`` starts with.
+def _longest_owning_prefix(
+    target: str, prefixes: Iterable[str], *, memo: RootMatchCache | None = None
+) -> str | None:
+    """Return the deepest directory containing ``target``, keeping the first spelling on ties.
 
     ``target`` is a :func:`norm_path` string, or a stored key in its
     :func:`fold_path_form` for the callers that judge indexed sources (#2878).
@@ -462,27 +479,47 @@ def _longest_owning_prefix(target: str, prefixes: Iterable[str]) -> str | None:
     sweep use it so that each source belongs to exactly one root. (#2524)
     """
     best: str | None = None
+    best_depth = -1
     for prefix in prefixes:
-        if target.startswith(prefix) and (best is None or len(prefix) > len(best)):
-            best = prefix
+        depth = prefix.count(os.sep)
+        if depth > best_depth and root_relative_path(target, prefix, memo=memo):
+            best, best_depth = prefix, depth
     return best
 
 
-def swept_on_remove(target: str, removed_prefix: str, surviving_prefixes: Iterable[str]) -> bool:
+def _bucket_prefix(prefix: str, prefixes: Iterable[str], memo: RootMatchCache) -> str:
+    """Use the first configured spelling when a directory is listed more than once."""
+    return next((p for p in prefixes if root_relative_path(prefix, p, memo=memo) == ""), prefix)
+
+
+def swept_on_remove(
+    target: str,
+    removed_prefix: str,
+    surviving_prefixes: Iterable[str],
+    *,
+    memo: RootMatchCache | None = None,
+) -> bool:
     """True when removing the root at ``removed_prefix`` should delete ``target``.
 
     A source is swept when it lies under the removed root and no index root
     that survives the removal still contains it. A surviving root that
     contains the source (a nested root, an ancestor, or the same path listed
     in another tier) would index it again on its next walk or watcher event,
-    so deleting it would only make it disappear for a while (#2534). ``target``
-    is a stored key in its :func:`fold_path_form`, which the sweep deletes as
-    stored (#2878); the prefixes are :func:`norm_dir_prefix` forms, as in
-    :func:`_longest_owning_prefix`.
+    so deleting it would only make it disappear for a while (#2534). Pass the
+    stored key and the resolved roots in their original spellings. Legacy keys
+    still match a literal Unicode-form-folded prefix (#2878), but filesystem
+    identity must be checked at the original addresses.
     """
-    return (
-        target.startswith(removed_prefix)
-        and _longest_owning_prefix(target, surviving_prefixes) is None
+    folded = fold_path_form(target)
+
+    def under(root: str, role: SweepRootRole) -> bool:
+        prefix = os.path.join(fold_path_form(root), "")
+        return folded.startswith(prefix) or bool(
+            root_relative_path(target, root, memo=memo, sweep_role=role)
+        )
+
+    return under(removed_prefix, "removed") and not any(
+        under(root, "surviving") for root in surviving_prefixes
     )
 
 
@@ -496,7 +533,7 @@ def remove_sweeps_nothing(removed_prefix: str, surviving_prefixes: Iterable[str]
     own sources. So the status count of what a remove would delete is either
     0 or the root's exclusive ``chunk_count`` (#2534).
     """
-    return any(removed_prefix.startswith(p) for p in surviving_prefixes)
+    return any(root_relative_path(removed_prefix, p) is not None for p in surviving_prefixes)
 
 
 def _count_files_on_disk(
@@ -558,6 +595,8 @@ def _count_files_on_disk(
         else [norm_dir_prefix(r) for r in roots]
     )
     prefixes = list(roots_prefixes)
+    memo = RootMatchCache()
+    own_prefix = _bucket_prefix(own_prefix, prefixes, memo)
     if own_prefix not in prefixes:
         prefixes.append(own_prefix)
     try:
@@ -566,8 +605,10 @@ def _count_files_on_disk(
             for fp in p.rglob("*")
             if fp.is_file()
             and fp.suffix in extensions
-            and _longest_owning_prefix(norm_path(fp), prefixes) == own_prefix
-            and not _under_nested_worktree(fp, roots, worktree_cache, root_prefixes=roots_prefixes)
+            and _longest_owning_prefix(norm_path(fp), prefixes, memo=memo) == own_prefix
+            and not _under_nested_worktree(
+                fp, roots, worktree_cache, root_prefixes=roots_prefixes, memo=memo
+            )
         )
     except OSError:
         return 0
@@ -651,11 +692,10 @@ async def memory_dir_stats(
 
     Without ``hidden_reasons`` all three are 0.
     """
-    from memtomem.storage.sqlite_helpers import fold_path_form
-
     rows = await storage.get_source_files_with_counts()
     dir_list = list(memory_dirs)
     prefixes = [norm_dir_prefix(d) for d in dir_list]
+    memo = RootMatchCache()
 
     file_counts: list[int]
     if supported_extensions:
@@ -688,7 +728,7 @@ async def memory_dir_stats(
         source_path, count, last_updated = row[0], row[1], row[2]
         # The stored key, not where it resolves now: the remove sweep deletes
         # by the same key, so the dialog's count matches it (#2878).
-        owner = _longest_owning_prefix(fold_path_form(str(source_path)), prefixes)
+        owner = _longest_owning_prefix(fold_path_form(str(source_path)), prefixes, memo=memo)
         if owner is None:
             continue
         bucket = buckets[owner]
@@ -721,7 +761,7 @@ async def memory_dir_stats(
             held_sources,
             local_chunks,
             local_sources,
-        ) = buckets[prefix]
+        ) = buckets[_bucket_prefix(prefix, prefixes, memo)]
 
         category = categorize_memory_dir(d)
         out.append(
