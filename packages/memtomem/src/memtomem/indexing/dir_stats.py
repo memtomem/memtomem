@@ -543,7 +543,7 @@ def _count_files_on_disk(
     root once, not once per root. When it is omitted, the prefixes are
     computed here.
     """
-    from memtomem.storage.sqlite_helpers import norm_path
+    from memtomem.storage.sqlite_helpers import fold_path_form, norm_path
 
     worktree_cache: WorktreeMemo = {}
     configured = list(memory_dirs)
@@ -561,14 +561,49 @@ def _count_files_on_disk(
     if own_prefix not in prefixes:
         prefixes.append(own_prefix)
     try:
-        return sum(
-            1
-            for fp in p.rglob("*")
-            if fp.is_file()
-            and fp.suffix in extensions
-            and _longest_owning_prefix(norm_path(fp), prefixes) == own_prefix
-            and not _under_nested_worktree(fp, roots, worktree_cache, root_prefixes=roots_prefixes)
-        )
+        scan_root = str(resolve_path(p))
+        count = 0
+        # Iterative DFS matching ``p.rglob("*")`` / ``engine.py:4691``:
+        #   - ``entry.is_dir(follow_symlinks=False)`` is the sole descent
+        #     predicate so Windows junctions behave identically to ``rglob``;
+        #   - ``via_junction`` propagates through descendants of a junction so
+        #     their ownership keys fall back to ``norm_path()``;
+        #   - per-dir / per-entry ``OSError`` is isolated so one unreadable
+        #     (``chmod 000``) or vanished subdir never zeroes the whole root.
+        stack: list[tuple[str, bool]] = [(scan_root, False)]
+        while stack:
+            cur_dir, via_junction = stack.pop()
+            try:
+                it = os.scandir(cur_dir)
+            except OSError:
+                continue
+            with it:
+                for entry in it:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            child_via_junction = via_junction or entry.is_junction()
+                            stack.append((entry.path, child_via_junction))
+                            continue
+                        if not entry.is_file(follow_symlinks=True):
+                            continue
+                        if Path(entry.name).suffix not in extensions:
+                            continue
+                        entry_path = Path(entry.path)
+                        key = (
+                            norm_path(entry_path)
+                            if (via_junction or entry.is_symlink())
+                            else fold_path_form(entry.path)
+                        )
+                        if _longest_owning_prefix(key, prefixes) != own_prefix:
+                            continue
+                        if _under_nested_worktree(
+                            entry_path, roots, worktree_cache, root_prefixes=roots_prefixes
+                        ):
+                            continue
+                        count += 1
+                    except OSError:
+                        continue
+        return count
     except OSError:
         return 0
 
