@@ -408,7 +408,12 @@ async function submitSearchRunJudgment(runId, chunkId, judgment) {
   } catch (e) {
     // 409 = a different judgment exists; replacement is a deliberate act.
     if (e && e.status === 409) {
-      if (!confirm(t('settings.search_runs.replace_confirm'))) return;
+      const ok = await showConfirm({
+        title: t('settings.search_runs.replace_title'),
+        message: t('settings.search_runs.replace_confirm'),
+        confirmText: t('common.replace'),
+      });
+      if (!ok) return;
       try {
         await post(true);
       } catch (e2) {
@@ -553,21 +558,29 @@ qs('quality-report-close')?.addEventListener('click', () => hide(qs('quality-rep
 
 // ── Harness: Working Memory (Scratch) ──
 
+let _scratchReqSeq = 0;
+
 async function loadHarnessScratch() {
+  const seq = ++_scratchReqSeq;
   const list = qs('scratch-list');
   renderPageState(list, { kind: 'loading', message: t('common.loading') });
   try {
     const data = await api('GET', '/api/scratch');
+    if (seq !== _scratchReqSeq) return;
     if (!data.entries.length) {
       renderPageState(list, { kind: 'empty', message: t('settings.scratch.empty') });
       return;
     }
     list.innerHTML = '<table class="harness-table"><thead><tr>' +
-      '<th>Key</th><th>Value</th><th>Session</th><th>TTL</th><th>Promoted</th><th></th>' +
+      `<th>${escapeHtml(t('settings.scratch.col_key'))}</th>` +
+      `<th>${escapeHtml(t('settings.scratch.col_value'))}</th>` +
+      `<th>${escapeHtml(t('settings.scratch.col_session'))}</th>` +
+      `<th>${escapeHtml(t('settings.scratch.col_ttl'))}</th>` +
+      `<th>${escapeHtml(t('settings.scratch.col_promoted'))}</th><th></th>` +
       '</tr></thead><tbody>' +
       data.entries.map(e => {
         const ttl = e.expires_at ? relativeTime(e.expires_at) : '—';
-        const promoted = e.promoted ? '<span class="badge badge-promoted">yes</span>' : '—';
+        const promoted = e.promoted ? `<span class="badge badge-promoted">${escapeHtml(t('common.yes'))}</span>` : '—';
         const sess = e.session_id ? escapeHtml(String(e.session_id).slice(0, 8)) : '—';
         const keyAttr = escapeAttr(e.key);
         return `<tr>
@@ -577,13 +590,14 @@ async function loadHarnessScratch() {
           <td>${ttl}</td>
           <td>${promoted}</td>
           <td>
-            <button class="btn-ghost btn-xs btn-danger-text" data-action="scratch-delete" data-key="${keyAttr}">Delete</button>
-            ${!e.promoted ? `<button class="btn-ghost btn-xs" data-action="scratch-promote" data-key="${keyAttr}">Promote</button>` : ''}
+            <button class="btn-ghost btn-xs btn-danger-text" data-action="scratch-delete" data-key="${keyAttr}">${escapeHtml(t('common.delete'))}</button>
+            ${!e.promoted ? `<button class="btn-ghost btn-xs" data-action="scratch-promote" data-key="${keyAttr}">${escapeHtml(t('settings.scratch.promote_btn'))}</button>` : ''}
           </td>
         </tr>`;
       }).join('') +
       '</tbody></table>';
   } catch (e) {
+    if (seq !== _scratchReqSeq) return;
     renderPageState(list, { kind: 'error', message: t('settings.scratch.load_failed'), detail: e.message, retry: loadHarnessScratch });
   }
 }
@@ -592,7 +606,10 @@ async function addScratchEntry() {
   const key = qs('scratch-key').value.trim();
   const value = qs('scratch-value').value.trim();
   const ttl = parseInt(qs('scratch-ttl').value) || null;
-  if (!key || !value) return;
+  if (!key || !value) {
+    showToast(t('settings.scratch.required_fields'), 'warning');
+    return;
+  }
   try {
     await api('POST', '/api/scratch', { key, value, ttl_minutes: ttl });
     qs('scratch-key').value = '';
@@ -600,7 +617,7 @@ async function addScratchEntry() {
     qs('scratch-ttl').value = '';
     loadHarnessScratch();
   } catch (e) {
-    showToast('Error: ' + e.message, 'error');
+    showToast(t('toast.error', { error: e.message }), 'error');
   }
 }
 
@@ -609,7 +626,7 @@ async function deleteScratchEntry(key) {
     await api('DELETE', `/api/scratch/${encodeURIComponent(key)}`);
     loadHarnessScratch();
   } catch (e) {
-    showToast('Error: ' + e.message, 'error');
+    showToast(t('toast.error', { error: e.message }), 'error');
   }
 }
 

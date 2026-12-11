@@ -6,7 +6,7 @@
   <title>memtomem</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
   <link rel="apple-touch-icon" href="/favicon.svg" />
-  <link rel="stylesheet" href="/style.css?v=154" />
+  <link rel="stylesheet" href="/style.css?v=158" />
   <link rel="stylesheet" href="/vendor/prism-tomorrow.min.css?v=1" />
 </head>
 <body>
@@ -22,6 +22,7 @@
       <span class="help-tip" data-help-i18n="glossary.units" tabindex="0" role="img" aria-label="Sources are the files you add. Chunks are the searchable pieces. Memories are everything together.">i</span>
     </div>
     <div class="header-actions">
+      <button id="cmd-palette-trigger" class="btn-ghost cmd-trigger-btn" type="button" data-i18n-title="header.cmd_trigger_title" data-i18n-aria-label="header.cmd_trigger_title" title="Open Command Palette (⌘K)" aria-label="Open Command Palette (⌘K)"><svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.8-3.8"/></svg><span class="cmd-trigger-label" data-i18n="header.cmd_trigger">Jump…</span><kbd class="cmd-trigger-kbd">⌘K</kbd></button>
       <button id="app-mode-toggle" class="btn-ghost app-mode-toggle" type="button" aria-pressed="false" data-i18n-title="nav.app_mode_tip" data-i18n-aria-label="nav.app_mode_aria" title="Switch Simple / Advanced view" aria-label="Toggle Simple / Advanced view"><span class="app-mode-label" data-i18n="nav.mode_simple">Simple</span></button>
       <button id="settings-btn" class="btn-ghost btn-icon" data-i18n-title="header.settings_title" data-i18n-aria-label="header.settings_title" title="Settings" aria-label="Settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 8.6a3.4 3.4 0 1 0 0 6.8 3.4 3.4 0 0 0 0-6.8Zm8.2 4.8v-2.8l-2.1-.7a7 7 0 0 0-.7-1.6l1-2-2-2-2 1a7 7 0 0 0-1.6-.7L12 1.5H9.2l-.7 2.1a7 7 0 0 0-1.6.7l-2-1-2 2 1 2a7 7 0 0 0-.7 1.6l-2.1.7v2.8l2.1.7a7 7 0 0 0 .7 1.6l-1 2 2 2 2-1a7 7 0 0 0 1.6.7l.7 2.1H12l.7-2.1a7 7 0 0 0 1.6-.7l2 1 2-2-1-2a7 7 0 0 0 .7-1.6l2.2-.7Z"/></svg></button>
       <button id="lang-toggle" class="btn-ghost btn-icon" data-i18n-title="header.lang_toggle_aria" data-i18n-aria-label="header.lang_toggle_aria" title="Switch language" aria-label="Switch language">EN</button>
@@ -31,7 +32,7 @@
   </header>
 
   <div id="embedding-mismatch-banner" class="embedding-mismatch-banner" hidden>
-    <span class="emb-banner-icon">⚠️</span>
+    <span class="emb-banner-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><path d="M10.3 3.9 1.8 18.5a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4.5"/><path d="M12 17h.01"/></svg></span>
     <span id="emb-banner-msg" class="emb-banner-msg"></span>
     <div class="emb-banner-actions">
       <button id="emb-reset-btn" class="btn-sm btn-warning" data-i18n="banner.emb_reset">Reset with current settings (deletes vectors)</button>
@@ -40,12 +41,12 @@
   </div>
 
   <div id="dev-mode-banner" class="dev-mode-banner" role="status" hidden>
-    <span class="dev-mode-banner-icon" aria-hidden="true">🛠</span>
+    <span class="dev-mode-banner-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L4 17v3h3l5.3-5.3a4 4 0 0 0 5.4-5.4l-2.3 2.3-2.5-2.5Z"/></svg></span>
     <span class="dev-mode-banner-msg" data-i18n="banner.dev_mode">Maintainer mode — all pages are visible. Run <code>mm web</code> without <code>--dev</code> for the polished surface.</span>
   </div>
 
   <div id="model-readiness-banner" class="model-readiness-banner" role="status" aria-live="polite" hidden>
-    <span class="model-readiness-icon" aria-hidden="true">⏳</span>
+    <span class="model-readiness-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><path d="M6 3h12"/><path d="M6 21h12"/><path d="M7 3v4l5 5 5-5V3"/><path d="M7 21v-4l5-5 5 5v4"/></svg></span>
     <span id="model-readiness-msg" class="model-readiness-msg" data-i18n="banner.model_loading">Loading model…</span>
   </div>
 
@@ -64,12 +65,19 @@
   <!-- ===== HOME TAB ===== -->
   <div id="tab-home" class="tab-panel" role="tabpanel" aria-labelledby="tabbtn-home" hidden>
     <div class="home-layout">
+      <!-- Quick Search (top of layout — DOM order matches visual & Tab order) -->
+      <div class="home-search-row">
+        <div class="home-search-wrap">
+          <input id="home-search-input" type="text" data-i18n-placeholder="home.quick_search_placeholder" placeholder="Quick search memories..." data-i18n-aria-label="home.quick_search_placeholder" aria-label="Quick search memories..." autocomplete="off" spellcheck="false" />
+          <button id="home-search-go" class="btn-primary" data-i18n="home.search_btn">Search</button>
+        </div>
+      </div>
+
       <!-- S2.3 — first-run orientation. A <details open> so the first visit
            lands expanded; _initHomeOrientation persists the collapse choice and
            mirrors the open state onto .home-layout (orientation-open) so the
            activity heatmap's confusing "sample" summary stays hidden while a
-           new user is still orienting. Demoted #home-config-info now lives at
-           the bottom of the layout. -->
+           new user is still orienting. -->
       <details id="home-orientation" class="home-orientation" open>
         <summary class="home-orientation-summary" data-i18n="home.orientation.title">Getting started</summary>
         <p class="home-orientation-intro"><span data-i18n="home.orientation.intro">Three steps to start using memtomem.</span> <span id="home-orientation-status" class="home-orientation-status" role="status"></span></p>
@@ -92,15 +100,34 @@
         </div>
       </details>
 
-      <!-- C. Quick Search -->
-      <div class="home-search-row">
-        <div class="home-search-wrap">
-          <input id="home-search-input" type="text" data-i18n-placeholder="home.quick_search_placeholder" placeholder="Quick search memories..." data-i18n-aria-label="home.quick_search_placeholder" aria-label="Quick search memories..." autocomplete="off" spellcheck="false" />
-          <button id="home-search-go" class="btn-primary" data-i18n="home.search_btn">Search</button>
+      <!-- Recent Sources -->
+      <div class="home-recent card">
+        <div class="home-section-title" data-i18n="home.section.recent_sources">Recent Sources</div>
+        <div id="home-recent-list" class="home-recent-list">
+          <div class="loading-panel"><div class="spinner-panel"></div></div>
         </div>
       </div>
 
-      <!-- A. Stats Cards (expanded) -->
+      <!-- Quick Actions + Pinned Chunks -->
+      <div class="home-bottom-row">
+        <div class="home-quick card">
+          <div class="home-section-title" data-i18n="home.section.quick_actions">Quick Actions</div>
+          <div class="home-quick-actions">
+            <button id="home-search-btn" class="btn-ghost" data-i18n="home.action.search" data-i18n-title="home.action.search_title" data-i18n-aria-label="home.action.search_title" title="Open the Search tab">Open Search</button>
+            <button id="home-index-btn" class="btn-ghost" data-i18n="home.action.index" data-i18n-title="home.action.index_title" data-i18n-aria-label="home.action.index_title" title="Open the Index tab">Open Index</button>
+            <button id="home-reindex-btn" class="btn-ghost" data-i18n="home.action.reindex" data-i18n-title="home.action.reindex_title" data-i18n-aria-label="home.action.reindex_title" title="Open Index and enable Force re-index. Indexing does not start until you run it.">Prepare Full Re-index</button>
+            <button id="home-export-btn" class="btn-ghost" data-ui-adv="advanced" data-i18n="home.action.export" data-i18n-title="home.action.export_title" data-i18n-aria-label="home.action.export_title" title="Open Settings to the Export / Import section">Open Export</button>
+            <button id="home-dedup-btn" class="btn-ghost" data-ui-adv="advanced" data-i18n="home.action.dedup" data-i18n-title="home.action.dedup_title" data-i18n-aria-label="home.action.dedup_title" title="Open Settings to the Deduplicate section. The scan does not start automatically.">Open Dedup Scan</button>
+            <button id="home-tags-btn" class="btn-ghost" data-ui-adv="advanced" data-i18n="home.action.tags" data-i18n-title="home.action.tags_title" data-i18n-aria-label="home.action.tags_title" title="Open the Tags tab">Open Tags</button>
+          </div>
+        </div>
+        <div class="home-pinned card">
+          <div class="home-section-title" data-i18n="home.section.pinned_chunks">Pinned Chunks</div>
+          <div id="home-pinned-list" class="home-pinned-list"></div>
+        </div>
+      </div>
+
+      <!-- Stats Cards -->
       <div class="home-stats-row">
         <div class="stat-card card">
           <div class="stat-value" id="home-chunks">—</div>
@@ -128,7 +155,7 @@
         </div>
       </div>
 
-      <!-- G+D+B. Namespaces + File Types + Chunk Sizes + Activity -->
+      <!-- Namespaces + File Types + Chunk Sizes + Activity -->
       <div class="home-activity-row">
         <div class="card home-chart-card">
           <div class="home-section-title" data-i18n="home.section.namespaces">Namespaces</div>
@@ -148,41 +175,13 @@
         </div>
       </div>
 
-      <!-- E. Recent Sources -->
-      <div class="home-recent card">
-        <div class="home-section-title" data-i18n="home.section.recent_sources">Recent Sources</div>
-        <div id="home-recent-list" class="home-recent-list">
-          <div class="loading-panel"><div class="spinner-panel"></div></div>
-        </div>
-      </div>
-
-      <!-- F. Quick Actions + Pinned Chunks -->
-      <div class="home-bottom-row">
-        <div class="home-quick card">
-          <div class="home-section-title" data-i18n="home.section.quick_actions">Quick Actions</div>
-          <div class="home-quick-actions">
-            <button id="home-search-btn" class="btn-ghost" data-i18n="home.action.search" data-i18n-title="home.action.search_title" data-i18n-aria-label="home.action.search_title" title="Open the Search tab">Open Search</button>
-            <button id="home-index-btn" class="btn-ghost" data-i18n="home.action.index" data-i18n-title="home.action.index_title" data-i18n-aria-label="home.action.index_title" title="Open the Index tab">Open Index</button>
-            <button id="home-reindex-btn" class="btn-ghost" data-i18n="home.action.reindex" data-i18n-title="home.action.reindex_title" data-i18n-aria-label="home.action.reindex_title" title="Open Index and enable Force re-index. Indexing does not start until you run it.">Prepare Full Re-index</button>
-            <button id="home-export-btn" class="btn-ghost" data-ui-adv="advanced" data-i18n="home.action.export" data-i18n-title="home.action.export_title" data-i18n-aria-label="home.action.export_title" title="Open Settings to the Export / Import section">Open Export</button>
-            <button id="home-dedup-btn" class="btn-ghost" data-ui-adv="advanced" data-i18n="home.action.dedup" data-i18n-title="home.action.dedup_title" data-i18n-aria-label="home.action.dedup_title" title="Open Settings to the Deduplicate section. The scan does not start automatically.">Open Dedup Scan</button>
-            <button id="home-tags-btn" class="btn-ghost" data-ui-adv="advanced" data-i18n="home.action.tags" data-i18n-title="home.action.tags_title" data-i18n-aria-label="home.action.tags_title" title="Open the Tags tab">Open Tags</button>
-          </div>
-        </div>
-        <div class="home-pinned card">
-          <div class="home-section-title" data-i18n="home.section.pinned_chunks">Pinned Chunks</div>
-          <div id="home-pinned-list" class="home-pinned-list"></div>
-        </div>
-      </div>
-
-      <!-- H. Storage Health -->
+      <!-- Storage Health -->
       <div class="home-health card">
         <div class="home-section-title" data-i18n="home.section.storage_health">Storage Health</div>
         <div id="home-health-info" class="home-health-info"></div>
       </div>
 
-      <!-- System info (embedding/storage) — demoted from the top of the layout
-           to a quiet reference line (S2.3). Populated by _syncHomeConfig. -->
+      <!-- System info (embedding/storage) — quiet reference line at bottom -->
       <div id="home-config-info" class="config-hint" hidden></div>
 
       <!-- Remote inference endpoints — shown only when the running config
@@ -214,8 +213,8 @@
       <button id="search-btn" class="btn-primary has-tip" data-i18n-title="search.search_btn_title" title="Run semantic search (Enter)" data-i18n="search.search_btn">Search</button>
       <button id="filter-toggle" class="btn-ghost btn-icon has-tip" data-i18n-title="search.filter_toggle_title" title="Show/hide tag, type, sort and other filters" aria-controls="search-filters" aria-expanded="false"><span data-i18n="search.filter_toggle">▾ Filters</span><span id="filter-count-badge" class="filter-count-badge" hidden></span></button>
       <button id="save-star-btn" class="btn-ghost btn-icon has-tip" title="Save current search" aria-label="Save current search">☆</button>
-      <button id="group-toggle" class="btn-ghost btn-icon has-tip" data-i18n-title="search.group_title" data-i18n-aria-label="search.group_title" title="Group results by source file" aria-label="Group results by source file">⊟</button>
-      <button id="view-toggle" class="btn-ghost btn-icon has-tip" title="Switch to list view" aria-label="Switch to list view">☰</button>
+      <button id="group-toggle" class="btn-ghost btn-icon has-tip" data-i18n-title="search.group_title" data-i18n-aria-label="search.group_title" title="Group results by source file" aria-label="Group results by source file"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 9 4.5-9 4.5-9-4.5Z"/><path d="m3 12 9 4.5 9-4.5"/><path d="m3 16.5 9 4.5 9-4.5"/></svg></button>
+      <button id="view-toggle" class="btn-ghost btn-icon has-tip" title="Switch to list view" aria-label="Switch to list view"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16"/><path d="M4 12h16"/><path d="M4 17h16"/></svg></button>
     </div>
     <div id="search-filters" class="search-filters" hidden>
       <input id="tag-filter" type="text" data-i18n-placeholder="search.tag_filter_placeholder" placeholder="Filter by tag…" data-i18n-title="search.tag_filter_title" title="Comma-separated tags to include in results" data-i18n-aria-label="search.tag_filter_title" aria-label="Comma-separated tags to include in results" />
@@ -346,7 +345,7 @@
           </div>
         </div>
         <div id="results-empty" class="empty-state">
-          <span class="empty-state-icon">🔍</span>
+          <span class="empty-state-icon" aria-hidden="true"><svg class="ui-icon ui-icon-lg" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.8-3.8"/></svg></span>
           <span data-i18n="search.empty_text">Enter a query to search</span>
           <span class="empty-state-hint"><kbd>/</kbd> focus · <kbd>j</kbd>/<kbd>k</kbd> navigate · <kbd>p</kbd> pin · <kbd>c</kbd> copy</span>
           <div id="recent-chips" class="recent-chips" hidden></div>
@@ -357,7 +356,7 @@
         </div>
       </div>
 
-      <div id="results-divider" class="results-divider"></div>
+      <div id="results-divider" class="results-divider" role="separator" aria-orientation="vertical" tabindex="0" aria-label="Resize results panel"></div>
 
       <div id="detail-panel">
         <button id="mobile-back-btn" class="btn-ghost mobile-back-btn" data-i18n="search.mobile_back">← Back</button>
@@ -395,7 +394,7 @@
           <div class="editor-section">
             <div id="d-hierarchy" class="hierarchy-title"></div>
             <div class="editor-label-row">
-              <div class="editor-label" data-i18n="search.detail_content">Content</div>
+              <div class="editor-label-group"><span class="editor-label" data-i18n="search.detail_content">Content</span><span id="d-dirty-badge" class="dirty-badge" hidden data-i18n="search.detail_unsaved">Unsaved</span></div>
               <div class="editor-section-actions">
                 <button id="d-copy-btn" class="btn-ghost btn-xs" title="Copy content" data-i18n="search.detail_copy">Copy</button>
                 <button id="d-expand-btn" class="btn-ghost btn-xs" title="Expand to full screen" data-i18n="search.detail_expand">Expand</button>
@@ -487,6 +486,7 @@
           </div>
           <div id="memory-add-row" class="memory-dirs-add" hidden>
             <input id="memory-add-input" type="text" class="memory-dirs-add-input" data-i18n-placeholder="sources.memory_dirs.add_placeholder" placeholder="/absolute/path/to/directory" data-i18n-aria-label="sources.memory_dirs.add_placeholder" aria-label="/absolute/path/to/directory" />
+            <button type="button" id="memory-add-browse-btn" class="btn-ghost btn-sm" data-i18n="index.browse_btn" data-i18n-aria-label="index.browse_aria">Browse</button>
             <button id="memory-add-submit" class="btn-primary btn-sm" data-i18n="sources.memory_dirs.add_submit">Add</button>
             <button id="memory-add-cancel" class="btn-ghost btn-sm" data-i18n="sources.memory_dirs.add_cancel">Cancel</button>
             <label class="checkbox-warn memory-dirs-add-unsafe" data-i18n-title="index.force_unsafe_title" title="Index files even if they contain secrets (API keys, tokens). Audit-logged. Git-tracked project_shared files are still blocked."><input type="checkbox" id="memory-add-force-unsafe" /> <span data-i18n="sources.memory_dirs.add_force_unsafe">Index without privacy gate</span></label>
@@ -526,7 +526,7 @@
         <div id="sources-divider" class="sources-divider"></div>
         <div class="chunks-browser" id="chunks-browser">
           <div class="empty-state">
-            <span class="empty-state-icon">📄</span>
+            <span class="empty-state-icon" aria-hidden="true"><svg class="ui-icon ui-icon-lg" viewBox="0 0 24 24"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9Z"/><path d="M14 3v6h6"/><path d="M8 13h8"/><path d="M8 17h6"/></svg></span>
             <span data-i18n="sources.empty_text">Select a source to browse its chunks</span>
           </div>
           <div id="chunks-browser-content" hidden>
@@ -556,14 +556,14 @@
           <span data-i18n="settings.nav.integrations">Context Gateway</span>
         </button>
         <button class="settings-nav-btn settings-nav-btn--landing" data-ui-tier="prod" data-section="ctx-overview" data-group="integrations">
-          <span class="nav-icon" aria-hidden="true">🔄</span>
+          <span class="nav-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0 2 5.3"/><path d="M20 4v7h-7"/></svg></span>
           <span class="nav-labels">
             <span class="nav-label" data-i18n="settings.nav.ctx_overview">Overview</span>
             <span class="nav-sub" data-i18n="settings.nav.ctx_overview_sub">Push overview</span>
           </span>
         </button>
         <button class="settings-nav-btn" data-ui-tier="prod" data-section="ctx-global" data-group="integrations">
-          <span class="nav-icon" aria-hidden="true">🌐</span>
+          <span class="nav-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3a13 13 0 0 1 0 18"/><path d="M12 3a13 13 0 0 0 0 18"/></svg></span>
           <span class="nav-labels">
             <span class="nav-label" data-i18n="settings.nav.ctx_global">Global library</span>
             <span class="nav-sub" data-i18n="settings.nav.ctx_global_sub">Your user-tier Store</span>
@@ -580,42 +580,42 @@
                 aria-label="A tool's copy differs from your Store — Preview and Pull to reconcile."></span>
         </button>
         <button class="settings-nav-btn" data-ui-tier="prod" data-section="ctx-projects" data-group="integrations">
-          <span class="nav-icon" aria-hidden="true">📁</span>
+          <span class="nav-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><path d="M3 6.5A1.5 1.5 0 0 1 4.5 5h4.2l2 2h8.8A1.5 1.5 0 0 1 21 8.5v9A1.5 1.5 0 0 1 19.5 19h-15A1.5 1.5 0 0 1 3 17.5Z"/></svg></span>
           <span class="nav-labels">
             <span class="nav-label" data-i18n="settings.nav.ctx_projects">Projects</span>
             <span class="nav-sub" data-i18n="settings.nav.ctx_projects_sub">Multi-project portal</span>
           </span>
         </button>
         <button class="settings-nav-btn" data-ui-tier="prod" data-section="ctx-skills" data-group="integrations">
-          <span class="nav-icon" aria-hidden="true">🧩</span>
+          <span class="nav-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><path d="M14 4a2 2 0 1 1 4 0v2h2a1 1 0 0 1 1 1v4h-2a2 2 0 1 0 0 4h2v4a1 1 0 0 1-1 1h-4v-2a2 2 0 1 0-4 0v2H8a1 1 0 0 1-1-1v-4H5a2 2 0 1 1 0-4h2V7a1 1 0 0 1 1-1h6Z"/></svg></span>
           <span class="nav-labels">
             <span class="nav-label" data-i18n="settings.nav.ctx_skills">Skills</span>
             <span class="nav-sub" data-i18n="settings.nav.ctx_skills_sub">Reusable workflows</span>
           </span>
         </button>
         <button class="settings-nav-btn" data-ui-tier="prod" data-section="ctx-commands" data-group="integrations">
-          <span class="nav-icon" aria-hidden="true">⌘</span>
+          <span class="nav-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><path d="M7 9a2 2 0 1 1 2-2v10a2 2 0 1 1-2-2h10a2 2 0 1 1-2 2V7a2 2 0 1 1 2 2Z"/></svg></span>
           <span class="nav-labels">
             <span class="nav-label" data-i18n="settings.nav.ctx_commands">Commands</span>
             <span class="nav-sub" data-i18n="settings.nav.ctx_commands_sub">Slash commands</span>
           </span>
         </button>
         <button class="settings-nav-btn" data-ui-tier="prod" data-section="ctx-agents" data-group="integrations">
-          <span class="nav-icon" aria-hidden="true">🤖</span>
+          <span class="nav-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><rect x="4" y="8" width="16" height="11" rx="2"/><path d="M12 4v4"/><circle cx="9.5" cy="13.5" r="1"/><circle cx="14.5" cy="13.5" r="1"/><path d="M9 16.5h6"/></svg></span>
           <span class="nav-labels">
             <span class="nav-label" data-i18n="settings.nav.ctx_agents">Subagents</span>
             <span class="nav-sub" data-i18n="settings.nav.ctx_agents_sub">Specialized subagents</span>
           </span>
         </button>
         <button class="settings-nav-btn" data-ui-tier="prod" data-section="ctx-mcp-servers" data-group="integrations">
-          <span class="nav-icon" aria-hidden="true">🔌</span>
+          <span class="nav-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><path d="M9 3v5"/><path d="M15 3v5"/><path d="M7 8h10v3a5 5 0 0 1-10 0Z"/><path d="M12 16v5"/></svg></span>
           <span class="nav-labels">
             <span class="nav-label" data-i18n="settings.nav.ctx_mcp_servers">MCP Servers</span>
             <span class="nav-sub" data-i18n="settings.nav.ctx_mcp_servers_sub">Project tool servers</span>
           </span>
         </button>
         <button class="settings-nav-btn" data-ui-tier="prod" data-section="hooks-sync" data-group="integrations">
-          <span class="nav-icon" aria-hidden="true">📎</span>
+          <span class="nav-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.1 0l2.8-2.8a5 5 0 0 0-7.1-7.1L11 4.9"/><path d="M14 11a5 5 0 0 0-7.1 0l-2.8 2.8a5 5 0 0 0 7.1 7.1L13 19.1"/></svg></span>
           <span class="nav-labels">
             <span class="nav-label" data-i18n="settings.nav.hooks_sync">Hooks</span>
             <span class="nav-sub" data-i18n="settings.nav.hooks_sync_sub">Lifecycle hooks</span>
@@ -623,7 +623,7 @@
         </button>
         <div class="settings-nav-divider" data-group="integrations" aria-hidden="true"></div>
         <button class="settings-nav-btn" data-ui-tier="prod" data-section="ctx-wiki" data-group="integrations" data-i18n-title="settings.nav.ctx_wiki_tip" title="Your personal git library of canonical skills, subagents, and commands — canonical = the one authoritative copy each project pulls a pinned snapshot from via `mm context install` (it never renders into a project on its own). It lives at ~/.memtomem-wiki; to move it to another machine, push and pull it yourself with ordinary git. The wiki is optional — your projects keep working without it.">
-          <span class="nav-icon" aria-hidden="true">📚</span>
+          <span class="nav-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v16H6.5A2.5 2.5 0 0 0 4 21.5Z"/><path d="M4 5.5v16"/></svg></span>
           <span class="nav-labels">
             <span class="nav-label" data-i18n="settings.nav.ctx_wiki">Wiki</span>
             <span class="nav-sub" data-i18n="settings.nav.ctx_wiki_sub">Reuse across your own projects</span>
@@ -670,7 +670,7 @@
           <div class="ctx-header">
             <div class="ctx-header-title">
               <h2 data-i18n="settings.ctx.overview_title">Context Gateway</h2>
-              <span id="ctx-simple-active-chip" class="ctx-simple-active-chip"></span>
+              <button id="ctx-simple-active-chip" class="ctx-simple-active-chip" type="button" data-i18n-title="settings.ctx.simple_toggle_tooltip" title="Switch project or tier in full workspace"></button>
               <span class="help-tip" data-help-i18n="settings.ctx.status_legend" tabindex="0" role="img" aria-label="In sync — nothing to do. Out of sync — Push to update the runtime. Not in runtime — Push to add it. Not yet pulled — Pull to bring it into the Store.">i</span>
             </div>
             <div>
@@ -802,7 +802,11 @@
               <span class="help-tip" data-help-i18n="settings.ctx.wiki_dev_tip" tabindex="0" role="img" aria-label="Read-only in production. In dev mode you can seed vendor overrides, edit canonical and override files, and commit — all in the browser.">i</span>
               <span class="badge wiki-scope-chip" data-i18n="settings.ctx.wiki_scope_chip">Global wiki</span>
             </div>
-            <div id="wiki-head" class="wiki-head"></div>
+            <div class="wiki-header-actions">
+              <div id="wiki-head" class="wiki-head"></div>
+              <input type="search" id="wiki-filter-input" class="wiki-filter-input" data-i18n-placeholder="settings.ctx.wiki_filter_placeholder" placeholder="Filter wiki…" autocomplete="off" />
+              <button type="button" id="wiki-refresh-btn" class="btn-ghost btn-sm" data-i18n="common.refresh">Refresh</button>
+            </div>
           </div>
           <div id="wiki-status"></div>
           <div id="wiki-list"></div>
@@ -894,6 +898,7 @@
           </details>
           <div class="mobile-sticky-actions index-primary-actions">
             <button id="index-btn" class="btn-primary" data-i18n="index.index_btn">Index</button>
+            <button type="button" id="index-cancel-btn" class="btn-ghost" data-i18n="modal.cancel_btn" hidden>Cancel</button>
           </div>
           <div id="index-msg" class="status-msg" hidden></div>
           <div id="index-progress" class="index-progress" hidden>
@@ -931,12 +936,14 @@
 
         <div id="index-panel-upload" class="index-panel" role="tabpanel" aria-labelledby="index-mode-upload" hidden>
           <div id="upload-drop" class="upload-drop">
-            <div class="upload-drop-icon">📂</div>
+            <div class="upload-drop-icon" aria-hidden="true"><svg class="ui-icon ui-icon-lg" viewBox="0 0 24 24"><path d="M12 15V4"/><path d="m7 9 5-5 5 5"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg></div>
             <p class="upload-drop-hint"><span data-i18n="index.upload_hint">Drop files here or</span> <label for="upload-input" class="upload-browse-link" data-i18n="index.upload_browse">browse</label></p>
             <p class="upload-drop-ext" data-i18n="index.upload_ext">.md .txt .json .yaml .yml .toml</p>
             <input id="upload-input" type="file" multiple accept=".md,.txt,.json,.yaml,.yml,.toml" hidden />
           </div>
           <div id="upload-file-list" class="upload-file-list" hidden></div>
+          <label class="field-label" for="upload-namespace" data-i18n="index.ns_label">Namespace</label>
+          <input id="upload-namespace" type="text" data-i18n-placeholder="index.ns_placeholder" placeholder="default (from config)" />
           <div class="mobile-sticky-actions index-primary-actions">
             <button id="upload-btn" class="btn-primary" disabled data-i18n="index.upload_btn">Upload &amp; Index</button>
           </div>
@@ -960,8 +967,19 @@
           <label class="field-label" for="add-namespace" data-i18n="index.add_ns_label">Namespace</label>
           <!-- JS-owned placeholder; see #index-namespace above. -->
           <input id="add-namespace" type="text" placeholder="default (from config)" />
-          <label class="field-label" for="add-content" data-i18n="index.add_content_label">Content</label>
+          <div class="compose-content-header">
+            <label class="field-label" for="add-content" data-i18n="index.add_content_label">Content</label>
+            <div class="compose-mode-toggle" role="tablist" data-i18n-aria-label="index.compose_view_aria" aria-label="Content view">
+              <button type="button" id="add-mode-write" class="btn-ghost btn-xs btn-active" role="tab" aria-selected="true" data-i18n="index.compose_write">Write</button>
+              <button type="button" id="add-mode-preview" class="btn-ghost btn-xs" role="tab" aria-selected="false" data-i18n="index.compose_preview">Preview</button>
+            </div>
+          </div>
           <textarea id="add-content" spellcheck="false" data-i18n-placeholder="index.add_content_placeholder" placeholder="Write your memory here…"></textarea>
+          <div id="add-preview" class="compose-preview note-markdown" hidden></div>
+          <div class="compose-meta-row">
+            <span id="add-metrics" class="compose-metrics" aria-live="polite"></span>
+            <span class="compose-shortcut-hint" data-i18n="index.compose_shortcut_hint">⌘/Ctrl+Enter to add</span>
+          </div>
           <p class="panel-help-text" data-i18n="index.add_privacy_hint">Privacy guard scans for tokens, API keys, and private keys — not email or phone numbers.</p>
           <div class="mobile-sticky-actions index-primary-actions">
             <button id="add-btn" class="btn-primary" data-i18n="index.add_btn">Add</button>
@@ -981,14 +999,14 @@
           <span data-i18n="settings.nav.general">General</span>
         </button>
         <button class="settings-nav-btn active" data-ui-tier="prod" data-section="config" data-group="general" aria-current="page">
-          <span class="nav-icon" aria-hidden="true">⚙</span>
+          <span class="nav-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><path d="M4 6h16"/><path d="M4 12h16"/><path d="M4 18h16"/><circle cx="9" cy="6" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="10" cy="18" r="2"/></svg></span>
           <span class="nav-labels">
             <span class="nav-label" data-i18n="settings.nav.config">Config</span>
             <span class="nav-sub" data-i18n="settings.nav.config_sub">Embedding &amp; DB</span>
           </span>
         </button>
         <button class="settings-nav-btn" data-ui-tier="prod" data-section="namespaces" data-group="general">
-          <span class="nav-icon" aria-hidden="true">🗂</span>
+          <span class="nav-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><path d="m12 3 9 4.5-9 4.5-9-4.5Z"/><path d="m3 12 9 4.5 9-4.5"/><path d="m3 16.5 9 4.5 9-4.5"/></svg></span>
           <span class="nav-labels">
             <span class="nav-label" data-i18n="settings.nav.namespaces">Namespaces</span>
             <span class="nav-sub" data-i18n="settings.nav.namespaces_sub">Organize memory</span>
@@ -1000,49 +1018,49 @@
           <span data-i18n="settings.nav.runtime">Runtime</span>
         </button>
         <button class="settings-nav-btn" data-ui-tier="dev" data-section="harness-sessions" data-group="runtime">
-          <span class="nav-icon" aria-hidden="true">▷</span>
+          <span class="nav-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><polygon points="7 5 19 12 7 19 7 5"/></svg></span>
           <span class="nav-labels">
             <span class="nav-label" data-i18n="settings.nav.sessions">Sessions</span>
             <span class="nav-sub" data-i18n="settings.nav.sessions_sub">Episodic history</span>
           </span>
         </button>
         <button class="settings-nav-btn" data-ui-tier="dev" data-section="harness-search-runs" data-group="runtime">
-          <span class="nav-icon" aria-hidden="true">◎</span>
+          <span class="nav-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="4"/><circle cx="12" cy="12" r="1"/></svg></span>
           <span class="nav-labels">
             <span class="nav-label" data-i18n="settings.nav.search_runs">Search Runs</span>
             <span class="nav-sub" data-i18n="settings.nav.search_runs_sub">Quality Lab feedback</span>
           </span>
         </button>
         <button class="settings-nav-btn" data-ui-tier="dev" data-section="harness-quality" data-group="runtime">
-          <span class="nav-icon" aria-hidden="true">◈</span>
+          <span class="nav-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><path d="m12 3 1.8 4.8L18.5 9.5l-4.7 1.7L12 16l-1.8-4.8-4.7-1.7 4.7-1.7Z"/></svg></span>
           <span class="nav-labels">
             <span class="nav-label" data-i18n="settings.nav.quality">Quality Lab</span>
             <span class="nav-sub" data-i18n="settings.nav.quality_sub">Eval cases &amp; replay</span>
           </span>
         </button>
         <button class="settings-nav-btn" data-ui-tier="dev" data-section="harness-scratch" data-group="runtime">
-          <span class="nav-icon" aria-hidden="true">✎</span>
+          <span class="nav-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><path d="M4 20h4l10.5-10.5a2.1 2.1 0 0 0-3-3L5 17v3Z"/></svg></span>
           <span class="nav-labels">
             <span class="nav-label" data-i18n="settings.nav.working_memory">Working Memory</span>
             <span class="nav-sub" data-i18n="settings.nav.working_memory_sub">Scratch KV</span>
           </span>
         </button>
         <button class="settings-nav-btn" data-ui-tier="dev" data-section="harness-procedures" data-group="runtime">
-          <span class="nav-icon" aria-hidden="true">📜</span>
+          <span class="nav-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><path d="M8 4h10a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-2h10"/><path d="M8 4a2 2 0 0 0-2 2v10"/></svg></span>
           <span class="nav-labels">
             <span class="nav-label" data-i18n="settings.nav.procedures">Procedures</span>
             <span class="nav-sub" data-i18n="settings.nav.procedures_sub">Saved recipes</span>
           </span>
         </button>
         <button class="settings-nav-btn" data-ui-tier="dev" data-section="harness-health" data-group="runtime">
-          <span class="nav-icon" aria-hidden="true">💓</span>
+          <span class="nav-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><path d="M3 12h4l2.5-6 4 12 2.5-6H21"/></svg></span>
           <span class="nav-labels">
             <span class="nav-label" data-i18n="settings.nav.health">Health Report</span>
             <span class="nav-sub" data-i18n="settings.nav.health_sub">Status + watchdog</span>
           </span>
         </button>
         <button class="settings-nav-btn" data-ui-tier="dev" data-section="redaction" data-group="runtime">
-          <span class="nav-icon" aria-hidden="true">🛡</span>
+          <span class="nav-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><path d="M12 3 4 6.5v5.5c0 5 3.4 8.7 8 10 4.6-1.3 8-5 8-10V6.5Z"/></svg></span>
           <span class="nav-labels">
             <span class="nav-label" data-i18n="settings.nav.redaction">Redaction</span>
             <span class="nav-sub" data-i18n="settings.nav.redaction_sub">Secret-gate stats</span>
@@ -1054,21 +1072,21 @@
           <span data-i18n="settings.nav.data">Data</span>
         </button>
         <button class="settings-nav-btn" data-ui-tier="prod" data-ui-adv="advanced" data-section="dedup" data-group="data">
-          <span class="nav-icon" aria-hidden="true">🧹</span>
+          <span class="nav-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><path d="m14 4 6 6"/><path d="M11 7 4 14l6 6 7-7Z"/><path d="M8 18 5 21"/></svg></span>
           <span class="nav-labels">
             <span class="nav-label" data-i18n="settings.nav.dedup">Deduplicate</span>
             <span class="nav-sub" data-i18n="settings.nav.dedup_sub">Remove near-duplicates</span>
           </span>
         </button>
         <button class="settings-nav-btn" data-ui-tier="prod" data-ui-adv="advanced" data-section="decay" data-group="data">
-          <span class="nav-icon" aria-hidden="true">⏲</span>
+          <span class="nav-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><path d="M6 3h12"/><path d="M6 21h12"/><path d="M7 3v4l5 5 5-5V3"/><path d="M7 21v-4l5-5 5 5v4"/></svg></span>
           <span class="nav-labels">
             <span class="nav-label" data-i18n="settings.nav.decay">Age-out</span>
             <span class="nav-sub" data-i18n="settings.nav.decay_sub">Expire old memories</span>
           </span>
         </button>
         <button class="settings-nav-btn" data-ui-tier="prod" data-ui-adv="advanced" data-section="export" data-group="data">
-          <span class="nav-icon" aria-hidden="true">⇅</span>
+          <span class="nav-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><path d="M8 5v14"/><path d="m4 9 4-4 4 4"/><path d="M16 19V5"/><path d="m12 15 4 4 4-4"/></svg></span>
           <span class="nav-labels">
             <span class="nav-label" data-i18n="settings.nav.export_import">Export / Import</span>
             <span class="nav-sub" data-i18n="settings.nav.export_import_sub">JSON bundle I/O</span>
@@ -1076,11 +1094,11 @@
         </button>
 
         <div class="settings-nav-group settings-nav-group--danger" data-group="danger">
-          <span class="nav-group-caret" aria-hidden="true">⚠</span>
+          <span class="nav-group-caret" aria-hidden="true"><svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24"><path d="M10.3 3.9 1.8 18.5a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4.5"/><path d="M12 17h.01"/></svg></span>
           <span data-i18n="settings.nav.danger_zone">Danger Zone</span>
         </div>
         <button class="settings-nav-btn settings-nav-btn--danger" data-ui-tier="prod" data-section="reset" data-group="danger">
-          <span class="nav-icon" aria-hidden="true">⚠</span>
+          <span class="nav-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><path d="M10.3 3.9 1.8 18.5a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4.5"/><path d="M12 17h.01"/></svg></span>
           <span class="nav-labels">
             <span class="nav-label" data-i18n="settings.nav.reset">Reset Database</span>
             <span class="nav-sub" data-i18n="settings.nav.reset_sub">Delete all data</span>
@@ -1168,15 +1186,15 @@
           <div class="dedup-controls">
             <div class="dedup-params">
               <label>
-                Threshold <span class="help-tip" data-help="Similarity above which chunks are considered duplicates. Default 0.92 catches near-identical content." tabindex="0" role="img" aria-label="Similarity above which chunks are considered duplicates. Default 0.92 catches near-identical content.">i</span>
+                <span data-i18n="settings.dedup.threshold_label">Threshold</span> <span class="help-tip" data-help-i18n="settings.dedup.threshold_help" data-help="Similarity above which chunks are considered duplicates. Default 0.92 catches near-identical content." tabindex="0" role="img" aria-label="Similarity above which chunks are considered duplicates. Default 0.92 catches near-identical content.">i</span>
                 <input id="dedup-threshold" type="number" value="0.92" min="0.5" max="1" step="0.01" />
               </label>
               <label>
-                Limit
+                <span data-i18n="settings.dedup.limit_label">Limit</span>
                 <input id="dedup-limit" type="number" value="100" min="1" max="1000" class="w-60" />
               </label>
               <label>
-                Max Scan
+                <span data-i18n="settings.dedup.max_scan_label">Max Scan</span>
                 <input id="dedup-max-scan" type="number" value="500" min="10" max="5000" class="w-70" />
               </label>
             </div>
@@ -1184,7 +1202,7 @@
           </div>
           <div id="dedup-panel" class="dedup-panel">
             <div id="dedup-empty" class="empty-state">
-              <span class="empty-state-icon">📋</span>
+              <span class="empty-state-icon" aria-hidden="true"><svg class="ui-icon ui-icon-lg" viewBox="0 0 24 24"><rect x="5" y="4" width="14" height="17" rx="2"/><path d="M9 4V2.5h6V4"/><path d="M9 10h6"/><path d="M9 14h6"/></svg></span>
               <span data-i18n="settings.dedup.empty_text">Run Scan to see duplicate candidates</span>
             </div>
             <div id="dedup-list" hidden></div>
@@ -1201,17 +1219,17 @@
           <div class="decay-controls">
             <div class="decay-params">
               <label>
-                Max Age (days)
+                <span data-i18n="settings.decay.max_age_label">Max Age (days)</span>
                 <input id="decay-max-age" type="number" value="90" min="1" step="1" class="w-70" />
               </label>
               <label>
-                Source Filter
-                <input id="decay-source-filter" type="text" placeholder="optional substring…" />
+                <span data-i18n="settings.decay.source_filter_label">Source Filter</span>
+                <input id="decay-source-filter" type="text" data-i18n-placeholder="settings.decay.source_filter_placeholder" placeholder="optional substring…" />
               </label>
             </div>
             <div class="decay-actions">
-              <button id="decay-scan-btn" class="btn-primary">Scan</button>
-              <button id="decay-expire-btn" class="btn-danger" disabled>Expire</button>
+              <button id="decay-scan-btn" class="btn-primary" data-i18n="settings.decay.scan_btn">Scan</button>
+              <button id="decay-expire-btn" class="btn-danger" disabled data-i18n="settings.decay.expire_btn">Expire</button>
             </div>
           </div>
           <div id="decay-result" class="decay-result" hidden>
@@ -1253,7 +1271,7 @@
             <button id="sessions-refresh-btn" class="btn-ghost" data-i18n="settings.sessions.refresh">Refresh</button>
           </div>
           <div id="sessions-list" class="harness-list">
-            <div class="empty-state">Loading...</div>
+            <div class="loading-panel"><div class="spinner-panel"></div></div>
           </div>
           <div id="session-events-panel" class="harness-detail" hidden>
             <div class="harness-detail-header">
@@ -1272,7 +1290,7 @@
             <button id="search-runs-refresh-btn" class="btn-ghost" data-i18n="settings.search_runs.refresh">Refresh</button>
           </div>
           <div id="search-runs-list" class="harness-list">
-            <div class="empty-state">Loading...</div>
+            <div class="loading-panel"><div class="spinner-panel"></div></div>
           </div>
           <div id="search-run-detail-panel" class="harness-detail" hidden>
             <div class="harness-detail-header">
@@ -1292,7 +1310,7 @@
             <button id="quality-replay-btn" class="btn-ghost" data-i18n="settings.quality.replay">Run replay</button>
           </div>
           <div id="quality-cases-list" class="harness-list">
-            <div class="empty-state">Loading...</div>
+            <div class="loading-panel"><div class="spinner-panel"></div></div>
           </div>
           <div id="quality-report-panel" class="harness-detail" hidden>
             <div class="harness-detail-header">
@@ -1318,7 +1336,7 @@
             <button id="scratch-add-btn" class="btn-primary btn-xs" data-i18n="settings.scratch.add_btn">Add</button>
           </div>
           <div id="scratch-list" class="harness-list">
-            <div class="empty-state">Loading...</div>
+            <div class="loading-panel"><div class="spinner-panel"></div></div>
           </div>
         </div>
 
@@ -1330,7 +1348,7 @@
             <button id="procedures-refresh-btn" class="btn-ghost" data-i18n="settings.procedures.refresh">Refresh</button>
           </div>
           <div id="procedures-list" class="harness-list">
-            <div class="empty-state">Loading...</div>
+            <div class="loading-panel"><div class="spinner-panel"></div></div>
           </div>
         </div>
 
@@ -1342,7 +1360,7 @@
             <button id="health-refresh-btn" class="btn-ghost" data-i18n="settings.health.refresh">Refresh</button>
           </div>
           <div id="health-report" class="harness-health">
-            <div class="empty-state">Loading...</div>
+            <div class="loading-panel"><div class="spinner-panel"></div></div>
           </div>
           <div class="health-watchdog-block">
             <div class="harness-header">
@@ -1355,7 +1373,7 @@
             <p class="settings-section-desc" data-i18n="settings.health.watchdog_desc">Periodic background checks. Run manually to force an update.</p>
             <div id="health-watchdog-status-bar" class="status-msg" style="display:none"></div>
             <div id="health-watchdog-report">
-              <div class="empty-state">Click Run Now to see watchdog status</div>
+              <div class="empty-state" data-i18n="settings.watchdog.empty_hint">Click Run Now to see watchdog status</div>
             </div>
           </div>
         </div>
@@ -1368,7 +1386,7 @@
             <button id="redaction-stats-refresh-btn" class="btn-ghost" data-i18n="settings.redaction.refresh">Refresh</button>
           </div>
           <div id="redaction-stats-report" class="harness-health">
-            <div class="empty-state">Loading...</div>
+            <div class="loading-panel"><div class="spinner-panel"></div></div>
           </div>
         </div>
 
@@ -1448,7 +1466,6 @@
     <div class="tags-layout">
       <div class="tags-left card">
         <div class="tags-header-row">
-          <h2 data-i18n="tags.title">Tags</h2>
           <div class="tags-view-toggle">
             <button id="tags-cloud-btn" class="btn-ghost btn-xs btn-active" data-i18n-title="tags.cloud_title" data-i18n-aria-label="tags.cloud_title" title="Cloud view" aria-label="Cloud view" data-i18n="tags.cloud_btn">Cloud</button>
             <button id="tags-list-btn" class="btn-ghost btn-xs" data-i18n-title="tags.list_title" data-i18n-aria-label="tags.list_title" title="List view" aria-label="List view" data-i18n="tags.list_btn">List</button>
@@ -1461,6 +1478,7 @@
           <button class="tags-sort-btn btn-ghost btn-xs" data-sort="count-asc" data-i18n-title="tags.sort_count_asc_title" data-i18n-aria-label="tags.sort_count_asc_title" title="Sort by count ascending" aria-label="Sort by count ascending" data-i18n="tags.sort_count_asc">Count&#8593;</button>
           <button class="tags-sort-btn btn-ghost btn-xs" data-sort="az" data-i18n-title="tags.sort_az_title" data-i18n-aria-label="tags.sort_az_title" title="Sort alphabetically A-Z" aria-label="Sort alphabetically A-Z" data-i18n="tags.sort_az">A-Z</button>
           <button class="tags-sort-btn btn-ghost btn-xs" data-sort="za" data-i18n-title="tags.sort_za_title" data-i18n-aria-label="tags.sort_za_title" title="Sort alphabetically Z-A" aria-label="Sort alphabetically Z-A" data-i18n="tags.sort_za">Z-A</button>
+          <button type="button" id="tags-hide-system-btn" class="btn-ghost btn-xs tags-system-toggle btn-active" aria-pressed="true" hidden></button>
         </div>
         <div id="tags-stats" class="tags-stats" hidden></div>
         <div id="tags-empty" class="empty-state"><div class="spinner-panel"></div></div>
@@ -1502,6 +1520,7 @@
               <div class="autotag-samples-title">
                 <span data-i18n="tags.autotag_samples_title">Preview</span>
                 <span id="autotag-samples-count" class="autotag-samples-count"></span>
+                <button type="button" id="autotag-apply-btn" class="btn-primary btn-xs" data-i18n="tags.autotag_apply_btn" hidden>Apply these tags</button>
               </div>
               <div id="autotag-samples-list" class="autotag-samples-list"></div>
             </div>
@@ -1531,9 +1550,9 @@
           <option value="custom" data-i18n="timeline.custom">Custom…</option>
         </select>
         <div id="tl-date-custom" class="date-range-custom" hidden>
-          <input id="tl-date-from" type="date" title="From date" />
+          <input id="tl-date-from" type="date" data-i18n-title="timeline.from_date" data-i18n-aria-label="timeline.from_date" title="From date" aria-label="From date" />
           <span class="date-range-sep">→</span>
-          <input id="tl-date-to" type="date" title="To date" />
+          <input id="tl-date-to" type="date" data-i18n-title="timeline.to_date" data-i18n-aria-label="timeline.to_date" title="To date" aria-label="To date" />
         </div>
       </div>
       <label>
@@ -1552,14 +1571,14 @@
       </label>
       <button id="tl-load-btn" class="btn-primary" data-i18n="timeline.load_btn">Load</button>
       <div class="tl-view-toggle">
-        <button id="tl-view-chunks" class="tl-view-btn tl-view-active" data-i18n="timeline.view_chunks">Chunks</button>
-        <button id="tl-view-files" class="tl-view-btn" data-i18n="timeline.view_files">Files</button>
+        <button id="tl-view-chunks" class="tl-view-btn tl-view-active" aria-pressed="true" data-i18n="timeline.view_chunks">Chunks</button>
+        <button id="tl-view-files" class="tl-view-btn" aria-pressed="false" data-i18n="timeline.view_files">Files</button>
       </div>
     </div>
     <div id="tl-heatmap" class="tl-heatmap" hidden></div>
     <div id="tl-stats" class="tl-stats" hidden></div>
     <div id="tl-empty" class="empty-state">
-      <span class="empty-state-icon">🕐</span>
+      <span class="empty-state-icon" aria-hidden="true"><svg class="ui-icon ui-icon-lg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/></svg></span>
       <span data-i18n="timeline.empty_text">Click Load to view the timeline</span>
       <button type="button" class="btn-primary" id="tl-empty-load-btn" data-i18n="timeline.empty_cta">Load timeline</button>
     </div>
@@ -1598,7 +1617,7 @@
   <div id="settings-modal" class="modal-overlay" hidden role="dialog" aria-modal="true" aria-labelledby="settings-title">
     <div class="modal-inner">
       <div class="modal-header">
-        <span id="settings-title" class="modal-title" data-i18n="modal.settings_title">Settings</span>
+        <span id="settings-title" class="modal-title" data-i18n="modal.settings_title">Quick Preferences</span>
         <button id="settings-close-btn" class="btn-ghost" data-i18n-title="modal.close_settings_aria" data-i18n-aria-label="modal.close_settings_aria" title="Close settings" aria-label="Close settings">✕</button>
       </div>
       <div class="settings-form">
@@ -1608,7 +1627,7 @@
             <option value="home" data-i18n="nav.home">Home</option>
             <option value="search" data-i18n="nav.search">Search</option>
             <option value="sources" data-i18n="nav.sources">Sources</option>
-            <option value="context-gateway" data-i18n="nav.context_gateway">Gateway</option>
+            <option value="context-gateway" data-i18n="nav.context_gateway">Connections</option>
             <option value="index" data-i18n="nav.index">Index</option>
             <option value="tags" data-i18n="nav.tags">Tags</option>
             <option value="timeline" data-i18n="nav.timeline">Timeline</option>
@@ -1625,6 +1644,8 @@
           <option value="50">Top 50</option>
         </select>
         <div class="settings-actions">
+          <button id="settings-open-hub-btn" class="btn-ghost" type="button" data-i18n="modal.open_full_settings">Open full Settings →</button>
+          <span class="flex-1"></span>
           <button id="settings-reset-btn" class="btn-ghost" data-i18n="modal.reset_btn">Reset Defaults</button>
           <button id="settings-save-btn" class="btn-primary" data-i18n="modal.save_btn">Save</button>
         </div>
@@ -1661,8 +1682,9 @@
   <!-- Command Palette (Cmd+K) -->
   <div id="cmd-palette" class="modal-overlay" hidden role="dialog" aria-modal="true" data-i18n-aria-label="modal.cmd_palette_aria_label">
     <div class="cmd-palette-inner">
-      <input id="cmd-input" type="text" class="cmd-input" data-i18n-placeholder="modal.cmd_placeholder" placeholder="Type a command…" autocomplete="off" spellcheck="false" />
-      <div id="cmd-list" class="cmd-list"></div>
+      <input id="cmd-input" type="text" class="cmd-input" role="combobox" aria-expanded="true" aria-controls="cmd-list" aria-autocomplete="list" data-i18n-placeholder="modal.cmd_placeholder" placeholder="Type a command, tab, or search…" autocomplete="off" spellcheck="false" />
+      <div id="cmd-list" class="cmd-list" role="listbox"></div>
+      <div class="cmd-palette-footer" data-i18n="modal.cmd_footer_hint">↑↓ Navigate · ↵ Select · Esc Close</div>
     </div>
   </div>
 
@@ -1723,6 +1745,7 @@
         <span id="ctx-conflict-title" class="modal-title" data-i18n="settings.ctx.conflict_title">File changed on disk</span>
       </div>
       <p id="ctx-conflict-message" class="confirm-message" data-i18n="settings.ctx.conflict_msg">Someone else modified this file while you were editing. Choose how to resolve.</p>
+      <div id="ctx-conflict-diff" class="diff-view ctx-conflict-diff" hidden></div>
       <div id="ctx-conflict-preview-row">
         <div class="ctx-conflict-col">
           <div class="ctx-conflict-col-label" data-i18n="settings.ctx.conflict_your_edits">Your edits</div>
@@ -1951,26 +1974,27 @@
   <script src="/vendor/prism-bash.min.js?v=1"></script>
   <script src="/vendor/prism-yaml.min.js?v=1"></script>
   <script src="/i18n.js?v=7"></script>
-  <script src="/app.js?v=235"></script>
+  <script src="/icons.js?v=1"></script>
+  <script src="/app.js?v=239"></script>
   <script src="/chunk-progress.js?v=1"></script>
-  <script src="/settings-config.js?v=34"></script>
+  <script src="/settings-config.js?v=35"></script>
   <script src="/sources-memory-dirs.js?v=25"></script>
-  <script src="/settings-maintenance.js?v=12"></script>
-  <script src="/settings-namespaces.js?v=27"></script>
-  <script src="/settings-harness.js?v=16"></script>
-  <script src="/settings-hooks-watchdog.js?v=31"></script>
-  <script src="/timeline.js?v=5"></script>
-  <script src="/context-gateway-core.js?v=6"></script>
-  <script src="/context-gateway-controls.js?v=3"></script>
-  <script src="/context-gateway-overview.js?v=11"></script>
+  <script src="/settings-maintenance.js?v=13"></script>
+  <script src="/settings-namespaces.js?v=30"></script>
+  <script src="/settings-harness.js?v=17"></script>
+  <script src="/settings-hooks-watchdog.js?v=32"></script>
+  <script src="/timeline.js?v=6"></script>
+  <script src="/context-gateway-core.js?v=7"></script>
+  <script src="/context-gateway-controls.js?v=4"></script>
+  <script src="/context-gateway-overview.js?v=12"></script>
   <script src="/context-gateway-list.js?v=5"></script>
-  <script src="/context-gateway-conflict.js?v=4"></script>
-  <script src="/context-gateway-detail.js?v=9"></script>
+  <script src="/context-gateway-conflict.js?v=5"></script>
+  <script src="/context-gateway-detail.js?v=10"></script>
   <script src="/context-gateway-actions.js?v=8"></script>
   <script src="/context-gateway-pull.js?v=4"></script>
-  <script src="/context-gateway-global.js?v=1"></script>
-  <script src="/context-portal.js?v=51"></script>
-  <script src="/wiki.js?v=13"></script>
+  <script src="/context-gateway-global.js?v=2"></script>
+  <script src="/context-portal.js?v=52"></script>
+  <script src="/wiki.js?v=14"></script>
   <script src="/path-picker.js?v=4"></script>
 </body>
 </html>

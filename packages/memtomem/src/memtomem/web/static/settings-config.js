@@ -124,9 +124,26 @@ function _renderConfigSectionSwitcher(sections) {
   show(browser);
 }
 
+function _syncConfigSectionDirtyChip(section) {
+  const chip = document.querySelector(`.config-section-chip[data-section="${section}"]`);
+  if (!chip) return;
+  const existing = chip.querySelector('.config-section-dirty');
+  const dirty = _dirtyConfigSections.has(section);
+  if (dirty && !existing) {
+    const dot = document.createElement('span');
+    dot.className = 'config-section-dirty';
+    dot.setAttribute('aria-label', t('settings.config.unsaved'));
+    dot.textContent = '•';
+    chip.appendChild(dot);
+  } else if (!dirty && existing) {
+    existing.remove();
+  }
+}
+
 function _applyConfigFilter() {
   const query = (qs('config-search')?.value || '').trim().toLocaleLowerCase();
   const searching = query.length > 0;
+  let visibleCards = 0;
   document.querySelectorAll('.config-card[data-section]').forEach((card) => {
     const selected = _activeConfigSection === _CONFIG_ALL_SECTION || card.dataset.section === _activeConfigSection;
     let rowMatch = false;
@@ -135,8 +152,24 @@ function _applyConfigFilter() {
       row.hidden = !matches;
       if (matches) rowMatch = true;
     });
-    card.hidden = searching ? !rowMatch : !selected;
+    const showCard = searching ? rowMatch : selected;
+    card.hidden = !showCard;
+    if (showCard) visibleCards += 1;
   });
+  let emptyEl = qs('config-search-empty');
+  const contentEl = qs('config-content');
+  if (searching && visibleCards === 0 && contentEl) {
+    if (!emptyEl) {
+      emptyEl = document.createElement('div');
+      emptyEl.id = 'config-search-empty';
+      emptyEl.className = 'empty-state';
+      contentEl.appendChild(emptyEl);
+    }
+    emptyEl.innerHTML = emptyState('🔍', t('settings.config.search_no_match', { query }));
+    show(emptyEl);
+  } else if (emptyEl) {
+    hide(emptyEl);
+  }
   document.querySelectorAll('.config-section-chip').forEach((button) => {
     const active = button.dataset.section === _activeConfigSection;
     button.classList.toggle('active', active);
@@ -598,8 +631,11 @@ async function loadConfig() {
         if (hiddenFields.has(key)) return;
         const fieldReadonly = isReadonly || readonlyFields.has(key);
         const label = labelFields.has(key) ? t(`settings.config.label.${section}.${key}`) : key;
+        const guideKey = `settings.config.guide.${section}.item.${key}`;
+        const guideDesc = t(guideKey);
+        const guidePart = guideDesc && guideDesc !== guideKey ? guideDesc : '';
         const tr = document.createElement('tr');
-        tr.dataset.searchText = `${_configSectionName(section)} ${label}`.toLocaleLowerCase();
+        tr.dataset.searchText = `${_configSectionName(section)} ${section} ${key} ${label} ${guidePart}`.toLocaleLowerCase();
         tr.innerHTML = `<td class="config-key">${escapeHtml(label)}</td>`;
         const td = document.createElement('td');
         td.className = 'config-val';
@@ -655,14 +691,21 @@ async function loadConfig() {
     });
 
     const sections = Array.from(contentEl.querySelectorAll('.config-card[data-section]'), (card) => card.dataset.section);
+    _lastConfigGuideSection = null;
     _renderConfigSectionSwitcher(sections);
     _applyConfigFilter();
 
-    // Show first section guide by default (skip meta fields).
-    const firstSection = Object.keys(STATE.serverConfig).find(
-      (k) => !_CONFIG_META_FIELDS.has(k),
-    );
-    if (firstSection) _showConfigGuide(firstSection);
+    // Only fall back to the first section guide if _applyConfigFilter() did not
+    // select a visible section (e.g., an active search query hid all sections).
+    if (!_lastConfigGuideSection) {
+      const firstSection = Object.keys(STATE.serverConfig).find(
+        (k) => !_CONFIG_META_FIELDS.has(k),
+      );
+      if (firstSection) {
+        _lastConfigGuideSection = firstSection;
+        _showConfigGuide(firstSection);
+      }
+    }
 
     hide(loadingEl);
     show(contentEl);
@@ -1301,8 +1344,13 @@ function _buildSupportedExtensionsWidget(section, key, val) {
   // STATE.serverDefaults flow through here. Confirm before wiping user list
   // since defaults may overwrite a curated set; the value still lands in
   // the hidden input only — user must press Save to persist.
-  hidden._reset = (comparandVal) => {
-    if (!confirm(t('settings.supported_extensions.reset_confirm'))) return;
+  hidden._reset = async (comparandVal) => {
+    const ok = await showConfirm({
+      title: t('settings.config.reset_field_title'),
+      message: t('settings.supported_extensions.reset_confirm'),
+      confirmText: t('common.reset'),
+    });
+    if (!ok) return;
     const next = (Array.isArray(comparandVal) ? comparandVal : [])
       .map(_normalizeExtension)
       .filter(Boolean);
@@ -1399,13 +1447,27 @@ function _buildConfigInput(section, key, val) {
   return inp;
 }
 
+function _isConfigSectionDirty(section) {
+  const card = document.querySelector(`.config-card[data-section="${section}"]`);
+  if (!card) return false;
+  const inputs = card.querySelectorAll('input[data-section], select[data-section]');
+  let comparedAny = false;
+  for (const inp of inputs) {
+    if (inp.dataset.original === undefined) continue;
+    comparedAny = true;
+    const current = inp.type === 'checkbox' ? String(inp.checked) : inp.value;
+    if (current !== inp.dataset.original) return true;
+  }
+  return !comparedAny;
+}
+
 function _markConfigDirty(section) {
-  _dirtyConfigSections.add(section);
-  const sections = Array.from(document.querySelectorAll('.config-card[data-section]'), (card) => card.dataset.section);
-  _renderConfigSectionSwitcher(sections);
-  _applyConfigFilter();
+  const dirty = _isConfigSectionDirty(section);
+  if (dirty) _dirtyConfigSections.add(section);
+  else _dirtyConfigSections.delete(section);
+  _syncConfigSectionDirtyChip(section);
   const btn = document.querySelector(`.config-save-btn[data-section="${section}"]`);
-  if (btn) btn.disabled = false;
+  if (btn) btn.disabled = !dirty;
   // Keep each row's ↺ button in sync with the live value: disabled when
   // the current value already matches the comparand (nothing to reset).
   _refreshResetButtons(section);

@@ -3393,9 +3393,13 @@ class SqliteBackend(
         return found
 
     async def get_stats(self) -> dict[str, int]:
+        def _query(conn: sqlite3.Connection) -> tuple[int, int]:
+            total = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+            sources = conn.execute("SELECT COUNT(DISTINCT source_file) FROM chunks").fetchone()[0]
+            return total, sources
+
         async with self._lease_read_db() as db:
-            total = db.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
-            sources = db.execute("SELECT COUNT(DISTINCT source_file) FROM chunks").fetchone()[0]
+            total, sources = await self._run_read_in_thread(db, _query)
         return {"total_chunks": total, "total_sources": sources}
 
     async def get_dense_coverage(self, project_context_root: Path | None = None) -> dict[str, int]:
@@ -3426,32 +3430,42 @@ class SqliteBackend(
         to find anything before they wonder why semantic search is
         returning only BM25-flavored results.
         """
-        async with self._lease_read_db() as db:
-            if project_context_root is None:
-                total = db.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+        has_vec = self._has_vec_table
+        if project_context_root is None:
+
+            def _query_all(conn: sqlite3.Connection) -> dict[str, int]:
+                total = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
                 with_dense = 0
-                if self._has_vec_table:
-                    with_dense = db.execute(
+                if has_vec:
+                    with_dense = conn.execute(
                         "SELECT COUNT(*) FROM chunks c INNER JOIN chunks_vec v ON v.rowid = c.rowid"
                     ).fetchone()[0]
                 return {"total": total, "with_dense": with_dense}
 
-            # Scoped counts must use the same always-on context fragment
-            # ``dense_search`` applies (ADR-0011 §6), or the rollup would describe
-            # a different corpus than the search it is meant to qualify: another
-            # project's vectors would report this one as covered.
-            frag, params = scope_context_sql(None, project_context_root, column_alias="c.")
-            total = db.execute(f"SELECT COUNT(*) FROM chunks c WHERE ({frag})", params).fetchone()[
-                0
-            ]
+            async with self._lease_read_db() as db:
+                return await self._run_read_in_thread(db, _query_all)
+
+        # Scoped counts must use the same always-on context fragment
+        # ``dense_search`` applies (ADR-0011 §6), or the rollup would describe
+        # a different corpus than the search it is meant to qualify: another
+        # project's vectors would report this one as covered.
+        frag, params = scope_context_sql(None, project_context_root, column_alias="c.")
+
+        def _query_scoped(conn: sqlite3.Connection) -> dict[str, int]:
+            total = conn.execute(
+                f"SELECT COUNT(*) FROM chunks c WHERE ({frag})", params
+            ).fetchone()[0]
             with_dense = 0
-            if self._has_vec_table:
-                with_dense = db.execute(
+            if has_vec:
+                with_dense = conn.execute(
                     "SELECT COUNT(*) FROM chunks c INNER JOIN chunks_vec v ON v.rowid = c.rowid "
                     f"WHERE ({frag})",
                     params,
                 ).fetchone()[0]
             return {"total": total, "with_dense": with_dense}
+
+        async with self._lease_read_db() as db:
+            return await self._run_read_in_thread(db, _query_scoped)
 
     async def get_vector_count(self) -> int:
         """Return the raw count of rows in ``chunks_vec`` (0 when table absent).
@@ -3656,12 +3670,14 @@ class SqliteBackend(
             if exclude_hidden:
                 where += f" AND {VISIBLE_SOURCE_PATH}"
 
+        sql = (
+            f"SELECT {_CHUNK_SIZE_BUCKET_SQL} AS bucket, "
+            f"  COUNT(*) AS cnt FROM chunks {where} GROUP BY bucket"
+        )
         async with self._lease_txn_read_db() as db:
-            rows = db.execute(
-                f"SELECT {_CHUNK_SIZE_BUCKET_SQL} AS bucket, "
-                f"  COUNT(*) AS cnt FROM chunks {where} GROUP BY bucket",
-                params,
-            ).fetchall()
+            rows = await self._run_read_in_thread(
+                db, lambda conn: conn.execute(sql, params).fetchall()
+            )
         counts = {row[0]: row[1] for row in rows}
         return [{"bucket": b, "count": counts.get(b, 0)} for b in _CHUNK_SIZE_BUCKETS]
 
@@ -3696,32 +3712,33 @@ class SqliteBackend(
         visible = visible_path_sql("src.source_file")
         local, params = project_local_path_sql("src.source_file", project_local_roots)
         listed = f"{visible} AND NOT {local}"
+        if distribution:
+            # Wrapped in ``SELECT * FROM (...)`` so it reads as a read: a
+            # leading ``WITH`` could also open a write.
+            sql = (
+                "SELECT * FROM (WITH g AS MATERIALIZED ("  # nosec B608
+                f"SELECT source_file, {_CHUNK_SIZE_BUCKET_SQL} AS bucket, COUNT(*) AS n "
+                "FROM chunks GROUP BY source_file, bucket), "
+                "s AS MATERIALIZED (SELECT src.source_file, "
+                f"CASE WHEN {listed} THEN 1 ELSE 0 END AS ok FROM ("
+                "SELECT DISTINCT source_file FROM g) src) "
+                "SELECT g.bucket, SUM(g.n), SUM(g.n * s.ok) "
+                "FROM g JOIN s ON s.source_file = g.source_file GROUP BY g.bucket "
+                "UNION ALL SELECT NULL, COUNT(*), SUM(ok) FROM s)"
+            )
+        else:
+            # ``s`` is materialised: a plain subquery is flattened, and the
+            # rule then runs once for each of ``SUM(ok)`` and ``SUM(n * ok)``.
+            sql = (
+                "SELECT * FROM (WITH s AS MATERIALIZED ("  # nosec B608
+                f"SELECT src.n, CASE WHEN {listed} THEN 1 ELSE 0 END AS ok FROM ("
+                "SELECT source_file, COUNT(*) AS n FROM chunks GROUP BY source_file) src) "
+                "SELECT COUNT(*), SUM(ok), SUM(n), SUM(n * ok) FROM s)"
+            )
         async with self._lease_txn_read_db() as db:
-            if distribution:
-                # Wrapped in ``SELECT * FROM (...)`` so it reads as a read: a
-                # leading ``WITH`` could also open a write.
-                rows = db.execute(
-                    "SELECT * FROM (WITH g AS MATERIALIZED ("  # nosec B608
-                    f"SELECT source_file, {_CHUNK_SIZE_BUCKET_SQL} AS bucket, COUNT(*) AS n "
-                    "FROM chunks GROUP BY source_file, bucket), "
-                    "s AS MATERIALIZED (SELECT src.source_file, "
-                    f"CASE WHEN {listed} THEN 1 ELSE 0 END AS ok FROM ("
-                    "SELECT DISTINCT source_file FROM g) src) "
-                    "SELECT g.bucket, SUM(g.n), SUM(g.n * s.ok) "
-                    "FROM g JOIN s ON s.source_file = g.source_file GROUP BY g.bucket "
-                    "UNION ALL SELECT NULL, COUNT(*), SUM(ok) FROM s)",
-                    params,
-                ).fetchall()
-            else:
-                # ``s`` is materialised: a plain subquery is flattened, and the
-                # rule then runs once for each of ``SUM(ok)`` and ``SUM(n * ok)``.
-                rows = db.execute(
-                    "SELECT * FROM (WITH s AS MATERIALIZED ("  # nosec B608
-                    f"SELECT src.n, CASE WHEN {listed} THEN 1 ELSE 0 END AS ok FROM ("
-                    "SELECT source_file, COUNT(*) AS n FROM chunks GROUP BY source_file) src) "
-                    "SELECT COUNT(*), SUM(ok), SUM(n), SUM(n * ok) FROM s)",
-                    params,
-                ).fetchall()
+            rows = await self._run_read_in_thread(
+                db, lambda conn: conn.execute(sql, params).fetchall()
+            )
         if not distribution:
             stored_sources, listed_sources, stored_chunks, listed_chunks = rows[0]
             dist: list[dict] = []
@@ -4009,14 +4026,15 @@ class SqliteBackend(
         self,
     ) -> list[tuple[Path, int, str | None, str | None, int, int, int]]:
         """Return (path, chunk_count, last_updated, namespaces, avg_tokens, min_tokens, max_tokens)."""
+        sql = (
+            "SELECT source_file, COUNT(*), MAX(updated_at), GROUP_CONCAT(DISTINCT namespace),"
+            " CAST(AVG(LENGTH(content)/3) AS INTEGER),"
+            " MIN(LENGTH(content)/3),"
+            " MAX(LENGTH(content)/3)"
+            " FROM chunks GROUP BY source_file ORDER BY source_file"
+        )
         async with self._lease_txn_read_db() as db:
-            rows = db.execute(
-                "SELECT source_file, COUNT(*), MAX(updated_at), GROUP_CONCAT(DISTINCT namespace),"
-                " CAST(AVG(LENGTH(content)/3) AS INTEGER),"
-                " MIN(LENGTH(content)/3),"
-                " MAX(LENGTH(content)/3)"
-                " FROM chunks GROUP BY source_file ORDER BY source_file"
-            ).fetchall()
+            rows = await self._run_read_in_thread(db, lambda conn: conn.execute(sql).fetchall())
         return [
             (Path(row[0]), row[1], row[2], row[3], row[4] or 0, row[5] or 0, row[6] or 0)
             for row in rows
@@ -4134,11 +4152,12 @@ class SqliteBackend(
         if exclude_hidden:
             stored = f"substr(_memtomem_meta.key, {len(_AI_SUMMARY_KEY_PREFIX) + 1})"
             hidden_clause = f" AND {visible_path_sql(stored)}"
+        sql = f"SELECT key, value FROM _memtomem_meta WHERE key LIKE ?{hidden_clause}"  # nosec B608
+        sql_params = (f"{_AI_SUMMARY_KEY_PREFIX}%",)
         async with self._lease_read_db() as db:
-            rows = db.execute(
-                f"SELECT key, value FROM _memtomem_meta WHERE key LIKE ?{hidden_clause}",  # nosec B608
-                (f"{_AI_SUMMARY_KEY_PREFIX}%",),
-            ).fetchall()
+            rows = await self._run_read_in_thread(
+                db, lambda conn: conn.execute(sql, sql_params).fetchall()
+            )
         result: dict[str, dict] = {}
         for key, value in rows:
             path = key[len(_AI_SUMMARY_KEY_PREFIX) :]
@@ -4197,21 +4216,24 @@ class SqliteBackend(
             # the chunk's.
             ns_frag, ns_params = namespace_sql(namespace_filter)
         ns_clause = f"AND ({ns_frag}) " if ns_frag else ""
+        sql = (
+            "SELECT value, COUNT(*) as cnt "
+            "FROM chunks c, json_each(c.tags) "
+            # Held sources are out of the counts like they are out of search:
+            # a tag only held chunks carry would otherwise list a tag no
+            # query can return, and name it in query expansion.
+            f"WHERE {scope_frag} {ns_clause}{_VISIBLE_SOURCE_C} "  # nosec B608
+            # ``value ASC`` breaks count ties deterministically so tag-strategy
+            # query expansion (which truncates to max_terms) is order-stable
+            # across runs — a replay-determinism requirement (#1802). Completes
+            # the #516/#1817 tie-break series for the tags leg.
+            "GROUP BY value ORDER BY cnt DESC, value ASC"
+        )
+        sql_params = scope_params + ns_params
         async with self._lease_read_db() as db:
-            rows = db.execute(
-                "SELECT value, COUNT(*) as cnt "
-                "FROM chunks c, json_each(c.tags) "
-                # Held sources are out of the counts like they are out of search:
-                # a tag only held chunks carry would otherwise list a tag no
-                # query can return, and name it in query expansion.
-                f"WHERE {scope_frag} {ns_clause}{_VISIBLE_SOURCE_C} "  # nosec B608
-                # ``value ASC`` breaks count ties deterministically so tag-strategy
-                # query expansion (which truncates to max_terms) is order-stable
-                # across runs — a replay-determinism requirement (#1802). Completes
-                # the #516/#1817 tie-break series for the tags leg.
-                "GROUP BY value ORDER BY cnt DESC, value ASC",
-                scope_params + ns_params,
-            ).fetchall()
+            rows = await self._run_read_in_thread(
+                db, lambda conn: conn.execute(sql, sql_params).fetchall()
+            )
         return [(row[0], row[1]) for row in rows]
 
     async def increment_access(self, chunk_ids: Sequence[UUID]) -> None:

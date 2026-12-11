@@ -62,6 +62,9 @@ const STATE = {
   browserRefreshPending: null,
   tagsTabStale: false,
   homeStale: false,
+  statsStale: false,
+  lastStatsCounts: null,
+  lastStatsAt: 0,
   detailViewSource: '',
   detailViewMode: 'view',
   // The Sources tab's list, owned by ``loadSources`` (``/api/sources``).
@@ -191,6 +194,11 @@ const STATE = {
         // Re-hydrate readiness on tab focus so a load that completed in
         // a backgrounded tab doesn't leave the banner stuck up.
         _modelReadinessHydrate();
+        // External MCP/CLI/watcher writes may have changed totals while away.
+        STATE.statsStale = true;
+        if (!STATE.lastStatsCounts || Date.now() - (STATE.lastStatsAt || 0) > STATS_TTL_MS) {
+          loadStats();
+        }
       }
     });
     // Activate tab from URL hash now that i18n has loaded — tabs that
@@ -877,10 +885,15 @@ async function _runChunkSaveConversation(chunkId, body, opts) {
 // files that triggered the guard (used by callers to localize the
 // cancel-toast).
 const _UPLOAD_REDACTION_BLOCKED_RE = /^redaction_blocked \(hits=(\d+)\)$/;
-async function uploadFilesWithRedactionRetry(formData) {
+async function uploadFilesWithRedactionRetry(formData, opts) {
+  const ns = opts && opts.namespace ? String(opts.namespace).trim() : '';
   async function _post(form, forceUnsafe) {
     const headers = {};
-    const url = forceUnsafe ? '/api/upload?force_unsafe=true' : '/api/upload';
+    const params = new URLSearchParams();
+    if (forceUnsafe) params.set('force_unsafe', 'true');
+    if (ns) params.set('namespace', ns);
+    const qsStr = params.toString();
+    const url = qsStr ? `/api/upload?${qsStr}` : '/api/upload';
     const res = await csrfFetch(url, { method: 'POST', body: form, headers });
     if (!res.ok) {
       const err = await res.json().catch(() => ({ detail: res.statusText }));
@@ -1153,6 +1166,16 @@ function formatBytes(bytes) {
 }
 function fileIcon(path) {
   const ext = (path.split('.').pop() || '').toLowerCase();
+  if (typeof window.uiIcon === 'function') {
+    const iconMap = {
+      md: 'file-text', markdown: 'file-text', txt: 'file-text', text: 'file-text',
+      py: 'code', js: 'code', ts: 'code', jsx: 'code', tsx: 'code',
+      rs: 'code', go: 'code', sh: 'code', bash: 'code', json: 'code',
+      yaml: 'sliders', yml: 'sliders', toml: 'sliders',
+      html: 'globe', css: 'sliders', csv: 'clipboard',
+    };
+    return window.uiIcon(iconMap[ext] || 'file-text', 'ui-icon-sm');
+  }
   const map = {
     md: '📝', markdown: '📝',
     py: '🐍',
@@ -1645,11 +1668,41 @@ function srLoading() {
   return `<span class="sr-only">${escapeHtml(t('common.loading'))}</span>`;
 }
 
+function renderSkeletonCards(container, count = 3, variant = 'card', ariaLabel = '') {
+  if (!container) return;
+  const items = [];
+  for (let i = 0; i < count; i++) {
+    if (variant === 'row') {
+      items.push(
+        '<div class="skeleton-card" aria-hidden="true">'
+        + '<span class="skeleton skeleton-line skeleton-line--med"></span>'
+        + '<span class="skeleton skeleton-line skeleton-line--short"></span>'
+        + '</div>'
+      );
+    } else if (variant === 'stat') {
+      items.push('<span class="skeleton skeleton-stat" aria-hidden="true"></span>');
+    } else {
+      items.push(
+        '<div class="skeleton-card" aria-hidden="true">'
+        + '<span class="skeleton skeleton-line skeleton-line--title"></span>'
+        + '<span class="skeleton skeleton-line"></span>'
+        + '<span class="skeleton skeleton-line skeleton-line--med"></span>'
+        + '</div>'
+      );
+    }
+  }
+  const labelAttr = ariaLabel ? ` aria-label="${escapeAttr(ariaLabel)}"` : '';
+  container.innerHTML = `<div class="skeleton-group"${labelAttr}>${items.join('')}${srLoading()}</div>`;
+}
+
 // ── A5: Empty State ──
 // Owns its `.empty-state` wrapper — callers must NOT add their own.
 // cta is structured as { href, label } for safe escaping.
 function emptyState(icon, message, hint, cta) {
-  const i = icon ? `<span class="empty-state-icon">${icon}</span>` : '';
+  const svgIcon = icon && typeof window.uiIconForEmoji === 'function'
+    ? window.uiIconForEmoji(icon, 'ui-icon-lg')
+    : '';
+  const i = icon ? `<span class="empty-state-icon">${svgIcon || icon}</span>` : '';
   const h = hint ? `<span class="empty-state-hint">${escapeHtml(hint)}</span>` : '';
   const c = cta
     ? `<a class="empty-state-cta" href="${escapeHtml(cta.href)}" target="_blank" rel="noopener">${escapeHtml(cta.label)} →</a>`
@@ -2147,11 +2200,14 @@ function activateTab(tabName, opts = {}) {
     // axis now, so there's no mode to restore.
     loadSources();
   }
-  loadStats();
+  if (
+    tabName !== 'home'
+    && (!STATE.lastStatsCounts || STATE.statsStale || Date.now() - (STATE.lastStatsAt || 0) > STATS_TTL_MS)
+  ) loadStats();
   if (tabName === 'tags') { STATE.tagsTabStale = false; loadTags(); }
   if (tabName === 'timeline') loadTimeline();
   if (tabName === 'settings') {
-    let start = STATE.lastSettingsSection;
+    let start = opts.sectionOverride || STATE.lastSettingsSection;
     if (!start) {
       try { start = localStorage.getItem(LAST_SECTION_KEY); } catch {}
     }
@@ -2160,7 +2216,9 @@ function activateTab(tabName, opts = {}) {
     // section so activating Settings does not silently re-route the user
     // back to Gateway via the redirect below.
     if (GATEWAY_SECTIONS.has(start)) start = 'config';
-    switchSettingsSection(start || 'config');
+    switchSettingsSection(start || 'config', {
+      persist: opts.persist ?? Boolean(opts.sectionOverride),
+    });
   }
   if (tabName === 'context-gateway') {
     let start = opts.sectionOverride;
@@ -2168,24 +2226,28 @@ function activateTab(tabName, opts = {}) {
     // cold-loaded share-URL routes to the target leaf instead of landing on
     // Overview. ``sectionOverride`` (set by ``switchSettingsSection``'s
     // re-entry hop) still wins so an in-page click is not overridden by a
-    // stale URL param. ``_ctxParseDeepLink`` is declared at module scope in
-    // ``context-gateway.js`` and is on ``window`` by the time the
-    // DOMContentLoaded handler fires ``activateTab`` — fall back gracefully
-    // if it isn't (e.g., script-load ordering regression).
+    // stale URL param.
     if (!start && typeof _ctxParseDeepLink === 'function') {
       const link = _ctxParseDeepLink();
       if (link && GATEWAY_SECTIONS.has(link.section)) start = link.section;
     }
-    if (!start) start = STATE.lastSettingsSection;
+    if (!start) start = STATE.lastGatewaySection;
     if (!start) {
-      try { start = localStorage.getItem(LAST_SECTION_KEY); } catch {}
+      try { start = localStorage.getItem(LAST_GATEWAY_SECTION_KEY); } catch {}
     }
-    // rank 2/20: the Overview is now a true aggregate dashboard (sync status +
-    // Sync-All + cross-project tiles, no per-project roster), so a cold visit
-    // lands there rather than on the full Projects roster. Returning users
-    // still resume their last-viewed section via the localStorage branch above.
+    // Read-only migration from legacy shared key: if the new gateway key is
+    // empty and the old settings key stored a gateway section, resume there
+    // without writing during boot.
+    if (!start) {
+      try {
+        const legacy = localStorage.getItem(LAST_SECTION_KEY);
+        if (GATEWAY_SECTIONS.has(legacy)) start = legacy;
+      } catch {}
+    }
     if (!GATEWAY_SECTIONS.has(start)) start = 'ctx-overview';
-    switchSettingsSection(start);
+    switchSettingsSection(start, {
+      persist: opts.persist ?? Boolean(opts.sectionOverride),
+    });
     // #1417: refresh the Wiki nav dirty dot whenever the gateway opens, so a
     // cold reload landing on any section (not just ctx-wiki) still flags a wiki
     // left with uncommitted edits. Cheap + best-effort — wiki.js no-ops on an
@@ -2200,7 +2262,7 @@ function activateTab(tabName, opts = {}) {
       _probeGlobalNavStatus();
     }
   }
-  if (['search', 'timeline'].includes(tabName)) loadNamespaceDropdowns();
+  if (['search', 'timeline'].includes(tabName) && typeof loadNamespaceDropdowns === 'function') loadNamespaceDropdowns();
 }
 
 function _centerActiveMainTab(btn) {
@@ -2214,6 +2276,7 @@ function _centerActiveMainTab(btn) {
 
 const NAV_COLLAPSE_KEY = 'memtomem_nav_collapsed';
 const LAST_SECTION_KEY = 'memtomem_last_settings';
+const LAST_GATEWAY_SECTION_KEY = 'memtomem_last_gateway';
 const DEFAULT_NAV_COLLAPSED = { general: false, integrations: false, runtime: true, data: true };
 // Deep-link redirects for renamed/removed sections.
 const LEGACY_SECTION_MAP = { 'harness-watchdog': 'harness-health' };
@@ -2282,7 +2345,8 @@ function ensureActiveGroupExpanded(section) {
   }
 }
 
-function switchSettingsSection(sectionName) {
+function switchSettingsSection(sectionName, opts) {
+  const persist = !opts || opts.persist !== false;
   sectionName = LEGACY_SECTION_MAP[sectionName] || sectionName;
   // Gateway-tab sections live under ``#tab-context-gateway`` (#962). If
   // the user is currently on a different main tab, hop into the Gateway
@@ -2292,7 +2356,7 @@ function switchSettingsSection(sectionName) {
   if (GATEWAY_SECTIONS.has(sectionName)) {
     const currentMainTab = document.querySelector('.tab-btn.active');
     if (!currentMainTab || currentMainTab.dataset.tab !== 'context-gateway') {
-      activateTab('context-gateway', { sectionOverride: sectionName });
+      activateTab('context-gateway', { sectionOverride: sectionName, persist });
       return;
     }
   }
@@ -2314,28 +2378,37 @@ function switchSettingsSection(sectionName) {
       // the Gateway tab instead of Settings → Config (Codex review).
       const fallback = visible.find(s => !GATEWAY_SECTIONS.has(s));
       if (fallback && fallback !== sectionName) {
-        switchSettingsSection(fallback);
+        switchSettingsSection(fallback, { persist });
       }
       return;
     }
   }
-  STATE.lastSettingsSection = sectionName;
-  try { localStorage.setItem(LAST_SECTION_KEY, sectionName); } catch {}
-  document.querySelectorAll('.settings-nav-btn').forEach(b => {
+  const isGateway = GATEWAY_SECTIONS.has(sectionName);
+  if (isGateway) {
+    STATE.lastGatewaySection = sectionName;
+    if (persist) {
+      try { localStorage.setItem(LAST_GATEWAY_SECTION_KEY, sectionName); } catch {}
+    }
+  } else {
+    STATE.lastSettingsSection = sectionName;
+    if (persist) {
+      try { localStorage.setItem(LAST_SECTION_KEY, sectionName); } catch {}
+    }
+  }
+  const hostPanel = qs(isGateway ? 'tab-context-gateway' : 'tab-settings') || document;
+  hostPanel.querySelectorAll('.settings-nav-btn').forEach(b => {
     b.classList.remove('active');
-    // ``.settings-nav`` is a navigation list (role-less <nav>), not a tablist
-    // (rank 14): the group headers are interactive collapse toggles, which a
-    // strict ARIA tablist may not contain. Mark the active entry with
-    // ``aria-current="page"`` — the standard nav-selection cue — instead of
-    // ``aria-selected``, which only belongs on a role=tab.
     b.removeAttribute('aria-current');
   });
-  document.querySelectorAll('.settings-section').forEach(s => s.classList.remove('active'));
-  const btn = document.querySelector(`.settings-nav-btn[data-section="${sectionName}"]`);
+  hostPanel.querySelectorAll('.settings-section').forEach(s => s.classList.remove('active'));
+  const btn = hostPanel.querySelector(`.settings-nav-btn[data-section="${sectionName}"]`);
   const section = document.getElementById(`settings-${sectionName}`);
   if (btn) {
     btn.classList.add('active');
     btn.setAttribute('aria-current', 'page');
+    if (window.matchMedia?.('(max-width: 520px)').matches && typeof btn.scrollIntoView === 'function') {
+      requestAnimationFrame(() => btn.scrollIntoView({ inline: 'center', block: 'nearest', behavior: 'smooth' }));
+    }
   }
   if (section) section.classList.add('active');
   ensureActiveGroupExpanded(sectionName);
@@ -2355,6 +2428,7 @@ function switchSettingsSection(sectionName) {
   if (sectionName === 'dedup') resetDedupPanel();
   if (sectionName === 'decay') resetDecayPanel();
   if (sectionName === 'export') { resetExportPanel(); loadNamespaceDropdowns(); }
+  if (sectionName === 'reset' && typeof loadResetInfo === 'function') loadResetInfo();
   if (sectionName === 'harness-sessions') loadHarnessSessions();
   if (sectionName === 'harness-search-runs') loadHarnessSearchRuns();
   if (sectionName === 'harness-quality') loadHarnessQuality();
@@ -2509,39 +2583,47 @@ window.addEventListener('hashchange', () => {
 // Stats
 // ---------------------------------------------------------------------------
 
+function _renderHeaderStatCounts(totalChunks, totalSources) {
+  const chunksEl = qs('stat-chunks');
+  const sourcesEl = qs('stat-sources');
+  if (!chunksEl || !sourcesEl) return;
+  chunksEl.removeAttribute('data-i18n');
+  sourcesEl.removeAttribute('data-i18n');
+  chunksEl.textContent = t(
+    totalChunks === 1 ? 'header.stat_chunks_count_one' : 'header.stat_chunks_count_other',
+    { count: totalChunks },
+  );
+  sourcesEl.textContent = t(
+    totalSources === 1 ? 'header.stat_sources_count_one' : 'header.stat_sources_count_other',
+    { count: totalSources },
+  );
+}
+
+const STATS_TTL_MS = 30_000;
+
 async function loadStats() {
   try {
     // Totals only: the per-source scan is for loadDashboard(), the one reader
-    // of the home_* fields, and this runs on every tab switch. totals_only also
-    // skips the chunk-size histogram, which reads every chunk's content.
+    // of the home_* fields. totals_only also skips the chunk-size histogram,
+    // which reads every chunk's content.
     const data = await api('GET', '/api/stats?totals_only=true');
-    const chunksEl = qs('stat-chunks');
-    const sourcesEl = qs('stat-sources');
-    chunksEl.removeAttribute('data-i18n');
-    sourcesEl.removeAttribute('data-i18n');
-    chunksEl.textContent = t(
-      data.total_chunks === 1 ? 'header.stat_chunks_count_one' : 'header.stat_chunks_count_other',
-      { count: data.total_chunks },
-    );
-    sourcesEl.textContent = t(
-      data.total_sources === 1 ? 'header.stat_sources_count_one' : 'header.stat_sources_count_other',
-      { count: data.total_sources },
-    );
+    STATE.lastStatsCounts = {
+      total_chunks: data.total_chunks,
+      total_sources: data.total_sources,
+    };
+    STATE.lastStatsAt = Date.now();
+    STATE.statsStale = false;
+    _renderHeaderStatCounts(data.total_chunks, data.total_sources);
   } catch (e) { console.warn('[stats]', e); }
 }
 
-// Registered at top level — mirrors the ``_updateFilterCountBadge``
-// langchange hook below. Must be registered before ``I18N.init()`` runs
-// (init dispatches a one-shot langchange after the locale cache loads),
-// so the placeholder data-i18n value applyDOM() writes into the count
-// pills gets immediately overwritten by the live count in the new
-// language. If we registered this inside the DOMContentLoaded handler
-// after ``await I18N.init()``, init's own dispatch would fire before
-// the listener exists and the pills would stay on "— chunks" until the
-// next user-driven toggle.
 window.addEventListener('langchange', () => {
   if (typeof I18N !== 'undefined') I18N.applyDOM();
-  loadStats();
+  if (STATE.lastStatsCounts) {
+    _renderHeaderStatCounts(STATE.lastStatsCounts.total_chunks, STATE.lastStatsCounts.total_sources);
+  } else {
+    loadStats();
+  }
   if (qs('tab-home') && !qs('tab-home').hidden) loadDashboard();
   // checkEmbeddingMismatch() fires at module load and can win the race
   // against I18N.init(), so re-render the banner text once the locale
@@ -2673,13 +2755,14 @@ function _setHomeStatPlaceholders() {
 
 function _setHomeDashboardLoading() {
   _setHomeStatPlaceholders();
-  ['home-activity-map', 'home-type-chart', 'home-ns-chart', 'home-chunk-dist', 'home-recent-list', 'home-health-info']
+  const loadingLabel = t('home.state.loading');
+  ['home-activity-map', 'home-type-chart', 'home-ns-chart', 'home-chunk-dist', 'home-health-info']
     .forEach(id => {
       const el = qs(id);
-      if (el) {
-        el.innerHTML = `<div class="loading-panel" aria-label="${escapeAttr(t('home.state.loading'))}"><div class="spinner-panel"></div></div>`;
-      }
+      if (el) renderSkeletonCards(el, 2, 'row', loadingLabel);
     });
+  const recentEl = qs('home-recent-list');
+  if (recentEl) renderSkeletonCards(recentEl, 4, 'row', loadingLabel);
   renderPinnedSection();
 }
 
@@ -2728,7 +2811,12 @@ async function loadDashboard() {
       api('GET', '/api/namespaces').catch(() => ({ namespaces: [] })),
       api('GET', '/api/config'),
       api('GET', '/api/embedding-status').catch(() => null),
-      api('GET', `/api/timeline?days=365&limit=${HOME_ACTIVITY_TIMELINE_LIMIT}`).catch(() => ({ chunks: [] })),
+      api(
+        'GET',
+        `/api/timeline/activity?days=365&tz=${encodeURIComponent(
+          (typeof Intl !== 'undefined' && Intl.DateTimeFormat().resolvedOptions().timeZone) || 'UTC'
+        )}`
+      ).catch(() => api('GET', `/api/timeline?days=365&limit=${HOME_ACTIVITY_TIMELINE_LIMIT}`).catch(() => ({ chunks: [] }))),
       api('GET', '/api/memory-dirs/status').catch(() => ({ dirs: [] })),
       api('GET', '/api/bootstrap').catch(() => null),
     ]);
@@ -2765,6 +2853,15 @@ async function loadDashboard() {
       ? stats.home_sources.length
       : Number(stats.total_sources || 0);
     qs('home-sources').textContent = sourceCount.toLocaleString();
+    if (!statsRefusal && typeof stats.total_chunks === 'number') {
+      STATE.lastStatsCounts = {
+        total_chunks: stats.total_chunks,
+        total_sources: typeof stats.total_sources === 'number' ? stats.total_sources : sourceCount,
+      };
+      STATE.lastStatsAt = Date.now();
+      STATE.statsStale = false;
+      _renderHeaderStatCounts(STATE.lastStatsCounts.total_chunks, STATE.lastStatsCounts.total_sources);
+    }
     qs('home-namespaces').textContent = namespaces.length;
     const totalSize = Number(
       typeof stats.home_total_source_size === 'number'
@@ -2795,9 +2892,13 @@ async function loadDashboard() {
     } catch { /* non-critical */ }
 
     // B. Activity Heatmap (GitHub contribution graph)
+    const activityCounts = timelineData && timelineData.counts && typeof timelineData.counts === 'object'
+      ? timelineData.counts
+      : null;
     const timelineChunks = timelineData.chunks || [];
     _renderActivityMap(timelineChunks, {
-      isSample: timelineData.has_more === true,
+      countsByDate: activityCounts,
+      isSample: !activityCounts && timelineData.has_more === true,
       sampleLimit: HOME_ACTIVITY_TIMELINE_LIMIT,
     });
 
@@ -2839,13 +2940,21 @@ function _renderActivityMap(chunks, options) {
     return translated === key ? fallback : translated;
   };
 
-  // Count chunks per date
+  // Count chunks per date — accept pre-aggregated server counts (IANA tz)
+  // when available, or fall back to client-side grouping of chunk objects.
   const countByDate = {};
-  chunks.forEach(c => {
-    if (!c.created_at) return;
-    const key = localDateKey(c.created_at);
-    countByDate[key] = (countByDate[key] || 0) + 1;
-  });
+  if (options.countsByDate && typeof options.countsByDate === 'object') {
+    for (const [k, v] of Object.entries(options.countsByDate)) {
+      const n = Number(v);
+      if (n > 0) countByDate[k] = n;
+    }
+  } else {
+    (chunks || []).forEach(c => {
+      if (!c.created_at) return;
+      const key = localDateKey(c.created_at);
+      countByDate[key] = (countByDate[key] || 0) + 1;
+    });
+  }
 
   const compactRange = !!(window.matchMedia && window.matchMedia('(max-width: 430px)').matches);
   const rangeDays = compactRange ? 90 : 364;
@@ -3026,6 +3135,30 @@ function _renderActivityMap(chunks, options) {
 }
 
 function _jumpToTimelineDate(dateKey) {
+  if (!_visibleMainTabs().includes('timeline')) {
+    // Simple mode hides Timeline: jump into Search with the chosen local date
+    // pre-filled instead of bouncing back to Home with an advanced-only toast.
+    const preset = qs('date-range-preset');
+    const custom = qs('date-range-custom');
+    const fromEl = qs('date-from');
+    const toEl = qs('date-to');
+    if (preset && custom && fromEl && toEl) {
+      preset.value = 'custom';
+      custom.hidden = false;
+      fromEl.value = dateKey;
+      toEl.value = dateKey;
+      const filters = qs('search-filters');
+      if (filters && filters.hidden) {
+        filters.hidden = false;
+        qs('filter-toggle')?.classList.add('btn-active');
+        qs('filter-toggle')?.setAttribute('aria-expanded', 'true');
+      }
+      _updateFilterCountBadge();
+    }
+    activateTab('search');
+    if (_hasSearchAxis()) doSearch();
+    return;
+  }
   const tlDays = qs('tl-days');
   const tlCustom = qs('tl-date-custom');
   const tlFrom = qs('tl-date-from');
@@ -3366,6 +3499,7 @@ function _markDataStale() {
   STATE.sourcesBrowserStale = true;
   STATE.tagsTabStale = true;
   STATE.homeStale = true;
+  STATE.statsStale = true;
 }
 
 qs('search-btn').addEventListener('click', doSearch);
@@ -3585,11 +3719,21 @@ async function doSearch() {
   _searchAbortCtrl = new AbortController();
 
   const btn = qs('search-btn');
+  const resultsPanel = qs('results-panel');
+  const resultsList = qs('results-list');
   btnLoading(btn, true);
+  if (resultsPanel) resultsPanel.classList.add('is-loading');
+  if (resultsList && resultsList.hidden) {
+    hide(qs('results-empty'));
+    _syncWelcomeVisibility();
+    show(resultsList);
+    renderSkeletonCards(resultsList, 4, 'card');
+  }
   try {
     const data = await api('GET', `/api/search?${params}`, undefined,
                            { signal: _searchAbortCtrl.signal });
     renderResults(data.results, data.retrieval_stats);
+    _syncSearchToURL();
   } catch (err) {
     if (err.name === 'AbortError') return;
     const list = qs('results-list');
@@ -3602,6 +3746,7 @@ async function doSearch() {
     if (!_hasUnsavedDetailDraft()) clearDetail();
   } finally {
     btnLoading(btn, false);
+    if (resultsPanel) resultsPanel.classList.remove('is-loading');
   }
 }
 
@@ -4281,12 +4426,16 @@ function sanitizeNoteHtml(html) {
   });
 
   // Note headings have no anchor IDs. Keep the link text, but don't let a
-  // same-document fragment change the hash that drives the app's tab router.
-  const currentDocument = location.href.split('#', 1)[0];
+  // same-document fragment (with or without URL query params) change the hash
+  // that drives the app's tab router.
+  const currentOrigin = location.origin;
+  const currentPath = location.pathname;
   const destination = document.createElement('a');
   for (const link of note.querySelectorAll('a[href*="#"]')) {
     destination.href = link.getAttribute('href');
-    if (destination.href.split('#', 1)[0] === currentDocument) link.removeAttribute('href');
+    if (destination.origin === currentOrigin && destination.pathname === currentPath) {
+      link.removeAttribute('href');
+    }
   }
   return note.innerHTML;
 }
@@ -4584,31 +4733,64 @@ function _setDetailMode(mode) {
 }
 
 // ── B: Resizable results panel divider ──
+const _RESULTS_WIDTH_LS_KEY = 'memtomem.results_width';
 (function initResizeDivider() {
   const divider = qs('results-divider');
   if (!divider) return;
   const layout = document.querySelector('.results-layout');
   const panel = qs('results-panel');
-  let startX = 0, startW = 0;
+  let startX = 0, startW = 0, lastW = 0;
+
+  try {
+    const stored = parseInt(localStorage.getItem(_RESULTS_WIDTH_LS_KEY) || '', 10);
+    if (Number.isFinite(stored) && stored >= 250) {
+      layout.style.setProperty('--results-width', stored + 'px');
+    }
+  } catch (_err) { /* private mode */ }
+
+  function applyWidth(w, persist) {
+    const clamped = Math.round(Math.max(250, Math.min(w, window.innerWidth * 0.6)));
+    lastW = clamped;
+    layout.style.setProperty('--results-width', clamped + 'px');
+    if (persist) {
+      try { localStorage.setItem(_RESULTS_WIDTH_LS_KEY, String(clamped)); } catch {}
+    }
+  }
 
   divider.addEventListener('mousedown', e => {
     e.preventDefault();
     startX = e.clientX;
     startW = panel.offsetWidth;
+    lastW = startW;
     divider.classList.add('dragging');
     document.addEventListener('mousemove', onMove);
     document.addEventListener('mouseup', onUp);
   });
 
+  divider.addEventListener('keydown', e => {
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+      e.preventDefault();
+      const delta = e.key === 'ArrowLeft' ? -24 : 24;
+      applyWidth((panel.offsetWidth || 380) + delta, true);
+    }
+  });
+
+  divider.addEventListener('dblclick', () => {
+    layout.style.removeProperty('--results-width');
+    try { localStorage.removeItem(_RESULTS_WIDTH_LS_KEY); } catch {}
+  });
+
   function onMove(e) {
-    const newW = Math.max(250, Math.min(startW + (e.clientX - startX), window.innerWidth * 0.6));
-    layout.style.setProperty('--results-width', newW + 'px');
+    applyWidth(startW + (e.clientX - startX), false);
   }
 
   function onUp() {
     divider.classList.remove('dragging');
     document.removeEventListener('mousemove', onMove);
     document.removeEventListener('mouseup', onUp);
+    if (lastW >= 250) {
+      try { localStorage.setItem(_RESULTS_WIDTH_LS_KEY, String(lastW)); } catch {}
+    }
   }
 })();
 
@@ -4676,9 +4858,13 @@ qs('d-diff-btn').addEventListener('click', () => {
   }
 });
 
-qs('d-editor').addEventListener('input', () => {
+function _syncDetailDirtyIndicators() {
   const diffBtn = qs('d-diff-btn');
+  const dirtyBadge = qs('d-dirty-badge');
+  const resetBtn = qs('d-reset-btn');
   const changed = qs('d-editor').value !== STATE.selectedOriginal;
+  if (dirtyBadge) dirtyBadge.hidden = !changed;
+  if (resetBtn) resetBtn.hidden = !changed || STATE.detailViewMode !== 'edit';
   if (changed) {
     show(diffBtn);
   } else {
@@ -4689,6 +4875,15 @@ qs('d-editor').addEventListener('input', () => {
       _setI18nLabel(diffBtn, 'search.detail_diff', 'Diff');
       diffBtn.dataset.mode = 'source';
     }
+  }
+}
+
+qs('d-editor').addEventListener('input', _syncDetailDirtyIndicators);
+qs('d-editor').addEventListener('keydown', e => {
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+    e.preventDefault();
+    const saveBtn = qs('d-save-btn');
+    if (saveBtn && !saveBtn.hidden && !saveBtn.disabled) saveBtn.click();
   }
 });
 
@@ -5113,6 +5308,20 @@ document.querySelectorAll('.sources-sort-btn').forEach(btn => {
   const addInput = qs('memory-add-input');
   const addSubmit = qs('memory-add-submit');
   const addCancel = qs('memory-add-cancel');
+  const addBrowse = qs('memory-add-browse-btn');
+  if (addBrowse && addInput) {
+    addBrowse.addEventListener('click', () => {
+      if (window.PathPicker && typeof window.PathPicker.open === 'function') {
+        window.PathPicker.open({
+          initialPath: addInput.value.trim(),
+          onSelect: (selectedPath) => {
+            addInput.value = selectedPath;
+            addInput.focus();
+          },
+        });
+      }
+    });
+  }
   if (addBtn && addRow && addInput) {
     addBtn.addEventListener('click', () => {
       addRow.hidden = !addRow.hidden;
@@ -5812,7 +6021,13 @@ function _renderMemorySourceTree(sources, list) {
     cnt.textContent = String(items.length);
     sum.appendChild(cnt);
     det.appendChild(sum);
-    for (const s of items) det.appendChild(_renderMemorySourceItem(s, maxChunks));
+    const hasActiveFilter = !!(qs('sources-filter')?.value?.trim());
+    const targetPath = STATE.pendingActivatePath || STATE.browsedSource;
+    const containsTarget = !!(targetPath && items.some(s => s.path === targetPath));
+    if (containsTarget) det.open = true;
+    _attachLazySourceItems(det, items, maxChunks, {
+      eager: hasActiveFilter || containsTarget || items.length <= DIR_GROUP_PAGE_SIZE,
+    });
     return det;
   };
 
@@ -6580,11 +6795,67 @@ function _renderMemoryDirGroup(dir, items, status, maxChunks, opts) {
     line.textContent = hiddenNote.title;
     group.appendChild(line);
   }
-  for (const s of items) {
-    group.appendChild(_renderMemorySourceItem(s, maxChunks));
-  }
+  const hasActiveFilter = !!(qs('sources-filter')?.value?.trim());
+  const targetPath = STATE.pendingActivatePath || STATE.browsedSource;
+  const containsTarget = !!(targetPath && items.some(s => s.path === targetPath));
+  _attachLazySourceItems(group, items, maxChunks, {
+    eager: hasActiveFilter || containsTarget || items.length <= DIR_GROUP_PAGE_SIZE,
+  });
 
   return group;
+}
+
+const DIR_GROUP_PAGE_SIZE = 50;
+const LAZY_DOC_VIEW_THRESHOLD = 20;
+
+function _attachLazySourceItems(detailsEl, items, maxChunks, opts) {
+  const targetPaths = [STATE.pendingActivatePath, STATE.browsedSource].filter(Boolean);
+  let maxTargetIdx = -1;
+  for (const tp of targetPaths) {
+    const idx = items.findIndex(s => s.path === tp);
+    if (idx > maxTargetIdx) maxTargetIdx = idx;
+  }
+  const eager = Boolean((opts && opts.eager) || maxTargetIdx >= 0);
+  const initialLimit = maxTargetIdx >= 0
+    ? Math.min(items.length, Math.ceil((maxTargetIdx + 1) / DIR_GROUP_PAGE_SIZE) * DIR_GROUP_PAGE_SIZE)
+    : DIR_GROUP_PAGE_SIZE;
+  let rendered = 0;
+  let moreBtn = null;
+
+  function renderBatch(stepSize) {
+    if (moreBtn) { moreBtn.remove(); moreBtn = null; }
+    const count = stepSize || DIR_GROUP_PAGE_SIZE;
+    const end = Math.min(rendered + count, items.length);
+    const frag = document.createDocumentFragment();
+    for (let i = rendered; i < end; i++) {
+      frag.appendChild(_renderMemorySourceItem(items[i], maxChunks));
+    }
+    rendered = end;
+    detailsEl.appendChild(frag);
+    const remaining = items.length - rendered;
+    if (remaining > 0) {
+      moreBtn = document.createElement('button');
+      moreBtn.type = 'button';
+      moreBtn.className = 'btn-ghost btn-xs sources-group-more-btn';
+      moreBtn.textContent = typeof t === 'function'
+        ? t('sources.show_more_files', { count: remaining })
+        : `Show ${remaining} more files…`;
+      moreBtn.addEventListener('click', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        renderBatch();
+      });
+      detailsEl.appendChild(moreBtn);
+    }
+  }
+
+  if (detailsEl.open || eager) {
+    renderBatch(initialLimit);
+  } else {
+    detailsEl.addEventListener('toggle', () => {
+      if (detailsEl.open && rendered === 0) renderBatch(initialLimit);
+    });
+  }
 }
 
 async function _reindexSourceFile(path, btn) {
@@ -6815,11 +7086,17 @@ async function browseSource(path, limit = 100, enterMobileDetail = false) {
     if (!data.chunks.length) {
       content.innerHTML += `<div class="empty-state" style="height:80px"><p>${escapeHtml(t('chunks.none_found'))}</p></div>`;
     } else {
-      // Document view container (hidden initially)
+      // Document view container (hidden initially). Small docs (<= 20 chunks)
+      // render eagerly so dual-view draft controls stay synced immediately;
+      // large docs defer marked/DOMPurify/Prism work until Document is clicked.
       const docView = document.createElement('div');
       docView.className = 'document-view';
       docView.hidden = true;
-      _renderDocumentView(data.chunks, docView, path);
+      let docRendered = false;
+      if (data.chunks.length <= LAZY_DOC_VIEW_THRESHOLD) {
+        _renderDocumentView(data.chunks, docView, path);
+        docRendered = true;
+      }
       content.appendChild(docView);
 
       // Toggle handlers
@@ -6828,6 +7105,10 @@ async function browseSource(path, limit = 100, enterMobileDetail = false) {
         chunkList.hidden = false; docView.hidden = true;
       });
       docBtn.addEventListener('click', () => {
+        if (!docRendered) {
+          _renderDocumentView(data.chunks, docView, path);
+          docRendered = true;
+        }
         docBtn.classList.add('active'); chunksBtn.classList.remove('active');
         chunkList.hidden = true; docView.hidden = false;
       });
@@ -7355,6 +7636,104 @@ async function loadPrivacyPatterns() {
   }
 }
 
+const _COMPOSE_DRAFT_KEY = 'memtomem.compose.draft';
+
+function _updateComposeMetrics() {
+  const metricsEl = qs('add-metrics');
+  const contentEl = qs('add-content');
+  if (!metricsEl || !contentEl) return;
+  const text = contentEl.value || '';
+  const chars = text.length;
+  const words = text.trim() ? text.trim().split(/\s+/).length : 0;
+  const tokens = chars ? Math.max(1, Math.round(chars / 4)) : 0;
+  const formatted = typeof t === 'function'
+    ? t('index.compose_metrics', { chars, words, tokens })
+    : '';
+  metricsEl.textContent = (formatted && formatted !== 'index.compose_metrics')
+    ? formatted
+    : `${chars} chars · ${words} words · ~${tokens} tokens`;
+}
+
+function _saveComposeDraft() {
+  try {
+    const draft = {
+      title: qs('add-title')?.value || '',
+      tags: qs('add-tags')?.value || '',
+      file: qs('add-file')?.value || '',
+      namespace: qs('add-namespace')?.value || '',
+      content: qs('add-content')?.value || '',
+    };
+    const hasAny = Object.values(draft).some(v => v.length > 0);
+    if (hasAny) sessionStorage.setItem(_COMPOSE_DRAFT_KEY, JSON.stringify(draft));
+    else sessionStorage.removeItem(_COMPOSE_DRAFT_KEY);
+  } catch { /* ignore private mode */ }
+}
+
+function _clearComposeDraft() {
+  try { sessionStorage.removeItem(_COMPOSE_DRAFT_KEY); } catch { /* ignore */ }
+}
+
+function _restoreComposeDraft() {
+  try {
+    const raw = sessionStorage.getItem(_COMPOSE_DRAFT_KEY);
+    if (!raw) return;
+    const draft = JSON.parse(raw);
+    if (!draft || typeof draft !== 'object') return;
+    if (draft.title && qs('add-title') && !qs('add-title').value) qs('add-title').value = draft.title;
+    if (draft.tags && qs('add-tags') && !qs('add-tags').value) qs('add-tags').value = draft.tags;
+    if (draft.file && qs('add-file') && !qs('add-file').value) qs('add-file').value = draft.file;
+    if (draft.namespace && qs('add-namespace') && !qs('add-namespace').value) qs('add-namespace').value = draft.namespace;
+    if (draft.content && qs('add-content') && !qs('add-content').value) qs('add-content').value = draft.content;
+  } catch { /* ignore malformed draft */ }
+}
+
+function _setComposeViewMode(mode) {
+  const writeBtn = qs('add-mode-write');
+  const prevBtn = qs('add-mode-preview');
+  const ta = qs('add-content');
+  const prev = qs('add-preview');
+  if (!writeBtn || !prevBtn || !ta || !prev) return;
+  const isPreview = mode === 'preview';
+  writeBtn.classList.toggle('btn-active', !isPreview);
+  writeBtn.setAttribute('aria-selected', String(!isPreview));
+  prevBtn.classList.toggle('btn-active', isPreview);
+  prevBtn.setAttribute('aria-selected', String(isPreview));
+  ta.hidden = isPreview;
+  prev.hidden = !isPreview;
+  if (isPreview) {
+    const raw = ta.value || '';
+    if (!raw.trim()) {
+      prev.innerHTML = `<span class="muted">${escapeHtml(t('index.compose_preview_empty'))}</span>`;
+    } else if (typeof marked !== 'undefined' && typeof _markdownHtml === 'function') {
+      prev.innerHTML = _markdownHtml(raw, null);
+    } else {
+      prev.textContent = raw;
+    }
+  }
+}
+
+(function initComposeEnhancements() {
+  _restoreComposeDraft();
+  _updateComposeMetrics();
+  qs('add-mode-write')?.addEventListener('click', () => _setComposeViewMode('write'));
+  qs('add-mode-preview')?.addEventListener('click', () => _setComposeViewMode('preview'));
+  ['add-title', 'add-tags', 'add-file', 'add-namespace', 'add-content'].forEach(id => {
+    const el = qs(id);
+    if (!el) return;
+    el.addEventListener('input', () => {
+      if (id === 'add-content') _updateComposeMetrics();
+      _saveComposeDraft();
+    });
+    el.addEventListener('keydown', (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+        e.preventDefault();
+        qs('add-btn')?.click();
+      }
+    });
+  });
+  window.addEventListener('langchange', _updateComposeMetrics);
+})();
+
 qs('add-btn').addEventListener('click', async () => {
   const content = qs('add-content').value.trim();
   if (!content) { setMsg(qs('add-msg'), 'Content is required.', true); return; }
@@ -7412,6 +7791,9 @@ qs('add-btn').addEventListener('click', async () => {
     if (data.warning) showToast(data.warning, 'warning');
     else showToast(t('toast.saved_to_file', { path: tildifyPath(data.file), count: n }), 'success');
     qs('add-content').value = '';
+    _clearComposeDraft();
+    _updateComposeMetrics();
+    _setComposeViewMode('write');
     _markDataStale();
     loadStats();
   } catch (err) {
@@ -7502,8 +7884,9 @@ qs('add-btn').addEventListener('click', async () => {
     const form = new FormData();
     selectedFiles.forEach(f => form.append('files', f));
 
+    const uploadNs = (qs('upload-namespace')?.value || '').trim();
     try {
-      const upload = await uploadFilesWithRedactionRetry(form);
+      const upload = await uploadFilesWithRedactionRetry(form, { namespace: uploadNs });
       const data = upload.data;
       // Render per-file results
       show(result);
@@ -7612,6 +7995,48 @@ async function loadUploadUsage() {
 // Tags tab
 // ---------------------------------------------------------------------------
 
+// Auto-generated harvest / provenance metadata tags (40-char git commit
+// SHAs like git-head-<40hex> / head-<40hex> and from-<runtime>). Hidden by
+// default in the Tags UI so high-cardinality commit hashes do not drown out
+// semantic user tags; short/custom tags like head-1234567 or memory-update
+// stay visible.
+const _SYSTEM_SHA_TAG_RE = /^((?:git-)?head-)([0-9a-f]{40})$/i;
+const _SYSTEM_META_TAG_RE = /^(?:(?:git-)?head-[0-9a-f]{40}|from-[a-z0-9-]+)$/i;
+
+function _isSystemMetaTag(tag) {
+  return typeof tag === 'string' && _SYSTEM_META_TAG_RE.test(tag);
+}
+
+function _formatTagDisplay(tag) {
+  if (typeof tag !== 'string') return '';
+  const m = tag.match(_SYSTEM_SHA_TAG_RE);
+  if (m && m[2].length > 10) return `${m[1]}${m[2].slice(0, 7)}…`;
+  return tag;
+}
+
+function _syncSystemTagsToggle() {
+  const btn = qs('tags-hide-system-btn');
+  if (!btn) return;
+  const all = Array.isArray(STATE.lastTagsData) ? STATE.lastTagsData : [];
+  const sysCount = all.filter(item => _isSystemMetaTag(item.tag)).length;
+  if (sysCount === 0) {
+    hide(btn);
+    return;
+  }
+  const hidden = STATE.hideSystemTags !== false;
+  btn.classList.toggle('btn-active', hidden);
+  btn.setAttribute('aria-pressed', String(hidden));
+  const key = hidden ? 'tags.system_hidden_btn' : 'tags.system_shown_btn';
+  const label = typeof t === 'function' ? t(key, { count: sysCount }) : '';
+  btn.textContent = (label && label !== key)
+    ? label
+    : (hidden ? `System hidden (${sysCount})` : `Showing system (${sysCount})`);
+  const tipKey = hidden ? 'tags.system_show_title' : 'tags.system_hide_title';
+  const tip = typeof t === 'function' ? t(tipKey) : '';
+  btn.title = (tip && tip !== tipKey) ? tip : btn.textContent;
+  show(btn);
+}
+
 async function loadTags() {
   const emptyEl = qs('tags-empty');
   const listEl  = qs('tags-list');
@@ -7619,30 +8044,34 @@ async function loadTags() {
   show(emptyEl);
   hide(listEl);
   hide(qs('tags-stats'));
+  hide(qs('tags-hide-system-btn'));
 
   try {
     const data = await api('GET', '/api/tags');
     listEl.innerHTML = '';
 
     if (data.tags.length === 0) {
+      STATE.lastTagsData = [];
       emptyEl.innerHTML = emptyState('🏷', t('tags.empty_msg'), t('tags.empty_hint'));
       return;
     }
 
     STATE.lastTagsData = data.tags;
+    _syncSystemTagsToggle();
 
-    // Compute and display stats
-    _renderTagStats(data.tags);
-
-    // Render with current filter/sort
+    // Render stats + views using current system-tag filter & sort
     _renderTagViews();
-
-    hide(emptyEl);
-    // Show whichever view is active
-    if (STATE.tagsView === 'cloud') { show(qs('tags-cloud')); hide(listEl); }
-    else { show(listEl); hide(qs('tags-cloud')); }
   } catch (err) {
     emptyEl.innerHTML = emptyState('🏷', 'Failed to load tags: ' + err.message);
+  }
+}
+
+function _getTagColorMap() {
+  try {
+    const raw = localStorage.getItem('m2m-tag-colors');
+    return raw ? JSON.parse(raw) : {};
+  } catch {
+    return {};
   }
 }
 
@@ -7650,15 +8079,21 @@ function _renderTagStats(tags) {
   const statsEl = qs('tags-stats');
   if (!tags.length) { hide(statsEl); return; }
   const total = tags.length;
-  const totalChunks = tags.reduce((s, t) => s + t.count, 0);
-  const avgPerChunk = totalChunks > 0 ? (totalChunks / Math.max(total, 1)).toFixed(1) : '0';
-  const top3 = tags.slice(0, 3).map(t => t.tag);
+  const totalChunks = tags.reduce((s, item) => s + item.count, 0);
+  const avgPerTag = totalChunks > 0 ? (totalChunks / Math.max(total, 1)).toFixed(1) : '0';
+  const colorMap = _getTagColorMap();
+  const top3Html = tags.slice(0, 3)
+    .map(item => `<span style="color:${_tagColor(item.tag, colorMap)}" title="${escapeAttr(item.tag)}">${escapeHtml(_formatTagDisplay(item.tag))}</span>`)
+    .join(', ');
+  const tagsLabel = typeof t === 'function' ? t('tags.stats_tags_label') : 'tags';
+  const avgLabel = typeof t === 'function' ? t('tags.stats_avg_label') : 'avg uses';
+  const topLabel = typeof t === 'function' ? t('tags.stats_top_label') : 'Top:';
   statsEl.innerHTML =
-    `<span class="tags-stats-label">${total}</span> tags` +
+    `<span class="tags-stats-label">${total}</span> ${escapeHtml(tagsLabel)}` +
     `<span class="tags-stats-sep">|</span>` +
-    `<span class="tags-stats-label">${avgPerChunk}</span> avg uses` +
+    `<span class="tags-stats-label">${avgPerTag}</span> ${escapeHtml(avgLabel)}` +
     `<span class="tags-stats-sep">|</span>` +
-    `Top: ${top3.map(t => `<span style="color:${_tagColor(t)}">${escapeHtml(t)}</span>`).join(', ')}`;
+    `${escapeHtml(topLabel)} ${top3Html}`;
   show(statsEl);
 }
 
@@ -7673,27 +8108,78 @@ function sortTags(tags) {
   return sorted;
 }
 
+function _getVisibleBaseTags() {
+  const all = Array.isArray(STATE.lastTagsData) ? STATE.lastTagsData : [];
+  if (STATE.hideSystemTags === false) return all;
+  return all.filter(item => !_isSystemMetaTag(item.tag));
+}
+
 function _getFilteredTags() {
   const q = (qs('tags-search').value || '').trim().toLowerCase();
-  let tags = STATE.lastTagsData;
-  if (q) tags = tags.filter(t => t.tag.toLowerCase().includes(q));
+  let tags = _getVisibleBaseTags();
+  if (q) tags = tags.filter(item => item.tag.toLowerCase().includes(q));
   return sortTags(tags);
 }
 
 function _renderTagViews() {
+  const baseTags = _getVisibleBaseTags();
   const tags = _getFilteredTags();
-  const maxCount = tags.reduce((m, t) => Math.max(m, t.count), 1);
+  const maxCount = tags.reduce((m, item) => Math.max(m, item.count), 1);
   const listEl = qs('tags-list');
+  const cloudEl = qs('tags-cloud');
+  const emptyEl = qs('tags-empty');
+  const colorMap = _getTagColorMap();
+
+  _renderTagStats(baseTags);
+
+  if (!tags.length && (STATE.lastTagsData || []).length > 0) {
+    listEl.innerHTML = '';
+    cloudEl.innerHTML = '';
+    hide(listEl);
+    hide(cloudEl);
+    const sysHidden = STATE.hideSystemTags !== false
+      && STATE.lastTagsData.some(item => _isSystemMetaTag(item.tag));
+    const q = (qs('tags-search').value || '').trim();
+    if (sysHidden && !q) {
+      const sysCount = STATE.lastTagsData.filter(item => _isSystemMetaTag(item.tag)).length;
+      const msgKey = 'tags.only_system_msg';
+      const msg = (typeof t === 'function' && t(msgKey, { count: sysCount }) !== msgKey)
+        ? t(msgKey, { count: sysCount })
+        : `Only system/SHA tags (${sysCount}) exist so far`;
+      const btnKey = 'tags.show_system_cta';
+      const btnLabel = (typeof t === 'function' && t(btnKey) !== btnKey)
+        ? t(btnKey)
+        : 'Show system tags';
+      emptyEl.innerHTML = emptyState('🏷', msg)
+        + `<button type="button" class="btn-ghost btn-sm tags-empty-show-system">${escapeHtml(btnLabel)}</button>`;
+      emptyEl.querySelector('.tags-empty-show-system')?.addEventListener('click', () => {
+        STATE.hideSystemTags = false;
+        _syncSystemTagsToggle();
+        _renderTagViews();
+      });
+    } else {
+      const noMatchKey = 'tags.filter_no_match';
+      const noMatch = (typeof t === 'function' && t(noMatchKey) !== noMatchKey)
+        ? t(noMatchKey)
+        : 'No matching tags';
+      emptyEl.innerHTML = emptyState('🔍', noMatch);
+    }
+    show(emptyEl);
+    return;
+  }
+
+  hide(emptyEl);
 
   // Render list view
   listEl.innerHTML = '';
   tags.forEach(({ tag, count }) => {
     const row = document.createElement('div');
-    row.className = 'tag-row';
+    row.className = 'tag-row' + (_isSystemMetaTag(tag) ? ' tag-row-system' : '');
     const pct = Math.round((count / maxCount) * 100);
-    const color = _tagColor(tag);
+    const color = _tagColor(tag, colorMap);
+    const displayTag = _formatTagDisplay(tag);
     row.innerHTML = `
-      <span class="tag-name" style="color:${color}">${escapeHtml(tag)}</span>
+      <span class="tag-name" style="color:${color}" title="${escapeAttr(tag)}">${escapeHtml(displayTag)}</span>
       <div class="tag-bar-wrap">
         <div class="tag-bar" style="width:${pct}%;background:${color}"></div>
       </div>
@@ -7719,16 +8205,18 @@ function _renderTagViews() {
   });
 
   // Render cloud view
-  _renderTagCloud(tags, maxCount);
+  _renderTagCloud(tags, maxCount, colorMap);
+
+  if (STATE.tagsView === 'cloud') { show(cloudEl); hide(listEl); }
+  else { show(listEl); hide(cloudEl); }
 }
 
 // Tag cloud helpers
 // STATE.lastTagsData, STATE.tagsView, STATE.tagsSortBy now in STATE
 
 // Deterministic color from tag string (hue rotation, pastel)
-function _tagColor(tag) {
-  const colors = localStorage.getItem('m2m-tag-colors');
-  const map = colors ? JSON.parse(colors) : {};
+function _tagColor(tag, colorMap) {
+  const map = colorMap || _getTagColorMap();
   if (map[tag]) return map[tag];
   let hash = 0;
   for (let i = 0; i < tag.length; i++) hash = tag.charCodeAt(i) + ((hash << 5) - hash);
@@ -7736,23 +8224,23 @@ function _tagColor(tag) {
   return `hsl(${hue}, 60%, 65%)`;
 }
 
-function _renderTagCloud(tags, maxCount) {
+function _renderTagCloud(tags, maxCount, colorMap) {
   const cloud = qs('tags-cloud');
-  const minSize = 0.75, maxSize = 2.6;
-  // Stable sort by count descending (largest first) — no random shuffle
+  const map = colorMap || _getTagColorMap();
+  const minSize = 0.8, maxSize = 1.65;
+  // Stable sort by count descending (largest first) — no random shuffle or rotation
   const stable = [...tags].sort((a, b) => b.count - a.count);
   cloud.innerHTML = stable.map(({ tag, count }) => {
     const ratio = maxCount > 1 ? (count - 1) / (maxCount - 1) : 0;
     const size = minSize + ratio * (maxSize - minSize);
-    const color = _tagColor(tag);
-    // Deterministic rotation & offset from tag hash
-    let h = 0;
-    for (let i = 0; i < tag.length; i++) h = tag.charCodeAt(i) + ((h << 5) - h);
-    const rot = ((h % 25) - 12).toFixed(1);
-    const yOff = ((h >> 4) % 15) - 7;
-    const pad = 2 + Math.abs((h >> 8) % 7);
-    return `<span class="tag-cloud-item" style="font-size:${size.toFixed(2)}rem;color:${color};transform:rotate(${rot}deg) translateY(${yOff}px);padding:${pad}px ${pad + 4}px"
-      title="${escapeAttr(tag)}: ${count} chunks" data-tag="${escapeAttr(tag)}">${escapeHtml(tag)}</span>`;
+    const color = _tagColor(tag, map);
+    const displayTag = _formatTagDisplay(tag);
+    const sysCls = _isSystemMetaTag(tag) ? ' tag-cloud-item--system' : '';
+    const tip = typeof t === 'function'
+      ? t('tags.cloud_item_title', { tag, count })
+      : `${tag}: ${count} chunks`;
+    return `<button type="button" class="tag-cloud-item${sysCls}" style="font-size:${size.toFixed(2)}rem;color:${color}"
+      title="${escapeAttr(tip)}" aria-label="${escapeAttr(tip)}" data-tag="${escapeAttr(tag)}">${escapeHtml(displayTag)} <span class="tag-cloud-count">${count}</span></button>`;
   }).join('');
   cloud.querySelectorAll('.tag-cloud-item').forEach(el => {
     el.addEventListener('click', () => _searchByTag(el.dataset.tag));
@@ -8001,9 +8489,26 @@ qs('tags-list-btn').addEventListener('click', () => {
   show(qs('tags-list')); hide(qs('tags-cloud'));
 });
 
-// Tag search/filter
+// Tag search/filter (150ms debounced)
+let _tagsSearchTimer = null;
 qs('tags-search').addEventListener('input', () => {
+  clearTimeout(_tagsSearchTimer);
+  _tagsSearchTimer = setTimeout(() => {
+    if (STATE.lastTagsData.length) _renderTagViews();
+  }, 150);
+});
+
+qs('tags-hide-system-btn')?.addEventListener('click', () => {
+  STATE.hideSystemTags = STATE.hideSystemTags === false;
+  _syncSystemTagsToggle();
   if (STATE.lastTagsData.length) _renderTagViews();
+});
+
+window.addEventListener('langchange', () => {
+  if (STATE.lastTagsData && STATE.lastTagsData.length) {
+    _syncSystemTagsToggle();
+    _renderTagViews();
+  }
 });
 
 // Tag sort controls
@@ -8049,11 +8554,14 @@ function _renderAutoTagSample(s) {
     </div>`;
 }
 
-async function runAutoTag() {
-  const source  = qs('autotag-source').value.trim() || null;
-  const maxTags = parseInt(qs('autotag-max').value) || 5;
-  const overwrite = qs('autotag-overwrite').checked;
-  const dryRun    = qs('autotag-dry-run').checked;
+let _lastAutoTagPreviewParams = null;
+
+async function runAutoTag(overrideParams) {
+  const useOverride = overrideParams && typeof overrideParams === 'object' && !(overrideParams instanceof Event);
+  const source    = useOverride ? overrideParams.source : (qs('autotag-source').value.trim() || null);
+  const maxTags   = useOverride ? overrideParams.maxTags : (parseInt(qs('autotag-max').value) || 5);
+  const overwrite = useOverride ? Boolean(overrideParams.overwrite) : qs('autotag-overwrite').checked;
+  const dryRun    = useOverride ? Boolean(overrideParams.dryRun) : qs('autotag-dry-run').checked;
 
   const autotagBtn = qs('autotag-btn');
   btnLoading(autotagBtn, true);
@@ -8073,13 +8581,19 @@ async function runAutoTag() {
     const samplesEl = qs('autotag-samples');
     const samplesList = qs('autotag-samples-list');
     const samplesCount = qs('autotag-samples-count');
+    const applyBtn = qs('autotag-apply-btn');
     if (samplesEl && samplesList && Array.isArray(data.samples) && data.samples.length) {
       samplesCount.textContent = `(${data.samples.length})`;
       samplesList.innerHTML = data.samples.map(_renderAutoTagSample).join('');
       samplesEl.hidden = false;
+      const canApply = dryRun && data.tagged_chunks > 0;
+      _lastAutoTagPreviewParams = canApply ? { source, maxTags, overwrite } : null;
+      if (applyBtn) applyBtn.hidden = !canApply;
     } else if (samplesEl) {
       samplesEl.hidden = true;
       if (samplesList) samplesList.innerHTML = '';
+      _lastAutoTagPreviewParams = null;
+      if (applyBtn) applyBtn.hidden = true;
     }
 
     const label = dryRun ? '(dry run) ' : '';
@@ -8343,9 +8857,11 @@ async function _runIndexForceUnsafe({ path, recursive, force, namespace, registe
   }
 }
 
+let _activeIndexAbort = null;
+
 async function runIndexStream() {
   const path     = qs('index-path').value.trim();
-  if (!path) { setMsg(qs('index-msg'), 'Please enter a path to index.', true); return; }
+  if (!path) { setMsg(qs('index-msg'), t('index.path_required'), true); return; }
   // One-shot bypass: capture+clear before any await so the arm is bound to
   // this click — a refused preflight must not leave it set for a later run,
   // and toggling during the preflight must not affect an already-clicked run
@@ -8364,13 +8880,20 @@ async function runIndexStream() {
   const fileEl     = qs('index-progress-file');
   const resultEl   = qs('index-result');
   const btn        = qs('index-btn');
+  const cancelBtn  = qs('index-cancel-btn');
 
   show(progressEl); hide(resultEl); hide(qs('index-msg'));
   barEl.style.width = '0%';
-  labelEl.textContent = 'Starting…';
+  labelEl.textContent = t('index.starting');
   fileEl.textContent = '';
 
   btnLoading(btn, true);
+  const abortCtrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  _activeIndexAbort = abortCtrl;
+  if (cancelBtn) {
+    cancelBtn.disabled = false;
+    show(cancelBtn);
+  }
 
   const _chunkProgress = makeChunkProgressRenderer({
     targetEl: fileEl,
@@ -8380,55 +8903,87 @@ async function runIndexStream() {
   const body = { path, recursive, force, force_unsafe: forceUnsafe };
   if (namespace) body.namespace = namespace;
   try {
-    await fetchIndexStream(body, { onEvent: (event) => {
-    if (event.type === 'chunk_progress') {
-      _chunkProgress.onChunk(event);
-      return;
-    }
-    if (event.type === 'progress') {
-      _chunkProgress.onProgressBoundary();
-      const pct = event.files_total > 0
-        ? Math.round((event.files_done / event.files_total) * 100) : 0;
-      barEl.style.width = pct + '%';
-      labelEl.textContent = t('index.progress_files', {
-        done: event.files_done,
-        total: event.files_total,
-      });
-      fileEl.textContent  = basename(event.file);
-    } else if (event.type === 'complete') {
-      barEl.style.width = '100%';
-      labelEl.textContent = t('index.progress_done', { count: event.total_files });
-      fileEl.textContent  = '';
-      _renderIndexResult(event, { registerAsSource, path });
-      btnLoading(btn, false);
-      _indexingEnd();
-    } else if (event.type === 'error') {
-      const streamError = new Error(event.message || 'Index stream error');
-      streamError.indexingPayload = event;
-      throw streamError;
-    }
-    }});
+    await fetchIndexStream(body, {
+      signal: abortCtrl ? abortCtrl.signal : undefined,
+      onEvent: (event) => {
+        if (event.type === 'chunk_progress') {
+          _chunkProgress.onChunk(event);
+          return;
+        }
+        if (event.type === 'progress') {
+          _chunkProgress.onProgressBoundary();
+          const pct = event.files_total > 0
+            ? Math.round((event.files_done / event.files_total) * 100) : 0;
+          barEl.style.width = pct + '%';
+          labelEl.textContent = t('index.progress_files', {
+            done: event.files_done,
+            total: event.files_total,
+          });
+          fileEl.textContent  = basename(event.file);
+        } else if (event.type === 'complete') {
+          barEl.style.width = '100%';
+          labelEl.textContent = t('index.progress_done', { count: event.total_files });
+          fileEl.textContent  = '';
+          _renderIndexResult(event, { registerAsSource, path });
+          btnLoading(btn, false);
+          if (cancelBtn) hide(cancelBtn);
+          _activeIndexAbort = null;
+          _indexingEnd();
+        } else if (event.type === 'error') {
+          const streamError = new Error(event.message || 'Index stream error');
+          streamError.indexingPayload = event;
+          throw streamError;
+        }
+      },
+    });
   } catch (err) {
-    console.error('[index-stream] stream failed:', err);
-    if (err && err.indexingPayload) {
-      const presentation = indexingErrorToast(
-        t('toast.index_failed', { error: err.message }),
-        err.indexingPayload,
-      );
-      showToast(presentation.message, presentation.type);
+    const wasAborted = err?.name === 'AbortError' || Boolean(abortCtrl?.signal?.aborted);
+    if (wasAborted) {
+      _markDataStale();
+      showToast(t('index.cancelled'), 'info');
     } else {
-      showToast(t('toast.stream_fallback'), 'error');
+      console.error('[index-stream] stream failed:', err);
+      if (err && err.indexingPayload) {
+        const presentation = indexingErrorToast(
+          t('toast.index_failed', { error: err.message }),
+          err.indexingPayload,
+        );
+        showToast(presentation.message, presentation.type);
+      } else {
+        showToast(t('toast.stream_fallback'), 'error');
+      }
     }
     hide(progressEl);
     btnLoading(btn, false);
+    if (cancelBtn) hide(cancelBtn);
+    _activeIndexAbort = null;
     _indexingEnd();
   }
 }
 
 qs('index-btn').addEventListener('click', runIndexStream);
+qs('index-cancel-btn')?.addEventListener('click', () => {
+  if (_activeIndexAbort) {
+    const cancelBtn = qs('index-cancel-btn');
+    if (cancelBtn) cancelBtn.disabled = true;
+    _activeIndexAbort.abort();
+  }
+});
 
 qs('refresh-tags-btn').addEventListener('click', loadTags);
 qs('autotag-btn').addEventListener('click', runAutoTag);
+qs('autotag-apply-btn')?.addEventListener('click', () => {
+  if (_lastAutoTagPreviewParams) {
+    runAutoTag({ ..._lastAutoTagPreviewParams, dryRun: false });
+  } else {
+    runAutoTag({
+      source: qs('autotag-source').value.trim() || null,
+      maxTags: parseInt(qs('autotag-max').value) || 5,
+      overwrite: qs('autotag-overwrite').checked,
+      dryRun: false,
+    });
+  }
+});
 
 
 // ---------------------------------------------------------------------------
@@ -8656,7 +9211,10 @@ function _initHomeOrientation() {
   const syncLayout = () => layout?.classList.toggle('orientation-open', details.open);
   syncLayout();
   details.addEventListener('toggle', () => {
-    try { localStorage.setItem('m2m-home-orientation-collapsed', details.open ? '0' : '1'); } catch {}
+    try {
+      localStorage.setItem('m2m-home-orientation-collapsed', details.open ? '0' : '1');
+      sessionStorage.setItem('m2m-home-orientation-user-collapsed', details.open ? '0' : '1');
+    } catch {}
     syncLayout();
   });
   qs('home-orientation-add')?.addEventListener('click', () => activateTab('index'));
@@ -8669,9 +9227,11 @@ function _applyBootstrapOrientation(bootstrap) {
   STATE.bootstrap = bootstrap;
   const details = qs('home-orientation');
   const status = qs('home-orientation-status');
+  let userCollapsedSession = false;
+  try { userCollapsedSession = sessionStorage.getItem('m2m-home-orientation-user-collapsed') === '1'; } catch {}
   if (details) {
     details.dataset.stage = bootstrap.stage;
-    if (bootstrap.stage !== 'ready') details.open = true;
+    if (bootstrap.stage !== 'ready' && !userCollapsedSession) details.open = true;
   }
   if (status) {
     status.textContent = t(`home.orientation.state.${bootstrap.stage}`, {
@@ -8880,6 +9440,9 @@ document.addEventListener('keydown', e => {
     return;
   }
 
+  const searchActive = !!(qs('tab-search') && qs('tab-search').classList.contains('active'));
+  if (!searchActive) return;
+
   if (e.key === 'j' || e.key === 'k') {
     e.preventDefault();
     const items = [...document.querySelectorAll('.result-item')];
@@ -8910,18 +9473,18 @@ document.addEventListener('keydown', e => {
 });
 
 // ---------------------------------------------------------------------------
-// Chunk-type filter (C2) — client-side re-render
+// Chunk-type filter (C2)
 // ---------------------------------------------------------------------------
 
 qs('chunk-type-filter').addEventListener('change', () => {
   _updateFilterCountBadge();
-  renderResults(STATE.lastResults);
   if (_hasSearchAxis()) doSearch();
+  else renderResults(STATE.lastResults);
 });
 qs('ns-filter').addEventListener('change', () => {
   _updateFilterCountBadge();
-  renderResults(STATE.lastResults);
   if (_hasSearchAxis()) doSearch();
+  else renderResults(STATE.lastResults);
 });
 qs('scope-filter')?.addEventListener('change', () => {
   _updateFilterCountBadge();
@@ -8937,28 +9500,73 @@ qs('tag-filter').addEventListener('input', () => {
   _debouncedTagFilterSearch(++_searchIntentGen);
 });
 
-// URL query sync (C2)
+// URL query sync (C2): syncs q, type, tag, ns, scope, sort, date (+ from/to
+// when custom). Multi-select source-filter stays excluded by design.
 function _syncSearchToURL() {
   const params = new URLSearchParams();
-  const q = qs('search-input').value.trim();
+  const q = qs('search-input')?.value.trim() || '';
   if (q) params.set('q', q);
-  const ct = qs('chunk-type-filter').value;
+  const ct = qs('chunk-type-filter')?.value || '';
   if (ct) params.set('type', ct);
-  // source-filter is now a multi-select; not synced to URL
-  history.replaceState(null, '', params.toString() ? '?' + params : window.location.pathname);
+  const tag = qs('tag-filter')?.value.trim() || '';
+  if (tag) params.set('tag', tag);
+  const ns = qs('ns-filter')?.value || '';
+  if (ns) params.set('ns', ns);
+  const scope = qs('scope-filter')?.value || '';
+  if (scope) params.set('scope', scope);
+  const sort = qs('sort-select')?.value || '';
+  if (sort && sort !== 'score') params.set('sort', sort);
+  const datePreset = qs('date-range-preset')?.value || '';
+  if (datePreset) {
+    params.set('date', datePreset);
+    if (datePreset === 'custom') {
+      const df = qs('date-from')?.value || '';
+      const dt = qs('date-to')?.value || '';
+      if (df) params.set('from', df);
+      if (dt) params.set('to', dt);
+    }
+  }
+  const hash = window.location.hash || '';
+  history.replaceState(history.state, '', (params.toString() ? '?' + params : window.location.pathname) + hash);
 }
 
 (function _loadSearchFromURL() {
   const params = new URLSearchParams(window.location.search);
   const q = params.get('q');
   const ct = params.get('type');
-  if (q) qs('search-input').value = q;
+  const tag = params.get('tag');
+  const ns = params.get('ns');
+  const scope = params.get('scope');
+  const sort = params.get('sort');
+  const datePreset = params.get('date');
+  if (q && qs('search-input')) qs('search-input').value = q;
   if (ct && qs('chunk-type-filter')) qs('chunk-type-filter').value = ct;
-  // source multi-filter not synced from URL
+  if (tag && qs('tag-filter')) qs('tag-filter').value = tag;
+  if (scope && qs('scope-filter')) qs('scope-filter').value = scope;
+  if (sort && qs('sort-select')) qs('sort-select').value = sort;
+  if (datePreset && qs('date-range-preset')) {
+    qs('date-range-preset').value = datePreset;
+    if (datePreset === 'custom' && qs('date-range-custom')) {
+      qs('date-range-custom').hidden = false;
+      if (params.get('from') && qs('date-from')) qs('date-from').value = params.get('from');
+      if (params.get('to') && qs('date-to')) qs('date-to').value = params.get('to');
+    }
+  }
+  if (ns) {
+    // #ns-filter options populate asynchronously from /api/namespaces; hold
+    // the desired value so _loadNamespaceDropdowns applies it once ready.
+    STATE.pendingUrlNs = ns;
+    const nsEl = qs('ns-filter');
+    if (nsEl) nsEl.value = ns;
+  }
   _updateFilterCountBadge();
-  if (q) {
+  const hasAny = Boolean(q || tag || ns || scope || datePreset);
+  if (hasAny) {
+    if (ns && (!qs('ns-filter') || qs('ns-filter').value !== ns)) {
+      STATE.pendingUrlSearch = true;
+    }
     activateTab('search');
-    doSearch();
+    if (!STATE.pendingUrlSearch && _hasSearchAxis()) doSearch();
   }
 })();
 
@@ -9369,6 +9977,10 @@ registerModalCloser(qs('settings-modal'), closeSettingsModal);
 
 qs('settings-btn').addEventListener('click', openSettingsModal);
 qs('settings-close-btn').addEventListener('click', closeSettingsModal);
+qs('settings-open-hub-btn')?.addEventListener('click', () => {
+  closeSettingsModal();
+  activateTab('settings');
+});
 qs('settings-modal').addEventListener('click', e => {
   if (e.target === qs('settings-modal')) closeSettingsModal();
 });
@@ -9578,7 +10190,11 @@ function _syncViewToggle() {
   if (!btn) return;
   const isList = STATE.viewMode === 'list';
   const label = isList ? t('search.view_card_title') : t('search.view_list_title');
-  btn.textContent = isList ? '⊟' : '☰';
+  if (typeof window.uiIcon === 'function') {
+    btn.innerHTML = window.uiIcon(isList ? 'grid' : 'list');
+  } else {
+    btn.textContent = isList ? '⊞' : '☰';
+  }
   btn.title = label;
   btn.setAttribute('aria-label', label);
 }

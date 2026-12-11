@@ -1136,23 +1136,26 @@ def test_a_walk_root_outside_the_configured_roots_keeps_its_owner(repo: Path) ->
 def test_an_unreadable_entry_still_zeroes_the_count(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """``_count_files_on_disk`` returns 0 on any ``OSError`` in the walk, and
-    ``is_file()`` runs before the suffix test, so an entry it cannot stat
-    zeroes the count even when its suffix would not be counted. Reordering
+    """``_count_files_on_disk`` returns 0 on any per-entry ``OSError`` in the
+    walk, and ``os.stat()`` runs before the suffix test, so an entry it cannot
+    stat zeroes the count even when its suffix would not be counted. Reordering
     the two to save a ``stat`` changes that answer (#2964 review)."""
+    import os
+
     root = tmp_path / "root"
     root.mkdir()
     (root / "good.md").write_text("x", encoding="utf-8")
     blocked = root / "blocked.txt"
     blocked.write_text("x", encoding="utf-8")
-    real_is_file = Path.is_file
+    blocked_resolved = str(blocked.resolve())
+    real_stat = os.stat
 
-    def is_file(self: Path, *args, **kwargs) -> bool:
-        if self == blocked:
-            raise PermissionError(13, "Permission denied", str(self))
-        return real_is_file(self, *args, **kwargs)
+    def _stat(path, *args, **kwargs):
+        if os.fspath(path) == blocked_resolved:
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_stat(path, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "is_file", is_file)
+    monkeypatch.setattr(os, "stat", _stat)
 
     assert _count_files_on_disk(root, frozenset({".md"}), [root]) == 0
 
