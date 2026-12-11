@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import os
 import stat as stat_module
 from collections.abc import Callable, Collection, Iterable, Sequence
@@ -15,6 +16,7 @@ from memtomem.config import (
     memory_dir_kind,
     provider_for_category,
 )
+from memtomem.storage.sqlite_helpers import WINERROR_CANT_RESOLVE_FILENAME
 from memtomem.storage.sqlite_helpers import norm_dir_prefix as _norm_dir_prefix
 from memtomem.storage.sqlite_helpers import resolve_path
 
@@ -29,6 +31,13 @@ norm_dir_prefix = _norm_dir_prefix
 _GITDIR_PREFIX = "gitdir:"
 
 _GIT_MARKER_LIMIT = 4096
+
+# Errnos and Windows winerrors that ``Path.is_file()`` treats as "not a file"
+# (e.g. broken symlink, symlink loop, not-ready drive) rather than an
+# unreadable entry (#2964). Everything else (notably ``EACCES`` inside an
+# ``r--`` directory) propagates to return 0.
+_IGNORED_STAT_ERRNOS = frozenset({errno.ENOENT, errno.ENOTDIR, errno.EBADF, errno.ELOOP})
+_IGNORED_STAT_WINERRORS = frozenset({21, 123, WINERROR_CANT_RESOLVE_FILENAME})
 
 
 def _read_git_marker(path: Path) -> str | None:
@@ -508,12 +517,16 @@ def _count_files_on_disk(
 ) -> int:
     """Count regular files under ``p`` whose suffix is in ``extensions``.
 
-    Recursive ``rglob`` so the count matches what ``index_path(recursive=True)``
-    would discover, modulo user exclude patterns (left out here so the
-    web status fetch stays fast for the dominant case — users will hit
-    Reindex anyway, and the badge is informational). Returns 0 on
-    ``OSError`` (permissions, broken symlink, etc.) to keep the badge
-    reading "0 files" rather than crashing the panel.
+    Uses an iterative :func:`os.scandir` DFS matching the traversal scope of
+    ``index_path(recursive=True)`` (``p.rglob("*")``), modulo user exclude
+    patterns (left out here so the web status fetch stays fast for the dominant
+    case — users will hit Reindex anyway, and the badge is informational).
+    Unreadable subdirectories skipped by ``os.scandir`` are ignored, while any
+    per-entry ``os.stat`` error (outside broken-symlink/loop errnos) or root
+    ``scandir`` failure propagates to the outer handler and returns 0 —
+    enforcing the #2964 zero-on-unreadable contract explicitly across Python
+    3.12–3.14+ so the badge reads "0 files" rather than crashing or reporting
+    a partial count.
 
     Nested worktree checkouts *are* excluded, unlike user patterns: the web
     Sources panel renders a non-zero count with no chunks as
@@ -530,20 +543,22 @@ def _count_files_on_disk(
     The count is exclusive: a file counts only when ``p`` is its longest-prefix
     owner among ``memory_dirs``, the same rule :func:`memory_dir_stats` applies
     to indexed sources. A file under a more specific configured root counts for
-    that root, and so does a registered worktree nested in ``p``. Ownership is
-    decided on the file's :func:`norm_path`, which is the key that storage uses.
-    So a symlink in ``p`` that points into another root is not counted for
-    ``p``. The target file is counted under the root that owns it, which is the
-    root its source row is attributed to (#2524). This is a count of directory
-    entries, not of distinct files: a file and a link to it inside the same
-    root count twice.
+    that root, and so does a registered worktree nested in ``p``. Because the
+    walk starts at ``resolve_path(p)`` and never descends directory symlinks,
+    ``fold_path_form(entry.path)`` equals :func:`norm_path` for regular files;
+    file symlinks and descendants of Windows junctions fall back to
+    :func:`norm_path`, which is the key that storage uses. So a symlink in
+    ``p`` that points into another root is not counted for ``p``. The target
+    file is counted under the root that owns it, which is the root its source
+    row is attributed to (#2524). This is a count of directory entries, not of
+    distinct files: a file and a link to it inside the same root count twice.
 
     ``root_prefixes`` is ``norm_dir_prefix`` of every entry in ``memory_dirs``.
     :func:`memory_dir_stats` passes it so a status request normalises each
     root once, not once per root. When it is omitted, the prefixes are
     computed here.
     """
-    from memtomem.storage.sqlite_helpers import norm_path
+    from memtomem.storage.sqlite_helpers import fold_path_form, norm_path
 
     worktree_cache: WorktreeMemo = {}
     configured = list(memory_dirs)
@@ -561,14 +576,65 @@ def _count_files_on_disk(
     if own_prefix not in prefixes:
         prefixes.append(own_prefix)
     try:
-        return sum(
-            1
-            for fp in p.rglob("*")
-            if fp.is_file()
-            and fp.suffix in extensions
-            and _longest_owning_prefix(norm_path(fp), prefixes) == own_prefix
-            and not _under_nested_worktree(fp, roots, worktree_cache, root_prefixes=roots_prefixes)
-        )
+        scan_root = str(resolve_path(p))
+        count = 0
+        # Iterative DFS matching the traversal scope of ``IndexEngine.discover_indexable_files``:
+        #   - ``entry.is_dir(follow_symlinks=False)`` is the sole descent
+        #     predicate so Windows junctions behave identically to ``rglob``;
+        #   - ``via_junction`` propagates through descendants of a junction so
+        #     their ownership keys fall back to ``norm_path()``;
+        #   - unreadable subdirectories are skipped, while per-entry ``os.stat``
+        #     enforces the #2964 ``OSError -> 0`` contract explicitly across
+        #     Python 3.12–3.14+.
+        stack: list[tuple[str, bool]] = [(scan_root, False)]
+        while stack:
+            cur_dir, via_junction = stack.pop()
+            try:
+                it = os.scandir(cur_dir)
+            except OSError:
+                if cur_dir == scan_root:
+                    raise
+                continue
+            with it:
+                for entry in it:
+                    # Run ``os.stat`` before descent and before the suffix
+                    # check so any unreadable entry — file or subdirectory
+                    # inside a ``0o444`` directory where ``d_type`` alone would
+                    # not raise ``EACCES`` — zeroes the count (#2964). Broken
+                    # symlinks / loops (``_IGNORED_STAT_ERRNOS`` / Windows
+                    # ``_IGNORED_STAT_WINERRORS``) are skipped to match
+                    # ``Path.is_file()``.
+                    try:
+                        st = os.stat(entry.path)
+                    except OSError as exc:
+                        if (
+                            exc.errno in _IGNORED_STAT_ERRNOS
+                            or getattr(exc, "winerror", None) in _IGNORED_STAT_WINERRORS
+                        ):
+                            continue
+                        raise
+                    if entry.is_dir(follow_symlinks=False):
+                        child_via_junction = via_junction or entry.is_junction()
+                        stack.append((entry.path, child_via_junction))
+                        continue
+                    if not stat_module.S_ISREG(st.st_mode):
+                        continue
+                    if Path(entry.name).suffix not in extensions:
+                        continue
+                    entry_path = Path(entry.path)
+                    key = (
+                        norm_path(entry_path)
+                        if (via_junction or entry.is_symlink())
+                        else fold_path_form(entry.path)
+                    )
+                    if _longest_owning_prefix(key, prefixes) != own_prefix:
+                        continue
+                    if _under_nested_worktree(
+                        entry_path, roots, worktree_cache, root_prefixes=roots_prefixes
+                    ):
+                        continue
+                    count += 1
+        return count
     except OSError:
         return 0
 
