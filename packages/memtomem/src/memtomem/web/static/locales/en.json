@@ -2002,5 +2002,11 @@
   "settings.scratch.required_fields": "Key and value are required.",
   "settings.scratch.delete_confirm_title": "Delete scratch entry?",
   "settings.scratch.delete_confirm_msg": "Delete working memory key “{key}”?",
+  "tags.system_hidden_btn": "Hide system ({count})",
+  "tags.system_shown_btn": "Showing system ({count})",
+  "tags.system_show_title": "Show auto-generated commit SHA and harvest tags",
+  "tags.system_hide_title": "Hide auto-generated commit SHA and harvest tags",
+  "tags.only_system_msg": "Only system/SHA tags ({count}) exist so far",
+  "tags.show_system_cta": "Show system tags",
   "tags.filter_no_match": "No matching tags"
 }

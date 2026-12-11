@@ -127,4 +127,42 @@ describe('Phase 4 tab polish', () => {
     expect(saveBtn.disabled).toBe(true);
     expect(doc.querySelector('.config-section-chip[data-section="search"] .config-section-dirty')).toBeNull();
   });
+
+  it('Tags tab hides strict 40-char SHA and from-* tags by default without hiding user tags', async () => {
+    const shaTag = 'git-head-3d816f89ef79ce09ca7f17af4b4554312eeb4395';
+    const dom = await bootApp({
+      apiResponses: {
+        '/api/tags': {
+          tags: [
+            { tag: shaTag, count: 13 },
+            { tag: 'head-d38baccc84d117430c949582c8bef52f0f954a06', count: 15 },
+            { tag: 'from-claude-code', count: 12 },
+            { tag: 'memory-update', count: 10 },
+            { tag: 'head-1234567', count: 4 },
+            { tag: 'preference', count: 12 },
+          ],
+        },
+      },
+    });
+    const { window } = dom;
+    const { document: doc, I18N } = window;
+    await I18N.init();
+
+    await window.loadTags();
+
+    // Strict 40-char SHAs + from-* are hidden; user tags (memory-update, head-1234567, preference) stay visible
+    const toggleBtn = doc.getElementById('tags-hide-system-btn');
+    expect(toggleBtn.hidden).toBe(false);
+    expect(toggleBtn.getAttribute('aria-pressed')).toBe('true');
+    const initialCloud = Array.from(doc.querySelectorAll('#tags-cloud .tag-cloud-item')).map(b => b.dataset.tag);
+    expect(initialCloud).toEqual(['preference', 'memory-update', 'head-1234567']);
+
+    // Clicking toggle reveals system tags and shortens the 40-char SHA display label
+    toggleBtn.click();
+    expect(toggleBtn.getAttribute('aria-pressed')).toBe('false');
+    const shaBtn = doc.querySelector(`#tags-cloud .tag-cloud-item[data-tag="${shaTag}"]`);
+    expect(shaBtn).not.toBeNull();
+    expect(shaBtn.textContent).toContain('git-head-3d816f8…');
+    expect(shaBtn.getAttribute('title')).toContain(shaTag);
+  });
 });

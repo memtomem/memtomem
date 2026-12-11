@@ -2002,5 +2002,11 @@
   "settings.scratch.required_fields": "키와 값을 모두 입력하세요.",
   "settings.scratch.delete_confirm_title": "스크래치 항목을 삭제할까요?",
   "settings.scratch.delete_confirm_msg": "작업 메모리 키 “{key}”를 삭제할까요?",
+  "tags.system_hidden_btn": "시스템 태그 숨김 ({count})",
+  "tags.system_shown_btn": "시스템 태그 표시 중 ({count})",
+  "tags.system_show_title": "자동 생성된 커밋 SHA 및 harvest 메타 태그 표시",
+  "tags.system_hide_title": "자동 생성된 커밋 SHA 및 harvest 메타 태그 숨김",
+  "tags.only_system_msg": "현재 시스템/SHA 태그({count}개)만 존재합니다",
+  "tags.show_system_cta": "시스템 태그 보기",
   "tags.filter_no_match": "일치하는 태그가 없습니다"
 }

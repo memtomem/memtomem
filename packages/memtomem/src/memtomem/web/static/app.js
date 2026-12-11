@@ -7978,6 +7978,48 @@ async function loadUploadUsage() {
 // Tags tab
 // ---------------------------------------------------------------------------
 
+// Auto-generated harvest / provenance metadata tags (40-char git commit
+// SHAs like git-head-<40hex> / head-<40hex> and from-<runtime>). Hidden by
+// default in the Tags UI so high-cardinality commit hashes do not drown out
+// semantic user tags; short/custom tags like head-1234567 or memory-update
+// stay visible.
+const _SYSTEM_SHA_TAG_RE = /^((?:git-)?head-)([0-9a-f]{40})$/i;
+const _SYSTEM_META_TAG_RE = /^(?:(?:git-)?head-[0-9a-f]{40}|from-[a-z0-9-]+)$/i;
+
+function _isSystemMetaTag(tag) {
+  return typeof tag === 'string' && _SYSTEM_META_TAG_RE.test(tag);
+}
+
+function _formatTagDisplay(tag) {
+  if (typeof tag !== 'string') return '';
+  const m = tag.match(_SYSTEM_SHA_TAG_RE);
+  if (m && m[2].length > 10) return `${m[1]}${m[2].slice(0, 7)}…`;
+  return tag;
+}
+
+function _syncSystemTagsToggle() {
+  const btn = qs('tags-hide-system-btn');
+  if (!btn) return;
+  const all = Array.isArray(STATE.lastTagsData) ? STATE.lastTagsData : [];
+  const sysCount = all.filter(item => _isSystemMetaTag(item.tag)).length;
+  if (sysCount === 0) {
+    hide(btn);
+    return;
+  }
+  const hidden = STATE.hideSystemTags !== false;
+  btn.classList.toggle('btn-active', hidden);
+  btn.setAttribute('aria-pressed', String(hidden));
+  const key = hidden ? 'tags.system_hidden_btn' : 'tags.system_shown_btn';
+  const label = typeof t === 'function' ? t(key, { count: sysCount }) : '';
+  btn.textContent = (label && label !== key)
+    ? label
+    : (hidden ? `System hidden (${sysCount})` : `Showing system (${sysCount})`);
+  const tipKey = hidden ? 'tags.system_show_title' : 'tags.system_hide_title';
+  const tip = typeof t === 'function' ? t(tipKey) : '';
+  btn.title = (tip && tip !== tipKey) ? tip : btn.textContent;
+  show(btn);
+}
+
 async function loadTags() {
   const emptyEl = qs('tags-empty');
   const listEl  = qs('tags-list');
@@ -7985,6 +8027,7 @@ async function loadTags() {
   show(emptyEl);
   hide(listEl);
   hide(qs('tags-stats'));
+  hide(qs('tags-hide-system-btn'));
 
   try {
     const data = await api('GET', '/api/tags');
@@ -7997,8 +8040,9 @@ async function loadTags() {
     }
 
     STATE.lastTagsData = data.tags;
+    _syncSystemTagsToggle();
 
-    // Render stats + views using current filter & sort
+    // Render stats + views using current system-tag filter & sort
     _renderTagViews();
   } catch (err) {
     emptyEl.innerHTML = emptyState('🏷', 'Failed to load tags: ' + err.message);
@@ -8022,7 +8066,7 @@ function _renderTagStats(tags) {
   const avgPerTag = totalChunks > 0 ? (totalChunks / Math.max(total, 1)).toFixed(1) : '0';
   const colorMap = _getTagColorMap();
   const top3Html = tags.slice(0, 3)
-    .map(item => `<span style="color:${_tagColor(item.tag, colorMap)}">${escapeHtml(item.tag)}</span>`)
+    .map(item => `<span style="color:${_tagColor(item.tag, colorMap)}" title="${escapeAttr(item.tag)}">${escapeHtml(_formatTagDisplay(item.tag))}</span>`)
     .join(', ');
   const tagsLabel = typeof t === 'function' ? t('tags.stats_tags_label') : 'tags';
   const avgLabel = typeof t === 'function' ? t('tags.stats_avg_label') : 'avg uses';
@@ -8047,15 +8091,21 @@ function sortTags(tags) {
   return sorted;
 }
 
+function _getVisibleBaseTags() {
+  const all = Array.isArray(STATE.lastTagsData) ? STATE.lastTagsData : [];
+  if (STATE.hideSystemTags === false) return all;
+  return all.filter(item => !_isSystemMetaTag(item.tag));
+}
+
 function _getFilteredTags() {
   const q = (qs('tags-search').value || '').trim().toLowerCase();
-  let tags = Array.isArray(STATE.lastTagsData) ? STATE.lastTagsData : [];
+  let tags = _getVisibleBaseTags();
   if (q) tags = tags.filter(item => item.tag.toLowerCase().includes(q));
   return sortTags(tags);
 }
 
 function _renderTagViews() {
-  const baseTags = Array.isArray(STATE.lastTagsData) ? STATE.lastTagsData : [];
+  const baseTags = _getVisibleBaseTags();
   const tags = _getFilteredTags();
   const maxCount = tags.reduce((m, item) => Math.max(m, item.count), 1);
   const listEl = qs('tags-list');
@@ -8065,16 +8115,38 @@ function _renderTagViews() {
 
   _renderTagStats(baseTags);
 
-  if (!tags.length && baseTags.length > 0) {
+  if (!tags.length && (STATE.lastTagsData || []).length > 0) {
     listEl.innerHTML = '';
     cloudEl.innerHTML = '';
     hide(listEl);
     hide(cloudEl);
-    const noMatchKey = 'tags.filter_no_match';
-    const noMatch = (typeof t === 'function' && t(noMatchKey) !== noMatchKey)
-      ? t(noMatchKey)
-      : 'No matching tags';
-    emptyEl.innerHTML = emptyState('🔍', noMatch);
+    const sysHidden = STATE.hideSystemTags !== false
+      && STATE.lastTagsData.some(item => _isSystemMetaTag(item.tag));
+    const q = (qs('tags-search').value || '').trim();
+    if (sysHidden && !q) {
+      const sysCount = STATE.lastTagsData.filter(item => _isSystemMetaTag(item.tag)).length;
+      const msgKey = 'tags.only_system_msg';
+      const msg = (typeof t === 'function' && t(msgKey, { count: sysCount }) !== msgKey)
+        ? t(msgKey, { count: sysCount })
+        : `Only system/SHA tags (${sysCount}) exist so far`;
+      const btnKey = 'tags.show_system_cta';
+      const btnLabel = (typeof t === 'function' && t(btnKey) !== btnKey)
+        ? t(btnKey)
+        : 'Show system tags';
+      emptyEl.innerHTML = emptyState('🏷', msg)
+        + `<button type="button" class="btn-ghost btn-sm tags-empty-show-system">${escapeHtml(btnLabel)}</button>`;
+      emptyEl.querySelector('.tags-empty-show-system')?.addEventListener('click', () => {
+        STATE.hideSystemTags = false;
+        _syncSystemTagsToggle();
+        _renderTagViews();
+      });
+    } else {
+      const noMatchKey = 'tags.filter_no_match';
+      const noMatch = (typeof t === 'function' && t(noMatchKey) !== noMatchKey)
+        ? t(noMatchKey)
+        : 'No matching tags';
+      emptyEl.innerHTML = emptyState('🔍', noMatch);
+    }
     show(emptyEl);
     return;
   }
@@ -8085,11 +8157,12 @@ function _renderTagViews() {
   listEl.innerHTML = '';
   tags.forEach(({ tag, count }) => {
     const row = document.createElement('div');
-    row.className = 'tag-row';
+    row.className = 'tag-row' + (_isSystemMetaTag(tag) ? ' tag-row-system' : '');
     const pct = Math.round((count / maxCount) * 100);
     const color = _tagColor(tag, colorMap);
+    const displayTag = _formatTagDisplay(tag);
     row.innerHTML = `
-      <span class="tag-name" style="color:${color}">${escapeHtml(tag)}</span>
+      <span class="tag-name" style="color:${color}" title="${escapeAttr(tag)}">${escapeHtml(displayTag)}</span>
       <div class="tag-bar-wrap">
         <div class="tag-bar" style="width:${pct}%;background:${color}"></div>
       </div>
@@ -8144,11 +8217,13 @@ function _renderTagCloud(tags, maxCount, colorMap) {
     const ratio = maxCount > 1 ? (count - 1) / (maxCount - 1) : 0;
     const size = minSize + ratio * (maxSize - minSize);
     const color = _tagColor(tag, map);
+    const displayTag = _formatTagDisplay(tag);
+    const sysCls = _isSystemMetaTag(tag) ? ' tag-cloud-item--system' : '';
     const tip = typeof t === 'function'
       ? t('tags.cloud_item_title', { tag, count })
       : `${tag}: ${count} chunks`;
-    return `<button type="button" class="tag-cloud-item" style="font-size:${size.toFixed(2)}rem;color:${color}"
-      title="${escapeAttr(tip)}" aria-label="${escapeAttr(tip)}" data-tag="${escapeAttr(tag)}">${escapeHtml(tag)} <span class="tag-cloud-count">${count}</span></button>`;
+    return `<button type="button" class="tag-cloud-item${sysCls}" style="font-size:${size.toFixed(2)}rem;color:${color}"
+      title="${escapeAttr(tip)}" aria-label="${escapeAttr(tip)}" data-tag="${escapeAttr(tag)}">${escapeHtml(displayTag)} <span class="tag-cloud-count">${count}</span></button>`;
   }).join('');
   cloud.querySelectorAll('.tag-cloud-item').forEach(el => {
     el.addEventListener('click', () => _searchByTag(el.dataset.tag));
@@ -8406,8 +8481,15 @@ qs('tags-search').addEventListener('input', () => {
   }, 150);
 });
 
+qs('tags-hide-system-btn')?.addEventListener('click', () => {
+  STATE.hideSystemTags = STATE.hideSystemTags === false;
+  _syncSystemTagsToggle();
+  if (STATE.lastTagsData.length) _renderTagViews();
+});
+
 window.addEventListener('langchange', () => {
   if (STATE.lastTagsData && STATE.lastTagsData.length) {
+    _syncSystemTagsToggle();
     _renderTagViews();
   }
 });

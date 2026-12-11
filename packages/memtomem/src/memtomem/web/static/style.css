@@ -5402,6 +5402,9 @@ button.tag-cloud-item:focus-visible {
   transform: translateY(-1px);
 }
 .tag-cloud-count { font-size: 0.72em; opacity: 0.75; margin-left: 2px; }
+.tags-system-toggle { margin-left: auto; }
+.tag-cloud-item--system { opacity: 0.78; font-family: var(--mono); }
+.tag-row-system .tag-name { opacity: 0.8; font-family: var(--mono); }
 .tags-empty-show-system { margin-top: 8px; }
 .autotag-samples-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 #autotag-apply-btn { margin-left: auto; }
