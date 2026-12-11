@@ -73,10 +73,19 @@ class TestUploadNamespace:
         finally:
             await storage.close()
 
+    @pytest.mark.parametrize(
+        ("query_ns", "expected_ns"),
+        [
+            ("project-alpha", "project-alpha"),
+            ("", "default"),
+        ],
+    )
     async def test_upload_persists_valid_namespace_on_indexed_chunks(
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
+        query_ns: str,
+        expected_ns: str,
     ) -> None:
         set_home(monkeypatch, tmp_path)
         app, storage = await _make_upload_app(tmp_path)
@@ -85,7 +94,7 @@ class TestUploadNamespace:
             async with AsyncClient(transport=transport, base_url="http://test") as client:
                 resp = await client.post(
                     "/api/upload",
-                    params={"namespace": "project-alpha"},
+                    params={"namespace": query_ns},
                     files=[
                         (
                             "files",
@@ -104,6 +113,6 @@ class TestUploadNamespace:
 
             recalled = await storage.recall_chunks(limit=10)
             assert len(recalled) >= 1
-            assert all(c.metadata.namespace == "project-alpha" for c in recalled)
+            assert all(c.metadata.namespace == expected_ns for c in recalled)
         finally:
             await storage.close()
