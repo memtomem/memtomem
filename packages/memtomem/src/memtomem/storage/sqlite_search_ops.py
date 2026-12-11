@@ -7,6 +7,7 @@ import logging
 import os
 import sqlite3
 from dataclasses import replace as dataclass_replace
+from datetime import datetime
 from pathlib import Path
 from typing import AsyncIterator, Sequence
 from uuid import UUID
@@ -888,7 +889,7 @@ class SearchOpsMixin:
     async def get_timeline_created_at(
         self,
         *,
-        since=None,
+        since: datetime | None = None,
         namespace_filter: NamespaceFilter | None = None,
         project_context_root: Path | None = None,
     ) -> list[str]:

@@ -74,6 +74,22 @@ class TestTimelineRangeAndActivity:
                 assert body["total"] == 1
                 assert body["chunks"][0]["content"] == "old memory"
                 assert body["has_more"] is False
+
+                # since-only: returns rows on/after since, ignoring days
+                r_since = await client.get(
+                    "/api/timeline",
+                    params={"days": 1, "since": "2026-01-01T00:00:00Z"},
+                )
+                assert r_since.status_code == 200
+                assert [c["content"] for c in r_since.json()["chunks"]] == ["recent memory"]
+
+                # until-only: drops days window and returns all history before until
+                r_until = await client.get(
+                    "/api/timeline",
+                    params={"days": 1, "until": "2024-01-01T00:00:00Z"},
+                )
+                assert r_until.status_code == 200
+                assert [c["content"] for c in r_until.json()["chunks"]] == ["old memory"]
         finally:
             await storage.close()
 

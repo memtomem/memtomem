@@ -85,7 +85,12 @@ async def get_timeline_activity(
 
 @router.get("", response_model=TimelineResponse)
 async def get_timeline(
-    days: int = Query(30, ge=1, le=365),
+    days: int = Query(
+        30,
+        ge=1,
+        le=365,
+        description="Lookback window in days; ignored when since or until is supplied",
+    ),
     since: datetime | None = Query(None, description="Inclusive UTC/offset ISO-8601 start bound"),
     until: datetime | None = Query(None, description="Exclusive UTC/offset ISO-8601 end bound"),
     source: str | None = Query(None),

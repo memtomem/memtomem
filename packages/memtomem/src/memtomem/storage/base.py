@@ -464,6 +464,13 @@ class StorageBackend(Protocol):
         chunk_ids: Sequence[UUID],
         project_context_root: Path | None = None,
     ) -> tuple[int, int]: ...
+    async def get_timeline_created_at(
+        self,
+        *,
+        since: datetime | None = None,
+        namespace_filter: NamespaceFilter | None = None,
+        project_context_root: Path | None = None,
+    ) -> list[str]: ...
 
     # Audit enumeration (independent of search / recall paths)
     #
