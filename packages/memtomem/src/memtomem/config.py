@@ -557,16 +557,28 @@ class IndexingConfig(ConfigModel):
                 dropped.append(norm)
                 continue
             kept.append(norm)
+        fell_back = not kept
         if dropped:
-            key = frozenset(dropped)
+            key = frozenset(dropped) | ({"<fallback>"} if fell_back else set())
             if key not in _WARNED_DROPPED_EXTENSIONS:
                 _WARNED_DROPPED_EXTENSIONS.add(key)
                 import logging
 
-                logging.getLogger(__name__).warning(
-                    "Ignoring reserved internal extension(s) in indexing.supported_extensions: %s",
-                    ", ".join(sorted(key)),
-                )
+                if fell_back:
+                    logging.getLogger(__name__).warning(
+                        "Ignoring reserved internal extension(s) in "
+                        "indexing.supported_extensions: %s "
+                        "(no valid extensions remained; falling back to defaults)",
+                        ", ".join(sorted(set(dropped))),
+                    )
+                else:
+                    logging.getLogger(__name__).warning(
+                        "Ignoring reserved internal extension(s) in "
+                        "indexing.supported_extensions: %s",
+                        ", ".join(sorted(set(dropped))),
+                    )
+        if fell_back:
+            return DEFAULT_SUPPORTED_EXTENSIONS
         return frozenset(kept)
 
     @field_validator(
@@ -1464,8 +1476,11 @@ class ExplicitMem2MemConfig(Mem2MemConfig):
 # (``mem_config``).  All three paths import from here.
 
 
+_VALID_EXTENSION_RE = re.compile(r"^\.[a-z0-9_+-]+$")
+
+
 def _validate_supported_extensions_write(value: object) -> None:
-    """Reject empty sets and reserved internal extensions on write surfaces.
+    """Reject empty, malformed, or reserved internal extensions on write surfaces.
 
     Shared by ``PATCH /api/config``, ``mm config set``, and MCP ``mem_config``
     via ``FIELD_CONSTRAINTS["indexing.supported_extensions"]["write_validator"]``.
@@ -1483,6 +1498,10 @@ def _validate_supported_extensions_write(value: object) -> None:
         norm = normalize_extension(item)
         if norm is None:
             raise ValueError(f"invalid empty extension: {item!r}")
+        if not _VALID_EXTENSION_RE.fullmatch(norm):
+            raise ValueError(
+                f"invalid extension {item!r}: expected a single suffix like '.py' or '.go'"
+            )
         if norm in NEVER_INDEX_EXTENSIONS:
             reserved.append(norm)
             continue

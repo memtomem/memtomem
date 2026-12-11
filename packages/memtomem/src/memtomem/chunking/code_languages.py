@@ -394,8 +394,10 @@ SPECS_BY_EXTENSION: dict[str, TreeSitterLanguageSpec] = {
 }
 
 # Tier 2: Curated code, web, query, and infrastructure extensions handled by
-# GenericCodeChunker (opt-in by default; never includes .txt/.csv/.ini/.cfg so
-# unregistered plain-text guards stay intact until explicitly opted in).
+# GenericCodeChunker (excluded from directory discovery, watcher, and Web UI
+# upload by default; explicit single-file indexing still chunks them; never
+# includes .txt/.csv/.ini/.cfg so unregistered plain-text guards stay intact
+# until explicitly opted in).
 GENERIC_CODE_LANGUAGES: dict[str, str] = {
     ".php": "php",
     ".scala": "scala",

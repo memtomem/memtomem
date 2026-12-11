@@ -437,12 +437,53 @@ class TestGenericAndBoundedCode:
 class TestConfigAndEngineContracts:
     def test_write_validator_rejects_reserved_and_empty(self) -> None:
         constraint = FIELD_CONSTRAINTS["indexing.supported_extensions"]
-        assert coerce_and_validate([".MD", "go", ".py"], constraint) == [".go", ".md", ".py"]
+        assert coerce_and_validate([".MD", "go", ".py", ".c++"], constraint) == [
+            ".c++",
+            ".go",
+            ".md",
+            ".py",
+        ]
         for bad in (".lock", ".tmp", ".bak", "LOCK"):
             with pytest.raises(ValueError, match="reserved internal extension"):
                 coerce_and_validate([".md", bad], constraint)
         with pytest.raises(ValueError, match="at least one extension"):
             coerce_and_validate([], constraint)
+
+    @pytest.mark.parametrize(
+        "malformed",
+        ["*.go", "src/.go", r"src\.go", ".tar.gz", ".go rs", ".", ""],
+    )
+    def test_write_validator_rejects_unmatchable_extensions(self, malformed: str) -> None:
+        constraint = FIELD_CONSTRAINTS["indexing.supported_extensions"]
+        with pytest.raises(ValueError, match="invalid"):
+            coerce_and_validate([".md", malformed], constraint)
+
+    def test_config_json_load_falls_back_to_defaults_when_only_reserved(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        _WARNED_DROPPED_EXTENSIONS.clear()
+        mem_dir = tmp_path / "notes"
+        mem_dir.mkdir()
+        override = tmp_path / "config.json"
+        override.write_text(
+            json.dumps(
+                {
+                    "indexing": {
+                        "memory_dirs": [str(mem_dir)],
+                        "supported_extensions": [".lock"],
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        monkeypatch.setattr("memtomem.config._CONFIG_OVERRIDE_PATH", override)
+        cfg = Mem2MemConfig()
+        with caplog.at_level(logging.WARNING, logger="memtomem.config"):
+            load_config_overrides(cfg, migrate=False)
+        assert cfg.indexing.memory_dirs == [mem_dir]
+        assert cfg.indexing.supported_extensions == DEFAULT_SUPPORTED_EXTENSIONS
+        warnings_text = "\n".join(r.getMessage() for r in caplog.records)
+        assert "falling back to defaults" in warnings_text
 
     def test_config_json_load_drops_reserved_without_losing_memory_dirs(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
