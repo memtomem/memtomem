@@ -25,6 +25,7 @@ def test_nfd_korean_filenames_counted_under_root(tmp_path: Path) -> None:
     assert _count_files_on_disk(root, EXTS, [root]) == 1
 
 
+@pytest.mark.requires_symlinks
 def test_symlinked_root_and_tmp_root_match_own_prefix(tmp_path: Path) -> None:
     real_root = tmp_path / "real_notes"
     real_root.mkdir()
@@ -86,6 +87,38 @@ def test_under_nested_worktree_oserror_zeroes_whole_root(
     assert _count_files_on_disk(root, EXTS, [root]) == 0
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    reason="chmod permission tests require non-root POSIX",
+)
+def test_r_only_subdir_zeroes_count_matching_rglob(tmp_path: Path) -> None:
+    """In an ``r--`` (0o444) directory, ``scandir`` yields entries but ``stat``
+    raises ``PermissionError`` — matching ``rglob`` + ``Path.is_file()`` (#2964)."""
+    root = tmp_path / "root"
+    rx = root / "rx"
+    rx.mkdir(parents=True)
+    (root / "a.md").write_text("a", encoding="utf-8")
+    (rx / "b.md").write_text("b", encoding="utf-8")
+    rx.chmod(0o444)
+    try:
+        with pytest.raises(PermissionError):
+            for fp in root.rglob("*"):
+                fp.is_file()
+        assert _count_files_on_disk(root, EXTS, [root]) == 0
+    finally:
+        rx.chmod(0o755)
+
+
+@pytest.mark.requires_symlinks
+def test_broken_symlink_is_skipped_without_zeroing_root(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "good.md").write_text("ok", encoding="utf-8")
+    (root / "dangling.md").symlink_to(tmp_path / "does-not-exist.md")
+    assert _count_files_on_disk(root, EXTS, [root]) == 1
+
+
+@pytest.mark.requires_symlinks
 def test_symlinked_subdir_not_descended_and_file_symlink_ownership(tmp_path: Path) -> None:
     root_a = tmp_path / "root_a"
     root_b = tmp_path / "root_b"
@@ -130,17 +163,20 @@ def test_nested_memory_dirs_longest_prefix_and_git_worktree_excluded(tmp_path: P
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows directory junction parity test")
 def test_windows_junction_matches_rglob_discovery(tmp_path: Path) -> None:
     root = tmp_path / "root"
-    target = tmp_path / "target"
-    root.mkdir()
-    target.mkdir()
+    inner = root / "inner"
+    external = tmp_path / "external"
+    inner.mkdir(parents=True)
+    external.mkdir()
     (root / "a.md").write_text("a", encoding="utf-8")
-    (target / "b.md").write_text("b", encoding="utf-8")
+    (inner / "in.md").write_text("in", encoding="utf-8")
+    (external / "ext.md").write_text("ext", encoding="utf-8")
 
-    junc = root / "junc"
-    subprocess.run(["cmd", "/c", "mklink", "/J", str(junc), str(target)], check=True)
-    expected = sum(
-        1
-        for fp in root.rglob("*")
-        if fp.is_file() and fp.suffix in EXTS and fp.resolve().is_relative_to(root.resolve())
-    )
-    assert _count_files_on_disk(root, EXTS, [root]) == expected
+    # External junction target resolves outside root -> excluded by ownership check
+    junc_ext = root / "junc_ext"
+    subprocess.run(["cmd", "/c", "mklink", "/J", str(junc_ext), str(external)], check=True)
+    assert _count_files_on_disk(root, EXTS, [root]) == 2
+
+    # Internal junction target resolves inside root -> descended and counted
+    junc_in = root / "junc_in"
+    subprocess.run(["cmd", "/c", "mklink", "/J", str(junc_in), str(inner)], check=True)
+    assert _count_files_on_disk(root, EXTS, [root]) == 3

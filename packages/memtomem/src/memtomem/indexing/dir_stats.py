@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import os
 import stat as stat_module
 from collections.abc import Callable, Collection, Iterable, Sequence
@@ -29,6 +30,11 @@ norm_dir_prefix = _norm_dir_prefix
 _GITDIR_PREFIX = "gitdir:"
 
 _GIT_MARKER_LIMIT = 4096
+
+# Errnos that ``Path.is_file()`` treats as "not a file" (e.g. broken symlink,
+# symlink loop) rather than an unreadable entry (#2964). Everything else
+# (notably ``EACCES`` inside an ``r--`` directory) propagates to return 0.
+_IGNORED_STAT_ERRNOS = frozenset({errno.ENOENT, errno.ENOTDIR, errno.EBADF, errno.ELOOP})
 
 
 def _read_git_marker(path: Path) -> str | None:
@@ -590,10 +596,19 @@ def _count_files_on_disk(
                         child_via_junction = via_junction or entry.is_junction()
                         stack.append((entry.path, child_via_junction))
                         continue
-                    # Run ``is_file`` before the suffix check so an unreadable
-                    # entry zeroes the count even when its suffix would not be
-                    # counted (#2964).
-                    if not entry.is_file(follow_symlinks=True):
+                    # Run ``os.stat`` before the suffix check so an unreadable
+                    # entry (e.g. inside a ``0o444`` directory where ``d_type``
+                    # alone would not raise ``EACCES``) zeroes the count even
+                    # when its suffix would not be counted (#2964). Broken
+                    # symlinks / loops (``_IGNORED_STAT_ERRNOS``) are skipped
+                    # to match ``Path.is_file()``.
+                    try:
+                        st = os.stat(entry.path)
+                    except OSError as exc:
+                        if exc.errno in _IGNORED_STAT_ERRNOS:
+                            continue
+                        raise
+                    if not stat_module.S_ISREG(st.st_mode):
                         continue
                     if Path(entry.name).suffix not in extensions:
                         continue
