@@ -73,3 +73,28 @@ id = "GHSA-fc5q-39xc-vjpf"
 owner = "memtomem"
 reason = "picomatch (npm) ReDoS reached only by compiling an untrusted glob pattern; dev-only, pulled by vitest 5.1.0 and by its dependencies vite, tinyglobby and fdir for the web UI's JS unit tests; no fixed release exists (4.0.7, the latest, is affected); the tests pass no glob of their own and the only glob this repository authors for the run is the include in vitest.config.mjs; the wheel has no tests-js, and the sdist carries its sources and lockfile but no node_modules, so installing memtomem neither installs nor runs picomatch"
 ignoreUntil = 2026-12-20
+
+# orjson 3.11.9 in uv.lock (optional langgraph extra / langchain-memtomem).
+# PYSEC-2026-4403, PYSEC-2026-4405, PYSEC-2026-4406 were disclosed in Dec 2026
+# with no fixed release yet (3.11.9 is the latest on PyPI). Pulled transitively
+# only by langgraph-sdk and langsmith; core memtomem and memtomem[web] do not
+# depend on or import orjson. Remove as soon as a patched orjson is published
+# and uv.lock upgrades to it.
+
+[[exceptions]]
+id = "PYSEC-2026-4403"
+owner = "memtomem"
+reason = "orjson 3.11.9 (PyPI) has no fixed release yet; pulled transitively only by optional langgraph extra (langchain-memtomem -> langgraph-sdk / langsmith); core memtomem and memtomem[web] neither install nor import orjson; remove when patched orjson releases"
+ignoreUntil = 2026-12-25
+
+[[exceptions]]
+id = "PYSEC-2026-4405"
+owner = "memtomem"
+reason = "orjson 3.11.9 (PyPI) has no fixed release yet; pulled transitively only by optional langgraph extra (langchain-memtomem -> langgraph-sdk / langsmith); core memtomem and memtomem[web] neither install nor import orjson; remove when patched orjson releases"
+ignoreUntil = 2026-12-25
+
+[[exceptions]]
+id = "PYSEC-2026-4406"
+owner = "memtomem"
+reason = "orjson 3.11.9 (PyPI) has no fixed release yet; pulled transitively only by optional langgraph extra (langchain-memtomem -> langgraph-sdk / langsmith); core memtomem and memtomem[web] neither install nor import orjson; remove when patched orjson releases"
+ignoreUntil = 2026-12-25
