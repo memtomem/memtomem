@@ -91,9 +91,10 @@ def test_under_nested_worktree_oserror_zeroes_whole_root(
     sys.platform == "win32" or (hasattr(os, "geteuid") and os.geteuid() == 0),
     reason="chmod permission tests require non-root POSIX",
 )
-def test_r_only_subdir_zeroes_count_matching_rglob(tmp_path: Path) -> None:
-    """In an ``r--`` (0o444) directory, ``scandir`` yields entries but ``stat``
-    raises ``PermissionError`` — matching ``rglob`` + ``Path.is_file()`` (#2964)."""
+def test_r_only_subdir_zeroes_count(tmp_path: Path) -> None:
+    """In an ``r--`` (0o444) directory, ``scandir`` yields entries but ``os.stat``
+    raises ``PermissionError``, enforcing the #2964 zero-on-unreadable contract
+    consistently across Python 3.12–3.14+."""
     root = tmp_path / "root"
     rx = root / "rx"
     rx.mkdir(parents=True)
@@ -101,9 +102,6 @@ def test_r_only_subdir_zeroes_count_matching_rglob(tmp_path: Path) -> None:
     (rx / "b.md").write_text("b", encoding="utf-8")
     rx.chmod(0o444)
     try:
-        with pytest.raises(PermissionError):
-            for fp in root.rglob("*"):
-                fp.is_file()
         assert _count_files_on_disk(root, EXTS, [root]) == 0
     finally:
         rx.chmod(0o755)
@@ -115,8 +113,8 @@ def test_r_only_subdir_zeroes_count_matching_rglob(tmp_path: Path) -> None:
 )
 def test_r_only_subdir_containing_only_nested_dir_zeroes_count(tmp_path: Path) -> None:
     """When an ``r--`` (0o444) directory holds only a subdirectory (no files),
-    ``stat`` on that subdirectory entry still raises ``PermissionError`` before
-    descent — matching ``rglob`` + ``Path.is_file()`` (#2964)."""
+    ``os.stat`` on that subdirectory entry still raises ``PermissionError`` before
+    descent, enforcing the #2964 contract consistently across Python versions."""
     root = tmp_path / "root"
     sub = root / "ro" / "sub"
     sub.mkdir(parents=True)
@@ -125,9 +123,6 @@ def test_r_only_subdir_containing_only_nested_dir_zeroes_count(tmp_path: Path) -
     ro = root / "ro"
     ro.chmod(0o444)
     try:
-        with pytest.raises(PermissionError):
-            for fp in root.rglob("*"):
-                fp.is_file()
         assert _count_files_on_disk(root, EXTS, [root]) == 0
     finally:
         ro.chmod(0o755)

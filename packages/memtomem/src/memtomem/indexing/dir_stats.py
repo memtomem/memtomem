@@ -521,10 +521,12 @@ def _count_files_on_disk(
     ``index_path(recursive=True)`` (``p.rglob("*")``), modulo user exclude
     patterns (left out here so the web status fetch stays fast for the dominant
     case — users will hit Reindex anyway, and the badge is informational).
-    Unreadable subdirectories are skipped (matching ``Path.rglob``), while any
-    per-entry ``OSError`` (e.g. ``is_file()`` or root ``scandir`` failure)
-    propagates to the outer handler and returns 0 (#2964) so the badge reads
-    "0 files" rather than crashing or reporting a partial count.
+    Unreadable subdirectories skipped by ``os.scandir`` are ignored, while any
+    per-entry ``os.stat`` error (outside broken-symlink/loop errnos) or root
+    ``scandir`` failure propagates to the outer handler and returns 0 —
+    enforcing the #2964 zero-on-unreadable contract explicitly across Python
+    3.12–3.14+ so the badge reads "0 files" rather than crashing or reporting
+    a partial count.
 
     Nested worktree checkouts *are* excluded, unlike user patterns: the web
     Sources panel renders a non-zero count with no chunks as
@@ -576,14 +578,14 @@ def _count_files_on_disk(
     try:
         scan_root = str(resolve_path(p))
         count = 0
-        # Iterative DFS matching ``p.rglob("*")`` / ``IndexEngine.discover_indexable_files``:
+        # Iterative DFS matching the traversal scope of ``IndexEngine.discover_indexable_files``:
         #   - ``entry.is_dir(follow_symlinks=False)`` is the sole descent
         #     predicate so Windows junctions behave identically to ``rglob``;
         #   - ``via_junction`` propagates through descendants of a junction so
         #     their ownership keys fall back to ``norm_path()``;
-        #   - unreadable subdirectories are skipped (matching ``Path.rglob``),
-        #     while any per-entry ``OSError`` propagates to the outer
-        #     ``except OSError: return 0`` (#2964 contract).
+        #   - unreadable subdirectories are skipped, while per-entry ``os.stat``
+        #     enforces the #2964 ``OSError -> 0`` contract explicitly across
+        #     Python 3.12–3.14+.
         stack: list[tuple[str, bool]] = [(scan_root, False)]
         while stack:
             cur_dir, via_junction = stack.pop()
