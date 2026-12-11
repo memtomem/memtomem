@@ -26,6 +26,11 @@ from pydantic import (
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from memtomem._file_access import inaccessible_path_message, stat_if_present
+from memtomem.chunking.code_languages import (
+    DEFAULT_SUPPORTED_EXTENSIONS,
+    NEVER_INDEX_EXTENSIONS,
+    normalize_extension,
+)
 from memtomem.errors import ConfigPathAccessError
 from memtomem.constants import (
     InvalidNameError,
@@ -33,6 +38,9 @@ from memtomem.constants import (
     validate_writable_namespace,
 )
 from memtomem._runtime_paths import scrub_text
+
+# Process-wide dedupe set for drop+warn messages on reserved internal extensions.
+_WARNED_DROPPED_EXTENSIONS: set[frozenset[str]] = set()
 
 
 @dataclass(frozen=True)
@@ -425,20 +433,7 @@ class IndexingConfig(ConfigModel):
     # stays searchable instead of being held, and is not offered for purge.
     # Not an index root itself (#2833).
     retain_missing_dirs: Annotated[list[Path], APPEND] = Field(default_factory=list)
-    supported_extensions: frozenset[str] = frozenset(
-        {
-            ".md",
-            ".json",
-            ".yaml",
-            ".yml",
-            ".toml",
-            ".py",
-            ".js",
-            ".ts",
-            ".tsx",
-            ".jsx",
-        }
-    )
+    supported_extensions: frozenset[str] = DEFAULT_SUPPORTED_EXTENSIONS
     max_chunk_tokens: int = 512
     # Opt-in exact ceiling, independent of the existing approximate packing goal.
     hard_max_chunk_tokens: int = Field(default=0, ge=0)
@@ -530,6 +525,49 @@ class IndexingConfig(ConfigModel):
     # ``mem_entity_scan(overwrite=True)``. Turning this off keeps the table at
     # whatever a scan last left there.
     extract_entities: bool = True
+
+    @field_validator("supported_extensions", mode="before")
+    @classmethod
+    def normalize_supported_extensions(cls, v: Any) -> Any:
+        """Normalize extensions to lowercase ``'.ext'`` and drop reserved suffixes.
+
+        Reserved internal suffixes (``.lock``, ``.tmp``, ``.bak``) are dropped
+        with a ``logger.warning`` rather than raising ``ValidationError``, so a
+        config file carrying one never causes the loader to discard the entire
+        ``[indexing]`` section (including ``memory_dirs`` and
+        ``exclude_patterns``). Explicit write rejection lives on
+        ``FIELD_CONSTRAINTS["indexing.supported_extensions"]["write_validator"]``.
+        """
+        if v is None or isinstance(v, (str, bytes)):
+            return v
+        try:
+            items = list(v)
+        except TypeError:
+            return v
+        kept: list[str] = []
+        dropped: list[str] = []
+        for item in items:
+            if not isinstance(item, str):
+                kept.append(item)
+                continue
+            norm = normalize_extension(item)
+            if norm is None:
+                continue
+            if norm in NEVER_INDEX_EXTENSIONS:
+                dropped.append(norm)
+                continue
+            kept.append(norm)
+        if dropped:
+            key = frozenset(dropped)
+            if key not in _WARNED_DROPPED_EXTENSIONS:
+                _WARNED_DROPPED_EXTENSIONS.add(key)
+                import logging
+
+                logging.getLogger(__name__).warning(
+                    "Ignoring reserved internal extension(s) in indexing.supported_extensions: %s",
+                    ", ".join(sorted(key)),
+                )
+        return frozenset(kept)
 
     @field_validator(
         "max_chunk_tokens",
@@ -1426,6 +1464,39 @@ class ExplicitMem2MemConfig(Mem2MemConfig):
 # (``mem_config``).  All three paths import from here.
 
 
+def _validate_supported_extensions_write(value: object) -> None:
+    """Reject empty sets and reserved internal extensions on write surfaces.
+
+    Shared by ``PATCH /api/config``, ``mm config set``, and MCP ``mem_config``
+    via ``FIELD_CONSTRAINTS["indexing.supported_extensions"]["write_validator"]``.
+    Normalizes entries in place to sorted lowercase ``'.ext'`` strings so every
+    write surface persists canonical values.
+    """
+    if not isinstance(value, list):
+        raise ValueError("supported_extensions must be a list of extension strings")
+    normalized: list[str] = []
+    seen: set[str] = set()
+    reserved: list[str] = []
+    for item in value:
+        if not isinstance(item, str):
+            raise ValueError(f"extension must be a string, got {type(item).__name__}")
+        norm = normalize_extension(item)
+        if norm is None:
+            raise ValueError(f"invalid empty extension: {item!r}")
+        if norm in NEVER_INDEX_EXTENSIONS:
+            reserved.append(norm)
+            continue
+        if norm not in seen:
+            seen.add(norm)
+            normalized.append(norm)
+    if reserved:
+        joined = ", ".join(sorted(set(reserved)))
+        raise ValueError(f"reserved internal extension(s) cannot be indexed: {joined}")
+    if not normalized:
+        raise ValueError("at least one extension is required")
+    value[:] = sorted(normalized)
+
+
 def _validate_exclude_patterns(value: object) -> None:
     """Reject empty strings, duplicates, and malformed pathspec patterns.
 
@@ -1596,6 +1667,11 @@ FIELD_CONSTRAINTS: dict[str, dict] = {
         "type": list,
         "item_type": str,
         "validator": _validate_exclude_patterns,
+    },
+    "indexing.supported_extensions": {
+        "type": list,
+        "item_type": str,
+        "write_validator": _validate_supported_extensions_write,
     },
     "indexing.auto_discover": {"type": bool},
     "indexing.auto_summarize": {"type": bool},
@@ -2530,7 +2606,10 @@ def assign_section_fields(section_obj: object, updates: Mapping[str, object]) ->
     fields_set = section_obj.model_fields_set if isinstance(section_obj, BaseModel) else None
     old_fields_set = fields_set.copy() if fields_set is not None else None
     for key, value in updates.items():
-        setattr(section_obj, key, value)
+        if isinstance(old_values[key], frozenset) and isinstance(value, (list, tuple, set)):
+            setattr(section_obj, key, frozenset(value))
+        else:
+            setattr(section_obj, key, value)
     invalid = section_invariant_error(section_obj, updates.keys())
     if invalid is None and _refuse_relative_paths:
         try:

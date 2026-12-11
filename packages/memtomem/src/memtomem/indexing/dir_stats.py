@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from memtomem.chunking.code_languages import NEVER_INDEX_EXTENSIONS
 from memtomem.config import (
     categorize_memory_dir,
     memory_dir_kind,
@@ -560,6 +561,9 @@ def _count_files_on_disk(
     """
     from memtomem.storage.sqlite_helpers import fold_path_form, norm_path
 
+    normalized_extensions = frozenset(ext.lower() for ext in extensions) - NEVER_INDEX_EXTENSIONS
+    if not normalized_extensions:
+        return 0
     worktree_cache: WorktreeMemo = {}
     configured = list(memory_dirs)
     roots = configured or [p]
@@ -619,7 +623,7 @@ def _count_files_on_disk(
                         continue
                     if not stat_module.S_ISREG(st.st_mode):
                         continue
-                    if Path(entry.name).suffix not in extensions:
+                    if Path(entry.name).suffix.lower() not in normalized_extensions:
                         continue
                     entry_path = Path(entry.path)
                     key = (

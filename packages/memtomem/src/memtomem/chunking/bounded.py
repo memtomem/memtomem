@@ -17,6 +17,16 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from memtomem.chunking.base import split_source_lines
+from memtomem.chunking.code_languages import (
+    JS_EXTENSIONS,
+    PYTHON_EXTENSIONS,
+    TS_EXTENSIONS,
+    TSX_EXTENSIONS,
+    TreeSitterLanguageSpec,
+    language_for_extension,
+    spec_for_extension,
+)
+from memtomem.chunking.treesitter_code import extract_treesitter_node_name, parse_with_spec
 from memtomem.models import Chunk, ChunkMetadata, ChunkType
 
 if TYPE_CHECKING:
@@ -391,11 +401,12 @@ def _python_structure(text: str, lines: list[int]) -> tuple[list[_Symbol], set[i
 def _javascript_structure(path: Path, text: str) -> tuple[list[_Symbol], set[int]]:
     from tree_sitter import Language, Parser
 
-    if path.suffix in {".ts", ".tsx"}:
+    suffix = path.suffix.lower()
+    if suffix in TS_EXTENSIONS:
         import tree_sitter_typescript as grammar
 
         language = (
-            grammar.language_tsx() if path.suffix == ".tsx" else grammar.language_typescript()
+            grammar.language_tsx() if suffix in TSX_EXTENSIONS else grammar.language_typescript()
         )
     else:
         import tree_sitter_javascript as js_grammar
@@ -454,6 +465,57 @@ def _javascript_structure(path: Path, text: str) -> tuple[list[_Symbol], set[int
                 )
             )
     return symbols, statements
+
+
+def _treesitter_structure(
+    spec: TreeSitterLanguageSpec, text: str, *, suffix: str
+) -> tuple[list[_Symbol], set[int], str]:
+    raw = text.encode("utf-8")
+    tree, active_spec = parse_with_spec(spec, raw, suffix)
+    if tree.root_node.has_error:
+        raise ValueError(f"invalid {active_spec.name} syntax")
+    needed: set[int] = {0}
+    nodes = [tree.root_node]
+    while nodes:
+        node = nodes.pop()
+        needed.update((node.start_byte, node.end_byte))
+        nodes.extend(node.named_children)
+    offsets = {0: 0}
+    byte = 0
+    for index, char in enumerate(text):
+        byte += len(char.encode("utf-8"))
+        if byte in needed:
+            offsets[byte] = index + 1
+    symbols: list[_Symbol] = []
+    statements: set[int] = set()
+    stack = [tree.root_node]
+    while stack:
+        node = stack.pop()
+        stack.extend(reversed(node.named_children))
+        start, end = offsets[node.start_byte], offsets[node.end_byte]
+        if node.type.endswith(("statement", "declaration", "definition", "item")):
+            statements.add(start)
+        if node.type in active_spec.symbol_types:
+            name = extract_treesitter_node_name(node, raw, active_spec) or node.type
+            body = None
+            for body_field in active_spec.body_fields:
+                body = node.child_by_field_name(body_field)
+                if body is not None:
+                    break
+            signature_end = offsets[body.start_byte] if body is not None else min(end, start + 1000)
+            is_class = node.type in active_spec.class_types
+            if node.type == "template_declaration":
+                is_class = any(c.type in active_spec.class_types for c in node.named_children)
+            symbols.append(
+                _Symbol(
+                    start,
+                    end,
+                    name,
+                    text[start:signature_end][:4000],
+                    kind="class" if is_class else "function",
+                )
+            )
+    return symbols, statements, active_spec.name
 
 
 def _enclosing_symbols(symbols: list[_Symbol], start: int, end: int) -> tuple[_Symbol, ...]:
@@ -552,12 +614,17 @@ def chunk_code(
     lines.extend(i + 1 for i, char in enumerate(text) if char == "\n")
     if lines[-1] != len(text):
         lines.append(len(text))
+    suffix = path.suffix.lower()
+    lang_name = language_for_extension(suffix)
     try:
-        symbols, statements = (
-            _python_structure(text, lines)
-            if path.suffix == ".py"
-            else _javascript_structure(path, text)
-        )
+        if suffix in PYTHON_EXTENSIONS:
+            symbols, statements = _python_structure(text, lines)
+        elif suffix in JS_EXTENSIONS | TS_EXTENSIONS:
+            symbols, statements = _javascript_structure(path, text)
+        elif (spec := spec_for_extension(suffix)) is not None:
+            symbols, statements, lang_name = _treesitter_structure(spec, text, suffix=suffix)
+        else:
+            symbols, statements = [], set()
     except (ImportError, IndexError, SyntaxError, ValueError, RecursionError):
         # ``IndexError``: a parser that counts lines differently from the
         # ``\n``-built table above can index past it. Semantic boundaries are
@@ -607,15 +674,20 @@ def chunk_code(
         enclosing = _enclosing_symbols(symbols, start, end)
         kind = ChunkType.RAW_TEXT
         if enclosing:
-            kind = (
-                (
+            if suffix in PYTHON_EXTENSIONS:
+                kind = (
                     ChunkType.PYTHON_CLASS
                     if enclosing[-1].kind == "class"
                     else ChunkType.PYTHON_FUNCTION
                 )
-                if path.suffix == ".py"
-                else ChunkType.JS_FUNCTION
-            )
+            elif suffix in JS_EXTENSIONS | TS_EXTENSIONS:
+                kind = ChunkType.JS_FUNCTION
+            else:
+                kind = (
+                    ChunkType.CODE_CLASS
+                    if enclosing[-1].kind == "class"
+                    else ChunkType.CODE_FUNCTION
+                )
         result.append(
             Chunk(
                 content=text[start:end],
@@ -629,9 +701,7 @@ def chunk_code(
                         (start > 0 and text[start - 1] != "\n")
                         or (end < len(text) and text[end - 1] != "\n")
                     ),
-                    language="python"
-                    if path.suffix == ".py"
-                    else ("typescript" if path.suffix in {".ts", ".tsx"} else "javascript"),
+                    language=lang_name,
                 ),
             )
         )
@@ -644,7 +714,9 @@ def chunk_code(
         seen[hierarchy] += 1
         nearby = text[max(0, start - 2000) : start].splitlines()[-6:]
         comments = "\n".join(
-            line.strip() for line in nearby if line.lstrip().startswith(("#", "//", "/*", "*"))
+            line.strip()
+            for line in nearby
+            if line.lstrip().startswith(("#", "//", "/*", "*", "--"))
         )
         # Position-independent for the reason spelled out in ``bound_chunks``:
         # a line range in the embedded description turns any edit above a chunk

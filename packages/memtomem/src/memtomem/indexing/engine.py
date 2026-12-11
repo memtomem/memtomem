@@ -26,6 +26,7 @@ from typing import IO, TYPE_CHECKING, Any, Literal, TypedDict, cast
 
 import pathspec
 
+from memtomem.chunking.code_languages import ALL_CODE_EXTENSIONS, NEVER_INDEX_EXTENSIONS
 from memtomem.chunking.registry import ChunkerRegistry, build_chunker_registry
 from memtomem.constants import InvalidNameError, validate_writable_namespace
 from memtomem.config import (
@@ -687,6 +688,11 @@ class IndexEngine:
         # path is not, and is re-taken per call.
         self._chunk_tokenizer_path: Path | None = None
         self._registry = registry or build_chunker_registry(config)
+        if self._registry.has_dynamic_fallback:
+            # Bind a live provider so hot-reload / section replacement
+            # (``index_engine._config = new_cfg.indexing``) updates dynamic
+            # opt-in extensions immediately without a restart.
+            self._registry.bind_config_provider(lambda: self._config)
         # Level L3 of the memory-file lock order (see ``context._atomic``
         # module docstring): the per-file sidecar (L2) is acquired ABOVE this
         # lock, never below, so no path ever waits on a sidecar while holding
@@ -1334,15 +1340,13 @@ class IndexEngine:
                 chunk.created_at = chunk.metadata.entry_created_at
         return chunks
 
+    def active_extensions(self) -> frozenset[str]:
+        """Lowercase extensions currently eligible for discovery, stats, and upload."""
+        configured = frozenset(ext.lower() for ext in self._config.supported_extensions)
+        return (self._registry.supported_extensions() & configured) - NEVER_INDEX_EXTENSIONS
+
     def _chunk_projected_content(self, file_path: Path, content: str) -> list[Chunk]:
-        if self._config.hard_max_chunk_tokens and file_path.suffix.lower() in {
-            ".py",
-            ".js",
-            ".jsx",
-            ".ts",
-            ".tsx",
-            ".mjs",
-        }:
+        if self._config.hard_max_chunk_tokens and file_path.suffix.lower() in ALL_CODE_EXTENSIONS:
             from memtomem.chunking.bounded import chunk_code
 
             return chunk_code(
@@ -4659,7 +4663,7 @@ class IndexEngine:
     def _discover_files(
         self, directory: Path, recursive: bool, *, index_roots: IndexRoots | None = None
     ) -> list[Path]:
-        supported = self._registry.supported_extensions() & self._config.supported_extensions
+        supported = self.active_extensions()
         user_spec = self._get_user_exclude_spec()
         # Every candidate is judged against every root, so normalise each root
         # once for this walk, not once per file (#2966). A caller that also
@@ -4691,7 +4695,7 @@ class IndexEngine:
             for fp in directory.rglob("*"):
                 if not fp.is_file():
                     continue
-                if fp.suffix not in supported:
+                if fp.suffix.lower() not in supported:
                     continue
                 rel = fp.relative_to(directory)
                 if any(self._is_excluded_part(part) for part in rel.parts):
@@ -4700,11 +4704,14 @@ class IndexEngine:
                     continue
                 files.append(fp)
         else:
-            for ext in supported:
-                for fp in directory.glob(f"*{ext}"):
-                    if is_excluded(fp, fp.relative_to(directory)):
-                        continue
-                    files.append(fp)
+            for fp in directory.iterdir():
+                if not fp.is_file():
+                    continue
+                if fp.suffix.lower() not in supported:
+                    continue
+                if is_excluded(fp, fp.relative_to(directory)):
+                    continue
+                files.append(fp)
         return sorted(files)
 
 

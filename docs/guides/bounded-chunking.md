@@ -34,12 +34,16 @@ retroactively rewrite the database. An ONNX truncation cap smaller than
 migrate the embedding policy. The existing BGE-M3 profile with
 `embedding.max_sequence_tokens=0` can retain that policy unchanged.
 
-Python is partitioned at classes/functions/methods, then statements and lines.
-Imports, decorators, comments, module constants and trailing text are retained.
-JavaScript/TypeScript use optional tree-sitter parsing, including TSX grammar.
-Descriptions include enclosing symbols, signatures, Python docstrings and nearby
-comments. Syntax errors or missing parsers fall back to original text splitting.
-Splitting uses original Unicode character slices, never decoded token IDs.
+Python (`.py`, `.pyi`) is partitioned at classes/functions/methods, then
+statements and lines. Imports, decorators, comments, module constants and
+trailing text are retained. JavaScript/TypeScript (`.js`, `.jsx`, `.mjs`,
+`.cjs`, `.ts`, `.tsx`, `.mts`, `.cts`) and Tier-1B languages (Go, Rust, Java,
+C/C++, C#, Kotlin, Swift, Ruby, Bash) use optional tree-sitter parsing
+(including TSX grammar and C→C++ retry for `.h` headers). Tier-2 code
+extensions and syntax errors or missing parsers fall back to original text
+splitting. Descriptions include enclosing symbols, signatures, Python
+docstrings and nearby comments. Splitting uses original Unicode character
+slices, never decoded token IDs.
 
 Oversized JSON containers are divided by JSON Pointer. Long string values are
 decoded and split at their internal lines where possible. Their line references
