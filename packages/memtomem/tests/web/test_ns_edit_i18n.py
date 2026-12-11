@@ -24,7 +24,7 @@ def test_namespace_actions_translate_without_losing_edit_values(page) -> None:
         delete_button = card.locator(".btn-danger")
         assert delete_button.inner_text() == "삭제"
 
-        card.locator(".ns-actions button").filter(has_text="Edit").click()
+        card.locator(".ns-actions button").filter(has_text="편집").click()
         form = card.locator(".ns-edit-form")
         form.wait_for(timeout=5_000)
         cancel_button = form.locator(".ns-edit-cancel")

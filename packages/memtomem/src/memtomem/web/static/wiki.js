@@ -326,16 +326,27 @@ async function _doWikiCommit(force) {
   }
 }
 
+let _wikiFilterQuery = '';
+
 function _renderWikiList() {
   const listEl = qs('wiki-list');
   if (!listEl || !_wikiData) return;
-  const items = _wikiData.items || [];
-  if (!items.length) {
+  const allItems = _wikiData.items || [];
+  if (!allItems.length) {
     listEl.innerHTML = emptyState(
       '📭',
       t('settings.ctx.wiki_no_assets'),
       t('settings.ctx.wiki_no_assets_hint'),
     );
+    return;
+  }
+  const q = (_wikiFilterQuery || '').trim().toLowerCase();
+  const items = q
+    ? allItems.filter((it) =>
+        (it.name || '').toLowerCase().includes(q) || (it.type || '').toLowerCase().includes(q))
+    : allItems;
+  if (!items.length) {
+    listEl.innerHTML = emptyState('🔍', t('settings.ctx.wiki_filter_no_match'));
     return;
   }
   const order = ['skills', 'agents', 'commands'];
@@ -1151,8 +1162,11 @@ function _renderWikiDetail() {
   );
   const vendors = (item && item.vendors) || [];
   let html = '<div class="wiki-detail-head">';
+  html += '<div class="wiki-detail-title-row">';
   html += `<h3 class="wiki-detail-name">${escapeHtml(name)} `
     + `<span class="wiki-detail-type">${escapeHtml(_wikiTypeLabel(type))}</span></h3>`;
+  html += `<button type="button" id="wiki-detail-close-btn" class="btn-ghost btn-xs" title="${escapeHtml(t('settings.ctx.close_detail'))}" aria-label="${escapeHtml(t('settings.ctx.close_detail'))}">✕</button>`;
+  html += '</div>';
   if (vendors.length) {
     html += `<label class="wiki-vendor-row"><span>${escapeHtml(t('settings.ctx.wiki_vendor'))}</span>`;
     html += '<select class="wiki-vendor-select" id="wiki-vendor-select">';
@@ -1176,6 +1190,16 @@ function _renderWikiDetail() {
   html += '</div><div id="wiki-vendor-view"></div>';
   el.innerHTML = html;
   show(el);
+  qs('wiki-detail-close-btn')?.addEventListener('click', () => {
+    _wikiActive = null;
+    _wikiView = null;
+    _wikiCanonical = null;
+    _wikiCanonEditing = false;
+    _wikiCanonDraft = null;
+    hide(el);
+    el.innerHTML = '';
+    qs('wiki-list')?.querySelectorAll('.wiki-item.active').forEach((b) => b.classList.remove('active'));
+  });
   _renderWikiCanonicalEditor();
   _renderWikiVendorView();
   _bindWikiInstallAction();
@@ -1257,6 +1281,10 @@ async function loadWikiDetail(type, name) {
   // options (no-op when already cached or not in dev mode).
   if (_wikiDevMode()) await _wikiEnsureProjects();
   _renderWikiDetail();
+  const detailEl = qs('wiki-detail');
+  if (detailEl && typeof detailEl.scrollIntoView === 'function') {
+    try { detailEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); } catch { /* ignore */ }
+  }
   // Editor-B: load the artifact-level canonical read pane (dev-tier; the GET only
   // mounts in dev). Independent of the per-vendor view below.
   if (_wikiDevMode()) await _loadWikiCanonical(type, name);
@@ -1295,7 +1323,9 @@ async function loadWiki() {
       const detail = await _wikiErrDetail(res);
       _wikiData = null;
       _wikiAbsent = false;
-      listEl.innerHTML = '';
+      listEl.innerHTML = `<div class="empty-state"><span>${escapeHtml(t('settings.ctx.wiki_load_failed', { error: detail }))}</span> `
+        + `<button type="button" class="btn-ghost btn-xs wiki-retry-btn">${escapeHtml(t('common.retry'))}</button></div>`;
+      listEl.querySelector('.wiki-retry-btn')?.addEventListener('click', () => loadWiki());
       if (typeof showToast === 'function') {
         showToast(t('settings.ctx.wiki_load_failed', { error: detail }), 'error');
       }
@@ -1311,12 +1341,21 @@ async function loadWiki() {
     if (_wikiIsAbort(err) || seq !== _wikiListSeq) return;
     _wikiData = null;
     _wikiAbsent = false;
-    listEl.innerHTML = '';
+    const errMsg = String((err && err.message) || err);
+    listEl.innerHTML = `<div class="empty-state"><span>${escapeHtml(t('settings.ctx.wiki_load_failed', { error: errMsg }))}</span> `
+      + `<button type="button" class="btn-ghost btn-xs wiki-retry-btn">${escapeHtml(t('common.retry'))}</button></div>`;
+    listEl.querySelector('.wiki-retry-btn')?.addEventListener('click', () => loadWiki());
     if (typeof showToast === 'function') {
-      showToast(t('settings.ctx.wiki_load_failed', { error: String((err && err.message) || err) }), 'error');
+      showToast(t('settings.ctx.wiki_load_failed', { error: errMsg }), 'error');
     }
   }
 }
+
+qs('wiki-refresh-btn')?.addEventListener('click', () => loadWiki());
+qs('wiki-filter-input')?.addEventListener('input', (e) => {
+  _wikiFilterQuery = e.target.value || '';
+  _renderWikiList();
+});
 
 // Repaint cached content in the newly selected language (i18n-dynamic-render).
 window.addEventListener('langchange', () => {

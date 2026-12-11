@@ -1102,15 +1102,13 @@ window.addEventListener('langchange', () => {
   // active, and the raw-key labels must be repaired before the user first
   // opens the gateway.
   _ctxApplySimpleMode();
-  // Gateway sections now live under ``#tab-context-gateway`` (#962). Keep
-  // the legacy ``#tab-settings`` check as a fallback so a partial revert
-  // doesn't silently disable the langchange re-render — drop it once the
-  // sections live only under the Gateway tab.
+  // Gateway sections live exclusively under ``#tab-context-gateway`` (#962).
+  // Since ``switchSettingsSection`` scopes ``.active`` per tab host, a hidden
+  // gateway section stays ``.active`` while ``#tab-settings`` is open — so only
+  // re-render gateway panels on ``langchange`` when ``#tab-context-gateway`` is
+  // actually active.
   const gatewayTab = document.getElementById('tab-context-gateway');
-  const settingsTab = document.getElementById('tab-settings');
-  const hostActive =
-    (gatewayTab && gatewayTab.classList.contains('active'))
-    || (settingsTab && settingsTab.classList.contains('active'));
+  const hostActive = !!(gatewayTab && gatewayTab.classList.contains('active'));
   if (!hostActive) return;
 
   // rank 11: the hoisted control bar's labels are inline ``t()`` (active-project

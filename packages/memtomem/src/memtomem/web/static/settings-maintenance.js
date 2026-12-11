@@ -247,16 +247,17 @@ async function doMerge(rowEl, keepId, deleteIds) {
   try {
     await api('POST', '/api/dedup/merge', { keep_id: keepId, delete_ids: deleteIds });
     showToast(t('toast.dupes_merged'), 'success');
+    rowEl.classList.add('dedup-row-resolved');
     rowEl.style.opacity = '0.45';
     // Bug #5: remove deleted chunks from search results
     STATE.lastResults = STATE.lastResults.filter(r => !deleteIds.includes(String(r.chunk.id)));
     renderResults(STATE.lastResults);
     _markDataStale();
-    // Bug #12: update dedup summary count (through the shared helper so
-    // the pluralized wording tracks the new count too)
+    // Bug #12: update dedup summary count using unresolved rows so consecutive
+    // merges/skips decrement accurately instead of staying at N-1.
     const summaryEl = qs('dedup-list')?.querySelector('.dedup-summary');
     if (summaryEl) {
-      const remaining = qs('dedup-list').querySelectorAll('.dedup-row').length - 1;
+      const remaining = qs('dedup-list').querySelectorAll('.dedup-row:not(.dedup-row-resolved)').length;
       _setDedupSummaryText(summaryEl, Math.max(0, remaining));
     }
     loadStats();
@@ -304,6 +305,7 @@ async function runDecayScan() {
   if (srcFilter) params.set('source_filter', srcFilter);
 
   const scanBtn = qs('decay-scan-btn');
+  hide(qs('decay-msg'));
   btnLoading(scanBtn, true);
   try {
     const data = await api('GET', `/api/decay/scan?${params}`);
@@ -357,6 +359,8 @@ async function runDecayExpire() {
     qs('decay-r-expired').textContent = data.expired_chunks;
     qs('decay-r-deleted').textContent = data.deleted_chunks;
     show(qs('decay-result'));
+    _decayPreviewSignature = null;
+    expireBtn.disabled = true;
     showToast(t('toast.expired_count', { count: data.deleted_chunks }), 'success');
     // Bug #6: clear search results since we don't know which chunks were deleted
     if (data.deleted_chunks > 0) {
@@ -437,19 +441,36 @@ async function runExportPreview() {
   }
 }
 
-function runExportDownload() {
+async function runExportDownload() {
   if (_exportPreviewSignature !== _exportSignature()) {
     _invalidateExportPreview();
     setMsg(qs('exp-msg'), t('settings.export.preview_required'), true);
     return;
   }
-  const url = `/api/export?${_exportParams()}`;
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = 'memtomem_export.json';
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
+  const btn = qs('exp-download-btn');
+  hide(qs('exp-msg'));
+  btnLoading(btn, true);
+  try {
+    const res = await fetch(`/api/export?${_exportParams()}`);
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: res.statusText }));
+      throw new Error(typeof err.detail === 'string' ? err.detail : res.statusText);
+    }
+    const blob = await res.blob();
+    const objUrl = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = objUrl;
+    a.download = 'memtomem_export.json';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(objUrl), 5000);
+  } catch (err) {
+    showToast(t('settings.export.download_failed', { error: err.message }), 'error');
+    setMsg(qs('exp-msg'), t('settings.export.download_failed', { error: err.message }), true);
+  } finally {
+    btnLoading(btn, false);
+  }
 }
 
 ['exp-source', 'exp-tag', 'exp-since', 'exp-namespace'].forEach(id => {
@@ -564,6 +585,7 @@ qs('reset-btn').addEventListener('click', async () => {
     message: t('settings.reset.confirm_message'),
     warningText: t('settings.reset.backup_hint'),
     confirmText: t('settings.reset.confirm_btn'),
+    danger: true,
   });
   if (!ok) return;
 
@@ -599,11 +621,4 @@ qs('reset-btn').addEventListener('click', async () => {
   }
 });
 
-// Load chunk count when reset section becomes visible
-const _resetObserver = new MutationObserver(() => {
-  const section = document.getElementById('settings-reset');
-  if (section && !section.hidden && section.classList.contains('active')) {
-    loadResetInfo();
-  }
-});
-_resetObserver.observe(document.getElementById('settings-reset'), { attributes: true });
+// Loaded on demand via switchSettingsSection('reset') in app.js (no MutationObserver).

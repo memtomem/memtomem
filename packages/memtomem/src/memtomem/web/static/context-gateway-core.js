@@ -746,6 +746,10 @@ function _ctxOpenInAdvanced(section) {
   }
 }
 
+document.getElementById('ctx-simple-active-chip')?.addEventListener('click', () => {
+  if (_ctxSimpleMode) _ctxOpenInAdvanced();
+});
+
 // Apply the persisted flag once at load. The script tag sits at the end of
 // ``index.html`` so the gateway tab markup already exists; the tab itself is
 // ``hidden`` until activated, so toggling the class now causes no flash.

@@ -591,7 +591,7 @@ async function loadCtxProjects() {
         if (seq === _ctxProjectsSeq && requestedScope === _ctxTargetScope) {
           _ctxPortalRuntimesMap[enriched.scopeId] = enriched.runtimes;
           if (enriched.unavailable) _ctxPortalRuntimesUnavailable[enriched.scopeId] = true;
-          _ctxPortalRenderRows();
+          if (_ctxPortalEditingId === null) _ctxPortalRenderRows();
           // The heading chips read the ACTIVE scope's runtimes from the same
           // map — the roster-first paint rendered them from an empty map, so
           // repaint once its data lands or they stay greyed for the run.
@@ -610,7 +610,7 @@ async function loadCtxProjects() {
     }
 
     _ctxPortalRenderHeadingChips();
-    _ctxPortalRenderRows();
+    if (_ctxPortalEditingId === null) _ctxPortalRenderRows();
     // Fire-and-forget the cross-project drift check (#1649). Not awaited: the
     // board is already painted and status-all runs sequential per-project git
     // work, so the drift badge fills in when it resolves. Gated on
