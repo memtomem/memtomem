@@ -169,8 +169,8 @@ class GenericCodeChunker:
             if _estimate_tokens(candidate_text) <= max_tokens:
                 group_end = blk_end
             else:
-                assert group_end is not None
-                emit_range(group_start, group_end)
+                if group_end is not None:
+                    emit_range(group_start, group_end)
                 group_start, group_end = blk_start, blk_end
 
         if group_start is not None and group_end is not None:

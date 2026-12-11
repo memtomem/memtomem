@@ -2824,8 +2824,8 @@ async function loadDashboard() {
     _applyBootstrapOrientation(bootstrap);
 
     const allSources = Array.isArray(stats.home_sources) ? stats.home_sources : [];
-    if (cfg && cfg.indexing && Array.isArray(cfg.indexing.supported_extensions)) {
-      _syncUploadExtensions(cfg.indexing.supported_extensions);
+    if (configData && configData.indexing && Array.isArray(configData.indexing.supported_extensions)) {
+      _syncUploadExtensions(configData.indexing.supported_extensions);
     }
     const recentSources = Array.isArray(stats.home_recent_sources) && stats.home_recent_sources.length
       ? stats.home_recent_sources
