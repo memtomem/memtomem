@@ -16,6 +16,7 @@ from memtomem.config import (
     memory_dir_kind,
     provider_for_category,
 )
+from memtomem.storage.sqlite_helpers import WINERROR_CANT_RESOLVE_FILENAME
 from memtomem.storage.sqlite_helpers import norm_dir_prefix as _norm_dir_prefix
 from memtomem.storage.sqlite_helpers import resolve_path
 
@@ -31,10 +32,12 @@ _GITDIR_PREFIX = "gitdir:"
 
 _GIT_MARKER_LIMIT = 4096
 
-# Errnos that ``Path.is_file()`` treats as "not a file" (e.g. broken symlink,
-# symlink loop) rather than an unreadable entry (#2964). Everything else
-# (notably ``EACCES`` inside an ``r--`` directory) propagates to return 0.
+# Errnos and Windows winerrors that ``Path.is_file()`` treats as "not a file"
+# (e.g. broken symlink, symlink loop, not-ready drive) rather than an
+# unreadable entry (#2964). Everything else (notably ``EACCES`` inside an
+# ``r--`` directory) propagates to return 0.
 _IGNORED_STAT_ERRNOS = frozenset({errno.ENOENT, errno.ENOTDIR, errno.EBADF, errno.ELOOP})
+_IGNORED_STAT_WINERRORS = frozenset({21, 123, WINERROR_CANT_RESOLVE_FILENAME})
 
 
 def _read_git_marker(path: Path) -> str | None:
@@ -592,22 +595,26 @@ def _count_files_on_disk(
                 continue
             with it:
                 for entry in it:
+                    # Run ``os.stat`` before descent and before the suffix
+                    # check so any unreadable entry — file or subdirectory
+                    # inside a ``0o444`` directory where ``d_type`` alone would
+                    # not raise ``EACCES`` — zeroes the count (#2964). Broken
+                    # symlinks / loops (``_IGNORED_STAT_ERRNOS`` / Windows
+                    # ``_IGNORED_STAT_WINERRORS``) are skipped to match
+                    # ``Path.is_file()``.
+                    try:
+                        st = os.stat(entry.path)
+                    except OSError as exc:
+                        if (
+                            exc.errno in _IGNORED_STAT_ERRNOS
+                            or getattr(exc, "winerror", None) in _IGNORED_STAT_WINERRORS
+                        ):
+                            continue
+                        raise
                     if entry.is_dir(follow_symlinks=False):
                         child_via_junction = via_junction or entry.is_junction()
                         stack.append((entry.path, child_via_junction))
                         continue
-                    # Run ``os.stat`` before the suffix check so an unreadable
-                    # entry (e.g. inside a ``0o444`` directory where ``d_type``
-                    # alone would not raise ``EACCES``) zeroes the count even
-                    # when its suffix would not be counted (#2964). Broken
-                    # symlinks / loops (``_IGNORED_STAT_ERRNOS``) are skipped
-                    # to match ``Path.is_file()``.
-                    try:
-                        st = os.stat(entry.path)
-                    except OSError as exc:
-                        if exc.errno in _IGNORED_STAT_ERRNOS:
-                            continue
-                        raise
                     if not stat_module.S_ISREG(st.st_mode):
                         continue
                     if Path(entry.name).suffix not in extensions:

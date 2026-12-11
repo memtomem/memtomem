@@ -109,6 +109,30 @@ def test_r_only_subdir_zeroes_count_matching_rglob(tmp_path: Path) -> None:
         rx.chmod(0o755)
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    reason="chmod permission tests require non-root POSIX",
+)
+def test_r_only_subdir_containing_only_nested_dir_zeroes_count(tmp_path: Path) -> None:
+    """When an ``r--`` (0o444) directory holds only a subdirectory (no files),
+    ``stat`` on that subdirectory entry still raises ``PermissionError`` before
+    descent — matching ``rglob`` + ``Path.is_file()`` (#2964)."""
+    root = tmp_path / "root"
+    sub = root / "ro" / "sub"
+    sub.mkdir(parents=True)
+    (root / "good.md").write_text("good", encoding="utf-8")
+    (sub / "x.md").write_text("x", encoding="utf-8")
+    ro = root / "ro"
+    ro.chmod(0o444)
+    try:
+        with pytest.raises(PermissionError):
+            for fp in root.rglob("*"):
+                fp.is_file()
+        assert _count_files_on_disk(root, EXTS, [root]) == 0
+    finally:
+        ro.chmod(0o755)
+
+
 @pytest.mark.requires_symlinks
 def test_broken_symlink_is_skipped_without_zeroing_root(tmp_path: Path) -> None:
     root = tmp_path / "root"
