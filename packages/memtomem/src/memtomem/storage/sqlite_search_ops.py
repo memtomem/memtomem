@@ -7,6 +7,7 @@ import logging
 import os
 import sqlite3
 from dataclasses import replace as dataclass_replace
+from datetime import datetime
 from pathlib import Path
 from typing import AsyncIterator, Sequence
 from uuid import UUID
@@ -884,6 +885,37 @@ class SearchOpsMixin:
                 params,
             ).fetchall()
         return [self._row_to_chunk(row) for row in rows]
+
+    async def get_timeline_created_at(
+        self,
+        *,
+        since: datetime | None = None,
+        namespace_filter: NamespaceFilter | None = None,
+        project_context_root: Path | None = None,
+    ) -> list[str]:
+        """Return ``created_at`` timestamps for visible chunks since *since*.
+
+        Reuses the same visibility, namespace, and ADR-0011 scope rules as
+        :meth:`recall_chunks` so ``GET /api/timeline/activity`` counts the
+        exact corpus the timeline and Home surfaces display.
+        """
+        conditions: list[str] = [_VISIBLE_SOURCE]
+        params: list[object] = []
+        if since is not None:
+            conditions.append("created_at >= ?")
+            params.append(utc_bound(since))
+        if namespace_filter is not None:
+            frag, ns_params = namespace_sql(namespace_filter)
+            if frag:
+                conditions.append(frag)
+                params.extend(ns_params)
+        scope_frag, scope_params = scope_context_sql(None, project_context_root)
+        conditions.append(scope_frag)
+        params.extend(scope_params)
+        sql = f"SELECT created_at FROM chunks WHERE {' AND '.join(conditions)}"  # nosec B608
+        async with self._lease_read_db() as db:
+            rows = db.execute(sql, params).fetchall()
+        return [str(row[0]) for row in rows if row[0]]
 
     async def sum_chunk_content_chars(
         self,

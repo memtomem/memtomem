@@ -217,3 +217,10 @@ class TimelineResponse(BaseModel):
     chunks: list[ChunkOut]
     total: int
     has_more: bool = False
+
+
+class TimelineActivityResponse(BaseModel):
+    counts: dict[str, int]
+    total_chunks: int
+    days: int
+    tz: str
