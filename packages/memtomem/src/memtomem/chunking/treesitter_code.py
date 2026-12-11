@@ -26,9 +26,30 @@ logger = logging.getLogger(__name__)
 # whose direct children should be inspected as top-level declarations.
 _TRANSPARENT_TOP_LEVEL_WRAPPERS: frozenset[str] = frozenset({"preproc_ifdef", "preproc_if"})
 
-# Tokens that signal a ``.h`` file may be C++ even when ``tree-sitter-c``
-# misparses ``namespace foo { ... }`` without setting ``has_error``.
-_CPP_HEADER_HINTS: tuple[bytes, ...] = (b"namespace ", b"template<", b"template <", b"class ")
+# Non-code C AST nodes skipped when checking whether a ``.h`` file uses C++
+# keywords (so comments like ``/* this class of bugs */`` stay labelled ``c``).
+_CPP_HINT_SKIP_NODES: frozenset[str] = frozenset(
+    {"comment", "string_literal", "char_literal", "preproc_arg", "system_lib_string"}
+)
+_CPP_KEYWORD_TOKENS: frozenset[bytes] = frozenset({b"namespace", b"template", b"class"})
+
+
+def _has_non_comment_cpp_keyword(root: Any, source: bytes) -> bool:
+    """True when the C parse tree holds a C++ keyword outside comments/literals."""
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        if node.type in _CPP_HINT_SKIP_NODES:
+            continue
+        if (
+            node.type in ("identifier", "type_identifier")
+            and source[node.start_byte : node.end_byte] in _CPP_KEYWORD_TOKENS
+        ):
+            return True
+        stack.extend(node.children)
+    return False
+
+
 # Wrapper/declarator node types we unwrap recursively to find a symbol's name.
 _UNWRAP_NAME_TYPES: frozenset[str] = frozenset(
     {
@@ -120,7 +141,7 @@ def parse_with_spec(
 
     tree = Parser(Language(spec.load_language())).parse(source)
     should_retry = tree.root_node.has_error or (
-        suffix == ".h" and any(hint in source for hint in _CPP_HEADER_HINTS)
+        suffix == ".h" and _has_non_comment_cpp_keyword(tree.root_node, source)
     )
     if should_retry:
         for ext, retry_name in spec.retry_spec_by_extension:

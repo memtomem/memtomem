@@ -502,6 +502,11 @@ def _treesitter_structure(
                 body = node.child_by_field_name(body_field)
                 if body is not None:
                     break
+            if body is None:
+                for child in node.named_children:
+                    if child.type in active_spec.body_fields:
+                        body = child
+                        break
             signature_end = offsets[body.start_byte] if body is not None else min(end, start + 1000)
             is_class = node.type in active_spec.class_types
             if node.type == "template_declaration":

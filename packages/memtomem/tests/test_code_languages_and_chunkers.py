@@ -300,6 +300,23 @@ class TestTreeSitterCodeChunker:
         assert expected_type in types
         assert ChunkType.CODE_BLOCK in types  # inter-symbol/leading/trailing code preserved
 
+    def test_pure_c_header_with_cpp_words_in_comments_stays_c(self) -> None:
+        chunker = TreeSitterCodeChunker()
+        header = (
+            "/* this class of bugs in namespace foo with template<T> */\n"
+            'static const char *msg = "class namespace template";\n\n'
+            "struct Foo {\n    int x;\n};\n"
+        )
+        chunks = chunker.chunk_file(Path("pure_c.h"), header)
+        assert chunks
+        assert all(c.metadata.language == "c" for c in chunks)
+        names = {
+            c.metadata.heading_hierarchy[-1]
+            for c in chunks
+            if len(c.metadata.heading_hierarchy) > 1
+        }
+        assert "Foo" in names
+
     def test_has_error_falls_back_to_generic_code_block(self) -> None:
         chunker = TreeSitterCodeChunker()
         broken = "func broken( {\n    return ???\n}\n"
@@ -378,6 +395,38 @@ class TestGenericAndBoundedCode:
                 assert budget.count(c.content) <= cfg.hard_max_chunk_tokens
                 assert budget.count(c.retrieval_content, special=True) <= cfg.chunk_model_tokens
                 assert c.metadata.language == expected_lang
+
+    def test_bounded_kotlin_signature_excludes_body(self, tmp_path: Path) -> None:
+        tokenizers = pytest.importorskip("tokenizers")
+        alphabet = sorted(tokenizers.pre_tokenizers.ByteLevel.alphabet())
+        tok = tokenizers.Tokenizer(
+            tokenizers.models.BPE(vocab={ch: i for i, ch in enumerate(alphabet)}, merges=[])
+        )
+        tok.pre_tokenizer = tokenizers.pre_tokenizers.ByteLevel(add_prefix_space=False)
+        tok_path = tmp_path / "tokenizer.json"
+        tok.save(str(tok_path))
+        cfg = IndexingConfig(
+            hard_max_chunk_tokens=160,
+            chunk_tokenizer_path=str(tok_path),
+            chunk_context_tokens=96,
+            chunk_model_tokens=300,
+            max_chunk_tokens=160,
+            target_chunk_tokens=120,
+            min_chunk_tokens=32,
+        )
+        source = (
+            "class Engine {\n"
+            "    fun start(port: Int) {\n"
+            '        val secretBodyMarker = "BODY_SHOULD_NOT_BE_IN_SIGNATURE"\n'
+            "        println(port)\n"
+            "    }\n"
+            "}\n"
+        )
+        chunks = chunk_code(tmp_path / "Engine.kt", source, cfg)
+        assert chunks
+        assert "".join(c.content for c in chunks) == source
+        for c in chunks:
+            assert "BODY_SHOULD_NOT_BE_IN_SIGNATURE" not in c.metadata.retrieval_context
 
 
 # ---------------------------------------------------------------------------
