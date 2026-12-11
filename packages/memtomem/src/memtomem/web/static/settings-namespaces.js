@@ -841,18 +841,18 @@ function _buildCommands() {
   ];
 
   // Saved searches (up to 5) & Recent searches (up to 5)
-  const savedQueries = (typeof _getSavedQueries === 'function' ? _getSavedQueries() : [])
+  const rawSaved = (typeof _getSavedQueries === 'function' ? _getSavedQueries() : [])
     .slice(0, 5)
-    .filter(sq => sq && sq.q)
-    .map(sq => ({
-      icon: 'star-filled',
-      label: sq.label || sq.q,
-      keywords: `saved search ${sq.q} 저장된 검색`,
-      action: () => _cmdRunSearch(sq.q),
-      hint: 'saved',
-    }));
+    .filter(sq => sq && sq.q);
+  const savedQueries = rawSaved.map(sq => ({
+    icon: 'star-filled',
+    label: sq.label || sq.q,
+    keywords: `saved search ${sq.q} 저장된 검색`,
+    action: () => _cmdRunSearch(sq.q),
+    hint: 'saved',
+  }));
 
-  const savedSet = new Set(savedQueries.map(s => s.label));
+  const savedSet = new Set(rawSaved.map(sq => sq.q));
   const recentSearches = (typeof _loadHistory === 'function' ? _loadHistory() : [])
     .filter(q => q && !savedSet.has(q))
     .slice(0, 5)

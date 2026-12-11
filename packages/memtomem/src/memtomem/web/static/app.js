@@ -2816,7 +2816,7 @@ async function loadDashboard() {
         `/api/timeline/activity?days=365&tz=${encodeURIComponent(
           (typeof Intl !== 'undefined' && Intl.DateTimeFormat().resolvedOptions().timeZone) || 'UTC'
         )}`
-      ).catch(() => api('GET', `/api/timeline?limit=${HOME_ACTIVITY_TIMELINE_LIMIT}`).catch(() => ({ chunks: [] }))),
+      ).catch(() => api('GET', `/api/timeline?days=365&limit=${HOME_ACTIVITY_TIMELINE_LIMIT}`).catch(() => ({ chunks: [] }))),
       api('GET', '/api/memory-dirs/status').catch(() => ({ dirs: [] })),
       api('GET', '/api/bootstrap').catch(() => null),
     ]);
@@ -6021,7 +6021,13 @@ function _renderMemorySourceTree(sources, list) {
     cnt.textContent = String(items.length);
     sum.appendChild(cnt);
     det.appendChild(sum);
-    _attachLazySourceItems(det, items, maxChunks, { eager: items.length <= DIR_GROUP_PAGE_SIZE });
+    const hasActiveFilter = !!(qs('sources-filter')?.value?.trim());
+    const targetPath = STATE.pendingActivatePath || STATE.browsedSource;
+    const containsTarget = !!(targetPath && items.some(s => s.path === targetPath));
+    if (containsTarget) det.open = true;
+    _attachLazySourceItems(det, items, maxChunks, {
+      eager: hasActiveFilter || containsTarget || items.length <= DIR_GROUP_PAGE_SIZE,
+    });
     return det;
   };
 
@@ -6790,9 +6796,10 @@ function _renderMemoryDirGroup(dir, items, status, maxChunks, opts) {
     group.appendChild(line);
   }
   const hasActiveFilter = !!(qs('sources-filter')?.value?.trim());
-  const containsBrowsed = !!(STATE.browsedSource && items.some(s => s.path === STATE.browsedSource));
+  const targetPath = STATE.pendingActivatePath || STATE.browsedSource;
+  const containsTarget = !!(targetPath && items.some(s => s.path === targetPath));
   _attachLazySourceItems(group, items, maxChunks, {
-    eager: hasActiveFilter || containsBrowsed || items.length <= DIR_GROUP_PAGE_SIZE,
+    eager: hasActiveFilter || containsTarget || items.length <= DIR_GROUP_PAGE_SIZE,
   });
 
   return group;
@@ -6802,13 +6809,23 @@ const DIR_GROUP_PAGE_SIZE = 50;
 const LAZY_DOC_VIEW_THRESHOLD = 20;
 
 function _attachLazySourceItems(detailsEl, items, maxChunks, opts) {
-  const eager = Boolean(opts && opts.eager);
+  const targetPaths = [STATE.pendingActivatePath, STATE.browsedSource].filter(Boolean);
+  let maxTargetIdx = -1;
+  for (const tp of targetPaths) {
+    const idx = items.findIndex(s => s.path === tp);
+    if (idx > maxTargetIdx) maxTargetIdx = idx;
+  }
+  const eager = Boolean((opts && opts.eager) || maxTargetIdx >= 0);
+  const initialLimit = maxTargetIdx >= 0
+    ? Math.min(items.length, Math.ceil((maxTargetIdx + 1) / DIR_GROUP_PAGE_SIZE) * DIR_GROUP_PAGE_SIZE)
+    : DIR_GROUP_PAGE_SIZE;
   let rendered = 0;
   let moreBtn = null;
 
-  function renderBatch() {
+  function renderBatch(stepSize) {
     if (moreBtn) { moreBtn.remove(); moreBtn = null; }
-    const end = Math.min(rendered + DIR_GROUP_PAGE_SIZE, items.length);
+    const count = stepSize || DIR_GROUP_PAGE_SIZE;
+    const end = Math.min(rendered + count, items.length);
     const frag = document.createDocumentFragment();
     for (let i = rendered; i < end; i++) {
       frag.appendChild(_renderMemorySourceItem(items[i], maxChunks));
@@ -6833,10 +6850,10 @@ function _attachLazySourceItems(detailsEl, items, maxChunks, opts) {
   }
 
   if (detailsEl.open || eager) {
-    renderBatch();
+    renderBatch(initialLimit);
   } else {
     detailsEl.addEventListener('toggle', () => {
-      if (detailsEl.open && rendered === 0) renderBatch();
+      if (detailsEl.open && rendered === 0) renderBatch(initialLimit);
     });
   }
 }
@@ -8537,11 +8554,14 @@ function _renderAutoTagSample(s) {
     </div>`;
 }
 
-async function runAutoTag() {
-  const source  = qs('autotag-source').value.trim() || null;
-  const maxTags = parseInt(qs('autotag-max').value) || 5;
-  const overwrite = qs('autotag-overwrite').checked;
-  const dryRun    = qs('autotag-dry-run').checked;
+let _lastAutoTagPreviewParams = null;
+
+async function runAutoTag(overrideParams) {
+  const useOverride = overrideParams && typeof overrideParams === 'object' && !(overrideParams instanceof Event);
+  const source    = useOverride ? overrideParams.source : (qs('autotag-source').value.trim() || null);
+  const maxTags   = useOverride ? overrideParams.maxTags : (parseInt(qs('autotag-max').value) || 5);
+  const overwrite = useOverride ? Boolean(overrideParams.overwrite) : qs('autotag-overwrite').checked;
+  const dryRun    = useOverride ? Boolean(overrideParams.dryRun) : qs('autotag-dry-run').checked;
 
   const autotagBtn = qs('autotag-btn');
   btnLoading(autotagBtn, true);
@@ -8566,10 +8586,13 @@ async function runAutoTag() {
       samplesCount.textContent = `(${data.samples.length})`;
       samplesList.innerHTML = data.samples.map(_renderAutoTagSample).join('');
       samplesEl.hidden = false;
-      if (applyBtn) applyBtn.hidden = !(dryRun && data.tagged_chunks > 0);
+      const canApply = dryRun && data.tagged_chunks > 0;
+      _lastAutoTagPreviewParams = canApply ? { source, maxTags, overwrite } : null;
+      if (applyBtn) applyBtn.hidden = !canApply;
     } else if (samplesEl) {
       samplesEl.hidden = true;
       if (samplesList) samplesList.innerHTML = '';
+      _lastAutoTagPreviewParams = null;
       if (applyBtn) applyBtn.hidden = true;
     }
 
@@ -8916,6 +8939,7 @@ async function runIndexStream() {
   } catch (err) {
     const wasAborted = err?.name === 'AbortError' || Boolean(abortCtrl?.signal?.aborted);
     if (wasAborted) {
+      _markDataStale();
       showToast(t('index.cancelled'), 'info');
     } else {
       console.error('[index-stream] stream failed:', err);
@@ -8949,9 +8973,16 @@ qs('index-cancel-btn')?.addEventListener('click', () => {
 qs('refresh-tags-btn').addEventListener('click', loadTags);
 qs('autotag-btn').addEventListener('click', runAutoTag);
 qs('autotag-apply-btn')?.addEventListener('click', () => {
-  const dryRunCb = qs('autotag-dry-run');
-  if (dryRunCb) dryRunCb.checked = false;
-  runAutoTag();
+  if (_lastAutoTagPreviewParams) {
+    runAutoTag({ ..._lastAutoTagPreviewParams, dryRun: false });
+  } else {
+    runAutoTag({
+      source: qs('autotag-source').value.trim() || null,
+      maxTags: parseInt(qs('autotag-max').value) || 5,
+      overwrite: qs('autotag-overwrite').checked,
+      dryRun: false,
+    });
+  }
 });
 
 

@@ -127,4 +127,63 @@ describe('Phase 3 — Home, Search, and Sources core UX & perf', () => {
     expect(group.querySelectorAll('.source-item')).toHaveLength(75);
     expect(group.querySelector('.sources-group-more-btn')).toBeNull();
   });
+
+  it('lazy source group renders through index >= 50 when pendingActivatePath or browsedSource is inside', async () => {
+    const dom = await bootApp();
+    const { window } = dom;
+    const { document, I18N } = window;
+    await I18N.init();
+
+    const dir = '/notes/huge';
+    const items = Array.from({ length: 60 }, (_, i) => ({
+      path: `${dir}/file-${i}.md`,
+      memory_dir: dir,
+      chunk_count: 1,
+    }));
+
+    // Case 1: pendingActivatePath targets index 55 -> must materialize past 55 immediately
+    window.STATE.pendingActivatePath = `${dir}/file-55.md`;
+    const g1 = window._renderMemoryDirGroup(dir, items, null, 2, { open: true });
+    document.body.appendChild(g1);
+    expect(g1.querySelectorAll('.source-item')).toHaveLength(60);
+    expect(g1.querySelector(`.source-item[title="${dir}/file-55.md"]`)).not.toBeNull();
+
+    // Case 2: browsedSource targets index 55 during re-render -> must keep it in DOM
+    window.STATE.pendingActivatePath = null;
+    window.STATE.browsedSource = `${dir}/file-55.md`;
+    const g2 = window._renderMemoryDirGroup(dir, items, null, 2, { open: true });
+    document.body.appendChild(g2);
+    expect(g2.querySelectorAll('.source-item')).toHaveLength(60);
+    expect(g2.querySelector(`.source-item[title="${dir}/file-55.md"]`)).not.toBeNull();
+  });
+
+  it('Home loadDashboard falls back to /api/timeline?days=365&limit=1000 when /api/timeline/activity fails', async () => {
+    const dom = await bootApp();
+    const { window } = dom;
+    await window.I18N.init();
+
+    const seen = [];
+    const origFetch = window.fetch;
+    window.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input?.url || '';
+      seen.push(url);
+      if (url.startsWith('/api/timeline/activity')) {
+        return { ok: false, status: 404, json: async () => ({ detail: 'Not Found' }), text: async () => 'Not Found' };
+      }
+      if (url.startsWith('/api/timeline?')) {
+        return { ok: true, status: 200, json: async () => ({ chunks: [{ created_at: '2026-07-01T10:00:00Z' }], has_more: false }) };
+      }
+      if (url.startsWith('/api/stats')) {
+        return { ok: true, status: 200, json: async () => ({ total_chunks: 1, total_sources: 1, home_sources: [] }) };
+      }
+      if (url.startsWith('/api/config')) {
+        return { ok: true, status: 200, json: async () => ({}) };
+      }
+      return origFetch(input, init);
+    };
+
+    await window.loadDashboard();
+    expect(seen.some(u => u.startsWith('/api/timeline/activity'))).toBe(true);
+    expect(seen).toContain('/api/timeline?days=365&limit=1000');
+  });
 });

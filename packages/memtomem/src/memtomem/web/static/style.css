@@ -2710,7 +2710,16 @@ body.show-retrieval-debug .score-detail-row[data-tooltip-debug]:hover::after {
 }
 .home-orientation-step-text { flex: 1; min-width: 0; font-size: 0.86rem; color: var(--text); }
 .home-orientation-step .btn-primary,
-.home-orientation-step .btn-ghost { font-size: 0.8rem; padding: 5px 12px; white-space: nowrap; }
+.home-orientation-step .btn-ghost {
+  font-size: 0.8rem;
+  padding: 5px 12px;
+  min-width: 136px;
+  text-align: center;
+  border-radius: var(--radius-sm, 6px);
+  white-space: nowrap;
+}
+[lang="ko"] .home-orientation-step .btn-primary,
+[lang="ko"] .home-orientation-step .btn-ghost { min-width: 108px; }
 
 /* The embedding/storage line is reference metadata, not a top-of-page callout;
    demoted to a quiet footer row (strip the shared .config-hint card chrome). */
