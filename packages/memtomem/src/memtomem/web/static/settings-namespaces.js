@@ -891,21 +891,31 @@ function _buildCommands() {
 }
 
 function _cmdScoreMatch(cmd, groupName, query) {
-  if (!query) return { score: 1, ranges: null };
+  if (!query) return { score: 1, positions: null };
   const label = cmd.label || '';
-  const lowerLabel = label.toLowerCase();
-  const subIdx = lowerLabel.indexOf(query);
-  if (subIdx !== -1) {
-    const bonus = subIdx === 0 ? 40 : 20;
-    return { score: 100 + bonus - subIdx, ranges: [subIdx, subIdx + query.length] };
+  const chars = Array.from(label);
+  const lowerChars = chars.map(c => c.toLowerCase());
+  const qChars = Array.from(query);
+  // Contiguous code-point substring match
+  if (qChars.length && qChars.length <= lowerChars.length) {
+    for (let start = 0; start <= lowerChars.length - qChars.length; start++) {
+      let ok = true;
+      for (let j = 0; j < qChars.length; j++) {
+        if (lowerChars[start + j] !== qChars[j]) { ok = false; break; }
+      }
+      if (ok) {
+        const bonus = start === 0 ? 40 : 20;
+        return { score: 100 + bonus - start, ranges: [start, start + qChars.length] };
+      }
+    }
   }
-  // Subsequence fuzzy match on label
+  // Subsequence fuzzy match on label (code-point aligned)
   let qi = 0;
   let score = 0;
   let consecutive = 0;
   const matched = [];
-  for (let i = 0; i < lowerLabel.length && qi < query.length; i++) {
-    if (lowerLabel[i] === query[qi]) {
+  for (let i = 0; i < lowerChars.length && qi < qChars.length; i++) {
+    if (lowerChars[i] === qChars[qi]) {
       matched.push(i);
       qi++;
       consecutive++;
@@ -914,7 +924,7 @@ function _cmdScoreMatch(cmd, groupName, query) {
       consecutive = 0;
     }
   }
-  if (qi === query.length) return { score: 40 + score, positions: matched };
+  if (qi === qChars.length) return { score: 40 + score, positions: matched };
   // Keyword / group fallback
   const hay = `${cmd.keywords || ''} ${groupName || ''}`.toLowerCase();
   if (hay.includes(query)) return { score: 25 };
@@ -923,15 +933,16 @@ function _cmdScoreMatch(cmd, groupName, query) {
 
 function _cmdHighlightLabel(label, match) {
   if (!match) return escapeHtml(label);
+  const chars = Array.from(label || '');
   if (match.ranges) {
     const [s, e] = match.ranges;
-    return `${escapeHtml(label.slice(0, s))}<mark>${escapeHtml(label.slice(s, e))}</mark>${escapeHtml(label.slice(e))}`;
+    return `${escapeHtml(chars.slice(0, s).join(''))}<mark>${escapeHtml(chars.slice(s, e).join(''))}</mark>${escapeHtml(chars.slice(e).join(''))}`;
   }
   if (match.positions && match.positions.length) {
     const posSet = new Set(match.positions);
     let out = '';
-    for (let i = 0; i < label.length; i++) {
-      const ch = escapeHtml(label[i]);
+    for (let i = 0; i < chars.length; i++) {
+      const ch = escapeHtml(chars[i]);
       out += posSet.has(i) ? `<mark>${ch}</mark>` : ch;
     }
     return out;

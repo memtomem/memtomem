@@ -2816,7 +2816,7 @@ async function loadDashboard() {
         `/api/timeline/activity?days=365&tz=${encodeURIComponent(
           (typeof Intl !== 'undefined' && Intl.DateTimeFormat().resolvedOptions().timeZone) || 'UTC'
         )}`
-      ).catch(() => ({ counts: {} })),
+      ).catch(() => api('GET', `/api/timeline?limit=${HOME_ACTIVITY_TIMELINE_LIMIT}`).catch(() => ({ chunks: [] }))),
       api('GET', '/api/memory-dirs/status').catch(() => ({ dirs: [] })),
       api('GET', '/api/bootstrap').catch(() => null),
     ]);
