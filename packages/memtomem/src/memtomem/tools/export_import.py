@@ -1024,13 +1024,21 @@ def _dict_to_chunk(
         if allow_origin and raw_origin == ORIGIN_CONSOLIDATION_POLICY
         else None
     )
+    raw_chunk_type = record.get("chunk_type", "raw_text")
+    try:
+        parsed_chunk_type = ChunkType(raw_chunk_type)
+    except ValueError:
+        logger.warning(
+            "Unknown chunk_type '%s' during import, falling back to raw_text", raw_chunk_type
+        )
+        parsed_chunk_type = ChunkType.RAW_TEXT
     meta = ChunkMetadata(
         source_file=Path(record["source_file"]),
         heading_hierarchy=tuple(record.get("heading_hierarchy", [])),
         retrieval_context=str(record.get("retrieval_context", "")),
         redaction_count=max(0, int(record.get("redaction_count", 0))),
         source_read_only=bool(record.get("source_read_only", False)),
-        chunk_type=ChunkType(record.get("chunk_type", "raw_text")),
+        chunk_type=parsed_chunk_type,
         start_line=int(record.get("start_line", 0)),
         end_line=int(record.get("end_line", 0)),
         language=record.get("language", "en"),

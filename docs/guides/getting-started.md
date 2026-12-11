@@ -129,7 +129,7 @@ keep: an `[onnx]` install reinstalled as `'memtomem[web]'` loses ONNX. A plain
 | `ollama` | Nothing — a compatibility name; the Ollama provider needs no extra |
 | `openai` | Nothing — a compatibility name; the OpenAI provider needs no extra |
 | `korean` | Kiwi Korean tokenizer |
-| `code` | Tree-sitter Python, JavaScript, and TypeScript chunking |
+| `code` | Tree-sitter AST chunking for Python, JS/TS, Go, Rust, Java, C/C++, C#, Kotlin, Swift, Ruby, and Bash |
 | `web` | FastAPI/uvicorn Web UI runtime |
 | `langfuse` | Langfuse tracing |
 | `langgraph` | `MemtomemStore` and `MemtomemBaseStore` adapters |

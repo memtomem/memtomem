@@ -780,7 +780,7 @@ is no in-place retarget.
 | `MEMTOMEM_INDEXING__MEMORY_DIRS` | `["~/.memtomem/memories"]` (+ provider folders selected in `mm init`) | Directories watched for reactive re-index (see above) |
 | `MEMTOMEM_INDEXING__READ_ONLY_MEMORY_DIRS` | `[]` | Index roots memtomem indexes and searches but never rewrites (see above); must be disjoint from the writable roots |
 | `MEMTOMEM_INDEXING__RETAIN_MISSING_DIRS` | `[]` | Directories whose files, once missing on disk, stay searchable instead of being held; see below |
-| `MEMTOMEM_INDEXING__SUPPORTED_EXTENSIONS` | `[".md",".json",".yaml",".yml",".toml",".py",".js",".ts",".tsx",".jsx"]` | File types accepted by the indexer and file watcher |
+| `MEMTOMEM_INDEXING__SUPPORTED_EXTENSIONS` | `[".md",".json",".yaml",".yml",".toml",".py",".pyi",".js",".jsx",".mjs",".cjs",".ts",".tsx",".mts",".cts",".go",".rs",".java",".c",".h",".cpp",".hpp",".cs",".kt",".swift",".rb",".sh"]` | File types accepted by the indexer, file watcher, and Web UI upload (case-insensitive; `.lock`, `.tmp`, `.bak` are always rejected) |
 | `MEMTOMEM_INDEXING__WATCHER_BACKEND` | `auto` | Watch backend: `auto` uses polling on macOS and native events elsewhere; set `native` or `polling` to override. A running MCP server applies a change on its next memory operation |
 | `MEMTOMEM_INDEXING__WATCHER_POLL_INTERVAL_MS` | `10000` | How often the polling backend rescans the watched directories, 100–60000 ms; the native backend ignores it. A shorter interval picks an edit up sooner and costs more CPU while idle, in every server process that watches. A change that is undone again between two scans (a file created and deleted, or edited in place and restored with the same size and modification time) is not seen. Read when the watcher builds its observer: restart the server to apply a change |
 | `MEMTOMEM_INDEXING__MAX_CHUNK_TOKENS` | `512` | Approximate packing preference; use the hard limit for an exact ceiling |
@@ -894,17 +894,32 @@ there leaves one next to each file it selects
 for indexing, which is the overlap between `indexing.supported_extensions` and
 the extensions a chunker is registered for. With the default settings that
 overlap is the whole default list, `.md`, `.json`, `.yaml`, `.yml`, `.toml`,
-`.py`, `.js`, `.ts`, `.jsx` and `.tsx`, so an indexed code repository picks up
-sidecars next to its source files too. The code chunkers are always
-registered: without the `memtomem[code]` extra a code file is still indexed,
-and gets its sidecar, but is split differently. Naming a single file directly
-(`mm index <file>`) locks it before that check, so it leaves a sidecar even for
-an extension no chunker handles. The chunkers also support `.markdown`, `.rst`, and `.mjs`. These are opt-in:
-add the desired extensions to `indexing.supported_extensions` before scanning
-a directory. The defaults above remain unchanged.
+`.py`, `.pyi`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.mts`, `.cts`,
+`.go`, `.rs`, `.java`, `.c`, `.h`, `.cpp`, `.hpp`, `.cs`, `.kt`, `.swift`,
+`.rb` and `.sh`, so an indexed code repository picks up sidecars next to its
+source files too. The code chunkers are always registered: without the
+`memtomem[code]` extra a code file is still indexed, and gets its sidecar, but
+is split differently. Naming a single file directly (`mm index <file>`) locks it
+before that check, so it leaves a sidecar even for an extension no chunker
+handles. The chunkers also register additional opt-in extensions (`.markdown`,
+`.rst`, `.cc`, `.cxx`, `.hh`, `.hxx`, `.kts`, `.bash`, `.zsh`, plus curated
+web/infra/language code extensions such as `.php`, `.scala`, `.dart`, `.lua`,
+`.sql`, `.css`, `.html`, `.vue`, `.svelte`, `.proto`, `.tf`, `.hcl`, `.graphql`,
+`.xml`, `.zig`, `.ps1`): direct `mm index <file>` indexes them immediately,
+while directory scans and Web UI uploads require adding them to
+`indexing.supported_extensions`. Any other UTF-8 text/code extension you
+explicitly add to `indexing.supported_extensions` (for example `.txt` or `.org`)
+is routed through the generic block/line chunker automatically — note that
+`IndexEngine` rejects files with NUL bytes in the first 8,192 bytes and decodes
+non-UTF-8 text with replacement characters, so only opt in UTF-8 text/code
+extensions. Existing installations that saved an explicit
+`indexing.supported_extensions` list in `config.json` keep their curated list
+until you Reset the field in Web UI Settings or update `config.json`.
 
 Sidecars are never indexed themselves:
-`.lock` is not a supported extension.
+`.lock` is not a supported extension (nor are `.tmp` or `.bak`, which memtomem
+uses for atomic writes and backups; they are rejected on write surfaces and
+dropped with a warning if present in `config.json`).
 
 **Outside those directories, indexing creates no sidecar.** `mm index <path>`
 and the MCP `mem_index` tool accept any path, and renaming or assigning a

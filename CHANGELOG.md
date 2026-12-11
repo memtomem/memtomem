@@ -7,6 +7,35 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Changed
 
+- **Default `indexing.supported_extensions` widened from 10 to 27 extensions, with multi-language AST and generic fallback chunking (#4073).**
+  The default set now adds 17 code extensions — `.pyi`, `.mjs`, `.cjs`, `.mts`, `.cts`,
+  `.go`, `.rs`, `.java`, `.c`, `.h`, `.cpp`, `.hpp`, `.cs`, `.kt`, `.swift`, `.rb`, and
+  `.sh` — alongside the existing `.md`, `.json`, `.yaml`, `.yml`, `.toml`, `.py`, `.js`,
+  `.ts`, `.tsx`, and `.jsx`.
+  - **Impact on existing installs:** Installations that never saved an explicit
+    `indexing.supported_extensions` list will begin indexing and embedding these files on
+    the next scan or watcher pass and creating a `.lock` sidecar beside each indexed file
+    (note that `.sh` scripts commonly hold exported credentials, which the redaction gate
+    will flag or block). To opt out and keep the previous 10-extension default, save an
+    explicit `indexing.supported_extensions` list in `config.json` (or Web UI Settings).
+    Installations that already saved a custom list keep it unchanged until Reset.
+  - **New chunkers & optional grammars:** `memtomem[code]` adds 10 MIT-licensed `abi3`
+    `tree-sitter-*` packages (`go`, `rust`, `java`, `c`, `cpp`, `c-sharp`, `kotlin`,
+    `swift`, `ruby`, `bash`) with lossless non-bounded symbol+gap chunking and bounded
+    token-ceiling support. Without `memtomem[code]` — or for curated Tier-2 and custom
+    opt-in extensions — files fall back cleanly to a generic blank-line/line chunker.
+    Internal sidecar/temp/backup suffixes (`.lock`, `.tmp`, `.bak`) are rejected on all
+    write surfaces (`PATCH /api/config`, `mm config set`, MCP `mem_config`, which now
+    also supports writing `indexing.supported_extensions`) and dropped with a warning on
+    config load.
+  - **Web UI upload contract change:** `POST /api/upload`, `#upload-input`, and the
+    Search tab drag-and-drop filter now gate on the running engine's active
+    `supported_extensions` rather than a static 6-extension list. Previously `.txt`
+    uploads were accepted and saved on disk with 0 indexed chunks; `.txt` is now rejected
+    by default unless `.txt` is added to `indexing.supported_extensions` (which enables
+    both upload and indexing immediately). The Web UI extension chip cap is raised from
+    20 to 64 and `#chunk-type-filter` now includes `js_function`, `code_function`,
+    `code_class`, `code_block`, `rst_section`, and `raw_text`.
 - **A plain index pass checks unchanged sources faster (#2759).** It verifies each chunk
   using its stored content hash and metadata. After upgrading, the next plain index pass
   re-chunks each source once to renew its receipt. Unchanged chunks keep their embeddings.

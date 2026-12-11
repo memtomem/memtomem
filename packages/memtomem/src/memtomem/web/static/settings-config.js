@@ -368,6 +368,10 @@ function _syncIndexHints() {
     if (dirs[0]) pathInput.placeholder = dirs[0];
   }
   // B2+B3: extensions + chunk size hint
+  if (idx.supported_extensions && typeof _syncUploadExtensions === 'function') {
+    const exts = Array.isArray(idx.supported_extensions) ? idx.supported_extensions : [idx.supported_extensions];
+    _syncUploadExtensions(exts);
+  }
   const hintEl = qs('index-config-hint');
   if (hintEl) {
     const parts = [];
@@ -1205,8 +1209,10 @@ function _resetExcludePatterns(comparandVal, listEl, addRow, syncHidden) {
 
 // Cap on the number of extensions a user can configure through the GUI.
 // Soft guardrail — backend has no equivalent limit, so CLI/config.json
-// edits are unaffected. Sized so legitimate language sets still fit.
-const _SUPPORTED_EXTENSIONS_CAP = 20;
+// edits are unaffected. Sized above the 27-extension default so legitimate
+// custom language sets still fit comfortably.
+const _SUPPORTED_EXTENSIONS_CAP = 64;
+const _RESERVED_EXTENSIONS = new Set(['.lock', '.tmp', '.bak']);
 
 // ``raw`` -> ``.lower``; lossy on purpose (forgiving auto-normalize).
 // Returns null for empty/whitespace input so the caller can silently skip.
@@ -1310,6 +1316,10 @@ function _buildSupportedExtensionsWidget(section, key, val) {
       // Empty/whitespace — silent skip. Keep input clean.
       inputEl.value = '';
       inputEl.focus();
+      return;
+    }
+    if (_RESERVED_EXTENSIONS.has(normalized)) {
+      _showError(t('settings.supported_extensions.err_reserved', { ext: normalized }));
       return;
     }
     if (chips.includes(normalized)) {
