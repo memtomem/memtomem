@@ -554,6 +554,7 @@ _ALLOWED_UPLOAD_EXTS = {".md", ".txt", ".json", ".yaml", ".yml", ".toml"}
 async def upload_files(
     request: Request,
     force_unsafe: bool = False,
+    namespace: str | None = None,
     index_engine=Depends(get_index_engine),
     search_pipeline=Depends(get_search_pipeline),
 ) -> UploadResponse:
@@ -575,6 +576,7 @@ async def upload_files(
         quarantine_uploads,
     )
 
+    validated_ns = _writable_namespace_or_400(namespace)
     upload_dir = UPLOAD_DIR.expanduser()
     # Before ``quarantine_uploads``, not inside it: that context manager calls
     # ``prepare_upload_dir`` (which chmods the directory to 0700) and then
@@ -647,6 +649,7 @@ async def upload_files(
                     # writer may have changed it since the promote.
                     stats = await index_engine.index_file(
                         dest,
+                        namespace=validated_ns,
                         ingress_guarded=True,
                         force_unsafe=bypassed,
                         valve_text=guarded_text,
