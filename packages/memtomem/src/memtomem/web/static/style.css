@@ -2711,15 +2711,20 @@ body.show-retrieval-debug .score-detail-row[data-tooltip-debug]:hover::after {
 .home-orientation-step-text { flex: 1; min-width: 0; font-size: 0.86rem; color: var(--text); }
 .home-orientation-step .btn-primary,
 .home-orientation-step .btn-ghost {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 32px;
   font-size: 0.8rem;
-  padding: 5px 12px;
-  min-width: 136px;
+  padding: 6px 12px;
+  min-width: 140px;
   text-align: center;
   border-radius: var(--radius-sm, 6px);
   white-space: nowrap;
 }
+.home-orientation-step .btn-primary { border: 1px solid transparent; }
 [lang="ko"] .home-orientation-step .btn-primary,
-[lang="ko"] .home-orientation-step .btn-ghost { min-width: 108px; }
+[lang="ko"] .home-orientation-step .btn-ghost { min-width: 112px; }
 
 /* The embedding/storage line is reference metadata, not a top-of-page callout;
    demoted to a quiet footer row (strip the shared .config-hint card chrome). */
@@ -2926,8 +2931,22 @@ body.dev-mode .home-stats-row { grid-template-columns: repeat(6, 1fr); }
 
 /* F. Quick Actions + Pinned bottom row */
 .home-bottom-row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-.home-quick-actions { display: flex; gap: 6px; flex-wrap: wrap; }
-.home-quick-actions .btn-ghost { font-size: 0.78rem; }
+.home-quick-actions {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+  gap: 8px;
+}
+.home-quick-actions .btn-ghost {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 32px;
+  font-size: 0.8rem;
+  padding: 6px 12px;
+  text-align: center;
+  border-radius: var(--radius-sm, 6px);
+  white-space: nowrap;
+}
 
 /* H. Storage Health */
 .home-health-info { display: flex; gap: 12px; flex-wrap: wrap; }
@@ -5488,6 +5507,11 @@ button.ctx-global-count-btn:focus-visible {
 /* Narrow-phone refinements placed after 520px so they win by source order */
 @media (max-width: 430px) {
   .home-layout { padding: 12px; gap: 12px; }
+  .home-orientation-step .btn-primary,
+  .home-orientation-step .btn-ghost,
+  [lang="ko"] .home-orientation-step .btn-primary,
+  [lang="ko"] .home-orientation-step .btn-ghost { min-width: auto; }
+  .home-quick-actions { grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); }
   .tab-nav {
     padding: 0 8px;
     gap: 0;
