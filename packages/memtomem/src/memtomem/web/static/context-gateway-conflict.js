@@ -107,6 +107,17 @@ function _ctxResolveConflict(userBuffer, freshContent) {
     const modalEl = qs('ctx-conflict-modal');
     qs('ctx-conflict-yours').textContent = userBuffer;
     qs('ctx-conflict-theirs').textContent = freshContent;
+    const diffEl = qs('ctx-conflict-diff');
+    if (diffEl && typeof diffLines === 'function' && typeof renderDiff === 'function') {
+      if (userBuffer || freshContent) {
+        const ops = diffLines(freshContent, userBuffer);
+        diffEl.innerHTML = renderDiff(ops);
+        diffEl.hidden = false;
+      } else {
+        diffEl.innerHTML = '';
+        diffEl.hidden = true;
+      }
+    }
     const reloadBtn = qs('ctx-conflict-reload-btn');
     const diffBtn = qs('ctx-conflict-diff-btn');
     const forceBtn = qs('ctx-conflict-force-btn');

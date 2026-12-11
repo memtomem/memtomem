@@ -130,7 +130,7 @@ function shimBrowserAPIs(window) {
  * @returns {Promise<JSDOM>}
  */
 export async function bootApp({
-  scripts = ['i18n.js', 'app.js'],
+  scripts = ['i18n.js', 'icons.js', 'app.js'],
   state = {},
   apiResponses = {},
   firstRun = false,
