@@ -1136,23 +1136,56 @@ def test_a_walk_root_outside_the_configured_roots_keeps_its_owner(repo: Path) ->
 def test_an_unreadable_entry_still_zeroes_the_count(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """``_count_files_on_disk`` returns 0 on any ``OSError`` in the walk, and
-    ``is_file()`` runs before the suffix test, so an entry it cannot stat
-    zeroes the count even when its suffix would not be counted. Reordering
+    """``_count_files_on_disk`` returns 0 on any per-entry ``OSError`` in the
+    walk, and ``is_file()`` runs before the suffix test, so an entry it cannot
+    stat zeroes the count even when its suffix would not be counted. Reordering
     the two to save a ``stat`` changes that answer (#2964 review)."""
+    import os
+
     root = tmp_path / "root"
     root.mkdir()
     (root / "good.md").write_text("x", encoding="utf-8")
     blocked = root / "blocked.txt"
     blocked.write_text("x", encoding="utf-8")
-    real_is_file = Path.is_file
+    blocked_resolved = str(blocked.resolve())
+    real_scandir = os.scandir
 
-    def is_file(self: Path, *args, **kwargs) -> bool:
-        if self == blocked:
-            raise PermissionError(13, "Permission denied", str(self))
-        return real_is_file(self, *args, **kwargs)
+    class _BlockedEntry:
+        def __init__(self, inner: os.DirEntry[str]) -> None:
+            self._inner = inner
+            self.name = inner.name
+            self.path = inner.path
 
-    monkeypatch.setattr(Path, "is_file", is_file)
+        def is_dir(self, *, follow_symlinks: bool = True) -> bool:
+            return self._inner.is_dir(follow_symlinks=follow_symlinks)
+
+        def is_file(self, *, follow_symlinks: bool = True) -> bool:
+            if self.path == blocked_resolved:
+                raise PermissionError(13, "Permission denied", self.path)
+            return self._inner.is_file(follow_symlinks=follow_symlinks)
+
+        def is_symlink(self) -> bool:
+            return self._inner.is_symlink()
+
+        def is_junction(self) -> bool:
+            return self._inner.is_junction()
+
+    class _WrappedScan:
+        def __init__(self, inner) -> None:
+            self._inner = inner
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, *exc):
+            return self._inner.__exit__(*exc)
+
+        def __iter__(self):
+            for e in self._inner:
+                yield _BlockedEntry(e)
+
+    monkeypatch.setattr(os, "scandir", lambda path=".": _WrappedScan(real_scandir(path)))
 
     assert _count_files_on_disk(root, frozenset({".md"}), [root]) == 0
 

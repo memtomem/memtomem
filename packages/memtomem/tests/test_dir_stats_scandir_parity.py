@@ -49,7 +49,7 @@ def test_symlinked_root_and_tmp_root_match_own_prefix(tmp_path: Path) -> None:
     sys.platform == "win32" or (hasattr(os, "geteuid") and os.geteuid() == 0),
     reason="chmod 000 permission test requires non-root POSIX",
 )
-def test_unreadable_subdir_does_not_zero_whole_root(tmp_path: Path) -> None:
+def test_unreadable_subdir_matches_rglob_parity(tmp_path: Path) -> None:
     root = tmp_path / "root"
     good = root / "good"
     locked = root / "locked"
@@ -59,12 +59,13 @@ def test_unreadable_subdir_does_not_zero_whole_root(tmp_path: Path) -> None:
     (locked / "secret.md").write_text("no", encoding="utf-8")
     locked.chmod(0o000)
     try:
-        assert _count_files_on_disk(root, EXTS, [root]) == 1
+        rglob_count = sum(1 for fp in root.rglob("*") if fp.is_file() and fp.suffix in EXTS)
+        assert _count_files_on_disk(root, EXTS, [root]) == rglob_count == 1
     finally:
         locked.chmod(0o755)
 
 
-def test_under_nested_worktree_oserror_isolated_per_entry(
+def test_under_nested_worktree_oserror_zeroes_whole_root(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root = tmp_path / "root"
@@ -82,7 +83,7 @@ def test_under_nested_worktree_oserror_isolated_per_entry(
         return orig(fp, *args, **kwargs)
 
     monkeypatch.setattr(dir_stats, "_under_nested_worktree", _flaky)
-    assert _count_files_on_disk(root, EXTS, [root]) == 1
+    assert _count_files_on_disk(root, EXTS, [root]) == 0
 
 
 def test_symlinked_subdir_not_descended_and_file_symlink_ownership(tmp_path: Path) -> None:
