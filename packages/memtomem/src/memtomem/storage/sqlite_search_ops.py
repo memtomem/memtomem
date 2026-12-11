@@ -878,12 +878,14 @@ class SearchOpsMixin:
         # decided, not left to whatever order SQLite chose (#516). Mixed
         # precisions compare correctly: both are UTC ISO-8601 strings and the
         # fractional part only extends the prefix.
+        sql = (
+            f"SELECT * FROM chunks {where} "
+            f"ORDER BY created_at DESC, {scope_sort_priority_case()}, id DESC LIMIT ?"
+        )
         async with self._lease_read_db() as db:
-            rows = db.execute(
-                f"SELECT * FROM chunks {where} "
-                f"ORDER BY created_at DESC, {scope_sort_priority_case()}, id DESC LIMIT ?",
-                params,
-            ).fetchall()
+            rows = await self._run_read_in_thread(
+                db, lambda conn: conn.execute(sql, params).fetchall()
+            )
         return [self._row_to_chunk(row) for row in rows]
 
     async def get_timeline_created_at(
@@ -954,17 +956,20 @@ class SearchOpsMixin:
             return []
         escaped_term = f"%{escape_like(term)}%"
         escaped_json_term = f"%{escape_like(json.dumps(term, ensure_ascii=True)[1:-1])}%"
+        sql = (
+            "SELECT source_file FROM chunks "
+            f"WHERE {_VISIBLE_SOURCE} AND (content LIKE ? ESCAPE '\\' "
+            "   OR heading_hierarchy LIKE ? ESCAPE '\\' "
+            "   OR heading_hierarchy LIKE ? ESCAPE '\\') "
+            "GROUP BY source_file "
+            "ORDER BY MAX(updated_at) DESC, source_file "
+            "LIMIT ?"
+        )
+        sql_params = (escaped_term, escaped_term, escaped_json_term, limit)
         async with self._lease_read_db() as db:
-            rows = db.execute(
-                "SELECT source_file FROM chunks "
-                f"WHERE {_VISIBLE_SOURCE} AND (content LIKE ? ESCAPE '\\' "
-                "   OR heading_hierarchy LIKE ? ESCAPE '\\' "
-                "   OR heading_hierarchy LIKE ? ESCAPE '\\') "
-                "GROUP BY source_file "
-                "ORDER BY MAX(updated_at) DESC, source_file "
-                "LIMIT ?",
-                (escaped_term, escaped_term, escaped_json_term, limit),
-            ).fetchall()
+            rows = await self._run_read_in_thread(
+                db, lambda conn: conn.execute(sql, sql_params).fetchall()
+            )
         return [Path(row[0]) for row in rows]
 
     async def get_source_files_page(
@@ -1042,17 +1047,18 @@ class SearchOpsMixin:
         left out in this statement, so a hold committed after the caller
         read its visibility set still yields no excerpt.
         """
+        sql = (
+            "SELECT f.source_file, f.content, f.heading_hierarchy FROM ("
+            "  SELECT source_file, content, heading_hierarchy,"
+            "         ROW_NUMBER() OVER ("
+            "           PARTITION BY source_file ORDER BY start_line, rowid"
+            "         ) AS rn"
+            "  FROM chunks"
+            f") AS f WHERE f.rn = 1 AND {visible_path_sql('f.source_file')}"  # nosec B608
+        )
         async with self._lease_read_db() as db:
             # The screen is path-level, so it runs on the one row kept per file.
-            rows = db.execute(
-                "SELECT f.source_file, f.content, f.heading_hierarchy FROM ("
-                "  SELECT source_file, content, heading_hierarchy,"
-                "         ROW_NUMBER() OVER ("
-                "           PARTITION BY source_file ORDER BY start_line, rowid"
-                "         ) AS rn"
-                "  FROM chunks"
-                f") AS f WHERE f.rn = 1 AND {visible_path_sql('f.source_file')}"  # nosec B608
-            ).fetchall()
+            rows = await self._run_read_in_thread(db, lambda conn: conn.execute(sql).fetchall())
         result: dict[str, tuple[list[str], str]] = {}
         for source, content, hh_json in rows:
             try:
