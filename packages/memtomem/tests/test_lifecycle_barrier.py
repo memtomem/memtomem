@@ -423,7 +423,7 @@ class TestPollLoopClassifier:
         through wall time, which a loaded runner stretches (#4065). The
         frozen clock keeps the deadline out of reach, so a loop that does
         poll reaches ``sleep`` on its first pass on any runner, rather than
-        timing out as ``BarrierTimeout`` before the assertions run.
+        timing out as ``BarrierTimeout`` first.
         """
         sleeps: list[float] = []
         frozen = time.monotonic()
