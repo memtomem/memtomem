@@ -29,6 +29,7 @@ import multiprocessing as mp
 import os
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import portalocker
 import pytest
@@ -382,6 +383,11 @@ class _FakePywinError(Exception):
         self.strerror = strerror
 
 
+class _PolledError(Exception):
+    """Raised by ``_forbid_polling``'s ``sleep``. Not an ``OSError``, so a
+    test's ``pytest.raises(OSError)`` cannot absorb it."""
+
+
 class TestPollLoopClassifier:
     """#1957: the poll loop separates "someone holds the flock" from "the
     lock call itself failed". Per-guard pins — each classifier branch has
@@ -395,13 +401,45 @@ class TestPollLoopClassifier:
         return exc
 
     @staticmethod
-    def _patch_lock(monkeypatch, exc: BaseException) -> None:
+    def _patch_lock(monkeypatch, exc: BaseException) -> list[int]:
+        """Make every lock call raise ``exc``; the returned list records the
+        flags of each call, so a test can count them."""
+        calls: list[int] = []
+
         def _lock(fp, flags):
+            calls.append(flags)
             raise exc
 
         monkeypatch.setattr(reg.portalocker, "lock", _lock)
+        return calls
 
-    # -- non-contention I/O failures escape as OSError (fast, no polling) --
+    @staticmethod
+    def _forbid_polling(monkeypatch) -> list[float]:
+        """Swap the registry's ``time`` binding (not the shared module) for a
+        frozen ``monotonic`` and a ``sleep`` that records and raises.
+
+        The poll loop retries only after ``time.sleep``, so "did not poll"
+        is "``sleep`` was never called" — asserted directly instead of
+        through wall time, which a loaded runner stretches (#4065). The
+        frozen clock keeps the deadline out of reach, so a loop that does
+        poll reaches ``sleep`` on its first pass on any runner, rather than
+        timing out as ``BarrierTimeout`` before the assertions run.
+        """
+        sleeps: list[float] = []
+        frozen = time.monotonic()
+
+        def _sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+            raise _PolledError(f"poll loop slept {seconds}s")
+
+        monkeypatch.setattr(
+            reg,
+            "time",
+            SimpleNamespace(monotonic=lambda: frozen, sleep=_sleep, time=time.time),
+        )
+        return sleeps
+
+    # -- non-contention I/O failures escape as OSError (no polling) --
 
     @pytest.mark.parametrize(
         "acquire_name",
@@ -413,12 +451,13 @@ class TestPollLoopClassifier:
         preserving errno and naming the barrier path, for both surfaces."""
         cause = OSError(errno.EIO, "disk I/O error")
         exc = self._lockexc(cause)
-        self._patch_lock(monkeypatch, exc)
+        lock_calls = self._patch_lock(monkeypatch, exc)
+        sleeps = self._forbid_polling(monkeypatch)
         acquire = getattr(reg, acquire_name)
-        started = time.monotonic()
         with pytest.raises(OSError) as excinfo:
             acquire(timeout_s=5.0)
-        assert time.monotonic() - started < 2.0, "I/O failure must not wait out the deadline"
+        assert len(lock_calls) == 1, "I/O failure must not retry the lock"
+        assert sleeps == [], "I/O failure must not wait to poll"
         assert excinfo.value.errno == errno.EIO
         assert "disk I/O error" in str(excinfo.value)
         # ``filename``, not a message substring: ``str(OSError(errno, msg,
@@ -548,11 +587,12 @@ class TestPollLoopClassifier:
         already carries ``pywintypes.error``.
         """
         monkeypatch.setattr(reg, "_BARRIER_LOCK_ERRORS", (*reg._LOCK_CONTENDED, _FakePywinError))
-        self._patch_lock(monkeypatch, _FakePywinError(32, "sharing violation"))
-        started = time.monotonic()
+        lock_calls = self._patch_lock(monkeypatch, _FakePywinError(32, "sharing violation"))
+        sleeps = self._forbid_polling(monkeypatch)
         with pytest.raises(OSError) as excinfo:
             reg.acquire_uninstall_lifecycle_barrier(timeout_s=5.0)
-        assert time.monotonic() - started < 2.0, "a lock-call failure must not poll"
+        assert len(lock_calls) == 1, "a lock-call failure must not retry the lock"
+        assert sleeps == [], "a lock-call failure must not poll"
         assert not isinstance(excinfo.value, reg.BarrierTimeout)
         assert str(reg.lifecycle_barrier_path()) in str(excinfo.value)
 
