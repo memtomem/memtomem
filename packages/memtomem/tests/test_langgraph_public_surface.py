@@ -154,6 +154,7 @@ def test_scope_resolver_normalises_its_target(tmp_path: Path, monkeypatch) -> No
 
 def test_runtime_files_reexports_the_same_objects() -> None:
     assert files.async_file_lock is _atomic.async_file_lock
+    assert files.async_writable_memory_file_lock is _atomic.async_writable_memory_file_lock
     assert files.atomic_write_text is _atomic.atomic_write_text
     assert files.memory_lock_path is _atomic.memory_lock_path
     assert files.CRUD_SIDECAR_LOCK_BUDGET_S == _atomic._CRUD_SIDECAR_LOCK_BUDGET_S
@@ -161,6 +162,7 @@ def test_runtime_files_reexports_the_same_objects() -> None:
     assert set(files.__all__) == {
         "CRUD_SIDECAR_LOCK_BUDGET_S",
         "async_file_lock",
+        "async_writable_memory_file_lock",
         "atomic_write_text",
         "memory_lock_path",
         "norm_path",
