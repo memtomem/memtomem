@@ -612,10 +612,11 @@ class TestMCPConfigAndWebUpload:
     async def test_web_upload_gates_on_live_active_extensions(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        from helpers import set_home
         from httpx import ASGITransport, AsyncClient
         from memtomem.web.app import create_app
 
-        monkeypatch.setenv("HOME", str(tmp_path))
+        set_home(monkeypatch, tmp_path)
         cfg_dir = tmp_path / ".memtomem"
         cfg_dir.mkdir(parents=True, exist_ok=True)
         (cfg_dir / "config.json").write_text("{}", encoding="utf-8")

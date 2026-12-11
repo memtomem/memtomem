@@ -486,10 +486,11 @@ class FileWatcher:
             self._search_pipeline.invalidate_cache()
 
     def _active_extensions(self, config: IndexingConfig | None = None) -> frozenset[str]:
+        from memtomem.indexing.engine import IndexEngine
+
         cfg = config if config is not None else self._config
-        active_fn = getattr(self._engine, "active_extensions", None)
-        if callable(active_fn) and cfg is getattr(self._engine, "_config", None):
-            return frozenset(active_fn())
+        if isinstance(self._engine, IndexEngine) and cfg is self._engine._config:
+            return self._engine.active_extensions()
         return frozenset(ext.lower() for ext in cfg.supported_extensions) - NEVER_INDEX_EXTENSIONS
 
     def _make_handler(self, loop: asyncio.AbstractEventLoop) -> _MarkdownEventHandler:

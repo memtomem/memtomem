@@ -4704,9 +4704,11 @@ class IndexEngine:
                     continue
                 files.append(fp)
         else:
+            # Non-recursive walk intentionally lists every entry matching a
+            # supported extension without filtering via ``is_file()``, matching
+            # ``directory.glob(f"*{ext}")`` so symlink loops and replaced
+            # directories still reach the bulk paths and are held (#2906).
             for fp in directory.iterdir():
-                if not fp.is_file():
-                    continue
                 if fp.suffix.lower() not in supported:
                     continue
                 if is_excluded(fp, fp.relative_to(directory)):
