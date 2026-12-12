@@ -75,10 +75,14 @@ from memtomem._runtime_paths import (
 from memtomem.cli._db_lock import DbLockState as _DbLockState  # noqa: F401  (test seam)
 from memtomem.cli._db_lock import check_db_lock as _check_db_lock
 from memtomem.cli._liveness import ServerState, record_narrowed_inventory_warning
+from memtomem.cli._liveness import UnsafeProbePathError as _UnsafeProbePathError
 from memtomem.cli._liveness import check_server_liveness as _check_server_liveness
 from memtomem.cli._liveness import live_daemon_for_pid as _live_daemon_for_pid
 from memtomem.cli._liveness import running_daemons_hint as _running_daemons_hint
 from memtomem.cli._liveness import probe_pid_file as _probe_pid_file  # noqa: F401  (test seam)
+from memtomem.cli._liveness import (
+    unlink_stale_pid_file_holding_barrier as _unlink_stale_pid_file_holding_barrier,
+)
 from memtomem.cli.init_cmd import RuntimeProfile, _runtime_profile
 
 _DEFAULT_STATE_DIR = Path.home() / ".memtomem"
@@ -348,6 +352,7 @@ class _Inventory:
     memory_files: _Group
     upload_files: _Group
     other_files: _Group  # session, pid — always wiped unless --keep-config (no, see flag table)
+    runtime_pid_files: tuple[Path, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -638,12 +643,14 @@ def _collect_inventory(db_path: Path) -> _Inventory:
     # A crashed foreign server can leave its stale file behind — bounded
     # to one per store, and kernel-cleaned where the runtime dir is the
     # XDG tmpfs.
+    runtime_pids: list[Path] = []
     scoped_name = server_pid_path(db_path).name
     bare_name = server_pid_path().name
     for root in runtime_roots:
         for runtime_pid in dict.fromkeys((root / scoped_name, root / bare_name)):
             if _entry_present(runtime_pid):
                 other.append(runtime_pid)
+                runtime_pids.append(runtime_pid)
     # #1935: instance-registry sentinels are transient runtime files like
     # the pid files above; the refusal gate guarantees none of them is
     # live by the time staging runs. The two lock files outside that
@@ -669,6 +676,7 @@ def _collect_inventory(db_path: Path) -> _Inventory:
         memory_files=_make_group("Memories", memories),
         upload_files=_make_group("Uploads", uploads),
         other_files=_make_group("Other", other),
+        runtime_pid_files=tuple(runtime_pids),
     )
 
 
@@ -1142,6 +1150,10 @@ def _stage_inventory(
 
     staging_name = f"{_STAGING_PREFIX}{os.getpid()}"
     plan = _build_stage_plan(inv, keep_config=keep_config, keep_data=keep_data)
+    # Runtime pid files (``server-<digest>.pid`` and ``server.pid``) are
+    # deleted under their own flock in ``_delete_inventory`` rather than
+    # staged with an unlocked ``os.replace`` (#3422).
+    runtime_pid_set = set(inv.runtime_pid_files)
 
     def _anchor_for(path: Path) -> Path:
         for anchor in (state_dir, custom_db_dir, *runtime_roots):
@@ -1168,7 +1180,7 @@ def _stage_inventory(
     # ``exists()`` would misread as absent.
     for _, paths in plan:
         for src in paths:
-            if not _entry_present(src):
+            if src in runtime_pid_set or not _entry_present(src):
                 continue
             try:
                 anchor = _anchor_for(src)
@@ -1241,6 +1253,8 @@ def _stage_inventory(
     for label, paths in plan:
         any_staged = False
         for src in paths:
+            if src in runtime_pid_set:
+                continue
             # No-follow, like the pre-check above: a dangling link must
             # reach the ``os.replace`` that removes its entry (#1946).
             if not _entry_present(src):
@@ -1282,6 +1296,44 @@ def _stage_inventory(
     return list(roots.values()), completed_labels
 
 
+def _delete_runtime_pid_files(runtime_pid_files: Iterable[Path], completed: list[str]) -> None:
+    """Remove stale runtime pid files under their own lock while the barrier is held (#3422).
+
+    A server takes its store pid lock before acquiring the lifecycle barrier, so
+    one starting between the final liveness probe and deletion can already hold
+    ``server-<digest>.pid`` or ``server.pid``. Using the lock-then-delete rule
+    keeps a held file in place and reports it instead of moving its pathname
+    out from under the live flock.
+    """
+    removed_any = False
+    for pid_file in runtime_pid_files:
+        try:
+            outcome = _unlink_stale_pid_file_holding_barrier(pid_file)
+        except (OSError, _UnsafeProbePathError) as exc:
+            click.secho(
+                f"  Warning: could not remove runtime pid file "
+                f"{scrub_text(_format_path(pid_file))}: {exc}.",
+                fg="yellow",
+            )
+            continue
+        if outcome == "removed":
+            removed_any = True
+        elif outcome == "held":
+            click.secho(
+                f"  Warning: left runtime pid file {scrub_text(_format_path(pid_file))} "
+                "in place — its lock is held by a running process.",
+                fg="yellow",
+            )
+        elif outcome == "replaced" and _entry_present(pid_file):
+            click.secho(
+                f"  Warning: left runtime pid file {scrub_text(_format_path(pid_file))} "
+                "in place — it was replaced before deletion.",
+                fg="yellow",
+            )
+    if removed_any and "session/pid" not in completed:
+        completed.insert(0, "session/pid")
+
+
 def _delete_inventory(inv: _Inventory, *, keep_config: bool, keep_data: bool) -> str:
     """Stage every to-be-deleted path, then ``rmtree`` the staging dirs.
 
@@ -1312,6 +1364,8 @@ def _delete_inventory(inv: _Inventory, *, keep_config: bool, keep_data: bool) ->
                 "staging dir manually.",
                 fg="yellow",
             )
+
+    _delete_runtime_pid_files(inv.runtime_pid_files, completed)
 
     # Owned-subdir prune. Everything not under a keep flag is whole-dir
     # staged (empty or not) and already gone via the rmtree above, so this
