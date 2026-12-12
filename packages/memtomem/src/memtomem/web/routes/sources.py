@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import datetime, timezone
 from pathlib import Path
@@ -401,36 +402,23 @@ async def delete_source(
 MAX_SOURCE_READ_BYTES = 1_048_576
 
 
-async def resolve_readable_source(storage, path: str) -> Path:
-    """The on-disk file behind indexed source *path*, if its raw text may be served.
-
-    The gates every route that hands out a source's raw text shares; each
-    refusal is an ``HTTPException``. *path* is the caller's spelling of a stored
-    source key (for a chunk, its stored ``source_file``).
-    """
-    # The stored key the request names, matched as a string as the other
-    # per-source routes do (#2898). The checks below and the read go through
-    # the file that key resolves to on disk.
-    key = await storage.find_source_key(path)
-    if key is None:
-        raise HTTPException(status_code=403, detail="Path is not an indexed source file.")
+def _resolve_source_paths(key: Path, raw_path: str) -> tuple[Path, Path]:
+    """Resolve the stored key and check the caller's spelling off the event loop."""
     request_path = Path(norm_path(key))
 
     # Checked on the caller's spelling as well as the resolved one, and only
     # after the indexed-source gate so this route cannot probe arbitrary paths.
-    if Path(path).expanduser().is_symlink():
+    if Path(raw_path).expanduser().is_symlink():
         raise HTTPException(status_code=403, detail="Symlinked files are not served.")
 
-    from memtomem.storage.sqlite_visibility import source_hidden
+    # Normalized again: ``norm_path`` folds the Unicode form after resolving,
+    # so ``request_path`` can itself pass through another link where the
+    # volume keeps the two forms apart.
+    return request_path, Path(norm_path(request_path))
 
-    # The holds are keyed on the stored path, compared as stored. Judged on the
-    # file the read will reach, not on ``key``, when a parent directory was
-    # retargeted since indexing. Normalized again: ``norm_path`` folds the
-    # Unicode form after resolving, so ``request_path`` can itself pass
-    # through another link where the volume keeps the two forms apart.
-    if await source_hidden(storage, Path(norm_path(request_path))):
-        raise HTTPException(status_code=404, detail="Source file not found on disk.")
 
+def _check_regular_source_file(request_path: Path) -> None:
+    """Verify *request_path* is a non-symlink regular file off the event loop."""
     # Only a regular file is a source's text. A named pipe, device or directory
     # left at an indexed path answers as a missing file does, here, ahead of the
     # mask gate, so the two cannot be told apart (#3800).
@@ -440,6 +428,48 @@ async def resolve_readable_source(storage, path: str) -> Path:
     # Reject symlinks to prevent traversal via symlinked indexed files
     if request_path.is_symlink():
         raise HTTPException(status_code=403, detail="Symlinked files are not served.")
+
+
+def _check_source_file_size(request_path: Path) -> None:
+    """Verify *request_path* still exists and fits within ``MAX_SOURCE_READ_BYTES``."""
+    try:
+        size = request_path.stat().st_size
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        # Gone, or its parent replaced by a file, since the check above.
+        raise HTTPException(status_code=404, detail="Source file not found on disk.") from exc
+    if size > MAX_SOURCE_READ_BYTES:
+        raise HTTPException(status_code=413, detail="File too large (max 1 MB).")
+
+
+async def resolve_readable_source(storage, path: str) -> Path:
+    """The on-disk file behind indexed source *path*, if its raw text may be served.
+
+    The gates every route that hands out a source's raw text shares; each
+    refusal is an ``HTTPException``. *path* is the caller's spelling of a stored
+    source key (for a chunk, its stored ``source_file``).
+
+    Every filesystem check runs in a worker thread so a slow or stalled mount
+    cannot hold the web server's event loop (#3094), while the storage gates
+    stay awaited on the loop in the same order.
+    """
+    # The stored key the request names, matched as a string as the other
+    # per-source routes do (#2898). The checks below and the read go through
+    # the file that key resolves to on disk.
+    key = await storage.find_source_key(path)
+    if key is None:
+        raise HTTPException(status_code=403, detail="Path is not an indexed source file.")
+
+    request_path, hidden_target = await asyncio.to_thread(_resolve_source_paths, key, path)
+
+    from memtomem.storage.sqlite_visibility import source_hidden
+
+    # The holds are keyed on the stored path, compared as stored. Judged on the
+    # file the read will reach, not on ``key``, when a parent directory was
+    # retargeted since indexing.
+    if await source_hidden(storage, hidden_target):
+        raise HTTPException(status_code=404, detail="Source file not found on disk.")
+
+    await asyncio.to_thread(_check_regular_source_file, request_path)
 
     # A masked projection's chunks are what search serves; the file behind them
     # still holds the values the mask removed. Refuse rather than re-derive the
@@ -452,13 +482,7 @@ async def resolve_readable_source(storage, path: str) -> Path:
     if await storage.source_has_redacted_chunks(request_path):
         raise HTTPException(status_code=409, detail="masked_projection_read_only")
 
-    try:
-        size = request_path.stat().st_size
-    except (FileNotFoundError, NotADirectoryError) as exc:
-        # Gone, or its parent replaced by a file, since the check above.
-        raise HTTPException(status_code=404, detail="Source file not found on disk.") from exc
-    if size > MAX_SOURCE_READ_BYTES:
-        raise HTTPException(status_code=413, detail="File too large (max 1 MB).")
+    await asyncio.to_thread(_check_source_file_size, request_path)
     return request_path
 
 
@@ -490,9 +514,10 @@ async def source_content(
     from memtomem.indexing.redaction_exemption import indexer_text
 
     request_path = await resolve_readable_source(storage, path)
-    # On the loop, as before: the read cannot wait on a pipe, and no await sits
-    # between the resolver's gates and the bytes they admitted.
-    data = read_resolved_source(request_path)
+    # Off the event loop, as ``GET /api/chunks/{id}/source`` does: a slow or
+    # stalled mount cannot hold other requests (#3094), and the bounded regular-
+    # file reader still refuses a pipe without waiting (#3800).
+    data = await asyncio.to_thread(read_resolved_source, request_path)
     text = indexer_text(data, errors="replace")
     return {"path": str(request_path), "content": text, "size": len(data)}
 
@@ -626,8 +651,6 @@ async def regenerate_summaries(
         # endpoint converges without a polling round trip.
         new_state["running"] = False
         return RegenerateStartResponse(started=True, total=0)
-
-    import asyncio
 
     from memtomem.server.background import bg_task_error_cb
 
