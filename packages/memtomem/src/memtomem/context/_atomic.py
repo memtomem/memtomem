@@ -30,7 +30,7 @@ import sys
 import tempfile
 import time
 import unicodedata
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
@@ -55,6 +55,7 @@ __all__ = [
     "async_existing_memory_file_lock",
     "async_file_lock",
     "async_memory_file_lock",
+    "async_writable_memory_file_lock",
     "atomic_write_bytes",
     "atomic_write_text",
     "copy_tree_atomic",
@@ -67,6 +68,8 @@ __all__ = [
     "iter_installed_files",
     "link_or_copy_file",
     "memory_lock_path",
+    "ordered_detached_sources",
+    "writable_memory_file_lock",
     "rename_no_replace",
     "validate_tree_strict",
     "write_tree_payload",
@@ -146,7 +149,9 @@ def _close_quietly(fp: IO[bytes], lock_path: Path) -> None:
 
 
 @contextmanager
-def _file_lock(lock_path: Path, *, timeout: float | None = None) -> Iterator[None]:
+def _file_lock(
+    lock_path: Path, *, timeout: float | None = None, create_parent: bool = True
+) -> Iterator[None]:
     """Cross-process exclusive lock on a sidecar lockfile.
 
     Locking the data file directly does **not** survive ``os.replace`` —
@@ -198,7 +203,8 @@ def _file_lock(lock_path: Path, *, timeout: float | None = None) -> Iterator[Non
       the OS reclaims it even when ``close`` itself reports an error.
     """
     try:
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        if create_parent:
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
     except FileExistsError as exc:
         # ``exist_ok=True`` swallows this only when what is already there IS a
         # directory; a plain file or a dangling symlink on the store's own path
@@ -352,7 +358,7 @@ def memory_lock_path(data_path: Path) -> Path:
 #       is made once by the outermost acquirer and flows down as
 #       ``index_file(lock_held=True)``. There are two degradation targets,
 #       because the two outermost acquirers have different things to fall
-#       back to: ``IndexEngine._locked_index`` skips L2 entirely and takes
+#       back to: ``IndexEngine._locked_index`` skips the adjacent lock and takes
 #       L3, while the memory-CRUD spans have no L3 and instead take
 #       ``async_memory_file_lock``, which keeps L2's own layer 1 (the same
 #       per-path in-process lock the full acquire takes first) and drops
@@ -381,49 +387,18 @@ def memory_lock_path(data_path: Path) -> Path:
 #       with more than one link instead (#3985, ``memory_lock_path``).
 #   L4  storage / embedder / LLM — leaves; must never acquire L0–L3.
 #
-# L2 for a source outside every managed directory. ``index_file`` accepts any
-# path, and the namespace service locks whatever source its rows name, so both
-# reach files memtomem was only asked to read. Creating ``.<name>.lock`` there
-# is a write into a directory memtomem keeps nothing in, and ``O_CREAT``
-# follows a link planted at that name. For a source
-# ``IndexEngine.is_managed_source`` answers no for, ``IndexEngine._locked_index``
-# and ``namespace_management._coordinated_mutation`` therefore take, in this
-# order:
+# L2d precedes L2 for memory files. Every participant takes the same per-user
+# runtime lock, keyed by the folded, resolved source path, including a writer
+# creating its first adjacent sidecar. Root configuration controls only whether
+# the adjacent open may create. Indexing and namespace changes in a read-only
+# or unmanaged directory take the adjacent sidecar only when it already exists.
+# The runtime lock alone never authorizes a write to the source.
 #
-#   L2d the detached lock — ``async_detached_source_lock``, a file in the
-#       per-user runtime directory named by a digest of the resolved path.
-#       Always. It is what serialises those two functions against each other
-#       and themselves across processes when the source has no sidecar.
-#   L2  the adjacent sidecar, ONLY IF IT IS ALREADY THERE —
-#       ``async_existing_memory_file_lock``: never created, and a link at its
-#       name is never locked through. Every other acquirer of that file takes
-#       the adjacent sidecar and creates it, whichever acquirer that is, so one
-#       that exists keeps excluding these two functions the way it always did.
-#
-# Order: L2d sits directly below L2. Only those two functions take it, and a
-# holder of an adjacent sidecar never takes it afterwards. The indexer holds
-# L2d(f) then L2(f); the namespace service holds every L2d it needs (sorted by
-# key), then its adjacent sidecars in the one order every multi-acquirer of
-# them uses. ``lock_held=True`` callers hold the sidecar they created and enter
-# at L3, as before.
-#
-# What the pair does not exclude:
-#   * A writer in ANOTHER process that creates the sidecar of such a file for
-#     the first time while one of the two functions is already running on it.
-#     Once per file. Within one loop the in-process layer of the existing-only
-#     acquire covers it, but only when both sides spell the resolved path the
-#     same way: that layer keys on the literal lock path (see
-#     ``async_memory_file_lock``).
-#   * A link at the sidecar's name is not locked through. A creating acquirer
-#     follows it and locks its target, which nothing here contends for.
-#   * Where the platform has no ``O_NOFOLLOW`` (Windows), a sidecar swapped for
-#     a link between the existing-only acquire's ``stat`` and its open is
-#     opened through, read-write and without ``O_CREAT``, then closed unlocked
-#     when the descriptor turns out not to be the name. Nothing is created or
-#     locked there; the open itself is not prevented.
-#   * The runtime directory's own limits (``_runtime_paths``): peers must see
-#     one ``/tmp`` mount, and a cleaner that unlinks a held lock file lets a
-#     second process lock a new inode.
+# Take all runtime locks in key order (once per key), then all adjacent
+# sidecars in path order. A lock_held reindex joins neither queue. Keep both
+# phases within one wait budget. Older writers and peers with a different
+# runtime share only the adjacent lock. Where they can write, an adjacent
+# sidecar must already exist before a protected read starts; see ADR-0047.
 #
 # Disjoint domains (config.json sidecar, web _gateway_lock/_config_lock) never
 # nest with this memory-file domain.
@@ -521,8 +496,7 @@ async def async_file_lock(lock_path: Path, *, timeout: float) -> AsyncIterator[N
 
 @asynccontextmanager
 async def async_memory_file_lock(data_path: Path, *, timeout: float) -> AsyncIterator[bool]:
-    """L2 for a memory FILE, degrading to L2's own in-process layer when the
-    file's parent directory is gone (#1566 / #2346).
+    """Lock a memory file without recreating its parent (#1566 / #2346).
 
     Takes the **data** path and builds the sidecar key itself, so the "one
     physical file, one sidecar" rule (#2130) cannot be got wrong by a caller;
@@ -548,9 +522,9 @@ async def async_memory_file_lock(data_path: Path, *, timeout: float) -> AsyncIte
     do from :func:`async_file_lock`; this helper answers absence, not
     permissions.
 
-    **Yields whether the cross-process half was taken.** ``True`` means the
-    flock is held and the span has the full L2 guarantee. ``False`` means the
-    file's directory was gone and only layer 1 is held — the *same*
+    **Yields whether the adjacent flock was taken.** Both outcomes hold the
+    runtime lock. ``False`` means the file's directory was gone and the
+    adjacent lock contributes only its in-process guard — the *same*
     ``_intra_async_lock_for`` object the full acquire takes first, so a
     degraded span and a full one still exclude each other in both directions
     within one loop.
@@ -565,32 +539,22 @@ async def async_memory_file_lock(data_path: Path, *, timeout: float) -> AsyncIte
     index-only branch unconditionally (the delete route). Row-level work is
     always allowed: at worst a re-index re-adds what it removed.
 
-    Two limits on the degraded guarantee, both worth knowing:
-
-    * **Same event loop only.** ``_intra_async_lock_for`` is keyed by
-      ``(path, running loop)``; production runs one loop, but two loops in one
-      process get two locks and exclude nothing.
-    * **The key is not case-folded** (L1's ``memory_file_lock_key`` folds;
-      ``str(lock_path)`` here does not) and, for a vanished *symlinked*
-      ancestor, ``resolve()`` can no longer follow the alias, so the degraded
-      key is the literal path rather than the pre-removal target. Under the
-      full lock both are harmless because the ``flock`` is on one inode.
-
-    One limit that predates this helper and is not narrowed by it: a writer
-    that took the sidecar *before* the directory was removed holds an ``flock``
-    on an unlinked inode, and nothing at that path can contend with it — the
-    pre-#2346 ``mkdir`` + ``O_CREAT`` created a *new* inode rather than
-    re-attaching to that one, so those two never excluded each other either.
-    A re-index that read the file before the removal can still commit rows
-    after a delete reports success; orphan compaction remains the backstop.
+    The runtime lock still excludes updated peers even on the degraded path.
+    An adjacent-only peer can hold a lock on an unlinked inode if it acquired
+    before the parent was removed. No new adjacent open can reach that inode.
+    A vanished symlinked ancestor can also change the resolved runtime key.
     """
-    async with _sidecar_lock(
-        memory_lock_path(data_path),
-        timeout=timeout,
-        create_parent=False,
-        degrade_on_missing_parent=True,
-    ) as cross_process_held:
-        yield cross_process_held
+    source = resolve_path(data_path.expanduser())
+    sidecar = memory_lock_path(source)
+    deadline = time.monotonic() + timeout
+    async with async_detached_source_lock(source, timeout=timeout):
+        async with _sidecar_lock(
+            sidecar,
+            timeout=max(0.0, deadline - time.monotonic()),
+            create_parent=False,
+            degrade_on_missing_parent=True,
+        ) as cross_process_held:
+            yield cross_process_held
 
 
 _DETACHED_LOCK_DIRNAME = "source-locks"
@@ -613,6 +577,35 @@ def detached_source_lock_key(data_path: Path) -> str:
     resolved = str(resolve_path(data_path.expanduser()))
     folded = unicodedata.normalize("NFC", resolved).casefold()
     return hashlib.sha256(folded.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def ordered_detached_sources(sources: Iterable[Path]) -> list[Path]:
+    """One representative per runtime key, in the order all multi-file callers take them."""
+    by_key = {detached_source_lock_key(source): source for source in sources}
+    return [by_key[key] for key in sorted(by_key)]
+
+
+@asynccontextmanager
+async def async_writable_memory_file_lock(
+    data_path: Path, *, timeout: float
+) -> AsyncIterator[None]:
+    """Lock a writable memory file across both read-only and adjacent-sidecar peers."""
+    source = resolve_path(data_path.expanduser())
+    sidecar = memory_lock_path(source)
+    deadline = time.monotonic() + timeout
+    async with async_detached_source_lock(source, timeout=timeout):
+        async with async_file_lock(sidecar, timeout=max(0.0, deadline - time.monotonic())):
+            yield
+
+
+@contextmanager
+def writable_memory_file_lock(data_path: Path) -> Iterator[None]:
+    """Synchronous counterpart for the memory doctor's repair operation."""
+    source = resolve_path(data_path.expanduser())
+    sidecar = memory_lock_path(source)
+    _prepare_detached_lock_dir()
+    with _file_lock(_detached_lock_path(source), create_parent=False), _file_lock(sidecar):
+        yield
 
 
 def _detached_lock_path(data_path: Path) -> Path:
@@ -651,7 +644,7 @@ def _prepare_detached_lock_dir() -> None:
 
 @asynccontextmanager
 async def async_detached_source_lock(data_path: Path, *, timeout: float) -> AsyncIterator[None]:
-    """L2d: the lock for a source outside every managed directory.
+    """L2d: the runtime lock shared by memory-file readers and writers.
 
     See the lock-order block above for who takes it and in what order. Takes
     the DATA path and names the lock file itself, like
@@ -675,7 +668,7 @@ async def async_detached_source_lock(data_path: Path, *, timeout: float) -> Asyn
 async def async_existing_memory_file_lock(
     data_path: Path, *, timeout: float
 ) -> AsyncIterator[bool]:
-    """L2 for a source outside every managed directory: the sidecar, if there is one.
+    """L2 for a source where no adjacent lock may be created: open an existing sidecar.
 
     Never creates ``.<name>.lock``, and never locks through a link at that
     name (:func:`_open_existing_sidecar` has the one case in which a link's
@@ -705,14 +698,21 @@ def _open_existing_sidecar(lock_path: Path) -> int | None:
     is followed by the open, so the descriptor is compared with a second
     no-follow ``stat`` of the path before anything locks it: a link has an
     inode of its own, whatever it points at. The target was then opened
-    read-write, with no ``O_CREAT``, and is closed again untouched. Preventing
+    read-only, with no ``O_CREAT``, and is closed again untouched. Preventing
     that open needs a reparse-point-aware ``CreateFileW``; the swap needs
     another process writing in the source's directory at that instant.
     """
     try:
         if not stat.S_ISREG(os.stat(lock_path, follow_symlinks=False).st_mode):
             return None
-        flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        # A concurrent replacement with a FIFO must reach fstat without
+        # waiting for a writer on the read-only open.
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
         fd = os.open(lock_path, flags)
     except (FileNotFoundError, NotADirectoryError):
         return None
@@ -827,7 +827,7 @@ async def _sidecar_lock(
             yield False
             return
         try:
-            fp = os.fdopen(fd, "rb+")
+            fp = os.fdopen(fd, "rb" if existing_only else "rb+")
         except BaseException:
             os.close(fd)
             raise

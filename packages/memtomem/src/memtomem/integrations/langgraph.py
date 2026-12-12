@@ -677,8 +677,7 @@ class MemtomemStore:
 
         from memtomem.context._atomic import (
             _CRUD_SIDECAR_LOCK_BUDGET_S,
-            memory_lock_path,
-            async_file_lock,
+            async_writable_memory_file_lock,
         )
         from memtomem.memory_scope import namespace_mix_refusal
 
@@ -693,9 +692,7 @@ class MemtomemStore:
 
             return {"error": "read_only_target", "detail": READ_ONLY_TARGET_DETAIL}
         try:
-            async with async_file_lock(
-                memory_lock_path(target), timeout=_CRUD_SIDECAR_LOCK_BUDGET_S
-            ):
+            async with async_writable_memory_file_lock(target, timeout=_CRUD_SIDECAR_LOCK_BUDGET_S):
                 # #2488: an excluded target would take the append and re-index
                 # to zeroed stats. Ahead of the mix refusal, like the other adds.
                 if comp.index_engine.is_excluded(target):

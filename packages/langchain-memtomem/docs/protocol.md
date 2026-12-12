@@ -145,18 +145,17 @@ a superscript digit made any search that reached the item raise.
 
 ## Locks
 
-Every mutation and every repair of an item runs under that item's memtomem
-sidecar lock: `async_file_lock(memory_lock_path(<projection path>),
-timeout=…)` from `memtomem.runtime.files`, the lock memtomem's own writers
-take for a memory file. The projection's directory is created before the
-acquire because `memory_lock_path` resolves its argument. Two store instances
-over one root, in one process or two, serialise on it. `index_file` is called
-with `lock_held=True`, so the engine does not re-acquire the sidecar (which
-would self-deadlock within one process) and goes straight to its own
-in-process index lock. The order sidecar → engine lock → storage follows the
-level rule in `memtomem/context/_atomic.py` (low to high). The store takes no
-other lock: a record is written with an atomic replace, so a read without the
-lock sees either the previous record or the new one.
+An item mutation or repair takes `async_writable_memory_file_lock` from
+`memtomem.runtime.files` on the projection path. This takes the runtime
+lock before creating or opening the adjacent sidecar. A protected index
+using the same runtime can therefore exclude the first projection write
+even when the sidecar does not exist yet. With an older core that exposes
+only the adjacent lock, the adapter uses that core's adjacent-lock protocol.
+
+The store keeps the projection locks through `index_file(lock_held=True)`,
+which proceeds to the engine lock and storage. Two store instances sharing
+the root serialize their mutations. Atomic record replacement lets a reader
+see either the previous record or the new one.
 
 Cancellation: the store's own file work under the lock — reading and
 writing the record, the projection and the markers — runs synchronously on

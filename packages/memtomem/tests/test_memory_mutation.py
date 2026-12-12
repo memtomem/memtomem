@@ -121,7 +121,9 @@ async def test_locked_source_chunk_does_not_resurrect_a_removed_parent(tmp_path)
     """
     from memtomem.models import Chunk, ChunkMetadata
 
-    src = tmp_path / "gone" / "orphan.md"
+    source_root = tmp_path / "sources"
+    source_root.mkdir()
+    src = source_root / "gone" / "orphan.md"
     chunk = Chunk(content="body", metadata=ChunkMetadata(source_file=src, start_line=1, end_line=3))
     storage = AsyncMock()
     storage.get_chunk = AsyncMock(return_value=chunk)
@@ -138,8 +140,8 @@ async def test_locked_source_chunk_does_not_resurrect_a_removed_parent(tmp_path)
         assert reason is None
         assert fresh is chunk
 
-    assert not (tmp_path / "gone").exists()
-    assert not any(tmp_path.iterdir()), f"stray artifacts: {list(tmp_path.iterdir())}"
+    assert not src.parent.exists()
+    assert list(source_root.iterdir()) == []
 
 
 @pytest.mark.asyncio

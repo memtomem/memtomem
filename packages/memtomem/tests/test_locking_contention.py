@@ -1029,13 +1029,17 @@ class TestCheckServerLivenessStoreScope:
         )
         assert agnostic.alive is True
 
-    def test_runtime_candidates_cover_stable_and_transition_roots(self, monkeypatch):
+    def test_runtime_candidates_cover_stable_and_transition_roots(self, tmp_path, monkeypatch):
         """Pins the stable-first transition set against a silent narrowing."""
         import tempfile
 
         from memtomem._runtime_paths import _is_safe_dir, candidate_runtime_dirs, runtime_dir
 
         monkeypatch.delenv("_MEMTOMEM_TEST_RUNTIME_DIR")
+        if os.name == "nt":
+            monkeypatch.setattr(
+                "memtomem._runtime_paths._windows_local_app_data", lambda: tmp_path / "LocalAppData"
+            )
         uid = os.geteuid() if hasattr(os, "geteuid") else 0
         dirs = candidate_runtime_dirs()
 

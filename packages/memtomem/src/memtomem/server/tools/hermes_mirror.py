@@ -463,8 +463,7 @@ async def mem_hermes_mirror_apply(
 
     from memtomem.context._atomic import (
         _CRUD_SIDECAR_LOCK_BUDGET_S,
-        async_file_lock,
-        memory_lock_path,
+        async_writable_memory_file_lock,
     )
 
     # The session is read before any await of the write, so the flag lands on the
@@ -490,7 +489,7 @@ async def mem_hermes_mirror_apply(
             else min(_CRUD_SIDECAR_LOCK_BUDGET_S, remaining)
         )
         try:
-            await stack.enter_async_context(async_file_lock(memory_lock_path(dest), timeout=budget))
+            await stack.enter_async_context(async_writable_memory_file_lock(dest, timeout=budget))
         except TimeoutError:
             raise RetryableError(
                 "another writer holds the mirror file; nothing was stored"

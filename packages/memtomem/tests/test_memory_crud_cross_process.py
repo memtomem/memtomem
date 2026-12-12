@@ -690,21 +690,21 @@ async def test_crud_span_through_an_alias_still_excludes_the_indexer(
     # counting scheduler turns. One event would be satisfied by whichever file
     # reaches the lock first — under the broken keying that is the alias, which
     # blocks correctly, leaving the target's leak still ahead of the assertion.
-    attempted: list[Path] = []
+    attempted: list[str] = []
     both_attempted = asyncio.Event()
-    real = atomic_mod.async_file_lock
+    real = atomic_mod.async_detached_source_lock
 
     from contextlib import asynccontextmanager
 
     @asynccontextmanager
-    async def spy(lock_path, *, timeout):
-        attempted.append(Path(lock_path))
+    async def spy(source, *, timeout):
+        attempted.append(atomic_mod.detached_source_lock_key(source))
         if len(attempted) >= 2:
             both_attempted.set()
-        async with real(lock_path, timeout=timeout):
+        async with real(source, timeout=timeout):
             yield
 
-    monkeypatch.setattr(atomic_mod, "async_file_lock", spy)
+    monkeypatch.setattr(atomic_mod, "async_detached_source_lock", spy)
 
     run = asyncio.create_task(engine.index_path(mem_dir, recursive=True))
     await asyncio.wait_for(both_attempted.wait(), timeout=5.0)
@@ -712,8 +712,8 @@ async def test_crud_span_through_an_alias_still_excludes_the_indexer(
         "the indexer worked the file while a CRUD span held its alias's sidecar: "
         f"{started} — the two sides keyed different lockfiles"
     )
-    # Both spellings asked for the SAME lockfile — the one the span holds.
-    assert set(attempted) == {memory_lock_path(target)}, (
+    # Both walks first queue on the same runtime key, ahead of the legacy sidecar.
+    assert set(attempted) == {atomic_mod.detached_source_lock_key(target)}, (
         f"engine keyed more than one sidecar for one physical file: {sorted(set(attempted))}"
     )
 

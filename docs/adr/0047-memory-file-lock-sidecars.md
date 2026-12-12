@@ -8,7 +8,7 @@
 
 ## Proposal
 
-Keep the adjacent lock for managed memory files. Leave cleanup to an
+Keep the adjacent lock for writable managed memory files. Leave cleanup to an
 operator who can keep every participant stopped for the whole operation.
 The [indexing guide](../guides/configuration.md#lock-sidecars-namelock)
 gives the ignore rule for users who only want a clean Git status.
@@ -43,23 +43,30 @@ passing `--all-stopped` each leave concurrent CLI startup possible.
 
 ### Relocation
 
-Files in a registered memory directory, project memory tier, read-only
-root or upload directory use an adjacent sidecar at the resolved source. This gives
-peers accessing a shared directory the same lock file where the filesystem
-supports advisory locking. It also requires write access to the directory
-to create the sidecar, a limitation tracked in
-[#2501](https://github.com/memtomem/memtomem/issues/2501).
+Writable managed sources retain the adjacent sidecar, including on shared
+filesystems. Memory-file writers that acquire this sidecar, including the
+LangChain projection writer and synchronous repair, take the per-user runtime
+lock first. A bulk mutation takes the distinct runtime locks in key order
+before taking any adjacent sidecars. A missing parent still withholds
+permission to write source bytes where the adjacent open requires it.
 
-Outside managed roots, indexing and namespace mutations already take a
-per-user runtime lock keyed by the resolved path, then the adjacent sidecar
-if one exists. A writer can still create its first adjacent sidecar while
-another process holds only the detached lock. Extending that sequence to
-managed files would leave a gap during a mixed-version upgrade. The
-[lock-order rules](../../packages/memtomem/src/memtomem/context/_atomic.py)
-document the order for both single-file and multi-file operations.
+For [#2501](https://github.com/memtomem/memtomem/issues/2501), registering a
+root in `read_only_memory_dirs` explicitly opts it into an exception to
+condition 2 below. Indexing and namespace changes take the runtime lock and
+open an existing adjacent sidecar for reading without creating one. Processes using
+the same runtime lock and resolved source path can therefore exclude a writer
+that follows this protocol even on its first write.
+
+**Concurrent writes to a read-only root by a memtomem process outside that
+runtime lock's domain are unsupported.** This includes older adjacent-only
+versions, other OS users or hosts, and processes using different runtime
+directories or mount paths. Pre-creating the sidecar on the writable side can
+mitigate the risk for peers that honor it on a filesystem supporting advisory
+locks. This mitigation does not establish first-acquire interoperability.
 
 **Revisit relocation for managed files** when a design for a concrete
-case such as #2501 meets the following conditions.
+case such as #2501 meets the following conditions. Condition 2 continues
+to apply in full to writable sources, which create the adjacent sidecar.
 
 - **Who shares the key?** A central store such as
   `~/.memtomem/locks/<hash-of-resolved-path>` splits two OS users
@@ -79,7 +86,7 @@ case such as #2501 meets the following conditions.
   Preserve that decision even if the directory reappears during the operation.
 
 A relocation proposal should show that an old writer and a new indexer
-contend even on first use, that aliases converge on one lock, and that a
+contend even on first use for a writable source, that aliases converge on one lock, and that a
 delete can remove index rows without recreating a vanished directory.
 Keep multi-file acquisitions in the documented order and update the
 `IndexEngine._locked_index` entry in

@@ -396,8 +396,7 @@ async def _add(
 
         from memtomem.context._atomic import (
             _CRUD_SIDECAR_LOCK_BUDGET_S,
-            memory_lock_path,
-            async_file_lock,
+            async_writable_memory_file_lock,
         )
 
         # #1587: hold the target file's cross-process sidecar (L2) across append
@@ -415,8 +414,8 @@ async def _add(
 
                 raise click.ClickException(READ_ONLY_TARGET_DETAIL)
             try:
-                async with async_file_lock(
-                    memory_lock_path(target), timeout=_CRUD_SIDECAR_LOCK_BUDGET_S
+                async with async_writable_memory_file_lock(
+                    target, timeout=_CRUD_SIDECAR_LOCK_BUDGET_S
                 ):
                     # Resolved inside the lock, like ``_mem_add_core`` — the write is
                     # attributed to whichever session is live at write time, not at

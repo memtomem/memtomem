@@ -2429,6 +2429,8 @@ async def _memory_migrate_run(
     from memtomem.cli._bootstrap import cli_components
     from memtomem.context._atomic import (
         _MIGRATE_SIDECAR_LOCK_BUDGET_S,
+        async_detached_source_lock,
+        ordered_detached_sources,
         memory_lock_path,
         async_file_lock,
     )
@@ -2697,24 +2699,28 @@ async def _memory_migrate_run(
         # (#1145) — so each lock gets only the remaining budget. Once that is
         # spent each further lock is still asked, with nothing left to wait: a
         # free one is taken and a held one refuses the batch (#3890).
-        all_lock_paths: set[Path] = set()
-        for entry in plan:
-            all_lock_paths.add(memory_lock_path(entry["source"]))
-            all_lock_paths.add(memory_lock_path(entry["target"]))
+        lock_sources = {path for entry in plan for path in (entry["source"], entry["target"])}
+        all_lock_paths = {memory_lock_path(path) for path in lock_sources}
         deadline = time.monotonic() + _MIGRATE_SIDECAR_LOCK_BUDGET_S
         async with AsyncExitStack() as stack:
-            for lp in sorted(all_lock_paths, key=str):
-                remaining = deadline - time.monotonic()
-                try:
+            try:
+                for source in ordered_detached_sources(lock_sources):
+                    await stack.enter_async_context(
+                        async_detached_source_lock(
+                            source, timeout=max(deadline - time.monotonic(), 0.0)
+                        )
+                    )
+                for lp in sorted(all_lock_paths, key=str):
+                    remaining = deadline - time.monotonic()
                     await stack.enter_async_context(
                         async_file_lock(lp, timeout=max(remaining, 0.0))
                     )
-                except TimeoutError:
-                    raise click.ClickException(
-                        f"could not acquire memory-migrate locks within "
-                        f"{_MIGRATE_SIDECAR_LOCK_BUDGET_S:g}s — a CRUD writer or another "
-                        "migrate is holding a memory file; retry."
-                    ) from None
+            except TimeoutError:
+                raise click.ClickException(
+                    f"could not acquire memory-migrate locks within "
+                    f"{_MIGRATE_SIDECAR_LOCK_BUDGET_S:g}s — a CRUD writer or another "
+                    "migrate is holding a memory file; retry."
+                ) from None
 
             for i, entry in enumerate(plan, 1):
                 src, tgt = entry["source"], entry["target"]

@@ -128,7 +128,7 @@ async def _run_migrate(dry_run: bool, assume_yes: bool = False) -> None:
                     comp.storage,
                     old,
                     new,
-                    is_managed_source=comp.index_engine.is_managed_source,
+                    is_managed_source=comp.index_engine.can_create_source_sidecar,
                     merge=new in existing,
                 )
             except NamespaceMutationBusyError as exc:
@@ -492,8 +492,7 @@ async def _run_share(chunk_id: str, target: str, force_unsafe: bool = False) -> 
 
         from memtomem.context._atomic import (
             _CRUD_SIDECAR_LOCK_BUDGET_S,
-            memory_lock_path,
-            async_file_lock,
+            async_writable_memory_file_lock,
         )
 
         # The guard is only worth anything if the file it inspected is the
@@ -508,7 +507,7 @@ async def _run_share(chunk_id: str, target: str, force_unsafe: bool = False) -> 
 
             raise click.ClickException(READ_ONLY_TARGET_DETAIL)
         try:
-            async with async_file_lock(memory_lock_path(path), timeout=_CRUD_SIDECAR_LOCK_BUDGET_S):
+            async with async_writable_memory_file_lock(path, timeout=_CRUD_SIDECAR_LOCK_BUDGET_S):
                 # #2488: an excluded target would take the append and re-index to
                 # zeroed stats. Ahead of the overridable mix refusal.
                 if comp.index_engine.is_excluded(path):
