@@ -113,6 +113,7 @@
   "home.action.tags_title": "태그 탭을 엽니다.",
   "home.state.loading": "로딩 중…",
   "home.state.load_failed": "대시보드를 불러오지 못했습니다",
+  "home.state.stats_unavailable": "색인 통계를 확인할 수 없습니다",
   "home.state.no_files_indexed": "인덱싱된 파일 없음",
   "home.state.no_data": "데이터 없음",
   "home.state.no_namespaces": "네임스페이스 없음",

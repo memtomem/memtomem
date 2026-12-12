@@ -574,8 +574,8 @@ async function loadResetInfo() {
     // A reset deletes every row, held and pending sources included, so this
     // is the stored count, not the listed ``total_chunks`` (#3115).
     qs('reset-chunk-count').textContent = stats.stored_chunks ?? '—';
-  } catch {
-    qs('reset-chunk-count').textContent = '?';
+  } catch (err) {
+    qs('reset-chunk-count').textContent = err?.status === 409 ? '—' : '?';
   }
 }
 
