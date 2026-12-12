@@ -2905,14 +2905,18 @@ async function loadDashboard() {
       sampleLimit: HOME_ACTIVITY_TIMELINE_LIMIT,
     });
 
-    // D. File Type Distribution
-    _renderFileTypeChart(allSources, sourceTypeCounts);
+    // Both distributions depend on the scoped stats request.
+    if (statsRefusal) {
+      const unavailable = _homeInlineState('home.state.stats_unavailable');
+      qs('home-type-chart').innerHTML = unavailable;
+      qs('home-chunk-dist').innerHTML = unavailable;
+    } else {
+      _renderFileTypeChart(allSources, sourceTypeCounts);
+      _renderChunkDist(stats.chunk_size_distribution || []);
+    }
 
     // G. Namespace Summary
     _renderNsChart(namespaces);
-
-    // Chunk Size Distribution
-    _renderChunkDist(stats.chunk_size_distribution || []);
 
     // E. Recent Sources (improved)
     _renderHomeRecent(recentSources);
@@ -2922,7 +2926,7 @@ async function loadDashboard() {
     }
 
     // H. Storage Health — use DB-stored values when available
-    _renderStorageHealth(configData, allSources, embStatus);
+    _renderStorageHealth(configData, allSources, embStatus, !statsRefusal);
 
     // Pinned chunks
     renderPinnedSection();
@@ -3364,12 +3368,15 @@ function _renderHomeRecent(allSources) {
 }
 
 // H. Storage Health
-function _renderStorageHealth(config, sources, embStatus) {
+function _renderStorageHealth(config, sources, embStatus, statsAvailable = true) {
   const info = qs('home-health-info');
   const lastIndexed = sources
     .filter(s => s.last_indexed_at)
     .sort((a, b) => new Date(b.last_indexed_at).getTime() - new Date(a.last_indexed_at).getTime())[0];
-  const lastTime = lastIndexed ? relativeTime(lastIndexed.last_indexed_at) : t('home.health.never');
+  let lastTime = '—';
+  if (statsAvailable) {
+    lastTime = lastIndexed ? relativeTime(lastIndexed.last_indexed_at) : t('home.health.never');
+  }
 
   // Use DB-stored embedding values when available, fall back to config
   const stored = embStatus && embStatus.stored;
