@@ -1548,13 +1548,15 @@ class IndexEngine:
                     opened.close()
             if result.get("mutated") and on_mutation is not None:
                 on_mutation()
-            # A held source is visible again only after the current contents
-            # have been validated/indexed. Receipt hits take this path without
-            # embedding; failed, excluded and unreadable paths keep the hold.
+            # A held source is visible again once the pass leaves its stored
+            # chunks current under the held key (a committed write or receipt
+            # hit). A post-commit AI summary refresh failure records into
+            # ``errors`` after the chunks have committed, so checking
+            # ``current`` instead of ``not errors`` lifts the hold (#3184);
+            # failed, excluded and unreadable paths never set ``current``.
             if (
                 hold_generation is not None
-                and not result.get("errors")
-                and (result["total"] or result["skipped"])
+                and result.get("current")
                 and result.get("source_key") == hold_key
             ):
                 # By the key the pass read and committed, never the path: the
