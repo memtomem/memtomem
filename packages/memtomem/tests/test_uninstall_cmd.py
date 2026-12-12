@@ -1272,6 +1272,121 @@ class TestRuntimePidCleanedWithOther:
         assert all(not path.exists() for path in sentinels)
         assert foreign.exists(), "a different store's scoped pid is not uninstall-owned"
 
+    def test_runtime_pid_locked_after_final_probe_is_kept_and_reported(self, home, monkeypatch):
+        """#3422: a server that starts between the final probe and deletion
+        takes its store pid lock before the lifecycle barrier. Uninstall must
+        keep the held runtime pid file in place and report it, while still
+        deleting unlocked stale runtime pid files."""
+        from contextlib import ExitStack
+
+        from memtomem._runtime_paths import ensure_runtime_dir, server_pid_path
+        from memtomem.cli import uninstall_cmd
+
+        state = _seed_state(home)
+        rt = ensure_runtime_dir()
+        scoped_pid = rt / server_pid_path(state / "memtomem.db").name
+        scoped_pid.write_text("0", encoding="utf-8")
+        bare_pid = rt / "server.pid"
+        bare_pid.write_text("0", encoding="utf-8")
+
+        real_stage = uninstall_cmd._stage_inventory
+        with ExitStack() as stack:
+
+            def lock_then_stage(*args, **kwargs):
+                stack.enter_context(_hold_pid_lock(scoped_pid))
+                return real_stage(*args, **kwargs)
+
+            monkeypatch.setattr(uninstall_cmd, "_stage_inventory", lock_then_stage)
+            result = CliRunner().invoke(cli, ["uninstall", "-y"])
+
+        assert result.exit_code == 0, result.output
+        assert scoped_pid.exists(), "held runtime pid file must stay in place"
+        assert not bare_pid.exists(), "unlocked stale runtime pid file must be removed"
+        assert not state.exists(), "state dir must still be removed"
+        assert scoped_pid.name in result.output
+        assert "lock is held" in result.output
+        assert "session/pid" in _removed_line(result.output)
+
+    def test_only_locked_runtime_pid_kept_reports_nothing_removed(self, home, monkeypatch):
+        """When the only item to remove is a runtime pid file that becomes held
+        after the final probe, nothing is reported as removed (#3422)."""
+        from contextlib import ExitStack
+
+        from memtomem._runtime_paths import ensure_runtime_dir, server_pid_path
+        from memtomem.cli import uninstall_cmd
+
+        state = home / ".memtomem"
+        state.mkdir()
+        (state / "config.json").write_text("{}", encoding="utf-8")
+        (state / "memtomem.db").write_bytes(b"sqlite-fake")
+        rt = ensure_runtime_dir()
+        scoped_pid = rt / server_pid_path(state / "memtomem.db").name
+        scoped_pid.write_text("0", encoding="utf-8")
+
+        real_stage = uninstall_cmd._stage_inventory
+        with ExitStack() as stack:
+
+            def lock_then_stage(*args, **kwargs):
+                stack.enter_context(_hold_pid_lock(scoped_pid))
+                return real_stage(*args, **kwargs)
+
+            monkeypatch.setattr(uninstall_cmd, "_stage_inventory", lock_then_stage)
+            result = CliRunner().invoke(cli, ["uninstall", "-y", "--keep-config", "--keep-data"])
+
+        assert result.exit_code == 0, result.output
+        assert scoped_pid.exists()
+        assert scoped_pid.name in result.output
+        assert "lock is held" in result.output
+        assert "Removed: nothing." in result.output
+
+    def test_runtime_pid_kept_intact_when_staging_rolls_back(self, home, monkeypatch):
+        """Runtime pid unlinking runs only after staging succeeds, so a stage
+        failure and rollback does not delete runtime pid files (#3422)."""
+        from memtomem._runtime_paths import ensure_runtime_dir, server_pid_path
+        from memtomem.cli import uninstall_cmd
+
+        state = _seed_state(home)
+        rt = ensure_runtime_dir()
+        scoped_pid = rt / server_pid_path(state / "memtomem.db").name
+        scoped_pid.write_text("0", encoding="utf-8")
+
+        real_replace = os.replace
+
+        def fail_on_db(src, dst, **kwargs):
+            if uninstall_cmd._STAGING_PREFIX in str(dst) and Path(src).name == "memtomem.db":
+                raise OSError(errno.EACCES, "fake stage failure")
+            return real_replace(src, dst, **kwargs)
+
+        monkeypatch.setattr(uninstall_cmd.os, "replace", fail_on_db)
+        result = CliRunner().invoke(cli, ["uninstall", "-y"])
+
+        assert result.exit_code == 2, result.output
+        assert "Rolled back" in result.output
+        assert scoped_pid.exists(), "runtime pid file must remain when staging rolls back"
+
+    def test_unsafe_runtime_pid_warns_instead_of_crashing_under_force(self, home):
+        """A symlinked runtime pid file overridden with ``--force`` on POSIX
+        must warn rather than crash with ``UnsafeProbePathError`` (#3422)."""
+        if sys.platform == "win32":
+            pytest.skip("POSIX --force contract; Windows refuses regardless (#730)")
+        from memtomem._runtime_paths import ensure_runtime_dir
+
+        state = _seed_state(home)
+        rt = ensure_runtime_dir()
+        pid_link = rt / "server.pid"
+        try:
+            pid_link.symlink_to(rt / "no-such-target")
+        except OSError:
+            pytest.skip("symlinks unavailable")
+
+        result = CliRunner().invoke(cli, ["uninstall", "-y", "--force"])
+
+        assert result.exit_code == 0, result.output
+        assert _no_traceback(result), result.exception
+        assert "Warning: could not remove runtime pid file" in result.output
+        assert os.path.lexists(pid_link)
+        assert not state.exists()
+
 
 class TestForeignStorePidFiles:
     """#1990: another store's ``server-<digest>.pid`` in the shared runtime
