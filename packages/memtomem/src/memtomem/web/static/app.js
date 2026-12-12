@@ -2824,6 +2824,9 @@ async function loadDashboard() {
     _applyBootstrapOrientation(bootstrap);
 
     const allSources = Array.isArray(stats.home_sources) ? stats.home_sources : [];
+    if (configData && configData.indexing && Array.isArray(configData.indexing.supported_extensions)) {
+      _syncUploadExtensions(configData.indexing.supported_extensions);
+    }
     const recentSources = Array.isArray(stats.home_recent_sources) && stats.home_recent_sources.length
       ? stats.home_recent_sources
       : allSources;
@@ -10811,6 +10814,41 @@ qs('group-toggle').addEventListener('click', () => {
 // N2: Drag-to-index on search tab
 // ---------------------------------------------------------------------------
 
+function _syncUploadExtensions(rawExts) {
+  const reserved = new Set(['.lock', '.tmp', '.bak']);
+  const exts = Array.from(new Set(
+    (Array.isArray(rawExts) ? rawExts : [])
+      .map(e => String(e == null ? '' : e).trim().toLowerCase())
+      .map(e => (e && !e.startsWith('.') ? '.' + e : e))
+      .filter(e => e && e !== '.' && !reserved.has(e))
+  )).sort();
+  if (!exts.length) return;
+  STATE.allowedUploadExtensions = new Set(exts);
+  const inputEl = qs('upload-input');
+  if (inputEl) inputEl.accept = exts.join(',');
+  const extEl = qs('upload-drop-ext');
+  if (extEl) {
+    extEl.textContent = exts.length > 10
+      ? exts.slice(0, 10).join(' ') + ` (+${exts.length - 10})`
+      : exts.join(' ');
+    extEl.title = exts.join(', ');
+  }
+}
+
+function _isAllowedUploadFile(filename) {
+  const name = String(filename || '').toLowerCase();
+  const dot = name.lastIndexOf('.');
+  if (dot <= 0) return false;
+  const suffix = name.slice(dot);
+  const allowed = STATE.allowedUploadExtensions;
+  if (allowed && allowed.size > 0) return allowed.has(suffix);
+  const inputEl = qs('upload-input');
+  if (inputEl && inputEl.accept) {
+    return inputEl.accept.split(',').map(s => s.trim().toLowerCase()).includes(suffix);
+  }
+  return false;
+}
+
 {
   const _tab = qs('tab-search');
   let _dragCnt = 0;
@@ -10833,8 +10871,7 @@ qs('group-toggle').addEventListener('click', () => {
     e.preventDefault();
     _dragCnt = 0;
     hide(qs('search-drop-overlay'));
-    const files = [...e.dataTransfer.files].filter(f =>
-      /\.(md|txt|py|js|ts|tsx|json|yaml|yml)$/i.test(f.name));
+    const files = [...e.dataTransfer.files].filter(f => _isAllowedUploadFile(f.name));
     if (!files.length) { showToast(t('toast.file_filter'), 'error'); return; }
     const fd = new FormData();
     files.forEach(f => fd.append('files', f));

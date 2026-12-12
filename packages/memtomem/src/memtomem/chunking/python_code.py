@@ -6,6 +6,7 @@ import logging
 from pathlib import Path
 
 from memtomem.chunking.base import split_source_lines
+from memtomem.chunking.code_languages import PYTHON_EXTENSIONS
 from memtomem.models import Chunk, ChunkMetadata, ChunkType
 
 logger = logging.getLogger(__name__)
@@ -19,7 +20,7 @@ class PythonChunker:
     """
 
     def supported_extensions(self) -> frozenset[str]:
-        return frozenset({".py"})
+        return PYTHON_EXTENSIONS
 
     def chunk_file(self, file_path: Path, content: str) -> list[Chunk]:
         if not content.strip():

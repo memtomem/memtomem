@@ -6,6 +6,7 @@ import logging
 from pathlib import Path
 
 from memtomem.chunking.base import split_source_lines
+from memtomem.chunking.code_languages import JS_EXTENSIONS, TS_EXTENSIONS, TSX_EXTENSIONS
 from memtomem.models import Chunk, ChunkMetadata, ChunkType
 
 logger = logging.getLogger(__name__)
@@ -65,7 +66,7 @@ class JavaScriptChunker:
     """
 
     def supported_extensions(self) -> frozenset[str]:
-        return frozenset({".js", ".ts", ".jsx", ".tsx", ".mjs"})
+        return JS_EXTENSIONS | TS_EXTENSIONS
 
     def chunk_file(self, file_path: Path, content: str) -> list[Chunk]:
         if not content.strip():
@@ -81,10 +82,13 @@ class JavaScriptChunker:
     def _ast_chunk(self, file_path: Path, content: str) -> list[Chunk]:
         from tree_sitter import Language, Parser
 
-        if file_path.suffix in {".ts", ".tsx"}:
+        suffix = file_path.suffix.lower()
+        if suffix in TS_EXTENSIONS:
             import tree_sitter_typescript as tsts
 
-            lang = Language(tsts.language_typescript())
+            lang = Language(
+                tsts.language_tsx() if suffix in TSX_EXTENSIONS else tsts.language_typescript()
+            )
             lang_name = "typescript"
         else:
             import tree_sitter_javascript as tsjs
@@ -145,7 +149,7 @@ class JavaScriptChunker:
         return ""
 
     def _fallback(self, file_path: Path, content: str) -> list[Chunk]:
-        lang = "typescript" if file_path.suffix in {".ts", ".tsx"} else "javascript"
+        lang = "typescript" if file_path.suffix.lower() in TS_EXTENSIONS else "javascript"
         lines = split_source_lines(content)
         return [
             Chunk(
