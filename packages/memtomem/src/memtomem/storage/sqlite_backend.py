@@ -3821,11 +3821,14 @@ class SqliteBackend(
         # Matched as ``list_chunks_by_source`` matches by default (the path is
         # normalised) and read through the same lease, so this answers for the
         # rows that listing would have returned without building a ``Chunk``
-        # for each of them.
+        # for each of them. Normalize off the event loop before leasing a DB
+        # connection so a slow mount neither blocks the loop nor holds a reader
+        # lease (#3094).
+        normalized = await asyncio.to_thread(norm_path, source_file)
         async with self._lease_txn_read_db() as db:
             row = db.execute(
                 "SELECT 1 FROM chunks WHERE source_file=? AND redaction_count != 0 LIMIT 1",
-                (norm_path(source_file),),
+                (normalized,),
             ).fetchone()
         return row is not None
 
