@@ -53,6 +53,8 @@ guides are organized by outcome rather than by feature name.
 
 - **[Embeddings](embeddings.md)** — choose BM25-only, ONNX, Ollama, or OpenAI
   and switch models safely.
+- **[Korean keyword search with agent plugins](korean-keyword-search.md)** —
+  keep Korean keyword search working when an agent plugin starts the server.
 - **[LLM Providers](llm-providers.md)** — enable optional query expansion,
   extraction, auto-tagging, and summaries.
 - **[Configuration](configuration.md)** — understand config files,
