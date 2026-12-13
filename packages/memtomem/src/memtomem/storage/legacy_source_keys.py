@@ -23,11 +23,23 @@ A policy summary (``<key>`` + :data:`CONSOLIDATED_SUFFIX`) is hidden through
 its parent's hold, whether or not the parent has chunks. A key and every key
 that adds the suffix to it therefore move together or not at all. That
 grouping is a prediction of what the visibility SQL compares, so it is not
-trusted on its own: each family moves inside a savepoint, and the move is
-kept only if the chunks that ranked search and reads by id would hide are
-the same rows afterwards. Any other parent relation that SQL draws (a
-policy-origin key that does not end in the suffix, which an import can
-write) undoes the move instead of exposing or hiding a row.
+trusted on its own.
+
+The SQL draws one more parent relation: it cuts the suffix's length off a
+policy-origin key whether or not the key ends in the suffix, and an import can
+write such a row. A key and the key that cut names are linked, and a move keeps
+that link only if both ends move and the cut of the folded child is the folded
+parent, which folding can change. Neither is read from the store, so a family
+holding either end of such a link stays where it is. The parent is cut by
+SQLite (:func:`sqlite_visibility.policy_parent_sql`), not in Python: the two
+differ on a key with an embedded NUL, where SQLite's ``length()`` stops.
+
+Last, each family moves inside a savepoint, and the move is kept only if the
+chunks that ranked search and reads by id would hide are the same rows
+afterwards. That sees the state at the move and nothing after it: a row with a
+hold of its own is hidden before and after a move that separates it from its
+parent's hold, until its own hold is released. It is the backstop for a link
+the rules above did not name, not the rule for the links they did.
 """
 
 from __future__ import annotations
@@ -37,10 +49,14 @@ import sqlite3
 from collections import defaultdict
 from dataclasses import dataclass
 
-from memtomem.models import CONSOLIDATED_SUFFIX
+from memtomem.models import CONSOLIDATED_SUFFIX, ORIGIN_CONSOLIDATION_POLICY
 from memtomem.storage import sqlite_helpers
 from memtomem.storage.sqlite_source_holds_ops import SourceHoldOps
-from memtomem.storage.sqlite_visibility import NOT_WITHHELD_CHUNKS, VISIBLE_SOURCE_CHUNKS
+from memtomem.storage.sqlite_visibility import (
+    NOT_WITHHELD_CHUNKS,
+    VISIBLE_SOURCE_CHUNKS,
+    policy_parent_sql,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -105,6 +121,26 @@ def _keys_with_state(db: sqlite3.Connection) -> set[str]:
         )
         keys.update(row[0][len(prefix) :] for row in rows)
     return keys
+
+
+def _cut_linked_keys(db: sqlite3.Connection, keys: set[str]) -> set[str]:
+    """Both ends of every link the visibility SQL draws beyond a summary's suffix.
+
+    For each policy-origin key, the parent is what the SQL cuts off it. When the
+    store holds something under that parent (``''`` included), the two are
+    linked, unless the key is exactly the parent plus the suffix: that link is
+    the one :func:`_root` already keeps inside one family.
+    """
+    linked: set[str] = set()
+    rows = db.execute(
+        f"SELECT DISTINCT source_file, {policy_parent_sql('source_file')} "  # nosec B608
+        "FROM chunks WHERE origin = ?",
+        (ORIGIN_CONSOLIDATION_POLICY,),
+    )
+    for key, parent in rows:
+        if parent in keys and key != parent + CONSOLIDATED_SUFFIX:
+            linked.update((key, parent))
+    return linked
 
 
 def _hidden(db: sqlite3.Connection) -> _Hidden:
@@ -206,15 +242,22 @@ def rekey_legacy_source_keys(db: sqlite3.Connection) -> RekeyResult:
         # One family per folded root: every key with state whose root folds
         # alike, whatever its spelling. It moves only when all of them share
         # one legacy root spelling, so nothing answers to the folded spelling
-        # yet and every summary keeps the parent it is judged by.
+        # yet and every summary keeps the parent it is judged by. A family
+        # holding either end of a cut link (:func:`_cut_linked_keys`) stays.
+        with_state = _keys_with_state(db)
+        linked = _cut_linked_keys(db, with_state)
         families: defaultdict[str, set[str]] = defaultdict(set)
-        for key in _keys_with_state(db):
+        for key in with_state:
             families[fold(_root(key))].add(key)
         candidates = [
             sorted(families[folded_root])
             for folded_root in sorted({fold(_root(key)) for key in _legacy_chunk_keys(db)})
         ]
-        movable = [family for family in candidates if len({_root(k) for k in family}) == 1]
+        movable = [
+            family
+            for family in candidates
+            if len({_root(k) for k in family}) == 1 and linked.isdisjoint(family)
+        ]
         left = len(candidates) - len(movable)
         if movable:
             kept = _moves_that_keep_hidden(db, movable, _hidden(db))
@@ -230,8 +273,9 @@ def rekey_legacy_source_keys(db: sqlite3.Connection) -> RekeyResult:
     if left:
         logger.warning(
             "%d source(s) stored under a legacy key, from before Unicode folding, were left "
-            "as they are: another spelling of the same path also holds rows or state, or "
-            "moving them would change which chunks are hidden (#2926)",
+            "as they are: another spelling of the same path also holds rows or state, a "
+            "policy summary's key is linked to another key beyond the suffix, or moving them "
+            "would change which chunks are hidden (#2926)",
             left,
         )
     return RekeyResult(moved, left)

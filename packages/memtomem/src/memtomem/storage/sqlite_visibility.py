@@ -42,6 +42,18 @@ from .sqlite_helpers import escape_like, fold_path_form
 from .sqlite_scope import _scopes_glob_clause, _scopes_in_clause
 
 
+# The key a policy-origin row is judged by: its own key with the suffix's
+# length cut off the end, whether or not the key ends in the suffix (an import
+# can write such a row). SQLite's ``length()`` and ``substr()`` decide what that
+# is — ``length()`` stops at an embedded NUL, and a key no longer than the
+# suffix has ``''`` for its parent — so code that has to name the same parent
+# asks SQLite with this expression instead of cutting in Python
+# (``legacy_source_keys`` does).
+# ``path`` is a fixed SQL expression from this package, never a value.
+def policy_parent_sql(path: str) -> str:
+    return f"substr({path}, 1, length({path}) - length('{CONSOLIDATED_SUFFIX}'))"
+
+
 # A missing source is retained for recovery but hidden from ranked search,
 # entity search, and maintenance discovery. ID-addressed reads still reach
 # chunks under an availability hold until an explicit purge; a redaction hold
@@ -51,7 +63,7 @@ def _visible_source_sql(alias: str) -> str:
     if alias not in {"c", "chunks"}:
         raise ValueError("unsupported source visibility table alias")
     source = f"{alias}.source_file"
-    original = f"substr({source}, 1, length({source}) - length('{CONSOLIDATED_SUFFIX}'))"
+    original = policy_parent_sql(source)
     direct = (
         f"NOT EXISTS (SELECT 1 FROM held_sources h WHERE h.source_file={source}) "  # nosec B608
         f"AND NOT EXISTS (SELECT 1 FROM pending_source_checks p WHERE p.source_file={source})"
@@ -83,7 +95,7 @@ def _not_withheld_sql(alias: str) -> str:
     if alias not in {"c", "chunks"}:
         raise ValueError("unsupported source visibility table alias")
     source = f"{alias}.source_file"
-    original = f"substr({source}, 1, length({source}) - length('{CONSOLIDATED_SUFFIX}'))"
+    original = policy_parent_sql(source)
 
     def withheld(path: str) -> str:
         return (
@@ -110,7 +122,7 @@ NOT_WITHHELD_CHUNKS = _not_withheld_sql("chunks")
 # against one matrix. ``path`` is a fixed SQL expression from this package —
 # ``chunks.source_file``, or a path stored under another key — never a value.
 def visible_path_sql(path: str) -> str:
-    parent = f"substr({path}, 1, length({path}) - length('{CONSOLIDATED_SUFFIX}'))"
+    parent = policy_parent_sql(path)
     return (
         f"(NOT EXISTS (SELECT 1 FROM held_sources h WHERE h.source_file={path}) "  # nosec B608
         f"AND NOT EXISTS (SELECT 1 FROM pending_source_checks p WHERE p.source_file={path}) "
