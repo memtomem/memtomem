@@ -70,6 +70,63 @@ class TestRenameMessage:
         assert "not found" in out and "Renamed" not in out
 
 
+class TestMergeProvenance:
+    async def test_merge_drop_marks_active_session_provenance_incomplete(self, ctx, storage):
+        """A session that wrote a chunk, then a merging rename that drops it, ends flagged."""
+        from memtomem.server.tools.session import mem_session_end, mem_session_start
+
+        app = ctx.request_context.lifespan_context
+        src = make_chunk(content="same", namespace="src-ns", source="shared.md")
+        dup = make_chunk(content="same", namespace="dst-ns", source="shared.md")
+        dup.content_hash = src.content_hash
+        await storage.upsert_chunks([src, dup])
+
+        await mem_session_start(agent_id="planner", ctx=ctx)
+        session_id = app.current_session_id
+        assert session_id is not None
+        await storage.add_session_event(
+            session_id,
+            "add",
+            "write-v1 add chunks=1",
+            [str(src.id)],
+            {"provenance": "write-v1", "chunk_count": 1},
+        )
+
+        out = await mem_ns_rename(old="src-ns", new="dst-ns", merge=True, ctx=ctx)
+        assert "1 duplicate chunk(s) dropped" in out
+
+        row = await storage.get_session(session_id)
+        assert row["metadata"]["provenance_incomplete"] is True
+
+        await mem_session_end(ctx=ctx)
+        ended = await storage.get_session(session_id)
+        assert ended["metadata"]["provenance_incomplete"] is True
+        event = (await storage.get_session_events(session_id))[0]
+        assert event["chunk_ids"] == [str(src.id)]
+        assert await storage.get_chunk(src.id) is None
+
+    async def test_merge_without_drop_keeps_session_provenance_complete(self, ctx, storage):
+        from memtomem.server.tools.session import mem_session_end, mem_session_start
+
+        app = ctx.request_context.lifespan_context
+        src = make_chunk(content="unique", namespace="src-ns", source="unique.md")
+        dst = make_chunk(content="other", namespace="dst-ns", source="other.md")
+        await storage.upsert_chunks([src, dst])
+
+        await mem_session_start(agent_id="planner", ctx=ctx)
+        session_id = app.current_session_id
+        assert session_id is not None
+
+        await mem_ns_rename(old="src-ns", new="dst-ns", merge=True, ctx=ctx)
+
+        row = await storage.get_session(session_id)
+        assert "provenance_incomplete" not in row["metadata"]
+
+        await mem_session_end(ctx=ctx)
+        ended = await storage.get_session(session_id)
+        assert "provenance_incomplete" not in ended["metadata"]
+
+
 class TestRenameConflict:
     async def test_unstable_snapshot_is_labeled_retryable_and_claims_no_change(
         self, ctx, storage, monkeypatch
