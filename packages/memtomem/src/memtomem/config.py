@@ -1918,6 +1918,7 @@ def coerce_and_validate(
                 and constraint.get("reads_saved_set_repr")
                 else None
             )
+            parts: list[object]
             if recovered is not None:
                 parts = list(recovered)
             elif isinstance(value, str):
