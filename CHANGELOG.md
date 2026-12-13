@@ -18,7 +18,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
     (note that `.sh` scripts commonly hold exported credentials, which the redaction gate
     will flag or block). To opt out and keep the previous 10-extension default, save an
     explicit `indexing.supported_extensions` list in `config.json` (or Web UI Settings).
-    Installations that already saved a custom list keep it unchanged until Reset.
+    Installations that already saved a custom list keep it unchanged until Reset, and a
+    saved empty list still makes directory scans and watcher events admit no file. At load,
+    entries are lowercased with a leading `.`, blank entries are discarded, and the reserved
+    internal suffixes (`.lock`, `.tmp`, `.bak`) are dropped with a warning; when at least one
+    reserved suffix was dropped and no entry remains, the list falls back to the
+    27-extension default.
   - **New chunkers & optional grammars:** `memtomem[code]` adds 10 MIT-licensed `abi3`
     `tree-sitter-*` packages (`go`, `rust`, `java`, `c`, `cpp`, `c-sharp`, `kotlin`,
     `swift`, `ruby`, `bash`) with lossless non-bounded symbol+gap chunking and bounded
