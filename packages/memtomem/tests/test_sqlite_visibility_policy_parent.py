@@ -1,8 +1,9 @@
 """The visibility SQL builders keep emitting the text they emitted before ``policy_parent_sql`` (#3923).
 
-``policy_parent_sql`` is the one definition of the parent key a policy-origin row is judged by.
-Three builders now call it instead of spelling the ``substr`` themselves; the rekey of legacy
-source keys asks SQLite for the same expression. The expected text below was printed by the
+``policy_parent_sql`` spells the parent key a policy-origin row is judged by. The three
+visibility builders now call it instead of spelling the ``substr`` themselves, and the rekey of
+legacy source keys asks SQLite for the same expression. Other storage queries still spell the
+cut on their own. The expected text below was printed by the
 builders before they were changed, so a refactor that alters a character fails here.
 """
 
