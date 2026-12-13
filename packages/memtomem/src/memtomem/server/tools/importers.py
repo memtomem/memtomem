@@ -8,7 +8,7 @@ from pathlib import Path
 
 from memtomem.constants import writable_namespace_arg
 from memtomem.errors import ConfigError, EmbeddingPolicyChangedError, RetryableError
-from memtomem.memory_scope import require_user_base
+from memtomem.memory_scope import MemoryScopeError, require_user_base, resolve_scope_target
 from memtomem.server import mcp
 from memtomem.server.client_paths import resolve_client_path
 from memtomem.server.context import AppContext, CtxType, _get_app_initialized
@@ -23,6 +23,18 @@ from memtomem.storage.base import WRITER_WAIT_S
 from memtomem.storage.sqlite_helpers import leaf_names_own_key, norm_path, own_leaf_key
 
 logger = logging.getLogger(__name__)
+
+
+def _resolve_import_output_dir(app: AppContext, source: str) -> Path:
+    """Resolve ``<user_base>/_imported/<source>``, refusing links out of the user tier (#3982)."""
+    pmdirs = app.config.indexing.project_memory_dirs
+    memory_dir = require_user_base(app.config.indexing.memory_dirs, pmdirs)
+    return resolve_scope_target(
+        memory_dir,
+        Path("_imported") / source,
+        scope="user",
+        project_memory_dirs=pmdirs,
+    )
 
 
 def _mismatch_refusal(app: object, label: str) -> str | None:
@@ -369,12 +381,9 @@ async def mem_import_notion(
             return f"Error: Path not found: {export_path}"
 
         try:
-            memory_dir = require_user_base(
-                app.config.indexing.memory_dirs, app.config.indexing.project_memory_dirs
-            )
-        except ConfigError as exc:
+            output_dir = _resolve_import_output_dir(app, "notion")
+        except (ConfigError, MemoryScopeError) as exc:
             return f"Error: {exc}"
-        output_dir = memory_dir / "_imported" / "notion"
 
         from memtomem.config import classify_scope
 
@@ -390,6 +399,7 @@ async def mem_import_notion(
             output_dir,
             force_unsafe=force_unsafe,
             scope=scope,
+            project_memory_dirs=app.config.indexing.project_memory_dirs,
             blocked_paths=blocked_paths,
             index_guard=app.index_engine,
             excluded_paths=excluded_paths,
@@ -490,12 +500,9 @@ async def mem_import_obsidian(
             return f"Error: Obsidian vault not found: {vault}"
 
         try:
-            memory_dir = require_user_base(
-                app.config.indexing.memory_dirs, app.config.indexing.project_memory_dirs
-            )
-        except ConfigError as exc:
+            output_dir = _resolve_import_output_dir(app, "obsidian")
+        except (ConfigError, MemoryScopeError) as exc:
             return f"Error: {exc}"
-        output_dir = memory_dir / "_imported" / "obsidian"
 
         from memtomem.config import classify_scope
 
@@ -511,6 +518,7 @@ async def mem_import_obsidian(
             output_dir,
             force_unsafe=force_unsafe,
             scope=scope,
+            project_memory_dirs=app.config.indexing.project_memory_dirs,
             blocked_paths=blocked_paths,
             index_guard=app.index_engine,
             excluded_paths=excluded_paths,
