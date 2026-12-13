@@ -33,8 +33,8 @@ behaviour is the same everywhere and only the invocation differs.
 | Gemini CLI | — | — | — | not shipped: this repository ships no workflows for it |
 
 This guide describes the workflows as this checkout's contract pins them:
-memtomem `0.7.17` and these plugin versions:
-`claude` 0.5.55 · `codex` 0.3.54 · `opencode` 0.3.47 · `kimi` 0.2.42 · `antigravity` 0.2.31 · `cursor` 0.1.8.
+memtomem `0.7.18` and these plugin versions:
+`claude` 0.5.56 · `codex` 0.3.55 · `opencode` 0.3.48 · `kimi` 0.2.43 · `antigravity` 0.2.32 · `cursor` 0.1.9.
 A version listed here can be ahead of what npm (the OpenCode plugin) and the
 Claude plugin directory serve: each of those gets a version only once that
 plugin's own tagged release has published it, which happens after the version
