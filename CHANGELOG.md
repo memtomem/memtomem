@@ -50,9 +50,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   per-directory case sensitivity. On such a directory `Vault` and `vault` therefore shared
   one entry: only one was scheduled with a handle that could be unscheduled, adding or
   removing one of the two in `reconfigure` was missed, and a recovery probe of one made the
-  other look busy. The registration maps are now keyed by the path's string. Catch-up scan
-  bookkeeping after a queue overflow is not part of this change; it stays keyed by `Path`
-  until #4005 lands.
+  other look busy. The registration maps are now keyed by the path's string. The catch-up
+  scan bookkeeping (queue-overflow rescans and the scans queued when a watch is restored or
+  a root is added) is not part of this change; it stays keyed by `Path` until #4005 lands.
 
 - **A keyed `mem_add` or `mem_batch_add` that is refused before its idempotency claim says
   when another call holds the key (#3984).** Both tools answer most refusals before they take

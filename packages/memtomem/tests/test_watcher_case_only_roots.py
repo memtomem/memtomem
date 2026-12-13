@@ -163,6 +163,8 @@ async def test_reconfigure_schedules_an_added_spelling(spellings):
     assert observer.scheduled == [str(spellings.upper), str(spellings.lower)]
     assert observer.unscheduled == []
     assert len(watcher._watches) == 2
+    # A newly added sibling is registered, not caught up.
+    assert watcher._rescan_due == {}
 
 
 async def test_reconfigure_unschedules_only_the_removed_spelling(spellings):
