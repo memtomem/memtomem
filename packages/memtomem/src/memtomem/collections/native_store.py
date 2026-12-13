@@ -12,6 +12,10 @@ from __future__ import annotations
 _NOT_FOUND = 1168
 
 
+class ForeignCredentialError(PermissionError):
+    """The primary target holds a credential stored under another ``UserName``."""
+
+
 class WindowsVault:
     """Credential Manager generic credentials, read and written under the primary target only."""
 
@@ -52,6 +56,15 @@ class WindowsVault:
             if exc.winerror != _NOT_FOUND:
                 raise
 
+    def clear_legacy(self, service: str, user: str) -> None:
+        """Remove the copy an earlier version left under keyring's second target.
+
+        ``credentials.clear_legacy`` calls this before a rotating token is spent, so that a
+        failure here costs nothing; ``set_password`` repeats it, which then normally finds nothing
+        left to delete.
+        """
+        self._delete_owned(self._compound(service, user), user)
+
     def get_password(self, service: str, user: str) -> str | None:
         found = self._read(service)
         if found is None or found["UserName"] != user:
@@ -67,9 +80,9 @@ class WindowsVault:
     def set_password(self, service: str, user: str, password: str) -> None:
         primary = self._read(service)
         if primary is not None and primary["UserName"] != user:
-            raise PermissionError("The credential target belongs to another user name.")
+            raise ForeignCredentialError("The credential target belongs to another user name.")
         # Removed before the write, so a failure here stores nothing new.
-        self._delete_owned(self._compound(service, user), user)
+        self.clear_legacy(service, user)
         self._cred.CredWrite(
             {
                 "Type": self._cred.CRED_TYPE_GENERIC,
