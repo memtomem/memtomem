@@ -13,6 +13,7 @@ import subprocess
 import sys
 import time
 import tomllib
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -3080,7 +3081,11 @@ def _emit_remote_inference_summary(config_path: Path, *, to_stderr: bool) -> Non
 
 
 def _write_config_and_summary(
-    state: dict, base_dir: Path | None = None, fresh: bool = False
+    state: dict,
+    base_dir: Path | None = None,
+    fresh: bool = False,
+    *,
+    after_config_save: Callable[[], None] | None = None,
 ) -> None:
     """Write config files and show summary (runs after all steps).
 
@@ -3314,6 +3319,11 @@ def _write_config_and_summary(
     click.echo(f"  Config: {config_path}")
     # Only once the config is saved, and before anything below can end the run (#4023).
     _apply_deferred_wizard_writes(state)
+    # Reconcile indexes before MCP registration or summary hooks can raise:
+    # once ``config.json`` carries the new tokenizer, a retry sees no config
+    # change and would otherwise skip the rebuild permanently (#4089).
+    if after_config_save is not None:
+        after_config_save()
 
     if fresh:
         # Reset block replaces Preserved when --fresh was passed; the keys it
@@ -4403,5 +4413,8 @@ def init(
 
     state["non_interactive"] = non_interactive
     previous_fts = _previous_fts_target()
-    _write_config_and_summary(state, fresh=fresh)
-    _reconcile_indexes(state, previous_fts)
+    _write_config_and_summary(
+        state,
+        fresh=fresh,
+        after_config_save=lambda: _reconcile_indexes(state, previous_fts),
+    )

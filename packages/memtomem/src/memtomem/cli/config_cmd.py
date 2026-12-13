@@ -281,12 +281,17 @@ def _rebuild_fts(
     # class of false claim this whole fix is about.
     built = storage.fts_tokenizer_effective
     if built != effective:
+        retry_step = (
+            f"Install it and run 'mm config set search.tokenizer {effective}' "
+            f"for a {effective} index."
+            if during_init
+            else f"Install it and re-run this command for a {effective} index."
+        )
         click.echo(
             click.style(
                 f"warning: FTS index rebuilt with {built} ({count} chunks) — {effective} "
                 f"is unavailable (not installed), so the rebuild and every query in this "
-                f"process fall back to {built}. Install it and re-run this command for a "
-                f"{effective} index.",
+                f"process fall back to {built}. {retry_step}",
                 fg="yellow",
             )
         )

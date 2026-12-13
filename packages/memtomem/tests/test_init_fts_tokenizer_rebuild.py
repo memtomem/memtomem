@@ -28,6 +28,8 @@ import json
 import os
 import shutil
 import sqlite3
+import subprocess
+import sys
 from contextlib import closing
 from pathlib import Path
 
@@ -688,3 +690,122 @@ def test_interactive_picker_switch_rebuilds_the_index(
     assert store.config_tokenizer() == "unicode61"
     assert f"{REBUILT} unicode61 ({len(NOTES)} chunks)" in result.output
     assert store.search_hits(QUERY_GATEWAY) == 1
+
+
+# ---------------------------------------------------------------------------
+# 6. Post-save failure and missing-tokenizer fallback recovery
+# ---------------------------------------------------------------------------
+
+
+def test_mcp_registration_failure_still_rebuilds_before_retry(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failure after ``config.json`` is saved must not strand the old FTS index.
+
+    MCP registration runs after the config write and can raise
+    ``click.ClickException``. If index reconciliation waited until after
+    registration, retrying with ``--mcp skip`` would see the already-updated
+    config, treat the tokenizer as unchanged, and leave the old index in place.
+    """
+    from memtomem.cli import init_cmd
+
+    store = _minimal_store_with_notes(home)
+    assert store.init("--preset", "korean", "--provider", "none").exit_code == 0
+    assert _mm("config", "set", "search.tokenizer", "kiwipiepy").exit_code == 0
+    assert store.search_hits(QUERY_HEARD) == 1
+    assert "게이트웨이 는" in " ".join(store.fts_terms().values())
+
+    def _failing_claude_add(cmd: list[str], timeout: int = 30, output: bool = True):
+        if cmd[:3] == ["claude", "mcp", "add"]:
+            return subprocess.CompletedProcess(
+                cmd, returncode=1, stdout="", stderr="simulated mcp failure"
+            )
+        raise AssertionError(f"unexpected subprocess command: {cmd!r}")
+
+    monkeypatch.setattr(init_cmd, "_preflight_mcp_choice", lambda _choice: True)
+    monkeypatch.setattr(init_cmd, "_run", _failing_claude_add)
+
+    failed = _mm(
+        "init",
+        "--non-interactive",
+        "--preset",
+        "english",
+        "--provider",
+        "none",
+        "--memory-dir",
+        str(store.memory_dir),
+        "--db-path",
+        str(store.db),
+        "--mcp",
+        "claude",
+    )
+
+    assert failed.exit_code != 0
+    assert "Claude MCP registration failed" in failed.output
+    assert store.config_tokenizer() == "unicode61"
+    assert f"{REBUILT} unicode61 ({len(NOTES)} chunks)" in failed.output
+    assert store.search_hits(QUERY_GATEWAY) == 1
+
+    # Retrying with ``--mcp skip`` now finishes cleanly and keeps the rebuilt index.
+    retry = store.init("--preset", "english", "--provider", "none")
+
+    assert retry.exit_code == 0, retry.output
+    assert REBUILT not in retry.output
+    assert store.search_hits(QUERY_GATEWAY) == 1
+
+
+def test_unavailable_kiwipiepy_fallback_prints_a_working_recovery_step(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When ``kiwipiepy`` is unavailable during ``mm init``, the printed recovery
+    command must actually rebuild the index once ``kiwipiepy`` is installed.
+
+    Telling init users to "re-run this command" would hit the unchanged-config
+    check on the next ``mm init`` and leave the ``unicode61`` fallback in place.
+    """
+    from memtomem.cli import init_cmd
+    from memtomem.storage import fts_tokenizer
+
+    store = _minimal_store_with_notes(home)
+    assert store.search_hits(QUERY_HEARD) == 0
+
+    with monkeypatch.context() as patch:
+        patch.setattr(init_cmd, "_isatty", lambda: True)
+        patch.setattr(init_cmd, "_check_extras", lambda _state, _needed: (["korean"], None))
+        patch.setattr(init_cmd, "_install_extras", lambda *_a, **_kw: False)
+        patch.setitem(sys.modules, "kiwipiepy", None)
+        patch.setattr(fts_tokenizer, "_kiwi_instance", None)
+        patch.setattr(fts_tokenizer, "_kiwi_unavailable", False)
+
+        # Interactive preset switch: memory dir, MCP "3" (skip).
+        fallback = store.init(
+            "--preset",
+            "korean",
+            "--provider",
+            "none",
+            input=f"{store.memory_dir}\n3\n",
+        )
+
+    assert fallback.exit_code == 0, fallback.output
+    assert store.config_tokenizer() == "kiwipiepy"
+    assert f"warning: FTS index rebuilt with unicode61 ({len(NOTES)} chunks)" in fallback.output
+    assert "re-run this command" not in fallback.output
+    recovery_cmd = "mm config set search.tokenizer kiwipiepy"
+    assert recovery_cmd in fallback.output
+    # During fallback, the index was built with unicode61, not kiwipiepy.
+    assert "게이트웨이 는" not in " ".join(store.fts_terms().values())
+
+    # Simulate installing kiwipiepy (fresh process state with kiwipiepy importable).
+    monkeypatch.setattr(fts_tokenizer, "_kiwi_unavailable", False)
+
+    # Re-running ``mm init`` alone skips because config already names kiwipiepy.
+    rerun = store.init("--preset", "korean", "--provider", "none")
+    assert rerun.exit_code == 0, rerun.output
+    assert REBUILT not in rerun.output
+    assert store.search_hits(QUERY_HEARD) == 0
+
+    # Following the printed recovery command actually rebuilds with kiwipiepy.
+    recovery = _mm(*recovery_cmd.split()[1:])
+    assert recovery.exit_code == 0, recovery.output
+    assert f"{REBUILT} kiwipiepy ({len(NOTES)} chunks)" in recovery.output
+    assert store.search_hits(QUERY_HEARD) == 1
