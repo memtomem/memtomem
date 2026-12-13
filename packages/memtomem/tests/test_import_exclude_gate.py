@@ -294,7 +294,7 @@ class TestUserExcludePatterns:
         comp.config.indexing.project_memory_dirs.append(new_proj_mem)
         comp.config.indexing.exclude_patterns = ["**/secret_notes/**"]
 
-        old_proj = Path("/nonexistent/old-proj")
+        old_proj = tmp_path / "old-proj"  # never created; absolute on every OS
         old_file = old_proj / ".memtomem" / "memories.local" / "secret_notes" / "plan.md"
         mapped_file = (new_proj_mem / "secret_notes" / "plan.md").resolve()
 
