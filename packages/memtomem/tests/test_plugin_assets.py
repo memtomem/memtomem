@@ -684,6 +684,120 @@ def test_every_input_taking_surface_carries_the_non_interactive_fallback() -> No
         assert f"A request that does specify the {input_kind} proceeds normally" in flat, label
 
 
+_REMEMBER_VERBATIM = (
+    "Take the content to remember from the current user request. When the request states it "
+    "(after a colon, in quotes, or as the sentence the user asks to keep), save that text "
+    "exactly as written: do not reword, translate, summarize or correct it, and leave out the "
+    "words that only ask for the save. Derive it from the conversation only when the request "
+    "points at something said earlier."
+)
+_REMEMBER_SKILL_DIRS = {
+    "packages/memtomem-claude-plugin/skills/remember",
+    "plugins/memtomem/skills/memtomem-remember",
+    "packages/memtomem-kimi-skills/skills/memtomem-remember",
+    "packages/memtomem-hermes-plugin/skills/memtomem-remember",
+    "packages/memtomem-openclaw-bundle/skills/memtomem-remember",
+    "packages/memtomem-antigravity-plugin/skills/memtomem-remember",
+    "packages/memtomem-cursor-plugin/skills/memtomem-remember",
+}
+
+
+def _first_instruction(skill: str) -> str:
+    """The first non-empty line under the skill's ``# title``, whatever the frontmatter holds."""
+    lines = skill.split("\n")
+    body_start = lines.index("---", 1) + 1
+    title = next(i for i in range(body_start, len(lines)) if lines[i].startswith("# "))
+    return next(line for line in lines[title + 1 :] if line)
+
+
+def test_portable_remember_skills_save_a_stated_text_as_written() -> None:
+    """#3933: Codex reworded a stated preference because the skill said to *derive* it.
+
+    Claude's skill passes ``$ARGUMENTS``; every portable ``remember`` skill must say to keep
+    a stated text as written, and derive only from earlier conversation.
+    """
+    remember = {
+        path: text
+        for path, text in _RENDERED_SKILLS.items()
+        if path.split("/")[-2] in {"remember", "memtomem-remember"}
+    }
+    # The population is stated, so a missing delivery cannot pass by not being looked at.
+    assert {path.rsplit("/", 1)[0] for path in remember} == _REMEMBER_SKILL_DIRS
+    for path, text in remember.items():
+        first = _first_instruction(text)
+        if path.startswith("packages/memtomem-claude-plugin/"):
+            assert first == "Use `$ARGUMENTS` as the content to remember.", path
+        else:
+            assert first == _REMEMBER_VERBATIM, path
+        assert "Derive the content to remember" not in text, path
+
+
+def test_only_remember_takes_its_input_as_written() -> None:
+    """The other workflows keep ``Derive the <input> from the current user request.``"""
+    workflows = _contract()["workflows"]
+    assert {row["id"] for row in workflows if row.get("input_verbatim")} == {"remember"}
+    by_dir = {row["codex_name"]: row for row in workflows}
+    user_roots = ("packages/memtomem-hermes-plugin/", "packages/memtomem-openclaw-bundle/")
+    bound_or_user_roots = (
+        "packages/memtomem-antigravity-plugin/",
+        "packages/memtomem-cursor-plugin/",
+    )
+    checked = 0
+    for path, text in _RENDERED_SKILLS.items():
+        name = path.split("/")[-2]
+        workflow = by_dir.get(name)
+        if workflow is None or workflow["id"] in {"status", "remember"}:
+            continue  # Claude skills are named by id; they take `$ARGUMENTS`
+        user_render = path.startswith(user_roots) or (
+            path.startswith(bound_or_user_roots) and "bound" not in workflow.get("scopes", [])
+        )
+        kind = (
+            workflow.get("user_scope_input_kind", workflow["input_kind"])
+            if user_render
+            else workflow["input_kind"]
+        )
+        assert _first_instruction(text) == f"Derive the {kind} from the current user request.", path
+        checked += 1
+    assert checked > 30, checked  # a vacuous pass would check none
+
+
+def test_input_instruction_is_one_helper_for_both_portable_renderers() -> None:
+    module = _renderer()
+    workflow = {
+        "id": "demo",
+        "codex_name": "memtomem-demo",
+        "title": "Demo",
+        "description": "d",
+        "input_kind": "content to remember",
+        "tools": [],
+    }
+    derive = "Derive the content to remember from the current user request."
+    for render in (
+        lambda w: module._portable_skill(w, "body"),  # type: ignore[attr-defined]
+        lambda w: module._opencode_skill(w, "body", ">=1"),  # type: ignore[attr-defined]
+    ):
+        assert _first_instruction(render(workflow)) == derive
+        assert _first_instruction(render({**workflow, "input_verbatim": True})) == (
+            _REMEMBER_VERBATIM
+        )
+
+
+def test_user_scope_remember_does_not_add_the_project_to_a_stated_text() -> None:
+    """Hermes and OpenClaw render the user block; its project rule must not reword a stated text."""
+    for path in (
+        "packages/memtomem-hermes-plugin/skills/memtomem-remember/SKILL.md",
+        "packages/memtomem-openclaw-bundle/skills/memtomem-remember/SKILL.md",
+    ):
+        # The renderer's output, not the checked-in file: a source edit shows up unrendered.
+        remember = " ".join(_RENDERED_SKILLS[path].split())
+        assert (
+            "keep it findable by project: when you derived the text, name the project in the "
+            "content or a tag; when the request states the text, leave that text unchanged."
+        ) in remember, path
+        # No tag exception: the shared first line allows tags only when clear from the content.
+        assert "add it as a tag" not in remember, path
+
+
 def test_hermes_skills_carry_the_user_scope_rules() -> None:
     """The user-scope host has no project: each rule that says so must survive.
 

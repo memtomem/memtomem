@@ -54,6 +54,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   scan bookkeeping (queue-overflow rescans and the scans queued when a watch is restored or
   a root is added) is not part of this change; it stays keyed by `Path` until #4005 lands.
 
+- **The Codex, Kimi, Hermes, OpenClaw, Antigravity and Cursor `remember` skills now tell the
+  model to save a stated text as written (#3933).** Their first instruction told the model to
+  *derive* the content to remember from the request, which let it reword what the user had
+  stated: in one Codex run "receive explanations in Korean" was saved as "write explanations in
+  Korean". They now say to save a text the request states (after a colon, in quotes, or as the
+  sentence to keep) exactly as written, without rewording, translating, summarizing or
+  correcting it and without the words that only ask for the save, and to derive it only from
+  something said earlier in the conversation. The Hermes and OpenClaw user-scope skills no
+  longer let the model name the project inside a stated text. Claude Code's skill
+  (`$ARGUMENTS`) and OpenCode's command (`User input: $ARGUMENTS`) already passed the text as
+  given and are unchanged; the other workflows keep their wording. Plugin versions moved with
+  the renders: `codex` 0.3.54, `kimi` 0.2.42, `hermes` 0.1.34, `openclaw` 0.1.10,
+  `antigravity` 0.2.31, `cursor` 0.1.8.
 - **A keyed `mem_add` or `mem_batch_add` that is refused before its idempotency claim says
   when another call holds the key (#3984).** Both tools answer most refusals before they take
   the claim, so those refusals never have to release one, but the claim is also what tells a
