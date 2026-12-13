@@ -280,13 +280,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   again. Previously a preset-based setup saved such a flag value, and the Advanced wizard
   (which does not use the flag) saved such a prompt answer; init reported success, and
   the first command that opened storage failed.
+
 ### Documentation
 
 - **A guide for Korean keyword search under the agent plugins, linked from the Codex, Claude
   Code, OpenCode, Antigravity, Cursor, OpenClaw, Kimi Code and Hermes READMEs (#3387).** The
   MCP servers those plugins bundle start memtomem without the `korean` extra (Kimi Code's
   skills bundle none), so on a store set to `search.tokenizer: kiwipiepy` that server falls
-  back to `unicode61` and inflected Korean queries miss notes indexed the other way.
+  back to `unicode61` and inflected Korean queries can miss notes indexed the other way.
   `docs/guides/korean-keyword-search.md` covers the diagnosis, why each host must end up with
   one server that has the extra, how each host gets there, and the rebuild. Only the Hermes
   README covered this before. Cursor (#4084) and OpenClaw (#4085) remain open. The

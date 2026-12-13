@@ -39,4 +39,4 @@ the [cross-runtime handoff guide](../../docs/guides/integrations/cross-runtime-h
 Kimi Code has no bundled memtomem server: the one it runs is your own `mcp.json` entry.
 If your store uses the Korean-optimized preset (`search.tokenizer: kiwipiepy`), that entry
 needs the `korean` extra (`memtomem[all]` includes it), and so does every other agent's
-server that opens the same store. See [Korean keyword search with agent plugins](../../docs/guides/korean-keyword-search.md).
+server that opens the same store. See [Korean keyword search with agent plugins](https://github.com/memtomem/memtomem/blob/main/docs/guides/korean-keyword-search.md).

@@ -8,10 +8,10 @@ plugin launch was rejected for its download size (#2647).
 This matters only for a store whose `search.tokenizer` is `kiwipiepy`, which the
 `mm init` **Korean-optimized** preset sets. A server without Kiwi falls back to
 `unicode61` and keeps indexing, so one keyword index ends up holding two token forms. A
-Korean query with a particle or an ending, such as `예산을` or `결정했다`, then misses
+Korean query with a particle or an ending, such as `예산을` or `결정했다`, can then miss
 the notes that were indexed the other way. On the server that fell back, a bare stem
-such as `예산` still finds both, and dense (semantic) search can return the missed notes
-anyway, so a quick test can look fine.
+such as `예산` can still find both, and dense (semantic) search can return the missed
+notes anyway, so a quick test can look fine.
 
 The steps below do not switch a `unicode61` store to Kiwi. They repair a store that is
 already on `kiwipiepy`.
@@ -64,7 +64,8 @@ conflict, but both servers still connected.
 
 A plugin update or reinstall can restore the bundled server entry. Afterwards, run the
 `mm doctor --mcp-client` check again on Claude Code, Antigravity and Codex, and check the
-host's list of MCP servers on the others.
+host's list of MCP servers on the others. On Claude Code, check `claude mcp list` as well,
+for the reason above.
 
 The `--mcp-client` and `--reconcile` options need memtomem 0.7.1 or later. Without `mm`
 on your `PATH`, run them as `uvx --from 'memtomem==<version>' mm doctor …`.
@@ -90,8 +91,12 @@ on your `PATH`, run them as `uvx --from 'memtomem==<version>' mm doctor …`.
    directory).
 
 Steps 1–3 alone are not enough. A repaired server tokenizes the query with Kiwi, so it
-finds the notes Kiwi indexed and now misses the ones the fallback indexed. Only the
+can now miss the notes the fallback indexed, the other way round from before. Only the
 rebuild in step 4 rewrites those rows.
+
+The warnings and replies above are memtomem 0.7.17's. `tokenizer_switch_pending` exists
+from 0.7.17, and the rebuild reply names its tokenizer from 0.7.11; a server older than
+that does not show them.
 
 Measured on macOS with Claude Code 2.1.331, memtomem 0.7.17 and BM25 search only: two
 notes containing `예산을`, one indexed through the plugin's server and one through a

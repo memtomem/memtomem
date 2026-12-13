@@ -4384,12 +4384,6 @@ _KOREAN_GUIDE_READMES = (
     "packages/memtomem-kimi-skills/README.md",
     "packages/memtomem-hermes-plugin/README.md",
 )
-# Copied into a host's plugin cache or published to npm, where a relative link leads nowhere.
-_KOREAN_GUIDE_ABSOLUTE_READMES = {
-    "plugins/memtomem/README.md",
-    "packages/memtomem-claude-plugin/README.md",
-    "packages/opencode-memtomem/README.md",
-}
 
 
 def _extra_closure(extras: list[str]) -> set[str]:
@@ -4427,9 +4421,11 @@ class TestKoreanKeywordSearchGuide:
     @pytest.mark.parametrize("readme", _KOREAN_GUIDE_READMES)
     def test_each_plugin_readme_links_the_guide(self, readme: str) -> None:
         path = _REPO_ROOT / readme
-        targets = _markdown_link_targets(_read(path))
-        if readme in _KOREAN_GUIDE_ABSOLUTE_READMES:
-            targets = {t for t in targets if t.startswith(_GITHUB_BLOB_PREFIX)}
+        # Absolute: each README is also read from a copy outside the repository (a plugin
+        # cache, an npm package, a copied plugin directory), where a relative link breaks.
+        targets = {
+            t for t in _markdown_link_targets(_read(path)) if t.startswith(_GITHUB_BLOB_PREFIX)
+        }
         resolved = {_repo_path_of_link(path, t) for t in targets}
         assert _KOREAN_GUIDE.resolve() in resolved, f"{readme} does not link {_KOREAN_GUIDE.name}"
 
