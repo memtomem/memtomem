@@ -48,7 +48,9 @@ from dataclasses import dataclass
 
 import pytest
 
-_SRC = pathlib.Path(__file__).resolve().parents[1] / "src" / "memtomem"
+_PACKAGES = pathlib.Path(__file__).resolve().parents[2]
+# Keep core registry keys relative to memtomem; adapter keys include langchain_memtomem/.
+_SCAN_ROOTS = (_PACKAGES / "memtomem/src/memtomem", _PACKAGES / "langchain-memtomem/src")
 
 #: The four approved C0 wrappers (``context/_canonical_txn.py``). A reference to
 #: one of these IS an acquisition — including a bare reference passed to an
@@ -83,17 +85,21 @@ _PRIMITIVES = frozenset({"_file_lock", "async_file_lock"})
 _DATA_PATH_WRAPPERS = frozenset(
     {
         "async_memory_file_lock",
+        "async_writable_memory_file_lock",
+        "writable_memory_file_lock",
         "async_detached_source_lock",
         "async_existing_memory_file_lock",
     }
 )
 
-#: The only modules that may name the unmanaged-source pair, besides the one
-#: that defines it.
-_UNMANAGED_PAIR = frozenset({"async_detached_source_lock", "async_existing_memory_file_lock"})
-_UNMANAGED_PAIR_USERS = frozenset(
-    {"context/_atomic.py", "indexing/engine.py", "services/namespace_management.py"}
-)
+#: Single-file writers use the combined helper. Only indexing and namespace
+#: operations may choose an existing-only adjacent lock. Migration takes
+#: its runtime locks in a separate sorted pass before all writable sidecars.
+_COORDINATORS = {"context/_atomic.py", "indexing/engine.py", "services/namespace_management.py"}
+_LOCK_PHASE_USERS = {
+    "async_detached_source_lock": _COORDINATORS | {"cli/context_cmd.py"},
+    "async_existing_memory_file_lock": _COORDINATORS,
+}
 
 #: Container methods that carry a lock path into the container they mutate.
 _CONTAINER_MUTATORS = frozenset({"add", "append", "extend", "update"})
@@ -195,14 +201,19 @@ class _Site:
         return (self.module, self.qualname, self.occurrence, self.callee)
 
 
-def _scan_files() -> list[pathlib.Path]:
-    """Every production module in the package — the census is package-wide.
+def _scan_files() -> list[tuple[str, pathlib.Path]]:
+    """Registry key and path for every production module in the core and adapter.
 
     Narrowing to ``context/**`` + the gateway surfaces would make the guard's
     own scope a hand-written list, which is the failure mode it exists to
     prevent: a C0 lock taken in a new domain would simply not be seen.
     """
-    return sorted(p for p in _SRC.rglob("*.py") if "__pycache__" not in p.parts)
+    return sorted(
+        (path.relative_to(root).as_posix(), path)
+        for root in _SCAN_ROOTS
+        for path in root.rglob("*.py")
+        if "__pycache__" not in path.parts
+    )
 
 
 def _qualname_index(tree: ast.AST) -> list[tuple[int, int, str]]:
@@ -426,8 +437,7 @@ def _discover() -> tuple[tuple[_Site, ...], dict[str, ast.AST]]:
     """
     sites: list[_Site] = []
     trees: dict[str, ast.AST] = {}
-    for path in _scan_files():
-        rel = path.relative_to(_SRC).as_posix()
+    for rel, path in _scan_files():
         found, tree = sites_in_source(path.read_text(encoding="utf-8"), rel)
         trees[rel] = tree
         sites.extend(found)
@@ -706,38 +716,57 @@ C0_SITES: dict[tuple[str, str, int, str], tuple[str, str, str]] = {
         "",
         "The user config.json.",
     ),
-    ("cli/memory.py", "_add", 0, "async_file_lock"): (
+    ("cli/memory.py", "_add", 0, "async_writable_memory_file_lock"): (
         MEMORY_L2,
         "",
         "Memory FILE lock (L2) — the memory domain, not context artifacts.",
     ),
-    ("cli/agent_cmd.py", "_run_share", 0, "async_file_lock"): (
+    ("cli/agent_cmd.py", "_run_share", 0, "async_writable_memory_file_lock"): (
         MEMORY_L2,
         "",
         "Memory FILE lock (L2) — the day file `mm agent share` appends to. "
         "Added with the #2005 namespace guard, which has to inspect the same "
         "file the append lands in.",
     ),
-    ("cli/shell.py", "_cmd_add", 0, "async_file_lock"): (
+    ("cli/shell.py", "_cmd_add", 0, "async_writable_memory_file_lock"): (
         MEMORY_L2,
         "",
         "Memory FILE lock (L2) — the day file shell ``add`` appends to, held "
         "across the preflight, the append and the re-index so the preflight's "
         "answer still describes the file the re-index reads.",
     ),
-    ("integrations/langgraph.py", "MemtomemStore.add", 0, "async_file_lock"): (
+    (
+        "langchain_memtomem/store.py",
+        "MemtomemPipelineStore._item_lock",
+        0,
+        "async_writable_memory_file_lock",
+    ): (
+        MEMORY_L2,
+        "",
+        "The adapter holds the projection's runtime and adjacent locks through lock_held reindex.",
+    ),
+    ("langchain_memtomem/store.py", "MemtomemPipelineStore._item_lock", 0, "async_file_lock"): (
+        MEMORY_L2,
+        "",
+        "Compatibility with older cores whose protected index still creates the adjacent sidecar.",
+    ),
+    ("integrations/langgraph.py", "MemtomemStore.add", 0, "async_writable_memory_file_lock"): (
         MEMORY_L2,
         "",
         "Memory FILE lock (L2) — the adapter's append target, same span as "
         "``mm add``. Added with the #2005 namespace guard (this path held no "
         "lock at all before).",
     ),
-    ("cli/memory_doctor_cmd.py", "_apply_fix", 0, "_file_lock"): (
+    ("cli/memory_doctor_cmd.py", "_apply_fix", 0, "writable_memory_file_lock"): (
         MEMORY_L2,
         "",
         "Memory index file.",
     ),
-    ("cli/review_cmd.py", "_decide", 0, "async_file_lock"): (MEMORY_L2, "", "Memory file (L2)."),
+    ("cli/review_cmd.py", "_decide", 0, "async_writable_memory_file_lock"): (
+        MEMORY_L2,
+        "",
+        "Memory file (L2).",
+    ),
     ("indexing/engine.py", "IndexEngine._locked_index", 0, "async_file_lock"): (
         MEMORY_L2,
         "",
@@ -748,7 +777,7 @@ C0_SITES: dict[tuple[str, str, int, str], tuple[str, str, str]] = {
     ("indexing/engine.py", "IndexEngine._locked_index", 0, "async_detached_source_lock"): (
         MEMORY_L2,
         "",
-        "Detached lock (L2d) for a source outside every managed directory: "
+        "Detached lock (L2d) for every indexed source: "
         "``index_file`` accepts any path, and no sidecar is created beside "
         "one memtomem was only asked to read.",
     ),
@@ -767,7 +796,7 @@ C0_SITES: dict[tuple[str, str, int, str], tuple[str, str, str]] = {
         "directory back just to lock a delete. L1 is still held above it, so "
         "the degraded cell keeps this server's own per-file exclusion.",
     ),
-    ("server/tools/memory_crud.py", "_mem_add_core", 0, "async_file_lock"): (
+    ("server/tools/memory_crud.py", "_mem_add_core", 0, "async_writable_memory_file_lock"): (
         MEMORY_L2,
         "",
         "Memory file (L2).",
@@ -782,17 +811,22 @@ C0_SITES: dict[tuple[str, str, int, str], tuple[str, str, str]] = {
         "sidecar acquire could FAIL it outright wherever the directory is "
         "simply absent, such as an unmounted store.",
     ),
-    ("server/tools/memory_crud.py", "mem_batch_add", 0, "async_file_lock"): (
+    ("server/tools/memory_crud.py", "mem_batch_add", 0, "async_writable_memory_file_lock"): (
         MEMORY_L2,
         "",
         "Memory file (L2).",
     ),
-    ("server/tools/hermes_mirror.py", "mem_hermes_mirror_apply", 0, "async_file_lock"): (
+    (
+        "server/tools/hermes_mirror.py",
+        "mem_hermes_mirror_apply",
+        0,
+        "async_writable_memory_file_lock",
+    ): (
         MEMORY_L2,
         "",
         "Memory file (L2): the derived Hermes mirror file, rewritten and re-indexed under it.",
     ),
-    ("server/tools/session.py", "_write_summary_archive", 0, "async_file_lock"): (
+    ("server/tools/session.py", "_write_summary_archive", 0, "async_writable_memory_file_lock"): (
         MEMORY_L2,
         "",
         "Memory file (L2): the session summary archive, written and indexed under one "
@@ -805,15 +839,40 @@ C0_SITES: dict[tuple[str, str, int, str], tuple[str, str, str]] = {
         "span, the one of the three with no L1 above it, so the in-process "
         "layer the degraded cell keeps is its ONLY serializer.",
     ),
-    ("web/routes/system_indexing.py", "add_memory", 0, "async_file_lock"): (
+    ("web/routes/system_indexing.py", "add_memory", 0, "async_writable_memory_file_lock"): (
         MEMORY_L2,
         "",
         "Memory file (L2) on the web side.",
     ),
-    ("web/routes/scratch.py", "promote_scratch", 0, "async_file_lock"): (
+    ("web/routes/scratch.py", "promote_scratch", 0, "async_writable_memory_file_lock"): (
         MEMORY_L2,
         "",
         "Memory file (L2) — scratch promotion appends and re-indexes the target.",
+    ),
+    ("context/_atomic.py", "async_writable_memory_file_lock", 0, "async_file_lock"): (
+        MEMORY_L2,
+        "",
+        "The adjacent part of a writable single-file hold.",
+    ),
+    ("context/_atomic.py", "writable_memory_file_lock", 0, "_file_lock"): (
+        MEMORY_L2,
+        "",
+        "Synchronous repair also holds the adjacent sidecar.",
+    ),
+    ("context/_atomic.py", "async_writable_memory_file_lock", 0, "async_detached_source_lock"): (
+        MEMORY_L2,
+        "",
+        "A single writable source takes its runtime key before its adjacent sidecar.",
+    ),
+    ("context/_atomic.py", "async_memory_file_lock", 0, "async_detached_source_lock"): (
+        MEMORY_L2,
+        "",
+        "The CRUD span shares that runtime key even when the parent disappears.",
+    ),
+    ("cli/context_cmd.py", "_memory_migrate_run", 0, "async_detached_source_lock"): (
+        MEMORY_L2,
+        "",
+        "All migration sources and destinations, before any adjacent sidecar.",
     ),
     ("cli/context_cmd.py", "_memory_migrate_run", 0, "async_file_lock"): (
         MEMORY_L2,
@@ -841,7 +900,7 @@ C0_SITES: dict[tuple[str, str, int, str], tuple[str, str, str]] = {
     ): (
         MEMORY_L2,
         "",
-        "Detached lock (L2d) of every source outside the managed directories, "
+        "Detached lock (L2d) of every source in the namespace mutation, "
         "each key once, before any adjacent sidecar.",
     ),
     (
@@ -1164,7 +1223,12 @@ def _memory_data_path_offense(fn: ast.AST, arg: ast.expr | None, tree: ast.AST) 
 
 
 def _memory_l2_offense(
-    fn: ast.AST, arg: ast.expr | None, tree: ast.AST, callee: str = ""
+    fn: ast.AST,
+    arg: ast.expr | None,
+    tree: ast.AST,
+    callee: str = "",
+    *,
+    builder_module: bool = False,
 ) -> str | None:
     """Why *arg* is not a valid memory-file (L2) key, or ``None`` if it is.
 
@@ -1179,6 +1243,10 @@ def _memory_l2_offense(
     if callee in _DATA_PATH_WRAPPERS:
         return _memory_data_path_offense(fn, arg, tree)
     approved = _imported_as(tree, _MEMORY_KEY_BUILDER) - _rebound_names(tree)
+    if builder_module:
+        # In the defining module the real builder is local. A binding in
+        # the acquiring function would still shadow it.
+        approved |= _MEMORY_KEY_BUILDER - _rebound_names(fn)
     # Banned keeps the canonical spellings on top of the imported ones: a
     # locally defined ``_lock_path_for`` is reported rather than waved through,
     # which is the fail-safe direction for a lock-key rule.
@@ -1273,7 +1341,13 @@ def test_memory_l2_sites_key_on_the_resolved_path() -> None:
             offenders.append(f"{site.module}:{site.lineno} {site.qualname} (no enclosing function)")
             continue
         arg = _first_arg(site.node)
-        offense = _memory_l2_offense(fn, arg, trees[site.module], site.callee)
+        offense = _memory_l2_offense(
+            fn,
+            arg,
+            trees[site.module],
+            site.callee,
+            builder_module=site.module == "context/_atomic.py",
+        )
         if offense is not None:
             offenders.append(f"{site.module}:{site.lineno} {site.qualname} ({offense})")
     assert not offenders, (
@@ -1435,13 +1509,12 @@ def test_sidecar_lock_is_private_to_the_atomic_module() -> None:
     not provide.
     """
     offenders = [
-        f"{path.relative_to(_SRC).as_posix()}:{i}"
-        for path in _scan_files()
+        f"{rel}:{i}"
+        for rel, path in _scan_files()
         for i, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
         # Word-bounded: ``canonical_sidecar_lock`` is a different domain's
         # public wrapper and shares the substring.
-        if re.search(r"\b_sidecar_lock\b", line)
-        and path.relative_to(_SRC).as_posix() != "context/_atomic.py"
+        if re.search(r"\b_sidecar_lock\b", line) and rel != "context/_atomic.py"
     ]
     assert not offenders, (
         "_sidecar_lock is private to context/_atomic.py — take async_file_lock "
@@ -1449,47 +1522,34 @@ def test_sidecar_lock_is_private_to_the_atomic_module() -> None:
     )
 
 
-def test_unmanaged_source_pair_is_named_only_by_its_two_callers() -> None:
-    """The detached lock and the existing-only sidecar are one rule, used twice.
-
-    They are correct only as a pair, in order, for a source the engine calls
-    unmanaged. A third caller taking either one would be a writer that leaves
-    no sidecar for the others to find, or an acquirer of the detached lock
-    that already holds an adjacent sidecar, which is the order the rule
-    forbids.
-    """
+def test_only_coordinators_acquire_the_individual_source_lock_phases() -> None:
     offenders = [
-        f"{path.relative_to(_SRC).as_posix()}:{i}"
-        for path in _scan_files()
+        f"{rel}:{i} {name}"
+        for rel, path in _scan_files()
         for i, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
-        if any(re.search(rf"\b{name}\b", line) for name in _UNMANAGED_PAIR)
-        and path.relative_to(_SRC).as_posix() not in _UNMANAGED_PAIR_USERS
+        for name, allowed in _LOCK_PHASE_USERS.items()
+        if rel not in allowed and re.search(rf"\b{name}\b", line)
     ]
-    assert not offenders, (
-        "async_detached_source_lock / async_existing_memory_file_lock belong to "
-        "IndexEngine._locked_index and _coordinated_mutation:\n  " + "\n  ".join(offenders)
+    assert not offenders, "Source lock phase outside its coordinator:\n  " + "\n  ".join(offenders)
+
+
+@pytest.mark.parametrize("wrapper", sorted(_DATA_PATH_WRAPPERS))
+def test_source_lock_wrappers_are_discovered_and_take_a_data_path(wrapper: str) -> None:
+    """Each wrapper is an acquire and rejects a pre-built sidecar key."""
+    prefix, timeout = (
+        ("", "") if wrapper == "writable_memory_file_lock" else ("async ", ", timeout=1")
     )
-
-
-@pytest.mark.parametrize("wrapper", sorted(_UNMANAGED_PAIR))
-def test_unmanaged_source_pair_is_discovered_and_takes_a_data_path(wrapper: str) -> None:
-    """Both halves are seen as acquires, and neither accepts a built key."""
     compliant = (
-        f"from memtomem.context._atomic import {wrapper}\n"
-        "async def span(note):\n"
-        f"    async with {wrapper}(note, timeout=1):\n"
+        f"from memtomem.context._atomic import {wrapper}, memory_lock_path\n"
+        f"{prefix}def span(note):\n"
+        f"    {prefix}with {wrapper}(note{timeout}):\n"
         "        pass\n"
     )
     sites, _tree = sites_in_source(compliant, "synthetic.py")
     assert [(s.qualname, s.callee) for s in sites] == [("span", wrapper)]
     assert _offense_for(compliant) is None
 
-    keyed = (
-        f"from memtomem.context._atomic import {wrapper}, memory_lock_path\n"
-        "async def span(note):\n"
-        f"    async with {wrapper}(memory_lock_path(note), timeout=1):\n"
-        "        pass\n"
-    )
+    keyed = compliant.replace(f"{wrapper}(note", f"{wrapper}(memory_lock_path(note)")
     assert _offense_for(keyed) is not None
 
 

@@ -7,9 +7,9 @@ raw storage transaction. The storage layer then verifies the snapshot again as
 one compare-and-swap operation.
 
 The rows can name any file ``index_file`` was ever given, so a source may lie
-outside every directory memtomem keeps memory files in. Such a source gets no
-sidecar created beside it: the caller's ``is_managed_source`` says which ones,
-and the lock-order block in ``context/_atomic.py`` says what is taken instead.
+in a protected directory or outside every managed root. The caller supplies
+the directory policy for creating an adjacent lock. Every source participates
+in the runtime lock regardless of that policy.
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ from memtomem.context._atomic import (
     async_detached_source_lock,
     async_existing_memory_file_lock,
     async_file_lock,
-    detached_source_lock_key,
+    ordered_detached_sources,
     memory_lock_path,
 )
 from memtomem.errors import NamespaceMutationBusyError, TransactionOwnedError
@@ -101,12 +101,9 @@ async def _coordinated_mutation(
     """Load, lock and apply one namespace mutation; busy if it cannot settle.
 
     The locks are taken in two passes under the one deadline. First the
-    detached lock of every source whose directory ``is_managed_source`` answers
-    no for, each key once (two sources can share a key, and the lock is not
-    reentrant).
-    Then the adjacent sidecars of all sources in the order every multi-acquirer
-    of them uses, created for a managed source and taken only if already there
-    for the others.
+    detached lock of every source, once per key because the lock is not reentrant.
+    Then take adjacent sidecars in path order. The directory policy determines
+    whether each open may create a sidecar.
 
     Both candidate loads wait for another task's write transaction inside
     storage (#3182). The reload under the file locks is followed by ``apply``
@@ -132,26 +129,23 @@ async def _coordinated_mutation(
         if attempt > 0 and deadline - time.monotonic() <= 0:
             break
         planned_sources = _lockable_sources(candidates)
-        # Asked per directory: the sources are resolved, a file is under a root
-        # exactly when its directory is the root or under it, and the predicate
-        # resolves every configured root on each call.
-        managed_dirs = {
-            parent: is_managed_source(parent) for parent in {s.parent for s in planned_sources}
-        }
-        unmanaged = {src for src in planned_sources if not managed_dirs[src.parent]}
-        detached = {detached_source_lock_key(src): src for src in sorted(unmanaged, key=str)}
         retarget = False
 
         try:
             async with AsyncExitStack() as stack:
-                for key in sorted(detached):
+                for source in ordered_detached_sources(planned_sources):
                     remaining = max(deadline - time.monotonic(), 0.0)
                     await stack.enter_async_context(
-                        async_detached_source_lock(detached[key], timeout=remaining)
+                        async_detached_source_lock(source, timeout=remaining)
                     )
+                # All sources are resolved, so one policy check covers each directory.
+                writable_dirs = {
+                    parent: is_managed_source(parent)
+                    for parent in {s.parent for s in planned_sources}
+                }
                 for src in sorted(planned_sources, key=_sidecar_order):
                     remaining = max(deadline - time.monotonic(), 0.0)
-                    if src in unmanaged:
+                    if not writable_dirs[src.parent]:
                         await stack.enter_async_context(
                             async_existing_memory_file_lock(src, timeout=remaining)
                         )

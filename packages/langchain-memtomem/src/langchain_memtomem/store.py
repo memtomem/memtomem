@@ -38,6 +38,7 @@ from memtomem.integrations.langgraph_store import matches_filter, render_project
 from memtomem.models import IndexingStats, SearchResult
 from memtomem.search.pipeline import RetrievalStats
 from memtomem.runtime import Components, close_components, create_components
+from memtomem.runtime import files as runtime_files
 from memtomem.runtime.files import (
     CRUD_SIDECAR_LOCK_BUDGET_S,
     async_file_lock,
@@ -436,12 +437,10 @@ class MemtomemPipelineStore(BaseStore):
 
     @asynccontextmanager
     async def _item_lock(self, paths: ItemPaths, timeout: float) -> AsyncIterator[None]:
-        """The item's cross-process sidecar lock, keyed on its projection path.
+        """Hold the locks the installed core would take for the projection.
 
-        One lock per item, whether or not the projection exists: the lock file
-        sits beside where the projection would be, so its directory is made
-        first. ``index_file(lock_held=True)`` relies on this being the very
-        lock memtomem would take for the file.
+        The runtime lock covers the first write before the adjacent sidecar
+        exists. Both stay held through ``index_file(lock_held=True)``.
 
         The store's own file work under this lock (record, projection, the
         markers) runs synchronously on the event loop, never in a worker
@@ -451,8 +450,13 @@ class MemtomemPipelineStore(BaseStore):
         small file operations. memtomem's own awaited calls (``index_file``,
         ``delete_by_source``) guard their own work against cancellation.
         """
-        paths.projection.parent.mkdir(parents=True, exist_ok=True)
-        async with async_file_lock(memory_lock_path(paths.projection), timeout=timeout):
+        if hasattr(runtime_files, "async_writable_memory_file_lock"):
+            lock = runtime_files.async_writable_memory_file_lock(paths.projection, timeout=timeout)
+        else:
+            # Older supported cores create the adjacent sidecar when indexing a protected root.
+            paths.projection.parent.mkdir(parents=True, exist_ok=True)
+            lock = async_file_lock(memory_lock_path(paths.projection), timeout=timeout)
+        async with lock:
             yield
 
     def _guard_projection(self, text: str, namespace_enc: str, surface: str) -> bool:

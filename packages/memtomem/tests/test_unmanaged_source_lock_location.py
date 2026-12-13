@@ -6,12 +6,9 @@ source: an empty file in a directory memtomem keeps nothing in, and, because
 the create follows a link, an empty file wherever a link planted at that name
 points.
 
-For a source ``IndexEngine.is_managed_source`` answers no for, those two now
-take a lock in the per-user runtime directory, then the adjacent sidecar only
-if some writer already left one. The first group of tests is that the source's
-directory is left alone; the second that a memory directory, the upload
-directory and a read-only root keep the sidecar they had; the rest is what each
-of the two locks still excludes and what the pair, by design, does not.
+A read-only root has the same directory-content guarantee. All updated
+participants share the runtime key. Writable sources additionally acquire
+their adjacent sidecars, including for their first write.
 """
 
 from __future__ import annotations
@@ -73,7 +70,7 @@ async def _index(comp, source: Path, *, force: bool = False):
 
 async def _run(comp, operation: str, source: Path):
     """One of the three operations that lock ``source``; the two namespace ones move its rows."""
-    managed = comp.index_engine.is_managed_source
+    managed = comp.index_engine.can_create_source_sidecar
     if operation == "index":
         return await _index(comp, source, force=True)
     (chunk,) = await comp.storage.list_chunks_by_source(source)
@@ -264,8 +261,7 @@ async def _assert_sidecar_from_each_operation(comp, source: Path) -> None:
         sidecar.unlink(missing_ok=True)
         await _run(comp, operation, source)
         assert sidecar.is_file(), operation
-    detached = runtime_dir() / _atomic._DETACHED_LOCK_DIRNAME
-    assert not detached.exists(), "a managed source never takes the detached lock"
+    assert _atomic._detached_lock_path(source).is_file()
 
 
 async def test_a_memory_directory_source_keeps_its_sidecar(bm25_only_components):
@@ -288,8 +284,8 @@ async def test_an_uploaded_source_keeps_its_sidecar(bm25_only_components, tmp_pa
     await _assert_sidecar_from_each_operation(comp, source)
 
 
-async def test_a_read_only_root_source_keeps_its_sidecar(bm25_only_components, tmp_path):
-    """Indexing a read-only root still writes its sidecar there; that is #2501, unchanged here."""
+@pytest.fixture
+async def protected_source(bm25_only_components, tmp_path):
     comp, _mem_dir = bm25_only_components
     vault = tmp_path / "vault"
     vault.mkdir()
@@ -297,7 +293,122 @@ async def test_a_read_only_root_source_keeps_its_sidecar(bm25_only_components, t
     source.write_text(BODY, encoding="utf-8")
     comp.config.indexing.read_only_memory_dirs = [vault]
 
-    await _assert_sidecar_from_each_operation(comp, source)
+    return comp, source
+
+
+@pytest.mark.parametrize("operation", OPERATIONS)
+async def test_a_read_only_root_gets_no_sidecar(protected_source, operation):
+    comp, source = protected_source
+    await _index(comp, source)
+    await _run(comp, operation, source)
+    assert _names(source.parent) == ["note.md"]
+    assert source.read_text(encoding="utf-8") == BODY
+
+
+@posix_modes
+@pytest.mark.parametrize("legacy_sidecar", [False, True])
+async def test_a_write_denied_protected_root_is_indexed(protected_source, legacy_sidecar):
+    comp, source = protected_source
+    if legacy_sidecar:
+        sidecar = memory_lock_path(source)
+        sidecar.touch(mode=0o444)
+    before = _names(source.parent)
+    source.parent.chmod(0o555)
+    try:
+        stats = await comp.index_engine.index_path(source.parent, recursive=True)
+        assert not stats.errors, stats.errors
+        assert stats.indexed_chunks == 1
+        assert _names(source.parent) == before
+    finally:
+        source.parent.chmod(0o755)
+
+
+async def test_a_walk_rechecks_protection_when_the_same_root_changes_role(bm25_only_components):
+    from memtomem.indexing.engine import IndexRoots
+
+    comp, writable = bm25_only_components
+    config = comp.config.indexing
+    roots = IndexRoots(config.all_index_roots())
+    assert comp.index_engine.can_create_source_sidecar(writable, roots)
+    config.memory_dirs = []
+    config.read_only_memory_dirs = [writable]
+    assert tuple(config.all_index_roots()) == roots.dirs
+    assert not comp.index_engine.can_create_source_sidecar(writable, roots)
+
+
+def _try_first_add(source: Path, db: Path, result) -> None:
+    """Run the MCP writer in a process that considers the source writable."""
+    from helpers import StubCtx
+    from memtomem.config import Mem2MemConfig
+    from memtomem.runtime import close_components, create_components
+    from memtomem.server.context import AppContext
+    from memtomem.server.tools.memory_crud import mem_add
+
+    async def write() -> None:
+        config = Mem2MemConfig()
+        config.storage.sqlite_path = db
+        config.indexing.memory_dirs = [source.parent]
+        config.search.enable_dense = False
+        comp = await create_components(config, load_ambient_config=False)
+        try:
+            _atomic._CRUD_SIDECAR_LOCK_BUDGET_S = 0
+            ctx = StubCtx(AppContext.from_components(comp))
+            result.send(await mem_add(content="first writer entry", file=source.name, ctx=ctx))
+        finally:
+            await close_components(comp)
+
+    asyncio.run(write())
+
+
+async def test_a_protected_index_excludes_the_first_writer_through_an_alias(
+    protected_source, tmp_path, monkeypatch
+):
+    comp, source = protected_source
+    alias = tmp_path / "alias.md"
+    _symlink_or_skip(alias, source)
+    real_index = comp.index_engine._index_file
+    mp = multiprocessing.get_context("spawn")
+    before = source.read_bytes()
+
+    def try_add():
+        receive, send = mp.Pipe(duplex=False)
+        with receive, send:
+            child = mp.Process(target=_try_first_add, args=(source, tmp_path / "writer.db", send))
+            child.start()
+            send.close()
+            try:
+                assert receive.poll(60), "MCP writer did not report an outcome"
+                message = receive.recv()
+            finally:
+                child.join(timeout=5)
+                if child.is_alive():
+                    child.terminate()
+                    child.join(timeout=5)
+            assert child.exitcode == 0
+            return message
+
+    async def while_locked(*args, **kwargs):
+        assert _names(source.parent) == ["note.md"]
+        assert "locked by another process" in await asyncio.to_thread(try_add)
+        assert source.read_bytes() == before
+        assert _names(source.parent) == ["note.md"]
+        return await real_index(*args, **kwargs)
+
+    monkeypatch.setattr(comp.index_engine, "_index_file", while_locked)
+    assert (await _index(comp, alias)).indexed_chunks == 1
+    assert "Memory added" in await asyncio.to_thread(try_add)
+    assert "first writer entry" in source.read_text(encoding="utf-8")
+    assert memory_lock_path(source).is_file()
+
+
+@pytest.mark.parametrize("operation", OPERATIONS)
+async def test_protected_operations_honor_a_legacy_adjacent_lock(protected_source, operation):
+    comp, source = protected_source
+    await _index(comp, source)
+    sidecar = memory_lock_path(source)
+    with _file_lock(sidecar):
+        await _assert_waits(comp, operation, source, held=sidecar)
+    await _run(comp, operation, source)
 
 
 # --- a sidecar that is already there is still the lock ------------------------
@@ -614,6 +725,8 @@ async def test_a_sidecar_swapped_for_a_link_after_the_stat_is_not_locked_through
     (flags,) = asked
     assert flags & getattr(os, "O_NOFOLLOW", 0) == getattr(os, "O_NOFOLLOW", 0)
     assert not flags & os.O_CREAT
+    assert not flags & (os.O_RDWR | os.O_WRONLY)
+    assert flags & getattr(os, "O_NONBLOCK", 0) == getattr(os, "O_NONBLOCK", 0)
 
 
 async def test_a_creating_acquirer_in_this_loop_waits_for_the_existing_only_one(tmp_path):

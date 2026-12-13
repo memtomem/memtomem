@@ -210,7 +210,7 @@ async def mem_ns_rename(
             app.storage,
             old,
             new,
-            is_managed_source=app.index_engine.is_managed_source,
+            is_managed_source=app.index_engine.can_create_source_sidecar,
             merge=merge,
         )
     except NamespaceConflictError as exc:
@@ -318,7 +318,7 @@ async def mem_ns_assign(
             result = await namespace_management.assign_namespace(
                 app.storage,
                 namespace,
-                is_managed_source=app.index_engine.is_managed_source,
+                is_managed_source=app.index_engine.can_create_source_sidecar,
                 source_filter=source_filter,
                 old_namespace=old_namespace,
                 merge=merge,

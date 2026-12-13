@@ -262,11 +262,11 @@ mm search "a phrase from those notes"
 See [Core memory tools](reference/core-memory-tools.md) for incremental
 indexing, filters, namespaces, redaction, and force-reindex behavior.
 
-Indexing a directory you registered as a memory directory leaves an empty
+Indexing a writable memory directory leaves an empty
 `.<name>.lock` file next to each indexed file. Those
 are cross-process lock sidecars, they are meant to stay, and they belong in
-your `.gitignore`. A one-off `mm index` of a path outside your memory
-directories, like the one above, leaves none — see
+your `.gitignore`. Indexing a read-only root or a path outside your memory
+directories leaves the source directory untouched. See
 [Configuration → Lock sidecars](configuration.md#lock-sidecars-namelock).
 
 ### 5. Organise memories with namespaces
