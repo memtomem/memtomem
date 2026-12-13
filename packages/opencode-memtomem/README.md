@@ -66,6 +66,14 @@ configure the local MCP server directly instead, which pulls the
 The plugin supports macOS, Linux, and Windows through WSL. Native Windows has
 not been verified.
 
+## Korean keyword search
+
+This plugin starts memtomem without the `korean` extra. If your store uses the
+Korean-optimized preset (`search.tokenizer: kiwipiepy`), the server it starts falls
+back to another tokenizer and Korean keyword search can miss notes. Running your own
+Korean-capable server next to it does not fix that. See
+[Korean keyword search with agent plugins](https://github.com/memtomem/memtomem/blob/main/docs/guides/korean-keyword-search.md) for the repair.
+
 ## Safety and precedence
 
 - Search, recall, status, stats, list, and read tools are allowed.

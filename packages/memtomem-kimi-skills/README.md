@@ -33,3 +33,10 @@ background capture, or a second MCP server.
 
 For a complete same-Mac Claude Code → Codex CLI → Kimi Code handoff, follow
 the [cross-runtime handoff guide](../../docs/guides/integrations/cross-runtime-handoff.md).
+
+## Korean keyword search
+
+Kimi Code has no bundled memtomem server: the one it runs is your own `mcp.json` entry.
+If your store uses the Korean-optimized preset (`search.tokenizer: kiwipiepy`), that entry
+needs the `korean` extra (`memtomem[all]` includes it), and so does every other agent's
+server that opens the same store. See [Korean keyword search with agent plugins](../../docs/guides/korean-keyword-search.md).
