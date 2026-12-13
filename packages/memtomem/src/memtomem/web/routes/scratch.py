@@ -226,12 +226,11 @@ async def promote_scratch(
 
     from memtomem.context._atomic import (
         _CRUD_SIDECAR_LOCK_BUDGET_S,
-        async_file_lock,
-        memory_lock_path,
+        async_writable_memory_file_lock,
     )
 
     try:
-        async with async_file_lock(memory_lock_path(target), timeout=_CRUD_SIDECAR_LOCK_BUDGET_S):
+        async with async_writable_memory_file_lock(target, timeout=_CRUD_SIDECAR_LOCK_BUDGET_S):
             # Resolve the namespace before appending, as web ``/api/add`` does
             # (#2005 follow-up): a lookup failure inside ``index_file`` would
             # land after the append is durable, and a retry of the 500 would
