@@ -12,12 +12,12 @@ no automatic indexing.
 
 ## Install
 
-This page pins `opencode-memtomem@0.3.47`, the npm release built for this
-core version (bundling core `0.7.17`). It becomes installable only after the
+This page pins `opencode-memtomem@0.3.48`, the npm release built for this
+core version (bundling core `0.7.18`). It becomes installable only after the
 release workflow that its versioned `opencode-v*` tag starts has published it, and that
 happens after the version bump merges, so a page read from `main` in between
 can name a version npm does not serve yet. Before copying the configuration
-below, run `npm view opencode-memtomem@0.3.47 version`: it prints the requested
+below, run `npm view opencode-memtomem@0.3.48 version`: it prints the requested
 version once npm serves it and fails while it does not; add the pin only once
 it prints. An earlier published release follows its own release's docs, not
 this page.
@@ -26,7 +26,7 @@ Do not use an `opencode plugin add` command; OpenCode loads npm plugins from
 the singular `plugin` array in `opencode.json`:
 
 ```json
-{"plugin": ["opencode-memtomem@0.3.47"]}
+{"plugin": ["opencode-memtomem@0.3.48"]}
 ```
 
 Upgrade if your pin is still `0.1.3` or older: those bundle pre-`0.3.14`
@@ -41,12 +41,12 @@ launch command — update or remove it to use the plugin's.
 
 Restart OpenCode, then run `/memtomem-status` or `/memtomem-search topic`.
 `uvx` must be available on `PATH`; the plugin starts the exact-pinned
-`memtomem[onnx]==0.7.17` runtime on demand. For development from this repository,
+`memtomem[onnx]==0.7.18` runtime on demand. For development from this repository,
 point the same `plugin` array at `packages/opencode-memtomem/dist/server.js`.
 
 If you only need the MCP tools — without the bundled commands and skills —
 configure the local MCP server directly instead, which pulls the
-`memtomem[all]==0.7.17` runtime from PyPI:
+`memtomem[all]==0.7.18` runtime from PyPI:
 
 ```json
 {
@@ -54,7 +54,7 @@ configure the local MCP server directly instead, which pulls the
   "mcp": {
     "memtomem": {
       "type": "local",
-      "command": ["uvx", "--python", "3.12", "--isolated", "--from", "memtomem[all]==0.7.17", "memtomem-server"],
+      "command": ["uvx", "--python", "3.12", "--isolated", "--from", "memtomem[all]==0.7.18", "memtomem-server"],
       "enabled": true,
       "timeout": 60000,
       "environment": {"MEMTOMEM_TOOL_MODE": "core", "MEMTOMEM_EXTRA_TOOLS": "mem_update_coverage"}

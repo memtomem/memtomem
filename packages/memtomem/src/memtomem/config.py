@@ -1697,6 +1697,9 @@ FIELD_CONSTRAINTS: dict[str, dict] = {
         "type": list,
         "item_type": str,
         "write_validator": _validate_supported_extensions_write,
+        # config.json saved this frozenset field as its repr before
+        # ``_json_default`` handled sets; only the file loader reads that shape.
+        "reads_saved_set_repr": True,
     },
     "indexing.auto_discover": {"type": bool},
     "indexing.auto_summarize": {"type": bool},
@@ -1743,6 +1746,34 @@ FIELD_CONSTRAINTS: dict[str, dict] = {
     "session_trace.payload_mode": {"type": str, "allowed": {"metadata", "redacted", "full"}},
     "session_trace.max_payload_chars": {"type": int, "min": 1},
 }
+
+
+_SAVED_SET_REPR = re.compile(r"(?:frozenset|set)\((\{.*\})?\)", re.DOTALL)
+
+
+def _parse_saved_set_repr(value: str) -> list[str] | None:
+    """Return the strings of a saved ``frozenset(...)`` repr, or ``None``.
+
+    Only a literal set of strings is accepted (``ast.literal_eval``, no code
+    runs); anything else is ``None`` and takes the normal list parsing.
+    """
+    match = _SAVED_SET_REPR.fullmatch(value)
+    if match is None:
+        return None
+    if match.group(1) is None:
+        return []
+    import ast
+
+    try:
+        parsed = ast.literal_eval(match.group(1))
+    except Exception:
+        # literal_eval fails in many ways on hostile text (ValueError,
+        # TypeError, OverflowError, RecursionError, ...); any failure means
+        # "not a saved repr" and the value takes the normal list parsing.
+        return None
+    if not isinstance(parsed, set) or not all(isinstance(item, str) for item in parsed):
+        return None
+    return sorted(parsed)
 
 
 def _split_scalar_list_string(value: str) -> list[object]:
@@ -1880,7 +1911,17 @@ def coerce_and_validate(
             if expected_len is not None and len(coerced) != expected_len:
                 raise ValueError(f"expected length {expected_len}, got {len(coerced)}")
         else:
-            if isinstance(value, str):
+            recovered = (
+                _parse_saved_set_repr(value.strip())
+                if isinstance(value, str)
+                and not for_write
+                and constraint.get("reads_saved_set_repr")
+                else None
+            )
+            parts: list[object]
+            if recovered is not None:
+                parts = list(recovered)
+            elif isinstance(value, str):
                 parts = _split_scalar_list_string(value)
             elif isinstance(value, (list, tuple)):
                 parts = list(value)
@@ -3883,6 +3924,10 @@ def _json_default(obj: object) -> object:
         return obj.model_dump(mode="json")
     if isinstance(obj, Path):
         return _portable_path_str(obj)
+    if isinstance(obj, (set, frozenset)):
+        # A list the loader reads back; str() would save the repr
+        # (``indexing.supported_extensions`` is a frozenset).
+        return sorted(obj, key=str)
     return str(obj)
 
 
