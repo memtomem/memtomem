@@ -44,6 +44,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **The file watcher keeps two roots that differ only by case as two watches (#4042).**
+  `FileWatcher` kept its watch handles, root identities and root probes in maps keyed by
+  `Path`, and `WindowsPath` equality and hashing ignore case even on a directory with
+  per-directory case sensitivity. On such a directory `Vault` and `vault` therefore shared
+  one entry: only one was scheduled with a handle that could be unscheduled, adding or
+  removing one of the two in `reconfigure` was missed, and a recovery probe of one made the
+  other look busy. The registration maps are now keyed by the path's string. Catch-up scan
+  bookkeeping after a queue overflow is not part of this change; it stays keyed by `Path`
+  until #4005 lands.
+
 - **A keyed `mem_add` or `mem_batch_add` that is refused before its idempotency claim says
   when another call holds the key (#3984).** Both tools answer most refusals before they take
   the claim, so those refusals never have to release one, but the claim is also what tells a
