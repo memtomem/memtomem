@@ -29,8 +29,9 @@ The SQL draws one more parent relation: it cuts the suffix's length off a
 policy-origin key whether or not the key ends in the suffix, and an import can
 write such a row. A key and the key that cut names are linked, and a move keeps
 that link only if both ends move and the cut of the folded child is the folded
-parent, which folding can change. Neither is read from the store, so a family
-holding either end of such a link stays where it is. The parent is cut by
+parent, which folding can change. Rather than check either and move both
+families together, a family holding either end of such a link stays where it
+is. The parent is cut by
 SQLite (:func:`sqlite_visibility.policy_parent_sql`), not in Python: the two
 differ on a key with an embedded NUL, where SQLite's ``length()`` stops.
 
@@ -132,10 +133,13 @@ def _cut_linked_keys(db: sqlite3.Connection, keys: set[str]) -> set[str]:
     the one :func:`_root` already keeps inside one family.
     """
     linked: set[str] = set()
+    # The origin is a literal, as in ``idx_chunks_policy_source``'s predicate:
+    # SQLite uses a partial index for a literal that matches it, and whether it
+    # does for a bound parameter depends on its version. Both fragments are
+    # module constants; nothing from input.
     rows = db.execute(
         f"SELECT DISTINCT source_file, {policy_parent_sql('source_file')} "  # nosec B608
-        "FROM chunks WHERE origin = ?",
-        (ORIGIN_CONSOLIDATION_POLICY,),
+        f"FROM chunks WHERE origin = '{ORIGIN_CONSOLIDATION_POLICY}'"
     )
     for key, parent in rows:
         if parent in keys and key != parent + CONSOLIDATED_SUFFIX:

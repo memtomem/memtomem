@@ -59,7 +59,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   key to the folded key (#2926) kept a move whenever the same chunks stayed hidden and
   withheld at that moment. A policy-origin row stored under a key that does not end in
   `.consolidated.md` (an import can write one) is judged by the key left after cutting the
-  suffix's length off its key. If such a row carried a hold of its own, it moved alone and the
+  suffix's length off its key. If such a row carried a redaction hold of its own, it moved alone and the
   parent's redaction hold stayed under the old spelling; once the row's own hold was released,
   search and reads by id returned it while the parent's hold was still in place. A source
   whose key is one end of such a link, on either side, now stays where it is, and the

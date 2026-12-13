@@ -636,7 +636,7 @@ async def test_a_pair_whose_cut_changes_when_folded_is_not_moved_together(config
     parent = await _indexed(comp, _note(config, "parent.md", "parentheron"))
     _move_key(comp, parent, legacy)
     _hold(comp, legacy, REDACTION_BLOCKED_HOLD)
-    odd = legacy + "é" + "x" * (len(CONSOLIDATED_SUFFIX) - 2)
+    odd = legacy + "e\u0301" + "x" * (len(CONSOLIDATED_SUFFIX) - 2)
     assert len(odd) == len(legacy) + len(CONSOLIDATED_SUFFIX)
     assert sqlite_helpers.fold_path_form(odd)[: -len(CONSOLIDATED_SUFFIX)] != key
     child = await _indexed(comp, _note(config, "child.md", "childheron"))
@@ -693,7 +693,7 @@ async def test_a_key_whose_cut_is_the_empty_key_is_linked_to_it(config) -> None:
     # character shorter and is still linked to ``''``, so a move would keep
     # withholding; the pair is left because the link is not worth a prediction.
     comp = await _open(config)
-    odd = "é" + "x" * (len(CONSOLIDATED_SUFFIX) - 2)
+    odd = "e\u0301" + "x" * (len(CONSOLIDATED_SUFFIX) - 2)
     assert len(odd) == len(CONSOLIDATED_SUFFIX)
     source = await _indexed(comp, _note(config, "odd.md", "emptyheron"))
     _move_key(comp, source, odd, origin=ORIGIN_CONSOLIDATION_POLICY)
@@ -848,7 +848,7 @@ async def test_a_move_the_visibility_check_undoes_costs_a_few_reads(config, monk
     # sources without trying each of them alone.
     comp = await _open(config)
     held = norm_path(_note(config, "held.md", "unused"))
-    odd = held + "é" + "x" * (len(CONSOLIDATED_SUFFIX) - 1)
+    odd = held + "e\u0301" + "x" * (len(CONSOLIDATED_SUFFIX) - 1)
     folded = sqlite_helpers.fold_path_form(odd)
     assert folded[: -len(CONSOLIDATED_SUFFIX)] == held
     assert odd[: -len(CONSOLIDATED_SUFFIX)] != held
