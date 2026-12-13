@@ -234,6 +234,26 @@ def test_legacy_copy_is_gone_before_the_refresh_request_is_sent(manager, monkeyp
     assert credentials.load("notion")["refresh_token"] == "two"
 
 
+@pytest.mark.parametrize("stored", ["fresh", "blocked"])
+def test_legacy_cleanup_waits_for_the_locked_guards(manager, monkeypatch, stored):
+    # A connection that needs no refresh, or that another process blocked, never reaches the
+    # cleanup, so a store that cannot remove the copy does not fail it.
+    record = {**EXPIRED, "expires_at": None} if stored == "fresh" else {**EXPIRED, "blocked": True}
+    manager.put(PRIMARY, "notion", json.dumps(record))
+    manager.put(COMPOUND, "notion", '{"access_token": "older"}')
+    manager.fail.add(("CredDelete", COMPOUND))
+    manager.calls.clear()
+    _token_endpoint(monkeypatch, lambda req: pytest.fail("sent a request"))
+    if stored == "fresh":
+        assert notion_auth.usable_record(EXPIRED) == record
+    else:
+        with pytest.raises(CollectionError) as refused:
+            notion_auth.usable_record(EXPIRED)
+        assert refused.value.code == "unsupported_scope"
+    assert ("CredRead", COMPOUND) not in manager.calls
+    assert ("CredDelete", COMPOUND) not in manager.calls
+
+
 def test_refresh_leaves_a_legacy_named_entry_of_another_user_name_alone(manager, monkeypatch):
     manager.put(PRIMARY, "notion", json.dumps(EXPIRED))
     manager.put(COMPOUND, "someone-else", "theirs")

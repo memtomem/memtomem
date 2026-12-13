@@ -233,8 +233,8 @@ return `error` and `code`; on the CLI they exit nonzero. `not_connected` and
 `reauth_required` lead to the connect command. `permission_denied` needs a
 provider permission or workspace change. `credential_conflict` (Windows) means
 the credential store already holds an entry in that collection's slot under a
-different user name; memtomem leaves it untouched, so check who owns it in
-Credential Manager before you reconnect. `rate_limited` includes
+different user name; you normally meet it while connecting. memtomem leaves it
+untouched, so check who owns it in Credential Manager before you reconnect. `rate_limited` includes
 `retry_after` in seconds when the provider supplies it. List reports local
 credential presence; search verifies current access. Disconnect removes the
 local credential. Use the provider’s settings to revoke the upstream grant.
