@@ -107,6 +107,23 @@ def _leaf_to_link(leaf: Path, target: Path, aside: Path):
     return swap
 
 
+def _leaf_to_directory(monkeypatch) -> list[Path]:
+    """Put a directory where the leaf was (#3995), once, right before the first read."""
+    real = memory_writer.read_for_append
+    reads: list[Path] = []
+
+    def wrapped(path):
+        if not reads:
+            if path.exists():
+                path.rename(path.with_name(path.name + ".aside"))
+            path.mkdir()
+        reads.append(path)
+        return real(path)
+
+    monkeypatch.setattr(memory_writer, "read_for_append", wrapped)
+    return reads
+
+
 async def _shared_team_file(comp, tmp_path: Path) -> Path:
     pdir = _register(comp, tmp_path / "proj")
     team = pdir / "team.md"
@@ -282,6 +299,68 @@ async def test_web_add_through_a_relinked_leaf_is_refused_with_409(
     assert aside.read_text(encoding="utf-8") == _CLEAN_A
 
 
+async def test_mem_add_to_a_leaf_that_became_a_directory_writes_nothing(
+    bm25_only_components, monkeypatch
+):
+    """#3995: the leaf becomes a directory after the gates; a clean refusal, not an exception."""
+    comp, mem_dir = bm25_only_components
+    alpha = mem_dir / "alpha.md"
+    alpha.write_text(_CLEAN_A, encoding="utf-8")
+    reads = _leaf_to_directory(monkeypatch)
+
+    result = await memory_crud.mem_add(  # type: ignore[arg-type]
+        content=_ENTRY, file=str(alpha), ctx=StubCtx(AppContext.from_components(comp))
+    )
+
+    assert reads == [alpha], "the read was never reached"
+    assert result.startswith("Error:") and _UNVERIFIED in result, result
+    assert alpha.is_dir() and list(alpha.iterdir()) == []
+    assert (mem_dir / "alpha.md.aside").read_text(encoding="utf-8") == _CLEAN_A
+    assert _holds(comp) == {}
+
+
+async def test_web_add_to_a_leaf_that_became_a_directory_is_refused_with_409(
+    bm25_only_components, monkeypatch
+):
+    comp, mem_dir = bm25_only_components
+    alpha = mem_dir / "alpha.md"
+    alpha.write_text(_CLEAN_A, encoding="utf-8")
+    reads = _leaf_to_directory(monkeypatch)
+
+    async with _web_client(comp) as client:
+        resp = await client.post("/api/add", json={"content": _ENTRY, "file": alpha.name})
+
+    assert reads == [alpha], "the read was never reached"
+    assert resp.status_code == 409, resp.text
+    body = resp.json()["detail"]
+    assert body["detail"] == "index_blocked", body
+    assert body["written"] is False, body
+    assert _UNVERIFIED in body["message"], body
+    assert alpha.is_dir() and list(alpha.iterdir()) == []
+    assert (mem_dir / "alpha.md.aside").read_text(encoding="utf-8") == _CLEAN_A
+
+
+async def test_web_promote_to_a_leaf_that_became_a_directory_keeps_the_entry(
+    bm25_only_components, monkeypatch
+):
+    comp, mem_dir = bm25_only_components
+    await comp.storage.scratch_set("note", "zqpromoted")
+    reads = _leaf_to_directory(monkeypatch)
+
+    async with _web_client(comp) as client:
+        resp = await client.post("/api/scratch/note/promote", json={})
+
+    assert len(reads) == 1 and reads[0].parent == mem_dir, reads
+    assert resp.status_code == 409, resp.text
+    body = resp.json()["detail"]
+    assert body["detail"] == "index_blocked", body
+    assert _UNVERIFIED in body["message"], body
+    assert reads[0].is_dir() and list(reads[0].iterdir()) == []
+    entry = await comp.storage.scratch_get("note")
+    assert entry is not None and entry["value"] == "zqpromoted"
+    assert entry["promoted"] is False, entry
+
+
 @posix_walk
 async def test_a_summary_directory_relinked_before_the_read_writes_nothing(
     components, memory_dir, tmp_path, monkeypatch
@@ -368,6 +447,17 @@ def test_a_link_on_a_parent_is_refused(tmp_path):
 
 
 @posix_walk
+def test_a_directory_at_the_leaf_is_refused(tmp_path):
+    """#3995: ``O_RDONLY`` opens a directory; the file object is what refuses it."""
+    leaf = tmp_path / "leaf.md"
+    leaf.mkdir()
+
+    with pytest.raises(SourcePathChangedError):
+        read_for_append(leaf)
+    assert leaf.is_dir() and list(leaf.iterdir()) == []
+
+
+@posix_walk
 def test_a_file_where_a_directory_should_be_is_refused(tmp_path):
     (tmp_path / "plain").write_text("x", encoding="utf-8")
 
@@ -430,6 +520,16 @@ def by_handle(monkeypatch):
     if named is None:
         pytest.skip("this platform cannot name an open descriptor's file")
     monkeypatch.setattr(memory_writer, "_WALKS", False)
+
+
+@pytest.mark.usefixtures("by_handle")
+def test_by_handle_a_directory_at_the_leaf_is_refused(tmp_path):
+    """#3995: POSIX answers ``EISDIR`` at ``open``; Windows answers ``EACCES`` (handled above)."""
+    leaf = tmp_path / "leaf.md"
+    leaf.mkdir()
+
+    with pytest.raises(SourcePathChangedError):
+        read_for_append(leaf)
 
 
 @pytest.mark.usefixtures("by_handle")
