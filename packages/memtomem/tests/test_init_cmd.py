@@ -8844,6 +8844,180 @@ class TestReinstallEmbeddingReconciliation:
         assert "Vector index reset" not in result.output
         assert self._meta_rows(db_path) == before
 
+    def test_uppercase_provider_env_matching_store_is_not_reset(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An upper-case effective provider diagnoses with its exact spelling.
+
+        With ``MEMTOMEM_EMBEDDING__PROVIDER=ONNX`` and a store already stamped
+        ``ONNX``, diagnosing with the wizard's lower-case ``onnx`` used to see a
+        provider mismatch and offer an unnecessary reset.
+        """
+        import asyncio
+
+        from memtomem.config import embedding_policy_fingerprint
+
+        home = self._wizard_home(monkeypatch, tmp_path)
+        db_path = home / ".memtomem" / "memtomem.db"
+        monkeypatch.setenv("MEMTOMEM_EMBEDDING__PROVIDER", "ONNX")
+        self._write_config(home, "onnx", "multilingual-e5-small", 384)
+        cfg = self._effective_config()
+        assert cfg.embedding.provider == "ONNX"
+        asyncio.run(
+            self._seed_db(
+                db_path,
+                "ONNX",
+                "multilingual-e5-small",
+                384,
+                policy_fingerprint=embedding_policy_fingerprint(cfg.embedding),
+                max_sequence_tokens=cfg.embedding.max_sequence_tokens,
+                content="uppercase provider memo",
+                embedding=[0.01] * 384,
+            )
+        )
+        before = self._meta_rows(db_path)
+
+        result = self._run_wizard(home)
+
+        assert result.exit_code == 0, result.output
+        assert "Existing DB detected" not in result.output
+        assert "left untouched" not in result.output
+        assert "Vector index reset" not in result.output
+        assert self._meta_rows(db_path) == before
+
+        mismatch, stored, coverage = self._reopen(db_path, cfg)
+        assert mismatch is None, mismatch
+        assert stored["provider"] == "ONNX"
+        assert coverage == {"total": 1, "with_dense": 1}
+
+    @pytest.mark.parametrize(
+        ("seed_provider", "seed_model", "seed_dim", "seed_policy", "seed_cap"),
+        [
+            ("none", "", 0, "none:v1", 1024),
+            ("onnx", "multilingual-e5-small", 384, "onnx:v1:max_sequence_tokens=512", 512),
+        ],
+    )
+    def test_uppercase_provider_env_mismatched_store_stamps_effective_provider(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        seed_provider: str,
+        seed_model: str,
+        seed_dim: int,
+        seed_policy: str,
+        seed_cap: int,
+    ) -> None:
+        """A confirmed reset stamps the effective provider spelling, not the wizard's.
+
+        With ``MEMTOMEM_EMBEDDING__PROVIDER=ONNX`` and a preset that writes
+        ``onnx``, stamping ``state["provider"]`` left the store on ``onnx`` so
+        the next open under effective ``ONNX`` still reported a provider mismatch.
+        """
+        import asyncio
+
+        from memtomem.config import embedding_policy_fingerprint
+
+        home = self._wizard_home(monkeypatch, tmp_path)
+        db_path = home / ".memtomem" / "memtomem.db"
+        asyncio.run(
+            self._seed_db(
+                db_path,
+                seed_provider,
+                seed_model,
+                seed_dim,
+                policy_fingerprint=seed_policy,
+                max_sequence_tokens=seed_cap,
+                content="uppercase reset memo",
+            )
+        )
+        monkeypatch.setenv("MEMTOMEM_EMBEDDING__PROVIDER", "ONNX")
+
+        result = self._run_wizard(home)
+
+        assert result.exit_code == 0, result.output
+        assert "Existing DB detected" in result.output
+        assert "Vector index reset to ONNX/multilingual-e5-small (384d)" in result.output
+
+        cfg = self._effective_config()
+        assert cfg.embedding.provider == "ONNX"
+        rows = self._embedding_meta(db_path)
+        assert rows["embedding_provider"] == "ONNX"
+        assert rows["embedding_model"] == cfg.embedding.model == "multilingual-e5-small"
+        assert rows["embedding_dimension"] == "384"
+        assert rows["embedding_policy_fingerprint"] == embedding_policy_fingerprint(cfg.embedding)
+        assert rows["embedding_max_sequence_tokens"] == str(cfg.embedding.max_sequence_tokens)
+        assert self._chunk_contents(db_path) == ["uppercase reset memo"]
+
+        mismatch, stored, _ = self._reopen(db_path, cfg)
+        assert mismatch is None, mismatch
+        assert stored["provider"] == "ONNX"
+
+    def test_rejected_early_config_d_fragment_does_not_block_reset(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A stale invalid ``config.d`` fragment must not block a valid ``config.json``.
+
+        ``ConfigLoadDiagnostic`` records the rejection event on the early
+        fragment; when ``config.json`` supplies a valid embedding section that
+        matches the wizard, the effective config is complete and the reset runs.
+        """
+        import asyncio
+        import json
+
+        from memtomem.config import embedding_policy_fingerprint
+        from memtomem.config_signature import build_fresh_config
+
+        home = self._wizard_home(monkeypatch, tmp_path)
+        config_dir = home / ".memtomem"
+        db_path = config_dir / "memtomem.db"
+        (config_dir / "config.d").mkdir()
+        # Exceeds E5's 512-token ceiling, so the fragment's embedding section
+        # is rejected and recorded in ``load_diagnostics`` under ``config.d``.
+        (config_dir / "config.d" / "05-stale.json").write_text(
+            json.dumps(
+                {
+                    "embedding": {
+                        "provider": "onnx",
+                        "model": "multilingual-e5-small",
+                        "dimension": 384,
+                        "max_sequence_tokens": 2048,
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        asyncio.run(
+            self._seed_db(
+                db_path,
+                "none",
+                "",
+                0,
+                policy_fingerprint="none:v1",
+                max_sequence_tokens=1024,
+                content="stale fragment memo",
+            )
+        )
+
+        result = self._run_wizard(home)
+
+        assert result.exit_code == 0, result.output
+        assert "left untouched" not in result.output
+        assert "Vector index reset" in result.output
+
+        cfg = build_fresh_config(migrate=False, strict_overrides=False, quiet=True)
+        assert any(d.section == "embedding" and d.layer == "config.d" for d in cfg.load_diagnostics)
+        assert not any(
+            d.section == "embedding" and d.layer == "config.json" for d in cfg.load_diagnostics
+        )
+        rows = self._embedding_meta(db_path)
+        assert rows["embedding_provider"] == cfg.embedding.provider == "onnx"
+        assert rows["embedding_model"] == cfg.embedding.model == "multilingual-e5-small"
+        assert rows["embedding_dimension"] == "384"
+        assert rows["embedding_policy_fingerprint"] == embedding_policy_fingerprint(cfg.embedding)
+        assert rows["embedding_max_sequence_tokens"] == str(cfg.embedding.max_sequence_tokens)
+        assert self._chunk_contents(db_path) == ["stale fragment memo"]
+        assert self._reopen(db_path, cfg)[0] is None
+
 
 class TestInitialSeedThreshold:
     """Opt-in initial-seed prompt at wizard end.

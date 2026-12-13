@@ -1973,13 +1973,15 @@ def _embedding_reset_target(state: dict) -> _EmbeddingResetTarget:
     instead would leave the store describing vectors nobody will write (#4077).
 
     Returns no embedding — with a reason — when that config cannot be trusted:
-    a loader that rejected its embedding section, or an identity the wizard did
-    not save (an ``MEMTOMEM_EMBEDDING__*`` override, say). Guessing either way
-    would restamp the store with a policy the next open disagrees with, which is
-    the failure this reconciliation exists to remove.
+    the saved file's embedding section was rejected, a rejected fragment left
+    the effective identity incomplete, or the effective config names an
+    identity the wizard did not save (an ``MEMTOMEM_EMBEDDING__*`` override,
+    say). Guessing either way would restamp the store with a policy the next
+    open disagrees with, which is the failure this reconciliation exists to
+    remove.
     """
     from memtomem.config_signature import build_fresh_config
-    from memtomem.embedding.identity import same_embedding_model
+    from memtomem.embedding.identity import embedding_identity_complete, same_embedding_model
     from memtomem.errors import ConfigError
 
     chosen = EmbeddingConfig(
@@ -2001,14 +2003,23 @@ def _embedding_reset_target(state: dict) -> _EmbeddingResetTarget:
             detail=f"{type(exc).__name__}: {exc}",
         )
     rejected = [entry for entry in cfg.load_diagnostics if entry.section == "embedding"]
-    if rejected:
-        entry = rejected[0]
+    effective = cfg.embedding
+    saved_rejected = next((entry for entry in rejected if entry.layer == "config.json"), None)
+    if saved_rejected is not None or (
+        rejected and not embedding_identity_complete(effective.provider, effective.model)
+    ):
+        entry = saved_rejected or rejected[0]
+        reason = (
+            "the saved configuration rejects its own embedding section, so what "
+            "opens this database next is not what this run saved."
+            if saved_rejected is not None
+            else "a rejected config fragment left the effective embedding identity "
+            "incomplete, so what opens this database next is unknown."
+        )
         return _EmbeddingResetTarget(
-            reason="the saved configuration rejects its own embedding section, so what "
-            "opens this database next is not what this run saved.",
+            reason=reason,
             detail=f"{entry.path} ({entry.layer}): {entry.error}",
         )
-    effective = cfg.embedding
     if (
         (effective.provider or "").strip().lower() != (chosen.provider or "").strip().lower()
         or not same_embedding_model(
@@ -2064,9 +2075,9 @@ async def _check_embedding_mismatch(state: dict, *, interactive: bool) -> None:
     # compared below from the recorded row instead.
     storage = SqliteBackend(
         storage_cfg,
-        dimension=state["dimension"],
-        embedding_provider=state["provider"],
-        embedding_model=state["model"],
+        dimension=embedding.dimension,
+        embedding_provider=embedding.provider,
+        embedding_model=embedding.model,
         strict_dim_check=False,
         fts_tokenizer=state.get("tokenizer") or "unicode61",
     )
@@ -2088,7 +2099,9 @@ async def _check_embedding_mismatch(state: dict, *, interactive: bool) -> None:
             f"    DB stored:  {shown_stored['provider']}/{shown_stored['model']} "
             f"({shown_stored['dimension']}d)"
         )
-        click.echo(f"    New config: {state['provider']}/{state['model']} ({state['dimension']}d)")
+        click.echo(
+            f"    New config: {embedding.provider}/{embedding.model} ({embedding.dimension}d)"
+        )
         if policy_mismatch:
             # The identity lines can be identical here, so name what differs:
             # same model, different vector space (a cap or profile change).
@@ -2116,19 +2129,19 @@ async def _check_embedding_mismatch(state: dict, *, interactive: bool) -> None:
             "  Reset vector index now? (chunks table preserved, re-index required)",
             default=True,
         ):
-            # Same stamp as ``mm embedding-reset --mode apply-current``: identity
-            # from the wizard, policy from the effective config, so the rows and
-            # the vectors a later ``mm index --force`` writes agree.
+            # Same stamp as ``mm embedding-reset --mode apply-current``: both
+            # identity and policy come from the validated effective config, so
+            # the rows and the vectors a later ``mm index --force`` writes agree.
             await storage.reset_embedding_meta(
-                dimension=state["dimension"],
-                provider=state["provider"],
-                model=state["model"],
+                dimension=embedding.dimension,
+                provider=embedding.provider,
+                model=embedding.model,
                 policy_fingerprint=policy_fingerprint,
                 max_sequence_tokens=embedding.max_sequence_tokens,
             )
             click.secho(
-                f"  Vector index reset to {state['provider']}/{state['model']} "
-                f"({state['dimension']}d). Run 'mm index --force <path>' to "
+                f"  Vector index reset to {embedding.provider}/{embedding.model} "
+                f"({embedding.dimension}d). Run 'mm index --force <path>' to "
                 "re-embed — a plain 'mm index' matches the surviving chunks by "
                 "content hash and writes no vectors.",
                 fg="green",
