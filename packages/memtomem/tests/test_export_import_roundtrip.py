@@ -29,6 +29,8 @@ from memtomem.server.component_factory import Components, close_components, crea
 from memtomem.tools.consolidation_engine import DEFAULT_SUMMARY_NAMESPACE
 from memtomem.tools.export_import import export_chunks, import_chunks
 
+pytestmark = pytest.mark.usefixtures("cwd_outside_checkout")
+
 
 # Synthetic corpus — distinctive content per doc so content_hash and top-k
 # overlap are easy to reason about. Mixes English + Korean to verify the
