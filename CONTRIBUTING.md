@@ -81,6 +81,33 @@ The STM proxy gateway lives in a separate repository: [memtomem/memtomem-stm](ht
 6. Write a clear commit message describing the "why"
 7. Sign the CLA on your first pull request (see below)
 
+### Pull requests that report observed behavior
+
+Some issues ask for a measurement: how another host, a client, or an
+environment actually behaves (which servers it starts, what environment a
+process receives, what a command prints). For a pull request whose purpose is
+to establish or correct such a claim, the evidence is the contribution:
+
+- Post the raw output of the run in the pull request conversation: the
+  configuration you used, the commands you ran, and their output (logs,
+  process listings, environment dumps), plus the version and platform.
+  Placeholders, example output, or output reconstructed from documentation are
+  not evidence.
+- Redact secrets before you post: API keys, tokens, passwords, and private
+  paths or data. Replace each value with a visible marker such as
+  `[REDACTED]` and keep the variable name, so the output still shows what was
+  present. To show whether a variable reaches a process, set a throwaway
+  value rather than a real secret. Change nothing else in the output.
+- Keep the evidence out of the files you change. User-facing docs state the
+  measured fact and the version it was measured on, not the transcript.
+- When a result disagrees with the upstream documentation, say so and show the
+  output that disagrees. Don't adjust the result to match the docs, or the docs
+  to match the result, without a run that shows it.
+
+Before merging, and before approving a CI run when GitHub requires that
+approval, a maintainer checks each measured claim against the posted output.
+Claims without output behind them are removed or the pull request is closed.
+
 ## Browser tests for the web UI
 
 Web UI changes that touch JS interaction (event handlers, i18n, SSE
@@ -373,6 +400,8 @@ with:
 
 The workflow records your signature and updates its comment, and the
 `CLA / PR #<number>` status on your PR turns green once every contributor has signed.
+A `Signed-off-by:` trailer on your commits (`git commit -s`) is not this
+signature: it does not sign the CLA or satisfy the `CLA / PR #<number>` status.
 
 You only need to sign once per GitHub account per repository. Because
 memtomem and [memtomem-stm](https://github.com/memtomem/memtomem-stm) are
