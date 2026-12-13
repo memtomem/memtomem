@@ -12,7 +12,7 @@ import re
 import unicodedata
 import zipfile
 from collections import Counter, defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, TypeVar
 
@@ -21,6 +21,7 @@ import yaml
 from memtomem.chunking.markdown import _FRONT_MATTER_RE
 from memtomem.context._abandon import abandon_sync_on_exit, sync_is_abandoned
 from memtomem.context._atomic import atomic_write_text
+from memtomem.memory_scope import MemoryScopeError, resolve_scope_target
 from memtomem.privacy import enforce_write_guard
 from memtomem.source_provenance import WriteTargetGuard, refuse_replace_target
 
@@ -78,6 +79,11 @@ def _refused_target(
     excluded_paths: list[str] | None,
     symlink_paths: list[str] | None,
     read_only_paths: list[str] | None,
+    *,
+    output_dir: Path | None = None,
+    rel_target: Path | None = None,
+    scope: str = "user",
+    project_memory_dirs: Sequence[Path | str] = (),
 ) -> bool:
     """Record and skip a target the importer must not overwrite (#2488).
 
@@ -89,17 +95,33 @@ def _refused_target(
     to another tool; it is reported separately rather than folded into
     ``excluded_paths`` because the remedy differs — an exclusion is removed by
     editing a pattern, a read-only root by choosing a different destination.
+    A linked subdirectory under ``output_dir`` that carries the target out of
+    ``output_dir`` or into another scope tier is refused via
+    :func:`resolve_scope_target` (#3982).
     """
-    if guard is None:
-        return False
-    refusal = refuse_replace_target(target, guard)
-    if refusal == "excluded" and excluded_paths is not None:
-        excluded_paths.append(rel.as_posix())
-    elif refusal == "symlink" and symlink_paths is not None:
-        symlink_paths.append(rel.as_posix())
-    elif refusal == "read_only" and read_only_paths is not None:
-        read_only_paths.append(rel.as_posix())
-    return refusal is not None
+    if guard is not None:
+        refusal = refuse_replace_target(target, guard)
+        if refusal == "excluded" and excluded_paths is not None:
+            excluded_paths.append(rel.as_posix())
+        elif refusal == "symlink" and symlink_paths is not None:
+            symlink_paths.append(rel.as_posix())
+        elif refusal == "read_only" and read_only_paths is not None:
+            read_only_paths.append(rel.as_posix())
+        if refusal is not None:
+            return True
+    if output_dir is not None and rel_target is not None:
+        try:
+            resolve_scope_target(
+                output_dir,
+                rel_target,
+                scope=scope,
+                project_memory_dirs=project_memory_dirs,
+            )
+        except MemoryScopeError:
+            if symlink_paths is not None:
+                symlink_paths.append(rel.as_posix())
+            return True
+    return False
 
 
 def _unsafe_source(source_root: Path, resolved_root: Path, path: Path, rel: Path) -> bool:
@@ -183,6 +205,7 @@ async def import_notion(
     *,
     force_unsafe: bool = False,
     scope: str = "user",
+    project_memory_dirs: Sequence[Path | str] = (),
     blocked_paths: list[str] | None = None,
     index_guard: WriteTargetGuard | None = None,
     excluded_paths: list[str] | None = None,
@@ -202,6 +225,7 @@ async def import_notion(
         output_dir,
         force_unsafe=force_unsafe,
         scope=scope,
+        project_memory_dirs=tuple(project_memory_dirs),
         blocked_paths=blocked_paths,
         index_guard=_frozen_guard(index_guard),
         excluded_paths=excluded_paths,
@@ -218,6 +242,7 @@ async def import_obsidian(
     *,
     force_unsafe: bool = False,
     scope: str = "user",
+    project_memory_dirs: Sequence[Path | str] = (),
     blocked_paths: list[str] | None = None,
     index_guard: WriteTargetGuard | None = None,
     excluded_paths: list[str] | None = None,
@@ -237,6 +262,7 @@ async def import_obsidian(
         output_dir,
         force_unsafe=force_unsafe,
         scope=scope,
+        project_memory_dirs=tuple(project_memory_dirs),
         blocked_paths=blocked_paths,
         index_guard=_frozen_guard(index_guard),
         excluded_paths=excluded_paths,
@@ -253,6 +279,7 @@ def _import_notion_sync(
     *,
     force_unsafe: bool = False,
     scope: str = "user",
+    project_memory_dirs: Sequence[Path | str] = (),
     blocked_paths: list[str] | None = None,
     index_guard: WriteTargetGuard | None = None,
     excluded_paths: list[str] | None = None,
@@ -355,8 +382,8 @@ def _import_notion_sync(
         content = _clean_notion_markdown(content, rel_parent=canonical_parent, link_mapping=mapping)
 
         # Preserve directory structure
-        parent_dir = output_dir / rel.parent
-        target = parent_dir / output_name
+        rel_target = rel.parent / output_name
+        target = output_dir / rel_target
 
         final = _with_import_header(content, "notion", original_name)
         guard = enforce_write_guard(
@@ -371,7 +398,16 @@ def _import_notion_sync(
                 blocked_paths.append(rel.as_posix())
             continue
         if _refused_target(
-            target, rel, index_guard, excluded_paths, symlink_paths, read_only_paths
+            target,
+            rel,
+            index_guard,
+            excluded_paths,
+            symlink_paths,
+            read_only_paths,
+            output_dir=output_dir,
+            rel_target=rel_target,
+            scope=scope,
+            project_memory_dirs=project_memory_dirs,
         ):
             continue
         atomic_write_text(target, final, mode=0o600)
@@ -391,6 +427,7 @@ def _import_obsidian_sync(
     *,
     force_unsafe: bool = False,
     scope: str = "user",
+    project_memory_dirs: Sequence[Path | str] = (),
     blocked_paths: list[str] | None = None,
     index_guard: WriteTargetGuard | None = None,
     excluded_paths: list[str] | None = None,
@@ -461,7 +498,16 @@ def _import_obsidian_sync(
                 blocked_paths.append(rel.as_posix())
             continue
         if _refused_target(
-            target, rel, index_guard, excluded_paths, symlink_paths, read_only_paths
+            target,
+            rel,
+            index_guard,
+            excluded_paths,
+            symlink_paths,
+            read_only_paths,
+            output_dir=output_dir,
+            rel_target=rel,
+            scope=scope,
+            project_memory_dirs=project_memory_dirs,
         ):
             continue
         atomic_write_text(target, final, mode=0o600)

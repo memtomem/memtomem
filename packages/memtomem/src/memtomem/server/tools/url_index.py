@@ -6,7 +6,7 @@ import asyncio
 
 from memtomem.constants import writable_namespace_arg
 from memtomem.errors import ConfigError
-from memtomem.memory_scope import require_user_base
+from memtomem.memory_scope import MemoryScopeError, require_user_base, resolve_scope_target
 from memtomem.server import mcp
 from memtomem.server.context import CtxType, _get_app_initialized
 from memtomem.server.error_handler import tool_handler
@@ -56,9 +56,17 @@ async def mem_fetch(
         memory_dir = require_user_base(
             app.config.indexing.memory_dirs, app.config.indexing.project_memory_dirs
         )
-    except ConfigError as exc:
+        # Judge the resolved destination (#3982): a link at ``_fetched`` can
+        # redirect the write into a registered project tier while the spelled
+        # path still classifies as ``user``.
+        output_dir = resolve_scope_target(
+            memory_dir,
+            "_fetched",
+            scope="user",
+            project_memory_dirs=app.config.indexing.project_memory_dirs,
+        )
+    except (ConfigError, MemoryScopeError) as exc:
         return f"Error: {exc}"
-    output_dir = memory_dir / "_fetched"
 
     from memtomem.config import classify_scope
     from memtomem.indexing.url_fetcher import FetchPrivacyError, FetchTargetRefusedError

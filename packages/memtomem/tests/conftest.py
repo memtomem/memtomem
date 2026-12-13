@@ -710,6 +710,21 @@ def _uv_workspace_root_is_the_directory(
 
 
 @pytest.fixture
+def cwd_outside_checkout(tmp_path_factory, monkeypatch):
+    """Run the test from a scratch directory under pytest's temporary base (#4102).
+
+    Bundle import judges each ``source_file`` with the indexer's exclude rules.
+    Without ``path_base``, a bare name such as ``notes.md`` resolves against the
+    cwd, and with no memory dir configured the nested-worktree rule bounds it by
+    the enclosing repository: run from ``<repo>/.claude/worktrees/<name>``,
+    every bare name was excluded. Modules whose records use bare names opt in
+    through ``pytestmark``. This holds only while the temporary base itself is
+    outside a nested worktree.
+    """
+    monkeypatch.chdir(tmp_path_factory.mktemp("cwd"))
+
+
+@pytest.fixture
 def folds_unicode_forms(monkeypatch):
     """Key paths as macOS does: NFC and NFD spellings fold to one (#235).
 

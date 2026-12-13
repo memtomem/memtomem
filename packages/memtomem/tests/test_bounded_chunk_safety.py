@@ -21,6 +21,8 @@ from memtomem.tools.export_import import (
     import_chunks,
 )
 
+pytestmark = pytest.mark.usefixtures("cwd_outside_checkout")
+
 
 bounded_config = test_bounded_chunks.bounded_config
 

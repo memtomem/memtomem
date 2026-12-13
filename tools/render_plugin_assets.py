@@ -185,6 +185,25 @@ def _claude_skill(workflow: dict, body: str) -> str:
     return "\n".join(frontmatter) + body.strip() + "\n"
 
 
+def _input_instruction(workflow: dict) -> str:
+    """The first line of a portable or OpenCode skill, saying where its input comes from.
+
+    A workflow derives its input from the request by default. One that stores the user's own
+    words (``input_verbatim``, `remember`) must not: a model told to derive a stated text
+    rewords it, and the reworded text is what the memory then says (#3933).
+    """
+    kind = workflow["input_kind"]
+    if workflow.get("input_verbatim"):
+        return (
+            f"Take the {kind} from the current user request. When the request states it "
+            "(after a colon, in quotes, or as the sentence the user asks to keep), save that "
+            "text exactly as written: do not reword, translate, summarize or correct it, and "
+            "leave out the words that only ask for the save. Derive it from the conversation "
+            "only when the request points at something said earlier."
+        )
+    return f"Derive the {kind} from the current user request."
+
+
 def _portable_skill(workflow: dict, body: str, extra_frontmatter: tuple[str, ...] = ()) -> str:
     lines = [
         "---",
@@ -197,7 +216,7 @@ def _portable_skill(workflow: dict, body: str, extra_frontmatter: tuple[str, ...
         "",
     ]
     if workflow["id"] != "status":
-        lines.append(f"Derive the {workflow['input_kind']} from the current user request.")
+        lines.append(_input_instruction(workflow))
         lines.extend(_input_fallback(workflow))
     return "\n".join(lines) + body.strip() + "\n"
 
@@ -235,7 +254,7 @@ def _opencode_skill(workflow: dict, body: str, version_range: str) -> str:
         "",
     ]
     if workflow["id"] != "status":
-        lines.append(f"Derive the {workflow['input_kind']} from the current user request.")
+        lines.append(_input_instruction(workflow))
         lines.extend(_input_fallback(workflow))
     return "\n".join(lines) + _opencode_body(body, workflow["tools"]).strip() + "\n"
 

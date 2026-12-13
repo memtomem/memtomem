@@ -25,6 +25,8 @@ from memtomem.tools.export_import import (
 )
 from test_import_provenance_gate import _FakeEmbedder, _make_storage, _record, _web_app
 
+pytestmark = pytest.mark.usefixtures("cwd_outside_checkout")
+
 
 @pytest.fixture
 async def storage(tmp_path):
