@@ -13,7 +13,7 @@ that compares its own paths with the paths the index returns normalises them the
 same way, or an NFD spelling of the same file never matches.
 
 ``CRUD_SIDECAR_LOCK_BUDGET_S`` is the timeout memtomem's own memory-file CRUD
-paths pass to ``async_file_lock``; a caller that wants to queue behind them
+paths pass to their lock helpers; a caller that wants to queue behind them
 with the same patience uses it too.
 """
 
@@ -22,6 +22,7 @@ from __future__ import annotations
 from memtomem.context._atomic import (
     _CRUD_SIDECAR_LOCK_BUDGET_S,
     async_file_lock,
+    async_writable_memory_file_lock,
     atomic_write_text,
     memory_lock_path,
 )
@@ -32,6 +33,7 @@ CRUD_SIDECAR_LOCK_BUDGET_S: float = _CRUD_SIDECAR_LOCK_BUDGET_S
 __all__ = [
     "CRUD_SIDECAR_LOCK_BUDGET_S",
     "async_file_lock",
+    "async_writable_memory_file_lock",
     "atomic_write_text",
     "memory_lock_path",
     "norm_path",
