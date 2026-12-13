@@ -433,6 +433,77 @@ class TestUntrackedMutationAcrossAnEnd:
 
         assert "provenance_incomplete" not in _at_end(app.storage, session_id)
 
+    @pytest.mark.asyncio
+    async def test_a_rename_without_merge_across_an_end_flags_nothing(
+        self, session_app, monkeypatch
+    ):
+        """Without ``merge`` a rename keeps every chunk id, so a session
+        that ends while it runs has lost nothing."""
+        from memtomem.server.tools import namespace as namespace_tools
+        from memtomem.storage.base import NamespaceRenameResult
+
+        app = session_app
+        session_id = await _start(app)
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def slow_rename(*args, merge, **kwargs):
+            assert merge is False
+            entered.set()
+            await release.wait()
+            return NamespaceRenameResult(chunks_moved=1)
+
+        monkeypatch.setattr(namespace_tools.namespace_management, "rename_namespace", slow_rename)
+        task = asyncio.create_task(
+            namespace_tools.mem_ns_rename(
+                old="source-ns",
+                new="target-ns",
+                ctx=StubCtx(app),  # type: ignore[arg-type]
+            )
+        )
+        try:
+            await _entered(entered)
+            await _end(app)
+        finally:
+            await _settle(task, release)
+
+        assert "provenance_incomplete" not in _at_end(app.storage, session_id)
+
+    @pytest.mark.asyncio
+    async def test_a_merging_rename_across_an_end_flags_the_ending_row(
+        self, session_app, monkeypatch
+    ):
+        """With ``merge=True`` a rename that spans a session end flags the ending
+        row because duplicates may already be dropped before the flag lands."""
+        from memtomem.server.tools import namespace as namespace_tools
+        from memtomem.storage.base import NamespaceRenameResult
+
+        app = session_app
+        session_id = await _start(app)
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def slow_rename(*args, merge, **kwargs):
+            assert merge is True
+            entered.set()
+            await release.wait()
+            return NamespaceRenameResult(chunks_moved=0, duplicates_dropped=1, merged=True)
+
+        monkeypatch.setattr(namespace_tools.namespace_management, "rename_namespace", slow_rename)
+        task = asyncio.create_task(
+            namespace_tools.mem_ns_rename(
+                old="source-ns",
+                new="target-ns",
+                merge=True,
+                ctx=StubCtx(app),  # type: ignore[arg-type]
+            )
+        )
+        try:
+            await _entered(entered)
+            await _end(app)
+        finally:
+            await _settle(task, release)
+
+        assert _at_end(app.storage, session_id)["provenance_incomplete"] is True
+
 
 class TestAFlagWriteThatFails:
     @staticmethod
