@@ -42,7 +42,7 @@ from test_import_provenance_gate import (
     _record,
 )
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("cwd_outside_checkout")]
 
 
 def _edges(storage: SqliteBackend) -> set[tuple[str, str, str]]:
