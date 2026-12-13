@@ -183,6 +183,10 @@ The picker offers four paths:
 | **Korean-optimized** | Local ONNX `multilingual-e5-small` embedding + Korean tokenizer, no reranker | Notes include Korean, Chinese, or Japanese |
 | **Advanced** | Full ten-step wizard | You need to choose every provider and path |
 
+The agent plugins start memtomem without the Korean tokenizer. If you choose
+**Korean-optimized** and also use a plugin, read
+[Korean keyword search with agent plugins](korean-keyword-search.md) first.
+
 No preset turns on a reranker: when one is on, a cross-encoder rescores the
 candidates of each search that is not served from the result cache, which adds
 noticeable time to it. To add one later, run

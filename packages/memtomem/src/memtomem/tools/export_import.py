@@ -126,6 +126,7 @@ class ImportStats:
     # New in v2 — zero for v1-shaped imports so back-compat callers still work.
     conflict_skipped_chunks: int = 0
     updated_chunks: int = 0
+    excluded_chunks: int = 0
     # Bundle edges written, not written (malformed, an end that did not land,
     # guarded for a foreign bundle, or already present), and lost to a failed
     # write. Zero for bundles without relations.
@@ -539,7 +540,8 @@ async def import_chunks(
             namespace.encode("utf-8")
             if "\x00" in namespace:
                 raise ValueError()
-        except (ValueError, UnicodeError) as exc:
+            validate_writable_namespace(namespace)
+        except (ValueError, UnicodeError, InvalidNameError) as exc:
             raise invalid("options", "namespace") from exc
     root_map = validate_root_map(project_root_map, path_base)
     with input_path.open("rb") as stream:
@@ -562,9 +564,22 @@ async def import_chunks(
         format=bundle.format,
         version=bundle.version,
     )
+    from memtomem.indexing.dir_stats import IndexRoots, WorktreeMemo
+    from memtomem.indexing.engine import _build_exclude_spec, _path_is_excluded
+
+    exclude_roots = IndexRoots(
+        indexing_config.all_index_roots() if indexing_config is not None else ()
+    )
+    user_spec = _build_exclude_spec(
+        indexing_config.exclude_patterns if indexing_config is not None else ()
+    )
+    worktree_memo: WorktreeMemo = {}
+
     parsed: list[tuple[Chunk, str | None]] = []
+    active_records: list[tuple[int, dict]] = []
     changed_metadata: list[tuple[str, str]] = []
     cleared_ranges = 0
+    excluded_chunks = 0
     for index, record in enumerate(bundle.chunks):
         try:
             chunk, bid = _dict_to_chunk(
@@ -572,9 +587,9 @@ async def import_chunks(
             )
             # Clear the parsed chunk only; the signed record stays untouched.
             # Both fields are in the record, so legacy carryover keeps (0, 0).
-            if legacy_unmapped_range(record, bundle.version):
+            unmapped_legacy = legacy_unmapped_range(record, bundle.version)
+            if unmapped_legacy:
                 chunk.metadata = replace(chunk.metadata, end_line=0)
-                cleared_ranges += 1
             map_chunk(
                 chunk,
                 bundle.version,
@@ -591,7 +606,24 @@ async def import_chunks(
             raise
         except Exception as exc:
             raise invalid(f"record {index}", "metadata or source path") from exc
+        try:
+            excluded = _path_is_excluded(
+                chunk.metadata.source_file,
+                exclude_roots,
+                user_spec,
+                worktree_cache=worktree_memo,
+            )
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise ValueError(
+                "Cannot verify exclude rules for import source path; no records imported."
+            ) from exc
+        if excluded:
+            excluded_chunks += 1
+            continue
+        if unmapped_legacy:
+            cleared_ranges += 1
         parsed.append((chunk, bid))
+        active_records.append((index, record))
         if is_self_export and chunk.metadata.scope != "project_shared":
             changed = []
             for field_name in ("source_file", "project_root", "namespace"):
@@ -616,7 +648,7 @@ async def import_chunks(
     updated = conflict_skipped = 0
     written_ids: set[UUID] = set()
     pending: dict[tuple[str, str, str, int], UUID] = {}
-    for (chunk, bid), record, match in zip(parsed, bundle.chunks, matches):
+    for (chunk, bid), (_, record), match in zip(parsed, active_records, matches):
         key = _destination_key(chunk)
         if key in pending:
             if bid is not None:
@@ -661,15 +693,15 @@ async def import_chunks(
     # name the read side cannot address by name rejects the whole bundle
     # (#2933); a valid ``namespace`` override is the way to import it. An
     # invalid override is caught here too, since it is already applied.
-    for index, (chunk, _) in enumerate(parsed):
+    for (chunk, _), (record_index, _) in zip(parsed, active_records):
         try:
             validate_records([_chunk_to_dict(chunk)], [], BUNDLE_VERSION)
         except BundleValidationError as exc:
-            raise invalid(f"record {index}", exc.field) from exc
+            raise invalid(f"record {record_index}", exc.field) from exc
         try:
             validate_writable_namespace(chunk.metadata.namespace)
         except InvalidNameError as exc:
-            raise invalid(f"record {index}", "namespace") from exc
+            raise invalid(f"record {record_index}", "namespace") from exc
     _scoped_matches(parsed, initial_rows, trust_ids=is_self_export)
     _enforce_import_redaction(
         parsed,
@@ -696,7 +728,17 @@ async def import_chunks(
                     "Import exceeds configured chunk token budgets. No records imported."
                 )
 
-    stats = ImportStats(len(parsed), 0, 0, 0, conflict_skipped_chunks=conflict_skipped)
+    stats = ImportStats(
+        len(bundle.chunks),
+        0,
+        0,
+        0,
+        conflict_skipped_chunks=conflict_skipped,
+        excluded_chunks=excluded_chunks,
+    )
+    if excluded_chunks:
+        stats.warnings.append("excluded_source_files")
+        logger.warning("Import skipped %d chunk(s) under excluded source path(s)", excluded_chunks)
     if bundle.version != "4":
         stats.warnings.append("legacy_metadata_missing")
     if cleared_ranges:

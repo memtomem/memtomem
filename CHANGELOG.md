@@ -44,6 +44,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **The file watcher keeps two roots that differ only by case as two watches (#4042).**
+  `FileWatcher` kept its watch handles, root identities and root probes in maps keyed by
+  `Path`, and `WindowsPath` equality and hashing ignore case even on a directory with
+  per-directory case sensitivity. On such a directory `Vault` and `vault` therefore shared
+  one entry: only one was scheduled with a handle that could be unscheduled, adding or
+  removing one of the two in `reconfigure` was missed, and a recovery probe of one made the
+  other look busy. The registration maps are now keyed by the path's string. The catch-up
+  scan bookkeeping (queue-overflow rescans and the scans queued when a watch is restored or
+  a root is added) is not part of this change; it stays keyed by `Path` until #4005 lands.
+
 - **A keyed `mem_add` or `mem_batch_add` that is refused before its idempotency claim says
   when another call holds the key (#3984).** Both tools answer most refusals before they take
   the claim, so those refusals never have to release one, but the claim is also what tells a
@@ -270,6 +280,20 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   again. Previously a preset-based setup saved such a flag value, and the Advanced wizard
   (which does not use the flag) saved such a prompt answer; init reported success, and
   the first command that opened storage failed.
+
+### Documentation
+
+- **A guide for Korean keyword search under the agent plugins, linked from the Codex, Claude
+  Code, OpenCode, Antigravity, Cursor, OpenClaw, Kimi Code and Hermes READMEs (#3387).** The
+  MCP servers those plugins bundle start memtomem without the `korean` extra (Kimi Code's
+  skills bundle none), so on a store set to `search.tokenizer: kiwipiepy` that server falls
+  back to `unicode61` and inflected Korean queries can miss notes indexed the other way.
+  `docs/guides/korean-keyword-search.md` covers the diagnosis, why each host must end up with
+  one server that has the extra, how each host gets there, and the rebuild. Only the Hermes
+  README covered this before. Cursor (#4084) and OpenClaw (#4085) remain open. The
+  getting-started preset table points Korean-optimized users at the guide. The Claude Code,
+  Antigravity and Codex READMEs no longer call the `keep-manual` reconciliation
+  source-checkout only; the released `mm doctor` has run it since 0.7.1.
 
 ## [0.7.17] — 2026-12-07
 

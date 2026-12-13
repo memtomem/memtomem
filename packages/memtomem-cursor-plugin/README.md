@@ -118,6 +118,14 @@ Remember, index, setup and the three project workflows carry
 `disable-model-invocation: true`: Cursor runs them only when you invoke them with
 `/skill-name`, never on its own. Search, recall and status may be picked by the agent.
 
+## Korean keyword search
+
+This plugin starts memtomem without the `korean` extra. If your store uses the
+Korean-optimized preset (`search.tokenizer: kiwipiepy`), the server it starts falls
+back to another tokenizer and Korean keyword search can miss notes. Running your own
+Korean-capable server next to it does not fix that. See
+[Korean keyword search with agent plugins](https://github.com/memtomem/memtomem/blob/main/docs/guides/korean-keyword-search.md) for the repair.
+
 ## Network
 
 Memory is stored locally in `~/.memtomem`. The server is downloaded from PyPI on first
