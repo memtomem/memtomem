@@ -1324,6 +1324,7 @@ async def open_memory_dir(request: Request, config=Depends(get_config)):
 
 @router.get("/memory-dirs/status")
 async def memory_dirs_status(
+    request: Request,
     config=Depends(get_config),
     storage=Depends(get_storage),
 ):
@@ -1385,10 +1386,18 @@ async def memory_dirs_status(
         def hidden_reasons(path: Path) -> Collection[str]:
             return (HELD, "unavailable") if str(path) in held else ("unavailable",)
 
+    from memtomem.indexing.engine import IndexEngine
+
+    engine = getattr(request.app.state, "index_engine", None)
+    active_exts = (
+        engine.active_extensions()
+        if isinstance(engine, IndexEngine)
+        else config.indexing.supported_extensions
+    )
     stats = await memory_dir_stats(
         storage,
         config.indexing.all_index_roots(),
-        supported_extensions=config.indexing.supported_extensions,
+        supported_extensions=active_exts,
         hidden_reasons=hidden_reasons,
     )
 
@@ -1414,7 +1423,7 @@ async def memory_dirs_status(
     for entry in stats:
         key = norm_path(Path(str(entry["path"])))
         entry["tier"] = next((name for name, paths in tiers if key in paths), None)
-        delete_count = 0
+        delete_count: object = 0
         if entry["tier"] == "user":
             surviving = [
                 norm_dir_prefix(p)

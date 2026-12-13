@@ -24,7 +24,10 @@ MAX_QUERY_CHARS = 500
 MAX_CONTEXT_CHARS = 10_000
 SUPPORTED_SUFFIXES = {
     ".c",
+    ".cjs",
     ".cpp",
+    ".cs",
+    ".cts",
     ".go",
     ".h",
     ".hpp",
@@ -34,7 +37,10 @@ SUPPORTED_SUFFIXES = {
     ".jsx",
     ".kt",
     ".md",
+    ".mjs",
+    ".mts",
     ".py",
+    ".pyi",
     ".rb",
     ".rs",
     ".sh",

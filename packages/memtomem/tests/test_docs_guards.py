@@ -460,7 +460,35 @@ class TestLockSidecarDocs:
         section = _unwrapped(self._section())
         # Exact sets: a default scan selects every configured extension, code
         # included, and a hard chunk budget no longer changes which (#2622).
-        expected = {".md", ".json", ".yaml", ".yml", ".toml", ".py", ".js", ".ts", ".jsx", ".tsx"}
+        expected = {
+            ".md",
+            ".json",
+            ".yaml",
+            ".yml",
+            ".toml",
+            ".py",
+            ".pyi",
+            ".js",
+            ".jsx",
+            ".mjs",
+            ".cjs",
+            ".ts",
+            ".tsx",
+            ".mts",
+            ".cts",
+            ".go",
+            ".rs",
+            ".java",
+            ".c",
+            ".h",
+            ".cpp",
+            ".hpp",
+            ".cs",
+            ".kt",
+            ".swift",
+            ".rb",
+            ".sh",
+        }
         assert default == expected, default
         assert budgeted == default, budgeted ^ default
         # Sentence boundaries, not bare lists: without the trailing punctuation
@@ -468,8 +496,12 @@ class TestLockSidecarDocs:
         assert (
             "With the default settings that overlap is the whole default list, "
             "`.md`, `.json`, `.yaml`, `.yml`, `.toml`, "
-            "`.py`, `.js`, `.ts`, `.jsx` and `.tsx`, so an indexed code repository "
-            "picks up sidecars next to its source files too." in section
+            "`.py`, `.pyi`, `.js`, `.jsx`, `.mjs`, `.cjs`, "
+            "`.ts`, `.tsx`, `.mts`, `.cts`, "
+            "`.go`, `.rs`, `.java`, `.c`, `.h`, `.cpp`, `.hpp`, "
+            "`.cs`, `.kt`, `.swift`, `.rb` and `.sh`, "
+            "so an indexed code repository picks up sidecars next to its source files too."
+            in section
         ), "the guide's default-overlap list no longer matches discovery"
         assert "The code chunkers are always registered:" in section, (
             "the guide no longer says the code chunkers need no configuration"

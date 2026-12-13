@@ -14,6 +14,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
+from memtomem.chunking.code_languages import DEFAULT_SUPPORTED_EXTENSIONS
 from memtomem.constants import InvalidNameError, writable_namespace_arg
 from memtomem.errors import NamespaceResolutionError, TransactionOwnedError
 from memtomem.storage.base import WRITER_WAIT_S
@@ -524,7 +525,7 @@ async def preview_namespace(
     )
 
 
-_ALLOWED_UPLOAD_EXTS = {".md", ".txt", ".json", ".yaml", ".yml", ".toml"}
+_ALLOWED_UPLOAD_EXTS: set[str] = set(DEFAULT_SUPPORTED_EXTENSIONS)
 
 
 @router.post(
@@ -587,6 +588,13 @@ async def upload_files(
     if index_engine.is_read_only_source(upload_dir):
         raise HTTPException(status_code=409, detail=READ_ONLY_TARGET_DETAIL)
 
+    from memtomem.indexing.engine import IndexEngine
+
+    allowed_upload_exts: frozenset[str] | set[str] = (
+        index_engine.active_extensions()
+        if isinstance(index_engine, IndexEngine)
+        else _ALLOWED_UPLOAD_EXTS
+    )
     try:
         async with quarantine_uploads(request, upload_dir) as quarantined:
             # (item, name, accepted, error, the text guarded, whether the valve was used)
@@ -594,7 +602,7 @@ async def upload_files(
             for item in quarantined:
                 fname = item.filename
                 suffix = Path(fname).suffix.lower()
-                if suffix not in _ALLOWED_UPLOAD_EXTS:
+                if suffix not in allowed_upload_exts:
                     decisions.append((item, fname, False, f"Unsupported type: {suffix}", "", False))
                     continue
                 try:

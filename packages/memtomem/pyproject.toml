@@ -143,6 +143,16 @@ code = [
     "tree-sitter-python>=0.23",
     "tree-sitter-javascript>=0.23",
     "tree-sitter-typescript>=0.23",
+    "tree-sitter-go>=0.25",
+    "tree-sitter-rust>=0.24",
+    "tree-sitter-java>=0.23",
+    "tree-sitter-c>=0.24",
+    "tree-sitter-cpp>=0.23",
+    "tree-sitter-c-sharp>=0.23",
+    "tree-sitter-kotlin>=1.1",
+    "tree-sitter-swift>=0.7",
+    "tree-sitter-ruby>=0.23",
+    "tree-sitter-bash>=0.25",
 ]
 web = [
     "fastapi>=0.115",

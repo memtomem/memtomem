@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from memtomem.chunking.bounded import TokenBudget
+from memtomem.chunking.code_languages import ALL_CODE_EXTENSIONS
 from memtomem.config import IndexingConfig
 from memtomem.indexing.engine import (
     IndexEngine,
@@ -27,7 +28,7 @@ from memtomem.indexing.engine import (
 )
 from memtomem.indexing.redaction_exemption import declared_exemption, indexer_text
 
-CODE_SUFFIXES = {".py", ".js", ".ts", ".jsx", ".tsx", ".mjs"}
+CODE_SUFFIXES = ALL_CODE_EXTENSIONS
 
 
 def audit(db_path: Path, config: IndexingConfig, omitted: set[str]) -> dict[str, Any]:

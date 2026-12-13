@@ -32,10 +32,13 @@ Supported files and their chunking strategies:
 
 | File Type | Strategy |
 |-----------|----------|
-| `.md` | Heading-aware split (`#`, `##`, `###`) |
+| `.md` / `.markdown` | Heading-aware split (`#`, `##`, `###`) |
+| `.rst` | Section-header split (opt-in) |
 | `.json` / `.yaml` / `.yml` / `.toml` | Top-level key split; an oversized JSON container is divided by JSON Pointer, with small neighbouring members packed together (see [Bounded chunking](../bounded-chunking.md)) |
-| `.py` | Functions and classes (tree-sitter) |
-| `.js` / `.jsx` / `.ts` / `.tsx` | Functions and classes (tree-sitter) |
+| `.py` / `.pyi` | Functions and classes (tree-sitter) |
+| `.js` / `.jsx` / `.mjs` / `.cjs` / `.ts` / `.tsx` / `.mts` / `.cts` | Functions and classes (tree-sitter, including TSX grammar) |
+| `.go` / `.rs` / `.java` / `.c` / `.h` / `.cpp` / `.hpp` / `.cs` / `.kt` / `.swift` / `.rb` / `.sh` (+ variants `.cc`, `.cxx`, `.hh`, `.hxx`, `.kts`, `.bash`, `.zsh`) | Lossless AST symbol + inter-symbol block split (tree-sitter; `.h` retries C++ on C syntax errors; block/line fallback without `memtomem[code]`) |
+| Other opt-in code/text extensions (e.g. `.php`, `.scala`, `.sql`, `.css`, `.html`, `.tf`, `.proto`, or user-configured `.txt`/`.org`) | Generic blank-line/block split within `max_chunk_tokens` |
 
 ### Incremental re-indexing
 

@@ -19,6 +19,7 @@ from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
 from watchdog.observers.polling import PollingObserver
 
+from memtomem.chunking.code_languages import NEVER_INDEX_EXTENSIONS
 from memtomem.config import IndexingConfig
 from memtomem.errors import NamespaceResolutionError, ProjectDirUnavailable, RetryableError
 from memtomem.storage.base import WRITER_WAIT_S
@@ -227,13 +228,15 @@ class _MarkdownEventHandler(FileSystemEventHandler):
         super().__init__()
         self._queue = queue
         self._loop = loop
-        self._supported = supported_extensions
+        self._supported = (
+            frozenset(ext.lower() for ext in supported_extensions) - NEVER_INDEX_EXTENSIONS
+        )
         self._on_overflow = on_overflow
         self._on_removed = on_removed
 
     def _enqueue(self, path: str, *, removed: bool = False) -> None:
         p = Path(path)
-        if p.suffix in self._supported:
+        if p.suffix.lower() in self._supported:
             if removed and self._on_removed is not None:
                 self._on_removed(p)
             # ``call_soon_threadsafe`` only *schedules* the put — a full queue
@@ -482,12 +485,20 @@ class FileWatcher:
         if self._search_pipeline is not None and stats.mutated:
             self._search_pipeline.invalidate_cache()
 
+    def _active_extensions(self, config: IndexingConfig | None = None) -> frozenset[str]:
+        from memtomem.indexing.engine import IndexEngine
+
+        cfg = config if config is not None else self._config
+        if isinstance(self._engine, IndexEngine) and cfg is self._engine._config:
+            return self._engine.active_extensions()
+        return frozenset(ext.lower() for ext in cfg.supported_extensions) - NEVER_INDEX_EXTENSIONS
+
     def _make_handler(self, loop: asyncio.AbstractEventLoop) -> _MarkdownEventHandler:
         """Build the event handler that feeds this watcher's queue."""
         return _MarkdownEventHandler(
             self._queue,
             loop,
-            self._config.supported_extensions,
+            self._active_extensions(),
             on_overflow=self._note_overflow,
             on_removed=self._journal_removed,
         )
@@ -1179,7 +1190,7 @@ class FileWatcher:
                 self._watch_root_ids = root_ids
                 for path in recovered:
                     self._rescan_due.setdefault(path, 0)
-                handler._supported = config.supported_extensions
+                handler._supported = self._active_extensions(config)
                 self._config = config
                 self._recheck_wakeup.set()
                 logger.info("File watcher backend changed to: %s", desired_backend)
@@ -1219,7 +1230,7 @@ class FileWatcher:
                 if path in self._watch_root_ids:
                     self._rescan_due.setdefault(path, 0)
             self._watch_root_ids = root_ids
-            handler._supported = config.supported_extensions
+            handler._supported = self._active_extensions(config)
             self._config = config
             self._recheck_wakeup.set()
 
