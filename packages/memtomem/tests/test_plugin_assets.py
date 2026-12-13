@@ -746,8 +746,12 @@ def test_only_remember_takes_its_input_as_written() -> None:
     for path, text in _RENDERED_SKILLS.items():
         name = path.split("/")[-2]
         workflow = by_dir.get(name)
-        if workflow is None or workflow["id"] in {"status", "remember"}:
-            continue  # Claude skills are named by id; they take `$ARGUMENTS`
+        if workflow is None:
+            # Only Claude's skills are named by id; they take `$ARGUMENTS`.
+            assert path.startswith("packages/memtomem-claude-plugin/"), path
+            continue
+        if workflow["id"] in {"status", "remember"}:
+            continue
         user_render = path.startswith(user_roots) or (
             path.startswith(bound_or_user_roots) and "bound" not in workflow.get("scopes", [])
         )
@@ -791,8 +795,9 @@ def test_user_scope_remember_does_not_add_the_project_to_a_stated_text() -> None
         # The renderer's output, not the checked-in file: a source edit shows up unrendered.
         remember = " ".join(_RENDERED_SKILLS[path].split())
         assert (
-            "keep it findable by project: when you derived the text, name the project in the "
-            "content or a tag; when the request states the text, leave that text unchanged."
+            "for a project-specific fact: when you derived the text, name the project in the "
+            "content or a tag so it stays findable; when the request states the text, leave "
+            "that text unchanged."
         ) in remember, path
         # No tag exception: the shared first line allows tags only when clear from the content.
         assert "add it as a tag" not in remember, path
