@@ -43,7 +43,7 @@ openclaw skills list                # memtomem-search, memtomem-recall, …
 - **MCP server `memtomem`**, started by OpenClaw in the plugin's directory with
   `PYTHON_DOTENV_DISABLED=1`, so the server does not read a `.env` file (the one
   it would find is normally `~/.env`). A stdio MCP server gets only `HOME`,
-  `LOGNAME`, `PATH`, `SHELL`, `TERM` and `USER` from the Gateway, plus its own
+  `LOGNAME`, `PATH`, `TERM` and `USER` from the Gateway, plus its own
   `env` (measured on OpenClaw 2026.11.3, see "Korean keyword search" below), so
   `MEMTOMEM_*` variables set for the Gateway do not reach the server.
   With no memtomem configuration the server uses its defaults: BM25 search and the
@@ -80,7 +80,7 @@ bundle server with the same name. Measured on OpenClaw 2026.11.3 (847611d) on Li
   `mcp.servers.memtomem.enabled: false`. The bundle's server is skipped and its skills
   stay enabled: `openclaw skills list` still lists all six, and
   `openclaw plugins inspect memtomem` still reports the bundle as enabled.
-- A stdio server gets only `HOME`, `LOGNAME`, `PATH`, `SHELL`, `TERM` and `USER` from the
+- A stdio server gets only `HOME`, `LOGNAME`, `PATH`, `TERM` and `USER` from the
   Gateway plus its own `env`; `MEMTOMEM_*` variables set for the Gateway do not reach it.
   Its working directory is its `cwd`, or the Gateway's working directory when `cwd` is
   unset. The bundle's own server runs in the plugin directory.
