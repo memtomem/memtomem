@@ -395,6 +395,20 @@ def test_a_file_where_a_directory_was_is_refused(tmp_path: Path, monkeypatch, wa
         memory_writer.read_bound_pre_image(key)
 
 
+@pytest.mark.skipif(
+    os.name == "nt", reason="Windows answers a directory at the key with EACCES (unchanged)"
+)
+@BOTH_READERS
+def test_a_directory_where_the_file_was_is_refused(tmp_path: Path, monkeypatch, walks) -> None:
+    """#3995: a directory put at the stored key is a path that changed, not an ``OSError``."""
+    monkeypatch.setattr(memory_writer, "_WALKS", walks, raising=False)
+    key = _key(tmp_path) / "d" / "note.md"
+    key.mkdir(parents=True)
+
+    with pytest.raises(memory_writer.SourcePathChangedError):
+        memory_writer.read_bound_pre_image(key)
+
+
 def _dir_link_or_skip(link: Path, target: Path) -> None:
     """A directory symlink, or a skip where the runner may not make one (Windows without privilege).
 

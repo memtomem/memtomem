@@ -174,6 +174,9 @@ def usable_record(record: dict) -> dict:
             return current
         if not current.get("refresh_token"):
             check_status(401)
+        # The reply may rotate the refresh token, and the one stored is spent by the request:
+        # a cleanup that fails inside the save would leave the new one unstored.
+        credentials.clear_legacy("notion")
         with httpx.Client(timeout=10, trust_env=False) as client:
             response = client.post(
                 ISSUER + "/token",
