@@ -17,6 +17,8 @@ from memtomem.models import Chunk, ChunkMetadata
 from memtomem.tools.export_import import _chunk_to_dict, _dict_to_chunk
 from memtomem.web.schemas.core import chunk_to_out
 
+pytestmark = pytest.mark.usefixtures("cwd_outside_checkout")
+
 
 @pytest.fixture
 def bounded_config(tmp_path):
