@@ -359,6 +359,78 @@ async def test_receipt_refuses_new_spelling_of_same_chunk_hash(bm25_only_compone
     assert source_receipt.reusable(db, key, source_hash, policy, 0) is None
 
 
+@pytest.mark.anyio
+async def test_reusable_reads_receipt_and_state_in_one_snapshot(bm25_only_components, monkeypatch):
+    """A concurrent NFC-equivalent edit between reads must not mix two snapshots (#4044)."""
+    comp, directory = bm25_only_components
+    source = directory / "coffee.md"
+    source.write_text("Café", encoding="utf-8")
+    assert not (await comp.index_engine.index_file(source)).errors
+    key = norm_path(source)
+    db = comp.storage._get_db()
+    assert not db.in_transaction
+    source_hash, policy = db.execute(
+        "SELECT source_hash, policy FROM source_index_receipts WHERE source_file=?", (key,)
+    ).fetchone()
+    rowid, body = db.execute(
+        "SELECT rowid, content FROM chunks WHERE source_file=?", (key,)
+    ).fetchone()
+    new_body = body.replace("é", "e\u0301")
+    assert new_body != body
+
+    observed: list[tuple[str, tuple[str, str, bool] | None]] = []
+    real_state = source_receipt.state_as_stored
+
+    def commit_between_reads(*args, **kwargs):
+        if not observed:
+            other = sqlite3.connect(comp.storage.db_path, timeout=10)
+            try:
+                other.execute("UPDATE chunks SET content=? WHERE rowid=?", (new_body, rowid))
+                other.commit()
+            finally:
+                other.close()
+            seen_body = db.execute("SELECT content FROM chunks WHERE rowid=?", (rowid,)).fetchone()[
+                0
+            ]
+            seen_receipt = source_receipt.receipt_as_stored(db, key)
+            observed.append((seen_body, seen_receipt))
+        return real_state(*args, **kwargs)
+
+    monkeypatch.setattr(source_receipt, "state_as_stored", commit_between_reads)
+
+    interleaved = source_receipt.reusable(db, key, source_hash, policy, 0)
+    assert len(observed) == 1
+    assert observed[0][0] == body
+    assert observed[0][1] is not None
+    assert interleaved == 1
+    assert not db.in_transaction
+
+    assert source_receipt.reusable(db, key, source_hash, policy, 0) is None
+    assert (
+        db.execute("SELECT content FROM chunks WHERE rowid=?", (rowid,)).fetchone()[0] == new_body
+    )
+
+
+@pytest.mark.anyio
+async def test_reusable_keeps_existing_caller_transaction_open(bm25_only_components):
+    comp, directory = bm25_only_components
+    source = directory / "coffee.md"
+    source.write_text("Café", encoding="utf-8")
+    assert not (await comp.index_engine.index_file(source)).errors
+    key = norm_path(source)
+    db = comp.storage._get_db()
+    source_hash, policy = db.execute(
+        "SELECT source_hash, policy FROM source_index_receipts WHERE source_file=?", (key,)
+    ).fetchone()
+
+    db.execute("BEGIN")
+    try:
+        assert source_receipt.reusable(db, key, source_hash, policy, 0) == 1
+        assert db.in_transaction
+    finally:
+        db.rollback()
+
+
 def test_content_hash_matches_plain_sha256():
     text = "본문 with unicode\n"
     assert source_receipt.content_hash(text) == hashlib.sha256(text.encode()).hexdigest()
