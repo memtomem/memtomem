@@ -67,6 +67,18 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   scan bookkeeping (queue-overflow rescans and the scans queued when a watch is restored or
   a root is added) is not part of this change; it stays keyed by `Path` until #4005 lands.
 
+- **Opening the store on macOS no longer separates a policy summary whose key lacks the
+  suffix from its parent's redaction hold (#3923).** The move of a source from a pre-folding
+  key to the folded key (#2926) kept a move whenever the same chunks stayed hidden and
+  withheld at that moment. A policy-origin row stored under a key that does not end in
+  `.consolidated.md` (an import can write one) is judged by the key left after cutting the
+  suffix's length off its key. If such a row carried a redaction hold of its own, it moved alone and the
+  parent's redaction hold stayed under the old spelling; once the row's own hold was released,
+  search and reads by id returned it while the parent's hold was still in place. A source
+  whose key is one end of such a link, on either side, now stays where it is, and the
+  existing warning counts it. The parent is cut by SQLite, as the visibility checks cut it,
+  so a key with an embedded NUL character is linked where those checks link it.
+
 - **A keyed `mem_add` or `mem_batch_add` that is refused before its idempotency claim says
   when another call holds the key (#3984).** Both tools answer most refusals before they take
   the claim, so those refusals never have to release one, but the claim is also what tells a
