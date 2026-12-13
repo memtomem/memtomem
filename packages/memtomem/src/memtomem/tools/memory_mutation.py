@@ -413,7 +413,7 @@ async def preflight_refusal(
 
 
 def unverified_read_detail(op: str, path: Path) -> str:
-    """The refusal for an append whose read found a link or a non-directory on its path.
+    """The refusal for an append whose read found a link, a directory leaf or a file parent.
 
     ``memory_writer.read_for_append`` binds the read to the path the caller
     resolved and gated (#2819), so the path changed after that check: the

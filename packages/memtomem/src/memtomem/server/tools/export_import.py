@@ -202,6 +202,7 @@ async def mem_import(
         f"- Imported (new):   {stats.imported_chunks}\n"
         f"- Updated:          {stats.updated_chunks}\n"
         f"- Conflict skipped: {stats.conflict_skipped_chunks}\n"
+        f"- Excluded skipped: {stats.excluded_chunks}\n"
         f"- Malformed:        {stats.skipped_chunks}\n"
         f"- Failed:           {stats.failed_chunks}\n"
         f"- Relations restored: {stats.restored_relations} "

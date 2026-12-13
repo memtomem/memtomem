@@ -180,9 +180,14 @@ def _watch_root_identity(path: Path) -> _WatchRootIdentity | None:
 
 def _watch_root_identities(
     paths: Iterable[Path],
-) -> dict[Path, _WatchRootIdentity | None]:
-    """Identify each configured directory, including currently absent roots."""
-    return {path: _watch_root_identity(path) for path in paths}
+) -> dict[str, _WatchRootIdentity | None]:
+    """Identify each configured directory, including currently absent roots.
+
+    Keyed by the path's string, not the ``Path``: ``WindowsPath`` equality and
+    hashing ignore case even on a directory with per-directory case sensitivity,
+    so ``Vault`` and ``vault`` would be one key and one watch (#4042).
+    """
+    return {str(path): _watch_root_identity(path) for path in paths}
 
 
 def _live_watches(observer: BaseObserver) -> set[ObservedWatch]:
@@ -363,7 +368,7 @@ class FileWatcher:
         self._held_recheck_task: asyncio.Task[None] | None = None
         self._watch_root_task: asyncio.Task[None] | None = None
         # A timed-out probe can outlive stop/start, like a held-source probe.
-        self._watch_root_probes: dict[Path, threading.Thread] = {}
+        self._watch_root_probes: dict[str, threading.Thread] = {}
         self._relink_scan_task: asyncio.Task[None] | None = None
         # The start-time relink check's thread. Kept across stop/start: one
         # stalled on a mount outlives the task, and even the event loop, that
@@ -392,8 +397,9 @@ class FileWatcher:
         self._removed_probe_lock = threading.Lock()
         self._stalled_removed_probes: set[threading.Thread] = set()
         self._handler: _MarkdownEventHandler | None = None
-        self._watches: dict[Path, ObservedWatch] = {}
-        self._watch_root_ids: dict[Path, _WatchRootIdentity | None] = {}
+        # Keyed by ``str(root)``: a ``Path`` key folds case on Windows (#4042).
+        self._watches: dict[str, ObservedWatch] = {}
+        self._watch_root_ids: dict[str, _WatchRootIdentity | None] = {}
         # Queue-overflow recovery (#2530). ``_rescan_due`` maps a root to the
         # number of events dropped under it since its last rescan began;
         # ``_rescanning`` is the root whose walk is in flight, kept apart so a
@@ -666,7 +672,7 @@ class FileWatcher:
             # they appear. Startup backfill still walks only present roots.
             self._watch_root_ids = _watch_root_identities(self._configured_roots())
             watched = [
-                path for path, identity in self._watch_root_ids.items() if identity is not None
+                Path(key) for key, identity in self._watch_root_ids.items() if identity is not None
             ]
 
             self._observer_error = None
@@ -693,11 +699,11 @@ class FileWatcher:
         caller's ``stop`` can clean up after it, as before.
         """
         observer: BaseObserver | None = None
-        watches: dict[Path, ObservedWatch] = {}
+        watches: dict[str, ObservedWatch] = {}
         try:
             observer = _create_observer(self._config)
             for root in roots:
-                watches[root] = observer.schedule(handler, str(root), recursive=True)
+                watches[str(root)] = observer.schedule(handler, str(root), recursive=True)
                 logger.info("Watching %s for changes", root)
             observer.start()
         except Exception as exc:
@@ -734,7 +740,7 @@ class FileWatcher:
         self._observer_backend = backend
         self._watches.update(watches)
 
-    async def _probe_watch_root(self, path: Path) -> _WatchRootIdentity | None:
+    async def _probe_watch_root(self, path: str) -> _WatchRootIdentity | None:
         probes = {
             root: thread for root, thread in self._watch_root_probes.items() if thread.is_alive()
         }
@@ -743,7 +749,7 @@ class FileWatcher:
             return None
         try:
             future, probes[path] = _start_watcher_probe(
-                lambda: _watch_root_identity(path),
+                lambda: _watch_root_identity(Path(path)),
                 name="memtomem-watch-root-probe",
             )
             return await asyncio.wait_for(future, _WATCH_ROOT_PROBE_TIMEOUT_S)
@@ -785,12 +791,12 @@ class FileWatcher:
                                 # so the next pass can try registering again.
                                 if not any(e.watch == watch for e in observer.emitters):
                                     self._watches.pop(path, None)
-                        self._watches[path] = observer.schedule(handler, str(path), recursive=True)
+                        self._watches[path] = observer.schedule(handler, path, recursive=True)
                     except Exception:
                         logger.debug("Could not restore file watch for %s", path, exc_info=True)
                         continue
                     root_ids[path] = identity
-                    self._rescan_due.setdefault(path, 0)
+                    self._rescan_due.setdefault(Path(path), 0)
                     logger.info("Restored file watching for %s; queued a catch-up scan", path)
 
     async def _replay_pending_checks(self) -> None:
@@ -1147,11 +1153,11 @@ class FileWatcher:
                 # Build and start the replacement first so a construction or
                 # scheduling failure leaves the old observer fully operational.
                 replacement = _create_observer(config)
-                replacement_watches: dict[Path, ObservedWatch] = {}
+                replacement_watches: dict[str, ObservedWatch] = {}
                 try:
                     for path in sorted(desired):
                         replacement_watches[path] = replacement.schedule(
-                            handler, str(path), recursive=True
+                            handler, path, recursive=True
                         )
                     replacement.start()
                 except BaseException:
@@ -1189,7 +1195,7 @@ class FileWatcher:
                 self._watches = replacement_watches
                 self._watch_root_ids = root_ids
                 for path in recovered:
-                    self._rescan_due.setdefault(path, 0)
+                    self._rescan_due.setdefault(Path(path), 0)
                 handler._supported = self._active_extensions(config)
                 self._config = config
                 self._recheck_wakeup.set()
@@ -1197,11 +1203,11 @@ class FileWatcher:
                 return
 
             current = set(self._watches)
-            added: list[Path] = []
-            removed: list[Path] = []
+            added: list[str] = []
+            removed: list[str] = []
             try:
                 for path in sorted(desired - current):
-                    watch = observer.schedule(handler, str(path), recursive=True)
+                    watch = observer.schedule(handler, path, recursive=True)
                     self._watches[path] = watch
                     added.append(path)
                 for path in sorted(current - desired):
@@ -1218,7 +1224,7 @@ class FileWatcher:
                             logger.debug("Failed to rollback watcher schedule", exc_info=True)
                 for path in removed:
                     try:
-                        self._watches[path] = observer.schedule(handler, str(path), recursive=True)
+                        self._watches[path] = observer.schedule(handler, path, recursive=True)
                     except Exception:
                         logger.error("Failed to restore watcher during rollback: %s", path)
                 raise
@@ -1228,7 +1234,7 @@ class FileWatcher:
                 root_ids[path] = self._watch_root_ids.get(path, root_ids[path])
             for path in added:
                 if path in self._watch_root_ids:
-                    self._rescan_due.setdefault(path, 0)
+                    self._rescan_due.setdefault(Path(path), 0)
             self._watch_root_ids = root_ids
             handler._supported = self._active_extensions(config)
             self._config = config

@@ -258,7 +258,7 @@ async def test_the_watcher_starts_on_the_healthy_root_and_picks_up_a_repaired_lo
     try:
         assert watcher._observer is not None
         assert [Path(e.watch.path) for e in watcher._observer.emitters] == [mem_dir.resolve()]
-        assert watcher._watch_root_ids[resolve_path(loop)] is None
+        assert watcher._watch_root_ids[str(resolve_path(loop))] is None
 
         # Reconfigured while the loop is still there: a healthy root added
         # beside it is watched, and the loop is still remembered as absent.
@@ -269,7 +269,7 @@ async def test_the_watcher_starts_on_the_healthy_root_and_picks_up_a_repaired_lo
 
         watched = sorted(Path(e.watch.path) for e in watcher._observer.emitters)
         assert watched == sorted([mem_dir.resolve(), extra.resolve()])
-        assert watcher._watch_root_ids[resolve_path(loop)] is None
+        assert watcher._watch_root_ids[str(resolve_path(loop))] is None
 
         _repair(loop, kind)
         await watcher.reconfigure(config)

@@ -158,7 +158,7 @@ registration never creates a fallback `.mcp.json`.
 
 To switch to the plugin, remove only the manual entry using the diagnostic's
 name and scope, for example `claude mcp remove memtomem -s user`. To keep the
-manual setup and the plugin's workflow skills, use the source-checkout
+manual setup and the plugin's workflow skills, use the
 [skills-only reconciliation](../../docs/guides/mcp-clients.md#keep-manual-mcp-and-plugin-skills).
 An omitted or empty plugin MCP config with a usable manual registration passes the
 updated diagnostic and initialization preflight. Uninstalling the plugin with
@@ -166,6 +166,14 @@ updated diagnostic and initialization preflight. Uninstalling the plugin with
 Neither choice removes your uv installation or memories. Custom launch wrappers, managed policies,
 and unresolved project approval require manual review; session-only flags
 must be checked in `/mcp`. The diagnostic does not execute configured servers.
+
+## Korean keyword search
+
+This plugin starts memtomem without the `korean` extra. If your store uses the
+Korean-optimized preset (`search.tokenizer: kiwipiepy`), the server it starts falls
+back to another tokenizer and Korean keyword search can miss notes. Running your own
+Korean-capable server next to it does not fix that. See
+[Korean keyword search with agent plugins](https://github.com/memtomem/memtomem/blob/main/docs/guides/korean-keyword-search.md) for the repair.
 
 ## Docs
 
