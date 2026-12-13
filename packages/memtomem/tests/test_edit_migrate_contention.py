@@ -138,7 +138,14 @@ async def _child_main(cfg: dict, cmd_q, out_q) -> tuple[str, object]:
         bootstrap.cli_components = _components
         os.chdir(cfg["proj"])
 
+        real_detached = _atomic.async_detached_source_lock
         real_lock = _atomic.async_file_lock
+
+        @asynccontextmanager
+        async def _reporting_detached(source, *, timeout):
+            out_q.put(("acquiring-runtime", str(source)))
+            async with real_detached(source, timeout=timeout):
+                yield
 
         @asynccontextmanager
         async def _reporting_lock(lock_path, *, timeout):
@@ -171,6 +178,7 @@ async def _child_main(cfg: dict, cmd_q, out_q) -> tuple[str, object]:
                 raise AssertionError(f"unexpected command {cmd!r}")
             hold["on"] = cmd[1]
             # Installed only now, so the probes above used the real primitive.
+            _atomic.async_detached_source_lock = _reporting_detached
             _atomic.async_file_lock = _reporting_lock
             # Captured, not echoed: the plan and summary lines carry ``✓`` and
             # ``→``, which a cp1252 stdout (a spawned child on Windows CI)
@@ -531,7 +539,7 @@ async def test_edit_races_a_real_memory_migrate(
                         assert await contender.probe(src_sidecar) == "contended"
                         last_gate = go_rewrite.set
                     contender.send(("migrate", False))
-                    await contender.until("acquiring", str(src_sidecar))
+                    await contender.until("acquiring-runtime", str(src))
                     last_gate()
                     go_rewrite.set()
                     result = await _result(edit)

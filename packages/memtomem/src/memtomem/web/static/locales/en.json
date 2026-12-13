@@ -113,6 +113,7 @@
   "home.action.tags_title": "Open the Tags tab",
   "home.state.loading": "Loading…",
   "home.state.load_failed": "Failed to load dashboard",
+  "home.state.stats_unavailable": "Index statistics unavailable",
   "home.state.no_files_indexed": "No files indexed",
   "home.state.no_data": "No data",
   "home.state.no_namespaces": "No namespaces",

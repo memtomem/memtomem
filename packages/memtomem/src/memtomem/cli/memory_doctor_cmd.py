@@ -2468,10 +2468,10 @@ def _apply_fix(
     """
     import stat
 
-    from memtomem.context._atomic import _file_lock, atomic_write_text, memory_lock_path
+    from memtomem.context._atomic import atomic_write_text, writable_memory_file_lock
 
     removed: list[tuple[int, str]] = []
-    with _file_lock(memory_lock_path(index_path)):
+    with writable_memory_file_lock(index_path):
         # §5.1 — fresh, newline-preserving read (NOT read_text()).
         try:
             fresh_text = index_path.read_bytes().decode("utf-8")
