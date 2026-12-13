@@ -749,3 +749,68 @@ async def test_small_missing_batch_under_unregistered_nested_mount_is_held(
     assert set(paths) == set(await components.storage.get_held_sources())
     for path in paths:
         assert await components.storage.get_chunk_hashes(path)
+
+
+async def test_held_source_releases_when_reindex_commits_despite_summary_failure(
+    bm25_only_components, monkeypatch
+):
+    """#3184: a post-commit AI summary failure must not keep the committed write held."""
+    from memtomem.indexing import engine as engine_mod
+
+    comp, mem_dir = bm25_only_components
+    engine = comp.index_engine
+    path = mem_dir / "summary-fail-hold.md"
+    path.write_text("# Note\n\ninitialword content.\n", encoding="utf-8")
+    initial = await engine.index_file(path)
+    assert initial.current_files == 1
+    assert (await comp.search_pipeline.search("initialword"))[0]
+
+    original_read = engine_mod._read_source_bytes
+
+    def fail_read(source):
+        if source == path:
+            raise PermissionError(13, "Permission denied", str(source))
+        return original_read(source)
+
+    with monkeypatch.context() as m:
+        m.setattr(engine_mod, "_read_source_bytes", fail_read)
+        read_err = await engine.index_file(path)
+    assert read_err.current_files == 0
+    assert path in await comp.storage.get_held_sources()
+    assert (await comp.search_pipeline.search("initialword"))[0] == []
+
+    async def failing_summary(*args, **kwargs):
+        raise RuntimeError("llm down")
+
+    with monkeypatch.context() as m:
+        m.setattr("memtomem.indexing.summarizer.maybe_update_ai_summary", failing_summary)
+        path.write_text("# Note\n\nupdatedword content.\n", encoding="utf-8")
+        reindexed = await engine.index_file(path)
+
+    assert reindexed.current_files == 1
+    assert reindexed.errors == ("AI summary refresh failed: llm down",)
+    assert path not in await comp.storage.get_held_sources()
+    assert await comp.storage.bm25_search("updatedword")
+    assert (await comp.search_pipeline.search("updatedword"))[0]
+
+
+async def test_held_source_stays_held_when_precommit_reindex_fails(components, memory_dir):
+    """Pre-commit errors (such as embedding failure) never set current and keep the hold."""
+    path = memory_dir / "embed-fail-hold.md"
+    await _indexed(components, path, word="beforeword")
+    await components.storage.hold_source(path, "read_error:13")
+    assert path in await components.storage.get_held_sources()
+
+    failing_embedder = AsyncMock()
+    failing_embedder.dimension = 1024
+    failing_embedder.embed_texts = AsyncMock(side_effect=RuntimeError("embedder down"))
+    components.index_engine._embedder = failing_embedder
+
+    path.write_text("# Note\n\nafterword content.\n", encoding="utf-8")
+    result = await components.index_engine.index_file(path)
+
+    assert result.current_files == 0
+    assert result.errors
+    assert path in await components.storage.get_held_sources()
+    assert await components.storage.bm25_search("beforeword") == []
+    assert await components.storage.bm25_search("afterword") == []
