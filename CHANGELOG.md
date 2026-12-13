@@ -44,6 +44,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **On Windows, a failed cleanup of an old credential copy no longer costs a rotated Notion
+  refresh token (#3865).** A copy of the credential left by an earlier version is now removed before
+  the refresh request is sent, under the same lock. Before, the request went first and the
+  removal ran inside the save that followed, so a removal that failed left the old refresh token
+  stored after Notion had replaced it, and the connection had to be redone. When the removal
+  fails now, no request is sent and the stored connection is unchanged. A save that fails for
+  another reason after a refresh can still lose the rotated token, as before.
+- **On Windows, saving over a credential-store entry owned by another user name is reported
+  as a conflict (#3865).** Connecting a collection whose store slot holds an entry stored under a different
+  user name was reported as "The OS credential store is unavailable or locked", which retrying
+  or unlocking cannot fix. The error code is now `credential_conflict`; its message says the
+  slot is owned by a different user name, without naming that user name or the entry, and asks
+  you to check who owns it before reconnecting. memtomem still leaves the entry untouched.
 - **The file watcher keeps two roots that differ only by case as two watches (#4042).**
   `FileWatcher` kept its watch handles, root identities and root probes in maps keyed by
   `Path`, and `WindowsPath` equality and hashing ignore case even on a directory with
@@ -67,6 +80,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   given and are unchanged; the other workflows keep their wording. Plugin versions moved with
   the renders: `codex` 0.3.54, `kimi` 0.2.42, `hermes` 0.1.34, `openclaw` 0.1.10,
   `antigravity` 0.2.31, `cursor` 0.1.8.
+
+- **Opening the store on macOS no longer separates a policy summary whose key lacks the
+  suffix from its parent's redaction hold (#3923).** The move of a source from a pre-folding
+  key to the folded key (#2926) kept a move whenever the same chunks stayed hidden and
+  withheld at that moment. A policy-origin row stored under a key that does not end in
+  `.consolidated.md` (an import can write one) is judged by the key left after cutting the
+  suffix's length off its key. If such a row carried a redaction hold of its own, it moved alone and the
+  parent's redaction hold stayed under the old spelling; once the row's own hold was released,
+  search and reads by id returned it while the parent's hold was still in place. A source
+  whose key is one end of such a link, on either side, now stays where it is, and the
+  existing warning counts it. The parent is cut by SQLite, as the visibility checks cut it,
+  so a key with an embedded NUL character is linked where those checks link it.
+
 - **A keyed `mem_add` or `mem_batch_add` that is refused before its idempotency claim says
   when another call holds the key (#3984).** Both tools answer most refusals before they take
   the claim, so those refusals never have to release one, but the claim is also what tells a
