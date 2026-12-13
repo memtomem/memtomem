@@ -1003,9 +1003,13 @@ def atomic_write_text(
     text: str,
     mode: int = 0o600,
     encoding: str = "utf-8",
-) -> None:
-    """Atomically write *text* to *path* with an explicit file mode."""
-    atomic_write_bytes(path, text.encode(encoding), mode=mode)
+) -> tuple[int, int]:
+    """Atomically write *text* to *path* with an explicit file mode.
+
+    Returns ``(st_dev, st_ino)`` of the placed file from
+    :func:`atomic_write_bytes`.
+    """
+    return atomic_write_bytes(path, text.encode(encoding), mode=mode)
 
 
 def copy_tree_atomic(

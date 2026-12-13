@@ -51,6 +51,13 @@ def test_atomic_write_text_writes_content(tmp_path: Path) -> None:
     assert target.read_text(encoding="utf-8") == "hello world"
 
 
+def test_atomic_write_text_returns_placed_identity(tmp_path: Path) -> None:
+    target = tmp_path / "out.txt"
+    dev, ino = atomic_write_text(target, "hello world")
+    st = target.stat()
+    assert (dev, ino) == (st.st_dev, st.st_ino)
+
+
 def test_atomic_write_bytes_writes_content(tmp_path: Path) -> None:
     target = tmp_path / "out.bin"
     atomic_write_bytes(target, b"\x00\x01\x02raw")

@@ -40,9 +40,10 @@ import json
 import logging
 import re
 import time
+from collections.abc import Callable
 from contextlib import AsyncExitStack
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from memtomem import privacy
 from memtomem.errors import ConfigError, RetryableError, StorageError, TransactionOwnedError
@@ -59,6 +60,7 @@ from memtomem.source_provenance import (
     EXCLUDED_TARGET_DETAIL,
     READ_ONLY_TARGET_DETAIL,
     mirror_render_excluded_detail,
+    mirror_render_relinked_detail,
     mirror_render_too_large_detail,
     refuse_replace_target,
 )
@@ -262,11 +264,13 @@ async def _render(
 
     ``checked_dest`` is ``dest``'s resolution as the caller's last
     :func:`_destination_refusal` compared it, under these locks: the preflight
-    reads that path.
+    reads that path, and the re-index is bound to it as ``written_source``
+    (#2819, #4029).
     """
     from memtomem.context._atomic import atomic_write_text
     from memtomem.indexing.engine import _MAX_INDEX_FILE_BYTES, PrivacyRejection
     from memtomem.tools.memory_mutation import preflight_refusal
+    from memtomem.tools.memory_writer import WrittenSource
 
     storage = app.storage
     out: dict[str, Any] = {
@@ -309,8 +313,15 @@ async def _render(
         if len(text.encode("utf-8")) > _MAX_INDEX_FILE_BYTES:
             return failed(mirror_render_too_large_detail(_MAX_INDEX_FILE_BYTES, mirror_target))
         try:
-            await _write_draining(atomic_write_text, dest, text)
-            stats = await app.index_engine.index_file(dest, ingress_guarded=True, lock_held=True)
+            dev, ino = await _write_draining(atomic_write_text, dest, text)
+            identity = None if ino == 0 else (dev, ino)
+            written = WrittenSource(checked_dest, identity)
+            stats = await app.index_engine.index_file(
+                dest,
+                ingress_guarded=True,
+                lock_held=True,
+                written_source=written,
+            )
         finally:
             app.search_pipeline.invalidate_cache()
             # Mirror entries are not a session's own writes: tell an open session its
@@ -322,6 +333,11 @@ async def _render(
         return failed(exc.mutation_detail(_OP_LABEL, outcome="appended", surface="mcp"))
     except Exception as exc:  # the operation is committed; report, never raise
         return failed(f"{type(exc).__name__}: {getattr(exc, 'public_message', None) or exc}")
+    if stats.relinked_files:
+        # The file was replaced at ``dest`` (for instance, by a symlink) between the
+        # atomic write and the re-index open; the engine held the mirror's rows
+        # instead of indexing what the link targets (#4029).
+        return failed(mirror_render_relinked_detail(mirror_target))
     if stats.excluded_files:
         # An exclusion installed since ``_destination_refusal`` passed under these locks:
         # the engine skipped the rewritten file with no error and left its rows (#4018).
@@ -336,9 +352,7 @@ async def _render(
     try:
         # Indexing can succeed while the file stays held from search: the engine defers a
         # hold release it could not take under contention and reports no error for it.
-        from memtomem.storage.sqlite_helpers import norm_path
-
-        still_hidden = await storage.is_source_held(Path(norm_path(dest)))
+        still_hidden = await storage.is_source_held(Path(written.key))
     except Exception as exc:
         return failed(f"{type(exc).__name__}: cannot confirm the file is searchable")
     if still_hidden:
@@ -354,7 +368,10 @@ async def _render(
     return out
 
 
-async def _write_draining(fn: Any, *args: Any) -> None:
+_T = TypeVar("_T")
+
+
+async def _write_draining(fn: Callable[..., _T], *args: Any) -> _T:
     """Run a file write on a thread; a cancel waits for the thread before propagating.
 
     The caller holds the file's locks. Released while the thread still writes, a later
@@ -369,7 +386,7 @@ async def _write_draining(fn: Any, *args: Any) -> None:
     ctx = contextvars.copy_context()
     future = loop.run_in_executor(None, functools.partial(ctx.run, fn, *args))
     try:
-        await asyncio.shield(future)
+        return await asyncio.shield(future)
     except asyncio.CancelledError:
         while not future.done():
             try:
