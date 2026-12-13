@@ -1435,7 +1435,9 @@ class TestAsyncMemoryFileLock:
             assert memory_lock_path(src).exists()
 
     async def test_a_vanished_parent_is_not_recreated(self, tmp_path: Path) -> None:
-        gone = tmp_path / "gone" / "orphan.md"
+        source_root = tmp_path / "sources"
+        source_root.mkdir()
+        gone = source_root / "gone" / "orphan.md"
         entered = False
 
         async with async_memory_file_lock(gone, timeout=5.0):
@@ -1444,11 +1446,11 @@ class TestAsyncMemoryFileLock:
         # Both halves matter: a helper that raised before acquiring would leave
         # no directory either, and would pass on the second assertion alone.
         assert entered is True, "the degraded span never ran"
-        assert not (tmp_path / "gone").exists()
-        assert not any(tmp_path.iterdir()), f"stray artifacts: {list(tmp_path.iterdir())}"
+        assert not gone.parent.exists()
+        assert list(source_root.iterdir()) == []
 
     @pytest.mark.parametrize("parent", ["live", "gone"])
-    async def test_it_never_creates_a_directory_on_any_path(
+    async def test_it_never_creates_a_directory_outside_the_runtime(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, parent: str
     ) -> None:
         """Race-freedom, stated as the property that produces it.
@@ -1471,12 +1473,16 @@ class TestAsyncMemoryFileLock:
         if parent == "live":
             src.parent.mkdir()
 
-        def refuse(*args: object, **kwargs: object) -> None:
-            raise AssertionError("async_memory_file_lock created a directory")
+        from memtomem._runtime_paths import runtime_dir
 
-        monkeypatch.setattr(Path, "mkdir", refuse)
-        monkeypatch.setattr(os, "makedirs", refuse)
-        monkeypatch.setattr(os, "mkdir", refuse)
+        mkdir = os.mkdir
+        allowed = {runtime_dir(), runtime_dir() / "source-locks"}
+
+        def runtime_mkdir(path, *args, **kwargs):
+            assert Path(path) in allowed, f"memory lock tried to create {path}"
+            return mkdir(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "mkdir", runtime_mkdir)
         entered = False
 
         async with async_memory_file_lock(src, timeout=5.0):
@@ -1627,7 +1633,7 @@ class TestAsyncMemoryFileLock:
                     pass  # pragma: no cover - the point is that it does not run
 
         assert str(exc_info.value) == (
-            f"could not acquire {memory_lock_path(gone)} within 0.2s (in-process contention)"
+            f"could not acquire {_atomic_mod._detached_lock_path(gone)} within 0.2s (in-process contention)"
         )
 
     @pytest.mark.requires_symlinks

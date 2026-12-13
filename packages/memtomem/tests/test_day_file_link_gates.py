@@ -17,7 +17,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from helpers import StubCtx
-from memtomem.context._atomic import memory_lock_path
+from memtomem.context._atomic import async_detached_source_lock, memory_lock_path
 from memtomem.memory_scope import day_file_name
 from memtomem.server.context import AppContext
 from test_excluded_target_writes import (
@@ -157,6 +157,11 @@ async def test_a_linked_day_file_found_by_the_in_lock_retarget_is_refused(
     comp, mem_dir, chunk_id = seeded
     note = _tier(comp, mem_dir, tmp_path, where)
     _symlink_or_skip(mem_dir / _day_file(comp, "bbb"), note)
+    # The safe pre-lock target is acquired before the namespace changes.
+    # Include its expected runtime lock in the baseline so that any lock
+    # at the refused target is still detected by the snapshot.
+    async with async_detached_source_lock(mem_dir / _day_file(comp, "aaa"), timeout=1):
+        pass
     files_before = _snapshot(tmp_path)
     index = AsyncMock(wraps=comp.index_engine.index_file)
     monkeypatch.setattr(comp.index_engine, "index_file", index)

@@ -264,8 +264,7 @@ async def _cmd_add(comp, args: list[str]) -> None:
 
     from memtomem.context._atomic import (
         _CRUD_SIDECAR_LOCK_BUDGET_S,
-        async_file_lock,
-        memory_lock_path,
+        async_writable_memory_file_lock,
     )
     from memtomem.indexing.engine import PrivacyRejection
     from memtomem.tools.memory_mutation import (
@@ -280,7 +279,7 @@ async def _cmd_add(comp, args: list[str]) -> None:
     # memory write: the preflight's answer is about the file as it stands, and
     # only the lock keeps it standing until the re-index reads it.
     try:
-        async with async_file_lock(memory_lock_path(target), timeout=_CRUD_SIDECAR_LOCK_BUDGET_S):
+        async with async_writable_memory_file_lock(target, timeout=_CRUD_SIDECAR_LOCK_BUDGET_S):
             refusal, judged = await preflight_refusal(
                 comp.index_engine, target, op="add", needs_valve=False, surface="shell"
             )
