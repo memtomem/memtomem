@@ -213,7 +213,9 @@ def config_set(key: str, value: str) -> None:
         _rebuild_fts(cfg, requested=coerced, effective=str(effective))
 
 
-def _rebuild_fts(cfg: Mem2MemConfig, *, requested: str, effective: str) -> None:
+def _rebuild_fts(
+    cfg: Mem2MemConfig, *, requested: str, effective: str, during_init: bool = False
+) -> None:
     """Rebuild the FTS index so stored terms match the tokenizer queries use.
 
     Two things this has to get right, both of which the previous version got
@@ -231,9 +233,10 @@ def _rebuild_fts(cfg: Mem2MemConfig, *, requested: str, effective: str) -> None:
       is what the index must match either way, and an unconditional rebuild is
       what makes re-running the command a working retry after a failure.
     """
+    from memtomem.errors import EmbeddingDimensionMismatchError
     from memtomem.storage.factory import create_storage
 
-    storage = create_storage(cfg)
+    storage = create_storage(cfg, preserve_embedding_policy=during_init)
     # ``cfg`` may carry the requested value while the environment outranks it
     # (see above); the index must be built for the effective one.
     storage.set_fts_tokenizer(effective)
@@ -252,6 +255,8 @@ def _rebuild_fts(cfg: Mem2MemConfig, *, requested: str, effective: str) -> None:
     try:
         count = asyncio.run(_run())
     except Exception as e:  # noqa: BLE001 — the value is saved; report, don't traceback
+        if during_init and isinstance(e, EmbeddingDimensionMismatchError):
+            raise
         click.echo(
             click.style(
                 f"error: search.tokenizer was saved, but the FTS index rebuild failed: {e}",

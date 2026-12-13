@@ -2018,6 +2018,72 @@ async def _check_embedding_mismatch(state: dict, *, interactive: bool) -> None:
         await storage.close()
 
 
+def _previous_fts_target() -> tuple[str, str] | None:
+    """Snapshot the active database and tokenizer before init replaces config.json."""
+    from memtomem.config_signature import build_fresh_config
+
+    try:
+        # Strict reading distinguishes a broken file from a real unicode61 setting.
+        cfg = build_fresh_config(migrate=False, quiet=True, validate_profile=False)
+        return str(cfg.storage.sqlite_path.expanduser()), cfg.search.tokenizer
+    except Exception:
+        # The wizard can repair a broken configuration. An existing index then
+        # needs rebuilding because its previous tokenizer is unknown.
+        return None
+
+
+def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
+    """Reconcile vectors first, then rebuild the keyword index search will read."""
+    from memtomem.cli.config_cmd import _fresh_effective_config, _rebuild_fts
+    from memtomem.errors import ConfigError, EmbeddingDimensionMismatchError
+
+    try:
+        cfg = _fresh_effective_config()
+        db_path = cfg.storage.sqlite_path.expanduser()
+        exists = db_path.exists()
+    except (ConfigError, OSError, RuntimeError, ValueError) as exc:
+        click.secho(
+            f"  Could not verify the saved index settings ({type(exc).__name__}). "
+            "Check the configuration before rebuilding the keyword index.",
+            fg="yellow",
+        )
+        return
+
+    # An environment override can select a different store. Never offer to
+    # reset one database and print recovery commands that would reset another.
+    if str(db_path) == str(Path(state["db_path"]).expanduser()):
+        _maybe_offer_embedding_reset(state, interactive=not state["non_interactive"])
+    else:
+        click.secho(
+            "  The active database differs from the saved path. Skipping the wizard's "
+            "vector reset. Run 'mm embedding-reset --mode status' to check the active store.",
+            fg="yellow",
+        )
+
+    effective = cfg.search.tokenizer
+    if not exists or before == (str(db_path), effective):
+        return
+
+    if before is None:
+        click.echo(
+            f"  Search tokenizer: unknown (the previous config was unreadable) -> {effective}."
+        )
+    click.echo("  Rebuilding the keyword (FTS) index for the active database...")
+    try:
+        _rebuild_fts(cfg, requested=state["tokenizer"], effective=effective, during_init=True)
+    except EmbeddingDimensionMismatchError:
+        # A populated zero-dimensional store cannot open under a dense provider.
+        # Other mismatches (including a switch to Minimal) still allow BM25.
+        click.secho(
+            "  The configuration is saved, but the keyword (FTS) index was not rebuilt. "
+            "The active database has dimension 0 and needs an embedding reset before "
+            "it can open with this provider. Keyword search may miss notes. Run in order:",
+            fg="yellow",
+        )
+        click.secho("      1. mm embedding-reset --mode apply-current", fg="yellow")
+        click.secho(f"      2. mm config set search.tokenizer {effective}", fg="yellow")
+
+
 # Canonical hint prefix. ``_extra_hint_target`` picks the environment and
 # ``_extra_install_hint`` maps it to a recovery: a source checkout syncs its root
 # and a project edits its memtomem requirement, so the extras land in the
@@ -4336,5 +4402,6 @@ def init(
             )
 
     state["non_interactive"] = non_interactive
+    previous_fts = _previous_fts_target()
     _write_config_and_summary(state, fresh=fresh)
-    _maybe_offer_embedding_reset(state, interactive=not non_interactive)
+    _reconcile_indexes(state, previous_fts)
