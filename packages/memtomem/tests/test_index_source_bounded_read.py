@@ -14,6 +14,7 @@ rescue instead of hanging the run.
 
 from __future__ import annotations
 
+import errno
 import os
 import sys
 from pathlib import Path
@@ -433,3 +434,220 @@ async def test_crlf_and_invalid_bytes_are_indexed_as_read_text_gives_them(
     (content,) = _rows(components.storage, path)
     assert "alpha \ufffd falcon\nbody" in content
     assert content in path.read_text(encoding="utf-8", errors="replace")
+
+
+# ── holds after the pass key is taken (#3937) ────────────────────────────
+
+
+def _after_hold_key(monkeypatch, storage, act) -> list[Path]:
+    """Run *act()* right after ``_index_file_locked`` takes ``hold_key``, once."""
+    seen: list[Path] = []
+    real = storage.source_hold_snapshot
+
+    async def snapshot(source_path, *args, **kwargs):
+        generation = await real(source_path, *args, **kwargs)
+        if not seen:
+            seen.append(source_path)
+            act()
+        return generation
+
+    monkeypatch.setattr(storage, "source_hold_snapshot", snapshot)
+    return seen
+
+
+def _make_dangling(path: Path, target: Path) -> None:
+    path.unlink()
+    path.symlink_to(target)
+
+
+@pytest.mark.requires_symlinks
+@pytest.mark.parametrize("when", ["before-stat", "after-stat"])
+async def test_a_dangling_link_put_after_the_pass_key_holds_the_source(
+    components, engine, memory_dir, monkeypatch, tmp_path, when
+):
+    path = memory_dir / "a.md"
+    rows = await _indexed(engine, path)
+    key = norm_path(path)
+    missing = tmp_path / "missing.md"
+
+    if when == "before-stat":
+        seen = _after_hold_key(
+            monkeypatch, components.storage, lambda: _make_dangling(path, missing)
+        )
+    else:
+        seen = _after_the_stat(monkeypatch, lambda: _make_dangling(path, missing))
+
+    stats = await engine.index_file(path, force=True)
+
+    assert len(seen) == 1
+    assert (stats.indexed_chunks, stats.deleted_chunks, stats.errors) == (0, 0, ())
+    assert _rows(components.storage, key) == rows
+    assert _reason(components.storage, key) == "source_missing"
+    assert _reason(components.storage, missing) is None
+    hits, _ = await components.search_pipeline.search("falcon")
+    assert hits == []
+
+
+@pytest.mark.requires_symlinks
+@pytest.mark.parametrize("when", ["before-stat", "after-stat"])
+async def test_a_dangling_link_under_retain_missing_dirs_is_held_not_archived(
+    components, engine, memory_dir, monkeypatch, tmp_path, when
+):
+    components.config.indexing.retain_missing_dirs = [memory_dir]
+    path = memory_dir / "a.md"
+    rows = await _indexed(engine, path)
+    key = norm_path(path)
+    missing = tmp_path / "missing.md"
+
+    if when == "before-stat":
+        seen = _after_hold_key(
+            monkeypatch, components.storage, lambda: _make_dangling(path, missing)
+        )
+    else:
+        seen = _after_the_stat(monkeypatch, lambda: _make_dangling(path, missing))
+
+    stats = await engine.index_file(path, force=True)
+
+    assert len(seen) == 1
+    assert (stats.indexed_chunks, stats.deleted_chunks, stats.errors) == (0, 0, ())
+    assert _rows(components.storage, key) == rows
+    assert _reason(components.storage, key) == "source_missing"
+    hits, _ = await components.search_pipeline.search("falcon")
+    assert hits == []
+
+
+@pytest.mark.requires_symlinks
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX mode 000 permissions")
+async def test_a_link_into_an_unstatable_dir_put_after_the_pass_key_holds_the_source(
+    components, engine, memory_dir, monkeypatch, tmp_path
+):
+    if os.geteuid() == 0:
+        pytest.skip("root bypasses mode 000 directory permissions")
+    path = memory_dir / "a.md"
+    rows = await _indexed(engine, path)
+    key = norm_path(path)
+    locked_dir = tmp_path / "locked"
+    locked_dir.mkdir()
+    target = locked_dir / "elsewhere.md"
+    target.write_text("# Target\n", encoding="utf-8")
+
+    def swap() -> None:
+        locked_dir.chmod(0o000)
+        path.unlink()
+        path.symlink_to(target)
+
+    seen = _after_hold_key(monkeypatch, components.storage, swap)
+    try:
+        stats = await engine.index_file(path, force=True)
+    finally:
+        locked_dir.chmod(0o755)
+
+    assert len(seen) == 1
+    assert (stats.indexed_chunks, stats.deleted_chunks, stats.errors) == (0, 0, ())
+    assert _rows(components.storage, key) == rows
+    assert _reason(components.storage, key) == f"stat_error:{errno.EACCES}"
+    assert _reason(components.storage, norm_path(target)) is None
+    hits, _ = await components.search_pipeline.search("falcon")
+    assert hits == []
+
+
+@pytest.mark.requires_symlinks
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX mode 000 permissions")
+async def test_a_link_to_an_unreadable_file_put_after_the_stat_holds_the_source(
+    components, engine, memory_dir, monkeypatch, tmp_path
+):
+    if os.geteuid() == 0:
+        pytest.skip("root bypasses mode 000 file permissions")
+    path = memory_dir / "a.md"
+    rows = await _indexed(engine, path)
+    key = norm_path(path)
+    target = tmp_path / "unreadable.md"
+    target.write_text("# Target\n", encoding="utf-8")
+    target.chmod(0o000)
+
+    def swap() -> None:
+        path.unlink()
+        path.symlink_to(target)
+
+    seen = _after_the_stat(monkeypatch, swap)
+    try:
+        stats = await engine.index_file(path, force=True)
+    finally:
+        target.chmod(0o644)
+
+    assert len(seen) == 1
+    assert (stats.indexed_chunks, stats.deleted_chunks, stats.errors) == (0, 0, ())
+    assert _rows(components.storage, key) == rows
+    assert _reason(components.storage, key) == f"read_error:{errno.EACCES}"
+    assert _reason(components.storage, target) is None
+    hits, _ = await components.search_pipeline.search("falcon")
+    assert hits == []
+
+
+@pytest.mark.requires_symlinks
+async def test_a_written_source_dangling_link_under_retain_missing_dirs_is_held(
+    components, engine, memory_dir, monkeypatch, tmp_path
+):
+    components.config.indexing.retain_missing_dirs = [memory_dir]
+    path = memory_dir / "a.md"
+    rows = await _indexed(engine, path)
+    key = norm_path(path)
+    source = WrittenSource(resolve_path(path), read_pre_image(path).identity)
+    missing = tmp_path / "missing.md"
+
+    seen = _after_hold_key(monkeypatch, components.storage, lambda: _make_dangling(path, missing))
+
+    stats = await engine.index_file(path, force=True, lock_held=True, written_source=source)
+
+    assert len(seen) == 1
+    assert (stats.indexed_chunks, stats.deleted_chunks, stats.errors) == (0, 0, ())
+    assert _rows(components.storage, key) == rows
+    assert _reason(components.storage, key) == "source_missing"
+    hits, _ = await components.search_pipeline.search("falcon")
+    assert hits == []
+
+
+@pytest.mark.requires_symlinks
+@pytest.mark.parametrize("stage", ["stat", "read"])
+async def test_an_os_error_on_a_relinked_path_holds_the_pass_key(
+    components, engine, memory_dir, monkeypatch, tmp_path, stage
+):
+    path = memory_dir / "a.md"
+    rows = await _indexed(engine, path)
+    key = norm_path(path)
+    target = tmp_path / "other.md"
+    target.write_text("# Other\n", encoding="utf-8")
+
+    def swap() -> None:
+        path.unlink()
+        path.symlink_to(target)
+
+    if stage == "stat":
+        _after_hold_key(monkeypatch, components.storage, swap)
+        real_stat = Path.stat
+
+        def failing_stat(self, *args, **kwargs):
+            if self == path:
+                raise OSError(errno.EIO, "stale mount")
+            return real_stat(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "stat", failing_stat)
+        expected_reason = f"stat_error:{errno.EIO}"
+    else:
+        _after_the_stat(monkeypatch, swap)
+        real_read = engine_mod._read_source_bytes
+
+        def failing_read(source):
+            if source == path:
+                raise OSError(errno.EIO, "stale mount")
+            return real_read(source)
+
+        monkeypatch.setattr(engine_mod, "_read_source_bytes", failing_read)
+        expected_reason = f"read_error:{errno.EIO}"
+
+    stats = await engine.index_file(path, force=True)
+
+    assert (stats.indexed_chunks, stats.deleted_chunks, stats.errors) == (0, 0, ())
+    assert _rows(components.storage, key) == rows
+    assert _reason(components.storage, key) == expected_reason
+    assert _reason(components.storage, target) is None
