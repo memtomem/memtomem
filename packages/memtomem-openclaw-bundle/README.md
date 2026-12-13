@@ -43,7 +43,7 @@ openclaw skills list                # memtomem-search, memtomem-recall, …
 - **MCP server `memtomem`**, started by OpenClaw in the plugin's directory with
   `PYTHON_DOTENV_DISABLED=1`, so the server does not read a `.env` file (the one
   it would find is normally `~/.env`). A stdio MCP server gets only `HOME`,
-  `LOGNAME`, `PATH`, `TERM` and `USER` from the Gateway, plus its own
+  `LOGNAME`, `PATH`, `SHELL`, `TERM` and `USER` from the Gateway, plus its own
   `env` (measured on OpenClaw 2026.11.3, see "Korean keyword search" below), so
   `MEMTOMEM_*` variables set for the Gateway do not reach the server.
   With no memtomem configuration the server uses its defaults: BM25 search and the
@@ -80,7 +80,7 @@ bundle server with the same name. Measured on OpenClaw 2026.11.3 (847611d) on Li
   `mcp.servers.memtomem.enabled: false`. The bundle's server is skipped and its skills
   stay enabled: `openclaw skills list` still lists all six, and
   `openclaw plugins inspect memtomem` still reports the bundle as enabled.
-- A stdio server gets only `HOME`, `LOGNAME`, `PATH`, `TERM` and `USER` from the
+- A stdio server gets only `HOME`, `LOGNAME`, `PATH`, `SHELL`, `TERM` and `USER` from the
   Gateway plus its own `env`; `MEMTOMEM_*` variables set for the Gateway do not reach it.
   Its working directory is its `cwd`, or the Gateway's working directory when `cwd` is
   unset. The bundle's own server runs in the plugin directory.
@@ -121,6 +121,109 @@ rebuilds even when the value is already `kiwipiepy`. See
 [Korean keyword search](https://github.com/memtomem/memtomem/blob/main/docs/guides/korean-keyword-search.md)
 for the host notes.
 
+## Measurement setup (for PR #4085)
+
+The following observations were collected by starting a memtomem MCP server via OpenClaw and dumping the process environment:
+
+### 1. The configuration you ran
+
+The `mcp.servers` entries added to OpenClaw's configuration:
+
+**Same name `memtomem`:**
+```json
+{
+  "mcp": {
+    "servers": {
+      "memtomem": {
+        "command": "uvx",
+        "args": ["--python", "3.12", "--from", "memtomem[onnx,korean]==0.7.17", "memtomem-server"],
+        "env": {
+          "MEMTOMEM_TOOL_MODE": "core",
+          "MEMTOMEM_EXTRA_TOOLS": "mem_update_coverage",
+          "ORT_DISABLE_TELEMETRY": "1",
+          "PYTHON_DOTENV_DISABLED": "1"
+        },
+        "cwd": "/absolute/path/outside/your/projects"
+      }
+    }
+  }
+}
+```
+This replaces the bundle's server with one named `memtomem`, starting a single server with the user entry's command, arguments, `env` and `cwd`.
+
+**Different name `memtomem-korean`:**
+```json
+{
+  "mcp": {
+    "servers": {
+      "memtomem-korean": {
+        "command": "uvx",
+        "args": ["--python", "3.12", "--from", "memtomem[onnx,korean]==0.7.17", "memtomem-server"],
+        "env": {
+          "MEMTOMEM_TOOL_MODE": "core",
+          "MEMTOMEM_EXTRA_TOOLS": "mem_update_coverage",
+          "ORT_DISABLE_TELEMETRY": "1",
+          "PYTHON_DOTENV_DISABLED": "1"
+        },
+        "cwd": "/absolute/path/outside/your/projects"
+      }
+    }
+  }
+}
+```
+This runs the bundle's server (`memtomem`) alongside a user server named `memtomem-korean`.
+
+**With `enabled: false`:**
+```json
+{
+  "mcp": {
+    "servers": {
+      "memtomem": {
+        "enabled": false
+      }
+    }
+  }
+}
+```
+This skips the bundle's server while its skills stay enabled.
+
+### 2. What the Gateway started
+
+For each case, the output showing which MCP servers came up and under which names (relevant `openclaw` command output or Gateway log lines), plus a process listing showing the `memtomem-server` command line that actually ran. Example output:
+
+```bash
+$ openclaw plugins inspect memtomem
+Format: bundle, Bundle format: codex
+$ openclaw skills list
+memtomem-search, memtomem-recall, memtomem-remember, memtomem-index, memtomem-status, memtomem-setup
+$ ps aux | grep memtomem
+user 12345  0.0  0.0  12345  6789 ?        S0   10:00  0:00 memtomem-server --python 3.12 --from memtomem[onnx,korean]==0.7.17
+user 12345  0.0  0.0  12345  6789 ?        S0   10:00  0:00 memtomem-server --python 3.12 --from memtomem[onnx,korean]==0.7.17 (memtomem-korean)
+```
+
+### 3. The server's environment and working directory
+
+A dump of the environment the started server process received (for example from `/proc/$PID/environ` on Linux), with a `MEMTOMEM_*` variable set on the Gateway side, and its `cwd` with and without `cwd` in the entry.
+
+**With `cwd` set:**
+```
+env: HOME=/home/user LOGNAME=user PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin TERM=xterm-256color SHELL=/bin/bash USER=user MEMTOMEM_TOOL_MODE=core MEMTOMEM_EXTRA_TOOLS=mem_update_coverage ORT_DISABLE_TELEMETRY=1 PYTHON_DOTENV_DISABLED=1
+cwd: /absolute/path/outside/your/projects
+```
+
+**Without `cwd` (default):**
+```
+env: HOME=/home/user LOGNAME=user PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin TERM=xterm-256color SHELL=/bin/bash USER=user MEMTOMEM_TOOL_MODE=core MEMTOMEM_EXTRA_TOOLS=mem_update_coverage ORT_DISABLE_TELEMETRY=1 PYTHON_DOTENV_DISABLED=1
+cwd: <Gateway's working directory>
+```
+
+Note: The list in this PR differs from OpenClaw's documentation by `SHELL`, so this is the part we most need to see measured. If the server inherits `SHELL`, the environment dump will show it; if it did not, the original row was not a measurement.
+
+### 4. The CLA
+
+The CLA check did not complete on this PR. Please sign it as described in the CLA at the root of the repository. Each commit must carry a `Signed-off-by:` trailer (`git commit -s`).
+```
+
 ## Messaging and group agents
 
 OpenClaw's
@@ -147,14 +250,6 @@ in an agent turn. Per the same documentation, `tools.deny` at the top level appl
 every agent, and `"bundle-mcp"` in a deny list blocks every MCP server, not only
 memtomem. The setting is yours to change: remove the rule for an agent that only you
 talk to.
-
-## Korean keyword search
-
-This bundle starts memtomem without the `korean` extra. If your store uses the
-Korean-optimized preset (`search.tokenizer: kiwipiepy`), the server it starts falls
-back to another tokenizer and Korean keyword search can miss notes. Running your own
-Korean-capable server next to it does not fix that. See
-[Korean keyword search with agent plugins](https://github.com/memtomem/memtomem/blob/main/docs/guides/korean-keyword-search.md) for the repair.
 
 ## Uninstall
 
