@@ -183,6 +183,10 @@ The picker offers four paths:
 | **Korean-optimized** | Local ONNX `multilingual-e5-small` embedding + Korean tokenizer, no reranker | Notes include Korean, Chinese, or Japanese |
 | **Advanced** | Full ten-step wizard | You need to choose every provider and path |
 
+The agent plugins start memtomem without the Korean tokenizer. If you choose
+**Korean-optimized** and also use a plugin, read
+[Korean keyword search with agent plugins](korean-keyword-search.md) first.
+
 No preset turns on a reranker: when one is on, a cross-encoder rescores the
 candidates of each search that is not served from the result cache, which adds
 noticeable time to it. To add one later, run
@@ -262,11 +266,11 @@ mm search "a phrase from those notes"
 See [Core memory tools](reference/core-memory-tools.md) for incremental
 indexing, filters, namespaces, redaction, and force-reindex behavior.
 
-Indexing a directory you registered as a memory directory leaves an empty
+Indexing a writable memory directory leaves an empty
 `.<name>.lock` file next to each indexed file. Those
 are cross-process lock sidecars, they are meant to stay, and they belong in
-your `.gitignore`. A one-off `mm index` of a path outside your memory
-directories, like the one above, leaves none — see
+your `.gitignore`. Indexing a read-only root or a path outside your memory
+directories leaves the source directory untouched. See
 [Configuration → Lock sidecars](configuration.md#lock-sidecars-namelock).
 
 ### 5. Organise memories with namespaces

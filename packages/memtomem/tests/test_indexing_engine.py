@@ -4338,14 +4338,14 @@ class TestFileWatcher:
         handler = MagicMock()
         watcher._observer = observer
         watcher._handler = handler
-        watcher._watches = {old_root.resolve(): old_watch}
+        watcher._watches = {str(old_root.resolve()): old_watch}
 
         config = IndexingConfig(memory_dirs=[new_root], supported_extensions=frozenset({".md"}))
         await watcher.reconfigure(config)
 
         observer.schedule.assert_called_once_with(handler, str(new_root.resolve()), recursive=True)
         observer.unschedule.assert_called_once_with(old_watch)
-        assert watcher._watches == {new_root.resolve(): new_watch}
+        assert watcher._watches == {str(new_root.resolve()): new_watch}
         assert handler._supported == frozenset({".md"})
         assert watcher._config is config
 
@@ -4367,12 +4367,12 @@ class TestFileWatcher:
         handler = MagicMock()
         watcher._observer = observer
         watcher._handler = handler
-        watcher._watches = {old_root.resolve(): old_watch}
+        watcher._watches = {str(old_root.resolve()): old_watch}
 
         with pytest.raises(RuntimeError, match="remove failed"):
             await watcher.reconfigure(IndexingConfig(memory_dirs=[new_root]))
 
-        assert watcher._watches == {old_root.resolve(): old_watch}
+        assert watcher._watches == {str(old_root.resolve()): old_watch}
         assert observer.unschedule.call_args_list[1].args == (new_watch,)
         assert watcher._config is original_config
 
@@ -4396,7 +4396,7 @@ class TestFileWatcher:
         watcher._observer = old_observer
         watcher._observer_backend = "native"
         watcher._handler = handler
-        watcher._watches = {first.resolve(): old_watch}
+        watcher._watches = {str(first.resolve()): old_watch}
 
         replacement = MagicMock(name="polling_observer")
         replacement_watches = [object(), object()]
@@ -4420,7 +4420,7 @@ class TestFileWatcher:
         assert watcher._observer is replacement
         assert watcher._observer_backend == "polling"
         assert watcher._watches == dict(
-            zip((first.resolve(), second.resolve()), replacement_watches)
+            zip((str(first.resolve()), str(second.resolve())), replacement_watches)
         )
         assert handler._supported == frozenset({".md", ".rst"})
         assert watcher._config is new_config
@@ -4443,7 +4443,7 @@ class TestFileWatcher:
         watcher._observer = old_observer
         watcher._observer_backend = "native"
         watcher._handler = handler
-        watcher._watches = {root.resolve(): old_watch}
+        watcher._watches = {str(root.resolve()): old_watch}
 
         replacement = MagicMock(name="polling_observer")
         replacement.start.side_effect = RuntimeError("start failed")
@@ -4461,7 +4461,7 @@ class TestFileWatcher:
         old_observer.stop.assert_not_called()
         assert watcher._observer is old_observer
         assert watcher._observer_backend == "native"
-        assert watcher._watches == {root.resolve(): old_watch}
+        assert watcher._watches == {str(root.resolve()): old_watch}
         assert watcher._config is original_config
 
     async def test_startup_backfill_default_off_skips_walk(self, components, memory_dir):

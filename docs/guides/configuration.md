@@ -859,17 +859,17 @@ means "archived" instead:
 
 ### Lock sidecars (`.<name>.lock`)
 
-Indexing and editing a file take a **cross-process lock**, and that lock is
-held on an empty sibling file named `.<name>.lock` rather than on the file
-itself — `notes.md` is locked through `.notes.md.lock` beside it. Locking the
-data file directly does not work: a writer that replaces the file swaps its
+Indexing takes a **cross-process lock**. For writable managed files
+this includes an empty sibling named `.<name>.lock`. For example,
+`notes.md` is locked through `.notes.md.lock` beside it. Locking the data
+file directly does not work: a writer that replaces the file swaps its
 inode mid-operation, and every lock held on the old inode goes stale. The
 sidecar is never replaced, so its inode is stable.
 
 The sidecar sits beside the **resolved** file, so a symlinked source is locked
 next to its target. That is also what makes a symlink and its target share one
 lock instead of two. A target outside the directories listed below gets no
-sidecar; see "Outside those directories" further down.
+new adjacent sidecar. Its runtime lock is described below.
 
 These files are created with mode `0600`, stay empty, and are **left in place
 on purpose**. memtomem never deletes them: removing a sidecar while any
@@ -877,17 +877,13 @@ memtomem process might take it re-introduces exactly the race the lock exists
 to prevent, since two processes would then lock two different files under one
 path and both believe they hold it.
 
-> **Read-only roots are not exempt (#2501).** Indexing a source under
-> `indexing.read_only_memory_dirs` still creates its sidecar beside it, so such
-> a root is not byte-for-byte untouched while it is being indexed. Two
-> consequences: the owning tool will show the sidecars, and a root on a
-> genuinely read-only mount (or a `0555` directory) cannot be indexed at all —
-> creating the sidecar fails first. A *refused* write leaves nothing behind;
-> this is about indexing, which is supposed to happen.
+Indexing a `read_only_memory_dirs` root and changing the namespaces of its
+chunks leave its directory entries untouched. This also works on a read-only
+mount or a directory with mode `0555`. An adjacent lock from an earlier
+indexing run is opened read-only and remains in place.
 
-You will see them in the directories memtomem keeps memory files in: a
-registered `memory_dirs` folder, a project's memory tier, a
-`read_only_memory_dirs` root and the upload directory, however the file was
+You will see new adjacent sidecars in writable `memory_dirs`, project memory
+tiers and the upload directory, however the file was
 indexed (the watcher, `mm index <path>`, a Reindex from the Web UI). That
 includes a source repository you registered as one of them. A directory scan
 there leaves one next to each file it selects
@@ -921,26 +917,25 @@ Sidecars are never indexed themselves:
 uses for atomic writes and backups; they are rejected on write surfaces and
 dropped with a warning if present in `config.json`).
 
-**Outside those directories, indexing creates no sidecar.** `mm index <path>`
-and the MCP `mem_index` tool accept any path, and renaming or assigning a
-namespace locks whichever files its chunks came from. For a file outside every
-configured root and the upload directory, those operations write nothing next
-to it. The lock they take for such a file is an empty file under the per-user
-runtime directory, named by a digest of the file's resolved path:
-`/tmp/memtomem-<euid>/source-locks/` on POSIX, `source-locks\` under
-`<LocalAppData>\Temp\memtomem-0\` on Windows (the directory
-[Uninstall](uninstall.md) describes).
+**Runtime locks.** `mm index <path>` and the MCP `mem_index` tool accept any
+path. Renaming or assigning a namespace locks whichever files its chunks came
+from. In a read-only or unmanaged directory these operations create no
+adjacent sidecar. Memory-file writers that acquire the adjacent sidecar take
+the same per-user runtime lock first. This includes a LangChain projection's
+first write, even if another process indexes that projection as read-only.
+The lock is named by a digest of the resolved source path in
+`/tmp/memtomem-<euid>/source-locks/` on POSIX or `source-locks\` under
+`<LocalAppData>\Temp\memtomem-0\` on Windows. If this lock cannot be
+acquired, the operation fails. Keep the runtime directory available to all
+processes of the user, and keep its locks in place while they are running.
 
-If a sidecar is already beside such a file, it is still locked as well, never
-recreated, and a symlink at that name is not followed. One can be there from
-an earlier memtomem version, or from something that writes the file under
-memtomem's lock, which still creates one: the LangGraph store's
-`add(file=...)` is an example.
-
-Two limits of the runtime-directory lock: every memtomem process must see the
-same `/tmp` (a service with a private `/tmp` does not share it), and a cleanup
-job that deletes files there while a memtomem process holds one breaks that
-one lock.
+**Sharing and upgrades.** Listing a root in `read_only_memory_dirs` explicitly
+selects existing-sidecar-only indexing. Concurrent writes to this root by a
+memtomem process outside the runtime lock's domain are **unsupported**. This
+includes older versions that use only the adjacent lock, other OS users or
+hosts, and processes with different runtime directories or mount paths.
+Pre-creating sidecars from the writable side can mitigate risk for peers
+that use them on a filesystem supporting advisory locks.
 
 **Keep them out of version control.** Add the pattern to the repository's
 `.gitignore`, or to your global excludes file

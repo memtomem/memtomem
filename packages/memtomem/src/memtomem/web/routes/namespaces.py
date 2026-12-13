@@ -157,7 +157,7 @@ async def rename_namespace(
             storage,
             namespace,
             body.new_name,
-            is_managed_source=index_engine.is_managed_source,
+            is_managed_source=index_engine.can_create_source_sidecar,
             merge=body.merge,
         )
     except NamespaceMutationBusyError as exc:
