@@ -41,6 +41,8 @@ from memtomem.tools.export_import import (
     import_chunks,
 )
 
+pytestmark = pytest.mark.usefixtures("cwd_outside_checkout")
+
 # Matches DEFAULT_PATTERNS: ``api_key=`` (pattern 0) and ``sk-…`` (pattern 2).
 _SECRET = "api_key=sk-abcdefghijklmnopqrstuvwxyz0123"
 _CLEAN = "# Notes\nOrdinary prose about caching, retries, and backoff.\n"
