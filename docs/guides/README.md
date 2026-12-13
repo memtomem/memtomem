@@ -62,6 +62,8 @@ guides are organized by outcome rather than by feature name.
 - **[Bounded chunking](bounded-chunking.md)** — exact token budgets from a
   local tokenizer, contextual chunk descriptions, and how each file type is
   split.
+- **[Korean keyword search](korean-keyword-search.md)** — keep every process
+  that opens a `kiwipiepy` store on the same tokenizer, with host notes.
 
 <a id="power-features"></a>
 ## Share and sync

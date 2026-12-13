@@ -3547,6 +3547,7 @@ def _stdio_help_registrations(expected: str) -> list[_Registration]:
 # and would skip these. A checkout test keeps the list complete.
 _REGISTRATION_README_FALLBACK = (
     _REPO_ROOT / "packages" / "memtomem-antigravity-plugin" / "README.md",
+    _REPO_ROOT / "packages" / "memtomem-openclaw-bundle" / "README.md",
     _REPO_ROOT / "packages" / "opencode-memtomem" / "README.md",
 )
 
