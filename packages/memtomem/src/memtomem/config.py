@@ -1766,7 +1766,10 @@ def _parse_saved_set_repr(value: str) -> list[str] | None:
 
     try:
         parsed = ast.literal_eval(match.group(1))
-    except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+    except Exception:
+        # literal_eval fails in many ways on hostile text (ValueError,
+        # TypeError, OverflowError, RecursionError, ...); any failure means
+        # "not a saved repr" and the value takes the normal list parsing.
         return None
     if not isinstance(parsed, set) or not all(isinstance(item, str) for item in parsed):
         return None

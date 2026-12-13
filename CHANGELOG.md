@@ -51,11 +51,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 - **A custom `indexing.supported_extensions` list survives saving another setting.** A settings
   save from the Web UI, `mm config set` or `mem_config` wrote the list to `config.json` as the
-  text `"frozenset({'.md', '.py'})"`. In 0.7.17 the next start ignored every `[indexing]` value in
-  `config.json` with a warning, so `memory_dirs` and the other indexing settings saved there fell
-  back to what defaults, `config.d` fragments or environment variables gave. Such saves now write
-  a JSON array, and a value already saved in that form loads as the list it names (an empty one
-  stays empty). A save made while those values were being ignored could drop them from the file,
+  text `"frozenset({'.md', '.py'})"`. In 0.7.17 the next start normally ignored every `[indexing]`
+  value in `config.json` with a warning, so `memory_dirs` and the other indexing settings saved
+  there fell back to what defaults, `config.d` fragments or environment variables gave. Such saves
+  now write a JSON array. A value still saved as that `frozenset(...)` text loads like the JSON
+  array it names, with the same normalization and reserved-suffix filtering (an empty one stays
+  empty). A save made while those values were being ignored could drop them from the file,
   so check `indexing.memory_dirs` and add any missing directory again.
 
 - **On Windows, a failed cleanup of an old credential copy no longer costs a rotated Notion

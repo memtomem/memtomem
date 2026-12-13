@@ -46,8 +46,9 @@ def test_unrelated_save_keeps_the_custom_extension_list(home: Path, saved: list[
 @pytest.mark.parametrize(
     "written,expected",
     [
-        ("frozenset({'.md', '.py'})", {".md", ".py"}),
         ("frozenset({'.go'})", {".go"}),
+        # Same load-time processing as a JSON array: case folded, reserved dropped.
+        ("frozenset({'.MD', '.lock'})", {".md"}),
     ],
 )
 def test_a_repr_saved_by_an_earlier_version_loads_as_its_list(
@@ -75,7 +76,13 @@ def test_the_loader_reads_an_empty_or_set_repr_as_saved(
 
 @pytest.mark.parametrize(
     "value",
-    ["frozenset({[]})", "frozenset({1, 2})", "frozenset({__import__('os')})", "frozenset({'a'"],
+    [
+        "frozenset({[]})",
+        "frozenset({1, 2})",
+        "frozenset({__import__('os')})",
+        "frozenset({'a'",
+        "frozenset({" + "9" * 320 + "+0j})",
+    ],
 )
 def test_a_malformed_repr_takes_normal_parsing_without_raising(value: str) -> None:
     constraint = FIELD_CONSTRAINTS["indexing.supported_extensions"]
