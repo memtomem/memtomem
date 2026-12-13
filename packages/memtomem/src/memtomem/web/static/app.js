@@ -1844,7 +1844,11 @@ function showToast(message, type = 'success', options = {}) {
   // fidelity (#1651). Mirrors the overview error tile's ``title=`` tooltip.
   if (options.title) msgSpan.title = options.title;
   toast.appendChild(msgSpan);
-  const delay = type === 'error' ? 5000 : 3000;
+  // Lengthy errors can include repair instructions. Give those more reading
+  // time while bounding how long a notification can stay in the stack.
+  const delay = type === 'error'
+    ? Math.min(60_000, Math.max(5_000, msgSpan.textContent.length * 60))
+    : 3_000;
   let timer;
   function dismiss() {
     clearTimeout(timer);
