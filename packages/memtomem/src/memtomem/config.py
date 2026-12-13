@@ -537,6 +537,8 @@ class IndexingConfig(ConfigModel):
         ``[indexing]`` section (including ``memory_dirs`` and
         ``exclude_patterns``). Explicit write rejection lives on
         ``FIELD_CONSTRAINTS["indexing.supported_extensions"]["write_validator"]``.
+        A list left empty only by that drop falls back to the defaults; a list that
+        was empty in the file stays empty.
         """
         if v is None or isinstance(v, (str, bytes)):
             return v
@@ -557,7 +559,11 @@ class IndexingConfig(ConfigModel):
                 dropped.append(norm)
                 continue
             kept.append(norm)
-        fell_back = not kept
+        # Only a list emptied by dropping reserved suffixes falls back to the
+        # defaults. A list that was already empty stays empty, so directory scans
+        # and watcher events admit no file, as before reserved suffixes were
+        # filtered here.
+        fell_back = bool(dropped) and not kept
         if dropped:
             key = frozenset(dropped) | ({"<fallback>"} if fell_back else set())
             if key not in _WARNED_DROPPED_EXTENSIONS:
