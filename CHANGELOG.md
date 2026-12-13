@@ -44,6 +44,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **On Windows, a failed cleanup of an old credential copy no longer costs a rotated Notion
+  refresh token (#3865).** A copy of the credential left by an earlier version is now removed before
+  the refresh request is sent, under the same lock. Before, the request went first and the
+  removal ran inside the save that followed, so a removal that failed left the old refresh token
+  stored after Notion had replaced it, and the connection had to be redone. When the removal
+  fails now, no request is sent and the stored connection is unchanged. A save that fails for
+  another reason after a refresh can still lose the rotated token, as before.
+- **On Windows, saving over a credential-store entry owned by another user name is reported
+  as a conflict (#3865).** Connecting a collection whose store slot holds an entry stored under a different
+  user name was reported as "The OS credential store is unavailable or locked", which retrying
+  or unlocking cannot fix. The error code is now `credential_conflict`; its message says the
+  slot is owned by a different user name, without naming that user name or the entry, and asks
+  you to check who owns it before reconnecting. memtomem still leaves the entry untouched.
 - **A keyed `mem_add` or `mem_batch_add` that is refused before its idempotency claim says
   when another call holds the key (#3984).** Both tools answer most refusals before they take
   the claim, so those refusals never have to release one, but the claim is also what tells a

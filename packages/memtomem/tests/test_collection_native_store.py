@@ -1,14 +1,16 @@
 """Windows collection credentials stay under one Credential Manager target (#3856)."""
 
+import json
 import sys
 import uuid
 from types import ModuleType, SimpleNamespace
 
+import httpx
 import pytest
 from click.testing import CliRunner
 
 from memtomem.cli import cli
-from memtomem.collections import credentials
+from memtomem.collections import credentials, notion_auth
 from memtomem.collections.common import CollectionError
 from memtomem.collections.native_store import WindowsVault
 
@@ -165,10 +167,88 @@ def test_a_target_owned_by_another_user_name_is_left_alone(manager):
     manager.put(PRIMARY, "someone-else", "theirs")
     manager.put(COMPOUND, "notion", '{"access_token": "older"}')
     before = {target: dict(entry) for target, entry in manager.targets.items()}
-    with pytest.raises(CollectionError):
+    with pytest.raises(CollectionError) as refused:
         credentials.replace("notion", {"access_token": "new"})
     assert manager.targets == before
     assert credentials.load("notion") is None
+    # Retrying or unlocking cannot fix this, so it is not reported as a store outage, and the
+    # message names neither the other user name nor the stored entry (#3865).
+    assert refused.value.code == "credential_conflict"
+    message = str(refused.value)
+    assert "different user name" in message
+    for leaked in ("someone-else", "theirs", PRIMARY, "unavailable or locked"):
+        assert leaked not in message
+
+
+EXPIRED = {"access_token": "old", "expires_at": 1, "refresh_token": "one", "client_id": "native"}
+
+
+def _token_endpoint(monkeypatch, handler):
+    client = httpx.Client
+    monkeypatch.setattr(
+        httpx, "Client", lambda **kwargs: client(transport=httpx.MockTransport(handler), **kwargs)
+    )
+
+
+def _rotated_reply():
+    return httpx.Response(
+        200,
+        json={
+            "access_token": "new",
+            "token_type": "bearer",
+            "refresh_token": "two",
+            "expires_in": 3600,
+        },
+    )
+
+
+def test_failed_legacy_cleanup_sends_no_refresh_request(manager, monkeypatch):
+    # A rotated refresh token cannot be stored when the cleanup before the write fails, and the
+    # one still stored is spent by the request (#3865).
+    manager.put(PRIMARY, "notion", json.dumps(EXPIRED))
+    manager.put(COMPOUND, "notion", '{"access_token": "older"}')
+    manager.fail.add(("CredDelete", COMPOUND))
+    before = {target: dict(entry) for target, entry in manager.targets.items()}
+    requests = []
+    _token_endpoint(monkeypatch, lambda req: requests.append(req) or _rotated_reply())
+    with pytest.raises(CollectionError) as refused:
+        notion_auth.usable_record(EXPIRED)
+    assert refused.value.code == "keyring_unavailable"
+    assert requests == []
+    assert manager.targets == before
+
+
+def test_legacy_copy_is_gone_before_the_refresh_request_is_sent(manager, monkeypatch):
+    manager.put(PRIMARY, "notion", json.dumps(EXPIRED))
+    manager.put(COMPOUND, "notion", '{"access_token": "older"}')
+    seen = []
+
+    def token(req):
+        seen.append(COMPOUND in manager.targets)
+        return _rotated_reply()
+
+    _token_endpoint(monkeypatch, token)
+    assert notion_auth.usable_record(EXPIRED)["refresh_token"] == "two"
+    assert seen == [False]
+    assert set(manager.targets) == {PRIMARY}
+    assert credentials.load("notion")["refresh_token"] == "two"
+
+
+def test_refresh_leaves_a_legacy_named_entry_of_another_user_name_alone(manager, monkeypatch):
+    manager.put(PRIMARY, "notion", json.dumps(EXPIRED))
+    manager.put(COMPOUND, "someone-else", "theirs")
+    manager.calls.clear()
+    seen = []
+
+    def token(req):
+        seen.append(("CredRead", COMPOUND) in manager.calls)
+        return _rotated_reply()
+
+    _token_endpoint(monkeypatch, token)
+    assert notion_auth.usable_record(EXPIRED)["refresh_token"] == "two"
+    assert seen == [True]
+    assert manager.targets[COMPOUND]["UserName"] == "someone-else"
+    assert manager.value(COMPOUND) == "theirs"
 
 
 @pytest.mark.parametrize("foreign", [PRIMARY, COMPOUND], ids=["primary", "compound"])
