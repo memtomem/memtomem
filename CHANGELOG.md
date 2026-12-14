@@ -13,6 +13,25 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   disk, so a reload no longer revalidates ~35 files. `index.html`, unversioned files and
   `--dev` mode stay `no-cache`. `/api` responses are unchanged.
 
+- **The Web UI explains a fresh install instead of failing quietly.** Until `mm init` has
+  run, Home shows a "Finish setting up memtomem" card with the command, a copy button and a
+  "Check again" button that re-reads the setup state, so running `mm init` in a terminal no
+  longer needs a page reload. A server started before `mm init` asks for a restart once init
+  has run, because storage and the embedding model are only set up at startup. The header shows "Keyword search" for the `none` embedding
+  provider instead of `none/unknown`, and the expected 409 from the indexing-status probe
+  no longer logs a console warning.
+
+### Fixed
+
+- **Web UI accessibility: axe-core reports no WCAG 2.2 AA violations on the prod tabs except
+  one.** The main tab row is inside a navigation landmark again, controls whose visible
+  text differed from their accessible name now start their name with that text (language
+  toggle, header status chip, Home quick actions, command-palette button), config inputs
+  are named by their row label, the sources filter has a label, the results divider reports
+  its width, and muted text and status badges meet 4.5:1 contrast in the light theme. The
+  remaining violation, action buttons nested inside a source group's `<summary>`, needs a
+  layout change and is tracked separately.
+
 ## [0.7.18] — 2026-12-14
 
 ### Upgrading

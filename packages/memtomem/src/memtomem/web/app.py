@@ -511,6 +511,11 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     failed = False
     body_cancelled = False
     app.state.startup_state = "starting"
+    # Storage and the embedder are built once below from whatever config
+    # exists now; hot reload swaps settings but not those. A server started
+    # before ``mm init`` must therefore be restarted once init has run
+    # (``/api/bootstrap`` reports ``restart_required``).
+    app.state.started_unconfigured = not (Path.home() / ".memtomem" / "config.json").exists()
     app.state.startup_reason_code = None
     app.state.startup_config_error = None
 

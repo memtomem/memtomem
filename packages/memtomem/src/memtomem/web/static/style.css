@@ -196,6 +196,10 @@ header h1 { font-size: 1.2rem; font-weight: 700; color: var(--accent); letter-sp
 }
 
 /* ── Tabs ── */
+/* ``role="tablist"`` on the <nav> itself erased the landmark, so the row
+   sits inside it. The wrapper is a plain block (not ``display: contents``,
+   which older WebKit drops from the accessibility tree). */
+.tab-nav-landmark { display: block; flex-shrink: 0; }
 .tab-nav {
   display: flex; gap: 2px;
   background: var(--surface); border-bottom: 1px solid var(--border);
@@ -250,7 +254,7 @@ header h1 { font-size: 1.2rem; font-weight: 700; color: var(--accent); letter-sp
 .settings-nav-btn .nav-labels { display: flex; flex-direction: column; gap: 1px; min-width: 0; flex: 1; }
 .settings-nav-btn .nav-label { font-size: 0.85rem; line-height: 1.25; }
 .settings-nav-btn .nav-sub { font-size: 0.68rem; color: var(--muted); line-height: 1.2; }
-.settings-nav-btn.active .nav-sub { color: var(--accent); opacity: 0.75; }
+.settings-nav-btn.active .nav-sub { color: var(--accent); }
 .settings-nav-btn.collapsed-member { display: none; }
 /* #1417: glance-level wiki-dirty dot. `display:block` so the empty span sizes
    (an inline span ignores width/height); `margin-left:auto` parks it at the
@@ -1373,7 +1377,7 @@ button:active { opacity: 0.7; }
   font-size: 11px; color: var(--muted); background: var(--bg);
   padding: 2px 8px; border-radius: 4px;
 }
-.config-readonly { opacity: 0.6; }
+.config-readonly { color: var(--muted); }
 .config-table { width: 100%; border-collapse: collapse; }
 .config-table td { padding: 5px 0; font-size: 0.84rem; vertical-align: middle; }
 .config-key { color: var(--muted); width: 50%; padding-right: 10px; }
@@ -1498,8 +1502,7 @@ button:active { opacity: 0.7; }
   border-bottom-color: var(--accent);
 }
 .sources-vendor-tab:focus-visible { outline-offset: -2px; }
-.sources-vendor-tab.sources-vendor-tab-empty { opacity: 0.55; }
-.sources-vendor-tab.sources-vendor-tab-empty.active { opacity: 0.85; }
+.sources-vendor-tab.sources-vendor-tab-empty:not(.active):not(:hover) { color: var(--muted); }
 .sources-vendor-tab-count {
   font-size: 0.68rem; color: var(--muted); font-family: var(--mono);
   padding: 1px 6px; border-radius: 10px;
@@ -2147,7 +2150,7 @@ select:focus-visible {
 /* ── A5: Empty State ── */
 .empty-state { flex-direction: column; gap: 6px; }
 .empty-state-icon { font-size: 1.6rem; opacity: 0.5; }
-.empty-state-hint { font-size: 0.78rem; color: var(--muted); opacity: 0.7; }
+.empty-state-hint { font-size: 0.78rem; color: var(--muted); }
 .empty-state-cta { font-size: 0.82rem; color: var(--accent); text-decoration: none; margin-top: 4px; }
 .empty-state-cta:hover { text-decoration: underline; }
 /* S1.5 — first-run welcome card inside the search empty panel */
@@ -2170,7 +2173,7 @@ select:focus-visible {
 .search-welcome-dismiss:hover { color: var(--text); }
 .search-welcome-title { margin: 0 0 6px; font-size: 1rem; font-weight: 600; }
 .search-welcome-intro { margin: 0 0 8px; font-size: 0.84rem; color: var(--muted); }
-.search-welcome-units { margin: 0 0 14px; font-size: 0.78rem; color: var(--muted); opacity: 0.85; line-height: 1.5; }
+.search-welcome-units { margin: 0 0 14px; font-size: 0.78rem; color: var(--muted); line-height: 1.5; }
 .search-welcome-actions { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; }
 .search-welcome-actions .btn-primary,
 .search-welcome-actions .btn-ghost { font-size: 0.82rem; padding: 6px 14px; }
@@ -2672,6 +2675,21 @@ body.show-retrieval-debug .score-detail-row[data-tooltip-debug]:hover::after {
 .home-layout > * { min-width: 0; max-width: 100%; }
 
 /* S2.3 — first-run orientation block (collapsible getting-started card). */
+.home-setup-callout {
+  background: var(--surface);
+  border: 1px solid var(--warning);
+  border-inline-start-width: 4px;
+  border-radius: 10px;
+  padding: 16px 18px;
+}
+.home-setup-title { margin: 0 0 6px; font-size: 1rem; font-weight: 600; color: var(--text); }
+.home-setup-body { margin: 0 0 12px; font-size: 0.86rem; color: var(--muted); }
+.home-setup-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.home-setup-command {
+  font-family: var(--mono); font-size: 0.9rem;
+  background: var(--code-bg); border: 1px solid var(--border);
+  border-radius: 6px; padding: 4px 10px; color: var(--text);
+}
 .home-orientation {
   background: var(--surface);
   border: 1px solid var(--border);
@@ -4962,11 +4980,11 @@ button.ctx-runtime-chip--greyed:focus-visible {
   --border: #d8deea;
   --border-strong: #bbc5d8;
   --text: #1b2433;
-  --muted: #5d687a;
+  --muted: #525d6f;
   --accent: #315fd5;
   --accent-rgb: 49, 95, 213;
   --accent-fill: var(--accent);
-  --green: #18794e;
+  --green: #146b44;
   --success-rgb: 24, 121, 78;
   --yellow: #8f5b00;
   --warning-rgb: 143, 91, 0;
@@ -5329,7 +5347,12 @@ textarea:focus-visible,
   .header-actions .btn-icon,
   #help-toggle { width: 44px; height: 44px; min-width: 44px; }
   .cmd-trigger-btn { width: 44px; height: 44px; min-width: 44px; padding: 0; justify-content: center; }
-  .cmd-trigger-label,
+  /* The label stays in the accessibility tree (it is the button's name);
+     only the shortcut hint is dropped. */
+  .cmd-trigger-label {
+    position: absolute; width: 1px; height: 1px; overflow: hidden;
+    clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap;
+  }
   .cmd-trigger-kbd { display: none; }
   .app-mode-toggle { min-height: 44px; }
   .tab-nav { padding: 0 var(--space-2); scroll-padding-inline: var(--space-2); }

@@ -1509,7 +1509,10 @@ async function _indexingHydrateFromServer() {
       _indexingPollUntilIdle();
     }
   } catch (err) {
-    // Soft-fail: server unavailable just leaves the indicator off.
+    // Soft-fail: server unavailable just leaves the indicator off. A 409 is
+    // the expected "not configured yet" answer (Home shows the setup
+    // callout for it), so it is not console noise.
+    if (err && err.status === 409) return;
     console.warn('[indexing-active]', err);
   }
 }
@@ -3088,7 +3091,7 @@ function _renderActivityMap(chunks, options) {
 
   // Grid of cells (7 rows x N cols, auto-flow column = weeks). Only dates
   // with activity become buttons, keeping keyboard navigation useful.
-  html += `<div class="activity-grid" style="grid-template-columns:repeat(${numWeeks},1fr)" aria-label="${escapeAttr(summaryAria)}">`;
+  html += `<div class="activity-grid" role="group" style="grid-template-columns:repeat(${numWeeks},1fr)" aria-label="${escapeAttr(summaryAria)}">`;
   cells.forEach(cell => {
     if (cell.isFuture || cell.isBeforeRange) {
       html += '<div class="activity-cell activity-empty"></div>';
@@ -4762,10 +4765,22 @@ const _RESULTS_WIDTH_LS_KEY = 'memtomem.results_width';
     }
   } catch (_err) { /* private mode */ }
 
+  // ``role="separator"`` that takes focus is a slider-like widget: it must
+  // report its range and current width to assistive tech.
+  function syncAria(w) {
+    const max = Math.max(250, Math.round(window.innerWidth * 0.6));
+    divider.setAttribute('aria-valuemin', '250');
+    divider.setAttribute('aria-valuemax', String(max));
+    if (Number.isFinite(w) && w > 0) {
+      divider.setAttribute('aria-valuenow', String(Math.min(max, Math.max(250, Math.round(w)))));
+    }
+  }
+
   function applyWidth(w, persist) {
     const clamped = Math.round(Math.max(250, Math.min(w, window.innerWidth * 0.6)));
     lastW = clamped;
     layout.style.setProperty('--results-width', clamped + 'px');
+    syncAria(clamped);
     if (persist) {
       try { localStorage.setItem(_RESULTS_WIDTH_LS_KEY, String(clamped)); } catch {}
     }
@@ -4792,7 +4807,11 @@ const _RESULTS_WIDTH_LS_KEY = 'memtomem.results_width';
   divider.addEventListener('dblclick', () => {
     layout.style.removeProperty('--results-width');
     try { localStorage.removeItem(_RESULTS_WIDTH_LS_KEY); } catch {}
+    syncAria(panel.offsetWidth);
   });
+  divider.addEventListener('focus', () => syncAria(panel.offsetWidth));
+  window.addEventListener('resize', () => syncAria(panel.offsetWidth));
+  syncAria(panel.offsetWidth);
 
   function onMove(e) {
     applyWidth(startW + (e.clientX - startX), false);
@@ -9234,11 +9253,74 @@ function _initHomeOrientation() {
   qs('home-orientation-add')?.addEventListener('click', () => activateTab('index'));
   qs('home-orientation-connect')?.addEventListener('click', () => activateTab('context-gateway'));
   qs('home-orientation-search')?.addEventListener('click', () => activateTab('search'));
+  qs('home-setup-copy')?.addEventListener('click', () => {
+    copyToClipboard(qs('home-setup-command')?.textContent?.trim() || 'mm init');
+  });
+  qs('home-setup-recheck')?.addEventListener('click', _recheckSetup);
+}
+
+// Setup callout: ``unconfigured`` asks for ``mm init``; ``restart_required``
+// (init ran after this server started) asks for a restart, since storage and
+// the embedder are only built at startup.
+const _SETUP_CALLOUT_STAGES = new Set(['unconfigured', 'restart_required']);
+
+function _syncSetupCallout(stage) {
+  const setup = qs('home-setup-callout');
+  if (!setup) return;
+  setup.hidden = !_SETUP_CALLOUT_STAGES.has(stage);
+  if (setup.hidden) return;
+  setup.querySelectorAll('.home-setup-variant').forEach(v => {
+    v.hidden = v.dataset.setupStage !== stage;
+  });
+  setup.setAttribute(
+    'aria-labelledby', stage === 'restart_required' ? 'home-setup-restart-title' : 'home-setup-title',
+  );
+  const initOnly = stage === 'unconfigured';
+  for (const id of ['home-setup-command', 'home-setup-copy']) {
+    const el = qs(id);
+    if (el) el.hidden = !initOnly;
+  }
+}
+
+// "Check again": ``mm init`` runs in a terminal, outside the page, so re-read
+// the bootstrap snapshot instead of asking for a reload. The button is never
+// disabled (that would drop keyboard focus); a re-entrant click is ignored.
+let _setupRecheckInFlight = false;
+async function _recheckSetup() {
+  if (_setupRecheckInFlight) return;
+  _setupRecheckInFlight = true;
+  const btn = qs('home-setup-recheck');
+  btn?.setAttribute('aria-busy', 'true');
+  try {
+    const bootstrap = await api('GET', '/api/bootstrap');
+    if (!bootstrap || typeof bootstrap.stage !== 'string') throw new Error('');
+    _applyBootstrapOrientation(bootstrap);
+    const stage = bootstrap.stage;
+    if (stage === 'unconfigured') {
+      showToast(t('home.setup.still_unconfigured'), 'warning');
+    } else if (stage === 'restart_required') {
+      showToast(t('home.setup.restart_toast'), 'warning');
+    } else if (stage === 'ready' || stage === 'needs_source') {
+      showToast(t('home.setup.done'), 'success');
+      // Pick up the settings ``mm init`` wrote (header, Sources, Index hints).
+      if (typeof fetchServerConfig === 'function') await fetchServerConfig();
+      loadDashboard();
+    } else {
+      // startup_unavailable / degraded: configured, but not healthy.
+      showToast(t(`home.orientation.state.${stage}`), 'warning');
+    }
+  } catch (err) {
+    showToast(err?.message || t('home.setup.check_failed'), 'error');
+  } finally {
+    btn?.removeAttribute('aria-busy');
+    _setupRecheckInFlight = false;
+  }
 }
 
 function _applyBootstrapOrientation(bootstrap) {
   if (!bootstrap || typeof bootstrap.stage !== 'string') return;
   STATE.bootstrap = bootstrap;
+  _syncSetupCallout(bootstrap.stage);
   const details = qs('home-orientation');
   const status = qs('home-orientation-status');
   let userCollapsedSession = false;
