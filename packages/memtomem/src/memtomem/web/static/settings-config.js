@@ -539,13 +539,29 @@ function _syncHeaderConfig() {
   if (!el) return;
   const parts = [];
   const emb = STATE.serverConfig?.embedding;
-  if (emb) parts.push(`${emb.provider || 'unknown'}/${emb.model || 'unknown'}`);
+  // Provider ``none`` is BM25-only: say what that means instead of the raw
+  // ``none/unknown`` pair. A provider with no model name shows alone.
+  if (emb) {
+    if (!emb.provider || emb.provider === 'none') {
+      // Fall back to English while the locale is still loading.
+      const key = 'header.sys_info.keyword_only';
+      const label = t(key);
+      parts.push(label && label !== key ? label : 'Keyword search');
+    }
+    else parts.push(emb.model ? `${emb.provider}/${emb.model}` : emb.provider);
+  }
   const stor = STATE.serverConfig?.storage;
   if (stor?.backend) parts.push(stor.backend);
   if (parts.length) {
     el.textContent = parts.join(' \u00B7 ');
     const tip = [];
-    if (emb) tip.push(`Embedding: ${emb.provider}/${emb.model} (${emb.dimension || '?'}d)`);
+    if (emb && emb.provider && emb.provider !== 'none') {
+      const model = emb.model ? `/${emb.model}` : '';
+      const dim = emb.dimension ? ` (${emb.dimension}d)` : '';
+      tip.push(`Embedding: ${emb.provider}${model}${dim}`);
+    } else if (emb) {
+      tip.push('Embedding: none (keyword search only)');
+    }
     if (stor?.backend) tip.push(`Storage: ${stor.backend}`);
     tip.push(t('header.sys_info_jump_title'));
     el.title = tip.join('\n');
