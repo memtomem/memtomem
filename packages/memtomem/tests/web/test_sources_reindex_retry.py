@@ -73,7 +73,7 @@ def test_sources_reindex_retries_when_local_indexing_flag_is_stale(page, mm_web_
           };
           STATE.indexing = true;
 
-          const group = document.createElement('details');
+          const group = document.createElement('div');
           group.className = 'source-group';
           const meta = document.createElement('span');
           meta.className = 'source-group-stats';

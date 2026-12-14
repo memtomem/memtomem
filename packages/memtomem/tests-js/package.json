@@ -2,15 +2,19 @@
   "name": "memtomem-tests-js",
   "private": true,
   "version": "0.0.0",
-  "description": "JS unit tests for memtomem web/static modules. See ./README.md.",
+  "description": "JS unit tests and ESLint for memtomem web/static modules. See ./README.md.",
   "type": "module",
   "scripts": {
-    "test": "vitest run"
+    "test": "vitest run",
+    "lint": "cd ../src/memtomem/web/static && eslint --max-warnings 0 -c ../../../../tests-js/eslint.config.mjs ."
   },
   "engines": {
     "node": "^22.22.2 || ^24.15.0 || >=26.0.0"
   },
   "devDependencies": {
+    "@eslint/js": "10.0.1",
+    "eslint": "10.17.0",
+    "globals": "17.15.0",
     "jsdom": "^31.1.0",
     "vitest": "5.1.2"
   },

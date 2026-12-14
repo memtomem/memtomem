@@ -101,7 +101,7 @@ def _open_sources_tab(page, base_url: str) -> None:
     page.goto(base_url, wait_until="domcontentloaded")
     page.locator('.tab-btn[data-tab="sources"]').click()
     page.wait_for_function(
-        'dir => !!document.querySelector(`#sources-list details.source-group[data-dir="${dir}"]`)',
+        'dir => !!document.querySelector(`#sources-list .source-group[data-dir="${dir}"]`)',
         arg=_VAULT,
         timeout=5_000,
     )
@@ -110,9 +110,9 @@ def _open_sources_tab(page, base_url: str) -> None:
 def _group_facts(page, directory: str) -> dict[str, object]:
     return page.evaluate(
         """dir => {
-          const g = document.querySelector(`#sources-list details.source-group[data-dir="${dir}"]`);
+          const g = document.querySelector(`#sources-list .source-group[data-dir="${dir}"]`);
           if (!g) return null;
-          const header = g.querySelector(':scope > summary');
+          const header = g.querySelector(':scope > .source-group-header');
           const pill = header.querySelector('.source-group-tier-pill');
           return {
             tier: pill ? pill.dataset.tier : null,
