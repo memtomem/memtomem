@@ -1973,15 +1973,20 @@ def _embedding_reset_target(state: dict) -> _EmbeddingResetTarget:
     instead would leave the store describing vectors nobody will write (#4077).
 
     Returns no embedding — with a reason — when that config cannot be trusted:
-    the saved file's embedding section was rejected, a rejected fragment left
-    the effective identity incomplete, or the effective config names an
-    identity the wizard did not save (an ``MEMTOMEM_EMBEDDING__*`` override,
-    say). Guessing either way would restamp the store with a policy the next
-    open disagrees with, which is the failure this reconciliation exists to
-    remove.
+    the saved file's embedding section was rejected, the effective identity is
+    incomplete (whether from a rejected fragment or an empty model for a real
+    provider), or the effective config names an identity the wizard did not
+    save (including whitespace-padded provider overrides that
+    :func:`~memtomem.embedding.factory.create_embedder` rejects). Guessing
+    either way would restamp the store with a policy the next open disagrees
+    with, which is the failure this reconciliation exists to remove.
     """
     from memtomem.config_signature import build_fresh_config
-    from memtomem.embedding.identity import embedding_identity_complete, same_embedding_model
+    from memtomem.embedding.identity import (
+        embedding_identity_complete,
+        embedding_identity_label,
+        same_embedding_model,
+    )
     from memtomem.errors import ConfigError
 
     chosen = EmbeddingConfig(
@@ -2005,23 +2010,37 @@ def _embedding_reset_target(state: dict) -> _EmbeddingResetTarget:
     rejected = [entry for entry in cfg.load_diagnostics if entry.section == "embedding"]
     effective = cfg.embedding
     saved_rejected = next((entry for entry in rejected if entry.layer == "config.json"), None)
-    if saved_rejected is not None or (
-        rejected and not embedding_identity_complete(effective.provider, effective.model)
-    ):
-        entry = saved_rejected or rejected[0]
-        reason = (
-            "the saved configuration rejects its own embedding section, so what "
-            "opens this database next is not what this run saved."
-            if saved_rejected is not None
-            else "a rejected config fragment left the effective embedding identity "
-            "incomplete, so what opens this database next is unknown."
-        )
+    if saved_rejected is not None:
         return _EmbeddingResetTarget(
-            reason=reason,
-            detail=f"{entry.path} ({entry.layer}): {entry.error}",
+            reason=(
+                "the saved configuration rejects its own embedding section, so what "
+                "opens this database next is not what this run saved."
+            ),
+            detail=f"{saved_rejected.path} ({saved_rejected.layer}): {saved_rejected.error}",
+        )
+    if not embedding_identity_complete(effective.provider, effective.model):
+        if rejected:
+            entry = rejected[0]
+            return _EmbeddingResetTarget(
+                reason=(
+                    "a rejected config fragment left the effective embedding identity "
+                    "incomplete, so what opens this database next is unknown."
+                ),
+                detail=f"{entry.path} ({entry.layer}): {entry.error}",
+            )
+        return _EmbeddingResetTarget(
+            reason=(
+                "the effective embedding identity is incomplete, so what opens this "
+                "database next cannot be stamped safely."
+            ),
+            detail=(
+                f"in effect: {embedding_identity_label(effective.provider, effective.model)} "
+                f"({effective.dimension}d, max_sequence_tokens={effective.max_sequence_tokens})"
+            ),
         )
     if (
-        (effective.provider or "").strip().lower() != (chosen.provider or "").strip().lower()
+        (effective.provider or "").lower() != (chosen.provider or "").lower()
+        or (effective.provider or "") != (effective.provider or "").strip()
         or not same_embedding_model(
             effective.provider, effective.model, chosen.provider, chosen.model
         )

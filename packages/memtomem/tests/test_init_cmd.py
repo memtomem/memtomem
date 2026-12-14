@@ -9018,6 +9018,121 @@ class TestReinstallEmbeddingReconciliation:
         assert self._chunk_contents(db_path) == ["stale fragment memo"]
         assert self._reopen(db_path, cfg)[0] is None
 
+    def test_padded_provider_env_leaves_existing_vectors_untouched(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A whitespace-padded provider override must not trigger or stamp a reset.
+
+        ``create_embedder`` only lowercases ``config.provider`` without stripping,
+        so ``MEMTOMEM_EMBEDDING__PROVIDER=" ONNX "`` fails when opening an
+        embedder. The reset guard must agree and leave existing vectors alone.
+        """
+        import asyncio
+
+        from memtomem.config import EmbeddingConfig, Mem2MemConfig, embedding_policy_fingerprint
+        from memtomem.embedding.factory import create_embedder
+        from memtomem.errors import ConfigError
+
+        home = self._wizard_home(monkeypatch, tmp_path)
+        db_path = home / ".memtomem" / "memtomem.db"
+        onnx_cfg = Mem2MemConfig(
+            embedding=EmbeddingConfig(provider="onnx", model="multilingual-e5-small", dimension=384)
+        )
+        asyncio.run(
+            self._seed_db(
+                db_path,
+                "onnx",
+                "multilingual-e5-small",
+                384,
+                policy_fingerprint=embedding_policy_fingerprint(onnx_cfg.embedding),
+                max_sequence_tokens=onnx_cfg.embedding.max_sequence_tokens,
+                content="padded provider memo",
+                embedding=[0.01] * 384,
+            )
+        )
+        before = self._meta_rows(db_path)
+        monkeypatch.setenv("MEMTOMEM_EMBEDDING__PROVIDER", " ONNX ")
+
+        result = self._run_wizard(home)
+
+        assert result.exit_code == 0, result.output
+        assert "left untouched" in result.output
+        assert "Vector index reset" not in result.output
+        assert self._meta_rows(db_path) == before
+
+        cfg = self._effective_config()
+        assert cfg.embedding.provider == " ONNX "
+        with pytest.raises(ConfigError):
+            create_embedder(cfg.embedding)
+
+        monkeypatch.delenv("MEMTOMEM_EMBEDDING__PROVIDER")
+        clean_cfg = self._effective_config()
+        mismatch, stored, coverage = self._reopen(db_path, clean_cfg)
+        assert mismatch is None, mismatch
+        assert stored["provider"] == "onnx"
+        assert coverage == {"total": 1, "with_dense": 1}
+
+    def test_empty_model_for_real_provider_leaves_existing_store_untouched(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An incomplete effective identity with no diagnostics must still block reset.
+
+        ``mm init --preset english --provider ollama --model ""`` records no
+        ``load_diagnostics`` entry yet leaves ``effective.model`` empty; the guard
+        must check completeness unconditionally instead of stamping an incomplete
+        or mismatched store.
+        """
+        import asyncio
+
+        from click.testing import CliRunner
+
+        from memtomem.cli.init_cmd import init
+        from memtomem.config import EmbeddingConfig, Mem2MemConfig, embedding_policy_fingerprint
+        from memtomem.config_signature import build_fresh_config
+
+        home = self._wizard_home(monkeypatch, tmp_path)
+        db_path = home / ".memtomem" / "memtomem.db"
+        onnx_cfg = Mem2MemConfig(
+            embedding=EmbeddingConfig(provider="onnx", model="multilingual-e5-small", dimension=384)
+        )
+        asyncio.run(
+            self._seed_db(
+                db_path,
+                "onnx",
+                "multilingual-e5-small",
+                384,
+                policy_fingerprint=embedding_policy_fingerprint(onnx_cfg.embedding),
+                max_sequence_tokens=onnx_cfg.embedding.max_sequence_tokens,
+                content="existing onnx memo",
+                embedding=[0.01] * 384,
+            )
+        )
+        before = self._meta_rows(db_path)
+        memory_dir = home / "memories"
+
+        result = CliRunner().invoke(
+            init,
+            ["--preset", "english", "--provider", "ollama", "--model", "", "--mcp", "skip"],
+            input=f"{memory_dir}\ny\ny\n",
+        )
+
+        assert result.exit_code == 0, result.output
+        assert "left untouched" in result.output
+        assert "incomplete" in result.output
+        assert "Vector index reset" not in result.output
+        assert self._meta_rows(db_path) == before
+
+        cfg = build_fresh_config(migrate=False, strict_overrides=False, quiet=True)
+        assert cfg.embedding.provider == "ollama"
+        assert cfg.embedding.model == ""
+        assert not [d for d in cfg.load_diagnostics if d.section == "embedding"]
+
+        mismatch, stored, coverage = self._reopen(db_path, onnx_cfg)
+        assert mismatch is None, mismatch
+        assert stored["provider"] == "onnx"
+        assert stored["model"] == "multilingual-e5-small"
+        assert coverage == {"total": 1, "with_dense": 1}
+
 
 class TestInitialSeedThreshold:
     """Opt-in initial-seed prompt at wizard end.
