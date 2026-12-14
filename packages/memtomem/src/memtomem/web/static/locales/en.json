@@ -757,7 +757,6 @@
   "settings.ctx.status_legend": "In sync — nothing to do. Out of sync — Push to update the runtime. Not in runtime — Push to add it. Not yet pulled — Pull to bring it into the Store.",
   "settings.ctx.simple_toggle": "Simple view",
   "settings.ctx.simple_toggle_tooltip": "Switch between the simplified overview and the full advanced controls.",
-  "settings.ctx.simple_toggle_aria": "Toggle the simplified Context Gateway view",
   "settings.ctx.simple_verdict_action": "Some items aren't in your tools yet — push them out.",
   "settings.ctx.simple_verdict_attention": "Some items need your attention — open Advanced to review.",
   "settings.ctx.simple_verdict_empty": "Nothing is stored for this project yet.",

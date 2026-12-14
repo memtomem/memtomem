@@ -113,7 +113,7 @@ def test_default_is_simple_verdict_and_rows_visible(page, mm_web_url: str) -> No
     """Default (no flag) is Simple (ADR-0026 D-F flipped 2026-06-18, reversible):
     the ``.ctx-simple`` class is on, the Simple verdict + per-type rows render,
     the Advanced nav / control bar / tile grid are CSS-hidden, and the toggle
-    reports its pressed state (Advanced stays one click away as the rollback)."""
+    records the Simple state (Advanced stays one click away as the rollback)."""
     _stub_overview(page)
     page.goto(mm_web_url)
     _open_context_gateway(page)
@@ -121,7 +121,7 @@ def test_default_is_simple_verdict_and_rows_visible(page, mm_web_url: str) -> No
 
     tab = page.locator("#tab-context-gateway")
     assert "ctx-simple" in (tab.get_attribute("class") or "")
-    assert page.locator("#ctx-mode-toggle").get_attribute("aria-pressed") == "true"
+    assert page.locator("#ctx-mode-toggle").get_attribute("data-simple") == "true"
 
     # CSS hides the Advanced surfaces (present in the DOM, display:none).
     assert page.locator("#tab-context-gateway .settings-nav").is_hidden()
@@ -159,7 +159,7 @@ def test_toggle_exits_to_advanced_then_back(page, mm_web_url: str) -> None:
         "() => !document.getElementById('tab-context-gateway').classList.contains('ctx-simple')",
         timeout=3_000,
     )
-    assert page.locator("#ctx-mode-toggle").get_attribute("aria-pressed") == "false"
+    assert page.locator("#ctx-mode-toggle").get_attribute("data-simple") == "false"
     # The toggle re-renders the Overview async (loadCtxOverview), so wait for the
     # Advanced grid to come back rather than asserting before the render lands.
     page.locator("#ctx-overview-content .ctx-overview-grid").wait_for(
@@ -172,7 +172,7 @@ def test_toggle_exits_to_advanced_then_back(page, mm_web_url: str) -> None:
     page.locator("#ctx-mode-toggle").click()
     page.locator(".ctx-overview-simple").wait_for(timeout=3_000)
     assert "ctx-simple" in (page.locator("#tab-context-gateway").get_attribute("class") or "")
-    assert page.locator("#ctx-mode-toggle").get_attribute("aria-pressed") == "true"
+    assert page.locator("#ctx-mode-toggle").get_attribute("data-simple") == "true"
     assert page.locator(".ctx-simple-row").count() == 5
 
 

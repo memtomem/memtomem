@@ -19,16 +19,15 @@ import json
 
 import pytest
 
-from .conftest import install_default_stubs
+from .conftest import goto_after_i18n_init, install_default_stubs
 
 pytestmark = pytest.mark.browser
 
 
 def _boot(page, mm_web_url: str) -> None:
     install_default_stubs(page)
-    page.goto(mm_web_url)
-    page.wait_for_selector(".tab-nav .tab-btn", timeout=5_000)
-    page.wait_for_function("() => document.getElementById('lang-toggle')?.textContent === 'EN'")
+    # Pin English and wait for the locale: the assertions read English names.
+    goto_after_i18n_init(page, mm_web_url, lang="en", probe_key="header.lang_toggle_aria")
 
 
 def test_tab_row_is_inside_a_navigation_landmark(page, mm_web_url: str) -> None:
@@ -36,10 +35,10 @@ def test_tab_row_is_inside_a_navigation_landmark(page, mm_web_url: str) -> None:
     nav = page.get_by_role("navigation", name="Main navigation")
     assert nav.count() == 1
     assert nav.get_by_role("tablist").count() == 1
-    # ``display: contents`` keeps the wrapper out of the layout.
+    # A plain block wrapper: older WebKit drops ``display: contents`` from the a11y tree.
     assert (
         page.evaluate("() => getComputedStyle(document.querySelector('.tab-nav-landmark')).display")
-        == "contents"
+        == "block"
     )
 
 
@@ -66,7 +65,7 @@ def test_header_sys_info_name_contains_visible_text(page, mm_web_url: str) -> No
         "**/api/config",
         lambda r: r.fulfill(status=200, content_type="application/json", body=json.dumps(config)),
     )
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en", probe_key="header.sys_info_jump_title")
     page.wait_for_function("() => !!document.getElementById('header-sys-info').textContent")
     text = page.text_content("#header-sys-info") or ""
     label = page.get_attribute("#header-sys-info", "aria-label") or ""
@@ -86,6 +85,35 @@ def test_results_divider_reports_its_value(page, mm_web_url: str) -> None:
     assert after > before or after == int(divider.get_attribute("aria-valuemax") or "0")
 
 
+def test_results_divider_value_never_exceeds_max(page, mm_web_url: str) -> None:
+    page.add_init_script("localStorage.setItem('memtomem.results_width', '5000')")
+    _boot(page, mm_web_url)
+    page.click('.tab-btn[data-tab="search"]')
+    divider = page.locator("#results-divider")
+    divider.focus()
+    now = int(divider.get_attribute("aria-valuenow") or "0")
+    assert now <= int(divider.get_attribute("aria-valuemax") or "0")
+    page.set_viewport_size({"width": 900, "height": 800})
+    page.wait_for_function(
+        "() => { const d = document.getElementById('results-divider');"
+        " return +d.getAttribute('aria-valuemax') === Math.max(250, Math.round(innerWidth * 0.6)); }"
+    )
+    assert int(divider.get_attribute("aria-valuenow") or "0") <= int(
+        divider.get_attribute("aria-valuemax") or "0"
+    )
+
+
+def test_activity_heatmap_is_a_group_not_an_image(page, mm_web_url: str) -> None:
+    """``role="img"`` would hide the day buttons inside the heatmap."""
+    from pathlib import Path
+
+    app_js = (
+        Path(__file__).resolve().parents[2] / "src" / "memtomem" / "web" / "static" / "app.js"
+    ).read_text(encoding="utf-8")
+    assert '<div class="activity-grid" role="group" ' in app_js
+    assert 'class="activity-grid" role="img"' not in app_js
+
+
 def test_sources_filter_has_a_label(page, mm_web_url: str) -> None:
     _boot(page, mm_web_url)
     assert page.get_attribute("#sources-filter", "aria-label") == "Filter sources"
@@ -101,12 +129,34 @@ def test_config_inputs_are_named_by_their_row(page, mm_web_url: str) -> None:
         "**/api/config",
         lambda r: r.fulfill(status=200, content_type="application/json", body=json.dumps(config)),
     )
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     page.click('.tab-btn[data-tab="settings"]')
     page.wait_for_selector("#cfg-embedding-batch_size", state="attached", timeout=5_000)
     labelled_by = page.get_attribute("#cfg-embedding-batch_size", "aria-labelledby")
     assert labelled_by == "cfglbl-embedding-batch_size"
     assert (page.text_content(f"#{labelled_by}") or "").strip()
+
+
+def test_multi_control_widget_is_a_labelled_group(page, mm_web_url: str) -> None:
+    """Exclude patterns holds several inputs plus a hidden one: the widget is
+    named as a group, and the hidden input does not take the label."""
+    install_default_stubs(page)
+    config = {
+        "embedding": {"provider": "none"},
+        "storage": {"backend": "sqlite"},
+        "indexing": {"exclude_patterns": []},
+    }
+    page.route(
+        "**/api/config",
+        lambda r: r.fulfill(status=200, content_type="application/json", body=json.dumps(config)),
+    )
+    goto_after_i18n_init(page, mm_web_url, lang="en")
+    page.click('.tab-btn[data-tab="settings"]')
+    page.wait_for_selector("#cfglbl-indexing-exclude_patterns", state="attached", timeout=5_000)
+    group = page.locator('[aria-labelledby="cfglbl-indexing-exclude_patterns"]')
+    assert group.count() == 1
+    assert group.get_attribute("role") == "group"
+    assert page.locator('input[type="hidden"][aria-labelledby]').count() == 0
 
 
 def test_config_guide_is_a_focusable_region(page, mm_web_url: str) -> None:

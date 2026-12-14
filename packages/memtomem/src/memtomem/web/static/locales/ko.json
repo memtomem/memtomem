@@ -757,7 +757,6 @@
   "settings.ctx.status_legend": "동기화됨 — 할 일 없음. 불일치 — 내보내기를 눌러 런타임을 업데이트. 런타임에 없음 — 내보내기를 눌러 추가. 아직 가져오지 않음 — 가져오기를 눌러 저장소로 가져오기.",
   "settings.ctx.simple_toggle": "간단히 보기",
   "settings.ctx.simple_toggle_tooltip": "간단한 개요와 전체 고급 컨트롤 사이를 전환합니다.",
-  "settings.ctx.simple_toggle_aria": "Context Gateway 간단히 보기 전환",
   "settings.ctx.simple_verdict_action": "아직 도구에 없는 항목이 있습니다 — 내보내세요.",
   "settings.ctx.simple_verdict_attention": "확인이 필요한 항목이 있습니다 — 고급에서 검토하세요.",
   "settings.ctx.simple_verdict_empty": "이 프로젝트에 저장된 항목이 아직 없습니다.",

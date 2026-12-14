@@ -196,9 +196,10 @@ header h1 { font-size: 1.2rem; font-weight: 700; color: var(--accent); letter-sp
 }
 
 /* ── Tabs ── */
-/* The landmark wrapper must not change layout: ``role="tablist"`` on the
-   row itself would erase the <nav> landmark, so the row sits inside it. */
-.tab-nav-landmark { display: contents; }
+/* ``role="tablist"`` on the <nav> itself erased the landmark, so the row
+   sits inside it. The wrapper is a plain block (not ``display: contents``,
+   which older WebKit drops from the accessibility tree). */
+.tab-nav-landmark { display: block; flex-shrink: 0; }
 .tab-nav {
   display: flex; gap: 2px;
   background: var(--surface); border-bottom: 1px solid var(--border);
@@ -1501,7 +1502,7 @@ button:active { opacity: 0.7; }
   border-bottom-color: var(--accent);
 }
 .sources-vendor-tab:focus-visible { outline-offset: -2px; }
-.sources-vendor-tab.sources-vendor-tab-empty { color: var(--muted); }
+.sources-vendor-tab.sources-vendor-tab-empty:not(.active):not(:hover) { color: var(--muted); }
 .sources-vendor-tab-count {
   font-size: 0.68rem; color: var(--muted); font-family: var(--mono);
   padding: 1px 6px; border-radius: 10px;
@@ -5331,7 +5332,12 @@ textarea:focus-visible,
   .header-actions .btn-icon,
   #help-toggle { width: 44px; height: 44px; min-width: 44px; }
   .cmd-trigger-btn { width: 44px; height: 44px; min-width: 44px; padding: 0; justify-content: center; }
-  .cmd-trigger-label,
+  /* The label stays in the accessibility tree (it is the button's name);
+     only the shortcut hint is dropped. */
+  .cmd-trigger-label {
+    position: absolute; width: 1px; height: 1px; overflow: hidden;
+    clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap;
+  }
   .cmd-trigger-kbd { display: none; }
   .app-mode-toggle { min-height: 44px; }
   .tab-nav { padding: 0 var(--space-2); scroll-padding-inline: var(--space-2); }

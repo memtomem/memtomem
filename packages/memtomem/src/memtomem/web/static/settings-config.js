@@ -656,11 +656,20 @@ async function loadConfig() {
           td.appendChild(_buildConfigInput(section, key, val));
           // Name the control by its row label so screen readers announce
           // "Batch Size" rather than an unlabeled spin button.
-          const control = td.querySelector(`[id="cfg-${section}-${key}"]`)
-            || td.querySelector('input, select, textarea');
-          if (control && !control.hasAttribute('aria-label')
-              && !control.hasAttribute('aria-labelledby')) {
-            control.setAttribute('aria-labelledby', labelId);
+          // Compare ids instead of building a selector from section/key.
+          const controlId = `cfg-${section}-${key}`;
+          const control = Array.from(td.querySelectorAll('[id]')).find(el => el.id === controlId);
+          const named = (el) => el.hasAttribute('aria-label') || el.hasAttribute('aria-labelledby');
+          if (control && control.type !== 'hidden') {
+            if (!named(control)) control.setAttribute('aria-labelledby', labelId);
+          } else {
+            // Custom widgets (exclude patterns, sliders) hold several controls:
+            // name the widget as a group so each control is announced in it.
+            const widget = td.firstElementChild;
+            if (widget && !widget.hasAttribute('role') && !named(widget)) {
+              widget.setAttribute('role', 'group');
+              widget.setAttribute('aria-labelledby', labelId);
+            }
           }
         }
         tr.appendChild(td);
