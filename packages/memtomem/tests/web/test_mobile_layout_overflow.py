@@ -10,21 +10,31 @@ from __future__ import annotations
 
 import pytest
 
-from .conftest import install_default_stubs
+from .conftest import goto_after_i18n_init, install_default_stubs
 
 pytestmark = pytest.mark.browser
 
-_PROD_TABS = ("home", "search", "sources", "context-gateway", "index", "settings")
+# Advanced mode (the autouse fixture's default) also shows Tags and Timeline.
+_PROD_TABS = (
+    "home",
+    "search",
+    "sources",
+    "context-gateway",
+    "index",
+    "tags",
+    "timeline",
+    "settings",
+)
 
 
 def _boot(page, mm_web_url: str, width: int) -> None:
     page.set_viewport_size({"width": width, "height": 844})
     install_default_stubs(page)
-    page.goto(mm_web_url)
-    page.wait_for_selector(".tab-nav .tab-btn", timeout=5_000)
+    # English labels are the longest the header has to fit.
+    goto_after_i18n_init(page, mm_web_url, lang="en")
 
 
-@pytest.mark.parametrize("width", [360, 390])
+@pytest.mark.parametrize("width", [320, 360, 390])
 def test_no_horizontal_overflow_on_any_tab(page, mm_web_url: str, width: int) -> None:
     _boot(page, mm_web_url, width)
     for tab in _PROD_TABS:
@@ -32,18 +42,22 @@ def test_no_horizontal_overflow_on_any_tab(page, mm_web_url: str, width: int) ->
         page.wait_for_timeout(200)
         metrics = page.evaluate(
             """() => ({
+                doc: document.documentElement.scrollWidth,
+                docScrolled: document.documentElement.scrollLeft,
                 body: document.body.scrollWidth,
                 header: document.querySelector('header').scrollWidth,
                 scrolled: document.body.scrollLeft,
                 vw: window.innerWidth,
             })"""
         )
+        assert metrics["doc"] <= metrics["vw"], (tab, metrics)
+        assert metrics["docScrolled"] == 0, (tab, metrics)
         assert metrics["header"] <= metrics["vw"], (tab, metrics)
         assert metrics["body"] <= metrics["vw"], (tab, metrics)
         assert metrics["scrolled"] == 0, (tab, metrics)
 
 
-@pytest.mark.parametrize("width", [360, 390])
+@pytest.mark.parametrize("width", [320, 360, 390])
 def test_header_controls_meet_target_size(page, mm_web_url: str, width: int) -> None:
     _boot(page, mm_web_url, width)
     sizes = page.evaluate(
@@ -69,10 +83,33 @@ def test_help_dot_keeps_a_small_visual_on_touch_widths(page, mm_web_url: str) ->
             tip.className = 'help-tip'; tip.tabIndex = 0; tip.textContent = 'i';
             document.querySelector('main').appendChild(tip);
             const cs = getComputedStyle(tip);
-            const out = {bg: cs.backgroundImage, w: tip.getBoundingClientRect().width};
+            const r = tip.getBoundingClientRect();
+            const out = {bg: cs.backgroundImage, w: r.width, h: r.height,
+                         ml: cs.marginLeft, mt: cs.marginTop};
             tip.remove();
             return out;
         }"""
     )
     assert style["bg"].startswith("radial-gradient"), style
-    assert style["w"] >= 44, style
+    # A 24px target (WCAG 2.2 AA) with no negative margins, so the dot's
+    # target cannot overlap a neighbouring control.
+    assert style["w"] >= 24 and style["h"] >= 24, style
+    assert not style["ml"].startswith("-") and not style["mt"].startswith("-"), style
+
+
+def test_source_group_actions_visible_on_phone_width(page, mm_web_url: str) -> None:
+    _boot(page, mm_web_url, 390)
+    opacity = page.evaluate(
+        """() => {
+            const header = document.createElement('summary');
+            header.className = 'source-group-header';
+            const actions = document.createElement('div');
+            actions.className = 'source-group-actions';
+            header.appendChild(actions);
+            document.querySelector('main').appendChild(header);
+            const o = getComputedStyle(actions).opacity;
+            header.remove();
+            return o;
+        }"""
+    )
+    assert opacity == "1"

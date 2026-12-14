@@ -5554,10 +5554,15 @@ button.ctx-global-count-btn:focus-visible {
    The header's six 44px controls overflowed a 390px viewport by 7px. The body
    then had a horizontal scroll range, and activating a tab scrolled it, which
    shifted every panel 7px off the left edge. Controls shrink to 40px (36px on
-   the narrowest phones), still well above the 24px WCAG 2.2 target minimum. */
+   the narrowest phones), still above the 24px WCAG 2.2 target minimum, and
+   the body clips instead of hiding overflow: ``overflow: clip`` makes no
+   scroll container, so nothing can scroll it sideways even if a wider font
+   or a longer label overflows the header again. */
+body { overflow: clip; }
 @media (max-width: 760px) {
   header { gap: var(--space-1); }
-  .header-actions { gap: 2px; padding-left: 0; border-left: 0; }
+  header h1 { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .header-actions { gap: 2px; padding-left: 0; border-left: 0; flex-shrink: 0; }
   .header-actions .btn-icon,
   #help-toggle,
   .cmd-trigger-btn { width: 40px; height: 40px; min-width: 40px; min-height: 40px; }
@@ -5566,26 +5571,33 @@ button.ctx-global-count-btn:focus-visible {
      buttons it reads as a stray box. */
   #lang-toggle { border-color: transparent; }
 
-  /* A 44px tap target, but the info dot stays a small dot: the old rule
-     painted the tinted background across the whole 44px box. Negative
-     margins keep the enlarged target from pushing the line apart. */
+  /* The 44px rule painted the info dot's tint across the whole box and,
+     with negative margins, would overlap neighbouring controls. A 24px
+     target (WCAG 2.2 SC 2.5.8 AA) with a 20px dot needs neither. */
   .help-tip[tabindex] {
+    min-width: 24px;
+    min-height: 24px;
     background: radial-gradient(circle, rgba(var(--accent-rgb), 0.15) 0 10px, transparent 10.5px);
-    margin: -14px -10px -14px -6px;
   }
 
   /* Touch screens have no hover, so the group actions were invisible yet
      still took the row's width, squeezing the folder name to an ellipsis.
-     Show them and let the row wrap under the name. */
+     Show them and let the row wrap under the name; the stats badge already
+     pushes itself and the actions to the right. */
   .source-group-header { flex-wrap: wrap; row-gap: 4px; }
   .source-group-dir { flex: 1 1 calc(100% - 24px); }
-  .source-group-actions { opacity: 1; margin-left: auto; }
+  .source-group-actions { opacity: 1; }
 }
 @media (max-width: 400px) {
   .header-actions .btn-icon,
   #help-toggle,
   .cmd-trigger-btn { width: 36px; height: 36px; min-width: 36px; min-height: 36px; }
 }
+@media (max-width: 340px) {
+  /* Help hints stay one keystroke (h) or a command-palette entry away. */
+  #help-toggle { display: none; }
+}
 @media (hover: none) {
-  .source-group-actions { opacity: 1; }
+  .source-group-actions,
+  .source-item-actions { opacity: 1; }
 }
