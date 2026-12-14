@@ -57,10 +57,11 @@ yet: see its row.
 
 For Claude Code, close every Claude session before `--apply`. Afterwards, `claude mcp list`
 must show only your entry. If the plugin's server (`plugin:memtomem:memtomem`) still
-connects, stop before the repair below. That happened with the plugin installed from a
-local directory marketplace (`claude plugin list` shows `Read from:` that directory):
-`keep-manual` emptied the installed copy's server list and `mm doctor` reported no
-conflict, but both servers still connected.
+connects, stop before the repair below. When the plugin is installed from a local
+directory marketplace (`claude plugin list` shows `Read from:` that directory),
+`mm doctor` reports an incomplete inspection (exit `2`) and refuses `--reconcile`,
+because Claude reads the plugin from that source directory rather than the cache;
+manage the duplicate manually and confirm with `claude mcp list`.
 
 A plugin update or reinstall can restore the bundled server entry. Afterwards, run the
 `mm doctor --mcp-client` check again on Claude Code, Antigravity and Codex, and check the

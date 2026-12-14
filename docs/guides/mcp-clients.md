@@ -1158,7 +1158,11 @@ than silently discarded when rewriting a file.
 
 Antigravity plugins must resolve beneath `~/.gemini/config/plugins/`; project and
 shared source directories, including Git worktrees inside that install directory,
-require manual review. A valid Antigravity manifest may omit `name` when its directory
+require manual review. Claude plugins installed from a local directory marketplace
+(when `claude plugin list --json` reports `readFromFolder` or `known_marketplaces.json`
+records a `directory` source) are loaded from that source directory rather than the
+plugin cache, so `mm doctor` reports an incomplete inspection (`2`) and refuses
+reconciliation rather than editing the cache or source checkout. A valid Antigravity manifest may omit `name` when its directory
 is named `memtomem`. Codex project/profile layers and
 memtomem plugin policy beyond boolean `enabled` are reported as incomplete. This
 includes [plugin-scoped MCP server policies](https://developers.openai.com/plugins/build/plugins#configure-installed-server-policy)
