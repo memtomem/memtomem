@@ -24,6 +24,7 @@ from memtomem.web.middleware.request_log import RequestLogMiddleware
 from memtomem.web.static_serving import wrap_static_app
 from memtomem.web.routes import (
     chunks,
+    client_errors,
     context_agents,
     context_commands,
     context_gateway,
@@ -100,6 +101,7 @@ _CSRF_ENFORCE_DISABLED: frozenset[str] = frozenset({"0", "false", "no", "off"})
 # ``data-ui-tier`` attributes in ``index.html`` must match.
 _PROD_ROUTERS: list[ModuleType] = [
     search,
+    client_errors,
     chunks,
     sources,
     system,

@@ -7,6 +7,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Changed
 
+- **Browser errors in the Web UI now reach the `mm web` log.** Uncaught script errors,
+  unhandled promise rejections and `/api` 5xx answers are posted to the same local server
+  (`POST /api/client-errors`, CSRF-guarded like every other write) and logged as one
+  `web.client_error` line at `WARNING`. A 5xx report carries the server's request ID, so it
+  lines up with the traceback. Reports never leave the machine; query strings on `/api`
+  URLs are cut, the home directory becomes `~`, secret-shaped text is masked, each error is
+  sent once per page load (at most 10), and the server logs at most 30 a minute.
+
 - **`mm web` tags every `/api` request with an ID and logs slow or failed requests.** Each
   `/api` response carries an `X-Request-ID` header, and a 500 response also returns it as
   `request_id`, so the error a user saw can be matched to its traceback. One `web.request`

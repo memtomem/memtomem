@@ -561,6 +561,18 @@ async function api(method, path, body, opts = {}) {
       ?? _nonEmptyString(nested.detail)
       ?? _nonEmptyString(res.statusText)
       ?? _requestFailedText(res.status);
+    // A server error is worth a line in the server log next to its
+    // traceback; the ID the server returned ties the two together.
+    if (res.status >= 500) {
+      reportClientError({
+        kind: 'api',
+        message: msg,
+        api_path: path,
+        status: res.status,
+        request_id: _nonEmptyString(err.request_id)
+          ?? _nonEmptyString(res.headers?.get?.('X-Request-ID')),
+      });
+    }
     // Thrown errors expose `.status` so callers can branch on HTTP code
     // (e.g. 404 → mark resource missing instead of generic toast).
     const apiErr = new Error(msg);
@@ -569,6 +581,89 @@ async function api(method, path, body, opts = {}) {
   }
   return res.json();
 }
+
+// Browser error reports. Uncaught script errors, unhandled rejections and
+// ``/api`` 5xx answers are posted to this same ``mm web`` server, which writes
+// them to its own log (``web/routes/client_errors.py``). Nothing goes anywhere
+// else. Each distinct error is sent once per page load and at most
+// ``_CLIENT_ERROR_MAX`` in all, query strings are cut before sending (the
+// server cuts them again), and the reporter never throws: a failed report is
+// dropped, never reported in turn.
+const _CLIENT_ERROR_MAX = 10;
+const _clientErrorSeen = new Set();
+
+function _clipText(v, n) {
+  if (v === undefined || v === null) return undefined;
+  const s = String(v);
+  return s.length > n ? s.slice(0, n) : s;
+}
+
+function _withoutQuery(v) {
+  return typeof v === 'string' ? v.replace(/[?#].*$/, '') : v;
+}
+
+function _intOrUndefined(v) {
+  return Number.isInteger(v) && v >= 0 ? v : undefined;
+}
+
+function reportClientError(report) {
+  try {
+    if (_clientErrorSeen.size >= _CLIENT_ERROR_MAX) return;
+    const key = [report.kind, report.message, report.source, report.line,
+      _withoutQuery(report.api_path), report.status].join('\u0000');
+    if (_clientErrorSeen.has(key)) return;
+    _clientErrorSeen.add(key);
+    const requestId = /^[A-Za-z0-9_-]{8,64}$/.test(report.request_id || '')
+      ? report.request_id : undefined;
+    const view = document.querySelector('.tab-btn[aria-selected="true"]')?.dataset?.tab;
+    const body = {
+      kind: report.kind,
+      message: _clipText(report.message, 1000) ?? '',
+      source: _clipText(_withoutQuery(report.source), 300),
+      line: _intOrUndefined(report.line),
+      column: _intOrUndefined(report.column),
+      stack: _clipText(report.stack, 4000),
+      api_path: _clipText(_withoutQuery(report.api_path), 300),
+      status: _intOrUndefined(report.status),
+      request_id: requestId,
+      view: /^[A-Za-z0-9_-]{1,40}$/.test(view || '') ? view : undefined,
+    };
+    csrfFetch(API + '/api/client-errors', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      keepalive: true,
+      signal: AbortSignal.timeout(5_000),
+    }).catch(() => {});
+  } catch {
+    // A reporter that throws would raise the very error it reports.
+  }
+}
+
+window.addEventListener('error', (ev) => {
+  reportClientError({
+    kind: 'error',
+    message: ev.message || ev.error?.message || 'Script error',
+    source: ev.filename,
+    line: ev.lineno,
+    column: ev.colno,
+    stack: ev.error?.stack,
+  });
+});
+
+window.addEventListener('unhandledrejection', (ev) => {
+  const reason = ev.reason;
+  // A cancelled request is not a fault.
+  if (reason?.name === 'AbortError') return;
+  const isError = reason instanceof Error
+    || (reason && typeof reason === 'object' && typeof reason.message === 'string');
+  reportClientError({
+    kind: 'unhandledrejection',
+    message: isError ? `${reason.name || 'Error'}: ${reason.message}` : String(reason),
+    stack: isError ? reason.stack : undefined,
+    status: isError ? reason.status : undefined,
+  });
+});
 
 // CSRF-protected POST SSE transport. Fetch is required because EventSource
 // cannot carry either the CSRF header or the IndexRequest JSON body.
