@@ -3757,7 +3757,7 @@ async function doSearch() {
     list.innerHTML = '';
     hide(qs('results-empty'));
     show(list);
-    list.innerHTML = emptyState('⚠', 'Search failed', escapeHtml(err.message));
+    list.innerHTML = emptyState('⚠', t('search.failed'), escapeHtml(err.message));
     // #results-empty is now hidden, so the sibling welcome card must hide too.
     _syncWelcomeVisibility();
     if (!_hasUnsavedDetailDraft()) clearDetail();
@@ -4094,8 +4094,8 @@ function renderResults(results, retrievalStats, { keepDetail = false } = {}) {
     hide(qs('load-more-row'));
     show(empty);
     empty.innerHTML = !_hasSearchAxis()
-      ? emptyState('🔍', 'Enter a query to search', '<kbd>/</kbd> focus · <kbd>j</kbd>/<kbd>k</kbd> navigate · <kbd>p</kbd> pin · <kbd>c</kbd> copy')
-      : emptyState('○', 'No results found', 'Try different keywords or filters');
+      ? emptyState('🔍', t('search.empty_text'), '<kbd>/</kbd> focus · <kbd>j</kbd>/<kbd>k</kbd> navigate · <kbd>p</kbd> pin · <kbd>c</kbd> copy')
+      : emptyState('○', t('search.no_results'), t('search.no_results_hint'));
     _syncWelcomeVisibility();
     if (!preserveDetail) clearDetail();
     return;
