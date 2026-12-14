@@ -348,7 +348,14 @@ def _run_foreground(config: _WebRunConfig) -> None:
     import asyncio
     import uvicorn
 
+    from memtomem.server.lifespan import _setup_logging
     from memtomem.web.app import _lifespan, create_app
+
+    # Same handler setup as the MCP server, so ``MEMTOMEM_LOG_LEVEL`` /
+    # ``MEMTOMEM_LOG_FORMAT`` apply to ``mm web`` too. Without it, memtomem's
+    # own records below WARNING (``web.request`` 4xx lines, CSRF audit lines)
+    # reach no handler at all.
+    _setup_logging()
 
     click.echo(
         f"Starting memtomem Web UI at http://{config.host}:{config.port} (mode={resolved_mode})"
