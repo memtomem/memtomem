@@ -707,25 +707,34 @@ mark {
 .sources-ns-chip-clear:hover { color: var(--text); }
 
 /* ── Source tree view (D) ── */
-/* ``.source-group-memory`` is a ``<details>`` element. The summary
-   carries the dir label, status badge, and hover-revealed actions; the
-   native disclosure marker is replaced by a ``::before`` triangle
-   matching the vendor group's style for a consistent flip animation. */
+/* ``.source-group-memory`` is a disclosure: ``.source-group-header`` is a
+   row with the ``.source-group-toggle`` button (dir label, pills, status
+   badge) beside the hover-revealed actions, which must not sit inside the
+   toggle (axe ``nested-interactive``). The ``::before`` triangle matches
+   the vendor group's ``<summary>`` so both levels flip the same way. A
+   collapsed group hides every child but its header. */
 .source-group { margin-bottom: 10px; }
 .source-group-header {
   display: flex; align-items: center; gap: 6px;
   padding: 4px 8px; margin-bottom: 3px;
-  cursor: pointer; user-select: none;
-  list-style: none;
+  user-select: none;
 }
-.source-group-header::-webkit-details-marker { display: none; }
-.source-group-header::before {
+.source-group-toggle {
+  display: flex; align-items: center; gap: 6px;
+  flex: 1 1 auto; min-width: 0;
+  padding: 0; margin: 0; border: 0; background: none;
+  font: inherit; color: inherit; text-align: left;
+  cursor: pointer;
+}
+.source-group-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 3px; }
+.source-group-toggle::before {
   content: '▸';
   font-size: 0.62rem; color: var(--muted); width: 10px;
   transition: transform 0.12s ease;
   flex-shrink: 0;
 }
-.source-group-memory[open] > .source-group-header::before { transform: rotate(90deg); }
+.source-group-memory.is-open > .source-group-header .source-group-toggle::before { transform: rotate(90deg); }
+.source-group-memory:not(.is-open) > :not(.source-group-header) { display: none; }
 .source-group-dir { font-family: var(--mono); font-size: 0.7rem; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }
 .source-group-count { font-size: 0.68rem; color: var(--muted); background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 1px 6px; flex-shrink: 0; margin-left: 6px; }
 
@@ -5611,8 +5620,9 @@ body { overflow: clip; }
      Show them and let the row wrap under the name; the stats badge already
      pushes itself and the actions to the right. */
   .source-group-header { flex-wrap: wrap; row-gap: 4px; }
+  .source-group-toggle { flex-wrap: wrap; row-gap: 4px; }
   .source-group-dir { flex: 1 1 calc(100% - 24px); }
-  .source-group-actions { opacity: 1; }
+  .source-group-actions { opacity: 1; margin-left: auto; }
 }
 @media (max-width: 400px) {
   .header-actions .btn-icon,

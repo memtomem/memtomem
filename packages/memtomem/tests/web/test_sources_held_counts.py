@@ -118,7 +118,7 @@ def _open_sources_tab(page, base_url: str, extra: list[dict[str, object]] | None
     goto_after_i18n_init(page, base_url, probe_key="sources.memory_dirs.status_held_title")
     page.locator('.tab-btn[data-tab="sources"]').click()
     page.wait_for_function(
-        'dir => !!document.querySelector(`#sources-list details.source-group[data-dir="${dir}"]`)',
+        'dir => !!document.querySelector(`#sources-list .source-group[data-dir="${dir}"]`)',
         arg=_MIXED,
         timeout=5_000,
     )
@@ -127,9 +127,9 @@ def _open_sources_tab(page, base_url: str, extra: list[dict[str, object]] | None
 def _group(page, directory: str) -> dict[str, object] | None:
     return page.evaluate(
         """dir => {
-          const g = document.querySelector(`#sources-list details.source-group[data-dir="${dir}"]`);
+          const g = document.querySelector(`#sources-list .source-group[data-dir="${dir}"]`);
           if (!g) return null;
-          const header = g.querySelector(':scope > summary');
+          const header = g.querySelector(':scope > .source-group-header');
           const stats = header.querySelector('.source-group-stats');
           const note = g.querySelector(':scope > .source-group-held-note');
           return {
@@ -210,7 +210,7 @@ def test_headerless_layouts_list_nothing_for_an_all_held_root(
     else:
         page.evaluate("(by) => { STATE.sourcesSortBy = by; loadSources(); }", layout)
     page.wait_for_function(
-        """() => !document.querySelector('#sources-list details.source-group')
+        """() => !document.querySelector('#sources-list .source-group')
             && !!document.querySelector('#sources-list .source-item')""",
         timeout=5_000,
     )
@@ -236,8 +236,8 @@ def test_reindex_progress_keeps_the_hidden_note(page, mm_web_url: str) -> None:
             return new Promise((resolve) => { finish = resolve; });
           };
           const group = document.querySelector(
-            `#sources-list details.source-group[data-dir="${dir}"]`);
-          const header = group.querySelector(':scope > summary');
+            `#sources-list .source-group[data-dir="${dir}"]`);
+          const header = group.querySelector(':scope > .source-group-header');
           const btn = header.querySelector('.source-group-actions button:nth-child(2)');
           const stats = header.querySelector('.source-group-stats');
           const before = stats.textContent;
@@ -286,9 +286,9 @@ def test_a_missing_root_with_held_sources_keeps_the_hidden_note(page, mm_web_url
     )
     got = page.evaluate(
         """dir => {
-          const g = document.querySelector(`#sources-list details.source-group[data-dir="${dir}"]`);
+          const g = document.querySelector(`#sources-list .source-group[data-dir="${dir}"]`);
           if (!g) return null;
-          const stats = g.querySelector(':scope > summary .source-group-stats');
+          const stats = g.querySelector(':scope > .source-group-header .source-group-stats');
           const note = g.querySelector(':scope > .source-group-held-note');
           return {
             stats: stats ? stats.textContent : null,
