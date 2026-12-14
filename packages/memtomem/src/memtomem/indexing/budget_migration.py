@@ -28,6 +28,7 @@ from memtomem.indexing.engine import (
 )
 from memtomem.indexing.privacy_projection import POLICY_VERSION
 from memtomem.models import Chunk
+from memtomem.storage.sqlite_helpers import sqlite_file_uri
 
 
 def digest(value: Any) -> str:
@@ -192,7 +193,7 @@ def make_plan(config: Any, omitted: set[str]) -> dict[str, Any]:
         db_path=str(path),
         config_hash=digest(config.model_dump(mode="python")),
     )
-    with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as db:
+    with sqlite3.connect(sqlite_file_uri(path, mode="ro"), uri=True) as db:
         for entry in plan["reindex"]:
             entry["state_hash"] = state_hash(db, Path(entry["source"]))
     plan["manifest_id"] = digest(plan)
@@ -271,7 +272,7 @@ async def apply_plan(config: Any, plan: dict[str, Any], report: Path) -> dict[st
     backup = report.with_name("before-budget-migration-" + stamp + ".db")
     fd = os.open(backup, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     os.close(fd)
-    with sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True) as src:
+    with sqlite3.connect(sqlite_file_uri(db_path, mode="ro"), uri=True) as src:
         with sqlite3.connect(backup) as dst:
             src.backup(dst)
     # Process-local controls only. Persisted configuration is never rewritten.

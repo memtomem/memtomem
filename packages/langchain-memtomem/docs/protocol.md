@@ -149,8 +149,15 @@ An item mutation or repair takes `async_writable_memory_file_lock` from
 `memtomem.runtime.files` on the projection path. This takes the runtime
 lock before creating or opening the adjacent sidecar. A protected index
 using the same runtime can therefore exclude the first projection write
-even when the sidecar does not exist yet. With an older core that exposes
-only the adjacent lock, the adapter uses that core's adjacent-lock protocol.
+even when the sidecar does not exist yet. "The same runtime" means the same
+OS user and host, the same memtomem runtime directory, and the same resolved
+projection path (ADR-0047); concurrent writes from outside that domain are
+unsupported. A runtime directory that cannot be used fails the mutation with
+`OSError`; nothing falls back to the adjacent lock alone. With an older core
+that exposes only the adjacent lock, the adapter uses that core's
+adjacent-lock protocol, which does not reliably exclude a memtomem 0.7.18
+read-only index of the projections: such an index honours a lock file beside
+the projection only if one already exists when it looks.
 
 The store keeps the projection locks through `index_file(lock_held=True)`,
 which proceeds to the engine lock and storage. Two store instances sharing
@@ -168,8 +175,9 @@ cancellation there leaves the item non-whole and repairable.
 Timeouts: `put`, `delete` and open-time repair wait
 `CRUD_SIDECAR_LOCK_BUDGET_S` (5 s, memtomem's own CRUD budget). A query search
 that finds a disagreeing item waits `SEARCH_REPAIR_LOCK_S` (0.25 s) and skips
-the item when the lock is still held, because a held lock means a writer is
-mid-mutation and the item will disagree until it finishes.
+the item when the lock is still held: the holder is a writer mid-mutation,
+after which the item agrees again, or, with memtomem 0.7.18 or later, an index
+of the projection, and the search does not wait for either.
 
 ## Put
 
@@ -460,6 +468,14 @@ What the store still reads or writes outside root, by design:
   registry. That takes the registry's lock file in memtomem's runtime directory
   (`/tmp/memtomem-<uid>` on POSIX, created if missing), and it removes aged
   stale entries from every registry root it reads. A fresh `index.db` takes no migration.
+- **Item runtime locks** (memtomem 0.7.18 or later): every item write and
+  repair takes a lock file for the item's projection under `source-locks/` in
+  memtomem's runtime directory, created if missing, before the lock file
+  beside the projection. `open` takes one per existing item on every
+  open, since it repairs each item under its lock; an empty store takes the
+  first on its first attempted item mutation, a `delete` of a missing key
+  included. See the lock section above for
+  what they exclude.
 
 ## Measurements
 
