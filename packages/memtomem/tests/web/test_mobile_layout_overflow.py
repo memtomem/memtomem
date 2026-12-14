@@ -123,7 +123,7 @@ def test_source_group_actions_visible_on_phone_width(page, mm_web_url: str) -> N
     _boot(page, mm_web_url, 390)
     opacity = page.evaluate(
         """() => {
-            const header = document.createElement('summary');
+            const header = document.createElement('div');
             header.className = 'source-group-header';
             const actions = document.createElement('div');
             actions.className = 'source-group-actions';
