@@ -650,7 +650,7 @@ def _spawn_background(config: _WebRunConfig, log_file: Path | None) -> None:
             message = f"{message}\n\nLast log output:\n{shown_tail}"
         raise click.ClickException(message)
 
-    click.echo(f"started pid={child.pid} port={port} log={log_path}")
+    click.echo(f"started pid={child.pid} port={port} log={_shown(log_path)}")
     if config.open_browser:
         import webbrowser
 

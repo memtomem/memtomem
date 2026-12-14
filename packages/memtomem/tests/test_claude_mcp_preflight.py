@@ -891,3 +891,103 @@ def test_unresolved_tool_policy_never_supplies_a_usable_connection(sandbox, poli
     assert "skills_only" not in result.output and "reconcile_noop" not in result.output
     assert not json.loads(result.output)["reusable_registration"]
     assert all(p.read_bytes() == raw for p, raw in before.items())
+
+
+@pytest.mark.parametrize("choice", ["keep-manual", "keep-plugin"])
+def test_local_directory_marketplace_read_from_folder_is_incomplete_and_refuses_reconcile(
+    sandbox, choice
+):
+    cache_root = plugin(sandbox)
+    checkout = sandbox.home / "checkout/packages/memtomem-claude-plugin"
+    write(checkout / ".claude-plugin/plugin.json", {"name": "memtomem"})
+    write(checkout / ".mcp.json", {"mcpServers": {"memtomem": pinned()}})
+    sandbox.rows[0]["readFromFolder"] = str(checkout)
+    manual(sandbox)
+    before = {p: p.read_bytes() for p in sandbox.home.rglob("*.json")}
+    report = checks.inspect_claude_mcp()
+    assert report.exit_code == 2
+    assert not report.complete
+    assert not report.reusable
+    assert not ({"native_dedup", "plugin_install_risk", "skills_only"} & codes(report))
+    assert any("local directory marketplace" in f["message"] for f in report.findings)
+    result = CliRunner().invoke(
+        cli, ["doctor", "--mcp-client", "claude", "--reconcile", choice, "--apply", "--json"]
+    )
+    assert result.exit_code == 2, result.output
+    payload = json.loads(result.output)
+    assert payload["status"] == "incomplete"
+    assert any(f["code"] == "reconcile_refused" for f in payload["findings"])
+    assert (cache_root / ".mcp.json").read_bytes() == before[cache_root / ".mcp.json"]
+    assert all(p.read_bytes() == raw for p, raw in before.items())
+    init_result = CliRunner().invoke(cli, ["init", "--non-interactive", "--mcp", "claude"])
+    assert init_result.exit_code == 2
+
+
+def test_known_marketplaces_directory_source_is_incomplete_even_without_read_from_folder(
+    sandbox, monkeypatch
+):
+    custom = sandbox.home / "custom-claude"
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(custom))
+    cache_root = plugin(sandbox)
+    manual(sandbox, entry=pinned())
+    # Move .claude.json into CLAUDE_CONFIG_DIR so custom config_dir holds the manual entry.
+    write(custom / ".claude.json", json.loads((sandbox.home / ".claude.json").read_text()))
+    write(
+        custom / "plugins/known_marketplaces.json",
+        {
+            "memtomem": {
+                "source": {"source": "directory", "path": str(sandbox.home / "checkout")},
+                "installLocation": str(sandbox.home / "checkout"),
+            }
+        },
+    )
+    before_cache = (cache_root / ".mcp.json").read_bytes()
+    result = CliRunner().invoke(
+        cli,
+        ["doctor", "--mcp-client", "claude", "--reconcile", "keep-manual", "--apply", "--json"],
+    )
+    assert result.exit_code == 2, result.output
+    payload = json.loads(result.output)
+    assert payload["status"] == "incomplete"
+    assert "native_dedup" not in {f["code"] for f in payload["findings"]}
+    assert any(f["code"] == "reconcile_refused" for f in payload["findings"])
+    assert (cache_root / ".mcp.json").read_bytes() == before_cache
+
+
+def test_known_marketplaces_github_source_keeps_cache_reconciliation(sandbox):
+    cache_root = plugin(sandbox)
+    manual(sandbox)
+    write(
+        sandbox.home / ".claude/plugins/known_marketplaces.json",
+        {
+            "memtomem": {
+                "source": {"source": "github", "repo": "memtomem/memtomem"},
+            }
+        },
+    )
+    result = CliRunner().invoke(
+        cli,
+        ["doctor", "--mcp-client", "claude", "--reconcile", "keep-manual", "--apply", "--json"],
+    )
+    assert result.exit_code == 0, result.output
+    assert json.loads((cache_root / ".mcp.json").read_text()) == {"mcpServers": {}}
+
+
+def test_corrupt_known_marketplaces_fails_closed_without_secret_leak(sandbox):
+    plugin(sandbox)
+    marketplaces = sandbox.home / ".claude/plugins/known_marketplaces.json"
+    marketplaces.parent.mkdir(parents=True, exist_ok=True)
+    marketplaces.write_text('{"secret": "do-not-leak",', encoding="utf-8")
+    report = checks.inspect_claude_mcp()
+    assert report.exit_code == 2
+    assert "do-not-leak" not in json.dumps(report.payload())
+
+
+def test_disabled_local_directory_plugin_stays_disabled(sandbox):
+    plugin(sandbox, enabled=False)
+    sandbox.rows[0]["readFromFolder"] = str(
+        sandbox.home / "checkout/packages/memtomem-claude-plugin"
+    )
+    report = checks.inspect_claude_mcp()
+    assert report.exit_code == 0
+    assert "plugin_disabled" in codes(report)
