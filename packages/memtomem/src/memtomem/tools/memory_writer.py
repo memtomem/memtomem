@@ -280,6 +280,16 @@ def format_entry_block(
     )
 
 
+def _split_leading_h2(stripped: str) -> tuple[str, str]:
+    """Split a ``## ``-prefixed entry into its first line and remaining body."""
+    match = re.match(r"^([^\r\n]*)(?:\r\n|\r|\n)(.*)$", stripped, re.DOTALL)
+    if match is None:
+        return stripped, ""
+    heading = match.group(1)
+    body = re.sub(r"^(?:[ \t]*(?:\r\n|\r|\n))+", "", match.group(2))
+    return heading, body
+
+
 def _render_entry_block(
     content: str,
     title: str | None,
@@ -291,10 +301,14 @@ def _render_entry_block(
     """The block for one entry, with the generated parts supplied by the caller."""
     tag_line = f"\n> tags: {json.dumps(list(tags), ensure_ascii=False)}" if tags else ""
 
-    # Skip heading if content already starts with one (e.g., from a template)
+    # Place the header under content's own leading ``## `` heading so the
+    # chunker reads it for this entry rather than the preceding section (#2762).
     stripped = content.strip()
     if stripped.startswith("## "):
-        return f"\n> created: {created}{tag_line}\n\n{stripped}\n"
+        heading, body = _split_leading_h2(stripped)
+        if body:
+            return f"\n{heading}\n\n> created: {created}{tag_line}\n\n{body}\n"
+        return f"\n{heading}\n\n> created: {created}{tag_line}\n"
     heading = f"## {title}" if title else untitled_heading()
     return f"\n{heading}\n\n> created: {created}{tag_line}\n\n{stripped}\n"
 

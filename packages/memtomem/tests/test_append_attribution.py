@@ -203,19 +203,37 @@ class TestAttributed:
 
     @pytest.mark.asyncio
     async def test_an_untagged_heading_led_entry_in_a_new_file(self, stack):
-        # The entry's header goes above its own ``## `` heading (#2762), and the
-        # block's leading blank line opens the file: one chunk from line 1, whose
-        # first line holds no text but is still the append's. (A ``> tags:``
-        # line makes the header a section of its own, and the chunk starts at
-        # the heading.)
+        # The entry's header goes under its own ``## `` heading (#2762), so the
+        # heading sits at line 2 right after the block's leading blank line.
         comp, engine, path = stack
         stats = await _append(engine, path, "## Mine\n\nzqmine body.")
 
         chunk_id = await _id_holding(comp, path, "zqmine")
         (chunk,) = [c for c in await _rows(comp, path) if c.id == chunk_id]
-        assert chunk.metadata.start_line == 1
+        assert chunk.metadata.start_line == 2
         assert stats.appended_chunk_ids == (chunk_id,)
         assert stats.appended_attribution == "exact"
+
+    @pytest.mark.asyncio
+    async def test_a_heading_led_entry_after_an_earlier_section_stays_exact(self, stack):
+        # #2762: the header is written under the entry's own ``## `` heading,
+        # so the preceding section is untouched and keeps its id and tags.
+        comp, engine, path = stack
+        engine._config.min_chunk_tokens = 0
+        path.write_text("## Earlier\n\nzqearlier body.\n", encoding="utf-8")
+        await engine.index_file(path, ingress_guarded=True)
+        earlier_id = await _id_holding(comp, path, "zqearlier")
+
+        stats = await _append(engine, path, "## Mine\n\nzqmine body.", tags=["t"])
+
+        mine_id = await _id_holding(comp, path, "zqmine")
+        rows = {c.id: c for c in await _rows(comp, path)}
+        assert stats.appended_attribution == "exact"
+        assert stats.appended_chunk_ids == (mine_id,)
+        assert earlier_id in rows
+        assert rows[earlier_id].content == "zqearlier body."
+        assert rows[earlier_id].metadata.tags == ()
+        assert rows[mine_id].metadata.tags == ("t",)
 
     @pytest.mark.asyncio
     async def test_a_pre_image_with_invalid_utf8(self, stack):
@@ -245,19 +263,6 @@ class TestMerged:
         assert merged == await _id_holding(comp, path, "zqfirst")
         assert stats.appended_chunk_ids == (merged,)
         assert stats.appended_attribution == "merged"
-
-    @pytest.mark.asyncio
-    async def test_a_heading_led_entry_whose_header_lands_in_the_previous_chunk(self, stack):
-        # #2762: the header is written above the entry's own ``## `` heading.
-        comp, engine, path = stack
-        engine._config.min_chunk_tokens = 0
-        path.write_text("## Earlier\n\nzqearlier body.\n", encoding="utf-8")
-        await engine.index_file(path, ingress_guarded=True)
-
-        stats = await _append(engine, path, "## Mine\n\nzqmine body.", tags=["t"])
-
-        assert stats.appended_attribution == "merged"
-        assert await _id_holding(comp, path, "zqmine") in stats.appended_chunk_ids
 
     @pytest.mark.asyncio
     async def test_a_body_that_continues_the_section_before(self, stack):
