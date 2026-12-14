@@ -139,6 +139,11 @@ uv run python tools/update_static_asset_cache_versions.py --write
 uv run pytest -q packages/memtomem/tests/web/test_static_asset_cache_versions.py
 ```
 
+`mm web` (prod mode) serves a `?v=N` URL as `immutable` for a year when `N`
+names the bytes on disk, so a browser that loaded the page before you edited
+an asset keeps the old copy until the key changes. While iterating on an asset,
+run `mm web --dev` (always `no-cache`) or bump the key.
+
 The updater never edits the HTML carrier for you: the cache-key change remains
 an intentional, reviewable step. Keep prior version/digest rows in the
 manifest. For a removed asset, remove its manifest entry explicitly; for a new

@@ -5,6 +5,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Changed
+
+- **The Web UI loads faster: static files are compressed and versioned assets are cached.**
+  `mm web` now gzip-compresses JS, CSS and HTML (about 2 MB down to about 0.5 MB on a cold
+  load) and serves each `?v=N` asset as `immutable` for a year when `N` names the bytes on
+  disk, so a reload no longer revalidates ~35 files. `index.html`, unversioned files and
+  `--dev` mode stay `no-cache`. `/api` responses are unchanged.
+
 ### Fixed
 
 - **Web UI on phones: panels no longer shift 7px off the left edge.** The header's controls

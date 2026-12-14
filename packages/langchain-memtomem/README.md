@@ -19,11 +19,17 @@ projection per item, in an index the store owns.
   `MEMTOMEM_FASTEMBED_CACHE` or `FASTEMBED_CACHE_PATH` names another
   directory), and opening an index that needs a schema migration takes a lock
   in memtomem's runtime directory (`/tmp/memtomem-<uid>` on POSIX) and removes
-  aged stale entries from the instance registries it reads. `docs/protocol.md` lists these.
+  aged stale entries from the instance registries it reads. With memtomem 0.7.18
+  or later, writing or repairing an item also takes a lock file for that item
+  under the runtime directory's `source-locks/`. `docs/protocol.md` lists these.
 - **The store is the application's memory**, not the developer's: its
   namespaces are your users and threads. If you want to read it from your
   own memtomem, add `<root>/projections` to `indexing.read_only_memory_dirs`
-  in your personal configuration.
+  in your personal configuration. Indexing it while the store writes is safe
+  only with langchain-memtomem 0.2.2 or later on the writing side and memtomem
+  0.7.18 or later on both sides, run as the same OS user on
+  the same host with the same runtime directory, and reaching the projections
+  by the same resolved path.
 
 ## Install
 

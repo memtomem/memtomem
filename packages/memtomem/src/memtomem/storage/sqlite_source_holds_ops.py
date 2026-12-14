@@ -9,7 +9,6 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import AsyncContextManager, AsyncIterator, Callable, ContextManager
-from urllib.parse import quote
 
 from memtomem.errors import StorageError, TransactionOwnedError
 from memtomem.models import CONSOLIDATED_SUFFIX, ORIGIN_CONSOLIDATION_POLICY
@@ -20,7 +19,7 @@ from memtomem.storage.source_holds import (
     RELINKED_HOLD,
     SCOPE_LOST_HOLD,
 )
-from memtomem.storage.sqlite_helpers import fold_path_form, norm_path, utc_stamp
+from memtomem.storage.sqlite_helpers import fold_path_form, norm_path, sqlite_file_uri, utc_stamp
 from memtomem.storage.sqlite_meta import _standalone_commit, _standalone_write_guard
 
 
@@ -32,13 +31,8 @@ _HOLD_RANKS = {REDACTION_BLOCKED_HOLD: 2, RELINKED_HOLD: 1, SCOPE_LOST_HOLD: 1}
 
 
 def _existing_store_uri(target: str) -> str:
-    """``file:`` URI that opens ``target`` read-write and never creates it.
-
-    Every character but the unreserved ones is percent-encoded, separators
-    included, so the URI has no authority for a Windows UNC or ``\\\\?\\``
-    spelling to land in, and SQLite decodes it back to exactly ``target``.
-    """
-    return "file:" + quote(target, safe="") + "?mode=rw"
+    """``file:`` URI that opens ``target`` read-write and never creates it."""
+    return sqlite_file_uri(target, mode="rw")
 
 
 def _hold_rank(reason: str) -> int:
