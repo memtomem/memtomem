@@ -1736,10 +1736,13 @@ class TestNoHardcodedStrings:
             for attr in [
                 f'data-i18n="home.action.{action}"',
                 f'data-i18n-title="home.action.{action}_title"',
-                f'data-i18n-aria-label="home.action.{action}_title"',
             ]:
                 if attr not in tag:
                     bad.append(f"  id={el_id!r} missing attribute: {attr}")
+            # The visible label is the accessible name (WCAG 2.5.3 Label in
+            # Name); the longer ``_title`` text stays a tooltip/description.
+            if "aria-label" in tag:
+                bad.append(f"  id={el_id!r} must not override its visible label with aria-label")
 
         for locale_name, locale in [("en", en), ("ko", ko)]:
             for action in ids:

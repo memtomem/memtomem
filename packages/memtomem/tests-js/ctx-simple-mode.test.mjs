@@ -7,7 +7,7 @@
  * verdict + a per-type row list (3-state display remap). P1a guards:
  *   (1) default is Simple — the ``.ctx-simple`` class is on and the verdict +
  *       per-type rows render (Advanced is one toggle click away);
- *   (2) the toggle flips the class + aria-pressed + persists the flag, and the
+ *   (2) the toggle flips the class + data-simple + persists the flag, and the
  *       Overview re-renders into the verdict + per-type rows (hooks included —
  *       a settings-only drift/error must reach the aggregate verdict);
  *   (3) the 3-state remap maps each type's raw counts to the right Simple state
@@ -143,7 +143,7 @@ async function boot(overview = OVERVIEW) {
 }
 
 describe('ADR-0026 P1a — Context Gateway Simple mode', () => {
-  it('defaults to Simple: .ctx-simple class on, verdict + per-type rows render, toggle pressed', async () => {
+  it('defaults to Simple: .ctx-simple class on, verdict + per-type rows render, toggle records Simple', async () => {
     const window = await boot();
     await window.loadCtxOverview();
     await flush(window);
@@ -153,13 +153,15 @@ describe('ADR-0026 P1a — Context Gateway Simple mode', () => {
     // Simple body renders by default; the Advanced grid stays in the DOM
     // (CSS-hidden — visibility is the Playwright spec's job, not jsdom's).
     expect(window.document.querySelector('.ctx-overview-simple')).not.toBeNull();
-    // The toggle is present and reports the pressed (Simple) state.
+    // The button is present and records the Simple state in data-simple (not
+    // aria-pressed: its label names the action, not the state).
     const toggle = window.document.getElementById('ctx-mode-toggle');
     expect(toggle).not.toBeNull();
-    expect(toggle.getAttribute('aria-pressed')).toBe('true');
+    expect(toggle.dataset.simple).toBe('true');
+    expect(toggle.hasAttribute('aria-pressed')).toBe(false);
   });
 
-  it('toggle flips the class + aria-pressed + persists, and re-renders the Overview', async () => {
+  it('toggle flips the class + data-simple + persists, and re-renders the Overview', async () => {
     const window = await boot();
     await window.loadCtxOverview();
     await flush(window);
@@ -172,7 +174,7 @@ describe('ADR-0026 P1a — Context Gateway Simple mode', () => {
     toggle.click();
     await flush(window);
     expect(tab.classList.contains('ctx-simple')).toBe(false);
-    expect(toggle.getAttribute('aria-pressed')).toBe('false');
+    expect(toggle.dataset.simple).toBe('false');
     expect(window.localStorage.getItem('memtomem_ctx_simple_mode')).toBe('0');
     expect(window.document.querySelector('.ctx-overview-simple')).toBeNull();
 
@@ -180,7 +182,8 @@ describe('ADR-0026 P1a — Context Gateway Simple mode', () => {
     toggle.click();
     await flush(window);
     expect(tab.classList.contains('ctx-simple')).toBe(true);
-    expect(toggle.getAttribute('aria-pressed')).toBe('true');
+    expect(toggle.dataset.simple).toBe('true');
+    expect(toggle.hasAttribute('aria-pressed')).toBe(false);
     expect(window.localStorage.getItem('memtomem_ctx_simple_mode')).toBe('1');
 
     const simple = window.document.querySelector('.ctx-overview-simple');

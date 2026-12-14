@@ -15,6 +15,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **Web UI accessibility: axe-core reports no WCAG 2.2 AA violations on the prod tabs except
+  one.** The main tab row is inside a navigation landmark again, controls whose visible
+  text differed from their accessible name now start their name with that text (language
+  toggle, header status chip, Home quick actions, command-palette button), config inputs
+  are named by their row label, the sources filter has a label, the results divider reports
+  its width, and muted text and status badges meet 4.5:1 contrast in the light theme. The
+  remaining violation, action buttons nested inside a source group's `<summary>`, needs a
+  layout change and is tracked separately.
+
 - **Web UI on phones: panels no longer shift 7px off the left edge.** The header's controls
   overflowed a 390px screen, so activating a tab scrolled the page sideways (most visible
   on Connections and Index). Header controls shrink to 40px (36px under 400px), the page
