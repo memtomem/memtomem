@@ -13,18 +13,19 @@ import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 
+from memtomem.storage.sqlite_helpers import sqlite_file_uri as _sqlite_file_uri
+
 
 def sqlite_file_uri(db_path: Path, *, mode: str) -> str:
     """``file:`` URI for ``sqlite3.connect(..., uri=True)``.
 
-    Percent-encodes the path (via ``Path.as_uri``) so a filename containing
-    ``?`` or ``#`` can't be parsed as a URI query/fragment delimiter — an
-    interpolated ``f"file:{db_path}?mode=rw"`` would silently open a
-    different, truncated path for such names (Codex review). SQLite decodes
-    ``%HH`` escapes in URIs, and ``as_uri`` also normalizes Windows drive
-    letters/backslashes.
+    Resolves ``db_path`` and encodes it through
+    :func:`memtomem.storage.sqlite_helpers.sqlite_file_uri` so special
+    characters (``?``, ``#``) cannot truncate the path and Windows UNC /
+    ``\\\\?\\`` spellings open without placing a host in the URI authority
+    (#4063).
     """
-    return f"{db_path.resolve().as_uri()}?mode={mode}"
+    return _sqlite_file_uri(db_path.resolve(), mode=mode)
 
 
 @dataclass(frozen=True)
