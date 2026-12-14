@@ -2672,6 +2672,21 @@ body.show-retrieval-debug .score-detail-row[data-tooltip-debug]:hover::after {
 .home-layout > * { min-width: 0; max-width: 100%; }
 
 /* S2.3 — first-run orientation block (collapsible getting-started card). */
+.home-setup-callout {
+  background: var(--surface);
+  border: 1px solid var(--warning);
+  border-inline-start-width: 4px;
+  border-radius: 10px;
+  padding: 16px 18px;
+}
+.home-setup-title { margin: 0 0 6px; font-size: 1rem; font-weight: 600; color: var(--text); }
+.home-setup-body { margin: 0 0 12px; font-size: 0.86rem; color: var(--muted); }
+.home-setup-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.home-setup-command {
+  font-family: var(--mono); font-size: 0.9rem;
+  background: var(--code-bg); border: 1px solid var(--border);
+  border-radius: 6px; padding: 4px 10px; color: var(--text);
+}
 .home-orientation {
   background: var(--surface);
   border: 1px solid var(--border);

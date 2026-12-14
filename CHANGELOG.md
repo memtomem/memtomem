@@ -5,6 +5,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Changed
+
+- **The Web UI explains a fresh install instead of failing quietly.** Until `mm init` has
+  run, Home shows a "Finish setting up memtomem" card with the command, a copy button and a
+  "Check again" button that re-reads the setup state, so running `mm init` in a terminal no
+  longer needs a page reload. The header shows "Keyword search" for the `none` embedding
+  provider instead of `none/unknown`, and the expected 409 from the indexing-status probe
+  no longer logs a console warning.
+
 ## [0.7.18] — 2026-12-14
 
 ### Upgrading

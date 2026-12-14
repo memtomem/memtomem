@@ -1509,7 +1509,10 @@ async function _indexingHydrateFromServer() {
       _indexingPollUntilIdle();
     }
   } catch (err) {
-    // Soft-fail: server unavailable just leaves the indicator off.
+    // Soft-fail: server unavailable just leaves the indicator off. A 409 is
+    // the expected "not configured yet" answer (Home shows the setup
+    // callout for it), so it is not console noise.
+    if (err && err.status === 409) return;
     console.warn('[indexing-active]', err);
   }
 }
@@ -9234,11 +9237,39 @@ function _initHomeOrientation() {
   qs('home-orientation-add')?.addEventListener('click', () => activateTab('index'));
   qs('home-orientation-connect')?.addEventListener('click', () => activateTab('context-gateway'));
   qs('home-orientation-search')?.addEventListener('click', () => activateTab('search'));
+  qs('home-setup-copy')?.addEventListener('click', () => {
+    copyToClipboard(qs('home-setup-command')?.textContent?.trim() || 'mm init');
+  });
+  qs('home-setup-recheck')?.addEventListener('click', _recheckSetup);
+}
+
+// "Check again" on the unconfigured callout: ``mm init`` runs in a terminal,
+// outside the page, so re-read the bootstrap snapshot instead of asking the
+// user to reload. Once configured, reload Home so every card refills.
+async function _recheckSetup() {
+  const btn = qs('home-setup-recheck');
+  if (btn) btn.disabled = true;
+  try {
+    const bootstrap = await api('GET', '/api/bootstrap');
+    _applyBootstrapOrientation(bootstrap);
+    if (bootstrap && bootstrap.stage === 'unconfigured') {
+      showToast(t('home.setup.still_unconfigured'), 'warning');
+    } else {
+      showToast(t('home.setup.done'), 'success');
+      loadDashboard();
+    }
+  } catch (err) {
+    showToast(err?.message || t('toast.request_failed_status', { status: err?.status ?? '' }), 'error');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 
 function _applyBootstrapOrientation(bootstrap) {
   if (!bootstrap || typeof bootstrap.stage !== 'string') return;
   STATE.bootstrap = bootstrap;
+  const setup = qs('home-setup-callout');
+  if (setup) setup.hidden = bootstrap.stage !== 'unconfigured';
   const details = qs('home-orientation');
   const status = qs('home-orientation-status');
   let userCollapsedSession = false;
