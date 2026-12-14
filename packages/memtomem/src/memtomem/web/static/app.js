@@ -3757,7 +3757,7 @@ async function doSearch() {
     list.innerHTML = '';
     hide(qs('results-empty'));
     show(list);
-    list.innerHTML = emptyState('⚠', 'Search failed', escapeHtml(err.message));
+    list.innerHTML = emptyState('⚠', t('search.failed'), escapeHtml(err.message));
     // #results-empty is now hidden, so the sibling welcome card must hide too.
     _syncWelcomeVisibility();
     if (!_hasUnsavedDetailDraft()) clearDetail();
@@ -4094,8 +4094,8 @@ function renderResults(results, retrievalStats, { keepDetail = false } = {}) {
     hide(qs('load-more-row'));
     show(empty);
     empty.innerHTML = !_hasSearchAxis()
-      ? emptyState('🔍', 'Enter a query to search', '<kbd>/</kbd> focus · <kbd>j</kbd>/<kbd>k</kbd> navigate · <kbd>p</kbd> pin · <kbd>c</kbd> copy')
-      : emptyState('○', 'No results found', 'Try different keywords or filters');
+      ? emptyState('🔍', t('search.empty_text'), '<kbd>/</kbd> focus · <kbd>j</kbd>/<kbd>k</kbd> navigate · <kbd>p</kbd> pin · <kbd>c</kbd> copy')
+      : emptyState('○', t('search.no_results'), t('search.no_results_hint'));
     _syncWelcomeVisibility();
     if (!preserveDetail) clearDetail();
     return;
@@ -6687,32 +6687,60 @@ function memoryDirHiddenNote(counts) {
 
 function _renderMemoryDirGroup(dir, items, status, maxChunks, opts) {
   const { isDefault, label = null, open = true, onToggle = null } = opts || {};
-  // ``<details>`` gives us a native chevron + auto-flip on toggle and
-  // matches the vendor group's disclosure shape one level up — keeping a
-  // single mental model for collapse state across the whole tree.
-  const group = document.createElement('details');
+  // A disclosure built from a header row rather than ``<details>``: the
+  // row holds a toggle button (chevron, label, pills, stats) *beside* the
+  // Open / Reindex / Remove buttons. Inside a ``<summary>`` those buttons
+  // were interactive content nested in a button (axe
+  // ``nested-interactive``, WCAG 4.1.2), and moving them out of the summary
+  // would hide them whenever the group is collapsed. ``group.open`` and the
+  // ``toggle`` event keep the ``<details>`` contract that callers
+  // (``_attachLazySourceItems``, ``onToggle`` persistence) rely on.
+  const group = document.createElement('div');
   group.className = 'source-group source-group-memory';
   if (status && status.exists === false) group.classList.add('source-group-missing');
-  group.open = !!open;
   group.dataset.dir = dir;
+
+  const header = document.createElement('div');
+  header.className = 'source-group-header';
+  header.title = dir;
+
+  const toggle = document.createElement('button');
+  toggle.type = 'button';
+  toggle.className = 'source-group-toggle';
+  header.appendChild(toggle);
+
+  let isOpen = !!open;
+  const applyOpen = () => {
+    group.classList.toggle('is-open', isOpen);
+    toggle.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+  };
+  Object.defineProperty(group, 'open', {
+    configurable: true,
+    get: () => isOpen,
+    set: (value) => {
+      const next = !!value;
+      if (next === isOpen) return;
+      isOpen = next;
+      applyOpen();
+      group.dispatchEvent(new Event('toggle'));
+    },
+  });
+  applyOpen();
+  toggle.addEventListener('click', () => { group.open = !group.open; });
   if (typeof onToggle === 'function') {
     group.addEventListener('toggle', () => onToggle(group.open));
   }
 
-  const header = document.createElement('summary');
-  header.className = 'source-group-header';
-  header.title = dir;
-
   const dirLabel = document.createElement('span');
   dirLabel.className = 'source-group-dir';
   dirLabel.textContent = label || ((typeof shortDir === 'function') ? shortDir(dir) : dir);
-  header.appendChild(dirLabel);
+  toggle.appendChild(dirLabel);
 
   if (isDefault) {
     const pill = document.createElement('span');
     pill.className = 'source-group-default-pill';
     pill.textContent = (typeof t === 'function') ? t('sources.default_pill') : 'default';
-    header.appendChild(pill);
+    toggle.appendChild(pill);
   }
 
   // Tier pill for roots outside ``memory_dirs`` (#2522). ``tier`` comes
@@ -6725,7 +6753,7 @@ function _renderMemoryDirGroup(dir, items, status, maxChunks, opts) {
     pill.textContent = (typeof t === 'function')
       ? t('sources.tier_pill.' + tier) : (tier === 'read_only' ? 'read-only' : 'project');
     pill.title = (typeof t === 'function') ? t('sources.tier_pill.' + tier + '_title') : '';
-    header.appendChild(pill);
+    toggle.appendChild(pill);
   }
 
   // 3-state status:
@@ -6757,13 +6785,13 @@ function _renderMemoryDirGroup(dir, items, status, maxChunks, opts) {
     // survives ``mdReindexOne``, which rewrites only the badge's text.
     hiddenNote = memoryDirHiddenNote(counts);
     if (hiddenNote) statsBadge.title = hiddenNote.title;
-    header.appendChild(statsBadge);
+    toggle.appendChild(statsBadge);
   }
 
   // Hover-revealed actions: open the dir in the OS file manager,
-  // index/reindex its files, or remove it from memory_dirs config.
-  // ``preventDefault`` keeps the click from toggling the parent
-  // ``<details>`` (default behavior on summary clicks).
+  // index/reindex its files, or remove it from memory_dirs config. They sit
+  // beside the toggle, not inside it, so a click on them never toggles the
+  // group.
   const actions = document.createElement('div');
   actions.className = 'source-group-actions';
   const tFallback = (key, fb) => (typeof t === 'function' ? t(key) : fb);
