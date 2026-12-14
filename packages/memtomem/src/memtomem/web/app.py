@@ -20,6 +20,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from memtomem import __version__
 from memtomem.web.middleware.csrf import CSRFGuardMiddleware
 from memtomem.web.middleware.body_limit import UploadBodyLimitMiddleware
+from memtomem.web.static_serving import wrap_static_app
 from memtomem.web.routes import (
     chunks,
     context_agents,
@@ -428,7 +429,11 @@ def create_app(lifespan=None, mode: WebMode = "prod") -> FastAPI:
         return JSONResponse(status_code=404, content={"detail": "API endpoint not found"})
 
     if _STATIC_DIR.exists():
-        app.mount("/", StaticFiles(directory=str(_STATIC_DIR), html=True), name="static")
+        app.mount(
+            "/",
+            wrap_static_app(StaticFiles(directory=str(_STATIC_DIR), html=True), mode=mode),
+            name="static",
+        )
 
     return app
 

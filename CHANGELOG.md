@@ -7,6 +7,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Changed
 
+<<<<<<< HEAD
 - **The Web UI explains a fresh install instead of failing quietly.** Until `mm init` has
   run, Home shows a "Finish setting up memtomem" card with the command, a copy button and a
   "Check again" button that re-reads the setup state, so running `mm init` in a terminal no
@@ -14,6 +15,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   has run, because storage and the embedding model are only set up at startup. The header shows "Keyword search" for the `none` embedding
   provider instead of `none/unknown`, and the expected 409 from the indexing-status probe
   no longer logs a console warning.
+=======
+- **The Web UI loads faster: static files are compressed and versioned assets are cached.**
+  `mm web` now gzip-compresses JS, CSS and HTML (about 2 MB down to about 0.5 MB on a cold
+  load) and serves each `?v=N` asset as `immutable` for a year when `N` names the bytes on
+  disk, so a reload no longer revalidates ~35 files. `index.html`, unversioned files and
+  `--dev` mode stay `no-cache`. `/api` responses are unchanged.
+>>>>>>> origin/main
 
 ## [0.7.18] — 2026-12-14
 
