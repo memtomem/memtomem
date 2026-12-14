@@ -94,7 +94,7 @@ from memtomem.storage.sqlite_search_ops import (  # noqa: F401
     _tags_any_param,
     _tags_any_sql,
 )
-from memtomem.storage.sqlite_source_holds_ops import SourceHoldOps
+from memtomem.storage.sqlite_source_holds_ops import SourceHoldOps, _existing_store_uri
 from memtomem.storage.sqlite_visibility import (
     NOT_WITHHELD_CHUNKS,
     VISIBLE_SOURCE_PATH,
@@ -1012,7 +1012,15 @@ class SqliteBackend(
         target = self._reader_target
         if target is None:
             raise StorageError("Database not initialized. Call initialize() first.")
-        rconn = sqlite3.connect(target, timeout=10, check_same_thread=False)
+        if target == ":memory:":
+            # No file: each reader stays its own private in-memory database.
+            rconn = sqlite3.connect(target, timeout=10, check_same_thread=False)
+        else:
+            # Without create permission: a store file removed while the backend
+            # is open is an error, not a new empty database at its path (#4062).
+            rconn = sqlite3.connect(
+                _existing_store_uri(target), uri=True, timeout=10, check_same_thread=False
+            )
         try:
             rconn.create_function(
                 "memtomem_source_match", 2, match_source_filter_value, deterministic=True
@@ -3223,7 +3231,15 @@ class SqliteBackend(
             raise StorageError("Database not initialized. Call initialize() first.")
 
         def _run() -> int:
-            conn = sqlite3.connect(db_path, timeout=10)
+            if db_path == ":memory:":
+                # No file to reopen: the rebuild runs on a private memory
+                # database, as before.
+                conn = sqlite3.connect(db_path, timeout=10)
+            else:
+                # Without create permission: a store file removed while the
+                # backend is open is an error, not a new empty database at its
+                # path (#4062).
+                conn = sqlite3.connect(_existing_store_uri(db_path), uri=True, timeout=10)
             try:
                 self._check_schema_current(conn, force=True)
                 conn.execute("PRAGMA journal_mode=WAL")

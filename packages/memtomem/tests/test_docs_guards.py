@@ -1845,6 +1845,32 @@ _PRIOR_RELEASE_MENTIONS: tuple[tuple[str, str | None, str], ...] = (
             "packages/memtomem-cursor-plugin/skills/memtomem-harvest/SKILL.md",
         )
     ),
+    ("packages/langchain-memtomem/CHANGELOG.md", None, "the langchain-memtomem release log"),
+    (
+        "docs/guides/korean-keyword-search.md",
+        "memtomem 0.7.17's",
+        "release the quoted warnings were measured on",
+    ),
+    (
+        "docs/guides/korean-keyword-search.md",
+        "from 0.7.17, and the rebuild",
+        "release that added tokenizer_switch_pending",
+    ),
+    (
+        "docs/guides/korean-keyword-search.md",
+        "memtomem 0.7.17 and BM25",
+        "release the timing was measured on",
+    ),
+    (
+        "packages/memtomem-hermes-memory/README.md",
+        "newer than 0.7.17",
+        "first release with the mirror size and exclusion fixes",
+    ),
+    (
+        "packages/memtomem-hermes-memory/README.md",
+        "0.7.8 through 0.7.17",
+        "releases without the mirror size and exclusion fixes",
+    ),
 )
 _VERSION_IN_FRAGMENT = re.compile(r"\d+\.\d+\.\d+")
 
