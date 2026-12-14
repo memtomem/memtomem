@@ -5,6 +5,17 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Fixed
+
+- **Web UI accessibility: axe-core reports no WCAG 2.2 AA violations on the prod tabs except
+  one.** The main tab row is inside a navigation landmark again, controls whose visible
+  text differed from their accessible name now start their name with that text (language
+  toggle, header status chip, Home quick actions, command-palette button), config inputs
+  are named by their row label, the sources filter has a label, the results divider reports
+  its width, and muted text and status badges meet 4.5:1 contrast in the light theme. The
+  remaining violation, action buttons nested inside a source group's `<summary>`, needs a
+  layout change and is tracked separately.
+
 ## [0.7.18] — 2026-12-14
 
 ### Upgrading

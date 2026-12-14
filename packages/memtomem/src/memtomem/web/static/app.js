@@ -3088,7 +3088,7 @@ function _renderActivityMap(chunks, options) {
 
   // Grid of cells (7 rows x N cols, auto-flow column = weeks). Only dates
   // with activity become buttons, keeping keyboard navigation useful.
-  html += `<div class="activity-grid" style="grid-template-columns:repeat(${numWeeks},1fr)" aria-label="${escapeAttr(summaryAria)}">`;
+  html += `<div class="activity-grid" role="img" style="grid-template-columns:repeat(${numWeeks},1fr)" aria-label="${escapeAttr(summaryAria)}">`;
   cells.forEach(cell => {
     if (cell.isFuture || cell.isBeforeRange) {
       html += '<div class="activity-cell activity-empty"></div>';
@@ -4762,10 +4762,19 @@ const _RESULTS_WIDTH_LS_KEY = 'memtomem.results_width';
     }
   } catch (_err) { /* private mode */ }
 
+  // ``role="separator"`` that takes focus is a slider-like widget: it must
+  // report its range and current width to assistive tech.
+  function syncAria(w) {
+    divider.setAttribute('aria-valuemin', '250');
+    divider.setAttribute('aria-valuemax', String(Math.max(250, Math.round(window.innerWidth * 0.6))));
+    if (Number.isFinite(w) && w > 0) divider.setAttribute('aria-valuenow', String(Math.round(w)));
+  }
+
   function applyWidth(w, persist) {
     const clamped = Math.round(Math.max(250, Math.min(w, window.innerWidth * 0.6)));
     lastW = clamped;
     layout.style.setProperty('--results-width', clamped + 'px');
+    syncAria(clamped);
     if (persist) {
       try { localStorage.setItem(_RESULTS_WIDTH_LS_KEY, String(clamped)); } catch {}
     }
@@ -4792,7 +4801,10 @@ const _RESULTS_WIDTH_LS_KEY = 'memtomem.results_width';
   divider.addEventListener('dblclick', () => {
     layout.style.removeProperty('--results-width');
     try { localStorage.removeItem(_RESULTS_WIDTH_LS_KEY); } catch {}
+    syncAria(panel.offsetWidth);
   });
+  divider.addEventListener('focus', () => syncAria(panel.offsetWidth));
+  syncAria(panel.offsetWidth);
 
   function onMove(e) {
     applyWidth(startW + (e.clientX - startX), false);
