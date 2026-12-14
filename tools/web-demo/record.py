@@ -92,22 +92,18 @@ def _run(args: list[str], env: dict[str, str], cwd: Path) -> None:
 def seed_home(home: Path) -> Path:
     """Copy the corpus into ``home`` and index it. Returns the project dir."""
     memories = home / "memories"
-    shutil.copytree(CORPUS / "memories", memories)
-    shutil.copytree(CORPUS / "home", home, dirs_exist_ok=True)
-    # The canonical Store holds the same artifacts the runtime dirs do, so the
-    # Connections tab shows them as managed rather than as untracked copies.
-    for kind in ("skills", "agents", "commands"):
-        src = home / ".claude" / kind
-        if src.is_dir():
-            shutil.copytree(src, home / ".memtomem" / kind, dirs_exist_ok=True)
+    shutil.copytree(CORPUS / "notes", memories)
     project = home / "projects" / PROJECT_NAME
     project.mkdir(parents=True)
-    # The same artifacts at project scope, which the Connections tab opens on.
-    for store in (".claude", ".memtomem"):
-        for kind in ("skills", "agents", "commands"):
-            src = home / store / kind
-            if src.is_dir():
-                shutil.copytree(src, project / store / kind)
+    # The agent artifacts go into Claude Code's folders and into memtomem's
+    # canonical Store, at user and at project scope (the Connections tab opens
+    # on the project), so they show as managed rather than as untracked copies.
+    # They live under ``corpus/artifacts`` because the repository ignores
+    # ``.claude/``.
+    for root in (home, project):
+        for store in (".claude", ".memtomem"):
+            for kind in ("skills", "agents", "commands"):
+                shutil.copytree(CORPUS / "artifacts" / kind, root / store / kind)
 
     env = _clean_env(home)
     mm = _mm()

@@ -5,7 +5,8 @@ people can try it without installing anything. It is published to GitHub
 Pages from `main` by [`web-demo.yml`](../../.github/workflows/web-demo.yml):
 <https://memtomem.github.io/memtomem/>.
 
-Everything it shows is synthetic: the notes in [`corpus/`](corpus/) describe
+Everything it shows is synthetic: the notes in [`corpus/notes/`](corpus/notes/) and
+the skills, agents and commands in [`corpus/artifacts/`](corpus/artifacts/) belong to
 a fictional project, "Pinecrest Planner". Nothing a visitor types leaves the
 page, and a reload starts over.
 
