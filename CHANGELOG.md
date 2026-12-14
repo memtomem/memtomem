@@ -32,6 +32,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   remaining violation, action buttons nested inside a source group's `<summary>`, needs a
   layout change and is tracked separately.
 
+- **Web UI on phones: panels no longer shift 7px off the left edge.** The header's controls
+  overflowed a 390px screen, so activating a tab scrolled the page sideways (most visible
+  on Connections and Index). Header controls shrink to 40px (36px under 400px), the page
+  body clips instead of scrolling sideways, info dots use a 24px tap target instead of a
+  44px circle, and a source group's
+  Open/Index/Remove buttons are visible on touch screens instead of invisible while still
+  squeezing the folder name to an ellipsis.
+
 ## [0.7.18] — 2026-12-14
 
 ### Upgrading
