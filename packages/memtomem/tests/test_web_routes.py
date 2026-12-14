@@ -492,6 +492,23 @@ class TestBootstrapState:
         assert resp.json()["stage"] == "unconfigured"
         assert resp.json()["configured"] is False
 
+    async def test_init_after_startup_requires_restart(
+        self, app, client: AsyncClient, tmp_path, monkeypatch
+    ):
+        """Storage and the embedder are built at startup only: a server that
+        started before ``mm init`` reports ``restart_required`` afterwards."""
+        set_home(monkeypatch, tmp_path)
+        config_path = tmp_path / ".memtomem" / "config.json"
+        config_path.parent.mkdir()
+        config_path.write_text("{}", encoding="utf-8")
+        app.state.startup_state = "ready"
+        app.state.started_unconfigured = True
+
+        resp = await client.get("/api/bootstrap")
+
+        assert resp.json()["stage"] == "restart_required"
+        assert resp.json()["configured"] is True
+
     async def test_ready_state_identifies_store_and_sources(
         self, app, client: AsyncClient, tmp_path, monkeypatch
     ):

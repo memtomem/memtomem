@@ -9243,33 +9243,68 @@ function _initHomeOrientation() {
   qs('home-setup-recheck')?.addEventListener('click', _recheckSetup);
 }
 
-// "Check again" on the unconfigured callout: ``mm init`` runs in a terminal,
-// outside the page, so re-read the bootstrap snapshot instead of asking the
-// user to reload. Once configured, reload Home so every card refills.
+// Setup callout: ``unconfigured`` asks for ``mm init``; ``restart_required``
+// (init ran after this server started) asks for a restart, since storage and
+// the embedder are only built at startup.
+const _SETUP_CALLOUT_STAGES = new Set(['unconfigured', 'restart_required']);
+
+function _syncSetupCallout(stage) {
+  const setup = qs('home-setup-callout');
+  if (!setup) return;
+  setup.hidden = !_SETUP_CALLOUT_STAGES.has(stage);
+  if (setup.hidden) return;
+  setup.querySelectorAll('.home-setup-variant').forEach(v => {
+    v.hidden = v.dataset.setupStage !== stage;
+  });
+  setup.setAttribute(
+    'aria-labelledby', stage === 'restart_required' ? 'home-setup-restart-title' : 'home-setup-title',
+  );
+  const initOnly = stage === 'unconfigured';
+  for (const id of ['home-setup-command', 'home-setup-copy']) {
+    const el = qs(id);
+    if (el) el.hidden = !initOnly;
+  }
+}
+
+// "Check again": ``mm init`` runs in a terminal, outside the page, so re-read
+// the bootstrap snapshot instead of asking for a reload. The button is never
+// disabled (that would drop keyboard focus); a re-entrant click is ignored.
+let _setupRecheckInFlight = false;
 async function _recheckSetup() {
+  if (_setupRecheckInFlight) return;
+  _setupRecheckInFlight = true;
   const btn = qs('home-setup-recheck');
-  if (btn) btn.disabled = true;
+  btn?.setAttribute('aria-busy', 'true');
   try {
     const bootstrap = await api('GET', '/api/bootstrap');
+    if (!bootstrap || typeof bootstrap.stage !== 'string') throw new Error('');
     _applyBootstrapOrientation(bootstrap);
-    if (bootstrap && bootstrap.stage === 'unconfigured') {
+    const stage = bootstrap.stage;
+    if (stage === 'unconfigured') {
       showToast(t('home.setup.still_unconfigured'), 'warning');
-    } else {
+    } else if (stage === 'restart_required') {
+      showToast(t('home.setup.restart_toast'), 'warning');
+    } else if (stage === 'ready' || stage === 'needs_source') {
       showToast(t('home.setup.done'), 'success');
+      // Pick up the settings ``mm init`` wrote (header, Sources, Index hints).
+      if (typeof fetchServerConfig === 'function') await fetchServerConfig();
       loadDashboard();
+    } else {
+      // startup_unavailable / degraded: configured, but not healthy.
+      showToast(t(`home.orientation.state.${stage}`), 'warning');
     }
   } catch (err) {
-    showToast(err?.message || t('toast.request_failed_status', { status: err?.status ?? '' }), 'error');
+    showToast(err?.message || t('home.setup.check_failed'), 'error');
   } finally {
-    if (btn) btn.disabled = false;
+    btn?.removeAttribute('aria-busy');
+    _setupRecheckInFlight = false;
   }
 }
 
 function _applyBootstrapOrientation(bootstrap) {
   if (!bootstrap || typeof bootstrap.stage !== 'string') return;
   STATE.bootstrap = bootstrap;
-  const setup = qs('home-setup-callout');
-  if (setup) setup.hidden = bootstrap.stage !== 'unconfigured';
+  _syncSetupCallout(bootstrap.stage);
   const details = qs('home-orientation');
   const status = qs('home-orientation-status');
   let userCollapsedSession = false;

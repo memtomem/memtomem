@@ -10,7 +10,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 - **The Web UI explains a fresh install instead of failing quietly.** Until `mm init` has
   run, Home shows a "Finish setting up memtomem" card with the command, a copy button and a
   "Check again" button that re-reads the setup state, so running `mm init` in a terminal no
-  longer needs a page reload. The header shows "Keyword search" for the `none` embedding
+  longer needs a page reload. A server started before `mm init` asks for a restart once init
+  has run, because storage and the embedding model are only set up at startup. The header shows "Keyword search" for the `none` embedding
   provider instead of `none/unknown`, and the expected 409 from the indexing-status probe
   no longer logs a console warning.
 

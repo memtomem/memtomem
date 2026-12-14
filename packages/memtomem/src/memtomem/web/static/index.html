@@ -81,8 +81,14 @@
       <!-- Shown only while /api/bootstrap reports stage "unconfigured": adding
            and indexing are refused (409) until ``mm init`` writes the config. -->
       <section id="home-setup-callout" class="home-setup-callout" aria-labelledby="home-setup-title" hidden>
-        <h2 id="home-setup-title" class="home-setup-title" data-i18n="home.setup.title">Finish setting up memtomem</h2>
-        <p class="home-setup-body" data-i18n="home.setup.body">Run this once in a terminal. Until it runs, memtomem cannot add or index files.</p>
+        <div class="home-setup-variant" data-setup-stage="unconfigured">
+          <h2 id="home-setup-title" class="home-setup-title" data-i18n="home.setup.title">Finish setting up memtomem</h2>
+          <p class="home-setup-body" data-i18n="home.setup.body">Run this once in a terminal. Until it runs, memtomem cannot add or index files.</p>
+        </div>
+        <div class="home-setup-variant" data-setup-stage="restart_required" hidden>
+          <h2 id="home-setup-restart-title" class="home-setup-title" data-i18n="home.setup.restart_title">Restart mm web to finish setup</h2>
+          <p class="home-setup-body" data-i18n="home.setup.restart_body">Setup ran while this server was running. Stop mm web and start it again so it uses the new settings.</p>
+        </div>
         <div class="home-setup-actions">
           <code id="home-setup-command" class="home-setup-command">mm init</code>
           <button id="home-setup-copy" class="btn-ghost btn-sm" type="button" data-i18n="home.setup.copy">Copy command</button>
@@ -1990,9 +1996,9 @@
   <script src="/vendor/prism-yaml.min.js?v=1"></script>
   <script src="/i18n.js?v=7"></script>
   <script src="/icons.js?v=1"></script>
-  <script src="/app.js?v=244"></script>
+  <script src="/app.js?v=245"></script>
   <script src="/chunk-progress.js?v=1"></script>
-  <script src="/settings-config.js?v=37"></script>
+  <script src="/settings-config.js?v=38"></script>
   <script src="/sources-memory-dirs.js?v=25"></script>
   <script src="/settings-maintenance.js?v=14"></script>
   <script src="/settings-namespaces.js?v=30"></script>
