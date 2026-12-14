@@ -149,8 +149,11 @@ def test_sanitize_cuts_query_strings_and_fragments():
 
 
 def test_sanitize_replaces_home_directory(monkeypatch):
-    monkeypatch.setattr(Path, "home", classmethod(lambda cls: Path("/Users/someone")))
-    assert sanitize("ENOENT /Users/someone/notes/diary.md") == "ENOENT ~/notes/diary.md"
+    home = Path("/Users/someone")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    # ``str(home)`` is the platform spelling (``\\Users\\someone`` on Windows), the
+    # one ``sanitize`` looks for and the one a real error message would carry.
+    assert sanitize(f"ENOENT {home}/notes/diary.md") == "ENOENT ~/notes/diary.md"
 
 
 def test_sanitize_masks_secret_shaped_spans():
