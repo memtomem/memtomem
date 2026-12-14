@@ -73,6 +73,28 @@ def test_header_controls_meet_target_size(page, mm_web_url: str, width: int) -> 
         assert right <= width, (btn_id, right)
 
 
+@pytest.mark.parametrize("width", [320, 360])
+def test_header_absorbs_wider_text_by_shrinking_the_logo(page, mm_web_url: str, width: int) -> None:
+    """Text metrics vary by platform font; CI's Chromium measures wider.
+
+    Widening the header's text must ellipsize the logo, not push the action
+    buttons past the viewport.
+    """
+    _boot(page, mm_web_url, width)
+    page.add_style_tag(content="header h1, .app-mode-toggle { letter-spacing: 1px; }")
+    page.wait_for_timeout(50)
+    out = page.evaluate(
+        """() => {
+            const h = document.querySelector('header');
+            const btns = [...h.querySelectorAll('button')].filter(b => b.offsetParent);
+            return {header: h.scrollWidth,
+                    right: Math.max(...btns.map(b => b.getBoundingClientRect().right))};
+        }"""
+    )
+    assert out["header"] <= width, out
+    assert out["right"] <= width, out
+
+
 def test_help_dot_keeps_a_small_visual_on_touch_widths(page, mm_web_url: str) -> None:
     _boot(page, mm_web_url, 390)
     # Help dots render inside data-driven panels; probe the stylesheet with one

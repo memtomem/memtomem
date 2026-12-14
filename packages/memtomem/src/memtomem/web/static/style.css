@@ -5561,7 +5561,10 @@ button.ctx-global-count-btn:focus-visible {
 body { overflow: clip; }
 @media (max-width: 760px) {
   header { gap: var(--space-1); }
-  header h1 { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  /* The base rule pins the logo at flex-shrink 0, which made the ellipsis
+     dead code: a wider font (CI's Chromium measures text wider than a
+     desktop's) pushed the action buttons past the viewport instead. */
+  header h1 { flex-shrink: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .header-actions { gap: 2px; padding-left: 0; border-left: 0; flex-shrink: 0; }
   .header-actions .btn-icon,
   #help-toggle,
