@@ -5549,3 +5549,43 @@ button.ctx-global-count-btn:focus-visible {
   .tab-btn { padding: 10px 10px; font-size: 0.72rem; }
   .home-bar-label { width: 76px; max-width: 76px; }
 }
+
+/* ── Mobile polish ──
+   The header's six 44px controls overflowed a 390px viewport by 7px. The body
+   then had a horizontal scroll range, and activating a tab scrolled it, which
+   shifted every panel 7px off the left edge. Controls shrink to 40px (36px on
+   the narrowest phones), still well above the 24px WCAG 2.2 target minimum. */
+@media (max-width: 760px) {
+  header { gap: var(--space-1); }
+  .header-actions { gap: 2px; padding-left: 0; border-left: 0; }
+  .header-actions .btn-icon,
+  #help-toggle,
+  .cmd-trigger-btn { width: 40px; height: 40px; min-width: 40px; min-height: 40px; }
+  .app-mode-toggle { min-height: 40px; padding: 4px 8px; }
+  /* The language key keeps its look on desktop; in the row of plain icon
+     buttons it reads as a stray box. */
+  #lang-toggle { border-color: transparent; }
+
+  /* A 44px tap target, but the info dot stays a small dot: the old rule
+     painted the tinted background across the whole 44px box. Negative
+     margins keep the enlarged target from pushing the line apart. */
+  .help-tip[tabindex] {
+    background: radial-gradient(circle, rgba(var(--accent-rgb), 0.15) 0 10px, transparent 10.5px);
+    margin: -14px -10px -14px -6px;
+  }
+
+  /* Touch screens have no hover, so the group actions were invisible yet
+     still took the row's width, squeezing the folder name to an ellipsis.
+     Show them and let the row wrap under the name. */
+  .source-group-header { flex-wrap: wrap; row-gap: 4px; }
+  .source-group-dir { flex: 1 1 calc(100% - 24px); }
+  .source-group-actions { opacity: 1; margin-left: auto; }
+}
+@media (max-width: 400px) {
+  .header-actions .btn-icon,
+  #help-toggle,
+  .cmd-trigger-btn { width: 36px; height: 36px; min-width: 36px; min-height: 36px; }
+}
+@media (hover: none) {
+  .source-group-actions { opacity: 1; }
+}
