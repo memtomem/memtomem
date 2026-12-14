@@ -214,8 +214,14 @@ def config_set(key: str, value: str) -> None:
 
 
 def _rebuild_fts(
-    cfg: Mem2MemConfig, *, requested: str, effective: str, during_init: bool = False
-) -> None:
+    cfg: Mem2MemConfig,
+    *,
+    requested: str,
+    effective: str,
+    during_init: bool = False,
+    retry_command: str | None = None,
+    fallback_step: str | None = None,
+) -> str:
     """Rebuild the FTS index so stored terms match the tokenizer queries use.
 
     Two things this has to get right, both of which the previous version got
@@ -257,6 +263,7 @@ def _rebuild_fts(
     except Exception as e:  # noqa: BLE001 — the value is saved; report, don't traceback
         if during_init and isinstance(e, EmbeddingDimensionMismatchError):
             raise
+        retry_cmd = retry_command or f"mm config set search.tokenizer {requested}"
         click.echo(
             click.style(
                 f"error: search.tokenizer was saved, but the FTS index rebuild failed: {e}",
@@ -266,8 +273,7 @@ def _rebuild_fts(
         click.echo(
             click.style(
                 f"Searches tokenize with {effective} against an index built the old way "
-                f"until a rebuild succeeds. Re-run 'mm config set search.tokenizer "
-                f"{requested}' to retry.",
+                f"until a rebuild succeeds. Re-run '{retry_cmd}' to retry.",
                 fg="red",
             )
         )
@@ -281,12 +287,15 @@ def _rebuild_fts(
     # class of false claim this whole fix is about.
     built = storage.fts_tokenizer_effective
     if built != effective:
-        retry_step = (
-            f"Install it and run 'mm config set search.tokenizer {effective}' "
-            f"for a {effective} index."
-            if during_init
-            else f"Install it and re-run this command for a {effective} index."
-        )
+        if fallback_step is not None:
+            retry_step = fallback_step
+        elif during_init:
+            retry_step = (
+                f"Install it and run 'mm config set search.tokenizer {effective}' "
+                f"for a {effective} index."
+            )
+        else:
+            retry_step = f"Install it and re-run this command for a {effective} index."
         click.echo(
             click.style(
                 f"warning: FTS index rebuilt with {built} ({count} chunks) — {effective} "
@@ -305,6 +314,7 @@ def _rebuild_fts(
         )
     else:
         click.echo(f"FTS index rebuilt with {effective} ({count} chunks).")
+    return built
 
 
 def _fresh_effective_config() -> Mem2MemConfig:

@@ -2055,9 +2055,10 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
     if str(db_path) == str(Path(state["db_path"]).expanduser()):
         _maybe_offer_embedding_reset(state, interactive=not state["non_interactive"])
     else:
+        status_cmd = _cli_command(state, "embedding-reset --mode status")
         click.secho(
             "  The active database differs from the saved path. Skipping the wizard's "
-            "vector reset. Run 'mm embedding-reset --mode status' to check the active store.",
+            f"vector reset. Run '{status_cmd}' to check the active store.",
             fg="yellow",
         )
 
@@ -2071,7 +2072,14 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
         )
     click.echo("  Rebuilding the keyword (FTS) index for the active database...")
     try:
-        _rebuild_fts(cfg, requested=state["tokenizer"], effective=effective, during_init=True)
+        built = _rebuild_fts(
+            cfg,
+            requested=state["tokenizer"],
+            effective=effective,
+            during_init=True,
+            retry_command=_cli_command(state, f"config set search.tokenizer {state['tokenizer']}"),
+            fallback_step=_fts_fallback_recovery_step(state, effective),
+        )
     except EmbeddingDimensionMismatchError:
         # A populated zero-dimensional store cannot open under a dense provider.
         # Other mismatches (including a switch to Minimal) still allow BM25.
@@ -2081,8 +2089,17 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
             "it can open with this provider. Keyword search may miss notes. Run in order:",
             fg="yellow",
         )
-        click.secho("      1. mm embedding-reset --mode apply-current", fg="yellow")
-        click.secho(f"      2. mm config set search.tokenizer {effective}", fg="yellow")
+        click.secho(
+            f"      1. {_cli_command(state, 'embedding-reset --mode apply-current')}",
+            fg="yellow",
+        )
+        click.secho(
+            f"      2. {_cli_command(state, f'config set search.tokenizer {effective}')}",
+            fg="yellow",
+        )
+    else:
+        if built != effective:
+            state["_fts_fallback_tokenizer"] = effective
 
 
 # Canonical hint prefix. ``_extra_hint_target`` picks the environment and
@@ -2323,6 +2340,28 @@ def _uvx_extra_prefix() -> str:
     return 'uvx --python 3.12 --from "memtomem[all]"'
 
 
+def _cli_command(state: dict | None, subcommand: str) -> str:
+    """Format a follow-up CLI command for the active install environment.
+
+    Reuses :func:`_extra_hint_target` and :func:`_uvx_extra_prefix` so recovery
+    commands target the same environment as ``Next steps`` and the extras hints.
+    """
+    target = _extra_hint_target(state)
+    if target in ("workspace", "project"):
+        return f"uv run mm {subcommand}"
+    if target == "uvx":
+        return f"{_uvx_extra_prefix()} memtomem {subcommand}"
+    return f"mm {subcommand}"
+
+
+def _fts_fallback_recovery_step(state: dict | None, effective: str) -> str:
+    """Actionable follow-up printed when an init-time FTS rebuild falls back."""
+    cmd = _cli_command(state, f"config set search.tokenizer {effective}")
+    if _extra_hint_target(state) == "uvx":
+        return f"Run '{cmd}' for a {effective} index."
+    return f"Install it and run '{cmd}' for a {effective} index."
+
+
 def _extra_install_hint(extras: list[str], state: dict | None = None) -> str:
     """Return the recovery for one or more missing extras, branched by
     :func:`_extra_hint_target`.
@@ -2367,6 +2406,9 @@ def _extra_install_hint(extras: list[str], state: dict | None = None) -> str:
     ``_profile`` as PyPI install (matches the ``state=None`` default)."""
     target = _extra_hint_target(state)
     if target == "uvx":
+        fallback_tok = (state or {}).get("_fts_fallback_tokenizer")
+        if fallback_tok and extras == ["korean"]:
+            return _cli_command(state, f"config set search.tokenizer {fallback_tok}")
         rerun = " --non-interactive <same options>" if (state or {}).get("non_interactive") else ""
         return f"{_uvx_extra_prefix()} memtomem init{rerun}"
     if target in ("workspace", "project"):
@@ -3035,6 +3077,15 @@ def _emit_missing_extras_warning(
     elif "web" in missing:
         click.echo("      'mm web' will fail to start while it is missing.")
     click.echo(f"      → {_extra_install_hint(missing, state)}")
+    fallback_tok = state.get("_fts_fallback_tokenizer")
+    if (
+        _extra_hint_target(state) == "uvx"
+        and fallback_tok
+        and "korean" in missing
+        and missing != ["korean"]
+    ):
+        rebuild_cmd = _cli_command(state, f"config set search.tokenizer {fallback_tok}")
+        click.echo(f"      → rebuild keyword index: {rebuild_cmd}")
 
 
 def _emit_remote_inference_summary(config_path: Path, *, to_stderr: bool) -> None:

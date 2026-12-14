@@ -809,3 +809,165 @@ def test_unavailable_kiwipiepy_fallback_prints_a_working_recovery_step(
     assert recovery.exit_code == 0, recovery.output
     assert f"{REBUILT} kiwipiepy ({len(NOTES)} chunks)" in recovery.output
     assert store.search_hits(QUERY_HEARD) == 1
+
+
+@pytest.mark.parametrize("kind", ["project", "source"])
+def test_unavailable_kiwipiepy_fallback_in_checkout_uses_uv_run_mm(
+    home: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    """In a workspace/project install, the recovery hint must use ``uv run mm``
+    instead of bare ``mm`` which can resolve to a separate tool environment."""
+    from memtomem.cli import init_cmd
+    from memtomem.cli.init_cmd import RuntimeProfile
+    from memtomem.storage import fts_tokenizer
+
+    store = _minimal_store_with_notes(home)
+    assert store.search_hits(QUERY_HEARD) == 0
+    checkout_root = home.parent / f"{kind}-checkout"
+    (checkout_root / ".venv").mkdir(parents=True)
+    profile = RuntimeProfile(
+        cwd_install_type=kind,  # type: ignore[arg-type]
+        cwd_install_dir=checkout_root,
+        runtime_interpreter=Path(sys.executable),
+        workspace_venv_path=checkout_root / ".venv",
+        mm_binary_origin="uv-tool",
+        runtime_matches_workspace=False,
+    )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(init_cmd, "_runtime_profile", lambda: profile)
+        patch.setattr(init_cmd, "_isatty", lambda: True)
+        patch.setattr(init_cmd, "_check_extras", lambda _state, _needed: (["korean"], None))
+        patch.setitem(sys.modules, "kiwipiepy", None)
+        patch.setattr(fts_tokenizer, "_kiwi_instance", None)
+        patch.setattr(fts_tokenizer, "_kiwi_unavailable", False)
+
+        fallback = store.init(
+            "--preset",
+            "korean",
+            "--provider",
+            "none",
+            input=f"{store.memory_dir}\n3\n",
+        )
+
+    assert fallback.exit_code == 0, fallback.output
+    assert store.config_tokenizer() == "kiwipiepy"
+    assert f"warning: FTS index rebuilt with unicode61 ({len(NOTES)} chunks)" in fallback.output
+    assert (
+        "Install it and run 'uv run mm config set search.tokenizer kiwipiepy' "
+        "for a kiwipiepy index."
+    ) in fallback.output
+    assert "'mm config set search.tokenizer kiwipiepy'" not in fallback.output
+    assert "re-run this command" not in fallback.output
+
+    fts_tokenizer._kiwi_unavailable = False
+    fts_tokenizer._kiwi_instance = None
+    recovery = _mm("config", "set", "search.tokenizer", "kiwipiepy")
+    assert recovery.exit_code == 0, recovery.output
+    assert f"{REBUILT} kiwipiepy ({len(NOTES)} chunks)" in recovery.output
+    assert store.search_hits(QUERY_HEARD) == 1
+
+
+def test_unavailable_kiwipiepy_fallback_on_uvx_uses_uvx_config_set(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Under ``uvx``, both the fallback warning and the summary extra hint must
+    print ``uvx ... memtomem config set search.tokenizer kiwipiepy`` rather than
+    re-running ``memtomem init`` (which would skip the rebuild)."""
+    import click
+
+    from memtomem.cli import init_cmd
+    from memtomem.cli.init_cmd import RuntimeProfile
+    from memtomem.storage import fts_tokenizer
+
+    store = _minimal_store_with_notes(home)
+    assert store.search_hits(QUERY_HEARD) == 0
+    profile = RuntimeProfile(
+        cwd_install_type="pypi",
+        cwd_install_dir=None,
+        runtime_interpreter=Path(sys.executable),
+        workspace_venv_path=None,
+        mm_binary_origin="uvx",
+        runtime_matches_workspace=False,
+    )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(init_cmd, "_runtime_profile", lambda: profile)
+        patch.setattr(init_cmd, "_isatty", lambda: True)
+        patch.setattr(init_cmd, "_check_extras", lambda _state, _needed: (["korean"], None))
+        patch.setitem(sys.modules, "kiwipiepy", None)
+        patch.setattr(fts_tokenizer, "_kiwi_instance", None)
+        patch.setattr(fts_tokenizer, "_kiwi_unavailable", False)
+
+        fallback = store.init(
+            "--preset",
+            "korean",
+            "--provider",
+            "none",
+            input=f"{store.memory_dir}\n3\n",
+        )
+
+    expected_cmd = (
+        'uvx --python 3.12 --from "memtomem[all]" memtomem config set search.tokenizer kiwipiepy'
+    )
+    plain = click.unstyle(fallback.output)
+    assert fallback.exit_code == 0, fallback.output
+    assert f"warning: FTS index rebuilt with unicode61 ({len(NOTES)} chunks)" in plain
+    assert f"Run '{expected_cmd}' for a kiwipiepy index." in plain
+    assert "Install it and run" not in plain
+    assert "'mm config set search.tokenizer kiwipiepy'" not in plain
+    assert f"      → {expected_cmd}" in plain
+    assert '"memtomem[all]" memtomem init' not in plain
+
+    fts_tokenizer._kiwi_unavailable = False
+    fts_tokenizer._kiwi_instance = None
+    recovery = _mm("config", "set", "search.tokenizer", "kiwipiepy")
+    assert recovery.exit_code == 0, recovery.output
+    assert f"{REBUILT} kiwipiepy ({len(NOTES)} chunks)" in recovery.output
+    assert store.search_hits(QUERY_HEARD) == 1
+
+
+def test_unavailable_kiwipiepy_fallback_on_uvx_with_other_missing_extras_surfaces_rebuild_cmd(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When ``uvx`` lacks both ``korean`` and ``web``, the summary must still
+    include the ``config set search.tokenizer`` command to rebuild the FTS index."""
+    import click
+
+    from memtomem.cli import init_cmd
+    from memtomem.cli.init_cmd import RuntimeProfile
+    from memtomem.storage import fts_tokenizer
+
+    store = _minimal_store_with_notes(home)
+    profile = RuntimeProfile(
+        cwd_install_type="pypi",
+        cwd_install_dir=None,
+        runtime_interpreter=Path(sys.executable),
+        workspace_venv_path=None,
+        mm_binary_origin="uvx",
+        runtime_matches_workspace=False,
+    )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(init_cmd, "_runtime_profile", lambda: profile)
+        patch.setattr(init_cmd, "_isatty", lambda: True)
+        patch.setattr(init_cmd, "_check_extras", lambda _state, _needed: (["korean", "web"], None))
+        patch.setitem(sys.modules, "kiwipiepy", None)
+        patch.setattr(fts_tokenizer, "_kiwi_instance", None)
+        patch.setattr(fts_tokenizer, "_kiwi_unavailable", False)
+
+        fallback = store.init(
+            "--preset",
+            "korean",
+            "--provider",
+            "none",
+            input=f"{store.memory_dir}\n3\n",
+        )
+
+    expected_cmd = (
+        'uvx --python 3.12 --from "memtomem[all]" memtomem config set search.tokenizer kiwipiepy'
+    )
+    plain = click.unstyle(fallback.output)
+    assert fallback.exit_code == 0, fallback.output
+    assert f"Run '{expected_cmd}' for a kiwipiepy index." in plain
+    assert f"      → rebuild keyword index: {expected_cmd}" in plain
