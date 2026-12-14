@@ -608,3 +608,70 @@ def test_save_config_overrides_does_not_clobber_registration(home: Path, tmp_pat
     raw = json.loads(_cfg._override_path().read_text(encoding="utf-8"))
     assert raw["indexing"]["project_memory_dirs"], "registration was clobbered by a generic save"
     assert raw["search"] == {"default_top_k": 99}
+
+
+class _FoldedPath(type(Path())):  # type: ignore[misc]
+    """A ``Path`` that compares and hashes case-insensitively, like ``WindowsPath``."""
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, _FoldedPath):
+            return NotImplemented
+        return str(self).casefold() == str(other).casefold()
+
+    def __hash__(self) -> int:
+        return hash(str(self).casefold())
+
+
+def test_resolved_dirs_keeps_case_only_siblings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """_resolved_dirs must not collapse case-only sibling directories (#4091)."""
+    monkeypatch.setattr(_cfg, "Path", _FoldedPath)
+    upper = _FoldedPath(tmp_path / "Vault" / ".memtomem" / "memories")
+    lower = _FoldedPath(tmp_path / "vault" / ".memtomem" / "memories")
+
+    resolved = _cfg._resolved_dirs([upper, lower])
+    assert resolved == {str(upper.resolve()), str(lower.resolve())}
+    assert len(resolved) == 2
+
+
+def test_register_keeps_case_only_sibling_projects_separate(
+    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two case-only sibling project tiers register independently (#4091)."""
+    monkeypatch.setattr(_cfg, "Path", _FoldedPath)
+    upper = _FoldedPath(tmp_path / "Vault" / ".memtomem" / "memories")
+    lower = _FoldedPath(tmp_path / "vault" / ".memtomem" / "memories")
+
+    assert _cfg.register_project_memory_dir(upper) is True
+    assert _cfg.project_memory_dir_registered(upper) is True
+    assert _cfg.project_memory_dir_registered(lower) is False
+
+    assert _cfg.register_project_memory_dir(lower) is True
+    assert _cfg.project_memory_dir_registered(lower) is True
+    assert _cfg.register_project_memory_dir(lower) is False
+
+    raw = json.loads(_cfg._override_path().read_text(encoding="utf-8"))
+    assert raw["indexing"]["project_memory_dirs"] == [str(upper.resolve()), str(lower.resolve())]
+
+
+def test_register_keeps_case_only_sibling_from_fragment(
+    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A fragment-registered tier does not block registering a case-only sibling (#4091)."""
+    upper = _FoldedPath(tmp_path / "Vault" / ".memtomem" / "memories")
+    lower = _FoldedPath(tmp_path / "vault" / ".memtomem" / "memories")
+    config_d = home / ".memtomem" / "config.d"
+    config_d.mkdir(parents=True)
+    (config_d / "10-frag.json").write_text(
+        json.dumps({"indexing": {"project_memory_dirs": [str(upper)]}}),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(_cfg, "Path", _FoldedPath)
+    assert _cfg.project_memory_dir_registered(upper) is True
+    assert _cfg.project_memory_dir_registered(lower) is False
+
+    assert _cfg.register_project_memory_dir(lower) is True
+    raw = json.loads(_cfg._override_path().read_text(encoding="utf-8"))
+    assert raw["indexing"]["project_memory_dirs"] == [str(upper.resolve()), str(lower.resolve())]
