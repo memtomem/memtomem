@@ -569,6 +569,21 @@ class TestNoHardcodedStrings:
             "Use t('tags.empty_msg') / t('tags.empty_hint') instead."
         )
 
+    def test_no_hardcoded_search_empty_states(self) -> None:
+        """The Search tab's empty, no-result and failure states rendered in
+        English under the Korean locale (seen on the web demo). They must go
+        through ``t('search.empty_text')`` / ``t('search.no_results')`` /
+        ``t('search.no_results_hint')`` / ``t('search.failed')``."""
+        text = (_STATIC_JS_DIR / "app.js").read_text(encoding="utf-8")
+        forbidden = [
+            "'Enter a query to search'",
+            "'No results found'",
+            "'Try different keywords or filters'",
+            "'Search failed'",
+        ]
+        bad = [s for s in forbidden if s in text]
+        assert not bad, f"Found hardcoded Search empty-state literals in app.js: {bad}"
+
     def test_embedding_mismatch_keys_present(self, en: dict[str, str], ko: dict[str, str]) -> None:
         """The embedding-mismatch banner (#976) must route through locale
         keys with their interpolation placeholders intact. Deleting a key or
