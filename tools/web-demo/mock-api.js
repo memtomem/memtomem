@@ -271,6 +271,9 @@
       c.updated_at = nowIso();
       return { id: c.id, tags: [...c.tags] };
     }],
+    // The SPA's browser error reports: there is no server log in the demo, so
+    // accept and drop them instead of answering with the read-only refusal.
+    ['POST', /^\/api\/client-errors$/, () => [202, {}]],
     ['POST', /^\/api\/add$/, ({ body }) => {
       const content = String(body?.content || '').trim();
       if (!content) return [422, { detail: 'content must not be empty' }];
