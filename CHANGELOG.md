@@ -7,6 +7,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Changed
 
+- **`mm web` tags every `/api` request with an ID and logs slow or failed requests.** Each
+  `/api` response carries an `X-Request-ID` header, and a 500 response also returns it as
+  `request_id`, so the error a user saw can be matched to its traceback. One `web.request`
+  line per request records the method, route template, status and duration: 5xx, unhandled
+  errors and requests over 1 s log at `WARNING`, 4xx at `INFO`, the rest at `DEBUG`. The
+  line leaves out the raw path, query string and bodies, and nothing is sent off the
+  machine. `mm web` now also honours `MEMTOMEM_LOG_LEVEL` and `MEMTOMEM_LOG_FORMAT`, like
+  the MCP server.
+
 - **The Web UI loads faster: static files are compressed and versioned assets are cached.**
   `mm web` now gzip-compresses JS, CSS and HTML (about 2 MB down to about 0.5 MB on a cold
   load) and serves each `?v=N` asset as `immutable` for a year when `N` names the bytes on
