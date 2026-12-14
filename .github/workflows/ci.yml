@@ -528,6 +528,9 @@ jobs:
           cache-dependency-path: packages/memtomem/tests-js/package-lock.json
       - run: npm ci
       - run: npm test
+      # ESLint over web/static/*.js; the ruleset and its exceptions are
+      # explained in tests-js/eslint.config.mjs.
+      - run: npm run lint
 
   test-opencode-plugin:
     name: OpenCode plugin (build + unit + pack)
