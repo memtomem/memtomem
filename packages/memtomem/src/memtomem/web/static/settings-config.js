@@ -565,7 +565,9 @@ function _syncHeaderConfig() {
     if (stor?.backend) tip.push(`Storage: ${stor.backend}`);
     tip.push(t('header.sys_info_jump_title'));
     el.title = tip.join('\n');
-    el.setAttribute('aria-label', t('header.sys_info_jump_title'));
+    // The accessible name starts with the visible text (WCAG 2.5.3 Label in
+    // Name) so voice-control users can say what they see.
+    el.setAttribute('aria-label', `${el.textContent}, ${t('header.sys_info_jump_title')}`);
     if (sep) { sep.textContent = '|'; show(sep); }
   } else {
     el.textContent = '';
@@ -656,7 +658,8 @@ async function loadConfig() {
         const guidePart = guideDesc && guideDesc !== guideKey ? guideDesc : '';
         const tr = document.createElement('tr');
         tr.dataset.searchText = `${_configSectionName(section)} ${section} ${key} ${label} ${guidePart}`.toLocaleLowerCase();
-        tr.innerHTML = `<td class="config-key">${escapeHtml(label)}</td>`;
+        const labelId = `cfglbl-${section}-${key}`;
+        tr.innerHTML = `<td class="config-key" id="${escapeAttr(labelId)}">${escapeHtml(label)}</td>`;
         const td = document.createElement('td');
         td.className = 'config-val';
 
@@ -667,6 +670,23 @@ async function loadConfig() {
           else td.classList.add('config-readonly');
         } else {
           td.appendChild(_buildConfigInput(section, key, val));
+          // Name the control by its row label so screen readers announce
+          // "Batch Size" rather than an unlabeled spin button.
+          // Compare ids instead of building a selector from section/key.
+          const controlId = `cfg-${section}-${key}`;
+          const control = Array.from(td.querySelectorAll('[id]')).find(el => el.id === controlId);
+          const named = (el) => el.hasAttribute('aria-label') || el.hasAttribute('aria-labelledby');
+          if (control && control.type !== 'hidden') {
+            if (!named(control)) control.setAttribute('aria-labelledby', labelId);
+          } else {
+            // Custom widgets (exclude patterns, sliders) hold several controls:
+            // name the widget as a group so each control is announced in it.
+            const widget = td.firstElementChild;
+            if (widget && !widget.hasAttribute('role') && !named(widget)) {
+              widget.setAttribute('role', 'group');
+              widget.setAttribute('aria-labelledby', labelId);
+            }
+          }
         }
         tr.appendChild(td);
 
