@@ -1509,7 +1509,10 @@ async function _indexingHydrateFromServer() {
       _indexingPollUntilIdle();
     }
   } catch (err) {
-    // Soft-fail: server unavailable just leaves the indicator off.
+    // Soft-fail: server unavailable just leaves the indicator off. A 409 is
+    // the expected "not configured yet" answer (Home shows the setup
+    // callout for it), so it is not console noise.
+    if (err && err.status === 409) return;
     console.warn('[indexing-active]', err);
   }
 }
@@ -9250,11 +9253,74 @@ function _initHomeOrientation() {
   qs('home-orientation-add')?.addEventListener('click', () => activateTab('index'));
   qs('home-orientation-connect')?.addEventListener('click', () => activateTab('context-gateway'));
   qs('home-orientation-search')?.addEventListener('click', () => activateTab('search'));
+  qs('home-setup-copy')?.addEventListener('click', () => {
+    copyToClipboard(qs('home-setup-command')?.textContent?.trim() || 'mm init');
+  });
+  qs('home-setup-recheck')?.addEventListener('click', _recheckSetup);
+}
+
+// Setup callout: ``unconfigured`` asks for ``mm init``; ``restart_required``
+// (init ran after this server started) asks for a restart, since storage and
+// the embedder are only built at startup.
+const _SETUP_CALLOUT_STAGES = new Set(['unconfigured', 'restart_required']);
+
+function _syncSetupCallout(stage) {
+  const setup = qs('home-setup-callout');
+  if (!setup) return;
+  setup.hidden = !_SETUP_CALLOUT_STAGES.has(stage);
+  if (setup.hidden) return;
+  setup.querySelectorAll('.home-setup-variant').forEach(v => {
+    v.hidden = v.dataset.setupStage !== stage;
+  });
+  setup.setAttribute(
+    'aria-labelledby', stage === 'restart_required' ? 'home-setup-restart-title' : 'home-setup-title',
+  );
+  const initOnly = stage === 'unconfigured';
+  for (const id of ['home-setup-command', 'home-setup-copy']) {
+    const el = qs(id);
+    if (el) el.hidden = !initOnly;
+  }
+}
+
+// "Check again": ``mm init`` runs in a terminal, outside the page, so re-read
+// the bootstrap snapshot instead of asking for a reload. The button is never
+// disabled (that would drop keyboard focus); a re-entrant click is ignored.
+let _setupRecheckInFlight = false;
+async function _recheckSetup() {
+  if (_setupRecheckInFlight) return;
+  _setupRecheckInFlight = true;
+  const btn = qs('home-setup-recheck');
+  btn?.setAttribute('aria-busy', 'true');
+  try {
+    const bootstrap = await api('GET', '/api/bootstrap');
+    if (!bootstrap || typeof bootstrap.stage !== 'string') throw new Error('');
+    _applyBootstrapOrientation(bootstrap);
+    const stage = bootstrap.stage;
+    if (stage === 'unconfigured') {
+      showToast(t('home.setup.still_unconfigured'), 'warning');
+    } else if (stage === 'restart_required') {
+      showToast(t('home.setup.restart_toast'), 'warning');
+    } else if (stage === 'ready' || stage === 'needs_source') {
+      showToast(t('home.setup.done'), 'success');
+      // Pick up the settings ``mm init`` wrote (header, Sources, Index hints).
+      if (typeof fetchServerConfig === 'function') await fetchServerConfig();
+      loadDashboard();
+    } else {
+      // startup_unavailable / degraded: configured, but not healthy.
+      showToast(t(`home.orientation.state.${stage}`), 'warning');
+    }
+  } catch (err) {
+    showToast(err?.message || t('home.setup.check_failed'), 'error');
+  } finally {
+    btn?.removeAttribute('aria-busy');
+    _setupRecheckInFlight = false;
+  }
 }
 
 function _applyBootstrapOrientation(bootstrap) {
   if (!bootstrap || typeof bootstrap.stage !== 'string') return;
   STATE.bootstrap = bootstrap;
+  _syncSetupCallout(bootstrap.stage);
   const details = qs('home-orientation');
   const status = qs('home-orientation-status');
   let userCollapsedSession = false;
