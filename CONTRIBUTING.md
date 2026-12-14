@@ -117,6 +117,18 @@ the path of least resistance — see existing files like
 `test_memory_dirs_chunk_progress.py` and `test_settings_hooks_*.py` for
 ready-made templates (issue #660).
 
+`test_visual_regression.py` compares each prod tab with a PNG baseline in
+`packages/memtomem/tests/web/screenshots/`. When a UI change is meant to alter
+how a tab looks, regenerate the baselines, look at the changed PNGs, and commit
+them with the change:
+
+```bash
+MEMTOMEM_UPDATE_SCREENSHOTS=1 uv run pytest packages/memtomem/tests/web/test_visual_regression.py -m browser
+```
+
+If only CI reports a difference, the browser job uploads the actual screenshots
+and diff masks as the `screenshot-diffs` artifact.
+
 ### Static asset cache keys
 
 Every production JavaScript and CSS file under
