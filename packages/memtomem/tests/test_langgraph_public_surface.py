@@ -116,15 +116,23 @@ def test_scope_resolver_public_names_are_the_private_objects() -> None:
 
 def test_scope_resolver_raises_its_public_exceptions(tmp_path: Path) -> None:
     # Same shapes as the MemtomemStore tests in test_langgraph.py, through the
-    # public name. A ``memories.local`` nested under a registered shared root is
-    # owned as ``project_shared`` by directory but classified ``project_local``
-    # by shape, so the gates and the stored rows would disagree; a project-shaped
-    # path that no registered root covers cannot be gated at all.
+    # public name. An unregistered ``memories.local`` nested under a registered
+    # shared root is owned and indexed as ``project_shared`` (#3980); a
+    # registered root without a tier marker of its own raises
+    # ``TierWouldNotRoundTrip``; a project-shaped path that no registered root
+    # covers raises ``UnregisteredProjectTarget``.
     user_dir = tmp_path / ".memtomem" / "memories"
     shared = tmp_path / "proj" / ".memtomem" / "memories"
     nested = shared / "sub" / ".memtomem" / "memories.local" / "x.md"
+    assert lg.resolve_target_scope(nested, [user_dir], [shared]) == "project_shared"
+    markerless = tmp_path / "registered"
+    markerless.mkdir()
     with pytest.raises(lg.TierWouldNotRoundTrip):
-        lg.resolve_target_scope(nested, [user_dir], [shared])
+        lg.resolve_target_scope(
+            markerless / "nested" / ".memtomem" / "memories" / "x.md",
+            [tmp_path],
+            [markerless],
+        )
     unregistered = tmp_path / "other" / ".memtomem" / "memories" / "x.md"
     with pytest.raises(lg.UnregisteredProjectTarget):
         lg.resolve_target_scope(unregistered, [user_dir], [shared])

@@ -25,7 +25,7 @@ def _register(home: Path, *tiers: Path) -> None:
     )
 
 
-async def test_a_root_in_a_shared_tier_nested_in_a_local_one_is_refused(
+async def test_a_root_in_a_shared_tier_nested_in_a_local_one_opens_as_shared(
     isolated_home: Path, tmp_path: Path
 ) -> None:
     local = tmp_path / "proj" / ".memtomem" / "memories.local"
@@ -33,11 +33,15 @@ async def test_a_root_in_a_shared_tier_nested_in_a_local_one_is_refused(
     shared.mkdir(parents=True)
     _register(isolated_home, local, shared)
 
-    for consent in (False, True):
-        with pytest.raises(Exception) as exc_info:
-            await MemtomemPipelineStore.open(shared / "app-store", confirm_project_shared=consent)
-        assert type(exc_info.value).__name__ == "TierWouldNotRoundTrip"
+    with pytest.raises(ValueError, match="confirm_project_shared"):
+        await MemtomemPipelineStore.open(shared / "app-store", confirm_project_shared=False)
     assert not (shared / "app-store").exists()
+
+    store = await MemtomemPipelineStore.open(shared / "app-store", confirm_project_shared=True)
+    try:
+        assert store.scope == "project_shared"
+    finally:
+        await store.aclose()
 
 
 async def test_a_root_under_an_alias_of_an_absent_tier_is_refused(
