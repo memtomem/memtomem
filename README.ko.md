@@ -2,7 +2,7 @@
 
 [English](README.md) · **한국어**
 
-[공식 웹사이트](https://memtomem.com/ko/ltm/) · [English](https://memtomem.com/ltm/) · [작업 인계 체험](https://memtomem.com/ko/ltm/#handoff) · [기술 문서](https://memtomem.com/ko/ltm/overview/)
+[공식 웹사이트](https://memtomem.com/ko/ltm/) · [English](https://memtomem.com/ltm/) · [작업 인계 체험](https://memtomem.com/ko/ltm/#handoff) · [기술 문서](https://memtomem.com/ko/ltm/overview/) · [Python SDK 문서](https://memtomem.com/ko/developers/memtomem/)
 
 > AI 코딩 에이전트를 위한 로컬 우선 장기 기억입니다. 기억은 내가 소유하는 Markdown 파일로 남고, 키워드 검색과 의미 검색을 함께 써서 다시 찾습니다. 핵심 사용 방식은 기본적으로 hook 없이 동작합니다. 기억은 사용자나 에이전트가 memtomem을 호출할 때만 바뀝니다.
 
@@ -69,6 +69,7 @@ memtomem 서버는 내 컴퓨터에서 실행되고, 데이터베이스와 Markd
 
 | 자료 | 내용 |
 |---|---|
+| [Python SDK 빠른 시작](https://memtomem.com/ko/developers/memtomem/) | 메모 저장·검색, [저장소 선택](https://memtomem.com/ko/developers/memtomem/stores/), [API 레퍼런스](https://memtomem.com/ko/developers/memtomem/api/) |
 | [Claude Code·Codex CLI 바이브코딩 빠른 시작](docs/guides/vibe-coding-getting-started-ko.md) | 플러그인 설치, 첫 기억 저장·검색 |
 | [프로젝트 업무별 memtomem 체험](docs/guides/workflow-packages-ko.md) | 개발자, PM·기획자, 새 팀원, 에이전트 운영자를 위한 업무 패키지 |
 | [사용자 주도 멀티 코딩 에이전트 Handoff 운영 가이드](docs/guides/integrations/user-controlled-handoff-ko.md) | 여러 코딩 에이전트를 오가며 작업 이어 가기 |
