@@ -1780,7 +1780,7 @@ class TestBulkNamespacePrepass:
 
         namespace_lookups = 0
 
-        async def namespace_after_move(_source):
+        async def namespace_after_move(_source, **kwargs):
             nonlocal namespace_lookups
             namespace_lookups += 1
             if namespace_lookups == 1:
@@ -2269,7 +2269,7 @@ class TestBulkNamespacePrepass:
         clean = memory_dir / "clean.md"
         clean.write_text("# C\n\nclean entry", encoding="utf-8")
 
-        async def _stored(path):
+        async def _stored(path, **kwargs):
             return ["aaa", "bbb"] if Path(path).name == "mixed.md" else []
 
         monkeypatch.setattr(components.storage, "namespaces_for_source", _stored)
@@ -2297,7 +2297,7 @@ class TestBulkNamespacePrepass:
         (memory_dir / "mixed.md").write_text("# M\n\nfirst entry", encoding="utf-8")
         (memory_dir / "clean.md").write_text("# C\n\nclean entry", encoding="utf-8")
 
-        async def _stored(path):
+        async def _stored(path, **kwargs):
             return ["aaa", "bbb"] if Path(path).name == "mixed.md" else []
 
         monkeypatch.setattr(components.storage, "namespaces_for_source", _stored)
@@ -2323,7 +2323,7 @@ class TestBulkNamespacePrepass:
         await engine.index_file(fp, namespace="aaa", ingress_guarded=True)
         fp.write_text("", encoding="utf-8")
 
-        async def _stored(path):
+        async def _stored(path, **kwargs):
             return ["aaa", "bbb"]
 
         monkeypatch.setattr(components.storage, "namespaces_for_source", _stored)
@@ -2510,7 +2510,7 @@ class TestBulkNamespacePrepass:
         fp = memory_dir / "mixed.md"
         fp.write_text("# M\n\nfirst entry", encoding="utf-8")
 
-        async def _stored(path):
+        async def _stored(path, **kwargs):
             return ["aaa", "agent-runtime:planner"]
 
         monkeypatch.setattr(components.storage, "namespaces_for_source", _stored)
@@ -2662,7 +2662,7 @@ class TestBoundNewSourceNamespace:
         clean = memory_dir / "clean.md"
         clean.write_text("# C\n\nclean entry", encoding="utf-8")
 
-        async def _stored(path):
+        async def _stored(path, **kwargs):
             return ["aaa", "bbb"] if Path(path).name == "mixed.md" else []
 
         monkeypatch.setattr(components.storage, "namespaces_for_source", _stored)

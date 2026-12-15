@@ -3352,7 +3352,7 @@ class SqliteBackend(
         return {row[0]: row[1] for row in rows}
 
     async def get_chunk_index_state(
-        self, source_file: Path
+        self, source_file: Path, *, as_stored: bool = False
     ) -> dict[str, tuple[str, tuple[str, ...], tuple[str, ...], int | None, int | None, str]]:
         """Return hash, hierarchy and retrieval metadata for a source's chunks.
 
@@ -3366,7 +3366,7 @@ class SqliteBackend(
         rows = db.execute(
             "SELECT id, content_hash, heading_hierarchy, tags, valid_from_unix, valid_to_unix, retrieval_context"
             " FROM chunks WHERE source_file=?",
-            (norm_path(source_file),),
+            (str(source_file) if as_stored else norm_path(source_file),),
         ).fetchall()
         state: dict[
             str, tuple[str, tuple[str, ...], tuple[str, ...], int | None, int | None, str]
@@ -3833,7 +3833,9 @@ class SqliteBackend(
             ).fetchall()
         return [self._row_to_chunk(row) for row in rows]
 
-    async def namespaces_for_source(self, source_file: Path) -> list[str]:
+    async def namespaces_for_source(
+        self, source_file: Path, *, as_stored: bool = False
+    ) -> list[str]:
         # Issue #2005: the add surfaces refuse a write whose namespace differs
         # from what the target file already holds. Only the distinct namespace
         # set is needed, so this does not go through ``list_chunks_by_source``
@@ -3842,7 +3844,7 @@ class SqliteBackend(
         async with self._lease_read_db() as db:
             rows = db.execute(
                 "SELECT DISTINCT namespace FROM chunks WHERE source_file=?",
-                (norm_path(source_file),),
+                (str(source_file) if as_stored else norm_path(source_file),),
             ).fetchall()
         return sorted(str(row[0]) for row in rows)
 
@@ -4076,29 +4078,36 @@ class SqliteBackend(
 
     # ---- AI summary cache (per-source LLM-generated preview) ----------------
 
-    async def get_chunk_descriptions(self, source: Path) -> dict[str, str]:
+    async def get_chunk_descriptions(
+        self, source: Path, *, as_stored: bool = False
+    ) -> dict[str, str]:
         assert self._meta is not None
-        raw = self._meta.get_meta("chunk_descriptions:" + _ai_summary_key(source))
+        raw = self._meta.get_meta(
+            "chunk_descriptions:" + _ai_summary_key(source, as_stored=as_stored)
+        )
         try:
             data = json.loads(raw) if raw else {}
             return {k: v for k, v in data.items() if isinstance(k, str) and isinstance(v, str)}
         except (ValueError, AttributeError):
             return {}
 
-    async def set_chunk_descriptions(self, source: Path, descriptions: dict[str, str]) -> None:
+    async def set_chunk_descriptions(
+        self, source: Path, descriptions: dict[str, str], *, as_stored: bool = False
+    ) -> None:
         assert self._meta is not None
+        key = str(source) if as_stored else norm_path(source)
         # Never leave a cache orphan when a first-time embedding fails. Existing
         # sources have a lifecycle owner; a new source can cache on its next pass.
         if (
             self._get_db()
-            .execute("SELECT 1 FROM chunks WHERE source_file=? LIMIT 1", (norm_path(source),))
+            .execute("SELECT 1 FROM chunks WHERE source_file=? LIMIT 1", (key,))
             .fetchone()
             is None
         ):
             return
         # One bounded record per source; replace the previous generation in full.
         self._meta.set_meta(
-            "chunk_descriptions:" + _ai_summary_key(source),
+            "chunk_descriptions:" + _ai_summary_key(key, as_stored=True),
             json.dumps(dict(list(descriptions.items())[:256])),
         )
 
