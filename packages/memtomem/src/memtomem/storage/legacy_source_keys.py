@@ -50,6 +50,7 @@ import sqlite3
 from collections import defaultdict
 from dataclasses import dataclass
 
+from memtomem.errors import RetryableError
 from memtomem.models import CONSOLIDATED_SUFFIX, ORIGIN_CONSOLIDATION_POLICY
 from memtomem.storage import sqlite_helpers
 from memtomem.storage.sqlite_source_holds_ops import SourceHoldOps
@@ -189,18 +190,19 @@ def _moves_that_keep_hidden(
     )
 
 
-def _move(db: sqlite3.Connection, old: str, new: str) -> None:
-    """Re-key everything stored under ``old`` to ``new``, which holds nothing."""
-    changed = 0
+def _move_chunks(db: sqlite3.Connection, old: str, new: str) -> int:
     # FTS first, while the rows still carry ``old``.
     db.execute(
         "UPDATE chunks_fts SET source_file=? "
         "WHERE rowid IN (SELECT rowid FROM chunks WHERE source_file=?)",
         (sqlite_helpers.fts_source_text(new), old),
     )
-    changed += db.execute(
-        "UPDATE chunks SET source_file=? WHERE source_file=?", (new, old)
-    ).rowcount
+    return db.execute("UPDATE chunks SET source_file=? WHERE source_file=?", (new, old)).rowcount
+
+
+def _move(db: sqlite3.Connection, old: str, new: str) -> None:
+    """Re-key everything stored under ``old`` to ``new``, which holds nothing."""
+    changed = _move_chunks(db, old, new)
     for table in _KEYED_TABLES:
         changed += db.execute(
             f"UPDATE {table} SET source_file=? WHERE source_file=?",  # nosec B608
@@ -283,3 +285,106 @@ def rekey_legacy_source_keys(db: sqlite3.Connection) -> RekeyResult:
             left,
         )
     return RekeyResult(moved, left)
+
+
+@dataclass(frozen=True)
+class StoredSpelling:
+    generation: int
+    # Recheck identity and ownership at commit: an import can write without
+    # taking the file lock or changing the visibility generation.
+    rows: tuple[tuple[str, str, str, str, str | None], ...]
+
+
+class LegacyKeyLookup:
+    """Avoid a DISTINCT scan per file on folding platforms.
+
+    Other connections invalidate the lookup through data_version. For local
+    writes keep candidate spellings only. A rollback or delete can leave a
+    false positive, so verify candidates against the source index on use.
+    """
+
+    def __init__(self, db: sqlite3.Connection) -> None:
+        self._version: int | None = None
+        self._keys: defaultdict[str, set[str]] = defaultdict(set)
+        db.create_function("remember_legacy_key", 1, self._remember)
+        db.execute(
+            "CREATE TEMP TRIGGER remember_insert AFTER INSERT ON main.chunks "
+            "BEGIN SELECT remember_legacy_key(NEW.source_file); END"
+        )
+        db.execute(
+            "CREATE TEMP TRIGGER remember_update AFTER UPDATE OF source_file ON main.chunks "
+            "BEGIN SELECT remember_legacy_key(NEW.source_file); END"
+        )
+
+    def _remember(self, key: str) -> None:
+        folded = sqlite_helpers.fold_path_form(key)
+        if key != folded:
+            self._keys[folded].add(key)
+
+    def snapshot(self, db: sqlite3.Connection, source: str) -> dict[str, StoredSpelling]:
+        version = db.execute("PRAGMA data_version").fetchone()[0]
+        if self._version != version:
+            self._keys.clear()
+            for key in _legacy_chunk_keys(db):
+                self._remember(key)
+            self._version = version
+        aliases = [
+            key
+            for key in sorted(self._keys.get(source, ()))
+            if db.execute("SELECT 1 FROM chunks WHERE source_file=? LIMIT 1", (key,)).fetchone()
+        ]
+        return _snapshot(db, source, aliases)
+
+
+def legacy_snapshot(db: sqlite3.Connection, source: str) -> dict[str, StoredSpelling]:
+    """Exact spellings and visibility generations before the file read.
+
+    A path can mix forms even within one component. Generating only the
+    fully decomposed name would miss those keys.
+    """
+    aliases = [k for k in _legacy_chunk_keys(db) if sqlite_helpers.fold_path_form(k) == source]
+    return _snapshot(db, source, aliases)
+
+
+def _snapshot(db: sqlite3.Connection, source: str, aliases: list[str]) -> dict[str, StoredSpelling]:
+    if not aliases:
+        return {}
+    generations = {}
+    for key in [source, *aliases]:
+        row = db.execute(
+            "SELECT generation FROM source_visibility_generations WHERE source_file=?", (key,)
+        ).fetchone()
+        rows = db.execute(
+            "SELECT id, content_hash, namespace, scope, project_root FROM chunks "
+            "WHERE source_file=? ORDER BY id",
+            (key,),
+        )
+        generations[key] = StoredSpelling(row[0] if row else 0, tuple(rows))
+    return generations
+
+
+def reconcile_legacy_rows(
+    db: sqlite3.Connection, source: str, snapshot: dict[str, StoredSpelling]
+) -> None:
+    """Run only inside the transaction applying the diff over all spellings."""
+    if source not in snapshot or legacy_snapshot(db, source) != snapshot:
+        raise RetryableError(
+            "Source rows or visibility changed during re-index. Retry the current file."
+        )
+    # Never detach a policy summary from the hold that hides it. The startup
+    # migration can move whole families, but this pass validated only one file.
+    keys = _keys_with_state(db)
+    if (
+        source.endswith(CONSOLIDATED_SUFFIX)
+        or any(k + CONSOLIDATED_SUFFIX in keys for k in snapshot)
+        or not _cut_linked_keys(db, keys | {source}).isdisjoint(snapshot)
+    ):
+        raise ValueError("Cannot reconcile legacy source keys linked to a policy summary")
+    for key in snapshot:
+        db.execute("DELETE FROM source_index_receipts WHERE source_file=?", (key,))
+        for prefix in _CACHE_PREFIXES:
+            db.execute("DELETE FROM _memtomem_meta WHERE key=?", (prefix + key,))
+        if key != source:
+            _move_chunks(db, key, source)
+            if not SourceHoldOps._clear_source_visibility(db, key):
+                SourceHoldOps._bump_source_visibility(db, key)

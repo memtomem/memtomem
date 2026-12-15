@@ -74,7 +74,11 @@ from memtomem.storage.orphan_gc import (
     find_orphan_project_roots,
     sweep_orphan_project_root,
 )
-from memtomem.storage.legacy_source_keys import rekey_legacy_source_keys
+from memtomem.storage.legacy_source_keys import (
+    LegacyKeyLookup,
+    StoredSpelling,
+    rekey_legacy_source_keys,
+)
 from memtomem.storage.sqlite_meta import MetaManager
 from memtomem.storage.sqlite_namespace import NamespaceOps
 from memtomem.storage.sqlite_scope import scope_context_sql
@@ -562,6 +566,7 @@ class SqliteBackend(
             # from before folding, or on a platform that does not fold) are
             # moved the next time this one opens the store (#2926).
             rekey_legacy_source_keys(self._db)
+            self._legacy_lookup: LegacyKeyLookup | None = None
         except (EmbeddingDimensionMismatchError, SchemaDowngradeError):
             self._discard_partial_connections()
             raise
@@ -3402,6 +3407,20 @@ class SqliteBackend(
         ).fetchall()
         return {row[0]: row[1] for row in rows}
 
+    async def legacy_source_snapshot(self, source: str) -> dict[str, StoredSpelling]:
+        from memtomem.storage import sqlite_helpers
+
+        if not sqlite_helpers.FOLDS_UNICODE_FORMS:
+            return {}
+        db = await self._get_db_when_idle(wait=WRITER_WAIT_S)
+        if db.in_transaction:
+            from memtomem.storage.legacy_source_keys import legacy_snapshot
+
+            return legacy_snapshot(db, source)
+        if self._legacy_lookup is None:
+            self._legacy_lookup = LegacyKeyLookup(db)
+        return self._legacy_lookup.snapshot(db, source)
+
     async def get_chunk_index_state(
         self, source_file: Path
     ) -> dict[str, tuple[str, tuple[str, ...], tuple[str, ...], int | None, int | None, str]]:
@@ -3413,11 +3432,17 @@ class SqliteBackend(
         blockquote that is then stripped (#2124), and the file-level validity
         window (#2140). Anything else with that property belongs here too.
         """
+        return self.chunk_index_state_for_key(norm_path(source_file))
+
+    def chunk_index_state_for_key(
+        self, key: str
+    ) -> dict[str, tuple[str, tuple[str, ...], tuple[str, ...], int | None, int | None, str]]:
+        """Read the differ's state for an exact stored spelling."""
         db = self._get_db()
         rows = db.execute(
             "SELECT id, content_hash, heading_hierarchy, tags, valid_from_unix, valid_to_unix, retrieval_context"
             " FROM chunks WHERE source_file=?",
-            (norm_path(source_file),),
+            (key,),
         ).fetchall()
         state: dict[
             str, tuple[str, tuple[str, ...], tuple[str, ...], int | None, int | None, str]
