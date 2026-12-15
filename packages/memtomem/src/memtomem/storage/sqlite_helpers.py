@@ -90,6 +90,52 @@ def resolve_path(p: Path) -> Path:
         return Path(os.path.realpath(p))
 
 
+def open_storage_db_path(
+    storage: object | None,
+    configured_path: str | Path,
+) -> Path:
+    """Return the opened DB path for *storage*, else resolve *configured_path*.
+
+    Prefers ``storage.store_file_path`` (the writer's ``PRAGMA database_list``
+    file, absolute and symlink-resolved at open time). For an open in-memory
+    store (``storage.db_path == Path(":memory:")``), returns ``Path(":memory:")``.
+    Falls back to resolving *configured_path* when *storage* is absent, closed,
+    or a test double without real ``Path`` attributes (#4061).
+    """
+    store_file = getattr(storage, "store_file_path", None)
+    if isinstance(store_file, Path):
+        return store_file
+    opened = getattr(storage, "db_path", None)
+    if isinstance(opened, Path):
+        if str(opened) == ":memory:":
+            return opened
+        opened_path = getattr(storage, "_opened_path", None)
+        if isinstance(opened_path, Path) and opened_path is opened:
+            return resolve_path(opened)
+    return resolve_path(Path(configured_path).expanduser())
+
+
+def open_storage_identity_path(
+    storage: object | None,
+    configured_path: str | Path,
+) -> Path | None:
+    """Return the opened DB file path for store-identity digests, or ``None``.
+
+    Returns ``None`` when *storage* is an open non-file store (``:memory:``)
+    so callers never stat a literal ``:memory:`` file in the working directory
+    (#4061).
+    """
+    path = open_storage_db_path(storage, configured_path)
+    if str(path) == ":memory:":
+        return None
+    if (
+        isinstance(getattr(storage, "_opened_path", None), Path)
+        and getattr(storage, "store_file_path", None) is None
+    ):
+        return None
+    return path
+
+
 # Windows reports a link that loops as ERROR_CANT_RESOLVE_FILENAME, not
 # ``ELOOP``; 3.12's ``Path.resolve()`` raised for both.
 WINERROR_CANT_RESOLVE_FILENAME = 1921

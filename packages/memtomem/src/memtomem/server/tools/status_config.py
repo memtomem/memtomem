@@ -580,7 +580,14 @@ async def collect_status_report(app: AppContext) -> dict:
         except Exception:
             logger.debug("dense coverage query failed", exc_info=True)
 
-    db_path_resolved = Path(config.storage.sqlite_path).expanduser().resolve()
+    from memtomem.storage.sqlite_helpers import (
+        open_storage_db_path,
+        open_storage_identity_path,
+        resolve_path,
+    )
+
+    db_path_resolved = open_storage_db_path(app.storage, config.storage.sqlite_path)
+    identity_path = open_storage_identity_path(app.storage, config.storage.sqlite_path)
 
     warnings: list[dict] = []
     # Sections the config loaders read and rejected (#2385 item 3). A stale
@@ -728,15 +735,15 @@ async def collect_status_report(app: AppContext) -> dict:
     # registry probe is filesystem work behind a bounded cross-process
     # lock, so it runs off the event loop; any failure or incomplete pass
     # yields no warning (fail-open — this is an advisory, never a guess).
-    try:
-        concurrent = await asyncio.to_thread(_collect_concurrent_writers, db_path_resolved)
-        if concurrent is not None:
-            warnings.append(concurrent)
-    except Exception:
-        logger.debug("concurrent-writer detection failed", exc_info=True)
+    if identity_path is not None:
+        try:
+            concurrent = await asyncio.to_thread(_collect_concurrent_writers, identity_path)
+            if concurrent is not None:
+                warnings.append(concurrent)
+        except Exception:
+            logger.debug("concurrent-writer detection failed", exc_info=True)
 
     from memtomem.indexing.watcher import effective_watcher_backend
-    from memtomem.storage.sqlite_helpers import resolve_path
 
     return {
         "inference": _inference_status(config),

@@ -2,6 +2,8 @@
 
 [English](README.md) · **한국어**
 
+[공식 웹사이트](https://memtomem.com/ko/ltm/) · [English](https://memtomem.com/ltm/) · [작업 인계 체험](https://memtomem.com/ko/ltm/#handoff) · [기술 문서](https://memtomem.com/ko/ltm/overview/)
+
 > AI 코딩 에이전트를 위한 로컬 우선 장기 기억입니다. 기억은 내가 소유하는 Markdown 파일로 남고, 키워드 검색과 의미 검색을 함께 써서 다시 찾습니다. 핵심 사용 방식은 기본적으로 hook 없이 동작합니다. 기억은 사용자나 에이전트가 memtomem을 호출할 때만 바뀝니다.
 
 **[브라우저에서 Web UI 체험하기](https://memtomem.github.io/memtomem/)**: 합성 노트로 동작하는 데모입니다. 설치할 것이 없고, 입력한 내용은 페이지 밖으로 나가지 않습니다.
