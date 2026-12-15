@@ -8370,14 +8370,16 @@ function _renderTagViews() {
 // Tag cloud helpers
 // STATE.lastTagsData, STATE.tagsView, STATE.tagsSortBy now in STATE
 
-// Deterministic color from tag string (hue rotation, pastel)
+// Deterministic color from tag string (hue rotation). The lightness comes from
+// the theme's --tag-text-l so the text clears 4.5:1 in both themes and follows
+// a theme switch without a re-render.
 function _tagColor(tag, colorMap) {
   const map = colorMap || _getTagColorMap();
   if (map[tag]) return map[tag];
   let hash = 0;
   for (let i = 0; i < tag.length; i++) hash = tag.charCodeAt(i) + ((hash << 5) - hash);
   const hue = ((hash % 360) + 360) % 360;
-  return `hsl(${hue}, 60%, 65%)`;
+  return `hsl(${hue}, 60%, var(--tag-text-l, 65%))`;
 }
 
 function _renderTagCloud(tags, maxCount, colorMap) {
