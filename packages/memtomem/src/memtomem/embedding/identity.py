@@ -82,17 +82,21 @@ async def embedding_reset_counts(storage: object) -> tuple[int | None, int | Non
     shape the text around a reset, never whether it runs.
     """
     chunks: int | None = None
-    vectors: int | None = None
     try:
         chunks = int((await storage.get_stats())["total_chunks"])  # type: ignore[attr-defined]
     except Exception:
         logger.debug("chunk count for the reset wording failed", exc_info=True)
+    return chunks, await embedding_vector_count(storage)
+
+
+async def embedding_vector_count(storage: object) -> int | None:
+    """Count all vector rows on disk, including orphans, or return None if unknown."""
     if hasattr(storage, "read_embedding_stamp_fresh"):
         try:
-            vectors = int((await storage.read_embedding_stamp_fresh())["vectors"])
+            return int((await storage.read_embedding_stamp_fresh())["vectors"])
         except Exception:
             logger.debug("vector count for the reset wording failed", exc_info=True)
-    return chunks, vectors
+    return None
 
 
 def store_has_nothing_to_reset(chunks: int | None, vectors: int | None) -> bool:

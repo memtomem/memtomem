@@ -2815,9 +2815,10 @@ async function checkEmbeddingMismatch() {
     }
 
     qs('emb-reset-btn').addEventListener('click', async () => {
+      const empty = data.coverage?.total === 0 && data.vector_count === 0;
       const warned = await showConfirm({
         title: t('confirm.emb_reset_title'),
-        message: t('confirm.emb_reset_msg', {
+        message: t(empty ? 'confirm.emb_reset_empty' : 'confirm.emb_reset_msg', {
           provider: data.configured.provider,
           model: data.configured.model,
           dimension: data.configured.dimension,
