@@ -1,437 +1,444 @@
-"""DNS-pinning regression tests for the URL fetcher.
+"""Egress-policy regression tests for the URL fetcher (#2769).
 
-These tests exercise the SSRF mitigations added to defeat DNS rebinding:
+``fetch_url`` delivers through :class:`~memtomem.egress_transport.EgressTransport`
+and :class:`~memtomem.egress_transport.EgressBackend`, enforcing the shared
+egress policy where the socket opens:
 
-- `_validate_and_pin` resolves the hostname once and refuses if any IP in the
-  result is private/internal (covers attacker-controlled DNS that returns a
-  mix of public + private to force connect-time selection).
-- `fetch_url` connects to the pinned IP, preserving the original hostname in
-  the Host header and TLS SNI; subsequent resolutions of the same hostname
-  cannot redirect the connection to a private address.
-- Redirects are validated + re-pinned per hop.
-- Response body is rejected when Content-Length or accumulated stream exceeds
-  the configured cap.
-
-`pin-and-invert symmetric assertion`: each negative-marker case is paired
-with a positive marker (e.g. an in-range public IP that *is* accepted) so
-that an incorrectly broad block doesn't show up as a false PASS.
+- ``_check_syntax`` / ``_validate_url`` reject invalid schemes, blocked
+  hostnames (``localhost``, ``.local``, ``.internal``), and private/reserved
+  IP literals pre-DNS, both on the initial URL and on every redirect hop.
+- ``EgressBackend.connect_tcp`` resolves asynchronously, refuses the entire DNS
+  answer if any returned IP is private/reserved (mixed public+private answers,
+  decimal-encoded IPv4, IPv4-mapped IPv6), and races allowed addresses with
+  Happy Eyeballs fallback.
+- Requests keep their original hostname URL so ``Host`` headers, IDNA encoding,
+  TLS SNI, and redirect handling stay stock, and ambient ``HTTP(S)_PROXY``
+  variables are ignored.
+- Response body is rejected when ``Content-Length`` or accumulated stream bytes
+  exceed the configured cap.
 """
 
 from __future__ import annotations
 
 import socket
+import threading
+from urllib.parse import urlparse
 
+import anyio
+import httpcore
 import httpx
 import pytest
 
-from memtomem.indexing import url_fetcher
+from memtomem import egress_transport
 from memtomem.indexing.url_fetcher import (
-    _build_pinned_request,
-    _host_header,
-    _resolve_pinned_ip,
-    _rewrite_to_pinned_ip,
-    _validate_and_pin,
+    _check_syntax,
+    _validate_url,
     fetch_url,
+    fetch_url_with_text,
 )
 
 
-def _ai(ip: str, family: int = socket.AF_INET) -> tuple:
-    """Build a getaddrinfo-shaped tuple for the given IP."""
-    sockaddr = (ip, 0) if family == socket.AF_INET else (ip, 0, 0, 0)
+def _ai(ip: str, port: int = 443, family: int | None = None) -> tuple:
+    """Build a ``getaddrinfo``-shaped tuple for the given IP."""
+    if family is None:
+        family = socket.AF_INET6 if ":" in ip else socket.AF_INET
+    sockaddr = (ip, port) if family == socket.AF_INET else (ip, port, 0, 0)
     return (family, socket.SOCK_STREAM, 0, "", sockaddr)
 
 
-# ----------------------------------------------------------------------------
-# _validate_and_pin / _resolve_pinned_ip
-# ----------------------------------------------------------------------------
+def _resolver_for(mapping: dict[str, tuple[str, ...]]):
+    """Build an async ``EgressBackend`` resolver from ``host -> (ip, ...)``."""
+    calls: list[str] = []
 
-
-class TestValidateAndPin:
-    def test_returns_first_resolved_ip(self, monkeypatch):
-        monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw: [_ai("93.184.216.34")])
-        url, ip = _validate_and_pin("https://example.com/")
-        assert url == "https://example.com/"
-        assert ip == "93.184.216.34"
-
-    def test_blocks_when_any_resolved_ip_is_private(self, monkeypatch):
-        # Mixed-result rebinding: attacker DNS returns one public + one private.
-        # Pinning to the first IP would still let the second sneak through if
-        # we only checked the chosen one — so we require *every* result clean.
-        monkeypatch.setattr(
-            socket,
-            "getaddrinfo",
-            lambda *a, **kw: [_ai("93.184.216.34"), _ai("10.0.0.1")],
-        )
-        with pytest.raises(ValueError, match="Blocked private/reserved IP"):
-            _validate_and_pin("https://example.com/")
-
-    def test_fails_closed_on_gaierror(self, monkeypatch):
-        def boom(*a, **kw):
-            raise socket.gaierror("does not resolve")
-
-        monkeypatch.setattr(socket, "getaddrinfo", boom)
-        with pytest.raises(ValueError, match="DNS resolution failed"):
-            _validate_and_pin("https://nonexistent.invalid/")
-
-    def test_resolve_pinned_ip_returns_none_on_gaierror(self, monkeypatch):
-        # Underlying helper distinguishes resolution-failure (None) from
-        # blocked-IP (raises). Legacy `_validate_url` relies on this split.
-        def boom(*a, **kw):
-            raise socket.gaierror("nope")
-
-        monkeypatch.setattr(socket, "getaddrinfo", boom)
-        assert _resolve_pinned_ip("nonexistent.invalid") is None
-
-
-# ----------------------------------------------------------------------------
-# IP-literal edge cases (IPv4-mapped IPv6, decimal-encoded IPv4)
-# ----------------------------------------------------------------------------
-
-
-class TestIpLiteralEdgeCases:
-    def test_ipv4_mapped_ipv6_loopback_blocked_by_literal_check(self):
-        # `::ffff:127.0.0.1` is loopback per `ipaddress.ip_address(...).is_loopback`.
-        with pytest.raises(ValueError, match="Blocked"):
-            _validate_and_pin("http://[::ffff:127.0.0.1]/")
-
-    def test_ipv4_mapped_ipv6_returned_by_dns_blocked(self, monkeypatch):
-        # Even if the literal check misses (e.g. attacker uses a real hostname
-        # whose AAAA record is `::ffff:127.0.0.1`), the resolution check catches it.
-        monkeypatch.setattr(
-            socket,
-            "getaddrinfo",
-            lambda *a, **kw: [_ai("::ffff:127.0.0.1", socket.AF_INET6)],
-        )
-        with pytest.raises(ValueError, match="Blocked"):
-            _validate_and_pin("https://example.com/")
-
-    def test_decimal_encoded_ipv4_resolves_to_loopback_blocked(self, monkeypatch):
-        # 2130706433 == 0x7f000001 == 127.0.0.1 — Python/getaddrinfo on most
-        # platforms expand this. Pinning catches whatever the resolver returns.
-        monkeypatch.setattr(
-            socket,
-            "getaddrinfo",
-            lambda host, *a, **kw: [_ai("127.0.0.1")],
-        )
-        with pytest.raises(ValueError, match="Blocked"):
-            _validate_and_pin("http://2130706433/")
-
-    def test_public_ipv4_passes_positive_marker(self, monkeypatch):
-        # Pin-and-invert: prove the block above isn't blanket — a real public
-        # IP (8.8.8.8 — Google DNS, globally routable) is accepted.
-        monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw: [_ai("8.8.8.8")])
-        url, ip = _validate_and_pin("https://dns.google/")
-        assert ip == "8.8.8.8"
-
-    def test_public_ipv6_passes_positive_marker(self, monkeypatch):
-        # Globally-routable IPv6 (Google DNS) is accepted.
-        monkeypatch.setattr(
-            socket,
-            "getaddrinfo",
-            lambda *a, **kw: [_ai("2001:4860:4860::8888", socket.AF_INET6)],
-        )
-        url, ip = _validate_and_pin("https://dns.google/")
-        assert ip == "2001:4860:4860::8888"
-
-
-# ----------------------------------------------------------------------------
-# URL/Host/SNI rewriting
-# ----------------------------------------------------------------------------
-
-
-class TestRewriteToPinnedIp:
-    def test_preserves_path_query_fragment(self):
-        out = _rewrite_to_pinned_ip("https://example.com:8443/p?q=1#x", "1.2.3.4")
-        assert out == "https://1.2.3.4:8443/p?q=1#x"
-
-    def test_brackets_ipv6(self):
-        out = _rewrite_to_pinned_ip("https://example.com/x", "2001:db8::1")
-        assert out == "https://[2001:db8::1]/x"
-
-    def test_preserves_userinfo(self):
-        out = _rewrite_to_pinned_ip("https://u:p@example.com/", "1.2.3.4")
-        assert out == "https://u:p@1.2.3.4/"
-
-    def test_default_port_omitted(self):
-        out = _rewrite_to_pinned_ip("https://example.com/", "1.2.3.4")
-        assert out == "https://1.2.3.4/"
-
-
-class TestHostHeader:
-    def test_no_port(self):
-        assert _host_header("https://example.com/path") == "example.com"
-
-    def test_explicit_port(self):
-        assert _host_header("https://example.com:8443/") == "example.com:8443"
-
-    def test_userinfo_stripped(self):
-        # Host header must not include userinfo.
-        assert _host_header("https://u:p@example.com:81/") == "example.com:81"
-
-    def test_ipv6_literal_keeps_brackets(self):
-        # RFC 7230 §5.4: IPv6 literals in Host must remain bracketed, otherwise
-        # `Host: 2001:db8::1:8080` is ambiguous between an IP+port and a longer
-        # IPv6. urlparse strips the brackets — the helper has to put them back.
-        assert _host_header("http://[2001:db8::1]/") == "[2001:db8::1]"
-        assert _host_header("http://[2001:db8::1]:8080/") == "[2001:db8::1]:8080"
-
-    def test_ipv6_literal_with_userinfo_keeps_brackets(self):
-        assert _host_header("http://u:p@[2001:db8::1]:81/") == "[2001:db8::1]:81"
-
-
-# ----------------------------------------------------------------------------
-# _build_pinned_request — Host header + sni_hostname extension
-# ----------------------------------------------------------------------------
-
-
-class TestBuildPinnedRequest:
-    async def test_https_sets_sni_extension_and_host_header(self):
-        async with httpx.AsyncClient() as client:
-            req = _build_pinned_request(client, "https://example.com/path", "1.2.3.4")
-        assert "1.2.3.4" in str(req.url)
-        assert "example.com" not in str(req.url)
-        assert req.headers["host"] == "example.com"
-        assert req.extensions.get("sni_hostname") == "example.com"
-
-    async def test_http_omits_sni_extension(self):
-        async with httpx.AsyncClient() as client:
-            req = _build_pinned_request(client, "http://example.com/path", "1.2.3.4")
-        assert req.headers["host"] == "example.com"
-        # SNI is meaningless for plain HTTP — must not be set.
-        assert "sni_hostname" not in req.extensions
-
-    async def test_idn_hostname_idna_encoded_for_host_and_sni(self):
-        # Unicode IDN hostnames must hit the wire as ASCII (RFC 3490 / IDNA).
-        # Pre-fix httpx raised UnicodeEncodeError trying to ASCII-encode the
-        # raw Unicode Host header before the request even left the client.
-        async with httpx.AsyncClient() as client:
-            req = _build_pinned_request(client, "https://bücher.example/path", "93.184.216.34")
-        assert req.headers["host"] == "xn--bcher-kva.example"
-        assert req.extensions.get("sni_hostname") == "xn--bcher-kva.example"
-
-    async def test_idn_with_port_idna_encoded(self):
-        async with httpx.AsyncClient() as client:
-            req = _build_pinned_request(client, "https://bücher.example:8443/", "93.184.216.34")
-        assert req.headers["host"] == "xn--bcher-kva.example:8443"
-
-    async def test_ipv4_literal_https_omits_sni(self):
-        # RFC 6066 §3: SNI must be a DNS name, not an IP literal. When the
-        # user supplied an IP-literal URL, httpcore should fall back to the
-        # rewritten origin host (= the pinned IP) — that matches default httpx
-        # behaviour for `https://1.2.3.4/`.
-        async with httpx.AsyncClient() as client:
-            req = _build_pinned_request(client, "https://8.8.8.8/", "8.8.8.8")
-        assert req.headers["host"] == "8.8.8.8"
-        assert "sni_hostname" not in req.extensions
-
-    async def test_ipv6_literal_https_omits_sni_and_brackets_host(self):
-        async with httpx.AsyncClient() as client:
-            req = _build_pinned_request(
-                client, "https://[2001:4860:4860::8888]/", "2001:4860:4860::8888"
-            )
-        assert req.headers["host"] == "[2001:4860:4860::8888]"
-        assert "sni_hostname" not in req.extensions
-
-
-# ----------------------------------------------------------------------------
-# fetch_url — end-to-end with httpx.MockTransport
-# ----------------------------------------------------------------------------
-
-
-def _pin_dns(monkeypatch, mapping: dict[str, str]) -> list[str]:
-    """Install a fake getaddrinfo. Returns a list mutated with each lookup host."""
-    seen: list[str] = []
-
-    def fake(host, *a, **kw):
-        seen.append(host)
+    async def resolver(host: str, port: int, *, type: int = 0, **_kw):
+        calls.append(host)
         if host in mapping:
-            return [_ai(mapping[host])]
-        raise socket.gaierror(f"no fake mapping for {host!r}")
+            return [_ai(ip, port) for ip in mapping[host]]
+        raise socket.gaierror(socket.EAI_NONAME, f"no fake mapping for {host!r}")
 
-    monkeypatch.setattr(socket, "getaddrinfo", fake)
-    return seen
+    return resolver, calls
 
 
-class TestFetchUrlEndToEnd:
-    async def test_request_url_carries_pinned_ip_not_hostname(self, monkeypatch, tmp_path):
-        _pin_dns(monkeypatch, {"example.com": "93.184.216.34"})
-        seen: dict = {}
+class _FakeHttpStream(httpcore.AsyncNetworkStream):
+    """Minimal ``httpcore.AsyncNetworkStream`` speaking HTTP/1.1 in memory."""
 
-        def handler(request: httpx.Request) -> httpx.Response:
-            seen["url"] = str(request.url)
-            seen["host"] = request.headers.get("host")
-            seen["sni"] = request.extensions.get("sni_hostname")
-            return httpx.Response(200, content=b"hello", headers={"content-type": "text/plain"})
+    def __init__(self, handler, connect_addr: str) -> None:
+        self._handler = handler
+        self._connect_addr = connect_addr
+        self._buffer = bytearray()
+        self._response = bytearray()
+        self.tls_hostname: str | None = None
+        self.wire_requests: list[bytes] = []
+        self.closed = False
 
-        client = httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=False)
-        try:
-            out = await fetch_url("https://example.com/page", tmp_path, client=client)
-        finally:
-            await client.aclose()
+    async def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+        if not self._response:
+            return b""
+        chunk = bytes(self._response[:max_bytes])
+        del self._response[:max_bytes]
+        return chunk
 
-        assert "93.184.216.34" in seen["url"]
-        assert "example.com" not in seen["url"]
-        # Original hostname preserved on the wire.
-        assert seen["host"] == "example.com"
-        assert seen["sni"] == "example.com"
-        assert out.exists()
+    async def write(self, buffer: bytes, timeout: float | None = None) -> None:
+        self._buffer.extend(buffer)
+        if b"\r\n\r\n" in self._buffer:
+            raw = bytes(self._buffer)
+            self._buffer.clear()
+            self.wire_requests.append(raw)
+            self._response.extend(self._handler(raw, self))
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+    async def start_tls(
+        self,
+        ssl_context,
+        server_hostname: str | None = None,
+        timeout: float | None = None,
+    ) -> httpcore.AsyncNetworkStream:
+        self.tls_hostname = server_hostname
+        return self
+
+    def get_extra_info(self, info: str):
+        return None
+
+
+def _http_response(
+    status: int,
+    reason: str = "OK",
+    *,
+    body: bytes = b"",
+    headers: dict[str, str] | None = None,
+) -> bytes:
+    hdrs = dict(headers or {})
+    if body and "content-length" not in {k.lower() for k in hdrs}:
+        hdrs["Content-Length"] = str(len(body))
+    hdrs.setdefault("Connection", "close")
+    head = [f"HTTP/1.1 {status} {reason}"]
+    for k, v in hdrs.items():
+        head.append(f"{k}: {v}")
+    return ("\r\n".join(head) + "\r\n\r\n").encode("ascii") + body
+
+
+@pytest.fixture
+def fake_network(monkeypatch):
+    """Patch ``AnyIOBackend.connect_tcp`` to serve HTTP/1.1 bytes per IP."""
+
+    def install(handler, *, fail_ips: set[str] | None = None):
+        connect_calls: list[tuple[str, int]] = []
+        streams: list[_FakeHttpStream] = []
+        failing = fail_ips or set()
+
+        async def connect_tcp(_backend, host: str, port: int, **_kwargs):
+            connect_calls.append((host, port))
+            if host in failing:
+                raise httpcore.ConnectError(f"refused by {host}")
+            stream = _FakeHttpStream(handler, host)
+            streams.append(stream)
+            return stream
+
+        monkeypatch.setattr(httpcore.AnyIOBackend, "connect_tcp", connect_tcp)
+        return connect_calls, streams
+
+    return install
+
+
+# ----------------------------------------------------------------------------
+# _check_syntax / _validate_url fast path
+# ----------------------------------------------------------------------------
+
+
+class TestSyntaxFastPath:
+    def test_blocks_ipv4_mapped_ipv6_literal(self):
+        with pytest.raises(ValueError, match="Blocked"):
+            _validate_url("http://[::ffff:127.0.0.1]/")
+
+    def test_blocks_local_internal_and_localhost_variants(self):
+        for bad in (
+            "http://localhost/test",
+            "http://localhost./test",
+            "http://sub.localhost/test",
+            "http://myserver.local/api",
+            "http://myserver.local./api",
+            "http://db.internal/query",
+        ):
+            with pytest.raises(ValueError, match="Blocked"):
+                _validate_url(bad)
+
+    def test_blocks_new_ranges_as_literals(self):
+        for bad in ("http://100.64.0.1/", "http://[fec0::1]/"):
+            with pytest.raises(ValueError, match="Blocked private"):
+                _validate_url(bad)
+
+    def test_blocks_invalid_port(self):
+        with pytest.raises(ValueError, match="invalid port"):
+            _check_syntax(urlparse("http://example.com:bad/"))
+
+    def test_allows_public_ip_literals_and_hostnames(self):
+        for ok in (
+            "https://example.com/",
+            "https://8.8.8.8/",
+            "https://[2001:4860:4860::8888]/",
+            "https://[::ffff:8.8.8.8]/",
+        ):
+            assert _validate_url(ok) == ok
+
+
+# ----------------------------------------------------------------------------
+# fetch_url — end-to-end through EgressTransport + EgressBackend
+# ----------------------------------------------------------------------------
+
+
+class TestFetchUrlEgress:
+    async def test_keeps_hostname_for_host_sni_and_idn(self, fake_network, tmp_path):
+        resolver, dns_calls = _resolver_for({"xn--bcher-kva.example": ("93.184.216.34",)})
+
+        def handler(raw: bytes, stream: _FakeHttpStream) -> bytes:
+            return _http_response(200, body=b"hello", headers={"Content-Type": "text/plain"})
+
+        connect_calls, streams = fake_network(handler)
+        out = await fetch_url("https://bücher.example/page", tmp_path, resolver=resolver)
+
+        assert dns_calls == ["xn--bcher-kva.example"]
+        assert connect_calls == [("93.184.216.34", 443)]
+        assert len(streams) == 1
+        assert streams[0].tls_hostname == "xn--bcher-kva.example"
+        wire = streams[0].wire_requests[0].decode("ascii")
+        assert "GET /page HTTP/1.1\r\n" in wire
+        assert "Host: xn--bcher-kva.example\r\n" in wire
         assert "hello" in out.read_text(encoding="utf-8")
 
-    async def test_dns_rebinding_does_not_redirect_connection(self, monkeypatch, tmp_path):
-        # First call (validate) returns public IP; second call (any later
-        # resolution attempt) returns a private IP. With pinning, the second
-        # answer never reaches the connection — fetch_url uses the validated IP.
+    async def test_ip_literal_https_passes_ip_to_start_tls(self, fake_network, tmp_path):
+        resolver, _ = _resolver_for({"8.8.8.8": ("8.8.8.8",)})
+
+        def handler(raw: bytes, stream: _FakeHttpStream) -> bytes:
+            return _http_response(200, body=b"ok", headers={"Content-Type": "text/plain"})
+
+        connect_calls, streams = fake_network(handler)
+        await fetch_url("https://8.8.8.8/", tmp_path, resolver=resolver)
+
+        assert connect_calls == [("8.8.8.8", 443)]
+        assert streams[0].tls_hostname == "8.8.8.8"
+
+    async def test_mixed_dns_answer_refused_before_connect(self, fake_network, tmp_path):
+        resolver, _ = _resolver_for({"mixed.example": ("93.184.216.34", "10.0.0.1")})
+        connect_calls, _ = fake_network(lambda raw, s: _http_response(200, body=b"no"))
+
+        with pytest.raises(ValueError, match="Blocked private/reserved IP"):
+            await fetch_url("https://mixed.example/", tmp_path, resolver=resolver)
+        assert connect_calls == []
+
+    async def test_ipv4_mapped_ipv6_dns_answer_refused_before_connect(self, fake_network, tmp_path):
+        resolver, _ = _resolver_for({"mapped.example": ("::ffff:127.0.0.1",)})
+        connect_calls, _ = fake_network(lambda raw, s: _http_response(200, body=b"no"))
+
+        with pytest.raises(ValueError, match="Blocked private/reserved IP"):
+            await fetch_url("https://mapped.example/", tmp_path, resolver=resolver)
+        assert connect_calls == []
+
+    @pytest.mark.parametrize("host", ["2130706433", "127.1"])
+    async def test_obfuscated_ipv4_resolved_to_loopback_refused(self, fake_network, tmp_path, host):
+        resolver, dns_calls = _resolver_for({host: ("127.0.0.1",)})
+        connect_calls, _ = fake_network(lambda raw, s: _http_response(200, body=b"no"))
+
+        with pytest.raises(ValueError, match="Blocked private/reserved IP"):
+            await fetch_url(f"http://{host}/", tmp_path, resolver=resolver)
+        assert dns_calls == [host]
+        assert connect_calls == []
+
+    async def test_falls_back_when_first_public_ip_fails(self, fake_network, tmp_path):
+        resolver, _ = _resolver_for({"multi.example": ("93.184.216.34", "93.184.216.35")})
+        connect_calls, _ = fake_network(
+            lambda raw, s: _http_response(
+                200, body=b"fallback", headers={"Content-Type": "text/plain"}
+            ),
+            fail_ips={"93.184.216.34"},
+        )
+
+        out = await fetch_url("https://multi.example/", tmp_path, resolver=resolver)
+        assert connect_calls == [("93.184.216.34", 443), ("93.184.216.35", 443)]
+        assert "fallback" in out.read_text(encoding="utf-8")
+
+    async def test_dns_rebinding_between_hops_caught_at_connect(self, fake_network, tmp_path):
         call_count = [0]
 
-        def fake(host, *a, **kw):
+        async def rebinding_resolver(host: str, port: int, *, type: int = 0, **_kw):
             call_count[0] += 1
             if call_count[0] == 1:
-                return [_ai("93.184.216.34")]
-            return [_ai("10.0.0.1")]
+                return [_ai("93.184.216.34", port)]
+            return [_ai("10.0.0.1", port)]
 
-        monkeypatch.setattr(socket, "getaddrinfo", fake)
-
-        seen_urls: list[str] = []
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            seen_urls.append(str(request.url))
-            return httpx.Response(200, content=b"ok", headers={"content-type": "text/plain"})
-
-        client = httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=False)
-        try:
-            await fetch_url("https://example.com/", tmp_path, client=client)
-        finally:
-            await client.aclose()
-
-        # The second-resolution private IP must never have been used.
-        assert all("93.184.216.34" in u for u in seen_urls)
-        assert not any("10.0.0.1" in u for u in seen_urls)
-
-    async def test_redirect_to_private_host_blocked(self, monkeypatch, tmp_path):
-        _pin_dns(
-            monkeypatch,
-            {
-                "public.example.com": "93.184.216.34",
-                "internal.example.com": "10.0.0.5",
-            },
-        )
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            # First hop redirects to a hostname that resolves to a private IP.
-            if "93.184.216.34" in str(request.url):
-                return httpx.Response(
-                    302, headers={"location": "https://internal.example.com/secret"}
-                )
-            return httpx.Response(200, content=b"leaked")
-
-        client = httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=False)
-        try:
-            with pytest.raises(ValueError, match="Blocked"):
-                await fetch_url("https://public.example.com/", tmp_path, client=client)
-        finally:
-            await client.aclose()
-
-    async def test_redirect_to_public_followed(self, monkeypatch, tmp_path):
-        # Positive marker: a redirect to another public host should succeed,
-        # otherwise the block above is a tautology.
-        _pin_dns(
-            monkeypatch,
-            {"a.example.com": "93.184.216.34", "b.example.com": "8.8.8.8"},
-        )
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            if "93.184.216.34" in str(request.url):
-                return httpx.Response(302, headers={"location": "https://b.example.com/landed"})
-            return httpx.Response(200, content=b"final", headers={"content-type": "text/plain"})
-
-        client = httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=False)
-        try:
-            out = await fetch_url("https://a.example.com/", tmp_path, client=client)
-        finally:
-            await client.aclose()
-        assert "final" in out.read_text(encoding="utf-8")
-
-    async def test_response_size_cap_via_content_length(self, monkeypatch, tmp_path):
-        _pin_dns(monkeypatch, {"example.com": "93.184.216.34"})
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            return httpx.Response(
-                200,
-                content=b"x",
-                headers={
-                    "content-type": "text/plain",
-                    "content-length": str(60 * 1024 * 1024),
-                },
+        def handler(raw: bytes, stream: _FakeHttpStream) -> bytes:
+            return _http_response(
+                302, "Found", headers={"Location": "https://rebound.example/secret"}
             )
 
-        client = httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=False)
-        try:
-            with pytest.raises(ValueError, match="exceeds size cap"):
-                await fetch_url("https://example.com/", tmp_path, client=client)
-        finally:
-            await client.aclose()
+        connect_calls, _ = fake_network(handler)
+        with pytest.raises(ValueError, match="Blocked private/reserved IP"):
+            await fetch_url("https://public.example/", tmp_path, resolver=rebinding_resolver)
+        assert connect_calls == [("93.184.216.34", 443)]
 
-    async def test_304_not_modified_raises_not_silently_empty(self, monkeypatch, tmp_path):
-        # httpx treats `is_redirect` as True for the entire 3xx range, so a
-        # Location-less 3xx (304 most commonly) used to be misclassified as
-        # "redirect with no Location" and quietly returned as the final
-        # response — writing an empty markdown file. The fix routes anything
-        # without `has_redirect_location` through `raise_for_status()`.
-        _pin_dns(monkeypatch, {"example.com": "93.184.216.34"})
+    async def test_redirect_to_private_host_blocked(self, fake_network, tmp_path):
+        resolver, _ = _resolver_for(
+            {
+                "public.example.com": ("93.184.216.34",),
+                "internal.example.com": ("10.0.0.5",),
+            }
+        )
 
-        def handler(request: httpx.Request) -> httpx.Response:
-            return httpx.Response(304, headers={})
+        def handler(raw: bytes, stream: _FakeHttpStream) -> bytes:
+            if stream._connect_addr == "93.184.216.34":
+                return _http_response(
+                    302, "Found", headers={"Location": "https://internal.example.com/secret"}
+                )
+            return _http_response(200, body=b"leaked")
 
-        client = httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=False)
-        try:
-            with pytest.raises(httpx.HTTPStatusError):
-                await fetch_url("https://example.com/", tmp_path, client=client)
-        finally:
-            await client.aclose()
+        connect_calls, _ = fake_network(handler)
+        with pytest.raises(ValueError, match="Blocked private/reserved IP"):
+            await fetch_url("https://public.example.com/", tmp_path, resolver=resolver)
+        assert connect_calls == [("93.184.216.34", 443)]
 
-    async def test_302_without_location_raises(self, monkeypatch, tmp_path):
-        # Malformed server: 302 with no Location header. Pre-fix this fell
-        # through the redirect branch and silently produced an empty file.
-        _pin_dns(monkeypatch, {"example.com": "93.184.216.34"})
+    @pytest.mark.parametrize(
+        "target",
+        [
+            "http://myserver.local/secret",
+            "http://db.internal/secret",
+            "http://localhost/secret",
+            "file:///etc/passwd",
+        ],
+    )
+    async def test_redirect_to_blocked_syntax_refused_before_dns(
+        self, fake_network, tmp_path, target
+    ):
+        resolver, dns_calls = _resolver_for({"public.example.com": ("93.184.216.34",)})
 
-        def handler(request: httpx.Request) -> httpx.Response:
-            return httpx.Response(302, headers={})
+        def handler(raw: bytes, stream: _FakeHttpStream) -> bytes:
+            return _http_response(302, "Found", headers={"Location": target})
 
-        client = httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=False)
-        try:
-            with pytest.raises(httpx.HTTPStatusError):
-                await fetch_url("https://example.com/", tmp_path, client=client)
-        finally:
-            await client.aclose()
+        connect_calls, _ = fake_network(handler)
+        with pytest.raises(ValueError):
+            await fetch_url("https://public.example.com/", tmp_path, resolver=resolver)
+        assert dns_calls == ["public.example.com"]
+        assert connect_calls == [("93.184.216.34", 443)]
 
-    async def test_too_many_redirects_aborts(self, monkeypatch, tmp_path):
-        # Each hop returns a Location pointing back to the same public host.
-        # After _MAX_REDIRECTS the chain must be aborted with a clear error.
-        _pin_dns(monkeypatch, {"example.com": "93.184.216.34"})
+    async def test_redirect_to_public_followed_and_saved_under_final_url(
+        self, fake_network, tmp_path
+    ):
+        resolver, _ = _resolver_for(
+            {
+                "a.example.com": ("93.184.216.34",),
+                "b.example.com": ("8.8.8.8",),
+            }
+        )
 
-        def handler(request: httpx.Request) -> httpx.Response:
-            return httpx.Response(302, headers={"location": "https://example.com/next"})
+        def handler(raw: bytes, stream: _FakeHttpStream) -> bytes:
+            if stream._connect_addr == "93.184.216.34":
+                return _http_response(
+                    302, "Found", headers={"Location": "https://b.example.com/landed"}
+                )
+            return _http_response(200, body=b"final", headers={"Content-Type": "text/plain"})
 
-        client = httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=False)
-        try:
-            with pytest.raises(ValueError, match="Too many redirects"):
-                await fetch_url("https://example.com/", tmp_path, client=client)
-        finally:
-            await client.aclose()
+        connect_calls, _ = fake_network(handler)
+        out, text = await fetch_url_with_text("https://a.example.com/", tmp_path, resolver=resolver)
+        assert connect_calls == [("93.184.216.34", 443), ("8.8.8.8", 443)]
+        assert "source: https://b.example.com/landed" in text
+        assert "final" in out.read_text(encoding="utf-8")
 
-    async def test_response_size_cap_via_streamed_body(self, monkeypatch, tmp_path):
-        # No Content-Length advertised → the streaming check is the trip wire.
-        _pin_dns(monkeypatch, {"example.com": "93.184.216.34"})
+    async def test_ignores_ambient_proxy_env(self, fake_network, tmp_path, monkeypatch):
+        monkeypatch.setenv("ALL_PROXY", "http://127.0.0.1:1")
+        monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+        monkeypatch.delenv("NO_PROXY", raising=False)
+        monkeypatch.delenv("no_proxy", raising=False)
+        resolver, _ = _resolver_for({"example.com": ("93.184.216.34",)})
+        connect_calls, _ = fake_network(
+            lambda raw, s: _http_response(
+                200, body=b"direct", headers={"Content-Type": "text/plain"}
+            )
+        )
+
+        out = await fetch_url("https://example.com/", tmp_path, resolver=resolver)
+        assert connect_calls == [("93.184.216.34", 443)]
+        assert "direct" in out.read_text(encoding="utf-8")
+
+    async def test_resolves_asynchronously_off_event_loop_thread(
+        self, fake_network, tmp_path, monkeypatch
+    ):
+        event_loop_tid = threading.get_ident()
+        resolver_tids: list[int] = []
+        real_anyio_getaddrinfo = anyio.getaddrinfo
+
+        def fake_socket_getaddrinfo(host, port, *args, **kwargs):
+            resolver_tids.append(threading.get_ident())
+            return [_ai("93.184.216.34", port)]
+
+        monkeypatch.setattr(socket, "getaddrinfo", fake_socket_getaddrinfo)
+        monkeypatch.setattr(egress_transport.anyio, "getaddrinfo", real_anyio_getaddrinfo)
+        fake_network(
+            lambda raw, s: _http_response(
+                200, body=b"async", headers={"Content-Type": "text/plain"}
+            )
+        )
+
+        out = await fetch_url("https://example.com/", tmp_path)
+        assert resolver_tids, "default resolver should have resolved the host"
+        assert all(tid != event_loop_tid for tid in resolver_tids)
+        assert "async" in out.read_text(encoding="utf-8")
+
+    async def test_resolver_failure_raises_connect_error(self, fake_network, tmp_path):
+        resolver, _ = _resolver_for({})
+        connect_calls, _ = fake_network(lambda raw, s: _http_response(200, body=b"no"))
+
+        with pytest.raises(httpx.ConnectError, match="could not resolve"):
+            await fetch_url("https://nonexistent.invalid/", tmp_path, resolver=resolver)
+        assert connect_calls == []
+
+    async def test_too_many_redirects_aborts(self, fake_network, tmp_path):
+        resolver, _ = _resolver_for({"example.com": ("93.184.216.34",)})
+
+        def handler(raw: bytes, stream: _FakeHttpStream) -> bytes:
+            return _http_response(302, "Found", headers={"Location": "https://example.com/next"})
+
+        fake_network(handler)
+        with pytest.raises(ValueError, match="Too many redirects"):
+            await fetch_url("https://example.com/", tmp_path, resolver=resolver)
+
+    async def test_304_not_modified_raises_not_silently_empty(self, fake_network, tmp_path):
+        resolver, _ = _resolver_for({"example.com": ("93.184.216.34",)})
+        fake_network(lambda raw, s: _http_response(304, "Not Modified"))
+
+        with pytest.raises(httpx.HTTPStatusError):
+            await fetch_url("https://example.com/", tmp_path, resolver=resolver)
+
+    async def test_302_without_location_raises(self, fake_network, tmp_path):
+        resolver, _ = _resolver_for({"example.com": ("93.184.216.34",)})
+        fake_network(lambda raw, s: _http_response(302, "Found"))
+
+        with pytest.raises(httpx.HTTPStatusError):
+            await fetch_url("https://example.com/", tmp_path, resolver=resolver)
+
+    async def test_response_size_cap_via_content_length(self, fake_network, tmp_path):
+        resolver, _ = _resolver_for({"example.com": ("93.184.216.34",)})
+        fake_network(
+            lambda raw, s: _http_response(
+                200,
+                body=b"x",
+                headers={
+                    "Content-Type": "text/plain",
+                    "Content-Length": str(60 * 1024 * 1024),
+                },
+            )
+        )
+
+        with pytest.raises(ValueError, match="exceeds size cap"):
+            await fetch_url("https://example.com/", tmp_path, resolver=resolver)
+
+    async def test_response_size_cap_via_streamed_body(self, tmp_path):
         oversize = b"a" * (60 * 1024 * 1024)
 
         def handler(request: httpx.Request) -> httpx.Response:
             return httpx.Response(200, content=oversize, headers={"content-type": "text/plain"})
 
-        client = httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=False)
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
         try:
-            # Force the pre-check to fall through by stripping content-length
-            # via a wrapping transport — easier: just rely on the streaming
-            # accumulator since httpx may or may not auto-add CL on a bytes body.
             with pytest.raises(ValueError, match="exceeds size cap"):
                 await fetch_url("https://example.com/", tmp_path, client=client)
         finally:
@@ -439,48 +446,47 @@ class TestFetchUrlEndToEnd:
 
 
 # ----------------------------------------------------------------------------
-# Mutate-validation: temporarily disable the pinning to confirm the tests
-# above would catch a regression. (memory: feedback_pin_test_mutation_validation)
+# Mutation validation: prove the transport gate is non-vacuous
 # ----------------------------------------------------------------------------
 
 
-class TestPinningMutationValidation:
-    """Confirm the rebinding-test assertions are non-vacuous: with the URL
-    rewrite removed (the pre-fix shape — `_validate_url` validates, then httpx
-    re-resolves at connect time using the original hostname), the connection
-    URL contains the hostname instead of the pinned IP.
-    """
+class TestEgressMutationValidation:
+    async def test_stock_transport_without_egress_backend_would_connect_to_private_ip(
+        self, fake_network, tmp_path, monkeypatch
+    ):
+        """With ``EgressTransport`` replaced by stock ``httpx.AsyncHTTPTransport``,
+        a redirect to a host resolving to ``10.0.0.5`` is NOT refused — proving
+        the tests above rely on ``EgressTransport`` rather than passing vacuously.
+        """
+        monkeypatch.setattr(
+            egress_transport, "EgressTransport", lambda **_kw: httpx.AsyncHTTPTransport()
+        )
+        monkeypatch.setattr(
+            anyio,
+            "getaddrinfo",
+            _resolver_for(
+                {"public.example": ("93.184.216.34",), "internal.example": ("10.0.0.5",)}
+            )[0],
+        )
 
-    async def test_url_rewrite_removal_changes_connection_url(self, monkeypatch, tmp_path):
-        # Mutate: skip the IP rewrite. This is the literal shape of the bug we
-        # fixed — pinning was advisory, the wire URL still carried the host.
-        monkeypatch.setattr(url_fetcher, "_rewrite_to_pinned_ip", lambda url, ip: url)
-        monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw: [_ai("93.184.216.34")])
+        def handler(raw: bytes, stream: _FakeHttpStream) -> bytes:
+            if b"Host: public.example" in raw:
+                return _http_response(
+                    302, "Found", headers={"Location": "https://internal.example/secret"}
+                )
+            return _http_response(200, body=b"leaked", headers={"Content-Type": "text/plain"})
 
-        seen_urls: list[str] = []
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            seen_urls.append(str(request.url))
-            return httpx.Response(200, content=b"ok", headers={"content-type": "text/plain"})
-
-        client = httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=False)
-        try:
-            await fetch_url("https://example.com/", tmp_path, client=client)
-        finally:
-            await client.aclose()
-
-        # With the rewrite mutated away, all connections go to the hostname,
-        # not the pinned IP. This is the regression shape the production tests
-        # are guarding against — if it ever passes here, the production tests
-        # would be tautological.
-        assert all("example.com" in u for u in seen_urls)
-        assert not any("93.184.216.34" in u for u in seen_urls)
+        connect_calls, _ = fake_network(handler)
+        out = await fetch_url("https://public.example/", tmp_path)
+        assert ("internal.example", 443) in connect_calls
+        assert "leaked" in out.read_text(encoding="utf-8")
 
 
-# Sanity check the test file's own helpers — keeps later refactors honest.
+# Sanity check the test file's own helper — keeps later refactors honest.
 def test_ai_helper_shape():
-    info = _ai("1.2.3.4")
+    info = _ai("1.2.3.4", 443)
     assert info[0] == socket.AF_INET
-    assert info[4] == ("1.2.3.4", 0)
-    info6 = _ai("2001:db8::1", socket.AF_INET6)
-    assert info6[4] == ("2001:db8::1", 0, 0, 0)
+    assert info[4] == ("1.2.3.4", 443)
+    info6 = _ai("2001:db8::1", 443)
+    assert info6[0] == socket.AF_INET6
+    assert info6[4] == ("2001:db8::1", 443, 0, 0)

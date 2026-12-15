@@ -33,7 +33,7 @@ from memtomem.cli._index_progress import (
 from memtomem._claude_plugin_contract import LAUNCH_ENV
 from memtomem._runtime_paths import _hint_quote, scrub_text
 from memtomem.cli.init_presets import PRESETS, _VALID_PRESETS, get_preset
-from memtomem.config import validate_default_namespace_write
+from memtomem.config import EmbeddingConfig, validate_default_namespace_write
 from memtomem.cli.wizard import (
     StepRetry,
     WizardCancel,
@@ -1950,36 +1950,188 @@ def _maybe_offer_embedding_reset(state: dict, *, interactive: bool) -> None:
         )
 
 
+@dataclass(frozen=True)
+class _EmbeddingResetTarget:
+    """What a reset may stamp for this run, or why it must not run.
+
+    ``reason`` and ``detail`` are user-facing sentences without indentation;
+    the caller renders them under its own heading.
+    """
+
+    embedding: EmbeddingConfig | None = None
+    reason: str | None = None
+    detail: str | None = None
+
+
+def _embedding_reset_target(state: dict) -> _EmbeddingResetTarget:
+    """The embedding settings this run's DB will be opened with next.
+
+    ``mm init`` has just written ``config.json`` from *state*, so the effective
+    config is the one the MCP server loads on its next start — and it is the
+    only source for the policy fields the wizard never prompts for
+    (``max_sequence_tokens``, the ONNX variant). Stamping a model default there
+    instead would leave the store describing vectors nobody will write (#4077).
+
+    Returns no embedding — with a reason — when that config cannot be trusted:
+    the saved file's embedding section was rejected, the effective identity is
+    incomplete (whether from a rejected fragment or an empty model for a real
+    provider), or the effective config names an identity the wizard did not
+    save (including whitespace-padded provider overrides that
+    :func:`~memtomem.embedding.factory.create_embedder` rejects). Guessing
+    either way would restamp the store with a policy the next open disagrees
+    with, which is the failure this reconciliation exists to remove.
+    """
+    from memtomem.config_signature import build_fresh_config
+    from memtomem.embedding.identity import (
+        embedding_identity_complete,
+        embedding_identity_label,
+        same_embedding_model,
+    )
+    from memtomem.errors import ConfigError
+
+    chosen = EmbeddingConfig(
+        provider=state["provider"],
+        model=state["model"],
+        dimension=state["dimension"],
+    )
+    # Same loader as the server and ``mm embedding-reset``: defaults (+ env),
+    # then ``config.d``, then ``config.json``. ``migrate=False`` because
+    # ``mm init`` has just written that file itself, and the tolerant override
+    # mode because a rejected section is reported through ``load_diagnostics``
+    # below rather than as an exception.
+    try:
+        cfg = build_fresh_config(migrate=False, strict_overrides=False, quiet=True)
+    except (ConfigError, OSError, ValueError) as exc:
+        return _EmbeddingResetTarget(
+            reason="the saved configuration could not be loaded, so the policy it will "
+            "open this database with is unknown.",
+            detail=f"{type(exc).__name__}: {exc}",
+        )
+    rejected = [entry for entry in cfg.load_diagnostics if entry.section == "embedding"]
+    effective = cfg.embedding
+    saved_rejected = next((entry for entry in rejected if entry.layer == "config.json"), None)
+    if saved_rejected is not None:
+        return _EmbeddingResetTarget(
+            reason=(
+                "the saved configuration rejects its own embedding section, so what "
+                "opens this database next is not what this run saved."
+            ),
+            detail=f"{saved_rejected.path} ({saved_rejected.layer}): {saved_rejected.error}",
+        )
+    if not embedding_identity_complete(effective.provider, effective.model):
+        if rejected:
+            entry = rejected[0]
+            return _EmbeddingResetTarget(
+                reason=(
+                    "a rejected config fragment left the effective embedding identity "
+                    "incomplete, so what opens this database next is unknown."
+                ),
+                detail=f"{entry.path} ({entry.layer}): {entry.error}",
+            )
+        return _EmbeddingResetTarget(
+            reason=(
+                "the effective embedding identity is incomplete, so what opens this "
+                "database next cannot be stamped safely."
+            ),
+            detail=(
+                f"in effect: {embedding_identity_label(effective.provider, effective.model)} "
+                f"({effective.dimension}d, max_sequence_tokens={effective.max_sequence_tokens})"
+            ),
+        )
+    if (
+        (effective.provider or "").lower() != (chosen.provider or "").lower()
+        or (effective.provider or "") != (effective.provider or "").strip()
+        or not same_embedding_model(
+            effective.provider, effective.model, chosen.provider, chosen.model
+        )
+        or effective.dimension != chosen.dimension
+    ):
+        return _EmbeddingResetTarget(
+            reason="the config that opens this database next names a different embedding "
+            "identity than this run saved, so a reset would stamp a policy nothing uses.",
+            detail=(
+                f"in effect: {effective.provider}/{effective.model} "
+                f"({effective.dimension}d, max_sequence_tokens={effective.max_sequence_tokens})"
+            ),
+        )
+    return _EmbeddingResetTarget(embedding=effective)
+
+
+def _warn_embedding_reset_skipped(state: dict, target: _EmbeddingResetTarget) -> None:
+    """Say why the DB was left alone instead of restamping it on a guess."""
+    click.echo()
+    click.secho(
+        "  Existing DB left untouched — the embedding config disagrees with this run:",
+        fg="yellow",
+        bold=True,
+    )
+    click.echo(f"    Wizard saved: {state['provider']}/{state['model']} ({state['dimension']}d)")
+    click.echo(f"    Why:          {target.reason}")
+    click.echo(f"    Detail:       {target.detail}")
+    click.echo()
+    click.echo(
+        "  Fix the embedding section in ~/.memtomem/config.json (or the overriding "
+        "MEMTOMEM_EMBEDDING__* variable),"
+    )
+    click.echo("  then run 'mm embedding-reset --mode status'.")
+
+
 async def _check_embedding_mismatch(state: dict, *, interactive: bool) -> None:
-    from memtomem.config import StorageConfig
+    from memtomem.config import StorageConfig, embedding_policy_fingerprint
     from memtomem.storage.sqlite_backend import SqliteBackend
 
+    target = _embedding_reset_target(state)
+    if target.embedding is None:
+        _warn_embedding_reset_skipped(state, target)
+        return
+    embedding = target.embedding
+    policy_fingerprint = embedding_policy_fingerprint(embedding)
     storage_cfg = StorageConfig(sqlite_path=Path(state["db_path"]).expanduser())
+    # Opened *without* the configured policy on purpose: ``create_tables``
+    # backfills a missing policy row from a configured fingerprint (#2619), and
+    # this pass only diagnoses. Writing the new policy into the old store before
+    # the user confirms would hand it vectors it does not hold. The policy is
+    # compared below from the recorded row instead.
     storage = SqliteBackend(
         storage_cfg,
-        dimension=state["dimension"],
-        embedding_provider=state["provider"],
-        embedding_model=state["model"],
+        dimension=embedding.dimension,
+        embedding_provider=embedding.provider,
+        embedding_model=embedding.model,
         strict_dim_check=False,
         fts_tokenizer=state.get("tokenizer") or "unicode61",
     )
     await storage.initialize()
     try:
         mismatch = getattr(storage, "embedding_mismatch", None)
-        if mismatch is None:
+        stored = storage.stored_embedding_info
+        stored_policy = stored["policy_fingerprint"]
+        # An absent row is unknown, not a mismatch (#2619): the store never
+        # recorded a policy, and only a reset can record one.
+        policy_mismatch = stored_policy is not None and stored_policy != policy_fingerprint
+        if mismatch is None and not policy_mismatch:
             return
 
-        stored = mismatch["stored"]
-        configured = mismatch["configured"]
+        shown_stored = mismatch["stored"] if mismatch else stored
         click.echo()
         click.secho("  Existing DB detected — embedding mismatch:", fg="yellow", bold=True)
         click.echo(
-            f"    DB stored:  {stored['provider']}/{stored['model']} ({stored['dimension']}d)"
+            f"    DB stored:  {shown_stored['provider']}/{shown_stored['model']} "
+            f"({shown_stored['dimension']}d)"
         )
         click.echo(
-            f"    New config: {configured['provider']}/{configured['model']} "
-            f"({configured['dimension']}d)"
+            f"    New config: {embedding.provider}/{embedding.model} ({embedding.dimension}d)"
         )
+        if policy_mismatch:
+            # The identity lines can be identical here, so name what differs:
+            # same model, different vector space (a cap or profile change).
+            click.echo(
+                f"    DB policy:  {stored_policy} "
+                f"(max_sequence_tokens={stored['max_sequence_tokens']})"
+            )
+            click.echo(
+                f"    New policy: {policy_fingerprint} "
+                f"(max_sequence_tokens={embedding.max_sequence_tokens})"
+            )
         click.echo()
         click.echo("  The MCP server will fail to start until this is resolved.")
 
@@ -1996,14 +2148,19 @@ async def _check_embedding_mismatch(state: dict, *, interactive: bool) -> None:
             "  Reset vector index now? (chunks table preserved, re-index required)",
             default=True,
         ):
+            # Same stamp as ``mm embedding-reset --mode apply-current``: both
+            # identity and policy come from the validated effective config, so
+            # the rows and the vectors a later ``mm index --force`` writes agree.
             await storage.reset_embedding_meta(
-                dimension=state["dimension"],
-                provider=state["provider"],
-                model=state["model"],
+                dimension=embedding.dimension,
+                provider=embedding.provider,
+                model=embedding.model,
+                policy_fingerprint=policy_fingerprint,
+                max_sequence_tokens=embedding.max_sequence_tokens,
             )
             click.secho(
-                f"  Vector index reset to {state['provider']}/{state['model']} "
-                f"({state['dimension']}d). Run 'mm index --force <path>' to "
+                f"  Vector index reset to {embedding.provider}/{embedding.model} "
+                f"({embedding.dimension}d). Run 'mm index --force <path>' to "
                 "re-embed — a plain 'mm index' matches the surviving chunks by "
                 "content hash and writes no vectors.",
                 fg="green",

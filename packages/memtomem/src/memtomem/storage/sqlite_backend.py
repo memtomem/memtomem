@@ -1373,6 +1373,21 @@ class SqliteBackend(
         return Path(self._config.sqlite_path).expanduser()
 
     @property
+    def store_file_path(self) -> Path | None:
+        """Writer's ``PRAGMA database_list`` file path while open, or ``None``.
+
+        Unlike :attr:`db_path`, this resolves symlinks to the file SQLite
+        actually opened and returns ``None`` for non-file stores (``:memory:``)
+        or when closed. Callers that need store identity or open sibling
+        connections use this so neither a later ``chdir`` nor a repointed
+        symlink moves the target (#4061).
+        """
+        target = self._reader_target
+        if not target or target == ":memory:":
+            return None
+        return Path(target)
+
+    @property
     def fts_tokenizer(self) -> str:
         """The FTS tokenizer this backend is configured with."""
         return self._fts_tokenizer
