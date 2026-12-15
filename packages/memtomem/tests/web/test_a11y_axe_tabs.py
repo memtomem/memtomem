@@ -44,28 +44,13 @@ PROD_TABS = (
 
 AXE_TAGS = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"]
 
-_CONTRAST = (
-    "Contrast below 4.5:1 that the per-tab scan found when this gate was added. "
-    "Delete the entry in the PR that fixes the colour."
-)
-
 Violation = tuple[str, str, str]
 
 KNOWN_VIOLATIONS: dict[str, dict[Violation, str]] = {
-    "light": {
-        ("home", "color-contrast", ".home-source-row1 > .badge-blue.badge"): _CONTRAST,
-        ("sources", "color-contrast", ".source-item-excerpt"): _CONTRAST,
-        ("sources", "color-contrast", ".chunks-browser-header > .badge-blue.badge"): _CONTRAST,
-        ("tags", "color-contrast", "#tags-cloud-btn"): _CONTRAST,
-        ("tags", "color-contrast", 'button[data-sort="count-desc"]'): _CONTRAST,
-        ("tags", "color-contrast", '#tags-stats > span[title="smoke"]'): _CONTRAST,
-        ("tags", "color-contrast", ".tag-cloud-item"): _CONTRAST,
-    },
-    "dark": {
-        ("sources", "color-contrast", ".source-item-excerpt"): _CONTRAST,
-        ("sources", "color-contrast", ".view-mode-btn.active"): _CONTRAST,
-    },
+    "light": {},
+    "dark": {},
 }
+
 
 _AXE_SOURCE = Path(__file__).with_name("vendor") / "axe.min.js"
 

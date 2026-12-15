@@ -250,6 +250,28 @@ class TestLinksItsOwnChunk:
         chunk = await _chunk_holding(comp, mem_dir, token)
         assert await _edges(comp, related) == [(chunk.id, "informs_reflection")], result
 
+    @pytest.mark.asyncio
+    async def test_heading_led_insight_after_an_existing_section_links_cleanly(self, stack):
+        """An insight opening with ``## `` keeps its header under its own
+        heading (#2762), so the preceding section stays intact and the save
+        links the single new chunk."""
+        comp, mem_dir, ctx, related = stack
+        comp.index_engine._config.min_chunk_tokens = 0
+        await _seed(comp, mem_dir, "## Earlier\n\nzqearlier reflection body.\n")
+        earlier = await _chunk_holding(comp, mem_dir, "zqearlier")
+
+        result = await _save(
+            ctx, "## Heading Insight\n\nzqheading insight body.", related, tags=["r"]
+        )
+
+        insight = await _chunk_holding(comp, mem_dir, "zqheading")
+        earlier_after = await _chunk_holding(comp, mem_dir, "zqearlier")
+        assert earlier_after.id == earlier.id
+        assert "> created:" not in earlier_after.content
+        assert insight.metadata.tags == ("insight", "r", "reflection")
+        assert await _edges(comp, related) == [(insight.id, "informs_reflection")]
+        assert UNLINKED not in result
+
 
 # ---------------------------------------------------------------------------
 # Not linked, and the result says so

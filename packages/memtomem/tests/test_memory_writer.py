@@ -54,13 +54,57 @@ class TestAppendEntry:
     def test_skips_heading_when_content_already_starts_with_h2(self, tmp_path):
         target = tmp_path / "notes.md"
 
-        append_entry(target, "## Inline Heading\n\nbody text", judged=read_for_append(target))
+        append_entry(
+            target,
+            "## Inline Heading\n\nbody text",
+            title="Ignored",
+            tags=["alpha"],
+            judged=read_for_append(target),
+        )
 
         text = target.read_text(encoding="utf-8")
-        # Should not double up: no "## Entry " heading injected before the content.
+        # Should not double up: no "## Entry " or title heading injected,
+        # and the metadata header sits directly under content's own heading (#2762).
         assert "## Entry " not in text
-        assert "## Inline Heading" in text
-        assert "body text" in text
+        assert "Ignored" not in text
+        lines = text.splitlines()
+        assert lines[0] == ""
+        assert lines[1] == "## Inline Heading"
+        assert lines[2] == ""
+        assert lines[3].startswith("> created: ")
+        assert lines[4] == '> tags: ["alpha"]'
+        assert lines[5] == ""
+        assert lines[6] == "body text"
+
+    @pytest.mark.parametrize(
+        ("content", "expected_tail"),
+        [
+            ("## Single\nbody", ["body"]),
+            ("## CRLF\r\n\r\nbody", ["body"]),
+            ("## LoneCR\rbody", ["body"]),
+            ("## Indented\n\n    code line", ["    code line"]),
+            ("## Quoted\n\n> quoted line\n\nbody", ["> quoted line", "", "body"]),
+            ("## Nested\n### Sub\n\nsub body", ["### Sub", "", "sub body"]),
+        ],
+    )
+    def test_heading_led_block_places_header_between_heading_and_body(self, content, expected_tail):
+        block = format_entry_block(content, tags=["t"])
+        lines = block.splitlines()
+        assert lines[0] == ""
+        assert lines[1].startswith("## ")
+        assert lines[2] == ""
+        assert lines[3].startswith("> created: ")
+        assert lines[4] == '> tags: ["t"]'
+        assert lines[5] == ""
+        assert lines[6:] == expected_tail
+
+    def test_heading_only_block_omits_trailing_body_padding(self):
+        block = format_entry_block("## Heading Only", tags=["t"])
+        lines = block.splitlines()
+        assert lines[1] == "## Heading Only"
+        assert lines[3].startswith("> created: ")
+        assert lines[4] == '> tags: ["t"]'
+        assert len(lines) == 5
 
     def test_tags_rendered_when_provided(self, tmp_path):
         target = tmp_path / "notes.md"

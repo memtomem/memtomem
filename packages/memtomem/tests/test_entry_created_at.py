@@ -48,18 +48,34 @@ class TestChunkerReadsTheEntryTime:
         (chunk,) = _chunks(f"## A\n\nbody\n\n> created: {T1.isoformat()}\n")
         assert chunk.metadata.entry_created_at is None
 
-    def test_an_entry_that_opens_with_its_own_heading_is_not_dated_yet(self) -> None:
-        """The documented limitation (#2762): the writer puts the header above
-        content's own ``## `` heading, where it leads no section of the entry.
-        When #2762 moves the header, this flips and the docs change with it."""
+    def test_an_entry_that_opens_with_its_own_heading_is_dated_and_tagged(self) -> None:
+        """The writer puts the header directly under content's own ``## ``
+        heading (#2762), so it dates and tags the entry like any titled entry."""
         from memtomem.tools.memory_writer import format_entry_block
 
         block = format_entry_block("## Mine\n\nbody", tags=["t"])
         (chunk,) = _chunks(block)
 
         assert chunk.metadata.heading_hierarchy == ("## Mine",)
-        assert chunk.metadata.entry_created_at is None
-        assert chunk.metadata.tags == ()
+        assert chunk.metadata.entry_created_at is not None
+        assert chunk.metadata.tags == ("t",)
+        assert chunk.content == "body"
+
+    def test_a_heading_led_entry_does_not_leak_its_header_into_the_earlier_entry(self) -> None:
+        from memtomem.tools.memory_writer import format_entry_block
+
+        text = "## Earlier\n\nearlier body.\n" + format_entry_block(
+            "## Mine\n\nbody", title="Ignored", tags=["t"]
+        )
+        chunks = {c.metadata.heading_hierarchy[-1]: c for c in _chunks(text)}
+
+        earlier, mine = chunks["## Earlier"], chunks["## Mine"]
+        assert earlier.content == "earlier body."
+        assert earlier.metadata.tags == ()
+        assert earlier.metadata.entry_created_at is None
+        assert mine.content == "body"
+        assert mine.metadata.tags == ("t",)
+        assert mine.metadata.entry_created_at is not None
 
     def test_a_value_that_is_not_a_time_is_ignored(self) -> None:
         (chunk,) = _chunks("## A\n\n> created: yesterday\n\nbody\n")
