@@ -762,9 +762,9 @@ mark {
  * filename (mono + bold, in row1) as the row anchor and clearly
  * subordinates the supplemental preview:
  *   - title: sans, single-line, muted — the "what is this" label
- *   - body (heuristic excerpt): smaller, faded — fallback preview
- *   - body (AI prose, [data-ai="true"]): smaller, slightly stronger
- *     muted, line-clamp 3 — semantically richer so it earns more rows.
+ *   - body (heuristic excerpt): smaller, muted — fallback preview
+ *   - body (AI prose, [data-ai="true"]): smaller, full text colour,
+ *     line-clamp 3 — semantically richer so it earns more rows.
  * Title weight stays at 400 (no italic — Korean fonts synthesise italic
  * poorly and many sources here are KO/EN mixed). */
 .source-item-summary { padding-left: 14px; margin-top: 2px; }
@@ -1237,7 +1237,9 @@ button:active { opacity: 0.7; }
   transition: filter 0.15s, transform 0.15s;
   white-space: nowrap; line-height: 1.3;
 }
-.tag-cloud-item:hover { filter: brightness(1.3); transform: scale(1.15) rotate(0deg) !important; }
+/* No brightness filter on hover: lightening the text took light-theme tags
+   below 4.5:1. The border change on button.tag-cloud-item marks hover. */
+.tag-cloud-item:hover { transform: scale(1.15) rotate(0deg) !important; }
 .tags-view-toggle { display: flex; gap: 2px; margin-left: auto; }
 
 /* Auto-Tag form */
@@ -5003,9 +5005,9 @@ button.ctx-runtime-chip--greyed:focus-visible {
   /* #315fd5 on its own 15% tint is ~4.3:1; this deeper blue is >= 4.6:1 on
      any 10-18% accent tint over the light surfaces. */
   --accent-text: #2a53bd;
-  /* 28% is the lightest value at which the worst hue (yellow) still reaches
-     4.5:1 on the light surfaces at 60% saturation. */
-  --tag-text-l: 28%;
+  /* At 28% the worst hue (yellow) only just reaches 4.5:1 on the light
+     surfaces at 60% saturation; 27% leaves a margin. */
+  --tag-text-l: 27%;
   --green: #146b44;
   --success-rgb: 24, 121, 78;
   --yellow: #8f5b00;
@@ -5474,10 +5476,12 @@ button.tag-cloud-item:focus-visible {
   background: var(--surface-hover);
   transform: translateY(-1px);
 }
-.tag-cloud-count { font-size: 0.72em; opacity: 0.75; margin-left: 2px; }
+/* Tag text sits at the 4.5:1 floor, so de-emphasise with colour or type, not
+   opacity, which would take it below. */
+.tag-cloud-count { font-size: 0.72em; color: var(--muted); margin-left: 2px; }
 .tags-system-toggle { margin-left: auto; }
-.tag-cloud-item--system { opacity: 0.78; font-family: var(--mono); }
-.tag-row-system .tag-name { opacity: 0.8; font-family: var(--mono); }
+button.tag-cloud-item.tag-cloud-item--system { font-family: var(--mono); border-style: dashed; }
+.tag-row-system .tag-name { font-family: var(--mono); }
 .tags-empty-show-system { margin-top: 8px; }
 .autotag-samples-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 #autotag-apply-btn { margin-left: auto; }

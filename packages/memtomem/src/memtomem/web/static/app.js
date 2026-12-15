@@ -8379,7 +8379,7 @@ function _tagColor(tag, colorMap) {
   let hash = 0;
   for (let i = 0; i < tag.length; i++) hash = tag.charCodeAt(i) + ((hash << 5) - hash);
   const hue = ((hash % 360) + 360) % 360;
-  return `hsl(${hue}, 60%, var(--tag-text-l, 65%))`;
+  return `hsl(${hue}, 60%, var(--tag-text-l, 70%))`;
 }
 
 function _renderTagCloud(tags, maxCount, colorMap) {
