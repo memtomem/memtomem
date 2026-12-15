@@ -1800,8 +1800,8 @@ carry the `MEMTOMEM_` prefix.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `MEMTOMEM_LOG_LEVEL` | `INFO` | `memtomem-server` log level (`DEBUG`, `INFO`, `WARNING`, ...) |
-| `MEMTOMEM_LOG_FORMAT` | `text` | `memtomem-server` log format: `text` or `json` |
+| `MEMTOMEM_LOG_LEVEL` | `INFO` | `memtomem-server` and `mm web` log level (`DEBUG`, `INFO`, `WARNING`, ...). In `mm web`, `DEBUG` adds one `web.request` line per `/api` request |
+| `MEMTOMEM_LOG_FORMAT` | `text` | `memtomem-server` and `mm web` log format: `text` or `json` |
 | `MEMTOMEM_WIKI_PATH` | `~/.memtomem-wiki` | Override the wiki store location (ADR-0008) |
 | `MEMTOMEM_FASTEMBED_CACHE` | `~/.memtomem/cache/fastembed` | Select ONNX / `fastembed` model snapshot storage (also selectable with `FASTEMBED_CACHE_PATH`). Xet cache data stays at `HF_XET_CACHE` (default `HF_HOME/xet/`), with logs normally in its `logs/` directory; memtomem preserves Hugging Face defaults. See [Embeddings](embeddings.md#onnx-local-no-server) for log-only relocation. |
 | `MEMTOMEM_INDEX_DEBOUNCE_QUEUE` | `~/.memtomem/index_debounce_queue.json` | Test-only override of the file-watcher debounce queue file path; not meant for normal use |

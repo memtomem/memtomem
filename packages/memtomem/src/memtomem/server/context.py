@@ -69,17 +69,19 @@ async def _stop_quietly(resource: object | None, stage: str) -> bool:
 
 
 def _same_tier(left: object, right: object) -> bool:
-    """Compare one tier of index roots, ignoring how each was spelled.
+    """Compare one tier of index roots, preserving case while expanding ``~``.
 
     The saved config collapses the home prefix to ``~`` and stores strings,
     while a live ``IndexingConfig`` may hold ``Path`` objects — so the same
     directory arrives in two shapes. Normalizing the way
     ``IndexingConfig.all_index_roots`` does (plus ``expanduser``) keeps a
     round-trip through disk from reading as a change and triggering a
-    pointless re-watch on every tool call.
+    pointless re-watch on every tool call. Comparing the normalized strings
+    rather than ``Path`` objects keeps ``WindowsPath`` case-folding from
+    masking a case-only root replacement on a case-sensitive directory (#4090).
     """
-    return [Path(d).expanduser() for d in left] == [  # type: ignore[union-attr]
-        Path(d).expanduser()
+    return [str(Path(d).expanduser()) for d in left] == [  # type: ignore[union-attr]
+        str(Path(d).expanduser())
         for d in right  # type: ignore[union-attr]
     ]
 

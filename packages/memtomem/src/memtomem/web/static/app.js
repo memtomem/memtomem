@@ -561,6 +561,18 @@ async function api(method, path, body, opts = {}) {
       ?? _nonEmptyString(nested.detail)
       ?? _nonEmptyString(res.statusText)
       ?? _requestFailedText(res.status);
+    // A server error is worth a line in the server log next to its
+    // traceback; the ID the server returned ties the two together.
+    if (res.status >= 500) {
+      reportClientError({
+        kind: 'api',
+        message: msg,
+        api_path: path,
+        status: res.status,
+        request_id: _nonEmptyString(err.request_id)
+          ?? _nonEmptyString(res.headers?.get?.('X-Request-ID')),
+      });
+    }
     // Thrown errors expose `.status` so callers can branch on HTTP code
     // (e.g. 404 → mark resource missing instead of generic toast).
     const apiErr = new Error(msg);
@@ -569,6 +581,89 @@ async function api(method, path, body, opts = {}) {
   }
   return res.json();
 }
+
+// Browser error reports. Uncaught script errors, unhandled rejections and
+// ``/api`` 5xx answers are posted to this same ``mm web`` server, which writes
+// them to its own log (``web/routes/client_errors.py``). Nothing goes anywhere
+// else. Each distinct error is sent once per page load and at most
+// ``_CLIENT_ERROR_MAX`` in all, query strings are cut before sending (the
+// server cuts them again), and the reporter never throws: a failed report is
+// dropped, never reported in turn.
+const _CLIENT_ERROR_MAX = 10;
+const _clientErrorSeen = new Set();
+
+function _clipText(v, n) {
+  if (v === undefined || v === null) return undefined;
+  const s = String(v);
+  return s.length > n ? s.slice(0, n) : s;
+}
+
+function _withoutQuery(v) {
+  return typeof v === 'string' ? v.replace(/[?#].*$/, '') : v;
+}
+
+function _intOrUndefined(v) {
+  return Number.isInteger(v) && v >= 0 ? v : undefined;
+}
+
+function reportClientError(report) {
+  try {
+    if (_clientErrorSeen.size >= _CLIENT_ERROR_MAX) return;
+    const key = [report.kind, report.message, report.source, report.line,
+      _withoutQuery(report.api_path), report.status].join('\u0000');
+    if (_clientErrorSeen.has(key)) return;
+    _clientErrorSeen.add(key);
+    const requestId = /^[A-Za-z0-9_-]{8,64}$/.test(report.request_id || '')
+      ? report.request_id : undefined;
+    const view = document.querySelector('.tab-btn[aria-selected="true"]')?.dataset?.tab;
+    const body = {
+      kind: report.kind,
+      message: _clipText(report.message, 1000) ?? '',
+      source: _clipText(_withoutQuery(report.source), 300),
+      line: _intOrUndefined(report.line),
+      column: _intOrUndefined(report.column),
+      stack: _clipText(report.stack, 4000),
+      api_path: _clipText(_withoutQuery(report.api_path), 300),
+      status: _intOrUndefined(report.status),
+      request_id: requestId,
+      view: /^[A-Za-z0-9_-]{1,40}$/.test(view || '') ? view : undefined,
+    };
+    csrfFetch(API + '/api/client-errors', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      keepalive: true,
+      signal: AbortSignal.timeout(5_000),
+    }).catch(() => {});
+  } catch {
+    // A reporter that throws would raise the very error it reports.
+  }
+}
+
+window.addEventListener('error', (ev) => {
+  reportClientError({
+    kind: 'error',
+    message: ev.message || ev.error?.message || 'Script error',
+    source: ev.filename,
+    line: ev.lineno,
+    column: ev.colno,
+    stack: ev.error?.stack,
+  });
+});
+
+window.addEventListener('unhandledrejection', (ev) => {
+  const reason = ev.reason;
+  // A cancelled request is not a fault.
+  if (reason?.name === 'AbortError') return;
+  const isError = reason instanceof Error
+    || (reason && typeof reason === 'object' && typeof reason.message === 'string');
+  reportClientError({
+    kind: 'unhandledrejection',
+    message: isError ? `${reason.name || 'Error'}: ${reason.message}` : String(reason),
+    stack: isError ? reason.stack : undefined,
+    status: isError ? reason.status : undefined,
+  });
+});
 
 // CSRF-protected POST SSE transport. Fetch is required because EventSource
 // cannot carry either the CSRF header or the IndexRequest JSON body.
@@ -1509,7 +1604,10 @@ async function _indexingHydrateFromServer() {
       _indexingPollUntilIdle();
     }
   } catch (err) {
-    // Soft-fail: server unavailable just leaves the indicator off.
+    // Soft-fail: server unavailable just leaves the indicator off. A 409 is
+    // the expected "not configured yet" answer (Home shows the setup
+    // callout for it), so it is not console noise.
+    if (err && err.status === 409) return;
     console.warn('[indexing-active]', err);
   }
 }
@@ -3088,7 +3186,7 @@ function _renderActivityMap(chunks, options) {
 
   // Grid of cells (7 rows x N cols, auto-flow column = weeks). Only dates
   // with activity become buttons, keeping keyboard navigation useful.
-  html += `<div class="activity-grid" style="grid-template-columns:repeat(${numWeeks},1fr)" aria-label="${escapeAttr(summaryAria)}">`;
+  html += `<div class="activity-grid" role="group" style="grid-template-columns:repeat(${numWeeks},1fr)" aria-label="${escapeAttr(summaryAria)}">`;
   cells.forEach(cell => {
     if (cell.isFuture || cell.isBeforeRange) {
       html += '<div class="activity-cell activity-empty"></div>';
@@ -3754,7 +3852,7 @@ async function doSearch() {
     list.innerHTML = '';
     hide(qs('results-empty'));
     show(list);
-    list.innerHTML = emptyState('⚠', 'Search failed', escapeHtml(err.message));
+    list.innerHTML = emptyState('⚠', t('search.failed'), escapeHtml(err.message));
     // #results-empty is now hidden, so the sibling welcome card must hide too.
     _syncWelcomeVisibility();
     if (!_hasUnsavedDetailDraft()) clearDetail();
@@ -4091,8 +4189,8 @@ function renderResults(results, retrievalStats, { keepDetail = false } = {}) {
     hide(qs('load-more-row'));
     show(empty);
     empty.innerHTML = !_hasSearchAxis()
-      ? emptyState('🔍', 'Enter a query to search', '<kbd>/</kbd> focus · <kbd>j</kbd>/<kbd>k</kbd> navigate · <kbd>p</kbd> pin · <kbd>c</kbd> copy')
-      : emptyState('○', 'No results found', 'Try different keywords or filters');
+      ? emptyState('🔍', t('search.empty_text'), '<kbd>/</kbd> focus · <kbd>j</kbd>/<kbd>k</kbd> navigate · <kbd>p</kbd> pin · <kbd>c</kbd> copy')
+      : emptyState('○', t('search.no_results'), t('search.no_results_hint'));
     _syncWelcomeVisibility();
     if (!preserveDetail) clearDetail();
     return;
@@ -4762,10 +4860,22 @@ const _RESULTS_WIDTH_LS_KEY = 'memtomem.results_width';
     }
   } catch (_err) { /* private mode */ }
 
+  // ``role="separator"`` that takes focus is a slider-like widget: it must
+  // report its range and current width to assistive tech.
+  function syncAria(w) {
+    const max = Math.max(250, Math.round(window.innerWidth * 0.6));
+    divider.setAttribute('aria-valuemin', '250');
+    divider.setAttribute('aria-valuemax', String(max));
+    if (Number.isFinite(w) && w > 0) {
+      divider.setAttribute('aria-valuenow', String(Math.min(max, Math.max(250, Math.round(w)))));
+    }
+  }
+
   function applyWidth(w, persist) {
     const clamped = Math.round(Math.max(250, Math.min(w, window.innerWidth * 0.6)));
     lastW = clamped;
     layout.style.setProperty('--results-width', clamped + 'px');
+    syncAria(clamped);
     if (persist) {
       try { localStorage.setItem(_RESULTS_WIDTH_LS_KEY, String(clamped)); } catch {}
     }
@@ -4792,7 +4902,11 @@ const _RESULTS_WIDTH_LS_KEY = 'memtomem.results_width';
   divider.addEventListener('dblclick', () => {
     layout.style.removeProperty('--results-width');
     try { localStorage.removeItem(_RESULTS_WIDTH_LS_KEY); } catch {}
+    syncAria(panel.offsetWidth);
   });
+  divider.addEventListener('focus', () => syncAria(panel.offsetWidth));
+  window.addEventListener('resize', () => syncAria(panel.offsetWidth));
+  syncAria(panel.offsetWidth);
 
   function onMove(e) {
     applyWidth(startW + (e.clientX - startX), false);
@@ -6668,32 +6782,60 @@ function memoryDirHiddenNote(counts) {
 
 function _renderMemoryDirGroup(dir, items, status, maxChunks, opts) {
   const { isDefault, label = null, open = true, onToggle = null } = opts || {};
-  // ``<details>`` gives us a native chevron + auto-flip on toggle and
-  // matches the vendor group's disclosure shape one level up — keeping a
-  // single mental model for collapse state across the whole tree.
-  const group = document.createElement('details');
+  // A disclosure built from a header row rather than ``<details>``: the
+  // row holds a toggle button (chevron, label, pills, stats) *beside* the
+  // Open / Reindex / Remove buttons. Inside a ``<summary>`` those buttons
+  // were interactive content nested in a button (axe
+  // ``nested-interactive``, WCAG 4.1.2), and moving them out of the summary
+  // would hide them whenever the group is collapsed. ``group.open`` and the
+  // ``toggle`` event keep the ``<details>`` contract that callers
+  // (``_attachLazySourceItems``, ``onToggle`` persistence) rely on.
+  const group = document.createElement('div');
   group.className = 'source-group source-group-memory';
   if (status && status.exists === false) group.classList.add('source-group-missing');
-  group.open = !!open;
   group.dataset.dir = dir;
+
+  const header = document.createElement('div');
+  header.className = 'source-group-header';
+  header.title = dir;
+
+  const toggle = document.createElement('button');
+  toggle.type = 'button';
+  toggle.className = 'source-group-toggle';
+  header.appendChild(toggle);
+
+  let isOpen = !!open;
+  const applyOpen = () => {
+    group.classList.toggle('is-open', isOpen);
+    toggle.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+  };
+  Object.defineProperty(group, 'open', {
+    configurable: true,
+    get: () => isOpen,
+    set: (value) => {
+      const next = !!value;
+      if (next === isOpen) return;
+      isOpen = next;
+      applyOpen();
+      group.dispatchEvent(new Event('toggle'));
+    },
+  });
+  applyOpen();
+  toggle.addEventListener('click', () => { group.open = !group.open; });
   if (typeof onToggle === 'function') {
     group.addEventListener('toggle', () => onToggle(group.open));
   }
 
-  const header = document.createElement('summary');
-  header.className = 'source-group-header';
-  header.title = dir;
-
   const dirLabel = document.createElement('span');
   dirLabel.className = 'source-group-dir';
   dirLabel.textContent = label || ((typeof shortDir === 'function') ? shortDir(dir) : dir);
-  header.appendChild(dirLabel);
+  toggle.appendChild(dirLabel);
 
   if (isDefault) {
     const pill = document.createElement('span');
     pill.className = 'source-group-default-pill';
     pill.textContent = (typeof t === 'function') ? t('sources.default_pill') : 'default';
-    header.appendChild(pill);
+    toggle.appendChild(pill);
   }
 
   // Tier pill for roots outside ``memory_dirs`` (#2522). ``tier`` comes
@@ -6706,7 +6848,7 @@ function _renderMemoryDirGroup(dir, items, status, maxChunks, opts) {
     pill.textContent = (typeof t === 'function')
       ? t('sources.tier_pill.' + tier) : (tier === 'read_only' ? 'read-only' : 'project');
     pill.title = (typeof t === 'function') ? t('sources.tier_pill.' + tier + '_title') : '';
-    header.appendChild(pill);
+    toggle.appendChild(pill);
   }
 
   // 3-state status:
@@ -6738,13 +6880,13 @@ function _renderMemoryDirGroup(dir, items, status, maxChunks, opts) {
     // survives ``mdReindexOne``, which rewrites only the badge's text.
     hiddenNote = memoryDirHiddenNote(counts);
     if (hiddenNote) statsBadge.title = hiddenNote.title;
-    header.appendChild(statsBadge);
+    toggle.appendChild(statsBadge);
   }
 
   // Hover-revealed actions: open the dir in the OS file manager,
-  // index/reindex its files, or remove it from memory_dirs config.
-  // ``preventDefault`` keeps the click from toggling the parent
-  // ``<details>`` (default behavior on summary clicks).
+  // index/reindex its files, or remove it from memory_dirs config. They sit
+  // beside the toggle, not inside it, so a click on them never toggles the
+  // group.
   const actions = document.createElement('div');
   actions.className = 'source-group-actions';
   const tFallback = (key, fb) => (typeof t === 'function' ? t(key) : fb);
@@ -8228,14 +8370,16 @@ function _renderTagViews() {
 // Tag cloud helpers
 // STATE.lastTagsData, STATE.tagsView, STATE.tagsSortBy now in STATE
 
-// Deterministic color from tag string (hue rotation, pastel)
+// Deterministic color from tag string (hue rotation). The lightness comes from
+// the theme's --tag-text-l so the text clears 4.5:1 in both themes and follows
+// a theme switch without a re-render.
 function _tagColor(tag, colorMap) {
   const map = colorMap || _getTagColorMap();
   if (map[tag]) return map[tag];
   let hash = 0;
   for (let i = 0; i < tag.length; i++) hash = tag.charCodeAt(i) + ((hash << 5) - hash);
   const hue = ((hash % 360) + 360) % 360;
-  return `hsl(${hue}, 60%, 65%)`;
+  return `hsl(${hue}, 60%, var(--tag-text-l, 70%))`;
 }
 
 function _renderTagCloud(tags, maxCount, colorMap) {
@@ -9234,11 +9378,74 @@ function _initHomeOrientation() {
   qs('home-orientation-add')?.addEventListener('click', () => activateTab('index'));
   qs('home-orientation-connect')?.addEventListener('click', () => activateTab('context-gateway'));
   qs('home-orientation-search')?.addEventListener('click', () => activateTab('search'));
+  qs('home-setup-copy')?.addEventListener('click', () => {
+    copyToClipboard(qs('home-setup-command')?.textContent?.trim() || 'mm init');
+  });
+  qs('home-setup-recheck')?.addEventListener('click', _recheckSetup);
+}
+
+// Setup callout: ``unconfigured`` asks for ``mm init``; ``restart_required``
+// (init ran after this server started) asks for a restart, since storage and
+// the embedder are only built at startup.
+const _SETUP_CALLOUT_STAGES = new Set(['unconfigured', 'restart_required']);
+
+function _syncSetupCallout(stage) {
+  const setup = qs('home-setup-callout');
+  if (!setup) return;
+  setup.hidden = !_SETUP_CALLOUT_STAGES.has(stage);
+  if (setup.hidden) return;
+  setup.querySelectorAll('.home-setup-variant').forEach(v => {
+    v.hidden = v.dataset.setupStage !== stage;
+  });
+  setup.setAttribute(
+    'aria-labelledby', stage === 'restart_required' ? 'home-setup-restart-title' : 'home-setup-title',
+  );
+  const initOnly = stage === 'unconfigured';
+  for (const id of ['home-setup-command', 'home-setup-copy']) {
+    const el = qs(id);
+    if (el) el.hidden = !initOnly;
+  }
+}
+
+// "Check again": ``mm init`` runs in a terminal, outside the page, so re-read
+// the bootstrap snapshot instead of asking for a reload. The button is never
+// disabled (that would drop keyboard focus); a re-entrant click is ignored.
+let _setupRecheckInFlight = false;
+async function _recheckSetup() {
+  if (_setupRecheckInFlight) return;
+  _setupRecheckInFlight = true;
+  const btn = qs('home-setup-recheck');
+  btn?.setAttribute('aria-busy', 'true');
+  try {
+    const bootstrap = await api('GET', '/api/bootstrap');
+    if (!bootstrap || typeof bootstrap.stage !== 'string') throw new Error('');
+    _applyBootstrapOrientation(bootstrap);
+    const stage = bootstrap.stage;
+    if (stage === 'unconfigured') {
+      showToast(t('home.setup.still_unconfigured'), 'warning');
+    } else if (stage === 'restart_required') {
+      showToast(t('home.setup.restart_toast'), 'warning');
+    } else if (stage === 'ready' || stage === 'needs_source') {
+      showToast(t('home.setup.done'), 'success');
+      // Pick up the settings ``mm init`` wrote (header, Sources, Index hints).
+      if (typeof fetchServerConfig === 'function') await fetchServerConfig();
+      loadDashboard();
+    } else {
+      // startup_unavailable / degraded: configured, but not healthy.
+      showToast(t(`home.orientation.state.${stage}`), 'warning');
+    }
+  } catch (err) {
+    showToast(err?.message || t('home.setup.check_failed'), 'error');
+  } finally {
+    btn?.removeAttribute('aria-busy');
+    _setupRecheckInFlight = false;
+  }
 }
 
 function _applyBootstrapOrientation(bootstrap) {
   if (!bootstrap || typeof bootstrap.stage !== 'string') return;
   STATE.bootstrap = bootstrap;
+  _syncSetupCallout(bootstrap.stage);
   const details = qs('home-orientation');
   const status = qs('home-orientation-status');
   let userCollapsedSession = false;

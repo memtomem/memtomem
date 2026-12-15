@@ -1541,6 +1541,38 @@ def test_background_escapes_the_log_path(monkeypatch: pytest.MonkeyPatch, tmp_pa
     assert "See log: " + str(tmp_path / "lo\\x07gs" / "web.log") in result.output
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows file names cannot hold a BEL")
+def test_background_start_escapes_the_log_path(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _isolate_runtime(monkeypatch, tmp_path)
+    log_dir = tmp_path / "lo\x07gs"
+    log_dir.mkdir()
+    log_file = log_dir / "web.log"
+
+    class ReadyChild:
+        pid = 24680
+
+        def poll(self) -> None:
+            return None
+
+    monkeypatch.setattr(web_cmd.subprocess, "Popen", lambda argv, **kwargs: ReadyChild())
+    monkeypatch.setattr(web_cmd, "_wait_for_readiness", lambda *args, **kwargs: ("ready", None))
+
+    with patch("memtomem.cli.web._missing_web_deps", return_value=None):
+        result = CliRunner().invoke(
+            web,
+            ["-b", "--port", "18080", "--mode", "prod", "--log-file", str(log_file)],
+        )
+
+    assert result.exit_code == 0, result.output
+    assert "\x07" not in result.output
+    assert (
+        "started pid=24680 port=18080 log=" + str(tmp_path / "lo\\x07gs" / "web.log")
+        in result.output
+    )
+
+
 def _lifespan_messages(app_messages: list[dict]) -> list[dict]:
     import asyncio
 

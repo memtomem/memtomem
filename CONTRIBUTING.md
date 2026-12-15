@@ -81,6 +81,33 @@ The STM proxy gateway lives in a separate repository: [memtomem/memtomem-stm](ht
 6. Write a clear commit message describing the "why"
 7. Sign the CLA on your first pull request (see below)
 
+### Pull requests that report observed behavior
+
+Some issues ask for a measurement: how another host, a client, or an
+environment actually behaves (which servers it starts, what environment a
+process receives, what a command prints). For a pull request whose purpose is
+to establish or correct such a claim, the evidence is the contribution:
+
+- Post the raw output of the run in the pull request conversation: the
+  configuration you used, the commands you ran, and their output (logs,
+  process listings, environment dumps), plus the version and platform.
+  Placeholders, example output, or output reconstructed from documentation are
+  not evidence.
+- Redact secrets before you post: API keys, tokens, passwords, and private
+  paths or data. Replace each value with a visible marker such as
+  `[REDACTED]` and keep the variable name, so the output still shows what was
+  present. To show whether a variable reaches a process, set a throwaway
+  value rather than a real secret. Change nothing else in the output.
+- Keep the evidence out of the files you change. User-facing docs state the
+  measured fact and the version it was measured on, not the transcript.
+- When a result disagrees with the upstream documentation, say so and show the
+  output that disagrees. Don't adjust the result to match the docs, or the docs
+  to match the result, without a run that shows it.
+
+Before merging, and before approving a CI run when GitHub requires that
+approval, a maintainer checks each measured claim against the posted output.
+Claims without output behind them are removed or the pull request is closed.
+
 ## Browser tests for the web UI
 
 Web UI changes that touch JS interaction (event handlers, i18n, SSE
@@ -89,6 +116,18 @@ consumers, DOM mutators) get a Playwright-driven browser test under
 the path of least resistance — see existing files like
 `test_memory_dirs_chunk_progress.py` and `test_settings_hooks_*.py` for
 ready-made templates (issue #660).
+
+`test_visual_regression.py` compares each prod tab with a PNG baseline in
+`packages/memtomem/tests/web/screenshots/`. When a UI change is meant to alter
+how a tab looks, regenerate the baselines, look at the changed PNGs, and commit
+them with the change:
+
+```bash
+MEMTOMEM_UPDATE_SCREENSHOTS=1 uv run pytest packages/memtomem/tests/web/test_visual_regression.py -m browser
+```
+
+If only CI reports a difference, the browser job uploads the actual screenshots
+and diff masks as the `screenshot-diffs` artifact.
 
 ### Static asset cache keys
 
@@ -111,6 +150,11 @@ After editing or replacing a JS/CSS asset:
 uv run python tools/update_static_asset_cache_versions.py --write
 uv run pytest -q packages/memtomem/tests/web/test_static_asset_cache_versions.py
 ```
+
+`mm web` (prod mode) serves a `?v=N` URL as `immutable` for a year when `N`
+names the bytes on disk, so a browser that loaded the page before you edited
+an asset keeps the old copy until the key changes. While iterating on an asset,
+run `mm web --dev` (always `no-cache`) or bump the key.
 
 The updater never edits the HTML carrier for you: the cache-key change remains
 an intentional, reviewable step. Keep prior version/digest rows in the
@@ -373,6 +417,8 @@ with:
 
 The workflow records your signature and updates its comment, and the
 `CLA / PR #<number>` status on your PR turns green once every contributor has signed.
+A `Signed-off-by:` trailer on your commits (`git commit -s`) is not this
+signature: it does not sign the CLA or satisfy the `CLA / PR #<number>` status.
 
 You only need to sign once per GitHub account per repository. Because
 memtomem and [memtomem-stm](https://github.com/memtomem/memtomem-stm) are

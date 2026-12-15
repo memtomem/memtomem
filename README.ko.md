@@ -4,6 +4,8 @@
 
 > AI 코딩 에이전트를 위한 로컬 우선 장기 기억입니다. 기억은 내가 소유하는 Markdown 파일로 남고, 키워드 검색과 의미 검색을 함께 써서 다시 찾습니다. 핵심 사용 방식은 기본적으로 hook 없이 동작합니다. 기억은 사용자나 에이전트가 memtomem을 호출할 때만 바뀝니다.
 
+**[브라우저에서 Web UI 체험하기](https://memtomem.github.io/memtomem/)**: 합성 노트로 동작하는 데모입니다. 설치할 것이 없고, 입력한 내용은 페이지 밖으로 나가지 않습니다.
+
 ## 시작하기
 
 Claude Code나 Codex CLI를 쓴다면 [Claude Code·Codex CLI 바이브코딩 빠른 시작](docs/guides/vibe-coding-getting-started-ko.md)을 따라가세요. 플러그인 설치부터 첫 기억 저장·검색까지를 10~15분 안에 마치는 것을 목표로 안내합니다.

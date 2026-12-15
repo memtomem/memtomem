@@ -276,6 +276,16 @@ jobs:
       - run: uv run pytest packages/memtomem/tests/web -m browser --tb=short -q
         env:
           MEMTOMEM_TEST_REQUIRE_BROWSER: "1"
+      # test_visual_regression.py writes the actual screenshot and a diff mask
+      # here for every case that no longer matches its baseline.
+      - name: Upload screenshot diffs
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: screenshot-diffs
+          path: build/screenshot-diffs/
+          if-no-files-found: ignore
+          retention-days: 14
 
   test-golden-path:
     name: golden-path (ONNX)
@@ -528,6 +538,9 @@ jobs:
           cache-dependency-path: packages/memtomem/tests-js/package-lock.json
       - run: npm ci
       - run: npm test
+      # ESLint over web/static/*.js; the ruleset and its exceptions are
+      # explained in tests-js/eslint.config.mjs.
+      - run: npm run lint
 
   test-opencode-plugin:
     name: OpenCode plugin (build + unit + pack)

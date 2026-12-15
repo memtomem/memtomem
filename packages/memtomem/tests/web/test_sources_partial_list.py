@@ -144,7 +144,7 @@ def _open_tree(page, base_url: str, api: _Api) -> None:
     goto_after_i18n_init(page, base_url, probe_key="sources.partial_note")
     page.locator('.tab-btn[data-tab="sources"]').click()
     page.wait_for_function(
-        'dir => !!document.querySelector(`#sources-list details.source-group[data-dir="${dir}"]`)',
+        'dir => !!document.querySelector(`#sources-list .source-group[data-dir="${dir}"]`)',
         arg=_USER,
         timeout=5_000,
     )
@@ -264,7 +264,7 @@ def test_failed_reload_hides_the_note_until_rows_are_redrawn(page, mm_web_url: s
     _click_vendor(page, "claude")
     _click_vendor(page, "user")
     page.wait_for_function(
-        'dir => !!document.querySelector(`#sources-list details.source-group[data-dir="${dir}"]`)',
+        'dir => !!document.querySelector(`#sources-list .source-group[data-dir="${dir}"]`)',
         arg=_USER,
         timeout=5_000,
     )
@@ -279,7 +279,7 @@ def _tree_state(page) -> dict[str, object]:
         ),
         "group": page.evaluate(
             """dir => document.querySelector(
-              `#sources-list details.source-group[data-dir="${dir}"] > summary .source-group-stats`
+              `#sources-list .source-group[data-dir="${dir}"] > .source-group-header .source-group-stats`
             )?.textContent ?? null""",
             _USER,
         ),
@@ -312,7 +312,7 @@ def test_a_late_home_load_leaves_the_sources_tree_alone(page, mm_web_url: str) -
     _click_vendor(page, "claude")
     _click_vendor(page, "user")
     page.wait_for_function(
-        'dir => !!document.querySelector(`#sources-list details.source-group[data-dir="${dir}"]`)',
+        'dir => !!document.querySelector(`#sources-list .source-group[data-dir="${dir}"]`)',
         arg=_USER,
         timeout=5_000,
     )
