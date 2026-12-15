@@ -118,6 +118,7 @@ if TYPE_CHECKING:
     from memtomem.indexing.privacy_projection import IndexProjection
     from memtomem.llm.base import LLMProvider
     from memtomem.storage.base import StorageBackend
+    from memtomem.storage.legacy_source_keys import StoredSpelling
     from memtomem.storage.sqlite_backend import SqliteBackend
 
 logger = logging.getLogger(__name__)
@@ -1458,6 +1459,13 @@ class IndexEngine:
             # through a link validated that source, not this one (#3180).
             written_key = None if written_source is None else written_source.key
             hold_key = norm_path(path) if written_key is None else written_key
+            from memtomem.storage.sqlite_backend import SqliteBackend
+
+            legacy = (
+                await self._storage.legacy_source_snapshot(hold_key)
+                if isinstance(self._storage, SqliteBackend)
+                else {}
+            )
             hold_generation = await self._storage.source_hold_snapshot(
                 Path(hold_key), as_stored=True
             )
@@ -1527,6 +1535,7 @@ class IndexEngine:
                     written_source=written_source,
                     opened=opened,
                     read_key=hold_key,
+                    legacy=legacy,
                     on_mutation=on_mutation,
                 )
             except PrivacyRejection as exc:
@@ -2276,6 +2285,7 @@ class IndexEngine:
         force: bool = False,
         reassign: bool = False,
         new_source_namespace: str | None = None,
+        legacy_namespaces: tuple[str, ...] = (),
     ) -> NamespaceDecision:
         """Resolve ``file_path``'s namespace and record why (issue #2061).
 
@@ -2314,6 +2324,8 @@ class IndexEngine:
             return NamespaceDecision(target=explicit_ns, reason="explicit")
         try:
             stored = tuple(await self._storage.namespaces_for_source(file_path))
+            if legacy_namespaces:
+                stored = tuple(sorted(set(stored).union(legacy_namespaces)))
         except Exception as exc:
             raise NamespaceResolutionError(
                 f"could not read the stored namespace for {file_path}: {exc}"
@@ -2852,6 +2864,7 @@ class IndexEngine:
         written_source: WrittenSource | None = None,
         opened: IO[bytes] | None = None,
         read_key: str | None = None,
+        legacy: dict[str, StoredSpelling] | None = None,
         on_mutation: Callable[[], None] | None = None,
     ) -> IndexFileResult:
         # ``read_key`` is the source's key as ``_index_file_locked`` took it,
@@ -3180,9 +3193,16 @@ class IndexEngine:
         # ``stats.retryable_errors``. It sits ahead of the receipt gate because
         # ``namespace_target`` is part of the receipt policy: a reuse decision
         # must not be made against a namespace answer it never saw.
+        from memtomem.storage.legacy_source_keys import reconcile_legacy_rows
+        from memtomem.storage.sqlite_backend import SqliteBackend
+
+        legacy_namespaces = tuple(
+            row[2] for spelling in (legacy or {}).values() for row in spelling.rows
+        )
         ns_decision = await self._namespace_decision(
             decision_path,
             namespace,
+            legacy_namespaces=legacy_namespaces,
             force=force,
             reassign=reassign_namespaces,
             new_source_namespace=new_source_namespace,
@@ -3191,7 +3211,6 @@ class IndexEngine:
         # Only ordinary, independently guarded indexing can reuse a receipt.
         # Namespace reassignment and trusted/bypassed ingress are never reused.
         from memtomem.indexing.source_receipt import content_hash, digest, reusable
-        from memtomem.storage.sqlite_backend import SqliteBackend
 
         # The source's stored scopes, read once under the lock and judged after
         # the diff below (#2923). Read here because a source held for losing
@@ -3221,7 +3240,9 @@ class IndexEngine:
         # A path relinked since the read is refused here, before the receipt
         # shortcut (#3173).
         _require_same_source(file_path, source_key)
-        stored_scopes = self._stored_scope_rows(key_spellings(source_key), db=scope_db)
+        if legacy and source_key != hold_key:
+            raise RetryableError("Legacy source changed during re-index. Retry the current file.")
+        stored_scopes = self._stored_scope_rows(legacy or key_spellings(source_key), db=scope_db)
         held_scope_lost = any(r[3] == SCOPE_LOST_HOLD for r in stored_scopes)
 
         receipt_policy = ""
@@ -3300,7 +3321,7 @@ class IndexEngine:
                 receipt_policy,
                 self._embedder.dimension,
             )
-            if reused is not None:
+            if reused is not None and not legacy:
                 # Read with the receipt, under the scope read's wait: the
                 # checks below await, and nothing may suspend between them
                 # and the return, or the file could change after it was
@@ -3392,6 +3413,10 @@ class IndexEngine:
             # collapse, and refusing here would strand its rows as
             # permanently searchable content for a file with no content.
             async with self._storage.transaction(wait=WRITER_WAIT_S):
+                if legacy:
+                    _require_same_source(file_path, source_key)
+                    assert scope_db is not None
+                    reconcile_legacy_rows(scope_db, source_key, legacy)
                 deleted = await self._storage.delete_by_source(Path(source_key), as_stored=True)
             return {
                 "total": 0,
@@ -3446,6 +3471,11 @@ class IndexEngine:
                 check_source=lambda: _require_same_source(file_path, source_key),
             )
         existing_state = await self._storage.get_chunk_index_state(file_path)
+        if legacy:
+            assert isinstance(self._storage, SqliteBackend)
+            for key in legacy:
+                if key != source_key:
+                    existing_state.update(self._storage.chunk_index_state_for_key(key))
         diff_result = compute_diff(existing_state, new_chunks)
         chunk_positions = {id(chunk): index + 1 for index, chunk in enumerate(new_chunks)}
         # ``new_chunk_ids`` in the return shape is documented as "freshly
@@ -3506,12 +3536,8 @@ class IndexEngine:
         change = scope_change(((r[1], r[2]) for r in stored_scopes), scope_val, project_root)
         if change is not None and (diff_result.to_upsert or held_scope_lost):
             # Held under the key this pass writes and ``_index_file_locked``
-            # releases. Rows stored only under a legacy NFD spelling are
-            # judged above but not held: no index pass releases that key. They
-            # keep their stored project scope, readable only there, but stay
-            # searchable with the content they were indexed from. Opening the
-            # store moves a source stored only under such a key to the folded
-            # key, so this is left to one it could not move (#2926).
+            # releases. A refused pass cannot reconcile legacy spellings.
+            # Their rows retain their original scope and visibility (#2926).
             key = source_key
             held = await self._hold_waiting(file_path, SCOPE_LOST_HOLD, key=key)
             logger.warning(
@@ -3654,6 +3680,9 @@ class IndexEngine:
             # during the embedding or the writer wait as their own refusal.
             _require_same_source(file_path, source_key)
             await self._validate_source_commit(file_path)
+            if legacy:
+                assert scope_db is not None
+                reconcile_legacy_rows(scope_db, source_key, legacy)
             carried_sources = await self._summary_coverage_to_carry(
                 file_path, decision_path, existing_state, diff_result
             )
@@ -3767,7 +3796,11 @@ class IndexEngine:
         # Notify the bulk worker now that the transaction has committed, before
         # logging and the asynchronous summary refresh can lose the result.
         mutated = bool(
-            diff_result.to_delete or persisted_upserts or ranges_changed or metadata_changed
+            legacy
+            or diff_result.to_delete
+            or persisted_upserts
+            or ranges_changed
+            or metadata_changed
         )
         if mutated and on_mutation is not None:
             on_mutation()

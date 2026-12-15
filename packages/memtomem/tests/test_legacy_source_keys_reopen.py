@@ -8,7 +8,7 @@ was never released (#2907). Opening the store now moves such a source to the
 folded key when nothing else answers to that key. A source already split
 across both spellings is left as it is.
 
-Each test indexes through the real stack, rewrites the source to a legacy
+Each reopen test indexes through the real stack, rewrites the source to a legacy
 spelling the way a store from before folding holds it, closes the store and
 opens it again. Folding is forced on, so the tests run on every platform.
 """
@@ -883,5 +883,175 @@ async def test_a_move_the_visibility_check_undoes_costs_a_few_reads(config, monk
         # The snapshot, the batch that fails, and the halves: more than the
         # snapshot and one batch, fewer than one attempt per family.
         assert 2 < reads <= 8, reads
+    finally:
+        await close_components(comp)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", [None, RELINKED_HOLD, SCAN_MISSING_HOLD])
+async def test_live_reindex_replaces_legacy_rows(config, reason) -> None:
+    comp = await _open(config)
+    try:
+        path = _note(config, "café.md", "oldheron")
+        key = await _indexed(comp, path)
+        legacy = _nfd(key)
+        _move_key(comp, key, legacy)
+        if reason:
+            _hold(comp, legacy, reason)
+        path.write_text("## Note\n\nnewheron lives here\n", encoding="utf-8")
+        stats = await comp.index_engine.index_file(path, force=reason == SCAN_MISSING_HOLD)
+        assert not stats.errors, stats
+        assert _keys(comp, key, legacy) == {key}
+        assert _reason(comp, legacy) is None
+        assert not await _found(comp, "oldheron")
+        assert await _found(comp, "newheron")
+    finally:
+        await close_components(comp)
+
+
+@pytest.mark.asyncio
+async def test_live_reindex_reconciles_split_despite_current_receipt(config) -> None:
+    comp = await _open(config)
+    try:
+        path = _note(config, "éé.md", "currentheron")
+        key = await _indexed(comp, path)
+        original = _chunk_id(comp, key)
+        partial = key.removesuffix("éé.md") + "e\u0301é.md"
+        stale = await _indexed(comp, _note(config, "other.md", "staleheron"))
+        _move_key(comp, stale, partial)
+        _hold(comp, partial, RELINKED_HOLD)
+        stats = await comp.index_engine.index_file(path)
+        assert not stats.errors, stats
+        assert _keys(comp, key, partial) == {key}
+        assert _reason(comp, partial) is None
+        assert _chunk_id(comp, key) == original
+        assert not await _found(comp, "staleheron")
+    finally:
+        await close_components(comp)
+
+
+@pytest.mark.asyncio
+async def test_live_reindex_leaves_newer_legacy_hold_in_place(config, monkeypatch) -> None:
+    from memtomem.errors import RetryableError
+
+    comp = await _open(config)
+    try:
+        path = _note(config, "café.md", "heldheron")
+        key = await _indexed(comp, path)
+        legacy = _nfd(key)
+        _move_key(comp, key, legacy)
+        _hold(comp, legacy, SCAN_MISSING_HOLD)
+        original = comp.storage.get_chunk_index_state
+
+        async def renew_hold(path):
+            state = await original(path)
+            await comp.storage.hold_source(Path(legacy), RELINKED_HOLD, as_stored=True)
+            return state
+
+        monkeypatch.setattr(comp.storage, "get_chunk_index_state", renew_hold)
+        with pytest.raises(RetryableError, match="visibility changed"):
+            await comp.index_engine.index_file(path)
+        assert _keys(comp, key, legacy) == {legacy}
+        assert _reason(comp, legacy) == RELINKED_HOLD
+        assert not await _found(comp, "heldheron")
+    finally:
+        await close_components(comp)
+
+
+@pytest.mark.asyncio
+async def test_live_reindex_preserves_identity_and_namespace_then_empties(config) -> None:
+    comp = await _open(config)
+    try:
+        path = _note(config, "café.md", "sameheron")
+        await comp.index_engine.index_file(path, namespace="work")
+        key = norm_path(path)
+        legacy = _nfd(key)
+        original = _chunk_id(comp, key)
+        _move_key(comp, key, legacy)
+        stats = await comp.index_engine.index_file(path, force=True)
+        assert not stats.errors, stats
+        assert _chunk_id(comp, key) == original
+        assert await comp.storage.namespaces_for_source(path) == ["work"]
+        _move_key(comp, key, legacy)
+        path.write_text("", encoding="utf-8")
+        stats = await comp.index_engine.index_file(path)
+        assert not stats.errors, stats
+        assert not _keys(comp, key, legacy)
+    finally:
+        await close_components(comp)
+
+
+@pytest.mark.asyncio
+async def test_live_lookup_sees_another_writer_without_rescanning_each_file(config) -> None:
+    comp = await _open(config)
+    try:
+        path = _note(config, "café.md", "oneheron")
+        key = await _indexed(comp, path)
+        legacy = _nfd(key)
+        db = _db(comp)
+        statements = []
+        db.set_trace_callback(statements.append)
+        try:
+            assert not await comp.storage.legacy_source_snapshot(key)
+            assert not any("SELECT DISTINCT source_file FROM chunks" in s for s in statements)
+        finally:
+            db.set_trace_callback(None)
+        other = sqlite3.connect(config.storage.sqlite_path)
+        try:
+            other.execute("UPDATE chunks SET source_file=? WHERE source_file=?", (legacy, key))
+            other.commit()
+        finally:
+            other.close()
+        path.write_text("## Note\n\ntwoheron lives here\n", encoding="utf-8")
+        stats = await comp.index_engine.index_file(path)
+        assert not stats.errors, stats
+        assert _keys(comp, key, legacy) == {key}
+        assert not await _found(comp, "oneheron")
+    finally:
+        await close_components(comp)
+
+
+@pytest.mark.asyncio
+async def test_live_reindex_rolls_back_legacy_move_and_release_on_write_error(
+    config, monkeypatch
+) -> None:
+    comp = await _open(config)
+    try:
+        path = _note(config, "café.md", "oneheron")
+        key = await _indexed(comp, path)
+        legacy = _nfd(key)
+        _move_key(comp, key, legacy)
+        _hold(comp, legacy, RELINKED_HOLD)
+        original = _chunk_id(comp, legacy)
+        path.write_text("## Note\n\ntwoheron lives here\n", encoding="utf-8")
+
+        async def fail(*args, **kwargs):
+            raise ValueError("failed chunk write")
+
+        monkeypatch.setattr(comp.storage, "upsert_chunks", fail)
+        with pytest.raises(ValueError, match="failed chunk write"):
+            await comp.index_engine.index_file(path)
+        assert _keys(comp, key, legacy) == {legacy}
+        assert _chunk_id(comp, legacy) == original
+        assert _reason(comp, legacy) == RELINKED_HOLD
+    finally:
+        await close_components(comp)
+
+
+@pytest.mark.asyncio
+async def test_live_reindex_keeps_a_hidden_policy_summary_with_its_parent(config) -> None:
+    comp = await _open(config)
+    try:
+        path = _note(config, "café.md", "oldheron")
+        key = await _indexed(comp, path)
+        legacy = _nfd(key)
+        summary = await _indexed(comp, _note(config, "summary.md", "hiddenheron"))
+        _move_key(comp, key, legacy)
+        _move_key(comp, summary, legacy + CONSOLIDATED_SUFFIX, origin=ORIGIN_CONSOLIDATION_POLICY)
+        _hold(comp, legacy, REDACTION_BLOCKED_HOLD)
+        with pytest.raises(ValueError, match="policy summary"):
+            await comp.index_engine.index_file(path)
+        assert _reason(comp, legacy) == REDACTION_BLOCKED_HOLD
+        assert not await _found(comp, "hiddenheron")
     finally:
         await close_components(comp)
