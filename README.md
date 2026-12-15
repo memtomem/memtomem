@@ -2,6 +2,8 @@
 
 **English** · [한국어](README.ko.md)
 
+[Official website](https://memtomem.com/ltm/) · [한국어](https://memtomem.com/ko/ltm/) · [Try a handoff](https://memtomem.com/ltm/#handoff) · [Documentation](https://memtomem.com/ltm/overview/)
+
 > Local-first long-term memory for AI coding agents: Markdown files you own, found again with hybrid keyword + semantic search. Core usage is hook-free by default: memory changes happen only when you or your agent call memtomem.
 
 [![PyPI](https://img.shields.io/pypi/v/memtomem)](https://pypi.org/project/memtomem/)
@@ -269,7 +271,7 @@ These are **experimental** — their behaviour, output, or format can still chan
 
 ## Documentation
 
-Hosted at **[memtomem.com](https://memtomem.com)** and available as Markdown in this repo.
+Read the [LTM documentation](https://memtomem.com/ltm/overview/) online or browse the Markdown files in this repo.
 
 | Guide | Description |
 |-------|-------------|

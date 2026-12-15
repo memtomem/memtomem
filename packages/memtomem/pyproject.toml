@@ -170,7 +170,8 @@ memtomem-server = "memtomem._server_entry:main"
 memtomem-web = "memtomem.web.app:main"
 
 [project.urls]
-Homepage = "https://github.com/memtomem/memtomem"
+Homepage = "https://memtomem.com/ltm/"
+Documentation = "https://memtomem.com/ltm/overview/"
 Repository = "https://github.com/memtomem/memtomem"
 Issues = "https://github.com/memtomem/memtomem/issues"
 
