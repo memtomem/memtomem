@@ -208,3 +208,59 @@ class TestEdgeCases:
         scope, root = classify_scope("/.memtomem/memories/x.md", project_memory_dirs=None)
         assert scope == "user"
         assert root is None
+
+    def test_shared_tier_nested_inside_local_tier_classifies_by_owning_root(self, tmp_path):
+        proj = tmp_path / "proj"
+        local = proj / ".memtomem" / "memories.local"
+        child_proj = local / "child"
+        shared = child_proj / ".memtomem" / "memories"
+        shared.mkdir(parents=True)
+
+        assert classify_scope(shared / "note.md", project_memory_dirs=[local, shared]) == (
+            "project_shared",
+            child_proj,
+        )
+        assert classify_scope(local / "draft.md", project_memory_dirs=[local, shared]) == (
+            "project_local",
+            proj,
+        )
+        # Unregistered shared path under registered local tier stays owned by local.
+        assert classify_scope(shared / "note.md", project_memory_dirs=[local]) == (
+            "project_local",
+            proj,
+        )
+        # Without registration enforcement, the innermost marker decides.
+        assert classify_scope(shared / "note.md", project_memory_dirs=None) == (
+            "project_shared",
+            child_proj,
+        )
+
+    def test_unregistered_local_nested_inside_shared_tier_stays_shared(self, tmp_path):
+        proj = tmp_path / "proj"
+        shared = proj / ".memtomem" / "memories"
+        nested = shared / "sub" / ".memtomem" / "memories.local"
+        nested.mkdir(parents=True)
+
+        assert classify_scope(nested / "x.md", project_memory_dirs=[shared]) == (
+            "project_shared",
+            proj,
+        )
+        assert classify_scope(nested / "x.md", project_memory_dirs=[shared, nested]) == (
+            "project_local",
+            shared / "sub",
+        )
+
+    def test_adjacent_nested_markers_without_intermediate_dir(self, tmp_path):
+        proj = tmp_path / "proj"
+        shared = proj / ".memtomem" / "memories"
+        local = shared / ".memtomem" / "memories.local"
+        local.mkdir(parents=True)
+
+        assert classify_scope(local / "x.md", project_memory_dirs=[shared, local]) == (
+            "project_local",
+            shared,
+        )
+        assert classify_scope(local / "x.md", project_memory_dirs=None) == (
+            "project_local",
+            shared,
+        )
