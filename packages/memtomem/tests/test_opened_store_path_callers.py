@@ -114,6 +114,7 @@ async def test_store_file_path_survives_symlink_retarget(tmp_path: Path) -> None
         await backend.close()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows file names cannot contain ':'")
 @pytest.mark.asyncio
 async def test_in_memory_store_never_stats_literal_memory_file(
     isolated_env: tuple[Path, Path],
