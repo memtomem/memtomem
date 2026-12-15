@@ -762,9 +762,9 @@ mark {
  * filename (mono + bold, in row1) as the row anchor and clearly
  * subordinates the supplemental preview:
  *   - title: sans, single-line, muted — the "what is this" label
- *   - body (heuristic excerpt): smaller, faded — fallback preview
- *   - body (AI prose, [data-ai="true"]): smaller, slightly stronger
- *     muted, line-clamp 3 — semantically richer so it earns more rows.
+ *   - body (heuristic excerpt): smaller, muted — fallback preview
+ *   - body (AI prose, [data-ai="true"]): smaller, full text colour,
+ *     line-clamp 3 — semantically richer so it earns more rows.
  * Title weight stays at 400 (no italic — Korean fonts synthesise italic
  * poorly and many sources here are KO/EN mixed). */
 .source-item-summary { padding-left: 14px; margin-top: 2px; }
@@ -775,16 +775,17 @@ mark {
   overflow: hidden;
 }
 .source-item-excerpt {
-  font-size: 0.68rem; color: var(--muted); opacity: 0.78;
+  /* No opacity: --muted is already the lowest-contrast text token, and fading
+     it dropped the excerpt below 4.5:1 in both themes. */
+  font-size: 0.68rem; color: var(--muted);
   line-height: 1.35; margin-top: 1px;
   display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
   overflow: hidden;
 }
 .source-item-excerpt[data-ai="true"] {
-  /* AI-generated prose earns slightly more visual weight: full opacity,
+  /* AI-generated prose earns slightly more visual weight: full text colour,
    * accent-tinted ✨ marker, and 3-line clamp since 2-3 sentence prose
    * naturally runs longer than the 200-char heuristic excerpt. */
-  opacity: 1;
   color: var(--text);
   -webkit-line-clamp: 3;
 }
@@ -1055,7 +1056,7 @@ button:active { opacity: 0.7; }
 .btn-danger:not(.btn-ghost):hover { opacity: 1; filter: brightness(0.92); }
 
 .badge { display: inline-block; border-radius: 4px; padding: 2px 8px; font-size: 0.72rem; font-weight: 600; }
-.badge-blue   { background: rgba(var(--accent-rgb),0.15); color: var(--accent); }
+.badge-blue   { background: rgba(var(--accent-rgb),0.15); color: var(--accent-text, var(--accent)); }
 .badge-gray   { background: rgba(123, 127, 150, 0.15); color: var(--muted); }
 .badge-yellow { background: rgba(243, 156, 18, 0.15); color: var(--yellow); }
 .badge-success { background: rgba(76, 175, 125, 0.15); color: var(--green); }
@@ -1236,7 +1237,9 @@ button:active { opacity: 0.7; }
   transition: filter 0.15s, transform 0.15s;
   white-space: nowrap; line-height: 1.3;
 }
-.tag-cloud-item:hover { filter: brightness(1.3); transform: scale(1.15) rotate(0deg) !important; }
+/* No brightness filter on hover: lightening the text took light-theme tags
+   below 4.5:1. The border change on button.tag-cloud-item marks hover. */
+.tag-cloud-item:hover { transform: scale(1.15) rotate(0deg) !important; }
 .tags-view-toggle { display: flex; gap: 2px; margin-left: auto; }
 
 /* Auto-Tag form */
@@ -3133,7 +3136,7 @@ body.dev-mode .home-stats-row { grid-template-columns: repeat(6, 1fr); }
 
 /* ── Sprint 6: Advanced toggle active ── */
 .btn-ghost.btn-active {
-  color: var(--accent);
+  color: var(--accent-text, var(--accent));
   border-color: var(--accent);
   background: rgba(var(--accent-rgb), 0.1);
 }
@@ -3245,7 +3248,7 @@ body.dev-mode .home-stats-row { grid-template-columns: repeat(6, 1fr); }
 .badge-retrieval { font-family: var(--mono); font-size: 0.65rem; }
 .badge-retrieval--fused   { background: rgba(var(--success-rgb), 0.15); color: var(--success); }
 .badge-retrieval--bm25    { background: rgba(var(--warning-rgb), 0.16); color: var(--warning); }
-.badge-retrieval--dense   { background: rgba(var(--accent-rgb), 0.15); color: var(--accent); }
+.badge-retrieval--dense   { background: rgba(var(--accent-rgb), 0.15); color: var(--accent-text, var(--accent)); }
 .badge-retrieval--reranked{ background: rgba(232, 67, 147, 0.15); color: #f472b6; }
 :root[data-theme="light"] .badge-retrieval--reranked { background: rgba(190, 24, 93, 0.12); color: #9d174d; }
 
@@ -3256,7 +3259,7 @@ body.dev-mode .home-stats-row { grid-template-columns: repeat(6, 1fr); }
  * project_shared (warm, git-tracked), project_local (neutral, draft).
  */
 .badge-tier { font-family: var(--mono); font-size: 0.65rem; letter-spacing: 0.02em; }
-.badge-tier--user           { background: rgba(var(--accent-rgb), 0.15); color: var(--accent); }
+.badge-tier--user           { background: rgba(var(--accent-rgb), 0.15); color: var(--accent-text, var(--accent)); }
 .badge-tier--project_shared { background: rgba(var(--warning-rgb), 0.18); color: var(--warning); }
 .badge-tier--project_local  { background: color-mix(in srgb, var(--muted) 16%, transparent); color: var(--muted); }
 .tier-fanout-annotation { font-size: 0.65rem; color: var(--muted); margin-left: 4px; font-style: italic; }
@@ -3411,7 +3414,7 @@ body.dev-mode .home-stats-row { grid-template-columns: repeat(6, 1fr); }
 .view-mode-toggle { display: flex; gap: 2px; background: var(--bg); border-radius: var(--radius); padding: 2px; border: 1px solid var(--border); margin-left: auto; }
 .view-mode-btn { background: none; border: none; color: var(--muted); font-size: 0.72rem; padding: 3px 10px; border-radius: 4px; cursor: pointer; transition: background 0.15s, color 0.15s; }
 .view-mode-btn:hover { color: var(--text); }
-.view-mode-btn.active { background: var(--accent) !important; color: #fff !important; }
+.view-mode-btn.active { background: var(--accent-fill, var(--accent)) !important; color: #fff !important; }
 .document-view { position: relative; }
 .document-copy-btn { position: absolute; top: 8px; right: 8px; z-index: 1; }
 .document-content { max-height: 70vh; overflow-y: auto; padding: 8px; font-size: 0.82rem; line-height: 1.6; background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius); }
@@ -3675,11 +3678,11 @@ body.help-hidden #help-toggle { opacity: 0.5; }
   font-size: 0.7rem; font-weight: 500; white-space: nowrap;
 }
 .badge-active { background: rgba(var(--success-rgb), 0.15); color: var(--success); }
-.badge-query { background: rgba(var(--accent-rgb), 0.15); color: var(--accent); }
+.badge-query { background: rgba(var(--accent-rgb), 0.15); color: var(--accent-text, var(--accent)); }
 .badge-add { background: rgba(var(--warning-rgb), 0.16); color: var(--warning); }
 .badge-edit { background: rgba(139, 92, 246, 0.16); color: #b794f4; }
 .badge-delete { background: rgba(var(--danger-rgb), 0.15); color: var(--danger); }
-.badge-tool_call { background: rgba(var(--accent-rgb), 0.15); color: var(--accent); }
+.badge-tool_call { background: rgba(var(--accent-rgb), 0.15); color: var(--accent-text, var(--accent)); }
 .badge-subagent_start { background: rgba(var(--success-rgb), 0.15); color: var(--success); }
 .badge-subagent_stop { background: color-mix(in srgb, var(--muted) 16%, transparent); color: var(--muted); }
 .badge-decision { background: rgba(var(--warning-rgb), 0.16); color: var(--warning); }
@@ -4950,6 +4953,12 @@ button.ctx-runtime-chip--greyed:focus-visible {
      and tint, but white-on-#7c9cff is ~3.0:1 — below the WCAG AA 4.5:1 the
      axe smoke gate enforces — so filled buttons take this deeper blue. */
   --accent-fill: #3b63e8;
+  /* Accent text on an accent tint (badges, active ghost buttons). The dark
+     accent already clears 4.5:1 on its own tint. */
+  --accent-text: var(--accent);
+  /* Lightness of the hash-derived tag colours (app.js _tagColor). 70% keeps
+     every hue at or above 4.5:1 on the dark surfaces. */
+  --tag-text-l: 70%;
   --green: #53c78a;
   --success: var(--green);
   --success-rgb: 83, 199, 138;
@@ -4993,6 +5002,12 @@ button.ctx-runtime-chip--greyed:focus-visible {
   --accent: #315fd5;
   --accent-rgb: 49, 95, 213;
   --accent-fill: var(--accent);
+  /* #315fd5 on its own 15% tint is ~4.3:1; this deeper blue is >= 4.6:1 on
+     any 10-18% accent tint over the light surfaces. */
+  --accent-text: #2a53bd;
+  /* At 28% the worst hue (yellow) only just reaches 4.5:1 on the light
+     surfaces at 60% saturation; 27% leaves a margin. */
+  --tag-text-l: 27%;
   --green: #146b44;
   --success-rgb: 24, 121, 78;
   --yellow: #8f5b00;
@@ -5461,10 +5476,12 @@ button.tag-cloud-item:focus-visible {
   background: var(--surface-hover);
   transform: translateY(-1px);
 }
-.tag-cloud-count { font-size: 0.72em; opacity: 0.75; margin-left: 2px; }
+/* Tag text sits at the 4.5:1 floor, so de-emphasise with colour or type, not
+   opacity, which would take it below. */
+.tag-cloud-count { font-size: 0.72em; color: var(--muted); margin-left: 2px; }
 .tags-system-toggle { margin-left: auto; }
-.tag-cloud-item--system { opacity: 0.78; font-family: var(--mono); }
-.tag-row-system .tag-name { opacity: 0.8; font-family: var(--mono); }
+button.tag-cloud-item.tag-cloud-item--system { font-family: var(--mono); border-style: dashed; }
+.tag-row-system .tag-name { font-family: var(--mono); }
 .tags-empty-show-system { margin-top: 8px; }
 .autotag-samples-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 #autotag-apply-btn { margin-left: auto; }
