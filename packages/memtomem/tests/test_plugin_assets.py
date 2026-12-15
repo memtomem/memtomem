@@ -487,6 +487,111 @@ def test_generated_plugin_assets_are_in_sync() -> None:
     assert completed.returncode == 0, completed.stdout + completed.stderr
 
 
+@pytest.mark.parametrize(
+    "existing_body",
+    [
+        pytest.param("stale text\n", id="stale"),
+        pytest.param("", id="empty"),
+    ],
+)
+def test_render_project_workflows_guide_updates_only_marker_block(
+    existing_body: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The renderer rewrites the marked version block in place and preserves all other prose."""
+    module = _renderer()
+    guide = tmp_path / "project-workflows.md"
+    guide.write_text(
+        "Lead paragraph.\n"
+        "<!-- plugin-versions:start -->\n"
+        f"{existing_body}"
+        "<!-- plugin-versions:end -->\n"
+        "Trailing paragraph.\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(module, "PROJECT_WORKFLOWS_GUIDE", guide)
+    rendered = module.expected_files()[guide]  # type: ignore[attr-defined]
+    contract = _contract()
+    core = contract["core"]["version"]
+    plugins = contract["plugins"]
+    assert rendered.startswith("Lead paragraph.\n<!-- plugin-versions:start -->\n")
+    assert f"memtomem `{core}` and these plugin versions:\n" in rendered
+    assert f"`claude` {plugins['claude_version']}" in rendered
+    assert f"`cursor` {plugins['cursor_version']}." in rendered
+    assert rendered.endswith("\n<!-- plugin-versions:end -->\nTrailing paragraph.\n")
+    assert "stale text" not in rendered
+
+
+@pytest.mark.parametrize(
+    "bad_text",
+    [
+        pytest.param("No markers here.\n", id="missing"),
+        pytest.param(
+            "<!-- plugin-versions:start -->\nonly start\n",
+            id="missing-end",
+        ),
+        pytest.param(
+            "<!-- plugin-versions:end -->\nreversed\n<!-- plugin-versions:start -->\n",
+            id="reversed",
+        ),
+        pytest.param(
+            "<!-- plugin-versions:start -->\na\n<!-- plugin-versions:end -->\n"
+            "<!-- plugin-versions:start -->\nb\n<!-- plugin-versions:end -->\n",
+            id="duplicate",
+        ),
+        pytest.param(
+            "prefix <!-- plugin-versions:start -->\na\n<!-- plugin-versions:end -->\n",
+            id="inline-start",
+        ),
+    ],
+)
+def test_render_project_workflows_guide_rejects_malformed_markers(
+    bad_text: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _renderer()
+    guide = tmp_path / "project-workflows.md"
+    guide.write_text(bad_text, encoding="utf-8")
+    monkeypatch.setattr(module, "PROJECT_WORKFLOWS_GUIDE", guide)
+    with pytest.raises(ValueError, match="plugin-versions"):
+        module.expected_files()  # type: ignore[attr-defined]
+
+
+def test_renderer_check_catches_guide_version_drift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`--check` fails when the guide's marked block drifts from contract.toml."""
+    module = _renderer()
+    guide = tmp_path / "project-workflows.md"
+    guide.write_text(
+        "Intro\n<!-- plugin-versions:start -->\n"
+        "memtomem `0.0.0` and these plugin versions:\n"
+        "`claude` 0.0.0.\n"
+        "<!-- plugin-versions:end -->\nOutro\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(module, "ROOT", tmp_path)
+    monkeypatch.setattr(module, "PROJECT_WORKFLOWS_GUIDE", guide)
+    # Keep expected_files() focused on the temp guide so main() does not rewrite repo files.
+    monkeypatch.setattr(
+        module,
+        "expected_files",
+        lambda: {
+            guide: module._render_project_workflows_guide(  # type: ignore[attr-defined]
+                guide.read_text(encoding="utf-8"), _contract()
+            )
+        },
+    )
+
+    monkeypatch.setattr(sys, "argv", [str(_RENDERER), "--check"])
+    assert module.main() == 1  # type: ignore[attr-defined]
+    assert "drift: project-workflows.md" in capsys.readouterr().err
+
+    monkeypatch.setattr(sys, "argv", [str(_RENDERER)])
+    assert module.main() == 0  # type: ignore[attr-defined]
+
+    monkeypatch.setattr(sys, "argv", [str(_RENDERER), "--check"])
+    assert module.main() == 0  # type: ignore[attr-defined]
+
+
 @pytest.mark.parametrize("skill", sorted(_RENDERED_SKILLS))
 def test_rendered_skill_frontmatter_is_a_yaml_mapping(skill: str) -> None:
     """Every rendered SKILL.md must carry frontmatter a YAML parser accepts.
@@ -3518,25 +3623,15 @@ def test_project_workflows_guide_matches_the_workflow_contract() -> None:
             assert host_rows[label][column] == "—", label
             assert host_rows[label][4].startswith("not shipped"), label
 
-    # Version line: the core version and every plugin version the contract names.
-    # Whitespace-tolerant (prose reflows) and token-bounded: the version must be the whole
-    # token, so `0.5.260`, `0.5.26.1`, `0.5.26rc1` and `0.5.26-rc.1` are all rejected for
-    # `0.5.26`, while a sentence-ending period or a list separator may follow it.
-    core = re.escape(contract["core"]["version"])
-    assert re.search(rf"memtomem\s+`{core}`", guide)
-    token_end = r"(?=[\s,;·]|\.(?!\S)|$)"
-    pin_patterns = [rf"memtomem\s+`{core}`"]
-    for plugin in ("claude", "codex", "opencode", "kimi", "antigravity", "cursor"):
-        version = contract["plugins"][f"{plugin}_version"]
-        pattern = rf"`{plugin}`\s+{re.escape(version)}{token_end}"
-        assert re.search(pattern, guide), (plugin, version)
-        pin_patterns.append(pattern)
-    # #3736: those are the versions this checkout pins, and the tag-published channels lag
-    # behind them, so the paragraph that lists them all says both rather than "shipped".
+    # #2979 / #3736: the core and plugin version pins live inside the renderer-owned
+    # marker block (drift-checked by test_generated_plugin_assets_are_in_sync), and that
+    # block must sit inside the single paragraph framing them as checkout pins rather than
+    # shipped releases.
     version_paragraphs = [
         " ".join(paragraph.split())
         for paragraph in re.split(r"\n\s*\n", guide)
-        if all(re.search(pattern, paragraph) for pattern in pin_patterns)
+        if "<!-- plugin-versions:start -->" in paragraph
+        and "<!-- plugin-versions:end -->" in paragraph
     ]
     assert len(version_paragraphs) == 1, version_paragraphs
     assert "as this checkout's contract pins them" in version_paragraphs[0]

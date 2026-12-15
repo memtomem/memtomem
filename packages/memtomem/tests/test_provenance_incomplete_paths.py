@@ -1175,3 +1175,158 @@ class TestFetchRefusalAfterAHold:
         assert tickets and tickets[0] >= 1
         await _end(app)
         assert _at_end(app.storage, session_id)["provenance_incomplete"] is True
+
+
+class TestMutationPreflightHoldProvenance:
+    """Preflight refusals in ``_mutate_file_and_reindex`` that hold chunks flag the session."""
+
+    @staticmethod
+    async def _seed_session_chunk(app, *, file: str = "note.md") -> str:
+        from memtomem.server.tools.memory_crud import mem_add
+
+        reply = await mem_add(content="Clean text.", file=file, ctx=StubCtx(app))  # type: ignore[arg-type]
+        assert reply.startswith("Memory added"), reply
+        events = await app.storage.get_session_events(app.current_session_id)
+        return events[0]["chunk_ids"][0]
+
+    @staticmethod
+    async def _mutate(app, chunk_id: str, op: str) -> str:
+        from memtomem.server.tools.memory_crud import mem_delete, mem_edit
+
+        ctx = StubCtx(app)
+        if op == "edit":
+            return await mem_edit(chunk_id=chunk_id, new_content="Edited text.", ctx=ctx)  # type: ignore[arg-type]
+        return await mem_delete(chunk_id=chunk_id, ctx=ctx)  # type: ignore[arg-type]
+
+    @staticmethod
+    def _spy_untracked_flag(monkeypatch) -> list[int]:
+        from memtomem.server.tools import memory_crud
+
+        in_flight: list[int] = []
+        real_flag = memory_crud.flag_untracked_write
+
+        async def watching_flag(app_, sid):
+            in_flight.append(app_._untracked_in_flight.get(sid, 0))
+            await real_flag(app_, sid)
+
+        monkeypatch.setattr(memory_crud, "flag_untracked_write", watching_flag)
+        return in_flight
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("op", ["edit", "delete"])
+    async def test_preflight_refuse_mutation_hold_flags_session(self, write_app, monkeypatch, op):
+        from memtomem.storage.source_holds import REDACTION_BLOCKED_HOLD
+
+        app, mem_dir = write_app
+        session_id = await _start(app)
+        chunk_id = await self._seed_session_chunk(app)
+
+        note = mem_dir / "note.md"
+        note.write_text(
+            note.read_text(encoding="utf-8") + "\naws " + "AKIA" + "IOSFODNN7EXAMPLE\n",
+            encoding="utf-8",
+        )
+        in_flight = self._spy_untracked_flag(monkeypatch)
+
+        reply = await self._mutate(app, chunk_id, op)
+
+        assert reply.startswith("Error"), reply
+        rows = app.storage._get_db().execute("SELECT reason FROM held_sources").fetchall()
+        assert [row[0] for row in rows] == [REDACTION_BLOCKED_HOLD]
+        assert in_flight == [1]
+        assert session_id not in app._untracked_in_flight
+
+        await _end(app)
+        assert _at_end(app.storage, session_id)["provenance_incomplete"] is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("op", ["edit", "delete"])
+    async def test_preflight_refuse_mutation_unheld_flags_nothing(self, write_app, monkeypatch, op):
+        app, mem_dir = write_app
+        session_id = await _start(app)
+        chunk_id = await self._seed_session_chunk(app)
+
+        note = mem_dir / "note.md"
+        note.write_text(
+            note.read_text(encoding="utf-8") + "\naws " + "AKIA" + "IOSFODNN7EXAMPLE\n",
+            encoding="utf-8",
+        )
+
+        async def fail_hold(*args, **kwargs):
+            raise StorageError("hold write failed")
+
+        monkeypatch.setattr(app.storage, "hold_source", fail_hold)
+
+        reply = await self._mutate(app, chunk_id, op)
+
+        assert reply.startswith("Error"), reply
+        assert app.storage._get_db().execute("SELECT reason FROM held_sources").fetchall() == []
+        await _end(app)
+        assert not _at_end(app.storage, session_id).get("provenance_incomplete")
+
+    @staticmethod
+    def _relink_on_preflight(app, note: Path, target: Path, monkeypatch) -> None:
+        real_preflight = app.index_engine.preflight_mutation
+
+        def swap_to_symlink(file_path, pre_image, *, source_path):
+            note.unlink()
+            try:
+                note.symlink_to(target)
+            except OSError as exc:  # Windows without symlink privilege
+                pytest.skip(f"cannot create symlink: {exc}")
+            return real_preflight(file_path, pre_image, source_path=source_path)
+
+        monkeypatch.setattr(app.index_engine, "preflight_mutation", swap_to_symlink)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("op", ["edit", "delete"])
+    async def test_preflight_relinked_hold_flags_session(
+        self, write_app, tmp_path, monkeypatch, op
+    ):
+        from memtomem.storage.source_holds import RELINKED_HOLD
+
+        app, mem_dir = write_app
+        session_id = await _start(app)
+        chunk_id = await self._seed_session_chunk(app)
+
+        note = mem_dir / "note.md"
+        other = tmp_path / "other.md"
+        other.write_text("# Other\n\nTarget.\n", encoding="utf-8")
+
+        self._relink_on_preflight(app, note, other, monkeypatch)
+        in_flight = self._spy_untracked_flag(monkeypatch)
+
+        reply = await self._mutate(app, chunk_id, op)
+
+        assert reply.startswith("Error"), reply
+        rows = app.storage._get_db().execute("SELECT reason FROM held_sources").fetchall()
+        assert [row[0] for row in rows] == [RELINKED_HOLD]
+        assert in_flight == [1]
+        assert session_id not in app._untracked_in_flight
+
+        await _end(app)
+        assert _at_end(app.storage, session_id)["provenance_incomplete"] is True
+
+    @pytest.mark.asyncio
+    async def test_preflight_relinked_without_hold_flags_nothing(
+        self, write_app, tmp_path, monkeypatch
+    ):
+        app, mem_dir = write_app
+        session_id = await _start(app)
+        chunk_id = await self._seed_session_chunk(app)
+
+        note = mem_dir / "note.md"
+        other = tmp_path / "other.md"
+        other.write_text("# Other\n\nTarget.\n", encoding="utf-8")
+
+        async def hold_nothing(*args, **kwargs):
+            return False
+
+        self._relink_on_preflight(app, note, other, monkeypatch)
+        monkeypatch.setattr(app.storage, "hold_source", hold_nothing)
+
+        reply = await self._mutate(app, chunk_id, "edit")
+
+        assert reply.startswith("Error"), reply
+        await _end(app)
+        assert not _at_end(app.storage, session_id).get("provenance_incomplete")
