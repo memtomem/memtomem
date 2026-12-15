@@ -28,6 +28,7 @@ from httpx import ASGITransport, AsyncClient
 
 from helpers import StubCtx
 from memtomem import privacy
+from memtomem.context import _atomic
 from memtomem.server.context import AppContext
 from memtomem.server.tools import memory_crud
 from memtomem.storage.source_holds import REDACTION_BLOCKED_HOLD
@@ -678,3 +679,89 @@ def test_on_windows_a_file_where_a_directory_should_be_reads_as_absent(tmp_path)
     judged = read_for_append(tmp_path / "plain" / "note.md")
 
     assert judged.existed is False
+
+
+@posix_walk
+@pytest.mark.parametrize("swap", ["parent", "leaf", "sidecar"])
+async def test_mem_add_does_not_create_entries_through_a_link_before_lock(
+    bm25_only_components, tmp_path, monkeypatch, swap
+):
+    comp, mem_dir = bm25_only_components
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    target = mem_dir / "nested" / "note.md"
+    real_lock = _atomic.async_writable_memory_file_lock
+    calls = []
+
+    def relink(path, **kwargs):
+        calls.append(path)
+        if swap == "parent":
+            mem_dir.rename(tmp_path / "aside")
+            _link_or_skip(mem_dir, outside, directory=True)
+        else:
+            target.parent.mkdir()
+            if swap == "leaf":
+                _link_or_skip(target, outside / "other.md")
+            else:
+                _link_or_skip(target.parent / ".note.md.lock", outside / "other.lock")
+        return real_lock(path, **kwargs)
+
+    monkeypatch.setattr(_atomic, "async_writable_memory_file_lock", relink)
+    result = await memory_crud.mem_add(
+        content=_ENTRY, file=str(target), ctx=StubCtx(AppContext.from_components(comp))
+    )
+    assert calls == [target]
+    assert list(outside.iterdir()) == []
+    assert result.startswith("Error:"), result
+    assert not target.exists()
+
+
+@posix_walk
+async def test_append_locks_keep_the_gated_key_when_the_leaf_changes(tmp_path):
+    target = (tmp_path / "note.md").resolve()
+    runtime_lock = _atomic._detached_lock_path(target)
+    adjacent = _atomic.memory_lock_path(target)
+    _link_or_skip(target, tmp_path / "other.md")
+
+    async with _atomic.async_writable_memory_file_lock(target, timeout=1, resolved_append=True):
+        assert _atomic._intra_async_lock_for(runtime_lock).locked()
+        assert _atomic._intra_async_lock_for(adjacent).locked()
+        assert adjacent.is_file()
+        assert not _atomic.memory_lock_path(target).exists()
+
+
+@posix_walk
+def test_append_lock_creates_missing_parents_under_the_held_directory(tmp_path, monkeypatch):
+    root = tmp_path.resolve() / "memories"
+    root.mkdir()
+    moved = tmp_path / "moved"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    lock = root / "nested" / ".note.md.lock"
+    real_mkdir = os.mkdir
+
+    def swap_before_mkdir(name, mode, *, dir_fd=None):
+        if name == "nested":
+            root.rename(moved)
+            _link_or_skip(root, outside, directory=True)
+        return real_mkdir(name, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "mkdir", swap_before_mkdir)
+    os.close(memory_writer.open_append_sidecar(lock))
+    assert (moved / "nested" / lock.name).is_file()
+    assert list(outside.iterdir()) == []
+
+
+def test_append_lock_without_dir_fd_refuses_a_visible_redirect(tmp_path, monkeypatch):
+    monkeypatch.setattr(memory_writer, "_HAS_DIR_FD", False)
+    root = tmp_path.resolve()
+    outside = root / "outside"
+    outside.mkdir()
+    _link_or_skip(root / "alias", outside, directory=True)
+    with pytest.raises(SourcePathChangedError):
+        memory_writer.open_append_sidecar(root / "alias" / "nested" / ".note.md.lock")
+    assert list(outside.iterdir()) == []
+
+    lock = root / "plain" / ".note.md.lock"
+    os.close(memory_writer.open_append_sidecar(lock))
+    assert lock.is_file()

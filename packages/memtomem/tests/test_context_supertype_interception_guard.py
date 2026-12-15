@@ -999,6 +999,13 @@ INTERCEPT_SITES: dict[tuple[str, str, tuple[str, ...], int], _Row] = {
         "arms with a different parent policy — the arm is unchanged, only its "
         "enclosing function is.",
     ),
+    ("context/_atomic.py", "_open_append_lock", ("OSError",), 0): (
+        _I,
+        "",
+        "Opening the adjacent append lock translates filesystem errors to an "
+        "AppendLockError before yielding to the writer. No directory swap or "
+        "recovery runs in this open.",
+    ),
     ("context/_atomic.py", "_open_existing_sidecar", ("OSError",), 0): (
         _I,
         "",
