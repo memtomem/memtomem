@@ -838,15 +838,23 @@ def _prepare_summary_archive(
     # write got (#2322) — a local copy of the derivation is how this one
     # escaped the guard in the first place.
     from memtomem.errors import ConfigError
-    from memtomem.memory_scope import require_user_base
+    from memtomem.memory_scope import MemoryScopeError, require_user_base, resolve_scope_target
 
     try:
         base = require_user_base(memory_dirs, app.config.indexing.project_memory_dirs)
-    except ConfigError as exc:
+        now = datetime.now(timezone.utc)
+        rel = Path("sessions") / now.strftime("%Y-%m") / f"{session_id}.md"
+        # Judge the resolved destination (#3982): a link at ``sessions/`` or
+        # ``sessions/<YYYY-MM>/`` can redirect the archive into a project tier.
+        target = resolve_scope_target(
+            base,
+            rel,
+            scope="user",
+            project_memory_dirs=app.config.indexing.project_memory_dirs,
+        )
+    except (ConfigError, MemoryScopeError) as exc:
         logger.warning("session_summary_archive_declined session_id=%s reason=%s", session_id, exc)
         return None
-    now = datetime.now(timezone.utc)
-    target = base / "sessions" / now.strftime("%Y-%m") / f"{session_id}.md"
 
     event_total = sum(event_counts.values())
     content = _format_session_summary(
@@ -951,9 +959,8 @@ async def _write_summary_archive(
     from memtomem._settlement import settle_shielded_value
     from memtomem.context._atomic import (
         _CRUD_SIDECAR_LOCK_BUDGET_S,
-        async_file_lock,
+        async_writable_memory_file_lock,
         atomic_write_bytes,
-        memory_lock_path,
     )
     from memtomem.source_provenance import refuse_replace_target
     from memtomem.storage.sqlite_helpers import resolve_path
@@ -975,8 +982,8 @@ async def _write_summary_archive(
         # target, whose rows the index would then hold as this file's.
         return WrittenSource(resolve_path(prepared.target.parent) / prepared.target.name, identity)
 
-    async with async_file_lock(
-        memory_lock_path(prepared.target), timeout=_CRUD_SIDECAR_LOCK_BUDGET_S
+    async with async_writable_memory_file_lock(
+        prepared.target, timeout=_CRUD_SIDECAR_LOCK_BUDGET_S
     ):
         # A cancel waits for the write thread before it propagates, so the
         # sidecar is never released while the file is still being written.

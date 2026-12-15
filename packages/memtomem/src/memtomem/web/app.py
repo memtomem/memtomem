@@ -20,8 +20,11 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from memtomem import __version__
 from memtomem.web.middleware.csrf import CSRFGuardMiddleware
 from memtomem.web.middleware.body_limit import UploadBodyLimitMiddleware
+from memtomem.web.middleware.request_log import RequestLogMiddleware
+from memtomem.web.static_serving import wrap_static_app
 from memtomem.web.routes import (
     chunks,
+    client_errors,
     context_agents,
     context_commands,
     context_gateway,
@@ -98,6 +101,7 @@ _CSRF_ENFORCE_DISABLED: frozenset[str] = frozenset({"0", "false", "no", "off"})
 # ``data-ui-tier`` attributes in ``index.html`` must match.
 _PROD_ROUTERS: list[ModuleType] = [
     search,
+    client_errors,
     chunks,
     sources,
     system,
@@ -370,10 +374,23 @@ def create_app(lifespan=None, mode: WebMode = "prod") -> FastAPI:
 
     @app.exception_handler(Exception)
     async def generic_error_handler(request: Request, exc: Exception) -> JSONResponse:
-        logger.error("Unhandled exception: %s", exc, exc_info=True)
+        # ``RequestLogMiddleware`` set the ID on this request's state; this
+        # handler runs outside it (Starlette's outermost error middleware), so
+        # the header is added here. The ID lets a user quote the error they
+        # saw and find the matching traceback in the log.
+        request_id = getattr(request.state, "request_id", None)
+        logger.error("Unhandled exception (request_id=%s): %s", request_id, exc, exc_info=True)
         if isinstance(exc, Mem2MemError) and exc.public_message:
-            return JSONResponse(status_code=500, content={"detail": exc.public_message})
-        return JSONResponse(status_code=500, content={"detail": "Internal server error"})
+            detail = exc.public_message
+        else:
+            detail = "Internal server error"
+        if request_id is None:
+            return JSONResponse(status_code=500, content={"detail": detail})
+        return JSONResponse(
+            status_code=500,
+            content={"detail": detail, "request_id": request_id},
+            headers={"X-Request-ID": request_id},
+        )
 
     # No CORS middleware: the SPA is served by this app, so every request it
     # makes is same-origin, and no other origin is given a readable response
@@ -410,6 +427,10 @@ def create_app(lifespan=None, mode: WebMode = "prod") -> FastAPI:
             return response
 
     app.add_middleware(SecurityHeadersMiddleware)
+    # Outermost of ours: the ID and timing cover the CSRF / body-limit
+    # refusals and the security headers too. Logs locally only; see the
+    # module docstring for what a record leaves out.
+    app.add_middleware(RequestLogMiddleware)
 
     _favicon = _STATIC_DIR / "favicon.svg"
 
@@ -428,7 +449,11 @@ def create_app(lifespan=None, mode: WebMode = "prod") -> FastAPI:
         return JSONResponse(status_code=404, content={"detail": "API endpoint not found"})
 
     if _STATIC_DIR.exists():
-        app.mount("/", StaticFiles(directory=str(_STATIC_DIR), html=True), name="static")
+        app.mount(
+            "/",
+            wrap_static_app(StaticFiles(directory=str(_STATIC_DIR), html=True), mode=mode),
+            name="static",
+        )
 
     return app
 
@@ -506,6 +531,11 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     failed = False
     body_cancelled = False
     app.state.startup_state = "starting"
+    # Storage and the embedder are built once below from whatever config
+    # exists now; hot reload swaps settings but not those. A server started
+    # before ``mm init`` must therefore be restarted once init has run
+    # (``/api/bootstrap`` reports ``restart_required``).
+    app.state.started_unconfigured = not (Path.home() / ".memtomem" / "config.json").exists()
     app.state.startup_reason_code = None
     app.state.startup_config_error = None
 

@@ -520,12 +520,16 @@ async function loadCtxDetail(type, name, opts = {}) {
       ? `<button class="btn-ghost ctx-detail-pull-btn" data-i18n="settings.ctx.pull" data-i18n-title="settings.ctx.pull_tooltip" title="${escapeHtml(t('settings.ctx.pull_tooltip'))}">${t('settings.ctx.pull')}</button>`
       : '';
     html += `<div class="ctx-detail-header">
-      <h2 class="ctx-detail-name" id="ctx-detail-name-${type}" tabindex="-1">${escapeHtml(name)}</h2>
-      <div style="display:flex;gap:6px">
+      <div class="ctx-detail-title-row">
+        <h2 class="ctx-detail-name" id="ctx-detail-name-${type}" tabindex="-1">${escapeHtml(name)}</h2>
+        <span class="dirty-badge ctx-detail-dirty-badge" hidden>${escapeHtml(t('search.unsaved_badge'))}</span>
+      </div>
+      <div class="ctx-detail-header-actions">
         <button class="btn-ghost ctx-detail-edit-btn" data-i18n="settings.ctx.edit" data-i18n-title="settings.ctx.edit_tooltip" title="${escapeHtml(t('settings.ctx.edit_tooltip'))}">${t('settings.ctx.edit')}</button>
         ${_pullBtn}
         ${_mcBtn}
         <button class="btn-ghost btn-danger ctx-detail-delete-btn" data-i18n="settings.ctx.delete" data-i18n-title="settings.ctx.delete_tooltip" title="${escapeHtml(t('settings.ctx.delete_tooltip'))}">${t('settings.ctx.delete')}</button>
+        <button type="button" class="btn-ghost ctx-detail-close-btn" title="${escapeHtml(t('settings.ctx.close_detail'))}" aria-label="${escapeHtml(t('settings.ctx.close_detail'))}">✕</button>
       </div>
     </div>`;
 
@@ -607,6 +611,16 @@ async function loadCtxDetail(type, name, opts = {}) {
     // without resolving (Escape / backdrop / tab close-and-reopen) their
     // unsaved buffer is in sessionStorage. Rehydrate the textarea, open
     // the edit pane, and toast so they know we kept their work.
+    const _initialContent = data.content || '';
+    const _syncCtxDirty = () => {
+      const ta = detailEl.querySelector('#ctx-edit-content');
+      const badge = detailEl.querySelector('.ctx-detail-dirty-badge');
+      const editPane = detailEl.querySelector('#ctx-pane-edit');
+      const dirty = Boolean(ta && editPane && !editPane.hidden && ta.value !== _initialContent);
+      if (badge) badge.hidden = !dirty;
+      return dirty;
+    };
+
     const stashed = _ctxRestoreDraft(detailEl.dataset.draftKey, type, name);
     if (stashed != null) {
       const ta = detailEl.querySelector('#ctx-edit-content');
@@ -615,9 +629,24 @@ async function loadCtxDetail(type, name, opts = {}) {
       const editPane = detailEl.querySelector('#ctx-pane-edit');
       if (canonPane) canonPane.hidden = true;
       if (editPane) editPane.hidden = false;
-      detailEl.querySelectorAll('.ctx-detail-tab').forEach(tab => { tab.style.display = 'none'; });
+      _syncCtxDirty();
       showToast(t('settings.ctx.conflict_draft_restored'), 'info');
     }
+
+    // Close detail pane button
+    detailEl.querySelector('.ctx-detail-close-btn')?.addEventListener('click', async () => {
+      if (_syncCtxDirty()) {
+        const ok = await showConfirm({
+          title: t('settings.ctx.discard_edits_title'),
+          message: t('settings.ctx.discard_edits_msg'),
+          confirmText: t('settings.ctx.discard_edits_btn'),
+          danger: true,
+        });
+        if (!ok) return;
+      }
+      detailEl.hidden = true;
+      detailEl.innerHTML = '';
+    });
 
     // Tab switching — click + keyboard. ARIA state (aria-selected,
     // tabindex roving) tracks the visual ``.active`` class so the screen
@@ -625,10 +654,10 @@ async function loadCtxDetail(type, name, opts = {}) {
     // order at a time (#1073). Mirrors app.js's main ``.tab-nav``.
     const _activateCtxDetailTab = (tab, opts = {}) => {
       const tabs = Array.from(detailEl.querySelectorAll('.ctx-detail-tab'));
-      tabs.forEach(t => {
-        t.classList.remove('active');
-        t.setAttribute('aria-selected', 'false');
-        t.setAttribute('tabindex', '-1');
+      tabs.forEach(tb => {
+        tb.classList.remove('active');
+        tb.setAttribute('aria-selected', 'false');
+        tb.setAttribute('tabindex', '-1');
       });
       detailEl.querySelectorAll('.ctx-detail-pane').forEach(p => p.classList.remove('active'));
       tab.classList.add('active');
@@ -637,6 +666,11 @@ async function loadCtxDetail(type, name, opts = {}) {
       if (opts.focus) tab.focus();
       const pane = detailEl.querySelector(`#ctx-pane-${type}-${tab.dataset.pane}`);
       if (pane) pane.classList.add('active');
+      const editPane = detailEl.querySelector('#ctx-pane-edit');
+      const isEditing = detailEl.dataset.editing === 'true';
+      if (editPane && isEditing) {
+        editPane.hidden = tab.dataset.pane !== 'canonical';
+      }
       if (tab.dataset.pane === 'diff') _ctxLoadDiff(type, name, detailEl);
     };
     detailEl.querySelectorAll('.ctx-detail-tab').forEach(tab => {
@@ -664,22 +698,49 @@ async function loadCtxDetail(type, name, opts = {}) {
       if (diffTab) diffTab.click();
     }
 
-    // Edit
+    const _editTa = detailEl.querySelector('#ctx-edit-content');
+    if (_editTa) {
+      _editTa.addEventListener('input', _syncCtxDirty);
+      _editTa.addEventListener('keydown', (e) => {
+        if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+          e.preventDefault();
+          detailEl.querySelector('.ctx-edit-save')?.click();
+        }
+      });
+    }
+
+    // Edit — keep tabs visible so users can inspect Diff while editing
     detailEl.querySelector('.ctx-detail-edit-btn')?.addEventListener('click', () => {
+      detailEl.dataset.editing = 'true';
+      const canonTab = detailEl.querySelector('.ctx-detail-tab[data-pane="canonical"]');
+      if (canonTab && !canonTab.classList.contains('active')) _activateCtxDetailTab(canonTab);
       const canonPane = detailEl.querySelector(`#ctx-pane-${type}-canonical`);
       const editPane = detailEl.querySelector('#ctx-pane-edit');
       if (canonPane) canonPane.hidden = true;
       if (editPane) editPane.hidden = false;
-      detailEl.querySelectorAll('.ctx-detail-tab').forEach(t => t.style.display = 'none');
+      _syncCtxDirty();
+      detailEl.querySelector('#ctx-edit-content')?.focus();
     });
 
     // Cancel edit
-    detailEl.querySelector('.ctx-edit-cancel')?.addEventListener('click', () => {
+    detailEl.querySelector('.ctx-edit-cancel')?.addEventListener('click', async () => {
+      if (_syncCtxDirty()) {
+        const ok = await showConfirm({
+          title: t('settings.ctx.discard_edits_title'),
+          message: t('settings.ctx.discard_edits_msg'),
+          confirmText: t('settings.ctx.discard_edits_btn'),
+          danger: true,
+        });
+        if (!ok) return;
+      }
+      delete detailEl.dataset.editing;
       const canonPane = detailEl.querySelector(`#ctx-pane-${type}-canonical`);
       const editPane = detailEl.querySelector('#ctx-pane-edit');
+      const ta = detailEl.querySelector('#ctx-edit-content');
+      if (ta) ta.value = _initialContent;
       if (canonPane) canonPane.hidden = false;
       if (editPane) editPane.hidden = true;
-      detailEl.querySelectorAll('.ctx-detail-tab').forEach(t => t.style.display = '');
+      _syncCtxDirty();
       // Cancel resolves any pending conflict-diff state by discarding the
       // user's buffer — same intent as "Reload" in the dialog. Clear both
       // the inline banner and the sessionStorage stash so a later detail
@@ -946,9 +1007,13 @@ async function _ctxFetchFieldMap(type, name) {
   }
 }
 
+const _ctxDiffSeq = {};
+
 async function _ctxLoadDiff(type, name, detailEl) {
   const pane = detailEl.querySelector(`#ctx-pane-${type}-diff`);
   if (!pane) return;
+  const seq = (_ctxDiffSeq[type] = (_ctxDiffSeq[type] || 0) + 1);
+  const detailSeq = typeof _ctxDetailSeq !== 'undefined' ? _ctxDetailSeq[type] : null;
   pane.innerHTML = `<div class="empty-state"><div class="spinner-panel"></div>${srLoading()}</div>`;
   try {
     // Diff is required, field map is optional + parallel-fetched. ``Promise.all``
@@ -961,9 +1026,11 @@ async function _ctxLoadDiff(type, name, detailEl) {
       ? _ctxFetchFieldMap(type, name)
       : Promise.resolve(null);
     const res = await diffPromise;
+    if (seq !== _ctxDiffSeq[type] || (detailSeq != null && detailSeq !== _ctxDetailSeq[type])) return;
     if (!res.ok) throw new Error(_ctxErrDetail((await res.json().catch(() => ({}))).detail, t('settings.ctx.diff_failed')));
     const data = await res.json();
     const fieldMapData = await fieldMapPromise;
+    if (seq !== _ctxDiffSeq[type] || (detailSeq != null && detailSeq !== _ctxDetailSeq[type])) return;
 
     let html = '';
     if (fieldMapData) {
@@ -973,8 +1040,11 @@ async function _ctxLoadDiff(type, name, detailEl) {
       html += `<div class="text-muted">${escapeHtml(t('settings.ctx.no_runtime_targets'))}</div>`;
     } else {
       for (const rt of data.runtimes) {
-        html += `<div style="margin-bottom:12px">`;
-        html += `<strong>${escapeHtml(rt.runtime)}</strong> ${_ctxBadge(rt.status)}`;
+        const rtLabel = typeof _ctxImpactRuntimeLabel === 'function'
+          ? _ctxImpactRuntimeLabel(rt.runtime)
+          : (typeof _ctxRuntimeLabel === 'function' ? _ctxRuntimeLabel(rt.runtime) : rt.runtime);
+        html += `<div class="ctx-diff-runtime-block">`;
+        html += `<strong>${escapeHtml(rtLabel)}</strong> ${_ctxBadge(rt.status)}`;
         html += _ctxDiagnosticDetail(rt, data.canonical_path);
         // Per-field kept/dropped state is NOT in the /diff payload — it
         // surfaces via the ``field_map`` matrix rendered above from the

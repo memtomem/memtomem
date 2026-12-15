@@ -1,6 +1,9 @@
 """Custom exceptions for memtomem."""
 
-from typing import Self
+from typing import TYPE_CHECKING, Self
+
+if TYPE_CHECKING:
+    from memtomem.tools.memory_writer import RestoreOutcome
 
 
 class Mem2MemError(Exception):
@@ -356,7 +359,18 @@ class NamespaceResolutionError(IndexingError, RetryableError):
     the path for the next debounce window; the startup backfill re-walks the
     affected root with bounded backoff, issue #2021). A comment saying
     "treat this as retryable" would leave all of those to be remembered.
+
+    ``restore_outcome`` is what a rollback did after this error, when the
+    raiser attached it: ``tools/memory_mutation.mutate_source_and_reindex``
+    does, on every path past its write, so the web edit route can say
+    "nothing was changed" only after a restore (#4033). ``None`` means no
+    outcome was attached, not that nothing was written: the MCP twin
+    re-raises this type after a clean restore without setting it.
     """
+
+    # Quoted whole: without ``from __future__ import annotations`` a class-body
+    # annotation is evaluated, and the name is imported for type checking only.
+    restore_outcome: "RestoreOutcome | None" = None
 
 
 class ConfigFragmentError(Mem2MemError):

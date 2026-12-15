@@ -78,7 +78,7 @@ cached, a launch still stops that way unless a Python 3.12 was installed
 beforehand. Install a Python 3.12 first (`uv python install 3.12` downloads one
 under `"manual"`, not under `"never"`), or change `3.12` in the install command
 to the Python you have (for example:
-`uv tool install --python 3.13 'memtomem[all]==0.7.17'`).
+`uv tool install --python 3.13 'memtomem[all]==0.7.18'`).
 
 The Quickstart installs the `all` extra so every documented path is available.
 For the smallest installation, omit `[all]`: it searches by keyword (BM25)
@@ -129,7 +129,7 @@ keep: an `[onnx]` install reinstalled as `'memtomem[web]'` loses ONNX. A plain
 | `ollama` | Nothing — a compatibility name; the Ollama provider needs no extra |
 | `openai` | Nothing — a compatibility name; the OpenAI provider needs no extra |
 | `korean` | Kiwi Korean tokenizer |
-| `code` | Tree-sitter Python, JavaScript, and TypeScript chunking |
+| `code` | Tree-sitter AST chunking for Python, JS/TS, Go, Rust, Java, C/C++, C#, Kotlin, Swift, Ruby, and Bash |
 | `web` | FastAPI/uvicorn Web UI runtime |
 | `langfuse` | Langfuse tracing |
 | `langgraph` | `MemtomemStore` and `MemtomemBaseStore` adapters |
@@ -182,6 +182,10 @@ The picker offers four paths:
 | **English (Recommended)** | Local ONNX `multilingual-e5-small` embedding, no reranker | Most notes are English |
 | **Korean-optimized** | Local ONNX `multilingual-e5-small` embedding + Korean tokenizer, no reranker | Notes include Korean, Chinese, or Japanese |
 | **Advanced** | Full ten-step wizard | You need to choose every provider and path |
+
+The agent plugins start memtomem without the Korean tokenizer. If you choose
+**Korean-optimized** and also use a plugin, read
+[Korean keyword search with agent plugins](korean-keyword-search.md) first.
 
 No preset turns on a reranker: when one is on, a cross-encoder rescores the
 candidates of each search that is not served from the result cache, which adds
@@ -262,11 +266,11 @@ mm search "a phrase from those notes"
 See [Core memory tools](reference/core-memory-tools.md) for incremental
 indexing, filters, namespaces, redaction, and force-reindex behavior.
 
-Indexing a directory you registered as a memory directory leaves an empty
+Indexing a writable memory directory leaves an empty
 `.<name>.lock` file next to each indexed file. Those
 are cross-process lock sidecars, they are meant to stay, and they belong in
-your `.gitignore`. A one-off `mm index` of a path outside your memory
-directories, like the one above, leaves none — see
+your `.gitignore`. Indexing a read-only root or a path outside your memory
+directories leaves the source directory untouched. See
 [Configuration → Lock sidecars](configuration.md#lock-sidecars-namelock).
 
 ### 5. Organise memories with namespaces
@@ -305,7 +309,7 @@ which the plugins' `harvest` workflow needs outside `topic` mode (see
 
 This reuses the persistent `memtomem[all]` environment installed above. For a
 one-off setup without a persistent install, use `uvx --python 3.12 --isolated
---from "memtomem[all]==0.7.17" memtomem-server`; like the install, it needs a
+--from "memtomem[all]==0.7.18" memtomem-server`; like the install, it needs a
 Python 3.12 that uv can find or download ([Prerequisites](#prerequisites)).
 Claude Code users can instead
 install the [memtomem plugin](integrations/claude-code.md#mcp-server-setup),

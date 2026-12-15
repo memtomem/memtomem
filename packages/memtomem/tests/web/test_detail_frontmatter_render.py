@@ -160,10 +160,10 @@ def test_related_preview_renders_frontmatter_as_metadata(frontmatter_dev_server:
     if "selected" not in (row.get_attribute("class") or "").split():
         # The snippet selects the row; the filename opens the source modal instead.
         row.locator(".result-snippet").click()
-    # The related list fills while collapsed.
+    # Related chunks load lazily when the user expands the panel.
+    page.click("#related-toggle")
     neighbour = page.locator("#related-list .similar-item").filter(has_text="cache.md")
     neighbour.wait_for(state="attached", timeout=5000)
-    page.click("#related-toggle")
     neighbour.click()
 
     box = page.locator("#related-preview pre.md-frontmatter")

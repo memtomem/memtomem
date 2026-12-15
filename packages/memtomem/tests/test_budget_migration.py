@@ -1,5 +1,6 @@
 import hashlib
 import os
+import sys
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -345,3 +346,245 @@ async def test_audit_cli_accepts_explicit_e5_budget_and_symbolic_tokenizer(
     payload = json.loads(report.read_text())
     assert payload["budgets"] == {"body": 384, "context": 96, "model": 512}
     assert payload["tokenizer_sha256"] == migration.source_hash(tokenizer)
+
+
+# ---- a ``file:`` sqlite_path (#4014) ---------------------------------------
+#
+# The backend refuses a ``file:`` spelling (#3977); resolved first, it became an
+# absolute literal path the backend no longer recognised, and the migration
+# planned, backed up and opened that file.
+
+
+def _apply_inputs(config, db_path):
+    """A plan that passes every check ``apply_plan`` makes before the database path."""
+    plan = {
+        "policy": migration.POLICY_VERSION,
+        "config_hash": migration.digest(config.model_dump(mode="python")),
+        "tokenizer_sha256": migration.TokenBudget(config.indexing).fingerprint,
+        "db_path": str(db_path),
+        "reindex": [],
+    }
+    plan["manifest_id"] = migration.digest(plan)
+    return plan
+
+
+def _refusal_text():
+    from memtomem.storage.sqlite_backend import FILE_URI_STORE_REFUSAL
+
+    return FILE_URI_STORE_REFUSAL
+
+
+class _Reached(AssertionError):
+    pass
+
+
+def _forbid(monkeypatch, *names):
+    reached: list[str] = []
+
+    def stub(name):
+        def call(*args, **kwargs):
+            reached.append(name)
+            raise _Reached(name)
+
+        return call
+
+    for name in names:
+        monkeypatch.setattr(migration, name, stub(name))
+    monkeypatch.setattr(migration.os, "open", stub("os.open"))
+    monkeypatch.setattr(migration.sqlite3, "connect", stub("sqlite3.connect"))
+    return reached
+
+
+async def test_a_file_uri_store_is_refused_before_the_plan_opens_anything(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    config = Mem2MemConfig()
+    config.storage.sqlite_path = Path("file:x.db")
+    reached = _forbid(monkeypatch, "audit")
+    with pytest.raises(ValueError) as excinfo:
+        migration.make_plan(config, set())
+    assert str(excinfo.value) == _refusal_text()
+    assert reached == []
+
+
+async def test_a_file_uri_store_is_refused_before_apply_hashes_or_creates_anything(
+    symbolic_budget_config, tmp_path, monkeypatch
+):
+    config, _ = symbolic_budget_config
+    monkeypatch.chdir(tmp_path)
+    config.storage.sqlite_path = Path("file:x.db")
+    plan = _apply_inputs(config, (tmp_path / "file:x.db").resolve())
+    reached = _forbid(monkeypatch, "TokenBudget")
+
+    def no_components(*args, **kwargs):
+        reached.append("create_components")
+        raise _Reached("create_components")
+
+    monkeypatch.setattr("memtomem.runtime.components.create_components", no_components)
+    with pytest.raises(ValueError) as excinfo:
+        await migration.apply_plan(config, plan, tmp_path / "report.json")
+    assert str(excinfo.value) == _refusal_text()
+    assert reached == []
+    assert not list(tmp_path.glob("before-budget-migration-*.db"))
+
+
+async def test_a_home_that_expands_to_a_file_uri_is_refused(tmp_path, monkeypatch):
+    """The backend checks the expanded spelling, so the migration does too."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", "file:profile")
+    monkeypatch.setenv("USERPROFILE", "file:profile")
+    config = Mem2MemConfig()
+    config.storage.sqlite_path = Path("~/store.db")
+    assert str(config.storage.sqlite_path.expanduser()).startswith("file:")
+    reached = _forbid(monkeypatch, "audit")
+    with pytest.raises(ValueError) as excinfo:
+        migration.make_plan(config, set())
+    assert str(excinfo.value) == _refusal_text()
+    assert reached == []
+
+
+def _literal_file_uri_store(storage, tmp_path, monkeypatch):
+    """A real store at ``<cwd>/file:x.db``: what the spelling named once resolved."""
+    import sqlite3
+
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    literal = work / "file:x.db"
+    with sqlite3.connect(literal) as dst:
+        storage._get_db().backup(dst)
+    return literal
+
+
+_NO_COLON = pytest.mark.skipif(
+    sys.platform == "win32", reason="':' cannot appear in a Windows file name"
+)
+
+
+@_NO_COLON
+async def test_a_store_at_the_literal_file_uri_name_is_not_planned(
+    storage, symbolic_budget_config, tmp_path, monkeypatch
+):
+    config, _ = symbolic_budget_config
+    _literal_file_uri_store(storage, tmp_path, monkeypatch)
+    config.storage.sqlite_path = Path("file:x.db")
+    with pytest.raises(ValueError) as excinfo:
+        migration.make_plan(config, set())
+    assert str(excinfo.value) == _refusal_text()
+
+
+@_NO_COLON
+async def test_a_store_at_the_literal_file_uri_name_is_not_backed_up(
+    storage, symbolic_budget_config, tmp_path, monkeypatch
+):
+    config, _ = symbolic_budget_config
+    literal = _literal_file_uri_store(storage, tmp_path, monkeypatch)
+    config.storage.sqlite_path = Path("file:x.db")
+    plan = _apply_inputs(config, literal.resolve())
+    with pytest.raises(ValueError) as excinfo:
+        await migration.apply_plan(config, plan, tmp_path / "report.json")
+    assert str(excinfo.value) == _refusal_text()
+    assert not list(tmp_path.glob("before-budget-migration-*.db"))
+
+
+async def test_apply_resolves_the_path_it_checked(symbolic_budget_config, tmp_path, monkeypatch):
+    """A second expansion after the check could name a ``file:`` path it never checked."""
+    config, _ = symbolic_budget_config
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    config.storage.sqlite_path = Path("~/store.db")
+    real_budget = migration.TokenBudget
+
+    def budget_then_home_moves(*args, **kwargs):
+        budget = real_budget(*args, **kwargs)
+        monkeypatch.setenv("HOME", "file:profile")
+        monkeypatch.setenv("USERPROFILE", "file:profile")
+        return budget
+
+    # The manifest names what a second expansion would resolve to.
+    plan = _apply_inputs(config, (tmp_path / "file:profile" / "store.db").resolve())
+    monkeypatch.setattr(migration, "TokenBudget", budget_then_home_moves)
+    with pytest.raises(ValueError, match="database path changed"):
+        await migration.apply_plan(config, plan, tmp_path / "report.json")
+    assert not list(tmp_path.glob("before-budget-migration-*.db"))
+
+
+@pytest.mark.parametrize("mode", ["plan", "apply"])
+def test_the_cli_reports_a_nul_in_the_store_path_as_a_usage_error(
+    tmp_path, monkeypatch, capsys, mode
+):
+    config = Mem2MemConfig()
+    config.storage.sqlite_path = Path(str(tmp_path / "store\x00.db"))
+    monkeypatch.setattr(migration, "build_fresh_config", lambda **kw: config)
+    monkeypatch.setattr(
+        "sys.argv",
+        ["budget_migration", mode, "--manifest", str(tmp_path / "absent.json")],
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        migration.main()
+    assert excinfo.value.code == 2
+    assert "storage.sqlite_path contains a NUL character" in capsys.readouterr().err
+    assert not (tmp_path / "absent.json").exists()
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="Windows expands any ~user without looking it up"
+)
+@pytest.mark.parametrize("value", ["~nosuchuser-memtomem-4014/store.db", "~bad\ud800user/store.db"])
+def test_the_cli_reports_an_unexpandable_store_path_as_a_usage_error(
+    tmp_path, monkeypatch, capsys, value
+):
+    config = Mem2MemConfig()
+    config.storage.sqlite_path = Path(value)
+    monkeypatch.setattr(migration, "build_fresh_config", lambda **kw: config)
+    monkeypatch.setattr(
+        "sys.argv",
+        ["budget_migration", "apply", "--manifest", str(tmp_path / "absent.json")],
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        migration.main()
+    assert excinfo.value.code == 2
+    err = capsys.readouterr().err
+    assert "storage.sqlite_path cannot be expanded to a path" in err
+    assert "nosuchuser" not in err
+    assert "bad" not in err
+
+
+def test_the_cli_refuses_a_file_uri_store_before_reading_the_manifest(
+    tmp_path, monkeypatch, capsys
+):
+    config = Mem2MemConfig()
+    config.storage.sqlite_path = Path("file:x.db")
+    monkeypatch.setattr(migration, "build_fresh_config", lambda **kw: config)
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "budget_migration",
+            "apply",
+            "--manifest",
+            str(tmp_path / "absent.json"),
+            "--report",
+            str(tmp_path / "report.json"),
+        ],
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        migration.main()
+    assert excinfo.value.code == 2
+    assert _refusal_text() in capsys.readouterr().err
+
+
+async def test_a_relative_store_applied_from_another_directory_is_refused(
+    symbolic_budget_config, tmp_path, monkeypatch
+):
+    config, _ = symbolic_budget_config
+    planned_in, applied_in = tmp_path / "a", tmp_path / "b"
+    planned_in.mkdir()
+    applied_in.mkdir()
+    config.storage.sqlite_path = Path("rel.db")
+    plan = _apply_inputs(config, (planned_in / "rel.db").resolve())
+    monkeypatch.chdir(applied_in)
+    with pytest.raises(ValueError, match="database path changed"):
+        await migration.apply_plan(config, plan, tmp_path / "report.json")
+    assert not list(tmp_path.glob("before-budget-migration-*.db"))

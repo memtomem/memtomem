@@ -12,6 +12,8 @@
 [![Status: beta](https://img.shields.io/badge/status-beta-orange)](#stability)
 [![memtomem/memtomem MCP server](https://glama.ai/mcp/servers/memtomem/memtomem/badges/score.svg)](https://glama.ai/mcp/servers/memtomem/memtomem)
 
+**[Try the Web UI in your browser](https://memtomem.github.io/memtomem/)**: an interactive demo over synthetic notes. There is nothing to install, and what you type stays in the page.
+
 ## Install
 
 You need [uv](https://docs.astral.sh/uv/getting-started/installation/), which also provides the `uvx` the plugins start their server with, and the agent you add the plugin to, installed and signed in ([Claude Code](https://code.claude.com/docs/en/quickstart), [Codex CLI](https://learn.chatgpt.com/docs/codex/cli)). Install the `mm` CLI:
@@ -171,6 +173,8 @@ mm web stop           # stop the tracked Web UI process
 
 `mm web` shows the polished page set. `mm web --dev` (or `MEMTOMEM_WEB__MODE=dev`) adds maintainer pages such as Sessions, Working Memory, and Health Report.
 
+To look around before installing, open the [browser demo](https://memtomem.github.io/memtomem/): the same Web UI over synthetic notes, where search, adding a memory and editing tags work, other changes are refused, and a reload starts over.
+
 <details>
 <summary><b>Other install options</b></summary>
 
@@ -190,7 +194,7 @@ uv add 'memtomem[all]' && uv run mm init    # all commands need `uv run` prefix
 
 **No install** (uvx on demand):
 ```bash
-claude mcp add memtomem -s user -e MEMTOMEM_EXTRA_TOOLS=mem_update_coverage -- uvx --python 3.12 --isolated --from "memtomem[all]==0.7.17" memtomem-server
+claude mcp add memtomem -s user -e MEMTOMEM_EXTRA_TOOLS=mem_update_coverage -- uvx --python 3.12 --isolated --from "memtomem[all]==0.7.18" memtomem-server
 ```
 
 Like the install, this launch needs a Python 3.12 that uv can find or download ([1. Install](#1-install) says what to do where it cannot). With only a newer Python, install memtomem with that Python and register `-- memtomem-server` instead, as the [MCP clients guide](docs/guides/mcp-clients.md#1-claude-code) shows.
@@ -202,7 +206,7 @@ Like the install, this launch needs a Python 3.12 that uv can find or download (
 
 - **`mm --version` shows an older version than the [latest release](https://github.com/memtomem/memtomem/releases)** right after installing: `uv` is likely serving cached PyPI metadata. Re-run with `uv tool install 'memtomem[all]' --refresh`, or clear the cache first with `uv cache clean memtomem`. To upgrade an existing uv tool install, use `mm upgrade` rather than re-running `uv tool install`; see the [CLI reference](docs/guides/reference/data-config-cli.md#cli-reference) for what it preserves and stops.
 - **`mm: command not found`**: `uv tool install` drops the shim into `~/.local/bin`, which is not on `$PATH` in fresh shells on macOS/Linux. Run `uv tool update-shell`, then open a new shell and re-run `mm --version`.
-- **Duplicate tools after upgrading the Claude plugin**: re-check `/mcp` after reloading. The plugin launches `memtomem[onnx]==0.7.17`. A manual registration whose launch differs — base-only `memtomem`, or the ONNX launch pinned to an earlier release — no longer matches for deduplication. Confirm the manual entry's name and scope, then align its launch command with the plugin or remove the redundant registration.
+- **Duplicate tools after upgrading the Claude plugin**: re-check `/mcp` after reloading. The plugin launches `memtomem[onnx]==0.7.18`. A manual registration whose launch differs — base-only `memtomem`, or the ONNX launch pinned to an earlier release — no longer matches for deduplication. Confirm the manual entry's name and scope, then align its launch command with the plugin or remove the redundant registration.
 - **Indexing vs. discovery (Claude Code)**: provider memory folders that setup auto-discovers (such as `~/.claude/projects/*/memory/`) are added to the search *index*. That is separate from the Web UI's opt-in Context Gateway scan of `~/.claude/projects/`, which discovers project *roots* for Skills, Commands, and Subagents; see [Configuration → Context Gateway](docs/guides/configuration.md#context-gateway).
 
 </details>

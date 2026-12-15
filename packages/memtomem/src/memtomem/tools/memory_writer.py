@@ -113,12 +113,13 @@ class SourceReplacedError(SourceChangedError):
 
 
 class SourcePathChangedError(SourceReplacedError):
-    """A stored key's pre-image read could not be bound to the file the key names (#3806).
+    """A read could not be bound to the file its path names (#3806, #2819).
 
-    Raised by :func:`read_bound_pre_image` before anything it read reaches a
-    caller: a link or a non-directory stands on the key's path, or the path's
-    resolution after the read does not name the key. The read cannot tell which,
-    so the caller's refusal says only that the path could not be verified.
+    Raised by :func:`read_bound_pre_image` and :func:`read_for_append` before
+    anything they read reaches a caller: a link, a directory at the leaf or a
+    non-directory on the path, or (for a stored key) a resolution after the
+    read that does not name the key. The read cannot tell which, so the
+    caller's refusal says only that the path could not be verified.
     """
 
 
@@ -279,6 +280,16 @@ def format_entry_block(
     )
 
 
+def _split_leading_h2(stripped: str) -> tuple[str, str]:
+    """Split a ``## ``-prefixed entry into its first line and remaining body."""
+    match = re.match(r"^([^\r\n]*)(?:\r\n|\r|\n)(.*)$", stripped, re.DOTALL)
+    if match is None:
+        return stripped, ""
+    heading = match.group(1)
+    body = re.sub(r"^(?:[ \t]*(?:\r\n|\r|\n))+", "", match.group(2))
+    return heading, body
+
+
 def _render_entry_block(
     content: str,
     title: str | None,
@@ -290,10 +301,14 @@ def _render_entry_block(
     """The block for one entry, with the generated parts supplied by the caller."""
     tag_line = f"\n> tags: {json.dumps(list(tags), ensure_ascii=False)}" if tags else ""
 
-    # Skip heading if content already starts with one (e.g., from a template)
+    # Place the header under content's own leading ``## `` heading so the
+    # chunker reads it for this entry rather than the preceding section (#2762).
     stripped = content.strip()
     if stripped.startswith("## "):
-        return f"\n> created: {created}{tag_line}\n\n{stripped}\n"
+        heading, body = _split_leading_h2(stripped)
+        if body:
+            return f"\n{heading}\n\n> created: {created}{tag_line}\n\n{body}\n"
+        return f"\n{heading}\n\n> created: {created}{tag_line}\n"
     heading = f"## {title}" if title else untitled_heading()
     return f"\n{heading}\n\n> created: {created}{tag_line}\n\n{stripped}\n"
 
@@ -1611,6 +1626,11 @@ def read_for_append(file_path: Path) -> JudgedSource:
       read is not bound: it is the read by path this replaced, judged under
       its resolution right after.
 
+    A directory at the leaf is a path that changed after the gates ran
+    (:class:`SourcePathChangedError`, #3995). Not covered: in the descriptor
+    walk, a directory with no read permission, which POSIX answers ``EACCES``
+    before the type is known; that raises ``PermissionError`` as it came.
+
     A missing leaf, or a missing directory on the path, is a new file:
     ``b""``, no identity. The bytes and identity come off one descriptor; the
     size is not limited: the preflight judges the whole file, and a refusal
@@ -1875,8 +1895,12 @@ def _read_by_walk(key: Path, *, bounded: bool) -> PreImage:
         os.close(dir_fd)
     try:
         raw = io.FileIO(fd, "rb", closefd=True)
-    except BaseException:
+    except BaseException as exc:
         os.close(fd)
+        # ``os.open`` of a directory with ``O_RDONLY`` succeeds; ``FileIO`` is what
+        # refuses it (``EISDIR``), so a directory put at the leaf lands here (#3995).
+        if isinstance(exc, OSError):
+            _refuse_changed_path(key, exc)
         raise
     # Buffered, as ``open(..., "rb")`` gives it to :func:`read_pre_image`: a raw
     # ``read(n)`` is one system call and may return short of EOF, which would
@@ -1890,7 +1914,10 @@ def _read_by_walk(key: Path, *, bounded: bool) -> PreImage:
         return _pre_image_of(f, bounded=bounded)
 
 
-_CHANGED_PATH = "{key}: a link or a non-directory stands on its path; nothing was written"
+_CHANGED_PATH = (
+    "{key}: a link, a directory at the leaf or a non-directory in a parent stands on its "
+    "path; nothing was written"
+)
 
 
 def _refuse_changed_path(key: Path, exc: OSError) -> None:
@@ -1899,15 +1926,16 @@ def _refuse_changed_path(key: Path, exc: OSError) -> None:
     For a walk step and for :func:`_read_by_handle`'s open by path. Judged by
     the errno, not by looking at the name afterwards: by then a directory put
     back would answer as if nothing had happened. ``ELOOP`` (a link, Linux; a
-    link loop) and ``ENOTDIR`` (a link, macOS; or a non-directory where a
-    directory was) are a path that changed. Windows answers a link loop with
+    link loop), ``ENOTDIR`` (a link, macOS; or a non-directory where a
+    directory was) and ``EISDIR`` (a directory where the file was, #3995) are
+    a path that changed. Windows answers a link loop with
     ``EINVAL``, which it also gives for other things, so there the key or one of
     its parents must also be a link or a directory junction (a reparse point
     ``islink`` does not report): a link taken away before that look leaves the
     error raised as it came, never read past. Anything else, ``ENOENT`` among
     them, returns, for the caller to raise.
     """
-    if exc.errno in (errno.ELOOP, errno.ENOTDIR) or (
+    if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.EISDIR) or (
         exc.errno == errno.EINVAL
         and sys.platform == "win32"
         and any(os.path.islink(p) or os.path.isjunction(p) for p in (key, *key.parents))

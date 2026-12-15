@@ -19,12 +19,15 @@ from pathlib import Path
 from typing import Any
 
 
-CORE_VERSION = "0.7.17"
+CORE_VERSION = "0.7.18"
 MAX_QUERY_CHARS = 500
 MAX_CONTEXT_CHARS = 10_000
 SUPPORTED_SUFFIXES = {
     ".c",
+    ".cjs",
     ".cpp",
+    ".cs",
+    ".cts",
     ".go",
     ".h",
     ".hpp",
@@ -34,7 +37,10 @@ SUPPORTED_SUFFIXES = {
     ".jsx",
     ".kt",
     ".md",
+    ".mjs",
+    ".mts",
     ".py",
+    ".pyi",
     ".rb",
     ".rs",
     ".sh",

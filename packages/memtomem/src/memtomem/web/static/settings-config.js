@@ -124,9 +124,26 @@ function _renderConfigSectionSwitcher(sections) {
   show(browser);
 }
 
+function _syncConfigSectionDirtyChip(section) {
+  const chip = document.querySelector(`.config-section-chip[data-section="${section}"]`);
+  if (!chip) return;
+  const existing = chip.querySelector('.config-section-dirty');
+  const dirty = _dirtyConfigSections.has(section);
+  if (dirty && !existing) {
+    const dot = document.createElement('span');
+    dot.className = 'config-section-dirty';
+    dot.setAttribute('aria-label', t('settings.config.unsaved'));
+    dot.textContent = '•';
+    chip.appendChild(dot);
+  } else if (!dirty && existing) {
+    existing.remove();
+  }
+}
+
 function _applyConfigFilter() {
   const query = (qs('config-search')?.value || '').trim().toLocaleLowerCase();
   const searching = query.length > 0;
+  let visibleCards = 0;
   document.querySelectorAll('.config-card[data-section]').forEach((card) => {
     const selected = _activeConfigSection === _CONFIG_ALL_SECTION || card.dataset.section === _activeConfigSection;
     let rowMatch = false;
@@ -135,8 +152,24 @@ function _applyConfigFilter() {
       row.hidden = !matches;
       if (matches) rowMatch = true;
     });
-    card.hidden = searching ? !rowMatch : !selected;
+    const showCard = searching ? rowMatch : selected;
+    card.hidden = !showCard;
+    if (showCard) visibleCards += 1;
   });
+  let emptyEl = qs('config-search-empty');
+  const contentEl = qs('config-content');
+  if (searching && visibleCards === 0 && contentEl) {
+    if (!emptyEl) {
+      emptyEl = document.createElement('div');
+      emptyEl.id = 'config-search-empty';
+      emptyEl.className = 'empty-state';
+      contentEl.appendChild(emptyEl);
+    }
+    emptyEl.innerHTML = emptyState('🔍', t('settings.config.search_no_match', { query }));
+    show(emptyEl);
+  } else if (emptyEl) {
+    hide(emptyEl);
+  }
   document.querySelectorAll('.config-section-chip').forEach((button) => {
     const active = button.dataset.section === _activeConfigSection;
     button.classList.toggle('active', active);
@@ -335,6 +368,10 @@ function _syncIndexHints() {
     if (dirs[0]) pathInput.placeholder = dirs[0];
   }
   // B2+B3: extensions + chunk size hint
+  if (idx.supported_extensions && typeof _syncUploadExtensions === 'function') {
+    const exts = Array.isArray(idx.supported_extensions) ? idx.supported_extensions : [idx.supported_extensions];
+    _syncUploadExtensions(exts);
+  }
   const hintEl = qs('index-config-hint');
   if (hintEl) {
     const parts = [];
@@ -502,17 +539,35 @@ function _syncHeaderConfig() {
   if (!el) return;
   const parts = [];
   const emb = STATE.serverConfig?.embedding;
-  if (emb) parts.push(`${emb.provider || 'unknown'}/${emb.model || 'unknown'}`);
+  // Provider ``none`` is BM25-only: say what that means instead of the raw
+  // ``none/unknown`` pair. A provider with no model name shows alone.
+  if (emb) {
+    if (!emb.provider || emb.provider === 'none') {
+      // Fall back to English while the locale is still loading.
+      const key = 'header.sys_info.keyword_only';
+      const label = t(key);
+      parts.push(label && label !== key ? label : 'Keyword search');
+    }
+    else parts.push(emb.model ? `${emb.provider}/${emb.model}` : emb.provider);
+  }
   const stor = STATE.serverConfig?.storage;
   if (stor?.backend) parts.push(stor.backend);
   if (parts.length) {
     el.textContent = parts.join(' \u00B7 ');
     const tip = [];
-    if (emb) tip.push(`Embedding: ${emb.provider}/${emb.model} (${emb.dimension || '?'}d)`);
+    if (emb && emb.provider && emb.provider !== 'none') {
+      const model = emb.model ? `/${emb.model}` : '';
+      const dim = emb.dimension ? ` (${emb.dimension}d)` : '';
+      tip.push(`Embedding: ${emb.provider}${model}${dim}`);
+    } else if (emb) {
+      tip.push('Embedding: none (keyword search only)');
+    }
     if (stor?.backend) tip.push(`Storage: ${stor.backend}`);
     tip.push(t('header.sys_info_jump_title'));
     el.title = tip.join('\n');
-    el.setAttribute('aria-label', t('header.sys_info_jump_title'));
+    // The accessible name starts with the visible text (WCAG 2.5.3 Label in
+    // Name) so voice-control users can say what they see.
+    el.setAttribute('aria-label', `${el.textContent}, ${t('header.sys_info_jump_title')}`);
     if (sep) { sep.textContent = '|'; show(sep); }
   } else {
     el.textContent = '';
@@ -598,9 +653,13 @@ async function loadConfig() {
         if (hiddenFields.has(key)) return;
         const fieldReadonly = isReadonly || readonlyFields.has(key);
         const label = labelFields.has(key) ? t(`settings.config.label.${section}.${key}`) : key;
+        const guideKey = `settings.config.guide.${section}.item.${key}`;
+        const guideDesc = t(guideKey);
+        const guidePart = guideDesc && guideDesc !== guideKey ? guideDesc : '';
         const tr = document.createElement('tr');
-        tr.dataset.searchText = `${_configSectionName(section)} ${label}`.toLocaleLowerCase();
-        tr.innerHTML = `<td class="config-key">${escapeHtml(label)}</td>`;
+        tr.dataset.searchText = `${_configSectionName(section)} ${section} ${key} ${label} ${guidePart}`.toLocaleLowerCase();
+        const labelId = `cfglbl-${section}-${key}`;
+        tr.innerHTML = `<td class="config-key" id="${escapeAttr(labelId)}">${escapeHtml(label)}</td>`;
         const td = document.createElement('td');
         td.className = 'config-val';
 
@@ -611,6 +670,23 @@ async function loadConfig() {
           else td.classList.add('config-readonly');
         } else {
           td.appendChild(_buildConfigInput(section, key, val));
+          // Name the control by its row label so screen readers announce
+          // "Batch Size" rather than an unlabeled spin button.
+          // Compare ids instead of building a selector from section/key.
+          const controlId = `cfg-${section}-${key}`;
+          const control = Array.from(td.querySelectorAll('[id]')).find(el => el.id === controlId);
+          const named = (el) => el.hasAttribute('aria-label') || el.hasAttribute('aria-labelledby');
+          if (control && control.type !== 'hidden') {
+            if (!named(control)) control.setAttribute('aria-labelledby', labelId);
+          } else {
+            // Custom widgets (exclude patterns, sliders) hold several controls:
+            // name the widget as a group so each control is announced in it.
+            const widget = td.firstElementChild;
+            if (widget && !widget.hasAttribute('role') && !named(widget)) {
+              widget.setAttribute('role', 'group');
+              widget.setAttribute('aria-labelledby', labelId);
+            }
+          }
         }
         tr.appendChild(td);
 
@@ -655,14 +731,21 @@ async function loadConfig() {
     });
 
     const sections = Array.from(contentEl.querySelectorAll('.config-card[data-section]'), (card) => card.dataset.section);
+    _lastConfigGuideSection = null;
     _renderConfigSectionSwitcher(sections);
     _applyConfigFilter();
 
-    // Show first section guide by default (skip meta fields).
-    const firstSection = Object.keys(STATE.serverConfig).find(
-      (k) => !_CONFIG_META_FIELDS.has(k),
-    );
-    if (firstSection) _showConfigGuide(firstSection);
+    // Only fall back to the first section guide if _applyConfigFilter() did not
+    // select a visible section (e.g., an active search query hid all sections).
+    if (!_lastConfigGuideSection) {
+      const firstSection = Object.keys(STATE.serverConfig).find(
+        (k) => !_CONFIG_META_FIELDS.has(k),
+      );
+      if (firstSection) {
+        _lastConfigGuideSection = firstSection;
+        _showConfigGuide(firstSection);
+      }
+    }
 
     hide(loadingEl);
     show(contentEl);
@@ -1162,8 +1245,10 @@ function _resetExcludePatterns(comparandVal, listEl, addRow, syncHidden) {
 
 // Cap on the number of extensions a user can configure through the GUI.
 // Soft guardrail — backend has no equivalent limit, so CLI/config.json
-// edits are unaffected. Sized so legitimate language sets still fit.
-const _SUPPORTED_EXTENSIONS_CAP = 20;
+// edits are unaffected. Sized above the 27-extension default so legitimate
+// custom language sets still fit comfortably.
+const _SUPPORTED_EXTENSIONS_CAP = 64;
+const _RESERVED_EXTENSIONS = new Set(['.lock', '.tmp', '.bak']);
 
 // ``raw`` -> ``.lower``; lossy on purpose (forgiving auto-normalize).
 // Returns null for empty/whitespace input so the caller can silently skip.
@@ -1269,6 +1354,10 @@ function _buildSupportedExtensionsWidget(section, key, val) {
       inputEl.focus();
       return;
     }
+    if (_RESERVED_EXTENSIONS.has(normalized)) {
+      _showError(t('settings.supported_extensions.err_reserved', { ext: normalized }));
+      return;
+    }
     if (chips.includes(normalized)) {
       // Forgiving dedup: silent ignore, just clear the input.
       inputEl.value = '';
@@ -1301,8 +1390,13 @@ function _buildSupportedExtensionsWidget(section, key, val) {
   // STATE.serverDefaults flow through here. Confirm before wiping user list
   // since defaults may overwrite a curated set; the value still lands in
   // the hidden input only — user must press Save to persist.
-  hidden._reset = (comparandVal) => {
-    if (!confirm(t('settings.supported_extensions.reset_confirm'))) return;
+  hidden._reset = async (comparandVal) => {
+    const ok = await showConfirm({
+      title: t('settings.config.reset_field_title'),
+      message: t('settings.supported_extensions.reset_confirm'),
+      confirmText: t('common.reset'),
+    });
+    if (!ok) return;
     const next = (Array.isArray(comparandVal) ? comparandVal : [])
       .map(_normalizeExtension)
       .filter(Boolean);
@@ -1399,13 +1493,27 @@ function _buildConfigInput(section, key, val) {
   return inp;
 }
 
+function _isConfigSectionDirty(section) {
+  const card = document.querySelector(`.config-card[data-section="${section}"]`);
+  if (!card) return false;
+  const inputs = card.querySelectorAll('input[data-section], select[data-section]');
+  let comparedAny = false;
+  for (const inp of inputs) {
+    if (inp.dataset.original === undefined) continue;
+    comparedAny = true;
+    const current = inp.type === 'checkbox' ? String(inp.checked) : inp.value;
+    if (current !== inp.dataset.original) return true;
+  }
+  return !comparedAny;
+}
+
 function _markConfigDirty(section) {
-  _dirtyConfigSections.add(section);
-  const sections = Array.from(document.querySelectorAll('.config-card[data-section]'), (card) => card.dataset.section);
-  _renderConfigSectionSwitcher(sections);
-  _applyConfigFilter();
+  const dirty = _isConfigSectionDirty(section);
+  if (dirty) _dirtyConfigSections.add(section);
+  else _dirtyConfigSections.delete(section);
+  _syncConfigSectionDirtyChip(section);
   const btn = document.querySelector(`.config-save-btn[data-section="${section}"]`);
-  if (btn) btn.disabled = false;
+  if (btn) btn.disabled = !dirty;
   // Keep each row's ↺ button in sync with the live value: disabled when
   // the current value already matches the comparand (nothing to reset).
   _refreshResetButtons(section);

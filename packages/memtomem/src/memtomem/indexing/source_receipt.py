@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import memtomem
-from memtomem.storage.sqlite_helpers import norm_path
+from memtomem.storage.sqlite_helpers import norm_path, read_snapshot
 
 
 def digest(value: Any) -> str:
@@ -90,8 +90,18 @@ def code_fingerprint() -> str:
 CHUNKER_DISTRIBUTIONS: dict[str, str] = {
     "tokenizers": "tokenizers",
     "tree_sitter": "tree-sitter",
+    "tree_sitter_bash": "tree-sitter-bash",
+    "tree_sitter_c": "tree-sitter-c",
+    "tree_sitter_c_sharp": "tree-sitter-c-sharp",
+    "tree_sitter_cpp": "tree-sitter-cpp",
+    "tree_sitter_go": "tree-sitter-go",
+    "tree_sitter_java": "tree-sitter-java",
     "tree_sitter_javascript": "tree-sitter-javascript",
+    "tree_sitter_kotlin": "tree-sitter-kotlin",
     "tree_sitter_python": "tree-sitter-python",
+    "tree_sitter_ruby": "tree-sitter-ruby",
+    "tree_sitter_rust": "tree-sitter-rust",
+    "tree_sitter_swift": "tree-sitter-swift",
     "tree_sitter_typescript": "tree-sitter-typescript",
     "yaml": "PyYAML",
 }
@@ -205,15 +215,16 @@ def reusable(db: Any, source_key: str, source_hash: str, policy: str, dimension:
     the policy already differs after the upgrade, but its code identity is only
     the version when the source fingerprint is unavailable (#4002).
     """
-    row = db.execute(
-        "SELECT source_hash, policy, state_hash, keyed_by_pass FROM source_index_receipts"
-        " WHERE source_file=?",
-        (source_key,),
-    ).fetchone()
-    if row is None or row[0] != source_hash or row[1] != policy or row[3] != 1:
-        return None
-    current = state_as_stored(db, source_key, dimension)
-    return current[1] if current is not None and current[0] == row[2] else None
+    with read_snapshot(db):
+        row = db.execute(
+            "SELECT source_hash, policy, state_hash, keyed_by_pass FROM source_index_receipts"
+            " WHERE source_file=?",
+            (source_key,),
+        ).fetchone()
+        if row is None or row[0] != source_hash or row[1] != policy or row[3] != 1:
+            return None
+        current = state_as_stored(db, source_key, dimension)
+        return current[1] if current is not None and current[0] == row[2] else None
 
 
 def record(db: Any, source_key: str, source_hash: str, policy: str, dimension: int) -> None:

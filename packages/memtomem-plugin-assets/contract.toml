@@ -1,5 +1,5 @@
 [core]
-version = "0.7.17"
+version = "0.7.18"
 tool_mode = "core"
 mcp_extras = ["onnx"]
 # Registered tools the bundled server configs expose on top of tool_mode, through
@@ -8,16 +8,16 @@ mcp_extras = ["onnx"]
 extra_tools = ["mem_update_coverage"]
 
 [plugins]
-claude_version = "0.5.55"
-codex_version = "0.3.53"
-automation_version = "0.3.31"
-opencode_version = "0.3.47"
-kimi_version = "0.2.41"
-hermes_version = "0.1.33"
-hermes_memory_version = "0.2.2"
-antigravity_version = "0.2.30"
-cursor_version = "0.1.7"
-openclaw_version = "0.1.9"
+claude_version = "0.5.56"
+codex_version = "0.3.55"
+automation_version = "0.3.32"
+opencode_version = "0.3.48"
+kimi_version = "0.2.43"
+hermes_version = "0.1.35"
+hermes_memory_version = "0.2.3"
+antigravity_version = "0.2.32"
+cursor_version = "0.1.9"
+openclaw_version = "0.1.11"
 
 [opencode]
 package = "opencode-memtomem"
@@ -100,6 +100,9 @@ effect = "write"
 implicit = false
 argument_hint = "[content to remember]"
 input_kind = "content to remember"
+# The user's own words are what gets stored: the portable skills save a stated text as
+# written instead of telling the model to derive it (Claude's skill already passes $ARGUMENTS).
+input_verbatim = true
 ui_name = "memtomem Remember"
 ui_description = "Save an explicit memory entry safely"
 default_prompt = "Use $memtomem-remember to save this decision for later."

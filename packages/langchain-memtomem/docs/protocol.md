@@ -145,18 +145,24 @@ a superscript digit made any search that reached the item raise.
 
 ## Locks
 
-Every mutation and every repair of an item runs under that item's memtomem
-sidecar lock: `async_file_lock(memory_lock_path(<projection path>),
-timeout=…)` from `memtomem.runtime.files`, the lock memtomem's own writers
-take for a memory file. The projection's directory is created before the
-acquire because `memory_lock_path` resolves its argument. Two store instances
-over one root, in one process or two, serialise on it. `index_file` is called
-with `lock_held=True`, so the engine does not re-acquire the sidecar (which
-would self-deadlock within one process) and goes straight to its own
-in-process index lock. The order sidecar → engine lock → storage follows the
-level rule in `memtomem/context/_atomic.py` (low to high). The store takes no
-other lock: a record is written with an atomic replace, so a read without the
-lock sees either the previous record or the new one.
+An item mutation or repair takes `async_writable_memory_file_lock` from
+`memtomem.runtime.files` on the projection path. This takes the runtime
+lock before creating or opening the adjacent sidecar. A protected index
+using the same runtime can therefore exclude the first projection write
+even when the sidecar does not exist yet. "The same runtime" means the same
+OS user and host, the same memtomem runtime directory, and the same resolved
+projection path (ADR-0047); concurrent writes from outside that domain are
+unsupported. A runtime directory that cannot be used fails the mutation with
+`OSError`; nothing falls back to the adjacent lock alone. With an older core
+that exposes only the adjacent lock, the adapter uses that core's
+adjacent-lock protocol, which does not reliably exclude a memtomem 0.7.18
+read-only index of the projections: such an index honours a lock file beside
+the projection only if one already exists when it looks.
+
+The store keeps the projection locks through `index_file(lock_held=True)`,
+which proceeds to the engine lock and storage. Two store instances sharing
+the root serialize their mutations. Atomic record replacement lets a reader
+see either the previous record or the new one.
 
 Cancellation: the store's own file work under the lock — reading and
 writing the record, the projection and the markers — runs synchronously on
@@ -169,8 +175,9 @@ cancellation there leaves the item non-whole and repairable.
 Timeouts: `put`, `delete` and open-time repair wait
 `CRUD_SIDECAR_LOCK_BUDGET_S` (5 s, memtomem's own CRUD budget). A query search
 that finds a disagreeing item waits `SEARCH_REPAIR_LOCK_S` (0.25 s) and skips
-the item when the lock is still held, because a held lock means a writer is
-mid-mutation and the item will disagree until it finishes.
+the item when the lock is still held: the holder is a writer mid-mutation,
+after which the item agrees again, or, with memtomem 0.7.18 or later, an index
+of the projection, and the search does not wait for either.
 
 ## Put
 
@@ -461,6 +468,14 @@ What the store still reads or writes outside root, by design:
   registry. That takes the registry's lock file in memtomem's runtime directory
   (`/tmp/memtomem-<uid>` on POSIX, created if missing), and it removes aged
   stale entries from every registry root it reads. A fresh `index.db` takes no migration.
+- **Item runtime locks** (memtomem 0.7.18 or later): every item write and
+  repair takes a lock file for the item's projection under `source-locks/` in
+  memtomem's runtime directory, created if missing, before the lock file
+  beside the projection. `open` takes one per existing item on every
+  open, since it repairs each item under its lock; an empty store takes the
+  first on its first attempted item mutation, a `delete` of a missing key
+  included. See the lock section above for
+  what they exclude.
 
 ## Measurements
 

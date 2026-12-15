@@ -75,10 +75,14 @@ from memtomem._runtime_paths import (
 from memtomem.cli._db_lock import DbLockState as _DbLockState  # noqa: F401  (test seam)
 from memtomem.cli._db_lock import check_db_lock as _check_db_lock
 from memtomem.cli._liveness import ServerState, record_narrowed_inventory_warning
+from memtomem.cli._liveness import UnsafeProbePathError as _UnsafeProbePathError
 from memtomem.cli._liveness import check_server_liveness as _check_server_liveness
 from memtomem.cli._liveness import live_daemon_for_pid as _live_daemon_for_pid
 from memtomem.cli._liveness import running_daemons_hint as _running_daemons_hint
 from memtomem.cli._liveness import probe_pid_file as _probe_pid_file  # noqa: F401  (test seam)
+from memtomem.cli._liveness import (
+    unlink_stale_pid_file_holding_barrier as _unlink_stale_pid_file_holding_barrier,
+)
 from memtomem.cli.init_cmd import RuntimeProfile, _runtime_profile
 
 _DEFAULT_STATE_DIR = Path.home() / ".memtomem"
@@ -348,6 +352,7 @@ class _Inventory:
     memory_files: _Group
     upload_files: _Group
     other_files: _Group  # session, pid — always wiped unless --keep-config (no, see flag table)
+    runtime_pid_files: tuple[Path, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -359,6 +364,77 @@ class _External:
 # ---- safe config load ----------------------------------------------------
 
 
+class _StorePathRefused(Exception):
+    """The configured ``sqlite_path`` does not name one file this command can find (#4014).
+
+    ``kind`` says why, without the configured value: it can carry URI options
+    or control characters.
+    """
+
+    def __init__(self, kind: str) -> None:
+        super().__init__(kind)
+        self.kind = kind
+
+
+_FILE_URI = "file_uri"
+_MEMORY = "memory"
+_RELATIVE = "relative"
+_UNEXPANDABLE = "unexpandable"
+_NUL = "nul"
+_DIRECTORY = "directory"
+
+
+def _is_directory_target(path: Path) -> bool:
+    """True when *path* is an existing directory, a link to one, or a junction."""
+    try:
+        if path.is_junction():
+            return True
+    except OSError:
+        pass
+    try:
+        return stat.S_ISDIR(os.stat(path, follow_symlinks=True).st_mode)
+    except OSError:
+        return False
+
+
+def _configured_db_path(configured: Path | str) -> Path:
+    """The database file a loaded ``storage.sqlite_path`` names, or raise.
+
+    A ``file:`` URI, ``:memory:``, a relative path, a path whose ``~user``
+    cannot be expanded and an existing directory (or link/junction to one)
+    are refused rather than replaced by the default store or deleted as a
+    database: with a custom path configured the default store is not part of
+    the inventory, so substituting it would make a store the config never
+    selected deletable, and staging a directory as the database would
+    ``rmtree`` its contents. Expansion happens here, outside the loader's
+    ``except``, so a failure to expand is not taken for an unreadable config.
+    """
+    from memtomem._store_identity import is_file_uri_target
+
+    text = str(configured)
+    if "\x00" in text:
+        # No file name holds one; every probe below would raise on it.
+        raise _StorePathRefused(_NUL)
+    if text == ":memory:":
+        raise _StorePathRefused(_MEMORY)
+    if is_file_uri_target(text):
+        raise _StorePathRefused(_FILE_URI)
+    try:
+        expanded = Path(text).expanduser()
+    except (RuntimeError, ValueError) as exc:
+        # RuntimeError: an unknown ``~user``. ValueError: a name that cannot be
+        # encoded for the lookup (``UnicodeEncodeError`` is one).
+        raise _StorePathRefused(_UNEXPANDABLE) from exc
+    # The backend checks the expanded spelling (``HOME=file:…`` + ``~/x.db``).
+    if is_file_uri_target(expanded):
+        raise _StorePathRefused(_FILE_URI)
+    if not expanded.is_absolute():
+        raise _StorePathRefused(_RELATIVE)
+    if _is_directory_target(expanded):
+        raise _StorePathRefused(_DIRECTORY)
+    return expanded
+
+
 def _load_config_safely() -> tuple[Path, str | None]:
     """Return ``(db_path, error_or_none)``.
 
@@ -366,6 +442,9 @@ def _load_config_safely() -> tuple[Path, str | None]:
     falls back to the default DB path and returns the error message so
     the caller can surface it as a yellow warning. Uninstall is a
     recovery scenario — it must work when config is broken.
+
+    A config that loads but whose ``storage.sqlite_path`` names no one file
+    raises :class:`_StorePathRefused` instead (:func:`_configured_db_path`).
     """
     try:
         from memtomem.config import Mem2MemConfig, load_config_d, load_config_overrides
@@ -377,10 +456,53 @@ def _load_config_safely() -> tuple[Path, str | None]:
         # the .config.json.lock sidecar) right before we delete it. Read-only
         # diagnostic surface, per feedback_doctor_no_migration_loader.
         load_config_overrides(cfg, migrate=False)
-        db_path = Path(cfg.storage.sqlite_path).expanduser()
-        return db_path, None
+        configured = cfg.storage.sqlite_path
     except Exception as exc:  # broad: uninstall must never abort on config
-        return _DEFAULT_STATE_DIR / _DEFAULT_DB_NAME, f"{type(exc).__name__}: {exc}"
+        default_db = _DEFAULT_STATE_DIR / _DEFAULT_DB_NAME
+        if _is_directory_target(default_db):
+            raise _StorePathRefused(_DIRECTORY) from exc
+        return default_db, f"{type(exc).__name__}: {exc}"
+    return _configured_db_path(configured), None
+
+
+def _refuse_store_path(kind: str) -> None:
+    """Refusal lines for a ``sqlite_path`` that names no one file (#4014)."""
+    what = {
+        _FILE_URI: "is a `file:` URI, which memtomem does not open as a store",
+        _MEMORY: "is `:memory:`, which names no file on disk",
+        _RELATIVE: "is a relative path, so the file it names depends on the "
+        "directory memtomem ran in",
+        _UNEXPANDABLE: "cannot be expanded to a path",
+        _NUL: "contains a NUL character, which no file name can hold",
+        _DIRECTORY: "names a directory, not a database file",
+    }[kind]
+    click.secho(f"storage.sqlite_path {what}. Refusing to delete state.", fg="red")
+    from memtomem.config import env_binding_owning
+
+    binding = env_binding_owning("storage", "sqlite_path")
+    if binding is not None:
+        click.secho(
+            f"  The value comes from the {binding.name} environment variable, "
+            "which takes precedence over config.json.",
+            fg="red",
+        )
+    # Only the absolute-path remedy: unsetting the value hands the setting to
+    # whichever layer is next (config.json, config.d, the default), which may
+    # be another store than the one meant.
+    if kind == _MEMORY:
+        click.secho(
+            "  There is no configured database to remove. To remove a database with "
+            "the rest of the state, set storage.sqlite_path to its absolute path "
+            "(the default store is ~/.memtomem/memtomem.db) and rerun `mm uninstall`; "
+            "otherwise remove the remaining state by hand.",
+            fg="red",
+        )
+        return
+    click.secho(
+        "  Set it to the absolute path of the database it was meant to name (the "
+        "default store is ~/.memtomem/memtomem.db), then rerun `mm uninstall`.",
+        fg="red",
+    )
 
 
 # ---- server liveness + DB-lock probes -------------------------------------
@@ -543,12 +665,14 @@ def _collect_inventory(db_path: Path) -> _Inventory:
     # A crashed foreign server can leave its stale file behind — bounded
     # to one per store, and kernel-cleaned where the runtime dir is the
     # XDG tmpfs.
+    runtime_pids: list[Path] = []
     scoped_name = server_pid_path(db_path).name
     bare_name = server_pid_path().name
     for root in runtime_roots:
         for runtime_pid in dict.fromkeys((root / scoped_name, root / bare_name)):
             if _entry_present(runtime_pid):
                 other.append(runtime_pid)
+                runtime_pids.append(runtime_pid)
     # #1935: instance-registry sentinels are transient runtime files like
     # the pid files above; the refusal gate guarantees none of them is
     # live by the time staging runs. The two lock files outside that
@@ -574,6 +698,7 @@ def _collect_inventory(db_path: Path) -> _Inventory:
         memory_files=_make_group("Memories", memories),
         upload_files=_make_group("Uploads", uploads),
         other_files=_make_group("Other", other),
+        runtime_pid_files=tuple(runtime_pids),
     )
 
 
@@ -1047,6 +1172,10 @@ def _stage_inventory(
 
     staging_name = f"{_STAGING_PREFIX}{os.getpid()}"
     plan = _build_stage_plan(inv, keep_config=keep_config, keep_data=keep_data)
+    # Runtime pid files (``server-<digest>.pid`` and ``server.pid``) are
+    # deleted under their own flock in ``_delete_inventory`` rather than
+    # staged with an unlocked ``os.replace`` (#3422).
+    runtime_pid_set = set(inv.runtime_pid_files)
 
     def _anchor_for(path: Path) -> Path:
         for anchor in (state_dir, custom_db_dir, *runtime_roots):
@@ -1073,7 +1202,7 @@ def _stage_inventory(
     # ``exists()`` would misread as absent.
     for _, paths in plan:
         for src in paths:
-            if not _entry_present(src):
+            if src in runtime_pid_set or not _entry_present(src):
                 continue
             try:
                 anchor = _anchor_for(src)
@@ -1146,6 +1275,8 @@ def _stage_inventory(
     for label, paths in plan:
         any_staged = False
         for src in paths:
+            if src in runtime_pid_set:
+                continue
             # No-follow, like the pre-check above: a dangling link must
             # reach the ``os.replace`` that removes its entry (#1946).
             if not _entry_present(src):
@@ -1187,6 +1318,44 @@ def _stage_inventory(
     return list(roots.values()), completed_labels
 
 
+def _delete_runtime_pid_files(runtime_pid_files: Iterable[Path], completed: list[str]) -> None:
+    """Remove stale runtime pid files under their own lock while the barrier is held (#3422).
+
+    A server takes its store pid lock before acquiring the lifecycle barrier, so
+    one starting between the final liveness probe and deletion can already hold
+    ``server-<digest>.pid`` or ``server.pid``. Using the lock-then-delete rule
+    keeps a held file in place and reports it instead of moving its pathname
+    out from under the live flock.
+    """
+    removed_any = False
+    for pid_file in runtime_pid_files:
+        try:
+            outcome = _unlink_stale_pid_file_holding_barrier(pid_file)
+        except (OSError, _UnsafeProbePathError) as exc:
+            click.secho(
+                f"  Warning: could not remove runtime pid file "
+                f"{scrub_text(_format_path(pid_file))}: {exc}.",
+                fg="yellow",
+            )
+            continue
+        if outcome == "removed":
+            removed_any = True
+        elif outcome == "held":
+            click.secho(
+                f"  Warning: left runtime pid file {scrub_text(_format_path(pid_file))} "
+                "in place — its lock is held by a running process.",
+                fg="yellow",
+            )
+        elif outcome == "replaced" and _entry_present(pid_file):
+            click.secho(
+                f"  Warning: left runtime pid file {scrub_text(_format_path(pid_file))} "
+                "in place — it was replaced before deletion.",
+                fg="yellow",
+            )
+    if removed_any and "session/pid" not in completed:
+        completed.insert(0, "session/pid")
+
+
 def _delete_inventory(inv: _Inventory, *, keep_config: bool, keep_data: bool) -> str:
     """Stage every to-be-deleted path, then ``rmtree`` the staging dirs.
 
@@ -1217,6 +1386,8 @@ def _delete_inventory(inv: _Inventory, *, keep_config: bool, keep_data: bool) ->
                 "staging dir manually.",
                 fg="yellow",
             )
+
+    _delete_runtime_pid_files(inv.runtime_pid_files, completed)
 
     # Owned-subdir prune. Everything not under a keep flag is whole-dir
     # staged (empty or not) and already gone via the rmtree above, so this
@@ -1282,8 +1453,14 @@ def uninstall(keep_config: bool, keep_data: bool, force: bool, yes: bool) -> Non
     manager to uninstall it (the command is printed at the end for your
     install context).
     """
+    try:
+        db_path, config_error = _load_config_safely()
+    except _StorePathRefused as refused:
+        # Before every probe and the empty-state fast path: each of them
+        # would open or test the name in this command's working directory.
+        _refuse_store_path(refused.kind)
+        sys.exit(2)
     profile = _runtime_profile()
-    db_path, config_error = _load_config_safely()
     state_dir = _DEFAULT_STATE_DIR
 
     server = _check_server_liveness(db_path)

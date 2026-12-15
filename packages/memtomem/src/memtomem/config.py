@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import math
 import os
+import pathlib
 import re
 import stat
 from collections.abc import Iterable, Iterator, Mapping
@@ -26,6 +27,11 @@ from pydantic import (
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from memtomem._file_access import inaccessible_path_message, stat_if_present
+from memtomem.chunking.code_languages import (
+    DEFAULT_SUPPORTED_EXTENSIONS,
+    NEVER_INDEX_EXTENSIONS,
+    normalize_extension,
+)
 from memtomem.errors import ConfigPathAccessError
 from memtomem.constants import (
     InvalidNameError,
@@ -33,6 +39,9 @@ from memtomem.constants import (
     validate_writable_namespace,
 )
 from memtomem._runtime_paths import scrub_text
+
+# Process-wide dedupe set for drop+warn messages on reserved internal extensions.
+_WARNED_DROPPED_EXTENSIONS: set[frozenset[str]] = set()
 
 
 @dataclass(frozen=True)
@@ -425,20 +434,7 @@ class IndexingConfig(ConfigModel):
     # stays searchable instead of being held, and is not offered for purge.
     # Not an index root itself (#2833).
     retain_missing_dirs: Annotated[list[Path], APPEND] = Field(default_factory=list)
-    supported_extensions: frozenset[str] = frozenset(
-        {
-            ".md",
-            ".json",
-            ".yaml",
-            ".yml",
-            ".toml",
-            ".py",
-            ".js",
-            ".ts",
-            ".tsx",
-            ".jsx",
-        }
-    )
+    supported_extensions: frozenset[str] = DEFAULT_SUPPORTED_EXTENSIONS
     max_chunk_tokens: int = 512
     # Opt-in exact ceiling, independent of the existing approximate packing goal.
     hard_max_chunk_tokens: int = Field(default=0, ge=0)
@@ -530,6 +526,67 @@ class IndexingConfig(ConfigModel):
     # ``mem_entity_scan(overwrite=True)``. Turning this off keeps the table at
     # whatever a scan last left there.
     extract_entities: bool = True
+
+    @field_validator("supported_extensions", mode="before")
+    @classmethod
+    def normalize_supported_extensions(cls, v: Any) -> Any:
+        """Normalize extensions to lowercase ``'.ext'`` and drop reserved suffixes.
+
+        Reserved internal suffixes (``.lock``, ``.tmp``, ``.bak``) are dropped
+        with a ``logger.warning`` rather than raising ``ValidationError``, so a
+        config file carrying one never causes the loader to discard the entire
+        ``[indexing]`` section (including ``memory_dirs`` and
+        ``exclude_patterns``). Explicit write rejection lives on
+        ``FIELD_CONSTRAINTS["indexing.supported_extensions"]["write_validator"]``.
+        A list left empty only by that drop falls back to the defaults; a list that
+        was empty in the file stays empty.
+        """
+        if v is None or isinstance(v, (str, bytes)):
+            return v
+        try:
+            items = list(v)
+        except TypeError:
+            return v
+        kept: list[str] = []
+        dropped: list[str] = []
+        for item in items:
+            if not isinstance(item, str):
+                kept.append(item)
+                continue
+            norm = normalize_extension(item)
+            if norm is None:
+                continue
+            if norm in NEVER_INDEX_EXTENSIONS:
+                dropped.append(norm)
+                continue
+            kept.append(norm)
+        # Only a list emptied by dropping reserved suffixes falls back to the
+        # defaults. A list that was already empty stays empty, so directory scans
+        # and watcher events admit no file, as before reserved suffixes were
+        # filtered here.
+        fell_back = bool(dropped) and not kept
+        if dropped:
+            key = frozenset(dropped) | ({"<fallback>"} if fell_back else set())
+            if key not in _WARNED_DROPPED_EXTENSIONS:
+                _WARNED_DROPPED_EXTENSIONS.add(key)
+                import logging
+
+                if fell_back:
+                    logging.getLogger(__name__).warning(
+                        "Ignoring reserved internal extension(s) in "
+                        "indexing.supported_extensions: %s "
+                        "(no valid extensions remained; falling back to defaults)",
+                        ", ".join(sorted(set(dropped))),
+                    )
+                else:
+                    logging.getLogger(__name__).warning(
+                        "Ignoring reserved internal extension(s) in "
+                        "indexing.supported_extensions: %s",
+                        ", ".join(sorted(set(dropped))),
+                    )
+        if fell_back:
+            return DEFAULT_SUPPORTED_EXTENSIONS
+        return frozenset(kept)
 
     @field_validator(
         "max_chunk_tokens",
@@ -1425,6 +1482,46 @@ class ExplicitMem2MemConfig(Mem2MemConfig):
 # (``mem_config``).  All three paths import from here.
 
 
+_VALID_EXTENSION_RE = re.compile(r"^\.[a-z0-9_+-]+$")
+
+
+def _validate_supported_extensions_write(value: object) -> None:
+    """Reject empty, malformed, or reserved internal extensions on write surfaces.
+
+    Shared by ``PATCH /api/config``, ``mm config set``, and MCP ``mem_config``
+    via ``FIELD_CONSTRAINTS["indexing.supported_extensions"]["write_validator"]``.
+    Normalizes entries in place to sorted lowercase ``'.ext'`` strings so every
+    write surface persists canonical values.
+    """
+    if not isinstance(value, list):
+        raise ValueError("supported_extensions must be a list of extension strings")
+    normalized: list[str] = []
+    seen: set[str] = set()
+    reserved: list[str] = []
+    for item in value:
+        if not isinstance(item, str):
+            raise ValueError(f"extension must be a string, got {type(item).__name__}")
+        norm = normalize_extension(item)
+        if norm is None:
+            raise ValueError(f"invalid empty extension: {item!r}")
+        if not _VALID_EXTENSION_RE.fullmatch(norm):
+            raise ValueError(
+                f"invalid extension {item!r}: expected a single suffix like '.py' or '.go'"
+            )
+        if norm in NEVER_INDEX_EXTENSIONS:
+            reserved.append(norm)
+            continue
+        if norm not in seen:
+            seen.add(norm)
+            normalized.append(norm)
+    if reserved:
+        joined = ", ".join(sorted(set(reserved)))
+        raise ValueError(f"reserved internal extension(s) cannot be indexed: {joined}")
+    if not normalized:
+        raise ValueError("at least one extension is required")
+    value[:] = sorted(normalized)
+
+
 def _validate_exclude_patterns(value: object) -> None:
     """Reject empty strings, duplicates, and malformed pathspec patterns.
 
@@ -1596,6 +1693,14 @@ FIELD_CONSTRAINTS: dict[str, dict] = {
         "item_type": str,
         "validator": _validate_exclude_patterns,
     },
+    "indexing.supported_extensions": {
+        "type": list,
+        "item_type": str,
+        "write_validator": _validate_supported_extensions_write,
+        # config.json saved this frozenset field as its repr before
+        # ``_json_default`` handled sets; only the file loader reads that shape.
+        "reads_saved_set_repr": True,
+    },
     "indexing.auto_discover": {"type": bool},
     "indexing.auto_summarize": {"type": bool},
     "indexing.summary_language": {"type": str},
@@ -1641,6 +1746,34 @@ FIELD_CONSTRAINTS: dict[str, dict] = {
     "session_trace.payload_mode": {"type": str, "allowed": {"metadata", "redacted", "full"}},
     "session_trace.max_payload_chars": {"type": int, "min": 1},
 }
+
+
+_SAVED_SET_REPR = re.compile(r"(?:frozenset|set)\((\{.*\})?\)", re.DOTALL)
+
+
+def _parse_saved_set_repr(value: str) -> list[str] | None:
+    """Return the strings of a saved ``frozenset(...)`` repr, or ``None``.
+
+    Only a literal set of strings is accepted (``ast.literal_eval``, no code
+    runs); anything else is ``None`` and takes the normal list parsing.
+    """
+    match = _SAVED_SET_REPR.fullmatch(value)
+    if match is None:
+        return None
+    if match.group(1) is None:
+        return []
+    import ast
+
+    try:
+        parsed = ast.literal_eval(match.group(1))
+    except Exception:
+        # literal_eval fails in many ways on hostile text (ValueError,
+        # TypeError, OverflowError, RecursionError, ...); any failure means
+        # "not a saved repr" and the value takes the normal list parsing.
+        return None
+    if not isinstance(parsed, set) or not all(isinstance(item, str) for item in parsed):
+        return None
+    return sorted(parsed)
 
 
 def _split_scalar_list_string(value: str) -> list[object]:
@@ -1778,7 +1911,17 @@ def coerce_and_validate(
             if expected_len is not None and len(coerced) != expected_len:
                 raise ValueError(f"expected length {expected_len}, got {len(coerced)}")
         else:
-            if isinstance(value, str):
+            recovered = (
+                _parse_saved_set_repr(value.strip())
+                if isinstance(value, str)
+                and not for_write
+                and constraint.get("reads_saved_set_repr")
+                else None
+            )
+            parts: list[object]
+            if recovered is not None:
+                parts = list(recovered)
+            elif isinstance(value, str):
                 parts = _split_scalar_list_string(value)
             elif isinstance(value, (list, tuple)):
                 parts = list(value)
@@ -2529,7 +2672,10 @@ def assign_section_fields(section_obj: object, updates: Mapping[str, object]) ->
     fields_set = section_obj.model_fields_set if isinstance(section_obj, BaseModel) else None
     old_fields_set = fields_set.copy() if fields_set is not None else None
     for key, value in updates.items():
-        setattr(section_obj, key, value)
+        if isinstance(old_values[key], frozenset) and isinstance(value, (list, tuple, set)):
+            setattr(section_obj, key, frozenset(value))
+        else:
+            setattr(section_obj, key, value)
     invalid = section_invariant_error(section_obj, updates.keys())
     if invalid is None and _refuse_relative_paths:
         try:
@@ -3778,6 +3924,10 @@ def _json_default(obj: object) -> object:
         return obj.model_dump(mode="json")
     if isinstance(obj, Path):
         return _portable_path_str(obj)
+    if isinstance(obj, (set, frozenset)):
+        # A list the loader reads back; str() would save the repr
+        # (``indexing.supported_extensions`` is a frozenset).
+        return sorted(obj, key=str)
     return str(obj)
 
 
@@ -4093,8 +4243,16 @@ def _registration_list(existing: dict[str, Any], path: Path) -> list[object]:
     return list(loaded.indexing.project_memory_dirs)
 
 
-def _resolved_dirs(dirs: Iterable[object]) -> set[Path]:
-    return {Path(str(d)).expanduser().resolve() for d in dirs if isinstance(d, (str, Path))}
+def _resolved_dirs(dirs: Iterable[object]) -> set[str]:
+    """Resolve directory entries to case-preserving strings.
+
+    Keyed by ``str`` rather than ``Path`` because ``WindowsPath`` equality and
+    hashing fold case even on directories with per-directory case sensitivity
+    enabled (#4091).
+    """
+    return {
+        str(Path(str(d)).expanduser().resolve()) for d in dirs if isinstance(d, (str, pathlib.Path))
+    }
 
 
 def project_memory_dir_registered(target_dir: Path, config_path: Path | None = None) -> bool:
@@ -4108,7 +4266,7 @@ def project_memory_dir_registered(target_dir: Path, config_path: Path | None = N
     resolved = canonical_project_tier_dir(target_dir)
     path = config_path if config_path is not None else _override_path()
     existing = _read_registration_config(path)
-    return resolved in _resolved_dirs(_registration_list(existing, path))
+    return str(resolved) in _resolved_dirs(_registration_list(existing, path))
 
 
 def register_project_memory_dir(target_dir: Path, config_path: Path | None = None) -> bool:
@@ -4147,7 +4305,7 @@ def register_project_memory_dir(target_dir: Path, config_path: Path | None = Non
         indexing = existing["indexing"]
         effective = _registration_list(existing, path)
         registered = _resolved_dirs(effective)
-        if resolved in registered:
+        if str(resolved) in registered:
             return False
 
         effective.append(resolved)

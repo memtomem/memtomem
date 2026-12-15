@@ -27,8 +27,8 @@ Model artifacts are fetched only when the configured workflow needs them.
 On a completely fresh machine or HOME, initialize the user-owned store once:
 
 ```sh
-uvx --python 3.12 --from 'memtomem[onnx]==0.7.17' mm init --preset minimal --non-interactive --mcp skip
-uvx --python 3.12 --from 'memtomem[onnx]==0.7.17' mm status
+uvx --python 3.12 --from 'memtomem[onnx]==0.7.18' mm init --preset minimal --non-interactive --mcp skip
+uvx --python 3.12 --from 'memtomem[onnx]==0.7.18' mm status
 ```
 
 `--mcp skip` keeps the bootstrap from adding a second MCP registration because
@@ -39,7 +39,7 @@ section, that entry takes precedence and the plugin's bundled server is not
 started (name-keyed; measured on codex-cli 0.145.0). Remove the section to use
 the plugin's pinned server, and avoid registering memtomem under any other
 name — a differently named entry is not deduplicated and both servers would
-run. The source-checkout
+run. The
 [coexistence diagnostic and reconciliation](../../docs/guides/mcp-clients.md#keep-manual-mcp-and-plugin-skills)
 can check both registrations and preview either choice. `keep-manual` leaves a
 canonical `[mcp_servers.memtomem]` entry and the plugin cache unchanged. A
@@ -53,7 +53,7 @@ the gitignored local tier explicitly:
 
 ```sh
 cd /path/to/project
-uvx --python 3.12 --from 'memtomem[onnx]==0.7.17' mm mem init --scope project_local
+uvx --python 3.12 --from 'memtomem[onnx]==0.7.18' mm mem init --scope project_local
 ```
 
 The plugin does not self-authorize these trust steps. `$memtomem-setup project`
@@ -66,6 +66,14 @@ without silently registering a watched source.
 Use `$memtomem-handoff` explicitly with `save` or `resume` to exchange a
 compact project-local checkpoint with Claude Code or Kimi Code. It does not
 capture a conversation or coordinate concurrent workers.
+
+## Korean keyword search
+
+This plugin starts memtomem without the `korean` extra. If your store uses the
+Korean-optimized preset (`search.tokenizer: kiwipiepy`), the server it starts falls
+back to another tokenizer and Korean keyword search can miss notes. Running your own
+Korean-capable server next to it does not fix that. See
+[Korean keyword search with agent plugins](https://github.com/memtomem/memtomem/blob/main/docs/guides/korean-keyword-search.md) for the repair.
 
 ## Docs
 

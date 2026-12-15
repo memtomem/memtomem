@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -471,17 +472,20 @@ class SessionMixin:
                 if metadata.get("provenance_incomplete"):
                     return [], "provenance_incomplete"
 
-                events = db.execute(
-                    "SELECT chunk_ids, metadata FROM session_events WHERE session_id = ?",
-                    (session_id,),
-                )
-                try:
-                    ids, reason = collect_provenance_chunk_ids(
-                        {"chunk_ids": json.loads(raw_ids), "metadata": json.loads(meta or "{}")}
-                        for raw_ids, meta in events
+                # An unfinished cursor can pin this snapshot after rollback.
+                with closing(
+                    db.execute(
+                        "SELECT chunk_ids, metadata FROM session_events WHERE session_id = ?",
+                        (session_id,),
                     )
-                except (ValueError, TypeError):
-                    return [], "malformed_event"
+                ) as events:
+                    try:
+                        ids, reason = collect_provenance_chunk_ids(
+                            {"chunk_ids": json.loads(raw_ids), "metadata": json.loads(meta or "{}")}
+                            for raw_ids, meta in events
+                        )
+                    except (ValueError, TypeError):
+                        return [], "malformed_event"
                 if reason or not ids:
                     return [], reason
 

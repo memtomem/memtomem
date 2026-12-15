@@ -146,7 +146,7 @@ if (_ctxPortalInstallGuideModal) {
             <span>${escapeHtml(t('settings.ctx.guide_code_header_terminal'))}</span>
             <button type="button" class="btn-ghost btn-xs copy-code-btn">${escapeHtml(t('settings.ctx.copy'))}</button>
           </div>
-          <pre class="guide-code"><code>claude mcp add memtomem -e MEMTOMEM_EXTRA_TOOLS=mem_update_coverage -- uvx --python 3.12 --isolated --from "memtomem[all]==0.7.17" memtomem-server</code></pre>
+          <pre class="guide-code"><code>claude mcp add memtomem -e MEMTOMEM_EXTRA_TOOLS=mem_update_coverage -- uvx --python 3.12 --isolated --from "memtomem[all]==0.7.18" memtomem-server</code></pre>
         </div>
         <p class="guide-note">${escapeHtml(t('settings.ctx.guide_claude_note'))}</p>
       `;
@@ -165,7 +165,7 @@ if (_ctxPortalInstallGuideModal) {
     "memtomem": {
       "type": "stdio",
       "command": "uvx",
-      "args": ["--python", "3.12", "--isolated", "--from", "memtomem[all]==0.7.17", "memtomem-server"],
+      "args": ["--python", "3.12", "--isolated", "--from", "memtomem[all]==0.7.18", "memtomem-server"],
       "env": {"MEMTOMEM_EXTRA_TOOLS": "mem_update_coverage"}
     }
   }
@@ -182,7 +182,7 @@ if (_ctxPortalInstallGuideModal) {
           </div>
           <pre class="guide-code"><code>[mcp_servers.memtomem]
 command = "uvx"
-args = ["--python", "3.12", "--isolated", "--from", "memtomem[all]==0.7.17", "memtomem-server"]
+args = ["--python", "3.12", "--isolated", "--from", "memtomem[all]==0.7.18", "memtomem-server"]
 env = { MEMTOMEM_EXTRA_TOOLS = "mem_update_coverage" }</code></pre>
         </div>
       `;
@@ -591,7 +591,7 @@ async function loadCtxProjects() {
         if (seq === _ctxProjectsSeq && requestedScope === _ctxTargetScope) {
           _ctxPortalRuntimesMap[enriched.scopeId] = enriched.runtimes;
           if (enriched.unavailable) _ctxPortalRuntimesUnavailable[enriched.scopeId] = true;
-          _ctxPortalRenderRows();
+          if (_ctxPortalEditingId === null) _ctxPortalRenderRows();
           // The heading chips read the ACTIVE scope's runtimes from the same
           // map — the roster-first paint rendered them from an empty map, so
           // repaint once its data lands or they stay greyed for the run.
@@ -610,7 +610,7 @@ async function loadCtxProjects() {
     }
 
     _ctxPortalRenderHeadingChips();
-    _ctxPortalRenderRows();
+    if (_ctxPortalEditingId === null) _ctxPortalRenderRows();
     // Fire-and-forget the cross-project drift check (#1649). Not awaited: the
     // board is already painted and status-all runs sequential per-project git
     // work, so the drift badge fills in when it resolves. Gated on

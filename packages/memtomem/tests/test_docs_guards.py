@@ -460,7 +460,35 @@ class TestLockSidecarDocs:
         section = _unwrapped(self._section())
         # Exact sets: a default scan selects every configured extension, code
         # included, and a hard chunk budget no longer changes which (#2622).
-        expected = {".md", ".json", ".yaml", ".yml", ".toml", ".py", ".js", ".ts", ".jsx", ".tsx"}
+        expected = {
+            ".md",
+            ".json",
+            ".yaml",
+            ".yml",
+            ".toml",
+            ".py",
+            ".pyi",
+            ".js",
+            ".jsx",
+            ".mjs",
+            ".cjs",
+            ".ts",
+            ".tsx",
+            ".mts",
+            ".cts",
+            ".go",
+            ".rs",
+            ".java",
+            ".c",
+            ".h",
+            ".cpp",
+            ".hpp",
+            ".cs",
+            ".kt",
+            ".swift",
+            ".rb",
+            ".sh",
+        }
         assert default == expected, default
         assert budgeted == default, budgeted ^ default
         # Sentence boundaries, not bare lists: without the trailing punctuation
@@ -468,8 +496,12 @@ class TestLockSidecarDocs:
         assert (
             "With the default settings that overlap is the whole default list, "
             "`.md`, `.json`, `.yaml`, `.yml`, `.toml`, "
-            "`.py`, `.js`, `.ts`, `.jsx` and `.tsx`, so an indexed code repository "
-            "picks up sidecars next to its source files too." in section
+            "`.py`, `.pyi`, `.js`, `.jsx`, `.mjs`, `.cjs`, "
+            "`.ts`, `.tsx`, `.mts`, `.cts`, "
+            "`.go`, `.rs`, `.java`, `.c`, `.h`, `.cpp`, `.hpp`, "
+            "`.cs`, `.kt`, `.swift`, `.rb` and `.sh`, "
+            "so an indexed code repository picks up sidecars next to its source files too."
+            in section
         ), "the guide's default-overlap list no longer matches discovery"
         assert "The code chunkers are always registered:" in section, (
             "the guide no longer says the code chunkers need no configuration"
@@ -1812,6 +1844,32 @@ _PRIOR_RELEASE_MENTIONS: tuple[tuple[str, str | None, str], ...] = (
             "packages/memtomem-antigravity-plugin/skills/memtomem-harvest/SKILL.md",
             "packages/memtomem-cursor-plugin/skills/memtomem-harvest/SKILL.md",
         )
+    ),
+    ("packages/langchain-memtomem/CHANGELOG.md", None, "the langchain-memtomem release log"),
+    (
+        "docs/guides/korean-keyword-search.md",
+        "memtomem 0.7.17's",
+        "release the quoted warnings were measured on",
+    ),
+    (
+        "docs/guides/korean-keyword-search.md",
+        "from 0.7.17, and the rebuild",
+        "release that added tokenizer_switch_pending",
+    ),
+    (
+        "docs/guides/korean-keyword-search.md",
+        "memtomem 0.7.17 and BM25",
+        "release the timing was measured on",
+    ),
+    (
+        "packages/memtomem-hermes-memory/README.md",
+        "newer than 0.7.17",
+        "first release with the mirror size and exclusion fixes",
+    ),
+    (
+        "packages/memtomem-hermes-memory/README.md",
+        "0.7.8 through 0.7.17",
+        "releases without the mirror size and exclusion fixes",
     ),
 )
 _VERSION_IN_FRAGMENT = re.compile(r"\d+\.\d+\.\d+")
@@ -4337,3 +4395,194 @@ class TestExternalEditsGuideStatesTheOutcomePerLayer:
         assert link, "the fragment bullet lost its link to the read_only_memory_dirs exception"
         assert link.group(1) in _anchors(_read(_CONFIGURATION_GUIDE))
         assert "read_only_memory_dirs" in link.group(1)
+
+
+_KOREAN_GUIDE = _GUIDES / "korean-keyword-search.md"
+# Every plugin or skill bundle whose server lacks the ``korean`` extra, and Kimi's
+# skills, whose server is the user's own entry (#3387).
+_KOREAN_GUIDE_READMES = (
+    "plugins/memtomem/README.md",
+    "packages/memtomem-claude-plugin/README.md",
+    "packages/opencode-memtomem/README.md",
+    "packages/memtomem-antigravity-plugin/README.md",
+    "packages/memtomem-cursor-plugin/README.md",
+    "packages/memtomem-openclaw-bundle/README.md",
+    "packages/memtomem-kimi-skills/README.md",
+    "packages/memtomem-hermes-plugin/README.md",
+)
+
+
+def _extra_closure(extras: list[str]) -> set[str]:
+    """*extras*, every memtomem extra they pull in, and the distributions they name."""
+    with (_REPO_ROOT / "packages/memtomem/pyproject.toml").open("rb") as handle:
+        optional = tomllib.load(handle)["project"]["optional-dependencies"]
+    seen: set[str] = set()
+    pending = list(extras)
+    while pending:
+        extra = pending.pop()
+        if extra in seen:
+            continue
+        seen.add(extra)
+        for requirement in optional[extra]:
+            nested = re.match(r"memtomem\[([^\]]+)\]", requirement)
+            if nested:
+                pending.extend(name.strip() for name in nested.group(1).split(","))
+            else:
+                seen.add(re.split(r"[\s<>=!~;\[]", requirement, maxsplit=1)[0].lower())
+    return seen
+
+
+def _repo_path_of_link(readme: Path, target: str) -> Path | None:
+    """The repository file a README link names, or ``None`` for an outside URL."""
+    if target.startswith(_GITHUB_BLOB_PREFIX):
+        return (_REPO_ROOT / target[len(_GITHUB_BLOB_PREFIX) :]).resolve()
+    if "://" in target or not target:
+        return None
+    return (readme.parent / unquote(target)).resolve()
+
+
+class TestKoreanKeywordSearchGuide:
+    """The plugin-side Korean tokenizer guide and the surfaces that point at it (#3387)."""
+
+    @pytest.mark.parametrize("readme", _KOREAN_GUIDE_READMES)
+    def test_each_plugin_readme_links_the_guide(self, readme: str) -> None:
+        path = _REPO_ROOT / readme
+        # Absolute: each README is also read from a copy outside the repository (a plugin
+        # cache, an npm package, a copied plugin directory), where a relative link breaks.
+        targets = {
+            t for t in _markdown_link_targets(_read(path)) if t.startswith(_GITHUB_BLOB_PREFIX)
+        }
+        resolved = {_repo_path_of_link(path, t) for t in targets}
+        assert _KOREAN_GUIDE.resolve() in resolved, f"{readme} does not link {_KOREAN_GUIDE.name}"
+
+    def test_every_plugin_launch_in_the_contract_still_lacks_the_korean_extra(self) -> None:
+        # The guide's premise. Once the launchers carry ``korean``, the guide and its
+        # pointers describe a problem that no longer exists and should go.
+        with (_REPO_ROOT / "packages/memtomem-plugin-assets/contract.toml").open("rb") as f:
+            extras = tomllib.load(f)["core"]["mcp_extras"]
+        assert extras
+        closure = _extra_closure(extras)
+        assert "korean" not in closure
+        assert "kiwipiepy" not in closure
+
+    def test_the_all_extra_still_includes_korean(self) -> None:
+        # The guide tells a Kimi Code user that a ``memtomem[all]`` launch needs nothing more.
+        closure = _extra_closure(["all"])
+        assert "korean" in closure
+        assert "kiwipiepy" in closure
+
+    def test_the_rebuild_steps_match_the_status_warning(self) -> None:
+        from memtomem.server.tools.status_config import _tokenizer_fallback_warning
+
+        storage = types.SimpleNamespace(fts_tokenizer_effective="unicode61")
+        fix = _tokenizer_fallback_warning("kiwipiepy", storage)["fix"]
+        fix_spans = re.findall(r"`([^`]+)`", fix)
+        guide_spans = re.findall(r"`([^`]+)`", _read(_KOREAN_GUIDE))
+        rebuild = [s for s in fix_spans if s.startswith("mem_do(")]
+        reply = [s for s in fix_spans if s.startswith("FTS index rebuilt with")]
+        cli = [s for s in fix_spans if s.startswith("mm config set")]
+        assert len(rebuild) == len(reply) == len(cli) == 1, fix_spans
+        for span in (*rebuild, *reply, *cli):
+            assert span in guide_spans, f"the guide does not state {span!r} as the warning does"
+
+    @staticmethod
+    def _contract_extras() -> list[str]:
+        with (_REPO_ROOT / "packages/memtomem-plugin-assets/contract.toml").open("rb") as f:
+            return list(tomllib.load(f)["core"]["mcp_extras"])
+
+    @staticmethod
+    def _guide_spans() -> list[str]:
+        return re.findall(r"`([^`]+)`", _read(_KOREAN_GUIDE))
+
+    @staticmethod
+    def _host_rows() -> dict[str, str]:
+        text = _read(_KOREAN_GUIDE)
+        header = "| Host | Keeping one server, the Korean one |"
+        rows = text.split(header, 1)[1].split("\n\n", 1)[0].strip().splitlines()[1:]
+        return {row.split("|")[1].strip(): row for row in rows}
+
+    def test_the_guide_states_the_launch_change_from_the_contract(self) -> None:
+        extras = self._contract_extras()
+        spans = self._guide_spans()
+        assert f"memtomem[{','.join(extras)}]==<version>" in spans
+        assert f"memtomem[{','.join([*extras, 'korean'])}]==<version>" in spans
+
+    def test_the_claude_registration_is_the_plugin_launch_with_korean(self) -> None:
+        plugin = json.loads(_read(_REPO_ROOT / "packages/memtomem-claude-plugin/.mcp.json"))
+        server = plugin["mcpServers"]["memtomem"]
+        commands = [s for s in self._guide_spans() if s.startswith("claude mcp add")]
+        assert len(commands) == 1, commands
+        argv = shlex.split(commands[0])
+        split = argv.index("--")
+        options, launch = argv[:split], argv[split + 1 :]
+        assert options[:6] == ["claude", "mcp", "add", "-s", "user", "memtomem"]
+        env_args = options[6:]
+        assert env_args[::2] == ["-e"] * (len(env_args) // 2)
+        env = dict(value.split("=", 1) for value in env_args[1::2])
+        assert env == server["env"]
+        extras = self._contract_extras()
+        plain = re.compile(rf"memtomem\[{re.escape(','.join(extras))}\]==[^\s]+")
+        korean = f"memtomem[{','.join([*extras, 'korean'])}]==<version>"
+        expected = [
+            server["command"],
+            *(korean if plain.fullmatch(a) else a for a in server["args"]),
+        ]
+        assert launch == expected
+
+    def test_the_repair_checks_both_warnings_before_the_rebuild(self) -> None:
+        text = _read(_KOREAN_GUIDE)
+        repair = text.split("## Repair the index", 1)[1]
+        rebuild = repair.index("`mem_do(")
+        for warning in ("`tokenizer_fallback`", "`tokenizer_switch_pending`"):
+            assert -1 < repair.find(warning) < rebuild, (
+                f"{warning} is not checked before the rebuild"
+            )
+        assert -1 < repair.find("`search.tokenizer` set to `kiwipiepy`") < rebuild
+
+    def test_the_reconcile_rows_name_real_doctor_choices(self) -> None:
+        rows = self._host_rows()
+        doctor = _CLI.commands["doctor"]
+        choices = {
+            p.name: set(p.type.choices) for p in doctor.params if isinstance(p.type, click.Choice)
+        }
+        assert "`mm doctor --mcp-client claude --reconcile keep-manual`" in rows["Claude Code"]
+        assert "`mm doctor --mcp-client agy --reconcile keep-manual`" in rows["Antigravity CLI"]
+        assert "`mm doctor --mcp-client codex`" in rows["Codex CLI"]
+        assert "`[mcp_servers.memtomem]`" in rows["Codex CLI"]
+        assert {"claude", "agy", "codex"} <= choices["mcp_client"]
+        assert "keep-manual" in choices["reconcile"]
+
+    def test_the_host_table_names_every_host_once(self) -> None:
+        text = _read(_KOREAN_GUIDE)
+        header = "| Host | Keeping one server, the Korean one |"
+        assert text.count(header) == 1
+        rows = text.split(header, 1)[1].split("\n\n", 1)[0].strip().splitlines()[1:]
+        hosts = [row.split("|")[1].strip() for row in rows]
+        assert hosts == [
+            "Claude Code",
+            "Codex CLI",
+            "Antigravity CLI",
+            "OpenCode",
+            "Cursor",
+            "Kimi Code",
+            "OpenClaw",
+            "Hermes Agent",
+        ]
+
+    def test_the_guide_links_resolve_to_files_and_anchors(self) -> None:
+        text = _read(_KOREAN_GUIDE)
+        raw = [t.strip().strip("<>") for t in _LINK.findall(text)]
+        local = [t for t in raw if "://" not in t]
+        assert local, "the guide lost its links"
+        for target in local:
+            file_part, _, anchor = target.partition("#")
+            path = (_KOREAN_GUIDE.parent / unquote(file_part)).resolve()
+            assert path.exists(), f"the guide links a missing file: {target}"
+            if anchor:
+                assert anchor in _anchors(_read(path)), (
+                    f"the guide links a missing anchor: {target}"
+                )
+
+    def test_getting_started_points_korean_preset_users_at_the_guide(self) -> None:
+        targets = _markdown_link_targets(_read(_GUIDES / "getting-started.md"))
+        assert "korean-keyword-search.md" in targets

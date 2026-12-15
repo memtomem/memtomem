@@ -206,12 +206,10 @@ async def _add(
     allow_namespace_mix: bool = False,
 ) -> None:
     from memtomem import privacy
-    from memtomem.chunking.base import split_source_lines
     from memtomem.cli._bootstrap import cli_components
     from memtomem.cli._session_state import resolve_session_write_namespace
     from memtomem.constants import InvalidNameError, validate_namespace
     from memtomem.indexing.engine import PrivacyRejection
-    from memtomem.indexing.redaction_exemption import indexer_text
     from memtomem.tools.memory_mutation import (
         appended_valve_text,
         preflight_refusal,
@@ -396,8 +394,7 @@ async def _add(
 
         from memtomem.context._atomic import (
             _CRUD_SIDECAR_LOCK_BUDGET_S,
-            memory_lock_path,
-            async_file_lock,
+            async_writable_memory_file_lock,
         )
 
         # #1587: hold the target file's cross-process sidecar (L2) across append
@@ -415,8 +412,8 @@ async def _add(
 
                 raise click.ClickException(READ_ONLY_TARGET_DETAIL)
             try:
-                async with async_file_lock(
-                    memory_lock_path(target), timeout=_CRUD_SIDECAR_LOCK_BUDGET_S
+                async with async_writable_memory_file_lock(
+                    target, timeout=_CRUD_SIDECAR_LOCK_BUDGET_S
                 ):
                     # Resolved inside the lock, like ``_mem_add_core`` — the write is
                     # attributed to whichever session is live at write time, not at
@@ -468,12 +465,6 @@ async def _add(
                     )
                     if refusal is not None:
                         raise click.ClickException(refusal.removeprefix("Error: "))
-                    # Counted the way chunk ``start_line`` is, not ``str.splitlines``,
-                    # which also breaks at U+0085, ``\x0c`` and friends. From the bytes
-                    # the preflight judged, not a later read that would follow a link
-                    # put at the path since; the append makes any missing directory
-                    # under the judged path itself (#3289).
-                    pre_lines = len(split_source_lines(indexer_text(judged.data, errors="replace")))
                     try:
                         appended = await asyncio.to_thread(
                             append_entry, target, content, title=title, tags=tags, judged=judged
@@ -507,36 +498,6 @@ async def _add(
                                 "mm add", outcome="appended", surface="cli"
                             ).removeprefix("Error: ")
                         ) from exc
-
-                    # The chunker tags the entry from its ``> tags:`` header, except when
-                    # ``content`` opens with its own ``## `` heading: ``format_entry_block``
-                    # then writes the header above that heading, in the preamble or at the
-                    # end of the previous section, so the new entry's section never sees
-                    # it (#2762). Merge into this add's new chunks for that case. Inside the
-                    # lock — keyed to this file's new chunks.
-                    if tags and stats.indexed_chunks > 0:
-                        chunks = await comp.storage.list_chunks_by_source(target)
-                        updated = []
-                        for c in chunks:
-                            if (
-                                c.metadata.start_line is not None
-                                and c.metadata.start_line <= pre_lines
-                            ):
-                                continue
-                            merged = set(c.metadata.tags) | set(tags)
-                            if merged != set(c.metadata.tags):
-                                c.metadata = c.metadata.__class__(
-                                    **{
-                                        **{
-                                            f: getattr(c.metadata, f)
-                                            for f in c.metadata.__dataclass_fields__
-                                        },
-                                        "tags": tuple(sorted(merged)),
-                                    }
-                                )
-                                updated.append(c)
-                        if updated:
-                            await comp.storage.upsert_chunks(updated)
             except TimeoutError as exc:
                 raise click.ClickException(
                     f"{target} is locked by another process (another server or "

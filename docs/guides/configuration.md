@@ -780,7 +780,7 @@ is no in-place retarget.
 | `MEMTOMEM_INDEXING__MEMORY_DIRS` | `["~/.memtomem/memories"]` (+ provider folders selected in `mm init`) | Directories watched for reactive re-index (see above) |
 | `MEMTOMEM_INDEXING__READ_ONLY_MEMORY_DIRS` | `[]` | Index roots memtomem indexes and searches but never rewrites (see above); must be disjoint from the writable roots |
 | `MEMTOMEM_INDEXING__RETAIN_MISSING_DIRS` | `[]` | Directories whose files, once missing on disk, stay searchable instead of being held; see below |
-| `MEMTOMEM_INDEXING__SUPPORTED_EXTENSIONS` | `[".md",".json",".yaml",".yml",".toml",".py",".js",".ts",".tsx",".jsx"]` | File types accepted by the indexer and file watcher |
+| `MEMTOMEM_INDEXING__SUPPORTED_EXTENSIONS` | `[".md",".json",".yaml",".yml",".toml",".py",".pyi",".js",".jsx",".mjs",".cjs",".ts",".tsx",".mts",".cts",".go",".rs",".java",".c",".h",".cpp",".hpp",".cs",".kt",".swift",".rb",".sh"]` | File types accepted by the indexer, file watcher, and Web UI upload (case-insensitive; `.lock`, `.tmp`, `.bak` are always rejected) |
 | `MEMTOMEM_INDEXING__WATCHER_BACKEND` | `auto` | Watch backend: `auto` uses polling on macOS and native events elsewhere; set `native` or `polling` to override. A running MCP server applies a change on its next memory operation |
 | `MEMTOMEM_INDEXING__WATCHER_POLL_INTERVAL_MS` | `10000` | How often the polling backend rescans the watched directories, 100–60000 ms; the native backend ignores it. A shorter interval picks an edit up sooner and costs more CPU while idle, in every server process that watches. A change that is undone again between two scans (a file created and deleted, or edited in place and restored with the same size and modification time) is not seen. Read when the watcher builds its observer: restart the server to apply a change |
 | `MEMTOMEM_INDEXING__MAX_CHUNK_TOKENS` | `512` | Approximate packing preference; use the hard limit for an exact ceiling |
@@ -859,17 +859,17 @@ means "archived" instead:
 
 ### Lock sidecars (`.<name>.lock`)
 
-Indexing and editing a file take a **cross-process lock**, and that lock is
-held on an empty sibling file named `.<name>.lock` rather than on the file
-itself — `notes.md` is locked through `.notes.md.lock` beside it. Locking the
-data file directly does not work: a writer that replaces the file swaps its
+Indexing takes a **cross-process lock**. For writable managed files
+this includes an empty sibling named `.<name>.lock`. For example,
+`notes.md` is locked through `.notes.md.lock` beside it. Locking the data
+file directly does not work: a writer that replaces the file swaps its
 inode mid-operation, and every lock held on the old inode goes stale. The
 sidecar is never replaced, so its inode is stable.
 
 The sidecar sits beside the **resolved** file, so a symlinked source is locked
 next to its target. That is also what makes a symlink and its target share one
 lock instead of two. A target outside the directories listed below gets no
-sidecar; see "Outside those directories" further down.
+new adjacent sidecar. Its runtime lock is described below.
 
 These files are created with mode `0600`, stay empty, and are **left in place
 on purpose**. memtomem never deletes them: removing a sidecar while any
@@ -877,55 +877,65 @@ memtomem process might take it re-introduces exactly the race the lock exists
 to prevent, since two processes would then lock two different files under one
 path and both believe they hold it.
 
-> **Read-only roots are not exempt (#2501).** Indexing a source under
-> `indexing.read_only_memory_dirs` still creates its sidecar beside it, so such
-> a root is not byte-for-byte untouched while it is being indexed. Two
-> consequences: the owning tool will show the sidecars, and a root on a
-> genuinely read-only mount (or a `0555` directory) cannot be indexed at all —
-> creating the sidecar fails first. A *refused* write leaves nothing behind;
-> this is about indexing, which is supposed to happen.
+Indexing a `read_only_memory_dirs` root and changing the namespaces of its
+chunks leave its directory entries untouched. This also works on a read-only
+mount or a directory with mode `0555`. An adjacent lock from an earlier
+indexing run is opened read-only and remains in place.
 
-You will see them in the directories memtomem keeps memory files in: a
-registered `memory_dirs` folder, a project's memory tier, a
-`read_only_memory_dirs` root and the upload directory, however the file was
+You will see new adjacent sidecars in writable `memory_dirs`, project memory
+tiers and the upload directory, however the file was
 indexed (the watcher, `mm index <path>`, a Reindex from the Web UI). That
 includes a source repository you registered as one of them. A directory scan
 there leaves one next to each file it selects
 for indexing, which is the overlap between `indexing.supported_extensions` and
 the extensions a chunker is registered for. With the default settings that
 overlap is the whole default list, `.md`, `.json`, `.yaml`, `.yml`, `.toml`,
-`.py`, `.js`, `.ts`, `.jsx` and `.tsx`, so an indexed code repository picks up
-sidecars next to its source files too. The code chunkers are always
-registered: without the `memtomem[code]` extra a code file is still indexed,
-and gets its sidecar, but is split differently. Naming a single file directly
-(`mm index <file>`) locks it before that check, so it leaves a sidecar even for
-an extension no chunker handles. The chunkers also support `.markdown`, `.rst`, and `.mjs`. These are opt-in:
-add the desired extensions to `indexing.supported_extensions` before scanning
-a directory. The defaults above remain unchanged.
+`.py`, `.pyi`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.mts`, `.cts`,
+`.go`, `.rs`, `.java`, `.c`, `.h`, `.cpp`, `.hpp`, `.cs`, `.kt`, `.swift`,
+`.rb` and `.sh`, so an indexed code repository picks up sidecars next to its
+source files too. The code chunkers are always registered: without the
+`memtomem[code]` extra a code file is still indexed, and gets its sidecar, but
+is split differently. Naming a single file directly (`mm index <file>`) locks it
+before that check, so it leaves a sidecar even for an extension no chunker
+handles. The chunkers also register additional opt-in extensions (`.markdown`,
+`.rst`, `.cc`, `.cxx`, `.hh`, `.hxx`, `.kts`, `.bash`, `.zsh`, plus curated
+web/infra/language code extensions such as `.php`, `.scala`, `.dart`, `.lua`,
+`.sql`, `.css`, `.html`, `.vue`, `.svelte`, `.proto`, `.tf`, `.hcl`, `.graphql`,
+`.xml`, `.zig`, `.ps1`): direct `mm index <file>` indexes them immediately,
+while directory scans and Web UI uploads require adding them to
+`indexing.supported_extensions`. Any other UTF-8 text/code extension you
+explicitly add to `indexing.supported_extensions` (for example `.txt` or `.org`)
+is routed through the generic block/line chunker automatically — note that
+`IndexEngine` rejects files with NUL bytes in the first 8,192 bytes and decodes
+non-UTF-8 text with replacement characters, so only opt in UTF-8 text/code
+extensions. Existing installations that saved an explicit
+`indexing.supported_extensions` list in `config.json` keep their curated list
+until you Reset the field in Web UI Settings or update `config.json`.
 
 Sidecars are never indexed themselves:
-`.lock` is not a supported extension.
+`.lock` is not a supported extension (nor are `.tmp` or `.bak`, which memtomem
+uses for atomic writes and backups; they are rejected on write surfaces and
+dropped with a warning if present in `config.json`).
 
-**Outside those directories, indexing creates no sidecar.** `mm index <path>`
-and the MCP `mem_index` tool accept any path, and renaming or assigning a
-namespace locks whichever files its chunks came from. For a file outside every
-configured root and the upload directory, those operations write nothing next
-to it. The lock they take for such a file is an empty file under the per-user
-runtime directory, named by a digest of the file's resolved path:
-`/tmp/memtomem-<euid>/source-locks/` on POSIX, `source-locks\` under
-`<LocalAppData>\Temp\memtomem-0\` on Windows (the directory
-[Uninstall](uninstall.md) describes).
+**Runtime locks.** `mm index <path>` and the MCP `mem_index` tool accept any
+path. Renaming or assigning a namespace locks whichever files its chunks came
+from. In a read-only or unmanaged directory these operations create no
+adjacent sidecar. Memory-file writers that acquire the adjacent sidecar take
+the same per-user runtime lock first. This includes a LangChain projection's
+first write, even if another process indexes that projection as read-only.
+The lock is named by a digest of the resolved source path in
+`/tmp/memtomem-<euid>/source-locks/` on POSIX or `source-locks\` under
+`<LocalAppData>\Temp\memtomem-0\` on Windows. If this lock cannot be
+acquired, the operation fails. Keep the runtime directory available to all
+processes of the user, and keep its locks in place while they are running.
 
-If a sidecar is already beside such a file, it is still locked as well, never
-recreated, and a symlink at that name is not followed. One can be there from
-an earlier memtomem version, or from something that writes the file under
-memtomem's lock, which still creates one: the LangGraph store's
-`add(file=...)` is an example.
-
-Two limits of the runtime-directory lock: every memtomem process must see the
-same `/tmp` (a service with a private `/tmp` does not share it), and a cleanup
-job that deletes files there while a memtomem process holds one breaks that
-one lock.
+**Sharing and upgrades.** Listing a root in `read_only_memory_dirs` explicitly
+selects existing-sidecar-only indexing. Concurrent writes to this root by a
+memtomem process outside the runtime lock's domain are **unsupported**. This
+includes older versions that use only the adjacent lock, other OS users or
+hosts, and processes with different runtime directories or mount paths.
+Pre-creating sidecars from the writable side can mitigate risk for peers
+that use them on a filesystem supporting advisory locks.
 
 **Keep them out of version control.** Add the pattern to the repository's
 `.gitignore`, or to your global excludes file
@@ -1790,8 +1800,8 @@ carry the `MEMTOMEM_` prefix.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `MEMTOMEM_LOG_LEVEL` | `INFO` | `memtomem-server` log level (`DEBUG`, `INFO`, `WARNING`, ...) |
-| `MEMTOMEM_LOG_FORMAT` | `text` | `memtomem-server` log format: `text` or `json` |
+| `MEMTOMEM_LOG_LEVEL` | `INFO` | `memtomem-server` and `mm web` log level (`DEBUG`, `INFO`, `WARNING`, ...). In `mm web`, `DEBUG` adds one `web.request` line per `/api` request |
+| `MEMTOMEM_LOG_FORMAT` | `text` | `memtomem-server` and `mm web` log format: `text` or `json` |
 | `MEMTOMEM_WIKI_PATH` | `~/.memtomem-wiki` | Override the wiki store location (ADR-0008) |
 | `MEMTOMEM_FASTEMBED_CACHE` | `~/.memtomem/cache/fastembed` | Select ONNX / `fastembed` model snapshot storage (also selectable with `FASTEMBED_CACHE_PATH`). Xet cache data stays at `HF_XET_CACHE` (default `HF_HOME/xet/`), with logs normally in its `logs/` directory; memtomem preserves Hugging Face defaults. See [Embeddings](embeddings.md#onnx-local-no-server) for log-only relocation. |
 | `MEMTOMEM_INDEX_DEBOUNCE_QUEUE` | `~/.memtomem/index_debounce_queue.json` | Test-only override of the file-watcher debounce queue file path; not meant for normal use |

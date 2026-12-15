@@ -32,10 +32,13 @@ Supported files and their chunking strategies:
 
 | File Type | Strategy |
 |-----------|----------|
-| `.md` | Heading-aware split (`#`, `##`, `###`) |
+| `.md` / `.markdown` | Heading-aware split (`#`, `##`, `###`) |
+| `.rst` | Section-header split (opt-in) |
 | `.json` / `.yaml` / `.yml` / `.toml` | Top-level key split; an oversized JSON container is divided by JSON Pointer, with small neighbouring members packed together (see [Bounded chunking](../bounded-chunking.md)) |
-| `.py` | Functions and classes (tree-sitter) |
-| `.js` / `.jsx` / `.ts` / `.tsx` | Functions and classes (tree-sitter) |
+| `.py` / `.pyi` | Functions and classes (tree-sitter) |
+| `.js` / `.jsx` / `.mjs` / `.cjs` / `.ts` / `.tsx` / `.mts` / `.cts` | Functions and classes (tree-sitter, including TSX grammar) |
+| `.go` / `.rs` / `.java` / `.c` / `.h` / `.cpp` / `.hpp` / `.cs` / `.kt` / `.swift` / `.rb` / `.sh` (+ variants `.cc`, `.cxx`, `.hh`, `.hxx`, `.kts`, `.bash`, `.zsh`) | Lossless AST symbol + inter-symbol block split (tree-sitter; `.h` retries C++ on C syntax errors; block/line fallback without `memtomem[code]`) |
+| Other opt-in code/text extensions (e.g. `.php`, `.scala`, `.sql`, `.css`, `.html`, `.tf`, `.proto`, or user-configured `.txt`/`.org`) | Generic blank-line/block split within `max_chunk_tokens` |
 
 ### Incremental re-indexing
 
@@ -489,8 +492,8 @@ Tags are persisted as a per-entry `> tags: [...]` blockquote header on the
 markdown entry and promoted to chunk metadata at index time so
 `mem_search(tag_filter=...)` can match. They apply to the chunks under the
 entry's heading, including chunks under `###` (or deeper) sub-headings inside
-`content`. Content that opens with its own `## ` heading is the exception: the
-header is written above that heading, and its chunks are not tagged. See
+`content`, and when `content` opens with its own `## ` heading the header is
+placed directly under that heading. See
 [ADR-0002](../../adr/0002-mem-add-blockquote-tags.md) for the on-disk format
 and reader/writer contract.
 

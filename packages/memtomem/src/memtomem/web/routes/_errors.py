@@ -94,8 +94,9 @@ PRIVACY_BLOCK_IMPORT_DETAIL = (
 #: namespaces before any write (``_index_path_inner``; since #2018 the SSE
 #: index stream shares that prepass, so an escaping lookup failure there
 #: also means a zero-write run), the preview is read-only, the chunk edit
-#: rolls the file back, and ``/api/add`` resolves before appending. A
-#: surface that cannot keep it does not borrow it — ``/api/reindex``
+#: uses it only when the failure came before its write or the rollback
+#: reported the file restored (#4033), and ``/api/add`` resolves before
+#: appending. A surface that cannot keep it does not borrow it — ``/api/reindex``
 #: (earlier roots really were indexed) says so in its own words. There is
 #: deliberately no app-wide handler that would hand this promise to a route
 #: that cannot keep it.
@@ -142,6 +143,40 @@ SOURCE_REPLACED_DURING_WRITE_DETAIL = (
     "The chunk's source file was replaced by another process while the request "
     "ran; the replacement was left exactly as found and nothing was written. "
     "Reindex the source and retry."
+)
+
+#: A chunk edit whose write landed, whose re-index could not read the stored
+#: namespace, and whose rollback did not put the pre-image back (#4033). One
+#: per restore outcome, worded as the MCP twin words them
+#: (``server/tools/memory_crud._rollback_error``): each says what is on disk
+#: now, because only a restore leaves the state "nothing was changed"
+#: describes. Path-free, like the siblings above.
+#:
+#: ``failed``: the restore raised, or refused a file with more than one
+#: hard-linked name (#3985). 500 — a retry is not the remedy.
+EDIT_ROLLBACK_FAILED_DETAIL = (
+    "The edit was written, but re-indexing it failed and the rollback failed too, "
+    "so the chunk's source file may still hold the edit. Check the file and the "
+    "server log before retrying."
+)
+#: ``source_replaced``: another file answers to the path now, and the rollback
+#: left it as found. Says nothing about whether the edit is in it: another
+#: writer may have copied it there. 409, as for the replacement sibling above.
+EDIT_SOURCE_REPLACED_AFTER_WRITE_DETAIL = (
+    "The edit was written, but re-indexing it failed and the chunk's source file "
+    "was replaced by another process while the request ran; the rollback left the "
+    "replacement exactly as found. Check it and reindex the source before retrying."
+)
+#: ``source_removed``: the rollback found no file at the path, and recreated
+#: none. When it went is not known — during the re-index or after — only that
+#: it was gone when the rollback looked. A moved file may hold the edit, so
+#: this is not "nothing was changed"; and what a retry answers depends on how
+#: the index kept the chunk, so it predicts nothing. 503, the status this
+#: condition had before.
+EDIT_SOURCE_REMOVED_AFTER_WRITE_DETAIL = (
+    "The edit was written, but re-indexing it failed and the chunk's source file "
+    "was missing when the rollback ran (removed or moved by another process); it "
+    "was not recreated. If it was moved, the moved file may hold the edit."
 )
 
 

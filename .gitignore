@@ -72,6 +72,8 @@ BUG_REPORT.md
 !packages/memtomem-cursor-plugin/assets/icon.png
 # The OpenClaw bundle's ClawHub catalog icon, the same image
 !packages/memtomem-openclaw-bundle/assets/icon.png
+# Baselines for tests/web/test_visual_regression.py
+!packages/memtomem/tests/web/screenshots/*.png
 main.py
 scripts/
 .agents-dev/

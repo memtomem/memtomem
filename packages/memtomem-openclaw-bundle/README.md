@@ -86,6 +86,14 @@ every agent, and `"bundle-mcp"` in a deny list blocks every MCP server, not only
 memtomem. The setting is yours to change: remove the rule for an agent that only you
 talk to.
 
+## Korean keyword search
+
+This bundle starts memtomem without the `korean` extra. If your store uses the
+Korean-optimized preset (`search.tokenizer: kiwipiepy`), the server it starts falls
+back to another tokenizer and Korean keyword search can miss notes. Running your own
+Korean-capable server next to it does not fix that. See
+[Korean keyword search with agent plugins](https://github.com/memtomem/memtomem/blob/main/docs/guides/korean-keyword-search.md) for the repair.
+
 ## Uninstall
 
 ```bash

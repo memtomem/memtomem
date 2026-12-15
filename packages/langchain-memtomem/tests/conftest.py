@@ -23,6 +23,7 @@ def isolated_home(
     home = tmp_path_factory.mktemp("home")
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("_MEMTOMEM_TEST_RUNTIME_DIR", str(home / "mm-runtime"))
     for name in list(os.environ):
         if name.startswith("MEMTOMEM_"):
             monkeypatch.delenv(name)

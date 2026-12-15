@@ -26,6 +26,7 @@ from typing import IO, TYPE_CHECKING, Any, Literal, TypedDict, cast
 
 import pathspec
 
+from memtomem.chunking.code_languages import ALL_CODE_EXTENSIONS, NEVER_INDEX_EXTENSIONS
 from memtomem.chunking.registry import ChunkerRegistry, build_chunker_registry
 from memtomem.constants import InvalidNameError, validate_writable_namespace
 from memtomem.config import (
@@ -689,6 +690,11 @@ class IndexEngine:
         # path is not, and is re-taken per call.
         self._chunk_tokenizer_path: Path | None = None
         self._registry = registry or build_chunker_registry(config)
+        if self._registry.has_dynamic_fallback:
+            # Bind a live provider so hot-reload / section replacement
+            # (``index_engine._config = new_cfg.indexing``) updates dynamic
+            # opt-in extensions immediately without a restart.
+            self._registry.bind_config_provider(lambda: self._config)
         # Level L3 of the memory-file lock order (see ``context._atomic``
         # module docstring): the per-file sidecar (L2) is acquired ABOVE this
         # lock, never below, so no path ever waits on a sidecar while holding
@@ -1336,15 +1342,13 @@ class IndexEngine:
                 chunk.created_at = chunk.metadata.entry_created_at
         return chunks
 
+    def active_extensions(self) -> frozenset[str]:
+        """Lowercase extensions currently eligible for discovery, stats, and upload."""
+        configured = frozenset(ext.lower() for ext in self._config.supported_extensions)
+        return (self._registry.supported_extensions() & configured) - NEVER_INDEX_EXTENSIONS
+
     def _chunk_projected_content(self, file_path: Path, content: str) -> list[Chunk]:
-        if self._config.hard_max_chunk_tokens and file_path.suffix.lower() in {
-            ".py",
-            ".js",
-            ".jsx",
-            ".ts",
-            ".tsx",
-            ".mjs",
-        }:
+        if self._config.hard_max_chunk_tokens and file_path.suffix.lower() in ALL_CODE_EXTENSIONS:
             from memtomem.chunking.bounded import chunk_code
 
             return chunk_code(
@@ -1546,13 +1550,15 @@ class IndexEngine:
                     opened.close()
             if result.get("mutated") and on_mutation is not None:
                 on_mutation()
-            # A held source is visible again only after the current contents
-            # have been validated/indexed. Receipt hits take this path without
-            # embedding; failed, excluded and unreadable paths keep the hold.
+            # A held source is visible again once the pass leaves its stored
+            # chunks current under the held key (a committed write or receipt
+            # hit). A post-commit AI summary refresh failure records into
+            # ``errors`` after the chunks have committed, so checking
+            # ``current`` instead of ``not errors`` lifts the hold (#3184);
+            # failed, excluded and unreadable paths never set ``current``.
             if (
                 hold_generation is not None
-                and not result.get("errors")
-                and (result["total"] or result["skipped"])
+                and result.get("current")
                 and result.get("source_key") == hold_key
             ):
                 # By the key the pass read and committed, never the path: the
@@ -1646,7 +1652,8 @@ class IndexEngine:
         # (#2130). The work path stays as the caller discovered it (see
         # ``_index_file_locked``); only the key is canonical. The sidecar's
         # parent IS the file's resolved parent, so it answers #1566 too.
-        lock_path = None if path is None else memory_lock_path(path)
+        source = None if path is None else resolve_path(path.expanduser())
+        lock_path = None if source is None else memory_lock_path(source)
 
         # Skip the sidecar when the caller already holds it (lock_held) or
         # when the parent dir is gone (#1566: a delete-by-source pass for a
@@ -1657,27 +1664,23 @@ class IndexEngine:
         # which would otherwise hold no lock at all; a migrate sidecar for a
         # missing-parent path lives in that same missing parent, so no live
         # pair-op can be mid-flight.
-        if path is None or lock_path is None or not lock_path.parent.is_dir():
+        if source is None or lock_path is None:
             async with self._index_lock:
                 return await run()
         lock_started = time.monotonic()
         async with contextlib.AsyncExitStack() as held:
-            if self._source_dir_is_managed(lock_path.parent, index_roots):
-                await held.enter_async_context(
-                    async_file_lock(lock_path, timeout=_MEMORY_SIDECAR_LOCK_BUDGET_S)
-                )
+            await held.enter_async_context(
+                async_detached_source_lock(source, timeout=_MEMORY_SIDECAR_LOCK_BUDGET_S)
+            )
+            if not lock_path.parent.is_dir():
+                async with self._index_lock:
+                    return await run()
+            remaining = max(_MEMORY_SIDECAR_LOCK_BUDGET_S - (time.monotonic() - lock_started), 0.0)
+            if self.can_create_source_sidecar(lock_path.parent, index_roots):
+                await held.enter_async_context(async_file_lock(lock_path, timeout=remaining))
             else:
-                # Any path can be indexed. Outside the directories memtomem
-                # keeps memory files in, the sidecar is not created: the
-                # detached lock is taken, then the sidecar only if some writer
-                # already left one (the lock-order block in
-                # ``context/_atomic.py`` has the rule and what it leaves open).
                 await held.enter_async_context(
-                    async_detached_source_lock(path, timeout=_MEMORY_SIDECAR_LOCK_BUDGET_S)
-                )
-                remaining = _MEMORY_SIDECAR_LOCK_BUDGET_S - (time.monotonic() - lock_started)
-                await held.enter_async_context(
-                    async_existing_memory_file_lock(path, timeout=max(remaining, 0.0))
+                    async_existing_memory_file_lock(source, timeout=remaining)
                 )
             logger.debug(
                 "source_index lock_acquired pid=%d lock_ms=%.1f",
@@ -1690,7 +1693,7 @@ class IndexEngine:
                 return await run()
 
     def _source_dir_is_managed(self, directory: Path, index_roots: IndexRoots | None) -> bool:
-        """Whether files that resolve into ``directory`` are locked beside themselves.
+        """Whether this resolved directory belongs to a managed source root.
 
         :meth:`is_managed_source` asked of the source's resolved directory
         rather than of the source. For a file the two agree: a path is under a
@@ -1705,7 +1708,7 @@ class IndexEngine:
         root that is a link and was pointed elsewhere during the walk, nor one
         path moved between ``memory_dirs`` and ``project_memory_dirs``: for the
         rest of that walk a directory the memo already called managed keeps
-        its sidecars, as :class:`IndexRoots` keeps each root as first asked.
+        that classification, as :class:`IndexRoots` keeps each root as first asked.
         Seeing either would mean resolving the roots again for every file. A
         call with no walk memo (one file, the watcher) always asks afresh.
         """
@@ -1769,6 +1772,16 @@ class IndexEngine:
         is why an unavailable mount does not turn this into an error path.
         """
         return _is_under_any_root(file_path, self._config.read_only_memory_dirs)
+
+    def can_create_source_sidecar(
+        self, directory: Path, index_roots: IndexRoots | None = None
+    ) -> bool:
+        """Whether indexing or a namespace change may create a lock in this directory."""
+        # A root can move from writable to read-only without changing the walk's
+        # combined root list. Recheck the protection even on a managed-directory cache hit.
+        return self._source_dir_is_managed(directory, index_roots) and not self.is_read_only_source(
+            directory
+        )
 
     def is_managed_source(self, file_path: Path, stored: ChunkMetadata | None = None) -> bool:
         """True when ``file_path`` resolves under a directory memtomem keeps memory files in.
@@ -2671,7 +2684,7 @@ class IndexEngine:
             if key is None:
                 retained = await asyncio.to_thread(self._retained_key, file_path)
             else:
-                retained = key if RetainRule.prepare(self._config).retains_key(key) else None
+                retained = await asyncio.to_thread(self._retained_stored_key, key)
             if retained is not None:
                 async with self._storage.transaction(wait=WRITER_WAIT_S):
                     shown = await self._storage.release_absence_hold(retained)
@@ -2695,6 +2708,20 @@ class IndexEngine:
             "mutated": held,
         }
 
+    def _retained_stored_key(self, key: str) -> str | None:
+        """``key`` if it is genuinely absent and a retain dir keeps it, else ``None``.
+
+        A dangling symlink at ``key`` is a file replaced by a link rather than a
+        vanished file, so it is held instead of released as an archive
+        (#2904, #3937).
+        """
+        try:
+            if Path(key).is_symlink():
+                return None
+        except (OSError, ValueError):
+            return None
+        return key if RetainRule.prepare(self._config).retains_key(key) else None
+
     def _retained_key(self, file_path: Path) -> str | None:
         """The stored key of ``file_path`` if a retain dir keeps it, else ``None``.
 
@@ -2703,7 +2730,7 @@ class IndexEngine:
         could otherwise release a key outside every retain dir.
         """
         key = norm_path(file_path)
-        return key if RetainRule.prepare(self._config).retains_key(key) else None
+        return self._retained_stored_key(key)
 
     async def _extract_entities_for(self, chunks: Sequence[Chunk]) -> int:
         """Rewrite ``chunk_entities`` for chunks whose content was just written.
@@ -2825,9 +2852,9 @@ class IndexEngine:
         on_mutation: Callable[[], None] | None = None,
     ) -> IndexFileResult:
         # ``read_key`` is the source's key as ``_index_file_locked`` took it,
-        # before the ``stat`` below: where the read finds something other than a
-        # regular file, a key resolved only then, or after the ``stat``, would
-        # name the target of a link put there since (#3844).
+        # before the ``stat`` below: where ``stat`` or the read cannot open the
+        # source, a key resolved only then, or after the ``stat``, would name the
+        # target of a link put there since (#3844, #3937).
         #
         # ``opened`` is the descriptor of the file ``written_source`` names,
         # already checked to be that file (``_index_file_locked``, #3320). With
@@ -2835,6 +2862,7 @@ class IndexEngine:
         # judged under ``written_source.source_path``, and every hold is keyed
         # by ``written_key``: ``file_path`` is not resolved again for any of them.
         written_key = None if written_source is None else written_source.key
+        hold_key = written_key if read_key is None else read_key
 
         # Return shape: total/indexed/skipped/deleted (ints), errors (list[str]),
         # new_chunk_ids (list[UUID]), and resolved_namespace (str | None) when
@@ -2868,9 +2896,9 @@ class IndexEngine:
             # File deleted/renamed away (NotADirectoryError: a parent component
             # was replaced by a file, so the path cannot exist) — purge its
             # stale chunks instead of a silent no-op.
-            return await self._delete_missing_source(file_path, path_scope=path_scope)
+            return await self._delete_missing_source(file_path, path_scope=path_scope, key=hold_key)
         except OSError as exc:
-            held = await self._hold_waiting(file_path, f"stat_error:{exc.errno}", key=written_key)
+            held = await self._hold_waiting(file_path, f"stat_error:{exc.errno}", key=hold_key)
             return {
                 "total": 0,
                 "indexed": 0,
@@ -3007,17 +3035,17 @@ class IndexEngine:
             return _too_large_result(file_path, exc.size)
         except (FileNotFoundError, NotADirectoryError):
             # Unlinked between stat and read (TOCTOU). (#1566)
-            return await self._delete_missing_source(file_path, path_scope=path_scope)
+            return await self._delete_missing_source(file_path, path_scope=path_scope, key=hold_key)
         except _SourceNotRegular:
             # Replaced since the ``stat`` by a directory, a pipe or a device,
-            # or by a link to one. Held rather than deleted, under ``read_key``;
+            # or by a link to one. Held rather than deleted, under ``hold_key``;
             # the next pass's ``stat`` judges what stands there. Something is at
             # the path, so a retain dir does not show it as an archive (#2833).
             return await self._delete_missing_source(
-                file_path, path_scope=path_scope, absent=False, key=read_key
+                file_path, path_scope=path_scope, absent=False, key=hold_key
             )
         except OSError as exc:
-            held = await self._hold_waiting(file_path, f"read_error:{exc.errno}", key=written_key)
+            held = await self._hold_waiting(file_path, f"read_error:{exc.errno}", key=hold_key)
             return {
                 "total": 0,
                 "indexed": 0,
@@ -4656,7 +4684,7 @@ class IndexEngine:
     def _discover_files(
         self, directory: Path, recursive: bool, *, index_roots: IndexRoots | None = None
     ) -> list[Path]:
-        supported = self._registry.supported_extensions() & self._config.supported_extensions
+        supported = self.active_extensions()
         user_spec = self._get_user_exclude_spec()
         # Every candidate is judged against every root, so normalise each root
         # once for this walk, not once per file (#2966). A caller that also
@@ -4688,7 +4716,7 @@ class IndexEngine:
             for fp in directory.rglob("*"):
                 if not fp.is_file():
                     continue
-                if fp.suffix not in supported:
+                if fp.suffix.lower() not in supported:
                     continue
                 rel = fp.relative_to(directory)
                 if any(self._is_excluded_part(part) for part in rel.parts):
@@ -4697,11 +4725,16 @@ class IndexEngine:
                     continue
                 files.append(fp)
         else:
-            for ext in supported:
-                for fp in directory.glob(f"*{ext}"):
-                    if is_excluded(fp, fp.relative_to(directory)):
-                        continue
-                    files.append(fp)
+            # Non-recursive walk intentionally lists every entry matching a
+            # supported extension without filtering via ``is_file()``, matching
+            # ``directory.glob(f"*{ext}")`` so symlink loops and replaced
+            # directories still reach the bulk paths and are held (#2906).
+            for fp in directory.iterdir():
+                if fp.suffix.lower() not in supported:
+                    continue
+                if is_excluded(fp, fp.relative_to(directory)):
+                    continue
+                files.append(fp)
         return sorted(files)
 
 

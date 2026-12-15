@@ -144,6 +144,7 @@ from markdown_it import MarkdownIt
 from markdown_it.token import Token
 
 from memtomem.models import CONSOLIDATED_SUFFIX, ORIGIN_CONSOLIDATION_POLICY
+from memtomem.storage.sqlite_helpers import sqlite_file_uri
 
 if TYPE_CHECKING:
     from memtomem.config import Mem2MemConfig
@@ -1032,7 +1033,7 @@ def _read_source_signals(
         return None
     conn: sqlite3.Connection | None = None
     try:
-        conn = sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True, timeout=5)
+        conn = sqlite3.connect(sqlite_file_uri(db, mode="ro"), uri=True, timeout=5)
         conn.execute("PRAGMA query_only=ON")
         rows = conn.execute(
             _SOURCE_SIGNALS_SQL,
@@ -1053,7 +1054,7 @@ def _read_held_source_paths(db_path: Path) -> set[str]:
         return set()
     conn: sqlite3.Connection | None = None
     try:
-        conn = sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True, timeout=5)
+        conn = sqlite3.connect(sqlite_file_uri(db, mode="ro"), uri=True, timeout=5)
         conn.execute("PRAGMA query_only=ON")
         rows = conn.execute(
             "SELECT source_file FROM held_sources UNION SELECT source_file FROM pending_source_checks"
@@ -1083,7 +1084,7 @@ def _open_readonly_db(db_path: Path) -> sqlite3.Connection | None:
         return None
     conn: sqlite3.Connection | None = None
     try:
-        conn = sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True, timeout=5)
+        conn = sqlite3.connect(sqlite_file_uri(db, mode="ro"), uri=True, timeout=5)
         conn.execute("PRAGMA query_only=ON")
     except sqlite3.DatabaseError:
         if conn is not None:
@@ -2468,10 +2469,10 @@ def _apply_fix(
     """
     import stat
 
-    from memtomem.context._atomic import _file_lock, atomic_write_text, memory_lock_path
+    from memtomem.context._atomic import atomic_write_text, writable_memory_file_lock
 
     removed: list[tuple[int, str]] = []
-    with _file_lock(memory_lock_path(index_path)):
+    with writable_memory_file_lock(index_path):
         # §5.1 — fresh, newline-preserving read (NOT read_text()).
         try:
             fresh_text = index_path.read_bytes().decode("utf-8")

@@ -166,13 +166,16 @@ function _ctxTierControls(type) {
     + ` title="${escapeHtml(t(tooltipKey))}"`
     + ` class="${_ctxTargetScope === scope ? 'active' : ''}">`
     + `${escapeHtml(t(optionKey))}</button>`;
+  const mcpNotice = type === 'mcp-servers'
+    ? `<span class="badge badge-info ctx-mcp-scope-note">${escapeHtml(t('settings.ctx.mcp_project_shared_only'))}</span>`
+    : '';
   return `<div class="ctx-tier-switcher">
     <span>${escapeHtml(t('settings.ctx.tier_filter'))}</span><span class="help-tip" data-help="${escapeHtml(t('settings.ctx.tier_glossary'))}" tabindex="0" role="img" aria-label="${escapeHtml(t('settings.ctx.tier_glossary'))}">i</span>
     <div class="ctx-tier-filter" data-type="${escapeHtml(type)}" role="group" aria-label="${escapeHtml(t('settings.ctx.tier_filter'))}">
     ${btn('user', 'settings.ctx.tier_option_user', 'settings.ctx.tier_tooltip_user')}
     ${btn('project_shared', 'settings.ctx.tier_option_project_shared', 'settings.ctx.tier_tooltip_project_shared')}
     ${btn('project_local', 'settings.ctx.tier_option_project_local', 'settings.ctx.tier_tooltip_project_local')}
-  </div>
+  </div>${mcpNotice}
   </div>`;
 }
 

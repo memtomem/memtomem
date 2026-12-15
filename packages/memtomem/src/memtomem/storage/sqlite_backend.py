@@ -94,7 +94,7 @@ from memtomem.storage.sqlite_search_ops import (  # noqa: F401
     _tags_any_param,
     _tags_any_sql,
 )
-from memtomem.storage.sqlite_source_holds_ops import SourceHoldOps
+from memtomem.storage.sqlite_source_holds_ops import SourceHoldOps, _existing_store_uri
 from memtomem.storage.sqlite_visibility import (
     NOT_WITHHELD_CHUNKS,
     VISIBLE_SOURCE_PATH,
@@ -392,6 +392,9 @@ class SqliteBackend(
         # the writer opened, as SQLite names it: spelling ``sqlite_path`` again
         # could name another file after a chdir or a symlink retarget.
         self._reader_target: str | None = None
+        # The path ``initialize`` opened, made absolute once against the cwd
+        # it read (symlinks not resolved): what ``db_path`` reports while open.
+        self._opened_path: Path | None = None
         self._active_readers: int = 0
         self._readers_drained: asyncio.Event = asyncio.Event()
         self._readers_drained.set()
@@ -430,12 +433,20 @@ class SqliteBackend(
             raise ConfigError.vetted(FILE_URI_STORE_REFUSAL)
         self._closing = False
         self._reader_target = None
+        self._opened_path = None
         stage = "parent"
         try:
+            # One read of the cwd decides every use below and ``db_path``: a
+            # relative spelling joined to the cwd again later could name another
+            # directory (#4014). Inside the ``try``, so a removed cwd is
+            # classified like any other startup failure.
+            if str(db_path) != ":memory:":
+                db_path = db_path.absolute()
             db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
 
             stage = "open"
             self._db = sqlite3.connect(str(db_path), timeout=10)
+            self._opened_path = db_path
             # SQLite's absolute, symlink-resolved name for the file it opened.
             # ``:memory:`` reports "".
             opened = next(
@@ -643,6 +654,7 @@ class SqliteBackend(
                 logger.debug("Failed to close partial write connection", exc_info=True)
             self._db = None
         self._reader_target = None
+        self._opened_path = None
 
     def _get_db(self) -> sqlite3.Connection:
         if getattr(self, "_closing", False):
@@ -1000,7 +1012,15 @@ class SqliteBackend(
         target = self._reader_target
         if target is None:
             raise StorageError("Database not initialized. Call initialize() first.")
-        rconn = sqlite3.connect(target, timeout=10, check_same_thread=False)
+        if target == ":memory:":
+            # No file: each reader stays its own private in-memory database.
+            rconn = sqlite3.connect(target, timeout=10, check_same_thread=False)
+        else:
+            # Without create permission: a store file removed while the backend
+            # is open is an error, not a new empty database at its path (#4062).
+            rconn = sqlite3.connect(
+                _existing_store_uri(target), uri=True, timeout=10, check_same_thread=False
+            )
         try:
             rconn.create_function(
                 "memtomem_source_match", 2, match_source_filter_value, deterministic=True
@@ -1185,6 +1205,7 @@ class SqliteBackend(
         # A watcher callback that outlives ``stop()`` reaches the journal writer
         # through this; once closed, it is refused instead of reopening the store.
         self._reader_target = None
+        self._opened_path = None
         if cancelled:
             raise asyncio.CancelledError
 
@@ -1339,10 +1360,16 @@ class SqliteBackend(
     def db_path(self) -> Path:
         """Filesystem path of the SQLite database file (``~`` expanded).
 
-        Mirrors how :meth:`initialize` resolves ``sqlite_path``. Used by the
-        export/import provenance marker to locate its sidecar key next to the
-        DB (``memtomem.provenance.key_path_for_db``).
+        While open, the path :meth:`initialize` opened: made absolute against
+        the working directory it had then, so a later chdir does not move it,
+        and not symlink-resolved, so the key of a symlinked database stays
+        beside the configured name (#4014). Before :meth:`initialize` and after
+        :meth:`close`, the configured spelling. Used by the export/import
+        provenance marker to locate its sidecar key next to the DB
+        (``memtomem.provenance.key_path_for_db``).
         """
+        if self._opened_path is not None:
+            return self._opened_path
         return Path(self._config.sqlite_path).expanduser()
 
     @property
@@ -3204,7 +3231,15 @@ class SqliteBackend(
             raise StorageError("Database not initialized. Call initialize() first.")
 
         def _run() -> int:
-            conn = sqlite3.connect(db_path, timeout=10)
+            if db_path == ":memory:":
+                # No file to reopen: the rebuild runs on a private memory
+                # database, as before.
+                conn = sqlite3.connect(db_path, timeout=10)
+            else:
+                # Without create permission: a store file removed while the
+                # backend is open is an error, not a new empty database at its
+                # path (#4062).
+                conn = sqlite3.connect(_existing_store_uri(db_path), uri=True, timeout=10)
             try:
                 self._check_schema_current(conn, force=True)
                 conn.execute("PRAGMA journal_mode=WAL")
@@ -3374,9 +3409,13 @@ class SqliteBackend(
         return found
 
     async def get_stats(self) -> dict[str, int]:
+        def _query(conn: sqlite3.Connection) -> tuple[int, int]:
+            total = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+            sources = conn.execute("SELECT COUNT(DISTINCT source_file) FROM chunks").fetchone()[0]
+            return total, sources
+
         async with self._lease_read_db() as db:
-            total = db.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
-            sources = db.execute("SELECT COUNT(DISTINCT source_file) FROM chunks").fetchone()[0]
+            total, sources = await self._run_read_in_thread(db, _query)
         return {"total_chunks": total, "total_sources": sources}
 
     async def get_dense_coverage(self, project_context_root: Path | None = None) -> dict[str, int]:
@@ -3407,32 +3446,42 @@ class SqliteBackend(
         to find anything before they wonder why semantic search is
         returning only BM25-flavored results.
         """
-        async with self._lease_read_db() as db:
-            if project_context_root is None:
-                total = db.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+        has_vec = self._has_vec_table
+        if project_context_root is None:
+
+            def _query_all(conn: sqlite3.Connection) -> dict[str, int]:
+                total = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
                 with_dense = 0
-                if self._has_vec_table:
-                    with_dense = db.execute(
+                if has_vec:
+                    with_dense = conn.execute(
                         "SELECT COUNT(*) FROM chunks c INNER JOIN chunks_vec v ON v.rowid = c.rowid"
                     ).fetchone()[0]
                 return {"total": total, "with_dense": with_dense}
 
-            # Scoped counts must use the same always-on context fragment
-            # ``dense_search`` applies (ADR-0011 §6), or the rollup would describe
-            # a different corpus than the search it is meant to qualify: another
-            # project's vectors would report this one as covered.
-            frag, params = scope_context_sql(None, project_context_root, column_alias="c.")
-            total = db.execute(f"SELECT COUNT(*) FROM chunks c WHERE ({frag})", params).fetchone()[
-                0
-            ]
+            async with self._lease_read_db() as db:
+                return await self._run_read_in_thread(db, _query_all)
+
+        # Scoped counts must use the same always-on context fragment
+        # ``dense_search`` applies (ADR-0011 §6), or the rollup would describe
+        # a different corpus than the search it is meant to qualify: another
+        # project's vectors would report this one as covered.
+        frag, params = scope_context_sql(None, project_context_root, column_alias="c.")
+
+        def _query_scoped(conn: sqlite3.Connection) -> dict[str, int]:
+            total = conn.execute(
+                f"SELECT COUNT(*) FROM chunks c WHERE ({frag})", params
+            ).fetchone()[0]
             with_dense = 0
-            if self._has_vec_table:
-                with_dense = db.execute(
+            if has_vec:
+                with_dense = conn.execute(
                     "SELECT COUNT(*) FROM chunks c INNER JOIN chunks_vec v ON v.rowid = c.rowid "
                     f"WHERE ({frag})",
                     params,
                 ).fetchone()[0]
             return {"total": total, "with_dense": with_dense}
+
+        async with self._lease_read_db() as db:
+            return await self._run_read_in_thread(db, _query_scoped)
 
     async def get_vector_count(self) -> int:
         """Return the raw count of rows in ``chunks_vec`` (0 when table absent).
@@ -3637,12 +3686,14 @@ class SqliteBackend(
             if exclude_hidden:
                 where += f" AND {VISIBLE_SOURCE_PATH}"
 
+        sql = (
+            f"SELECT {_CHUNK_SIZE_BUCKET_SQL} AS bucket, "
+            f"  COUNT(*) AS cnt FROM chunks {where} GROUP BY bucket"
+        )
         async with self._lease_txn_read_db() as db:
-            rows = db.execute(
-                f"SELECT {_CHUNK_SIZE_BUCKET_SQL} AS bucket, "
-                f"  COUNT(*) AS cnt FROM chunks {where} GROUP BY bucket",
-                params,
-            ).fetchall()
+            rows = await self._run_read_in_thread(
+                db, lambda conn: conn.execute(sql, params).fetchall()
+            )
         counts = {row[0]: row[1] for row in rows}
         return [{"bucket": b, "count": counts.get(b, 0)} for b in _CHUNK_SIZE_BUCKETS]
 
@@ -3677,32 +3728,33 @@ class SqliteBackend(
         visible = visible_path_sql("src.source_file")
         local, params = project_local_path_sql("src.source_file", project_local_roots)
         listed = f"{visible} AND NOT {local}"
+        if distribution:
+            # Wrapped in ``SELECT * FROM (...)`` so it reads as a read: a
+            # leading ``WITH`` could also open a write.
+            sql = (
+                "SELECT * FROM (WITH g AS MATERIALIZED ("  # nosec B608
+                f"SELECT source_file, {_CHUNK_SIZE_BUCKET_SQL} AS bucket, COUNT(*) AS n "
+                "FROM chunks GROUP BY source_file, bucket), "
+                "s AS MATERIALIZED (SELECT src.source_file, "
+                f"CASE WHEN {listed} THEN 1 ELSE 0 END AS ok FROM ("
+                "SELECT DISTINCT source_file FROM g) src) "
+                "SELECT g.bucket, SUM(g.n), SUM(g.n * s.ok) "
+                "FROM g JOIN s ON s.source_file = g.source_file GROUP BY g.bucket "
+                "UNION ALL SELECT NULL, COUNT(*), SUM(ok) FROM s)"
+            )
+        else:
+            # ``s`` is materialised: a plain subquery is flattened, and the
+            # rule then runs once for each of ``SUM(ok)`` and ``SUM(n * ok)``.
+            sql = (
+                "SELECT * FROM (WITH s AS MATERIALIZED ("  # nosec B608
+                f"SELECT src.n, CASE WHEN {listed} THEN 1 ELSE 0 END AS ok FROM ("
+                "SELECT source_file, COUNT(*) AS n FROM chunks GROUP BY source_file) src) "
+                "SELECT COUNT(*), SUM(ok), SUM(n), SUM(n * ok) FROM s)"
+            )
         async with self._lease_txn_read_db() as db:
-            if distribution:
-                # Wrapped in ``SELECT * FROM (...)`` so it reads as a read: a
-                # leading ``WITH`` could also open a write.
-                rows = db.execute(
-                    "SELECT * FROM (WITH g AS MATERIALIZED ("  # nosec B608
-                    f"SELECT source_file, {_CHUNK_SIZE_BUCKET_SQL} AS bucket, COUNT(*) AS n "
-                    "FROM chunks GROUP BY source_file, bucket), "
-                    "s AS MATERIALIZED (SELECT src.source_file, "
-                    f"CASE WHEN {listed} THEN 1 ELSE 0 END AS ok FROM ("
-                    "SELECT DISTINCT source_file FROM g) src) "
-                    "SELECT g.bucket, SUM(g.n), SUM(g.n * s.ok) "
-                    "FROM g JOIN s ON s.source_file = g.source_file GROUP BY g.bucket "
-                    "UNION ALL SELECT NULL, COUNT(*), SUM(ok) FROM s)",
-                    params,
-                ).fetchall()
-            else:
-                # ``s`` is materialised: a plain subquery is flattened, and the
-                # rule then runs once for each of ``SUM(ok)`` and ``SUM(n * ok)``.
-                rows = db.execute(
-                    "SELECT * FROM (WITH s AS MATERIALIZED ("  # nosec B608
-                    f"SELECT src.n, CASE WHEN {listed} THEN 1 ELSE 0 END AS ok FROM ("
-                    "SELECT source_file, COUNT(*) AS n FROM chunks GROUP BY source_file) src) "
-                    "SELECT COUNT(*), SUM(ok), SUM(n), SUM(n * ok) FROM s)",
-                    params,
-                ).fetchall()
+            rows = await self._run_read_in_thread(
+                db, lambda conn: conn.execute(sql, params).fetchall()
+            )
         if not distribution:
             stored_sources, listed_sources, stored_chunks, listed_chunks = rows[0]
             dist: list[dict] = []
@@ -3785,11 +3837,14 @@ class SqliteBackend(
         # Matched as ``list_chunks_by_source`` matches by default (the path is
         # normalised) and read through the same lease, so this answers for the
         # rows that listing would have returned without building a ``Chunk``
-        # for each of them.
+        # for each of them. Normalize off the event loop before leasing a DB
+        # connection so a slow mount neither blocks the loop nor holds a reader
+        # lease (#3094).
+        normalized = await asyncio.to_thread(norm_path, source_file)
         async with self._lease_txn_read_db() as db:
             row = db.execute(
                 "SELECT 1 FROM chunks WHERE source_file=? AND redaction_count != 0 LIMIT 1",
-                (norm_path(source_file),),
+                (normalized,),
             ).fetchone()
         return row is not None
 
@@ -3990,14 +4045,15 @@ class SqliteBackend(
         self,
     ) -> list[tuple[Path, int, str | None, str | None, int, int, int]]:
         """Return (path, chunk_count, last_updated, namespaces, avg_tokens, min_tokens, max_tokens)."""
+        sql = (
+            "SELECT source_file, COUNT(*), MAX(updated_at), GROUP_CONCAT(DISTINCT namespace),"
+            " CAST(AVG(LENGTH(content)/3) AS INTEGER),"
+            " MIN(LENGTH(content)/3),"
+            " MAX(LENGTH(content)/3)"
+            " FROM chunks GROUP BY source_file ORDER BY source_file"
+        )
         async with self._lease_txn_read_db() as db:
-            rows = db.execute(
-                "SELECT source_file, COUNT(*), MAX(updated_at), GROUP_CONCAT(DISTINCT namespace),"
-                " CAST(AVG(LENGTH(content)/3) AS INTEGER),"
-                " MIN(LENGTH(content)/3),"
-                " MAX(LENGTH(content)/3)"
-                " FROM chunks GROUP BY source_file ORDER BY source_file"
-            ).fetchall()
+            rows = await self._run_read_in_thread(db, lambda conn: conn.execute(sql).fetchall())
         return [
             (Path(row[0]), row[1], row[2], row[3], row[4] or 0, row[5] or 0, row[6] or 0)
             for row in rows
@@ -4115,11 +4171,12 @@ class SqliteBackend(
         if exclude_hidden:
             stored = f"substr(_memtomem_meta.key, {len(_AI_SUMMARY_KEY_PREFIX) + 1})"
             hidden_clause = f" AND {visible_path_sql(stored)}"
+        sql = f"SELECT key, value FROM _memtomem_meta WHERE key LIKE ?{hidden_clause}"  # nosec B608
+        sql_params = (f"{_AI_SUMMARY_KEY_PREFIX}%",)
         async with self._lease_read_db() as db:
-            rows = db.execute(
-                f"SELECT key, value FROM _memtomem_meta WHERE key LIKE ?{hidden_clause}",  # nosec B608
-                (f"{_AI_SUMMARY_KEY_PREFIX}%",),
-            ).fetchall()
+            rows = await self._run_read_in_thread(
+                db, lambda conn: conn.execute(sql, sql_params).fetchall()
+            )
         result: dict[str, dict] = {}
         for key, value in rows:
             path = key[len(_AI_SUMMARY_KEY_PREFIX) :]
@@ -4178,21 +4235,24 @@ class SqliteBackend(
             # the chunk's.
             ns_frag, ns_params = namespace_sql(namespace_filter)
         ns_clause = f"AND ({ns_frag}) " if ns_frag else ""
+        sql = (
+            "SELECT value, COUNT(*) as cnt "
+            "FROM chunks c, json_each(c.tags) "
+            # Held sources are out of the counts like they are out of search:
+            # a tag only held chunks carry would otherwise list a tag no
+            # query can return, and name it in query expansion.
+            f"WHERE {scope_frag} {ns_clause}{_VISIBLE_SOURCE_C} "  # nosec B608
+            # ``value ASC`` breaks count ties deterministically so tag-strategy
+            # query expansion (which truncates to max_terms) is order-stable
+            # across runs — a replay-determinism requirement (#1802). Completes
+            # the #516/#1817 tie-break series for the tags leg.
+            "GROUP BY value ORDER BY cnt DESC, value ASC"
+        )
+        sql_params = scope_params + ns_params
         async with self._lease_read_db() as db:
-            rows = db.execute(
-                "SELECT value, COUNT(*) as cnt "
-                "FROM chunks c, json_each(c.tags) "
-                # Held sources are out of the counts like they are out of search:
-                # a tag only held chunks carry would otherwise list a tag no
-                # query can return, and name it in query expansion.
-                f"WHERE {scope_frag} {ns_clause}{_VISIBLE_SOURCE_C} "  # nosec B608
-                # ``value ASC`` breaks count ties deterministically so tag-strategy
-                # query expansion (which truncates to max_terms) is order-stable
-                # across runs — a replay-determinism requirement (#1802). Completes
-                # the #516/#1817 tie-break series for the tags leg.
-                "GROUP BY value ORDER BY cnt DESC, value ASC",
-                scope_params + ns_params,
-            ).fetchall()
+            rows = await self._run_read_in_thread(
+                db, lambda conn: conn.execute(sql, sql_params).fetchall()
+            )
         return [(row[0], row[1]) for row in rows]
 
     async def increment_access(self, chunk_ids: Sequence[UUID]) -> None:

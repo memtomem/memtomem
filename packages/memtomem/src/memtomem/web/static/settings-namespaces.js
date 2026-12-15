@@ -143,9 +143,21 @@ async function _loadNamespaceDropdowns(gen) {
         });
         sel.appendChild(optgroup);
       });
-      if (current) {
-        sel.value = current;
-        if (sel.value !== current) sel.value = '';
+      const desired = (id === 'ns-filter' && STATE.pendingUrlNs) ? STATE.pendingUrlNs : current;
+      if (desired) {
+        sel.value = desired;
+        if (sel.value !== desired) sel.value = '';
+      }
+      if (id === 'ns-filter' && STATE.pendingUrlNs) {
+        const applied = sel.value === STATE.pendingUrlNs;
+        STATE.pendingUrlNs = null;
+        if (applied && typeof _updateFilterCountBadge === 'function') _updateFilterCountBadge();
+        if (STATE.pendingUrlSearch) {
+          STATE.pendingUrlSearch = false;
+          if (typeof _hasSearchAxis === 'function' && _hasSearchAxis() && typeof doSearch === 'function') {
+            doSearch();
+          }
+        }
       }
     });
     _namespaceDropdownsLoaded = true;
@@ -203,13 +215,15 @@ function _buildNsCard(ns, defaultNs) {
 
   const editBtn = document.createElement('button');
   editBtn.className = 'btn-ghost btn-xs';
-  editBtn.textContent = 'Edit';
+  editBtn.dataset.i18n = 'settings.ns.edit_btn';
+  editBtn.textContent = t('settings.ns.edit_btn');
   editBtn.addEventListener('click', () => editNamespaceMeta(ns, card));
 
   const sourcesBtn = document.createElement('button');
   sourcesBtn.className = 'btn-ghost btn-xs';
-  sourcesBtn.textContent = 'Sources';
-  sourcesBtn.title = `View sources in namespace '${ns.namespace}'`;
+  sourcesBtn.dataset.i18n = 'nav.sources';
+  sourcesBtn.textContent = t('nav.sources');
+  sourcesBtn.title = t('settings.ns.view_sources_title', { name: ns.namespace });
   sourcesBtn.addEventListener('click', () => navigateToSourcesByNs(ns.namespace));
 
   actions.appendChild(sourcesBtn);
@@ -222,14 +236,15 @@ function _buildNsCard(ns, defaultNs) {
   if (STATE.uiMode === 'dev') {
     const renameBtn = document.createElement('button');
     renameBtn.className = 'btn-ghost btn-xs';
-    renameBtn.textContent = 'Rename';
-    renameBtn.addEventListener('click', () => renameNamespace(ns.namespace));
+    renameBtn.dataset.i18n = 'settings.ns.rename_btn';
+    renameBtn.textContent = t('settings.ns.rename_btn');
+    renameBtn.addEventListener('click', () => renameNamespace(ns.namespace, card));
 
     const delBtn = document.createElement('button');
     delBtn.className = 'btn-danger btn-xs';
     delBtn.dataset.i18n = 'common.delete';
     delBtn.textContent = t('common.delete');
-    delBtn.addEventListener('click', () => deleteNamespace(ns.namespace));
+    delBtn.addEventListener('click', () => deleteNamespace(ns.namespace, delBtn));
 
     actions.appendChild(renameBtn);
     actions.appendChild(delBtn);
@@ -274,14 +289,19 @@ async function loadNamespacesTab() {
       const header = document.createElement('div');
       header.className = 'ns-group-header';
       header.setAttribute('role', 'button');
+      header.setAttribute('tabindex', '0');
       header.setAttribute('aria-expanded', 'true');
       header.innerHTML = `<span class="ns-group-chevron">&#9660;</span>`
         + `<span class="ns-group-name">${escapeHtml(g.prefix)}</span>`
         + `<span class="badge badge-blue">${g.members.length}</span>`
         + `<span class="ns-group-chunks">${t('settings.ns.group_chunks', { count: g.totalChunks })}</span>`;
-      header.addEventListener('click', () => {
+      const toggleGroup = () => {
         group.classList.toggle('collapsed');
         header.setAttribute('aria-expanded', String(!group.classList.contains('collapsed')));
+      };
+      header.addEventListener('click', toggleGroup);
+      header.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggleGroup(); }
       });
 
       const items = document.createElement('div');
@@ -309,17 +329,17 @@ function editNamespaceMeta(ns, card) {
   form.className = 'ns-edit-form';
   form.innerHTML = `
     <div class="ns-edit-row">
-      <label>Description</label>
-      <input type="text" class="ns-edit-desc" value="${escapeAttr(ns.description || '')}" placeholder="Add a description..." />
+      <label>${escapeHtml(t('settings.ns.desc_label'))}</label>
+      <input type="text" class="ns-edit-desc" value="${escapeAttr(ns.description || '')}" placeholder="${escapeAttr(t('settings.ns.desc_placeholder'))}" />
     </div>
     <div class="ns-edit-row">
-      <label>Color</label>
+      <label>${escapeHtml(t('settings.ns.color_label'))}</label>
       <input type="color" class="ns-edit-color" value="${safeCssColor(ns.color, '#808080')}" />
-      <button class="btn-ghost btn-xs ns-edit-reset-color">Reset</button>
+      <button type="button" class="btn-ghost btn-xs ns-edit-reset-color">${escapeHtml(t('common.reset'))}</button>
     </div>
     <div class="ns-edit-actions">
-      <button class="btn-ghost btn-xs ns-edit-cancel" data-i18n="common.cancel">${t('common.cancel')}</button>
-      <button class="btn-primary btn-xs ns-edit-save" data-i18n="common.save">${t('common.save')}</button>
+      <button type="button" class="btn-ghost btn-xs ns-edit-cancel" data-i18n="common.cancel">${escapeHtml(t('common.cancel'))}</button>
+      <button type="button" class="btn-primary btn-xs ns-edit-save" data-i18n="common.save">${escapeHtml(t('common.save'))}</button>
     </div>
   `;
 
@@ -337,12 +357,14 @@ function editNamespaceMeta(ns, card) {
   });
   form.querySelector('.ns-edit-color').addEventListener('input', markColorTouched);
   form.querySelector('.ns-edit-color').addEventListener('change', markColorTouched);
-  form.querySelector('.ns-edit-save').addEventListener('click', async () => {
+  const saveBtn = form.querySelector('.ns-edit-save');
+  saveBtn.addEventListener('click', async () => {
     const desc = form.querySelector('.ns-edit-desc').value.trim();
     const colorVal = form.querySelector('.ns-edit-color').value;
     const body = { description: desc };
     // Default gray means "no color", so it clears the stored one.
     if (colorTouched) body.color = colorVal === '#808080' ? '' : colorVal;
+    btnLoading(saveBtn, true);
     try {
       await api('PATCH', `/api/namespaces/${encodeURIComponent(ns.namespace)}`, body);
       showToast(t('toast.ns_updated'), 'success');
@@ -361,6 +383,8 @@ function editNamespaceMeta(ns, card) {
         return;
       }
       showToast(t('toast.error', { error: err.message }), 'error');
+    } finally {
+      btnLoading(saveBtn, false);
     }
   });
 
@@ -368,28 +392,64 @@ function editNamespaceMeta(ns, card) {
   form.querySelector('.ns-edit-desc').focus();
 }
 
-async function renameNamespace(oldName) {
-  const newName = prompt('New namespace name:', oldName);
-  if (!newName || newName === oldName) return;
-  try {
-    await api('POST', `/api/namespaces/${encodeURIComponent(oldName)}/rename`, { new_name: newName });
-    showToast(t('toast.ns_renamed', { oldName, newName }), 'success');
-    STATE.lastResults.forEach(r => { if (r.chunk.namespace === oldName) r.chunk.namespace = newName; });
-    if (STATE.lastResults.length) renderResults(STATE.lastResults);
-    loadNamespacesTab();
-    loadNamespaceDropdowns();
-  } catch (err) {
-    showToast(t('toast.rename_failed', { error: err.message }), 'error');
+async function renameNamespace(oldName, card) {
+  if (card) {
+    const existing = card.querySelector('.ns-rename-form');
+    if (existing) { existing.remove(); return; }
+    const form = document.createElement('div');
+    form.className = 'ns-edit-form ns-rename-form';
+    form.innerHTML = `
+      <div class="ns-edit-row">
+        <label>${escapeHtml(t('settings.ns.rename_label'))}</label>
+        <input type="text" class="ns-rename-input" value="${escapeAttr(oldName)}" autocomplete="off" spellcheck="false" />
+      </div>
+      <div class="ns-edit-actions">
+        <button type="button" class="btn-ghost btn-xs ns-rename-cancel">${escapeHtml(t('common.cancel'))}</button>
+        <button type="button" class="btn-primary btn-xs ns-rename-save">${escapeHtml(t('settings.ns.rename_btn'))}</button>
+      </div>
+    `;
+    const input = form.querySelector('.ns-rename-input');
+    const cancelBtn = form.querySelector('.ns-rename-cancel');
+    const saveBtn = form.querySelector('.ns-rename-save');
+    const submit = async () => {
+      const newName = (input.value || '').trim();
+      if (!newName || newName === oldName) { form.remove(); return; }
+      btnLoading(saveBtn, true);
+      try {
+        await api('POST', `/api/namespaces/${encodeURIComponent(oldName)}/rename`, { new_name: newName });
+        showToast(t('toast.ns_renamed', { oldName, newName }), 'success');
+        STATE.lastResults.forEach(r => { if (r.chunk.namespace === oldName) r.chunk.namespace = newName; });
+        if (STATE.lastResults.length) renderResults(STATE.lastResults);
+        loadNamespacesTab();
+        loadNamespaceDropdowns();
+      } catch (err) {
+        showToast(t('toast.rename_failed', { error: err.message }), 'error');
+      } finally {
+        btnLoading(saveBtn, false);
+      }
+    };
+    cancelBtn.addEventListener('click', () => form.remove());
+    saveBtn.addEventListener('click', submit);
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); submit(); }
+      else if (e.key === 'Escape') { e.preventDefault(); form.remove(); }
+    });
+    card.appendChild(form);
+    input.focus();
+    input.select();
+    return;
   }
 }
 
-async function deleteNamespace(name) {
+async function deleteNamespace(name, triggerBtn) {
   const ok = await showConfirm({
     title: t('confirm.ns_delete_title'),
     message: t('confirm.ns_delete_msg', { name }),
     confirmText: t('common.delete'),
+    danger: true,
   });
   if (!ok) return;
+  if (triggerBtn) btnLoading(triggerBtn, true);
   try {
     const data = await api('DELETE', `/api/namespaces/${encodeURIComponent(name)}`);
     showToast(t('toast.ns_deleted', { count: data.deleted, name }), 'success');
@@ -401,6 +461,8 @@ async function deleteNamespace(name) {
     loadStats();
   } catch (err) {
     showToast(t('toast.delete_failed', { error: err.message }), 'error');
+  } finally {
+    if (triggerBtn) btnLoading(triggerBtn, false);
   }
 }
 
@@ -455,32 +517,30 @@ window.addEventListener('langchange', _syncSaveStar);
 // ═══════════════════════════════════════════════════════════════════════════
 
 let _relatedResults = [];
+let _pendingRelated = null;
+let _relatedLoadedForId = null;
 
-const _loadRelated = debounce(async function _loadRelatedChunks(chunkId, content) {
-  const panel = qs('related-panel');
+async function _loadRelatedChunks(chunkId, content) {
   const list = qs('related-list');
   const preview = qs('related-preview');
-  const chevron = qs('related-chevron');
   const countEl = qs('related-count');
   _relatedResults = [];
-  hide(list); hide(preview);
-  chevron.classList.remove('open');
-  countEl.textContent = '';
-  show(panel);
+  hide(preview);
+  countEl.textContent = '…';
+  if (list) panelLoading(list);
   try {
     const query = content.slice(0, 300);
     const params = new URLSearchParams({ q: query, top_k: 6 });
     const data = await api('GET', `/api/search?${params}`);
+    if (!_pendingRelated || String(_pendingRelated.chunkId) !== String(chunkId)) return;
     _relatedResults = (data.results || []).filter(r => String(r.chunk.id) !== String(chunkId)).slice(0, 5);
-    countEl.textContent = _relatedResults.length || '';
-    if (!_relatedResults.length) {
-      countEl.textContent = '0';
-    }
+    _relatedLoadedForId = String(chunkId);
+    countEl.textContent = String(_relatedResults.length);
     _renderRelatedList();
   } catch {
     countEl.textContent = '!';
   }
-}, 500);
+}
 
 function _renderRelatedList() {
   const list = qs('related-list');
@@ -570,13 +630,16 @@ async function _settleRelatedFrontmatter(chunk, contentEl) {
   contentEl.innerHTML = _markdownHtml(chunk.content, null);
 }
 
-// Toggle related list open/close
+// Toggle related list open/close — fetches lazily on first expand for the active chunk.
 qs('related-toggle').addEventListener('click', () => {
   const list = qs('related-list');
   const chevron = qs('related-chevron');
   if (list.hidden) {
     show(list);
     chevron.classList.add('open');
+    if (_pendingRelated && _relatedLoadedForId !== String(_pendingRelated.chunkId)) {
+      _loadRelatedChunks(_pendingRelated.chunkId, _pendingRelated.content);
+    }
   } else {
     hide(list);
     hide(qs('related-preview'));
@@ -584,11 +647,23 @@ qs('related-toggle').addEventListener('click', () => {
   }
 });
 
-// Hook into showDetail to auto-load related chunks
+// Hook into showDetail to prepare related panel without firing an eager /api/search
 const _origShowDetail = showDetail;
 showDetail = function(r) {
   _origShowDetail(r);
-  _loadRelated(r.chunk.id, r.chunk.content);
+  _pendingRelated = { chunkId: r.chunk.id, content: r.chunk.content || '' };
+  _relatedLoadedForId = null;
+  _relatedResults = [];
+  const panel = qs('related-panel');
+  const list = qs('related-list');
+  const preview = qs('related-preview');
+  const chevron = qs('related-chevron');
+  const countEl = qs('related-count');
+  if (list) hide(list);
+  if (preview) hide(preview);
+  if (chevron) chevron.classList.remove('open');
+  if (countEl) countEl.textContent = '';
+  if (panel) show(panel);
 };
 
 // Compare removed — use dedup tab for chunk comparison
@@ -692,6 +767,16 @@ _renderNsChart = function(namespaces) {
 // Phase 4a: Command Palette (Cmd+K)
 // ═══════════════════════════════════════════════════════════════════════════
 
+function _cmdRunSearch(query) {
+  activateTab('search');
+  const inp = qs('search-input');
+  if (inp) {
+    inp.value = query;
+    inp.focus();
+  }
+  if (typeof doSearch === 'function') doSearch();
+}
+
 function _buildCommands() {
   // Only list destinations the current mode actually exposes — otherwise Simple
   // mode (S2.2) would offer Tags / Timeline / Dedup / Export commands that just
@@ -705,39 +790,172 @@ function _buildCommands() {
     typeof _visibleSettingsSections === 'function' ? _visibleSettingsSections() : [],
   );
   const tabs = [
-    { icon: '🏠', label: t('cmd.nav.home'), action: () => activateTab('home'), hint: '1', tab: 'home' },
-    { icon: '🔍', label: t('cmd.nav.search'), action: () => activateTab('search'), hint: '2', tab: 'search' },
-    { icon: '📁', label: t('cmd.nav.sources'), action: () => activateTab('sources'), hint: '3', tab: 'sources' },
-    { icon: '📥', label: t('cmd.nav.index'), action: () => activateTab('index'), hint: '4', tab: 'index' },
-    { icon: '🏷', label: t('cmd.nav.tags'), action: () => activateTab('tags'), hint: '5', tab: 'tags' },
-    { icon: '📅', label: t('cmd.nav.timeline'), action: () => activateTab('timeline'), hint: '6', tab: 'timeline' },
-    { icon: '⚙', label: t('cmd.nav.settings'), action: () => activateTab('settings'), hint: '7', tab: 'settings' },
+    { icon: 'home', label: t('cmd.nav.home'), keywords: 'home dashboard overview 홈 대시보드', action: () => activateTab('home'), hint: '1', tab: 'home' },
+    { icon: 'search', label: t('cmd.nav.search'), keywords: 'search find query semantic 검색 찾기', action: () => activateTab('search'), hint: '2', tab: 'search' },
+    { icon: 'folder', label: t('cmd.nav.sources'), keywords: 'sources files directories folders 소스 파일 폴더', action: () => activateTab('sources'), hint: '3', tab: 'sources' },
+    { icon: 'refresh', label: t('cmd.nav.connections'), keywords: 'connections context gateway sync mcp skills hooks wiki 연결 게이트웨이', action: () => activateTab('context-gateway'), hint: '4', tab: 'context-gateway' },
+    { icon: 'download', label: t('cmd.nav.index'), keywords: 'index add compose upload folder 인덱스 추가 업로드 작성', action: () => activateTab('index'), hint: '5', tab: 'index' },
+    { icon: 'tag', label: t('cmd.nav.tags'), keywords: 'tags autotag label 태그 자동태그', action: () => activateTab('tags'), hint: '6', tab: 'tags' },
+    { icon: 'clock', label: t('cmd.nav.timeline'), keywords: 'timeline history activity calendar 타임라인 이력', action: () => activateTab('timeline'), hint: '7', tab: 'timeline' },
+    { icon: 'sliders', label: t('cmd.nav.settings'), keywords: 'settings config preferences options 설정 구성', action: () => activateTab('settings'), hint: '8', tab: 'settings' },
   ].filter(c => visibleTabs.has(c.tab));
 
+  const connections = [
+    { icon: 'refresh', label: t('cmd.open.ctx_overview'), keywords: 'gateway overview push sync 연결 개요', action: () => switchSettingsSection('ctx-overview'), section: 'ctx-overview' },
+    { icon: 'globe', label: t('cmd.open.ctx_global'), keywords: 'global user library pull 전역 라이브러리', action: () => switchSettingsSection('ctx-global'), section: 'ctx-global' },
+    { icon: 'folder', label: t('cmd.open.ctx_projects'), keywords: 'projects portal multi-project 프로젝트 포털', action: () => switchSettingsSection('ctx-projects'), section: 'ctx-projects' },
+    { icon: 'puzzle', label: t('cmd.open.ctx_skills'), keywords: 'skills workflows 스킬', action: () => switchSettingsSection('ctx-skills'), section: 'ctx-skills' },
+    { icon: 'command', label: t('cmd.open.ctx_commands'), keywords: 'commands slash 커맨드 슬래시', action: () => switchSettingsSection('ctx-commands'), section: 'ctx-commands' },
+    { icon: 'bot', label: t('cmd.open.ctx_agents'), keywords: 'agents subagents 에이전트 서브에이전트', action: () => switchSettingsSection('ctx-agents'), section: 'ctx-agents' },
+    { icon: 'plug', label: t('cmd.open.ctx_mcp_servers'), keywords: 'mcp servers json tool 서버', action: () => switchSettingsSection('ctx-mcp-servers'), section: 'ctx-mcp-servers' },
+    { icon: 'webhook', label: t('cmd.open.hooks_sync'), keywords: 'hooks lifecycle sync 훅', action: () => switchSettingsSection('hooks-sync'), section: 'hooks-sync' },
+    { icon: 'book', label: t('cmd.open.ctx_wiki'), keywords: 'wiki git canonical 위키', action: () => switchSettingsSection('ctx-wiki'), section: 'ctx-wiki' },
+  ].filter(c => visibleSections.has(c.section));
+
   const settings = [
-    { icon: '🔧', label: t('cmd.open.config'), action: () => { activateTab('settings'); switchSettingsSection('config'); }, section: 'config' },
-    { icon: '📋', label: t('cmd.open.dedup'), action: () => { activateTab('settings'); switchSettingsSection('dedup'); }, section: 'dedup' },
-    { icon: '📦', label: t('cmd.open.export_import'), action: () => { activateTab('settings'); switchSettingsSection('export'); }, section: 'export' },
+    { icon: 'sliders', label: t('cmd.open.config'), keywords: 'config embedding db storage 구성 임베딩', action: () => { activateTab('settings'); switchSettingsSection('config'); }, section: 'config' },
+    { icon: 'layers', label: t('cmd.open.namespaces'), keywords: 'namespaces groups 네임스페이스', action: () => { activateTab('settings'); switchSettingsSection('namespaces'); }, section: 'namespaces' },
+    { icon: 'broom', label: t('cmd.open.dedup'), keywords: 'dedup deduplicate duplicates 중복 정리', action: () => { activateTab('settings'); switchSettingsSection('dedup'); }, section: 'dedup' },
+    { icon: 'hourglass', label: t('cmd.open.decay'), keywords: 'decay age-out expire 만료 정리', action: () => { activateTab('settings'); switchSettingsSection('decay'); }, section: 'decay' },
+    { icon: 'arrow-up-down', label: t('cmd.open.export_import'), keywords: 'export import backup json 내보내기 가져오기 백업', action: () => { activateTab('settings'); switchSettingsSection('export'); }, section: 'export' },
+    { icon: 'warning', label: t('cmd.open.reset'), keywords: 'reset danger wipe database 초기화', action: () => { activateTab('settings'); switchSettingsSection('reset'); }, section: 'reset' },
+    { icon: 'play', label: t('cmd.open.sessions'), keywords: 'sessions episodic history 세션', action: () => { activateTab('settings'); switchSettingsSection('harness-sessions'); }, section: 'harness-sessions' },
+    { icon: 'target', label: t('cmd.open.search_runs'), keywords: 'search runs feedback 검색 실행', action: () => { activateTab('settings'); switchSettingsSection('harness-search-runs'); }, section: 'harness-search-runs' },
+    { icon: 'sparkles', label: t('cmd.open.quality'), keywords: 'quality lab eval replay 품질', action: () => { activateTab('settings'); switchSettingsSection('harness-quality'); }, section: 'harness-quality' },
+    { icon: 'edit', label: t('cmd.open.working_memory'), keywords: 'scratch working memory kv 작업 메모리', action: () => { activateTab('settings'); switchSettingsSection('harness-scratch'); }, section: 'harness-scratch' },
+    { icon: 'scroll', label: t('cmd.open.procedures'), keywords: 'procedures recipes 절차', action: () => { activateTab('settings'); switchSettingsSection('harness-procedures'); }, section: 'harness-procedures' },
+    { icon: 'activity', label: t('cmd.open.health'), keywords: 'health watchdog status 상태', action: () => { activateTab('settings'); switchSettingsSection('harness-health'); }, section: 'harness-health' },
+    { icon: 'shield', label: t('cmd.open.redaction'), keywords: 'redaction privacy secrets 비밀정보', action: () => { activateTab('settings'); switchSettingsSection('redaction'); }, section: 'redaction' },
   ].filter(c => visibleSections.has(c.section));
 
   const actions = [
-    { icon: '🔍', label: t('cmd.action.focus_search'), action: () => { activateTab('search'); qs('search-input').focus(); }, hint: '/' },
-    { icon: '🌗', label: t('cmd.action.toggle_theme'), action: () => qs('theme-toggle').click() },
-    { icon: '⌨', label: t('cmd.action.keyboard_shortcuts'), action: () => window.openShortcutsModal(), hint: '?' },
+    { icon: 'search', label: t('cmd.action.focus_search'), keywords: 'search query 검색', action: () => { activateTab('search'); qs('search-input')?.focus(); }, hint: '/' },
+    { icon: 'edit', label: t('cmd.action.new_memory'), keywords: 'new add compose note write 새 기억 작성', action: () => { activateTab('index'); qs('index-mode-compose')?.click(); qs('add-content')?.focus(); } },
+    { icon: 'folder', label: t('cmd.action.index_folder'), keywords: 'index folder scan directory 폴더 인덱싱', action: () => { activateTab('index'); qs('index-mode-folder')?.click(); qs('index-path')?.focus(); } },
+    { icon: 'layers', label: t('cmd.action.toggle_app_mode'), keywords: 'simple advanced mode 간단히 고급 모드', action: () => qs('app-mode-toggle')?.click() },
+    { icon: 'globe', label: t('cmd.action.toggle_lang'), keywords: 'language english korean en ko 언어 한국어 영어', action: () => qs('lang-toggle')?.click() },
+    { icon: 'moon', label: t('cmd.action.toggle_theme'), keywords: 'theme dark light mode 테마 다크 라이트', action: () => qs('theme-toggle')?.click() },
+    { icon: 'sparkles', label: t('cmd.action.toggle_help'), keywords: 'help hints tips 도움말', action: () => qs('help-toggle')?.click(), hint: 'h' },
+    { icon: 'sliders', label: t('cmd.action.preferences'), keywords: 'preferences default tab top-k 기본 설정', action: () => window.openSettingsModal?.() },
+    { icon: 'keyboard', label: t('cmd.action.keyboard_shortcuts'), keywords: 'shortcuts keys hotkeys 단축키', action: () => window.openShortcutsModal?.(), hint: '?' },
   ];
 
-  // Dynamic: recent sources, from Home's snapshot, which each dashboard load
-  // refreshes. The Sources tab's list is its own and no longer shared (#2571).
-  const sources = (STATE.homeSources || []).slice(0, 5).map(s => ({
-    icon: '📄', label: t('cmd.open_source', { name: basename(s.path) }), action: () => _navigateToSource(s.path), hint: 'source',
+  // Saved searches (up to 5) & Recent searches (up to 5)
+  const rawSaved = (typeof _getSavedQueries === 'function' ? _getSavedQueries() : [])
+    .slice(0, 5)
+    .filter(sq => sq && sq.q);
+  const savedQueries = rawSaved.map(sq => ({
+    icon: 'star-filled',
+    label: sq.label || sq.q,
+    keywords: `saved search ${sq.q} 저장된 검색`,
+    action: () => _cmdRunSearch(sq.q),
+    hint: 'saved',
+  }));
+
+  const savedSet = new Set(rawSaved.map(sq => sq.q));
+  const recentSearches = (typeof _loadHistory === 'function' ? _loadHistory() : [])
+    .filter(q => q && !savedSet.has(q))
+    .slice(0, 5)
+    .map(q => ({
+      icon: 'clock',
+      label: t('cmd.run_search', { query: q }),
+      keywords: `recent search ${q} 최근 검색`,
+      action: () => _cmdRunSearch(q),
+    }));
+
+  // Dynamic: recent sources from Home snapshot or already-loaded Sources cache
+  // (sorted by latest_updated_at desc when falling back to STATE.allSources).
+  let recentSourceList = STATE.homeSources || [];
+  if (!recentSourceList.length && Array.isArray(STATE.allSources) && STATE.allSources.length) {
+    recentSourceList = [...STATE.allSources].sort((a, b) =>
+      String(b.latest_updated_at || '').localeCompare(String(a.latest_updated_at || '')),
+    );
+  }
+  const sources = recentSourceList.slice(0, 5).map(s => ({
+    icon: 'file-text',
+    label: t('cmd.open_source', { name: basename(s.path) }),
+    keywords: `${s.path} source 소스`,
+    action: () => _navigateToSource(s.path),
+    hint: 'source',
   }));
 
   return [
     { group: t('cmd.group.navigation'), items: tabs },
+    ...(connections.length ? [{ group: t('cmd.group.connections'), items: connections }] : []),
     { group: t('cmd.group.settings'), items: settings },
     { group: t('cmd.group.actions'), items: actions },
+    ...(savedQueries.length ? [{ group: t('cmd.group.saved_searches'), items: savedQueries }] : []),
+    ...(recentSearches.length ? [{ group: t('cmd.group.recent_searches'), items: recentSearches }] : []),
     ...(sources.length ? [{ group: t('cmd.group.recent_sources'), items: sources }] : []),
   ];
+}
+
+function _cmdScoreMatch(cmd, groupName, query) {
+  if (!query) return { score: 1, positions: null };
+  const label = cmd.label || '';
+  const chars = Array.from(label);
+  const lowerChars = chars.map(c => c.toLowerCase());
+  const qChars = Array.from(query);
+  // Contiguous code-point substring match
+  if (qChars.length && qChars.length <= lowerChars.length) {
+    for (let start = 0; start <= lowerChars.length - qChars.length; start++) {
+      let ok = true;
+      for (let j = 0; j < qChars.length; j++) {
+        if (lowerChars[start + j] !== qChars[j]) { ok = false; break; }
+      }
+      if (ok) {
+        const bonus = start === 0 ? 40 : 20;
+        return { score: 100 + bonus - start, ranges: [start, start + qChars.length] };
+      }
+    }
+  }
+  // Subsequence fuzzy match on label (code-point aligned)
+  let qi = 0;
+  let score = 0;
+  let consecutive = 0;
+  const matched = [];
+  for (let i = 0; i < lowerChars.length && qi < qChars.length; i++) {
+    if (lowerChars[i] === qChars[qi]) {
+      matched.push(i);
+      qi++;
+      consecutive++;
+      score += 5 + consecutive * 3;
+    } else {
+      consecutive = 0;
+    }
+  }
+  if (qi === qChars.length) return { score: 40 + score, positions: matched };
+  // Keyword / group fallback
+  const hay = `${cmd.keywords || ''} ${groupName || ''}`.toLowerCase();
+  if (hay.includes(query)) return { score: 25 };
+  return null;
+}
+
+function _cmdHighlightLabel(label, match) {
+  if (!match) return escapeHtml(label);
+  const chars = Array.from(label || '');
+  if (match.ranges) {
+    const [s, e] = match.ranges;
+    return `${escapeHtml(chars.slice(0, s).join(''))}<mark>${escapeHtml(chars.slice(s, e).join(''))}</mark>${escapeHtml(chars.slice(e).join(''))}`;
+  }
+  if (match.positions && match.positions.length) {
+    const posSet = new Set(match.positions);
+    let out = '';
+    for (let i = 0; i < chars.length; i++) {
+      const ch = escapeHtml(chars[i]);
+      out += posSet.has(i) ? `<mark>${ch}</mark>` : ch;
+    }
+    return out;
+  }
+  return escapeHtml(label);
+}
+
+function _cmdIconHtml(icon) {
+  if (typeof window.uiIconForEmoji === 'function') {
+    const svg = window.uiIconForEmoji(icon, 'ui-icon-sm');
+    if (svg) return svg;
+  }
+  return escapeHtml(icon || '');
 }
 
 let _cmdPaletteRelease = null;
@@ -753,62 +971,83 @@ function _openCmdPalette() {
     focusables: () => [qs('cmd-input')],
   });
   input.value = '';
+  input.setAttribute('aria-expanded', 'true');
   input.focus();
   _renderCmdList('');
 }
 
 function _closeCmdPalette() {
   STATE.cmdPaletteOpen = false;
+  const input = qs('cmd-input');
+  if (input) {
+    input.setAttribute('aria-expanded', 'false');
+    input.removeAttribute('aria-activedescendant');
+  }
   hide(qs('cmd-palette'));
   if (_cmdPaletteRelease) { _cmdPaletteRelease(); _cmdPaletteRelease = null; }
 }
 
 window.openCmdPalette = _openCmdPalette;
 window.registerModalCloser(qs('cmd-palette'), _closeCmdPalette);
+qs('cmd-palette-trigger')?.addEventListener('click', _openCmdPalette);
+
+function _setCmdActiveItem(list, el) {
+  const input = qs('cmd-input');
+  list.querySelectorAll('.cmd-item[data-idx]').forEach(node => {
+    node.classList.remove('cmd-active');
+    node.setAttribute('aria-selected', 'false');
+  });
+  if (el) {
+    el.classList.add('cmd-active');
+    el.setAttribute('aria-selected', 'true');
+    el.scrollIntoView?.({ block: 'nearest' });
+    if (input) input.setAttribute('aria-activedescendant', el.id);
+  } else if (input) {
+    input.removeAttribute('aria-activedescendant');
+  }
+}
 
 function _renderCmdList(filter) {
   const list = qs('cmd-list');
   const commands = _buildCommands();
-  const lower = filter.toLowerCase();
+  const lower = filter.trim().toLowerCase();
   let html = '';
   let firstId = null;
   let idx = 0;
+  const flatCommands = [];
 
   commands.forEach(group => {
-    const filtered = group.items.filter(cmd => cmd.label.toLowerCase().includes(lower));
-    if (!filtered.length) return;
-    html += `<div class="cmd-group-label">${escapeHtml(group.group)}</div>`;
-    filtered.forEach(cmd => {
+    const scored = [];
+    group.items.forEach(cmd => {
+      const m = _cmdScoreMatch(cmd, group.group, lower);
+      if (m) scored.push({ cmd, m });
+    });
+    if (!scored.length) return;
+    if (lower) scored.sort((a, b) => b.m.score - a.m.score);
+    html += `<div class="cmd-group-label" role="presentation">${escapeHtml(group.group)}</div>`;
+    scored.forEach(({ cmd, m }) => {
       const id = `cmd-${idx}`;
       if (!firstId) firstId = id;
-      html += `<div class="cmd-item" id="${id}" data-idx="${idx}">
-        <span class="cmd-item-icon">${cmd.icon}</span>
-        <span class="cmd-item-label">${escapeHtml(cmd.label)}</span>
+      flatCommands.push(cmd);
+      html += `<div class="cmd-item" id="${id}" role="option" aria-selected="false" data-idx="${idx}">
+        <span class="cmd-item-icon" aria-hidden="true">${_cmdIconHtml(cmd.icon)}</span>
+        <span class="cmd-item-label">${_cmdHighlightLabel(cmd.label, lower ? m : null)}</span>
         ${cmd.hint ? `<span class="cmd-item-hint">${escapeHtml(cmd.hint)}</span>` : ''}
       </div>`;
       idx++;
     });
   });
 
-  list.innerHTML = html || `<div class="cmd-item" style="color:var(--muted)">${t('cmd.no_match')}</div>`;
+  list.innerHTML = html || `<div class="cmd-item cmd-item--empty">${escapeHtml(t('cmd.no_match'))}</div>`;
+  list._commands = flatCommands;
 
-  // Store flat command list for execution
-  list._commands = [];
-  commands.forEach(group => {
-    group.items.filter(cmd => cmd.label.toLowerCase().includes(lower)).forEach(cmd => {
-      list._commands.push(cmd);
-    });
-  });
-
-  // Highlight first
-  if (firstId) {
-    list.querySelector(`#${firstId}`)?.classList.add('cmd-active');
-  }
+  // Highlight first & sync aria-activedescendant
+  _setCmdActiveItem(list, firstId ? list.querySelector(`#${firstId}`) : null);
 
   // Click handlers
   list.querySelectorAll('.cmd-item[data-idx]').forEach(el => {
     el.addEventListener('click', () => {
-      const cmd = list._commands[parseInt(el.dataset.idx)];
+      const cmd = list._commands[parseInt(el.dataset.idx, 10)];
       _closeCmdPalette();
       if (cmd) cmd.action();
     });
@@ -825,18 +1064,16 @@ qs('cmd-input').addEventListener('keydown', e => {
 
   if (e.key === 'ArrowDown') {
     e.preventDefault();
-    if (active) active.classList.remove('cmd-active');
-    const next = items[(idx + 1) % items.length];
-    if (next) { next.classList.add('cmd-active'); next.scrollIntoView({ block: 'nearest' }); }
+    if (!items.length) return;
+    _setCmdActiveItem(list, items[(idx + 1) % items.length]);
   } else if (e.key === 'ArrowUp') {
     e.preventDefault();
-    if (active) active.classList.remove('cmd-active');
-    const prev = items[(idx - 1 + items.length) % items.length];
-    if (prev) { prev.classList.add('cmd-active'); prev.scrollIntoView({ block: 'nearest' }); }
+    if (!items.length) return;
+    _setCmdActiveItem(list, items[(idx - 1 + items.length) % items.length]);
   } else if (e.key === 'Enter') {
     e.preventDefault();
     if (active) {
-      const cmd = list._commands[parseInt(active.dataset.idx)];
+      const cmd = list._commands[parseInt(active.dataset.idx, 10)];
       _closeCmdPalette();
       if (cmd) cmd.action();
     }
@@ -885,16 +1122,31 @@ document.addEventListener('keydown', e => {
   // Skip if in text field (except Esc / Cmd+K)
   if (_isTextField(e.target)) return;
 
-  // Tab number shortcuts: 1-7
-  const tabMap = { '1': 'home', '2': 'search', '3': 'sources', '4': 'index', '5': 'tags', '6': 'timeline', '7': 'settings' };
+  // Tab number shortcuts: 1-8 matching index.html tab order. Hidden advanced
+  // tabs (6=tags, 7=timeline in Simple mode) are silently ignored rather than
+  // bouncing back to Home with a toast.
+  const tabMap = {
+    '1': 'home',
+    '2': 'search',
+    '3': 'sources',
+    '4': 'context-gateway',
+    '5': 'index',
+    '6': 'tags',
+    '7': 'timeline',
+    '8': 'settings',
+  };
   if (tabMap[e.key] && !e.metaKey && !e.ctrlKey && !e.altKey) {
+    const targetTab = tabMap[e.key];
+    const visibleTabs = typeof _visibleMainTabs === 'function' ? _visibleMainTabs() : null;
+    if (visibleTabs && !visibleTabs.includes(targetTab)) return;
     e.preventDefault();
-    activateTab(tabMap[e.key]);
+    activateTab(targetTab);
     return;
   }
 
-  // Enter: open selected result detail
+  // Enter: open selected result detail (only when Search tab is active)
   if (e.key === 'Enter') {
+    if (!qs('tab-search')?.classList.contains('active')) return;
     if (e.target.closest?.('a[href]')) return;
     const selected = document.querySelector('.result-item.selected');
     if (selected) { e.preventDefault(); selected.click(); }

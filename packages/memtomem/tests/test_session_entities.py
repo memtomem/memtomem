@@ -1,5 +1,6 @@
 """Session handover through the dev HTTP API and a real SQLite store (ADR-0034)."""
 
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from uuid import uuid4
 
@@ -218,3 +219,45 @@ async def test_backfill_gate_and_entities_share_a_snapshot(client, storage, monk
     second = (await client.get(URL)).json()
     assert second["status"] == "incomplete"
     assert second["entities"] is None
+
+
+@pytest.mark.parametrize("reason", ["incomplete_event", "malformed_event"])
+async def test_early_entity_response_releases_reader_snapshot(client, storage, monkeypatch, reason):
+    await storage.create_session(SESSION, "agent", "default", MARKED)
+    await storage.entity_backfill_set_state("done")
+    # Every row stops collection, so the cursor has unread rows regardless of scan order.
+    for _ in range(3):
+        await storage.add_session_event(SESSION, "add", "", [], {**MARKED, "chunk_count": 1})
+    if reason == "malformed_event":
+        db = storage._get_db()
+        with db:
+            db.execute(
+                "UPDATE session_events SET metadata = 'invalid json' WHERE session_id = ?",
+                (SESSION,),
+            )
+    await storage.end_session(SESSION, None, {})
+
+    lease = storage._lease_txn_read_db
+    observed_states = []
+
+    @asynccontextmanager
+    async def read_at_lease_release():
+        async with lease() as reader:
+            yield reader
+            await storage.entity_backfill_set_state("stale")
+        # Reborrow before the first request's frame unwinds and destroys its locals.
+        observed_states.append(await storage.entity_backfill_get_state())
+
+    with monkeypatch.context() as patch:
+        patch.setattr(storage, "_read_pool", storage._read_pool[:1])
+        patch.setattr(storage, "_lease_txn_read_db", read_at_lease_release)
+        response = await client.get(URL)
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "session_id": SESSION,
+        "status": "incomplete",
+        "reason": reason,
+        "entities": None,
+    }
+    assert observed_states == ["stale"]

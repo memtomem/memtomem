@@ -19,7 +19,7 @@ from memtomem.storage.source_holds import (
     RELINKED_HOLD,
     SCOPE_LOST_HOLD,
 )
-from memtomem.storage.sqlite_helpers import fold_path_form, norm_path, utc_stamp
+from memtomem.storage.sqlite_helpers import fold_path_form, norm_path, sqlite_file_uri, utc_stamp
 from memtomem.storage.sqlite_meta import _standalone_commit, _standalone_write_guard
 
 
@@ -28,6 +28,11 @@ from memtomem.storage.sqlite_meta import _standalone_commit, _standalone_write_g
 # about which tier it is registered in, and none is answered by the
 # availability observations every other reason records.
 _HOLD_RANKS = {REDACTION_BLOCKED_HOLD: 2, RELINKED_HOLD: 1, SCOPE_LOST_HOLD: 1}
+
+
+def _existing_store_uri(target: str) -> str:
+    """``file:`` URI that opens ``target`` read-write and never creates it."""
+    return sqlite_file_uri(target, mode="rw")
 
 
 def _hold_rank(reason: str) -> int:
@@ -479,7 +484,12 @@ class SourceHoldOps:
         target = self._sqlite_path_getter() if self._sqlite_path_getter is not None else None
         if not target:
             raise StorageError("Database not initialized. Call initialize() first.")
-        db = sqlite3.connect(str(target), timeout=0.05)
+        if not os.path.isabs(target):
+            raise StorageError("The store has no file to journal to")
+        # Without create permission: a store file removed from disk while the
+        # backend is open is an error the callers already treat as best-effort,
+        # not a new empty database at its path (#4015).
+        db = sqlite3.connect(_existing_store_uri(str(target)), uri=True, timeout=0.05)
         try:
             if self._check_schema_current_fn is not None:
                 self._check_schema_current_fn(db, force=True)

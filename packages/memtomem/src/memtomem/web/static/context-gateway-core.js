@@ -709,7 +709,11 @@ function _ctxApplySimpleMode() {
   if (tab) tab.classList.toggle('ctx-simple', _ctxSimpleMode);
   const toggle = document.getElementById('ctx-mode-toggle');
   if (toggle) {
-    toggle.setAttribute('aria-pressed', _ctxSimpleMode ? 'true' : 'false');
+    // The label names the action ("Open Advanced" / "Back to Simple"), so the
+    // button is not exposed as a pressed toggle: "Open Advanced, pressed"
+    // would announce the opposite of the state. ``data-simple`` carries it.
+    toggle.removeAttribute('aria-pressed');
+    toggle.dataset.simple = _ctxSimpleMode ? 'true' : 'false';
     toggle.textContent = t(_ctxSimpleMode ? 'settings.ctx.open_advanced' : 'settings.ctx.back_to_simple');
   }
   const chip = document.getElementById('ctx-simple-active-chip');
@@ -745,6 +749,10 @@ function _ctxOpenInAdvanced(section) {
     loadCtxOverview();
   }
 }
+
+document.getElementById('ctx-simple-active-chip')?.addEventListener('click', () => {
+  if (_ctxSimpleMode) _ctxOpenInAdvanced();
+});
 
 // Apply the persisted flag once at load. The script tag sits at the end of
 // ``index.html`` so the gateway tab markup already exists; the tab itself is

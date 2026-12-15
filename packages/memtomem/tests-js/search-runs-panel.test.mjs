@@ -81,12 +81,12 @@ describe('search runs panel', () => {
         observation: {}, results: [],
       };
     });
-    window.confirm = vi.fn(() => true);
+    window.showConfirm = vi.fn(async () => true);
     window.showToast = vi.fn();
 
     await window.submitSearchRunJudgment(RUN_ID, 'c1', 'not_relevant');
 
-    expect(window.confirm).toHaveBeenCalledOnce();
+    expect(window.showConfirm).toHaveBeenCalledOnce();
     expect(posts).toEqual([
       { chunk_id: 'c1', judgment: 'not_relevant', replace: false },
       { chunk_id: 'c1', judgment: 'not_relevant', replace: true },
@@ -103,7 +103,7 @@ describe('search runs panel', () => {
       err.status = 409;
       throw err;
     });
-    window.confirm = vi.fn(() => false);
+    window.showConfirm = vi.fn(async () => false);
     window.showToast = vi.fn();
 
     await window.submitSearchRunJudgment(RUN_ID, 'c1', 'relevant');

@@ -10,6 +10,7 @@ from contextlib import ExitStack, contextmanager
 from memtomem._lock_errors import LOCK_CALL_ERRORS_WIDE
 from memtomem._runtime_paths import ensure_runtime_dir
 from memtomem.collections.common import CollectionError, is_bearer_token
+from memtomem.collections.native_store import ForeignCredentialError
 from memtomem.context._atomic import _file_lock
 
 logger = logging.getLogger(__name__)
@@ -48,6 +49,16 @@ def _operation(method: str, collection: str, *args: str):
     backend = _backend()
     try:
         return getattr(backend, method)(f"{_SERVICE}.{collection}", collection, *args)
+    except ForeignCredentialError:
+        # Retrying or unlocking cannot fix this, and a user-name mismatch does not say who
+        # created the entry, so the message neither names it nor says to delete it.
+        raise CollectionError(
+            "credential_conflict",
+            "The OS credential store already holds an entry in this collection's slot that "
+            "is owned by a different user name, so memtomem will not overwrite it. Check who "
+            f"owns it in Windows Credential Manager (its target starts with {_SERVICE}) and "
+            "resolve the conflict, then reconnect.",
+        ) from None
     except Exception:
         raise CollectionError(
             "keyring_unavailable", "The OS credential store is unavailable or locked."
@@ -71,6 +82,16 @@ def load(collection: str) -> dict | None:
     raise CollectionError(
         "reauth_required", "Reconnect this collection with mm collection connect."
     )
+
+
+def clear_legacy(collection: str) -> None:
+    """Remove a copy of the credential that an earlier version left, where the store has one.
+
+    Call it under ``change_lock`` before spending a rotating token: the write that follows
+    removes the copy too, and a failure there would store nothing new.
+    """
+    if getattr(_backend(), "clear_legacy", None) is not None:
+        _operation("clear_legacy", collection)
 
 
 def save(collection: str, record: dict) -> None:

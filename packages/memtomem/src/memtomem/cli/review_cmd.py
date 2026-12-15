@@ -295,8 +295,7 @@ async def _decide(candidate_id: str, decision: str, reviewer: str, reason: str) 
                 else:
                     from memtomem.context._atomic import (
                         _CRUD_SIDECAR_LOCK_BUDGET_S,
-                        memory_lock_path,
-                        async_file_lock,
+                        async_writable_memory_file_lock,
                     )
 
                     # Settled before the claim for every non-pinned destination;
@@ -307,8 +306,8 @@ async def _decide(candidate_id: str, decision: str, reviewer: str, reason: str) 
                     write_location = str(target)
                     from memtomem.tools.memory_mutation import preflight_refusal
 
-                    async with async_file_lock(
-                        memory_lock_path(target), timeout=_CRUD_SIDECAR_LOCK_BUDGET_S
+                    async with async_writable_memory_file_lock(
+                        target, timeout=_CRUD_SIDECAR_LOCK_BUDGET_S
                     ):
                         # The re-index judges the whole file: refuse a file whose
                         # content may not be indexed before appending (the claim

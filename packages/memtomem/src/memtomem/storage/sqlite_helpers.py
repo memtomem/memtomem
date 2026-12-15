@@ -16,7 +16,7 @@ from functools import cache, lru_cache
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path, PurePath
-from typing import Literal
+from urllib.parse import quote
 
 from memtomem.models import NamespaceFilter, has_namespace_prefix
 
@@ -829,3 +829,16 @@ def quote_ident(name: str) -> str:
     (which the backend imports) can use it without an import cycle.
     """
     return '"' + name.replace('"', '""') + '"'
+
+
+def sqlite_file_uri(target: str | os.PathLike[str], *, mode: str) -> str:
+    """Authority-free ``file:`` URI for ``sqlite3.connect(..., uri=True)``.
+
+    Every character outside RFC 3986 unreserved characters is percent-encoded,
+    separators included, so ``?`` / ``#`` cannot truncate the path as a query
+    or fragment and Windows UNC / ``\\\\?\\`` spellings cannot place a host in
+    the URI authority (where SQLite rejects non-localhost hosts or strips
+    ``localhost``). Does not resolve ``target``; callers that need symlink
+    resolution pass an already-resolved path (#4015, #4063).
+    """
+    return f"file:{quote(os.fspath(target), safe='')}?mode={mode}"

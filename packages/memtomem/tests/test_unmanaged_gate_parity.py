@@ -37,7 +37,12 @@ _WRITERS = {"replace_chunk_body", "remove_lines", "replace_lines"}
 _WRITER_HOME = "tools/memory_writer.py"
 #: The helpers that lock a stored chunk's source and refuse before they do.
 _LOCK_HELPERS = {"_locked_chunk", "locked_source_chunk"}
-_ACQUIRES = {"async_file_lock", "async_memory_file_lock", "locked_source_chunk"}
+_ACQUIRES = {
+    "async_file_lock",
+    "async_writable_memory_file_lock",
+    "async_memory_file_lock",
+    "locked_source_chunk",
+}
 _REASON = "unmanaged"
 
 #: Functions that ask the read-only question about a file a *stored chunk*
@@ -56,6 +61,7 @@ _BY_ID = {
 #: Functions that ask it about something else, and what. None of them takes
 #: its path from a stored chunk.
 _NOT_BY_ID = {
+    ("indexing/engine.py", "can_create_source_sidecar"): "a resolved directory for lock placement",
     ("indexing/engine.py", "chunk_content"): "stamps source_read_only while indexing",
     ("source_provenance.py", "refuse_replace_target"): "a replace target its caller names",
     ("server/tools/memory_crud.py", "_mem_add_core"): "the file an add appends to",

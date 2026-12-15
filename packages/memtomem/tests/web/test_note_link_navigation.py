@@ -42,8 +42,8 @@ def rendered_note(request: pytest.FixtureRequest, page: Page, mm_web_url: str) -
     expect(page.locator(".result-item.selected")).to_have_count(1)
 
     if request.param == "related":
-        expect(page.locator("#related-count")).to_have_text("1")
         page.locator("#related-toggle").click()
+        expect(page.locator("#related-count")).to_have_text("1")
         page.locator("#related-list .similar-item").click()
         return page.locator("#related-preview [data-note-content]")
     return page.locator("#d-code-view")

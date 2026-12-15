@@ -107,6 +107,25 @@ def _hold(comp: Components, key: str, reason: str) -> None:
     db.commit()
 
 
+def _release(comp: Components, key: str) -> None:
+    """Lift the hold on ``key`` wherever the open left it: under that spelling or the folded one."""
+    db = _db(comp)
+    for spelling in {key, sqlite_helpers.fold_path_form(key)}:
+        db.execute("DELETE FROM held_sources WHERE source_file=?", (spelling,))
+    db.commit()
+
+
+async def _stays_withheld(comp: Components, word: str, chunk_id: str) -> bool:
+    """Neither ranked search nor a read by id returns the row."""
+    return (not await _found(comp, word)) and (
+        await comp.storage.get_chunk(UUID(chunk_id), exclude_withheld=True) is None
+    )
+
+
+def _chunk_id(comp: Components, key: str) -> str:
+    return _db(comp).execute("SELECT id FROM chunks WHERE source_file=?", (key,)).fetchone()[0]
+
+
 def _reason(comp: Components, key: str) -> str | None:
     row = (
         _db(comp).execute("SELECT reason FROM held_sources WHERE source_file=?", (key,)).fetchone()
@@ -529,12 +548,17 @@ async def test_a_store_opens_when_another_writer_holds_the_lock_and_moves_next_t
 
 
 @pytest.mark.asyncio
-async def test_a_policy_key_without_the_suffix_does_not_leave_its_parent_hold(config) -> None:
+@pytest.mark.parametrize("child_hold", [None, REDACTION_BLOCKED_HOLD])
+async def test_a_policy_key_without_the_suffix_does_not_leave_its_parent_hold(
+    config, child_hold
+) -> None:
     # The visibility SQL finds a policy-origin row's parent by cutting the
     # suffix's length off its key, whether or not the key ends in the suffix
-    # (an import can write such a row). Grouped on its own, the row would move
-    # to the folded spelling and leave its parent's redaction hold behind; the
-    # visibility check undoes that move.
+    # (an import can write such a row). The row and the key its cut names
+    # stay where they are: moving the row alone would leave its parent's
+    # redaction hold behind. With a hold of its own, the row is hidden and
+    # withheld before and after such a move, so the state at the move cannot
+    # tell; the link is what keeps it withheld once that hold is released.
     comp = await _open(config)
     key = norm_path(_note(config, "café.md", "unused"))
     legacy = _nfd(key)
@@ -542,13 +566,13 @@ async def test_a_policy_key_without_the_suffix_does_not_leave_its_parent_hold(co
     source = await _indexed(comp, _note(config, "odd.md", "oddheron"))
     _move_key(comp, source, odd, origin=ORIGIN_CONSOLIDATION_POLICY)
     _hold(comp, legacy, REDACTION_BLOCKED_HOLD)
-    # An ordinary legacy source beside it still moves: the check falls back to
-    # one family at a time when moving them all at once changes what is hidden.
+    if child_hold is not None:
+        _hold(comp, odd, child_hold)
+    # An ordinary legacy source beside it still moves.
     plain = await _indexed(comp, _note(config, "naïve.md", "plainheron"))
     _move_key(comp, plain, _nfd(plain))
-    chunk_id = _db(comp).execute("SELECT id FROM chunks WHERE source_file=?", (odd,)).fetchone()[0]
-    assert not await _found(comp, "oddheron")
-    assert await comp.storage.get_chunk(UUID(chunk_id), exclude_withheld=True) is None
+    chunk_id = _chunk_id(comp, odd)
+    assert await _stays_withheld(comp, "oddheron", chunk_id)
     await close_components(comp)
 
     comp = await _open(config)
@@ -556,8 +580,154 @@ async def test_a_policy_key_without_the_suffix_does_not_leave_its_parent_hold(co
         assert _keys(comp, odd, sqlite_helpers.fold_path_form(odd)) == {odd}
         assert _keys(comp, plain, _nfd(plain)) == {plain}
         assert _reason(comp, legacy) == REDACTION_BLOCKED_HOLD
-        assert not await _found(comp, "oddheron")
-        assert await comp.storage.get_chunk(UUID(chunk_id), exclude_withheld=True) is None
+        assert await _stays_withheld(comp, "oddheron", chunk_id)
+        if child_hold is not None:
+            _release(comp, odd)
+            assert await _stays_withheld(comp, "oddheron", chunk_id)
+    finally:
+        await close_components(comp)
+
+
+@pytest.mark.asyncio
+async def test_a_parent_with_chunks_stays_with_the_suffixless_policy_row_it_names(config) -> None:
+    # The other direction: the parent family can move on its own (it has
+    # chunks), the child cannot (its folded key holds a receipt). Moving the
+    # parent's redaction hold to the folded key would leave the child pointing
+    # at a key with nothing under it.
+    comp = await _open(config)
+    key = norm_path(_note(config, "café.md", "unused"))
+    legacy = _nfd(key)
+    parent = await _indexed(comp, _note(config, "parent.md", "parentheron"))
+    _move_key(comp, parent, legacy)
+    _hold(comp, legacy, REDACTION_BLOCKED_HOLD)
+    odd = legacy + "x" * len(CONSOLIDATED_SUFFIX)
+    child = await _indexed(comp, _note(config, "child.md", "childheron"))
+    _move_key(comp, child, odd, origin=ORIGIN_CONSOLIDATION_POLICY)
+    _hold(comp, odd, REDACTION_BLOCKED_HOLD)
+    db = _db(comp)
+    db.execute(
+        "INSERT INTO source_index_receipts(source_file, source_hash, policy, state_hash) "
+        "VALUES (?, 'h', 'p', 's')",
+        (sqlite_helpers.fold_path_form(odd),),
+    )
+    db.commit()
+    chunk_id = _chunk_id(comp, odd)
+    assert await _stays_withheld(comp, "childheron", chunk_id)
+    await close_components(comp)
+
+    comp = await _open(config)
+    try:
+        assert _keys(comp, key, legacy) == {legacy}
+        assert _reason(comp, legacy) == REDACTION_BLOCKED_HOLD
+        _release(comp, odd)
+        assert await _stays_withheld(comp, "childheron", chunk_id)
+    finally:
+        await close_components(comp)
+
+
+@pytest.mark.asyncio
+async def test_a_pair_whose_cut_changes_when_folded_is_not_moved_together(config) -> None:
+    # Both ends are movable and would move together, but folding shortens the
+    # child's key by one character, so the cut of the folded child names the
+    # folded parent minus its last character instead of the folded parent.
+    comp = await _open(config)
+    key = norm_path(_note(config, "café.md", "unused"))
+    legacy = _nfd(key)
+    parent = await _indexed(comp, _note(config, "parent.md", "parentheron"))
+    _move_key(comp, parent, legacy)
+    _hold(comp, legacy, REDACTION_BLOCKED_HOLD)
+    odd = legacy + "e\u0301" + "x" * (len(CONSOLIDATED_SUFFIX) - 2)
+    assert len(odd) == len(legacy) + len(CONSOLIDATED_SUFFIX)
+    assert sqlite_helpers.fold_path_form(odd)[: -len(CONSOLIDATED_SUFFIX)] != key
+    child = await _indexed(comp, _note(config, "child.md", "childheron"))
+    _move_key(comp, child, odd, origin=ORIGIN_CONSOLIDATION_POLICY)
+    _hold(comp, odd, REDACTION_BLOCKED_HOLD)
+    chunk_id = _chunk_id(comp, odd)
+    assert await _stays_withheld(comp, "childheron", chunk_id)
+    await close_components(comp)
+
+    comp = await _open(config)
+    try:
+        assert _keys(comp, key, legacy) == {legacy}
+        assert _keys(comp, odd, sqlite_helpers.fold_path_form(odd)) == {odd}
+        _release(comp, odd)
+        assert await _stays_withheld(comp, "childheron", chunk_id)
+    finally:
+        await close_components(comp)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tail", ["\x00tail", "\x00" + CONSOLIDATED_SUFFIX], ids=["nul_then_text", "nul_then_suffix"]
+)
+async def test_a_key_with_a_nul_is_linked_where_sqlite_cuts_it(config, tail) -> None:
+    # SQLite's ``length()`` stops at a NUL, so the parent of these keys is
+    # ``legacy`` although Python would cut something else. The second ends in
+    # the suffix without being the suffix's summary of its parent.
+    comp = await _open(config)
+    key = norm_path(_note(config, "café.md", "unused"))
+    legacy = _nfd(key)
+    odd = legacy + "x" * len(CONSOLIDATED_SUFFIX) + tail
+    source = await _indexed(comp, _note(config, "odd.md", "nulheron"))
+    _move_key(comp, source, odd, origin=ORIGIN_CONSOLIDATION_POLICY)
+    _hold(comp, legacy, REDACTION_BLOCKED_HOLD)
+    _hold(comp, odd, REDACTION_BLOCKED_HOLD)
+    chunk_id = _chunk_id(comp, odd)
+    assert await _stays_withheld(comp, "nulheron", chunk_id)
+    await close_components(comp)
+
+    comp = await _open(config)
+    try:
+        assert _keys(comp, odd, sqlite_helpers.fold_path_form(odd)) == {odd}
+        assert _reason(comp, legacy) == REDACTION_BLOCKED_HOLD
+        _release(comp, odd)
+        assert await _stays_withheld(comp, "nulheron", chunk_id)
+    finally:
+        await close_components(comp)
+
+
+@pytest.mark.asyncio
+async def test_a_key_whose_cut_is_the_empty_key_is_linked_to_it(config) -> None:
+    # A key as short as the suffix has the empty string for its parent, and the
+    # schema lets a hold sit under the empty key. The folded key is one
+    # character shorter and is still linked to ``''``, so a move would keep
+    # withholding; the pair is left because the link is not worth a prediction.
+    comp = await _open(config)
+    odd = "e\u0301" + "x" * (len(CONSOLIDATED_SUFFIX) - 2)
+    assert len(odd) == len(CONSOLIDATED_SUFFIX)
+    source = await _indexed(comp, _note(config, "odd.md", "emptyheron"))
+    _move_key(comp, source, odd, origin=ORIGIN_CONSOLIDATION_POLICY)
+    _hold(comp, "", REDACTION_BLOCKED_HOLD)
+    _hold(comp, odd, REDACTION_BLOCKED_HOLD)
+    chunk_id = _chunk_id(comp, odd)
+    await close_components(comp)
+
+    comp = await _open(config)
+    try:
+        assert _keys(comp, odd, sqlite_helpers.fold_path_form(odd)) == {odd}
+        _release(comp, odd)
+        assert await _stays_withheld(comp, "emptyheron", chunk_id)
+    finally:
+        await close_components(comp)
+
+
+@pytest.mark.asyncio
+async def test_a_suffixless_policy_key_whose_cut_names_nothing_still_moves(config) -> None:
+    # The link is refused only where the cut names a key the store holds
+    # something under; a policy row nothing points at moves like any source.
+    comp = await _open(config)
+    key = norm_path(_note(config, "café.md", "unused"))
+    odd = _nfd(key) + "x" * len(CONSOLIDATED_SUFFIX)
+    source = await _indexed(comp, _note(config, "odd.md", "freeheron"))
+    _move_key(comp, source, odd, origin=ORIGIN_CONSOLIDATION_POLICY)
+    await close_components(comp)
+
+    comp = await _open(config)
+    try:
+        assert _keys(comp, odd, sqlite_helpers.fold_path_form(odd)) == {
+            sqlite_helpers.fold_path_form(odd)
+        }
+        assert await _found(comp, "freeheron")
     finally:
         await close_components(comp)
 
@@ -599,7 +769,10 @@ async def test_a_row_search_already_hides_stays_withheld_by_id(config) -> None:
     # The policy row has a hold of its own, so ranked search hides it before
     # and after any move. Its parent's redaction hold also withholds it by id.
     # Moving the row with its own hold, away from the parent's, would keep
-    # search unchanged and hand the redacted text to a read by id.
+    # search unchanged and hand the redacted text to a read by id. The row and
+    # its parent are endpoints of a cut link, so neither moves; the check
+    # against the state after a move is exercised by
+    # ``test_a_move_the_visibility_check_undoes_costs_a_few_reads``.
     comp = await _open(config)
     key = norm_path(_note(config, "café.md", "unused"))
     legacy = _nfd(key)
@@ -658,7 +831,57 @@ async def test_one_family_that_must_stay_costs_a_few_reads_not_one_per_family(
             assert _keys(comp, moved, _nfd(moved)) == {moved}
         # Eight families, one of which must stay: the snapshot, then the whole
         # batch and two halves at each of three halvings, at most. Trying each
-        # family alone after the batch would take ten.
+        # family alone after the batch would take ten. (This family is refused
+        # before any batch, as an endpoint of a cut link, so the count here
+        # does not measure the halving; the test below does.)
         assert reads <= 8, reads
+    finally:
+        await close_components(comp)
+
+
+@pytest.mark.asyncio
+async def test_a_move_the_visibility_check_undoes_costs_a_few_reads(config, monkeypatch) -> None:
+    # The cut of this row's own key names nothing, so no link refuses it up
+    # front; the cut of its folded key names a redaction hold, which would
+    # withhold it by id after the move. Only the check against the state
+    # after the move sees that, and it must find the row among seven ordinary
+    # sources without trying each of them alone.
+    comp = await _open(config)
+    held = norm_path(_note(config, "held.md", "unused"))
+    odd = held + "e\u0301" + "x" * (len(CONSOLIDATED_SUFFIX) - 1)
+    folded = sqlite_helpers.fold_path_form(odd)
+    assert folded[: -len(CONSOLIDATED_SUFFIX)] == held
+    assert odd[: -len(CONSOLIDATED_SUFFIX)] != held
+    source = await _indexed(comp, _note(config, "odd.md", "undoneheron"))
+    _move_key(comp, source, odd, origin=ORIGIN_CONSOLIDATION_POLICY)
+    _hold(comp, odd, SCAN_MISSING_HOLD)
+    _hold(comp, held, REDACTION_BLOCKED_HOLD)
+    plain = []
+    for n in range(7):
+        moved = await _indexed(comp, _note(config, f"é{n}.md", f"freeheron{n}"))
+        _move_key(comp, moved, _nfd(moved))
+        plain.append(moved)
+    await close_components(comp)
+
+    from memtomem.storage import legacy_source_keys
+
+    reads = 0
+    real = legacy_source_keys._hidden
+
+    def counted(db):
+        nonlocal reads
+        reads += 1
+        return real(db)
+
+    monkeypatch.setattr(legacy_source_keys, "_hidden", counted)
+    comp = await _open(config)
+    try:
+        assert _keys(comp, odd, folded) == {odd}
+        for moved in plain:
+            assert _keys(comp, moved, _nfd(moved)) == {moved}
+        assert not await _found(comp, "undoneheron")
+        # The snapshot, the batch that fails, and the halves: more than the
+        # snapshot and one batch, fewer than one attempt per family.
+        assert 2 < reads <= 8, reads
     finally:
         await close_components(comp)

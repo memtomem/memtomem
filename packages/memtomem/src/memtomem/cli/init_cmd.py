@@ -31,9 +31,9 @@ from memtomem.cli._index_progress import (
     run_with_progress as _run_index_with_progress,
 )
 from memtomem._claude_plugin_contract import LAUNCH_ENV
-from memtomem._runtime_paths import scrub_text
+from memtomem._runtime_paths import _hint_quote, scrub_text
 from memtomem.cli.init_presets import PRESETS, _VALID_PRESETS, get_preset
-from memtomem.config import validate_default_namespace_write
+from memtomem.config import EmbeddingConfig, validate_default_namespace_write
 from memtomem.cli.wizard import (
     StepRetry,
     WizardCancel,
@@ -1047,36 +1047,51 @@ def _step_reranker(state: dict) -> None:
     click.echo()
 
 
+def _non_directory_ancestor(path: Path) -> Path | None:
+    """The nearest existing ancestor of *path* when it is not a directory (a regular
+    file, say), else ``None``. Under such an ancestor ``mkdir`` can never succeed.
+    An ancestor that cannot be inspected is not judged here: the create step reports
+    whatever ``mkdir`` then raises."""
+    for parent in path.parents:
+        try:
+            if parent.exists():
+                return None if parent.is_dir() else parent
+        except OSError:
+            return None
+    return None
+
+
 def _step_memory_dir(state: dict) -> None:
     step_header(state, "Memory Directory")
+    # Every visit decides afresh: going back and choosing another path must not
+    # leave the earlier path to be created (#4023).
+    state.pop("_create_memory_dir", None)
     click.echo("  Where are the files you want to index?")
-    memory_dir = nav_prompt("  Directory", default="~/memories")
-    memory_path = Path(memory_dir).expanduser()
+    # A path that can never be a directory is asked for again here, so it is neither
+    # saved to the config nor left to fail after the config is written (#4023).
+    while True:
+        memory_dir = nav_prompt("  Directory", default="~/memories")
+        if "\x00" in memory_dir:
+            click.secho("  A directory path cannot contain a NUL character.", fg="red")
+            continue
+        memory_path = Path(memory_dir).expanduser()
+        if memory_path.exists():
+            break
+        blocking = _non_directory_ancestor(memory_path)
+        if blocking is None:
+            break
+        click.secho(
+            f"  '{scrub_text(str(blocking))}' is not a directory, so no directory can be "
+            "created under it.",
+            fg="red",
+        )
     if not memory_path.exists():
         create = nav_confirm(f"  '{memory_dir}' doesn't exist. Create it?", default=True)
         if create:
-            # Symmetric counterpart to the Ollama-branch fail_step adoption
-            # in ``_step_embedding`` (#626 / #661): an uncaught
-            # PermissionError / OSError here would crash the wizard with a
-            # raw stack trace and force ``mm init`` from the top. Wrap the
-            # mkdir so the user gets the same retry/back/quit recovery as
-            # the rest of the wizard. The nested try is required because
-            # ``fail_step`` raises ``StepRetry`` from inside the
-            # ``except OSError`` handler — a sibling ``except StepRetry``
-            # on the same statement would not catch it. (#664)
-            while True:
-                try:
-                    try:
-                        memory_path.mkdir(parents=True, exist_ok=True)
-                    except OSError as exc:
-                        fail_step(
-                            f"Could not create '{memory_path}': {exc}",
-                            retryable=True,
-                        )
-                    click.secho(f"  Created {memory_path}", fg="green")
-                    break
-                except StepRetry:
-                    continue
+            # Created by ``_apply_deferred_wizard_writes`` once the config is
+            # saved, so a quit at a later step leaves nothing behind (#4023).
+            state["_create_memory_dir"] = memory_dir
+            click.echo(f"  Will create {scrub_text(str(memory_path))} when setup finishes.")
     state["memory_dir"] = memory_dir
     click.echo()
 
@@ -1494,75 +1509,104 @@ def _step_settings(state: dict) -> None:
     state["settings_hooks"] = nav_confirm(
         "  Configure Claude Code hooks via memtomem?", default=False
     )
-
     if state["settings_hooks"]:
-        from memtomem.context.settings import CANONICAL_SETTINGS_FILE, generate_all_settings
-
-        project_root = Path.cwd()
-        canonical = project_root / CANONICAL_SETTINGS_FILE
-        # Same fail_step adoption as ``_step_memory_dir`` (#664). A read-only
-        # project root or full disk would otherwise crash the wizard mid-step
-        # with a stack trace; wrap both filesystem ops so the user gets the
-        # standard retry/back/quit recovery path.
-        while True:
-            try:
-                try:
-                    canonical.parent.mkdir(parents=True, exist_ok=True)
-                    if not canonical.exists():
-                        canonical.write_text(
-                            json.dumps({"hooks": {}}, indent=2) + "\n",
-                            encoding="utf-8",
-                        )
-                        click.secho(f"  Created {CANONICAL_SETTINGS_FILE}", fg="green")
-                except OSError as exc:
-                    fail_step(
-                        f"Could not write '{CANONICAL_SETTINGS_FILE}': {exc}",
-                        retryable=True,
-                    )
-                break
-            except StepRetry:
-                continue
-
-        # ``mm init`` runs *before* ``~/.memtomem/config.json`` is
-        # necessarily persisted, so we hardcode the v1 default scope here
-        # (ADR-0010 §3) instead of loading config — loading would mask
-        # the wizard's own write. Users can flip the scope post-install
-        # via ``mm config set hooks.target_scope …`` and re-run sync.
-        from memtomem.context.privacy_scan import PrivacyScanError
-
-        try:
-            results = generate_all_settings(project_root, scope="user", surface="cli_init_settings")
-        except PrivacyScanError as exc:
-            # A pre-existing canonical with a secret in it: Gate A refused the
-            # fan-out before writing anything (#3343). Report it and move on to
-            # the next wizard step instead of aborting the wizard.
-            click.secho(f"  {exc.message}", fg="red")
-            click.echo()
-            return
-        # A target is a path and a reason can embed one (a malformed canonical names
-        # its own), so both are shown through `scrub_text` (#3512).
-        for name, r in results.items():
-            if r.status == "ok":
-                click.secho(f"  Merged → {scrub_text(str(r.target))}", fg="green")
-            elif r.status == "skipped":
-                click.secho(f"  skipped {name}: {scrub_text(r.reason)}", fg="yellow")
-            elif r.status == "needs_confirmation":
-                # The host-write guard refused this target. Surface it instead
-                # of silently dropping the status (#1123 B7-4) — the user-scope
-                # fan-out can legitimately hit a host file that needs opt-in.
-                click.secho(
-                    f"  {name}: needs confirmation — re-run "
-                    "`mm context sync --include=settings` to apply",
-                    fg="yellow",
-                )
-            else:
-                # Defensive: never swallow an unrecognized status (e.g. error).
-                click.secho(f"  {name}: {r.status}: {scrub_text(r.reason)}", fg="yellow")
-
-        click.echo()
-        click.echo("  Empty hooks file created. Add hooks to .memtomem/settings.json,")
-        click.echo("  then run 'mm context sync --include=settings' to apply.")
+        # Written by ``_apply_settings_hooks`` once the config is saved, so a quit
+        # at a later step leaves nothing behind (#4023).
+        click.echo("  Hooks will be set up when setup finishes.")
     click.echo()
+
+
+def _apply_settings_hooks(state: dict) -> None:
+    """Write the hooks the settings step confirmed: create the canonical
+    ``.memtomem/settings.json`` in the working directory when it is missing, then
+    merge it into the user-scope runtime settings.
+
+    Runs after ``config.json`` is written, outside ``run_steps``, so a failure is
+    reported and the rest of ``mm init`` goes on: the config is already saved and
+    ``mm context sync --include=settings`` applies the hooks later."""
+    from memtomem.context.privacy_scan import PrivacyScanError
+    from memtomem.context.settings import CANONICAL_SETTINGS_FILE, generate_all_settings
+
+    project_root = Path.cwd()
+    canonical = project_root / CANONICAL_SETTINGS_FILE
+    try:
+        canonical.parent.mkdir(parents=True, exist_ok=True)
+        if not canonical.exists():
+            canonical.write_text(json.dumps({"hooks": {}}, indent=2) + "\n", encoding="utf-8")
+            click.secho(f"  Created {CANONICAL_SETTINGS_FILE}", fg="green")
+    except OSError as exc:
+        click.secho(
+            f"  Could not write '{CANONICAL_SETTINGS_FILE}': {scrub_text(str(exc))}", fg="red"
+        )
+        click.echo("  Hooks were not set up. Create the file, then run")
+        click.echo("  'mm context sync --include=settings' to apply.")
+        click.echo()
+        return
+
+    # The v1 default scope is hardcoded here (ADR-0010 §3) rather than loaded from
+    # the config the wizard just wrote. Users can flip the scope post-install via
+    # ``mm config set hooks.target_scope …`` and re-run sync.
+    try:
+        results = generate_all_settings(project_root, scope="user", surface="cli_init_settings")
+    except PrivacyScanError as exc:
+        # A pre-existing canonical with a secret in it: Gate A refused the
+        # fan-out before writing anything (#3343). Report it and go on.
+        click.secho(f"  {exc.message}", fg="red")
+        click.echo()
+        return
+    except OSError as exc:
+        # e.g. an existing canonical that cannot be read, or a runtime's settings
+        # file that cannot be written after earlier ones were (#4023).
+        click.secho(f"  Setting up the Claude Code hooks stopped: {scrub_text(str(exc))}", fg="red")
+        click.echo("  Some settings files may already have been updated. Fix the error,")
+        click.echo("  then run 'mm context sync --include=settings' to apply.")
+        click.echo()
+        return
+    # A target is a path and a reason can embed one (a malformed canonical names
+    # its own), so both are shown through `scrub_text` (#3512).
+    for name, r in results.items():
+        if r.status == "ok":
+            click.secho(f"  Merged → {scrub_text(str(r.target))}", fg="green")
+        elif r.status == "skipped":
+            click.secho(f"  skipped {name}: {scrub_text(r.reason)}", fg="yellow")
+        elif r.status == "needs_confirmation":
+            # The host-write guard refused this target. Surface it instead
+            # of silently dropping the status (#1123 B7-4) — the user-scope
+            # fan-out can legitimately hit a host file that needs opt-in.
+            click.secho(
+                f"  {name}: needs confirmation — re-run "
+                "`mm context sync --include=settings` to apply",
+                fg="yellow",
+            )
+        else:
+            # Defensive: never swallow an unrecognized status (e.g. error).
+            click.secho(f"  {name}: {r.status}: {scrub_text(r.reason)}", fg="yellow")
+
+    click.echo()
+    click.echo("  Empty hooks file created. Add hooks to .memtomem/settings.json,")
+    click.echo("  then run 'mm context sync --include=settings' to apply.")
+    click.echo()
+
+
+def _apply_deferred_wizard_writes(state: dict) -> None:
+    """Apply the writes wizard steps confirmed, right after ``config.json`` is
+    saved: the memory directory the user agreed to create, and the Claude Code
+    hooks. Deferred so that quitting the wizard, or a run that ends before the
+    config is saved, leaves none of them behind (#4023)."""
+    pending_dir = state.get("_create_memory_dir")
+    if pending_dir:
+        memory_path = Path(pending_dir).expanduser()
+        shown = scrub_text(str(memory_path))
+        try:
+            memory_path.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            click.secho(f"  Could not create '{shown}': {scrub_text(str(exc))}", fg="red")
+            click.echo("  The config is saved. Create the directory, then index it with:")
+            click.echo(f"    mm index -- {_hint_quote(memory_path)}")
+        else:
+            click.secho(f"  Created {shown}", fg="green")
+    if state.get("settings_hooks"):
+        _apply_settings_hooks(state)
 
 
 def _step_mcp(state: dict) -> None:
@@ -1906,36 +1950,188 @@ def _maybe_offer_embedding_reset(state: dict, *, interactive: bool) -> None:
         )
 
 
+@dataclass(frozen=True)
+class _EmbeddingResetTarget:
+    """What a reset may stamp for this run, or why it must not run.
+
+    ``reason`` and ``detail`` are user-facing sentences without indentation;
+    the caller renders them under its own heading.
+    """
+
+    embedding: EmbeddingConfig | None = None
+    reason: str | None = None
+    detail: str | None = None
+
+
+def _embedding_reset_target(state: dict) -> _EmbeddingResetTarget:
+    """The embedding settings this run's DB will be opened with next.
+
+    ``mm init`` has just written ``config.json`` from *state*, so the effective
+    config is the one the MCP server loads on its next start — and it is the
+    only source for the policy fields the wizard never prompts for
+    (``max_sequence_tokens``, the ONNX variant). Stamping a model default there
+    instead would leave the store describing vectors nobody will write (#4077).
+
+    Returns no embedding — with a reason — when that config cannot be trusted:
+    the saved file's embedding section was rejected, the effective identity is
+    incomplete (whether from a rejected fragment or an empty model for a real
+    provider), or the effective config names an identity the wizard did not
+    save (including whitespace-padded provider overrides that
+    :func:`~memtomem.embedding.factory.create_embedder` rejects). Guessing
+    either way would restamp the store with a policy the next open disagrees
+    with, which is the failure this reconciliation exists to remove.
+    """
+    from memtomem.config_signature import build_fresh_config
+    from memtomem.embedding.identity import (
+        embedding_identity_complete,
+        embedding_identity_label,
+        same_embedding_model,
+    )
+    from memtomem.errors import ConfigError
+
+    chosen = EmbeddingConfig(
+        provider=state["provider"],
+        model=state["model"],
+        dimension=state["dimension"],
+    )
+    # Same loader as the server and ``mm embedding-reset``: defaults (+ env),
+    # then ``config.d``, then ``config.json``. ``migrate=False`` because
+    # ``mm init`` has just written that file itself, and the tolerant override
+    # mode because a rejected section is reported through ``load_diagnostics``
+    # below rather than as an exception.
+    try:
+        cfg = build_fresh_config(migrate=False, strict_overrides=False, quiet=True)
+    except (ConfigError, OSError, ValueError) as exc:
+        return _EmbeddingResetTarget(
+            reason="the saved configuration could not be loaded, so the policy it will "
+            "open this database with is unknown.",
+            detail=f"{type(exc).__name__}: {exc}",
+        )
+    rejected = [entry for entry in cfg.load_diagnostics if entry.section == "embedding"]
+    effective = cfg.embedding
+    saved_rejected = next((entry for entry in rejected if entry.layer == "config.json"), None)
+    if saved_rejected is not None:
+        return _EmbeddingResetTarget(
+            reason=(
+                "the saved configuration rejects its own embedding section, so what "
+                "opens this database next is not what this run saved."
+            ),
+            detail=f"{saved_rejected.path} ({saved_rejected.layer}): {saved_rejected.error}",
+        )
+    if not embedding_identity_complete(effective.provider, effective.model):
+        if rejected:
+            entry = rejected[0]
+            return _EmbeddingResetTarget(
+                reason=(
+                    "a rejected config fragment left the effective embedding identity "
+                    "incomplete, so what opens this database next is unknown."
+                ),
+                detail=f"{entry.path} ({entry.layer}): {entry.error}",
+            )
+        return _EmbeddingResetTarget(
+            reason=(
+                "the effective embedding identity is incomplete, so what opens this "
+                "database next cannot be stamped safely."
+            ),
+            detail=(
+                f"in effect: {embedding_identity_label(effective.provider, effective.model)} "
+                f"({effective.dimension}d, max_sequence_tokens={effective.max_sequence_tokens})"
+            ),
+        )
+    if (
+        (effective.provider or "").lower() != (chosen.provider or "").lower()
+        or (effective.provider or "") != (effective.provider or "").strip()
+        or not same_embedding_model(
+            effective.provider, effective.model, chosen.provider, chosen.model
+        )
+        or effective.dimension != chosen.dimension
+    ):
+        return _EmbeddingResetTarget(
+            reason="the config that opens this database next names a different embedding "
+            "identity than this run saved, so a reset would stamp a policy nothing uses.",
+            detail=(
+                f"in effect: {effective.provider}/{effective.model} "
+                f"({effective.dimension}d, max_sequence_tokens={effective.max_sequence_tokens})"
+            ),
+        )
+    return _EmbeddingResetTarget(embedding=effective)
+
+
+def _warn_embedding_reset_skipped(state: dict, target: _EmbeddingResetTarget) -> None:
+    """Say why the DB was left alone instead of restamping it on a guess."""
+    click.echo()
+    click.secho(
+        "  Existing DB left untouched — the embedding config disagrees with this run:",
+        fg="yellow",
+        bold=True,
+    )
+    click.echo(f"    Wizard saved: {state['provider']}/{state['model']} ({state['dimension']}d)")
+    click.echo(f"    Why:          {target.reason}")
+    click.echo(f"    Detail:       {target.detail}")
+    click.echo()
+    click.echo(
+        "  Fix the embedding section in ~/.memtomem/config.json (or the overriding "
+        "MEMTOMEM_EMBEDDING__* variable),"
+    )
+    click.echo("  then run 'mm embedding-reset --mode status'.")
+
+
 async def _check_embedding_mismatch(state: dict, *, interactive: bool) -> None:
-    from memtomem.config import StorageConfig
+    from memtomem.config import StorageConfig, embedding_policy_fingerprint
     from memtomem.storage.sqlite_backend import SqliteBackend
 
+    target = _embedding_reset_target(state)
+    if target.embedding is None:
+        _warn_embedding_reset_skipped(state, target)
+        return
+    embedding = target.embedding
+    policy_fingerprint = embedding_policy_fingerprint(embedding)
     storage_cfg = StorageConfig(sqlite_path=Path(state["db_path"]).expanduser())
+    # Opened *without* the configured policy on purpose: ``create_tables``
+    # backfills a missing policy row from a configured fingerprint (#2619), and
+    # this pass only diagnoses. Writing the new policy into the old store before
+    # the user confirms would hand it vectors it does not hold. The policy is
+    # compared below from the recorded row instead.
     storage = SqliteBackend(
         storage_cfg,
-        dimension=state["dimension"],
-        embedding_provider=state["provider"],
-        embedding_model=state["model"],
+        dimension=embedding.dimension,
+        embedding_provider=embedding.provider,
+        embedding_model=embedding.model,
         strict_dim_check=False,
         fts_tokenizer=state.get("tokenizer") or "unicode61",
     )
     await storage.initialize()
     try:
         mismatch = getattr(storage, "embedding_mismatch", None)
-        if mismatch is None:
+        stored = storage.stored_embedding_info
+        stored_policy = stored["policy_fingerprint"]
+        # An absent row is unknown, not a mismatch (#2619): the store never
+        # recorded a policy, and only a reset can record one.
+        policy_mismatch = stored_policy is not None and stored_policy != policy_fingerprint
+        if mismatch is None and not policy_mismatch:
             return
 
-        stored = mismatch["stored"]
-        configured = mismatch["configured"]
+        shown_stored = mismatch["stored"] if mismatch else stored
         click.echo()
         click.secho("  Existing DB detected — embedding mismatch:", fg="yellow", bold=True)
         click.echo(
-            f"    DB stored:  {stored['provider']}/{stored['model']} ({stored['dimension']}d)"
+            f"    DB stored:  {shown_stored['provider']}/{shown_stored['model']} "
+            f"({shown_stored['dimension']}d)"
         )
         click.echo(
-            f"    New config: {configured['provider']}/{configured['model']} "
-            f"({configured['dimension']}d)"
+            f"    New config: {embedding.provider}/{embedding.model} ({embedding.dimension}d)"
         )
+        if policy_mismatch:
+            # The identity lines can be identical here, so name what differs:
+            # same model, different vector space (a cap or profile change).
+            click.echo(
+                f"    DB policy:  {stored_policy} "
+                f"(max_sequence_tokens={stored['max_sequence_tokens']})"
+            )
+            click.echo(
+                f"    New policy: {policy_fingerprint} "
+                f"(max_sequence_tokens={embedding.max_sequence_tokens})"
+            )
         click.echo()
         click.echo("  The MCP server will fail to start until this is resolved.")
 
@@ -1952,14 +2148,19 @@ async def _check_embedding_mismatch(state: dict, *, interactive: bool) -> None:
             "  Reset vector index now? (chunks table preserved, re-index required)",
             default=True,
         ):
+            # Same stamp as ``mm embedding-reset --mode apply-current``: both
+            # identity and policy come from the validated effective config, so
+            # the rows and the vectors a later ``mm index --force`` writes agree.
             await storage.reset_embedding_meta(
-                dimension=state["dimension"],
-                provider=state["provider"],
-                model=state["model"],
+                dimension=embedding.dimension,
+                provider=embedding.provider,
+                model=embedding.model,
+                policy_fingerprint=policy_fingerprint,
+                max_sequence_tokens=embedding.max_sequence_tokens,
             )
             click.secho(
-                f"  Vector index reset to {state['provider']}/{state['model']} "
-                f"({state['dimension']}d). Run 'mm index --force <path>' to "
+                f"  Vector index reset to {embedding.provider}/{embedding.model} "
+                f"({embedding.dimension}d). Run 'mm index --force <path>' to "
                 "re-embed — a plain 'mm index' matches the surviving chunks by "
                 "content hash and writes no vectors.",
                 fg="green",
@@ -3202,6 +3403,8 @@ def _write_config_and_summary(
         )
         raise SystemExit(1) from None
     click.echo(f"  Config: {config_path}")
+    # Only once the config is saved, and before anything below can end the run (#4023).
+    _apply_deferred_wizard_writes(state)
 
     if fresh:
         # Reset block replaces Preserved when --fresh was passed; the keys it

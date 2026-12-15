@@ -557,6 +557,35 @@ class TestIdempotency:
         assert _decision_headings(tier) == [f"## Decision {ID_1}"]
 
     @pytest.mark.asyncio
+    async def test_a_late_replay_behind_a_preflight_refusal_keeps_the_decision_id(
+        self, served, monkeypatch
+    ):
+        """The id completed after this call's fast path missed; then the preflight refused.
+
+        The core answers the replay with the refusal as ``Also:`` (#3984). The
+        marker stays last, so the action still reads the answer as a replay.
+        """
+        app, ctx, root, _tier = served
+        key = _ledger_key(root, ID_1)
+        await app.storage.idempotency_claim(SURFACE, key)
+        await app.storage.idempotency_complete(SURFACE, key, "Memory added to RECORD-A")
+
+        async def miss(*_a, **_k):
+            return None
+
+        async def refusal(*_a, **_k):
+            return "Error: preflight-refused", None
+
+        monkeypatch.setattr(app.storage, "idempotency_get", miss)
+        monkeypatch.setattr(memory_crud, "_preflight_refusal", refusal)
+
+        out = await _record(ctx)
+
+        assert out.startswith("Memory added to RECORD-A\n\nAlso: Error: preflight-refused"), out
+        assert _REPLAY_MARKER in out
+        assert f"- Decision id: {ID_1}" in out
+
+    @pytest.mark.asyncio
     async def test_a_repeat_with_other_members_keeps_the_first_record_and_says_so(self, served):
         _app, ctx, _root, tier = served
         assert (await _record(ctx)).startswith("Memory added to ")

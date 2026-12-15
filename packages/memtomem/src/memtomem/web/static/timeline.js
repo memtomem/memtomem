@@ -10,17 +10,52 @@
 
 let tlViewMode = 'chunks';
 let currentTlChunks = null;
+let currentTlHasMore = false;
+let tlSelectedDate = null;
+let _tlSourceDebounce = null;
+let _tlReqSeq = 0;
 
 // localDateKey / localTimeShort live in app.js (loaded first) so the
 // Home activity heatmap can share the same local-zone helpers. See the
 // comment block above their definition.
+
+function _tlLocale() {
+  const lang = typeof I18N !== 'undefined' && typeof I18N.lang === 'function' ? I18N.lang() : 'en';
+  return lang === 'ko' ? 'ko-KR' : 'en-US';
+}
+
+function _tlLocalStartIso(ymd) {
+  const parts = String(ymd || '').split('-').map(Number);
+  if (parts.length !== 3 || parts.some(Number.isNaN)) return null;
+  return new Date(parts[0], parts[1] - 1, parts[2], 0, 0, 0, 0).toISOString();
+}
+
+function _tlLocalNextDayIso(ymd) {
+  const parts = String(ymd || '').split('-').map(Number);
+  if (parts.length !== 3 || parts.some(Number.isNaN)) return null;
+  return new Date(parts[0], parts[1] - 1, parts[2] + 1, 0, 0, 0, 0).toISOString();
+}
+
+function _syncTlViewToggle() {
+  const chunksBtn = qs('tl-view-chunks');
+  const filesBtn = qs('tl-view-files');
+  if (chunksBtn) {
+    chunksBtn.classList.toggle('tl-view-active', tlViewMode === 'chunks');
+    chunksBtn.setAttribute('aria-pressed', String(tlViewMode === 'chunks'));
+  }
+  if (filesBtn) {
+    filesBtn.classList.toggle('tl-view-active', tlViewMode === 'files');
+    filesBtn.setAttribute('aria-pressed', String(tlViewMode === 'files'));
+  }
+}
 
 function resetTimelinePanel() {
   hide(qs('tl-list'));
   hide(qs('tl-heatmap'));
   hide(qs('tl-stats'));
   const tlEmpty = qs('tl-empty');
-  tlEmpty.innerHTML = emptyState('🕐', 'Click Load to view the timeline');
+  const emptyText = typeof t === 'function' ? t('timeline.empty_text') : 'Click Load to view the timeline';
+  tlEmpty.innerHTML = emptyState('🕐', emptyText);
   show(tlEmpty);
 }
 
@@ -30,44 +65,83 @@ qs('tl-empty-load-btn')?.addEventListener('click', loadTimeline);
 qs('tl-view-chunks').addEventListener('click', () => {
   if (tlViewMode === 'chunks') return;
   tlViewMode = 'chunks';
-  qs('tl-view-chunks').classList.add('tl-view-active');
-  qs('tl-view-files').classList.remove('tl-view-active');
+  _syncTlViewToggle();
   if (currentTlChunks) renderTimeline(currentTlChunks);
 });
 qs('tl-view-files').addEventListener('click', () => {
   if (tlViewMode === 'files') return;
   tlViewMode = 'files';
-  qs('tl-view-files').classList.add('tl-view-active');
-  qs('tl-view-chunks').classList.remove('tl-view-active');
+  _syncTlViewToggle();
   if (currentTlChunks) renderTimeline(currentTlChunks);
 });
 
 qs('tl-days').addEventListener('change', () => {
   const custom = qs('tl-date-custom');
-  custom.hidden = qs('tl-days').value !== 'custom';
+  const isCustom = qs('tl-days').value === 'custom';
+  custom.hidden = !isCustom;
+  if (!isCustom) {
+    loadTimeline();
+  } else if (qs('tl-date-from')?.value || qs('tl-date-to')?.value) {
+    loadTimeline();
+  }
 });
+
+qs('tl-date-from')?.addEventListener('change', () => {
+  if (qs('tl-days').value === 'custom') loadTimeline();
+});
+qs('tl-date-to')?.addEventListener('change', () => {
+  if (qs('tl-days').value === 'custom') loadTimeline();
+});
+qs('tl-namespace')?.addEventListener('change', loadTimeline);
+qs('tl-limit')?.addEventListener('change', loadTimeline);
+qs('tl-source')?.addEventListener('input', () => {
+  clearTimeout(_tlSourceDebounce);
+  _tlSourceDebounce = setTimeout(loadTimeline, 250);
+});
+qs('tl-source')?.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    clearTimeout(_tlSourceDebounce);
+    loadTimeline();
+  }
+});
+
+_syncTlViewToggle();
 
 async function loadTimeline() {
   const daysVal = qs('tl-days').value;
   const source = qs('tl-source').value.trim();
   const limit = qs('tl-limit').value;
   const ns = qs('tl-namespace').value;
+  const msgEl = qs('tl-msg');
+  if (msgEl) { msgEl.textContent = ''; hide(msgEl); }
 
-  let days;
+  const params = new URLSearchParams({ limit });
   if (daysVal === 'custom') {
     const fromVal = qs('tl-date-from').value;
     const toVal = qs('tl-date-to').value;
-    const from = fromVal ? new Date(fromVal) : new Date(Date.now() - 30 * 86400000);
-    const to = toVal ? new Date(toVal + 'T23:59:59') : new Date();
-    days = Math.max(1, Math.ceil((to - from) / 86400000));
+    if (fromVal && toVal && fromVal > toVal) {
+      const errMsg = typeof t === 'function'
+        ? t('timeline.invalid_range')
+        : 'Start date must be on or before end date.';
+      setMsg(msgEl, errMsg, true);
+      return;
+    }
+    const sinceIso = fromVal ? _tlLocalStartIso(fromVal) : null;
+    const untilIso = toVal ? _tlLocalNextDayIso(toVal) : null;
+    if (sinceIso) params.set('since', sinceIso);
+    if (untilIso) params.set('until', untilIso);
+    if (!sinceIso && !untilIso) params.set('days', '30');
   } else {
-    days = daysVal;
+    params.set('days', daysVal);
   }
 
-  const params = new URLSearchParams({ days, limit });
   if (source) params.set('source', source);
   // A stored name from the dropdown, matched literally (#3280).
   if (ns) params.set('namespace_exact', ns);
+
+  const reqSeq = ++_tlReqSeq;
+  tlSelectedDate = null;
 
   hide(qs('tl-empty'));
   const list = qs('tl-list');
@@ -76,18 +150,16 @@ async function loadTimeline() {
 
   try {
     const data = await api('GET', `/api/timeline?${params}`);
-    let chunks = data.chunks;
-    // Custom range: filter to exact from–to window
-    if (daysVal === 'custom') {
-      const fromVal = qs('tl-date-from').value;
-      const toVal = qs('tl-date-to').value;
-      if (fromVal) chunks = chunks.filter(c => localDateKey(c.created_at) >= fromVal);
-      if (toVal) chunks = chunks.filter(c => localDateKey(c.created_at) <= toVal);
-    }
-    currentTlChunks = chunks;
-    renderTimeline(chunks);
+    if (reqSeq !== _tlReqSeq) return;
+    currentTlChunks = Array.isArray(data.chunks) ? data.chunks : [];
+    currentTlHasMore = Boolean(data.has_more);
+    renderTimeline(currentTlChunks);
   } catch (err) {
-    setMsg(qs('tl-msg'), 'Error: ' + err.message, true);
+    if (reqSeq !== _tlReqSeq) return;
+    const errText = typeof t === 'function'
+      ? t('timeline.load_error', { error: err.message })
+      : ('Error: ' + err.message);
+    setMsg(msgEl, errText, true);
     resetTimelinePanel();
   }
 }
@@ -95,43 +167,92 @@ async function loadTimeline() {
 function renderTimeline(chunks) {
   const list = qs('tl-list');
   const tlStats = qs('tl-stats');
+  const heatmap = qs('tl-heatmap');
   if (!chunks.length) {
     hide(list);
     hide(tlStats);
+    hide(heatmap);
     const tlEmpty = qs('tl-empty');
-    tlEmpty.innerHTML = emptyState('🕐', 'No memories recorded in this period');
+    const noMemText = typeof t === 'function'
+      ? t('timeline.no_memories')
+      : 'No memories recorded in this period';
+    tlEmpty.innerHTML = emptyState('🕐', noMemText);
     show(tlEmpty);
     return;
   }
 
-  // Group by calendar date (created_at)
-  const groups = new Map();
+  // Group all loaded chunks by local calendar date for the heatmap
+  const allGroups = new Map();
   for (const c of chunks) {
     const date = localDateKey(c.created_at); // local YYYY-MM-DD
-    if (!groups.has(date)) groups.set(date, []);
-    groups.get(date).push(c);
+    if (!allGroups.has(date)) allGroups.set(date, []);
+    allGroups.get(date).push(c);
   }
 
-  // (A) Activity Summary Bar
-  const totalChunks = chunks.length;
-  const uniqueFiles = new Set(chunks.map(c => c.source_file)).size;
+  if (tlSelectedDate && !allGroups.has(tlSelectedDate)) {
+    tlSelectedDate = null;
+  }
+
+  const visibleGroups = tlSelectedDate
+    ? new Map([[tlSelectedDate, allGroups.get(tlSelectedDate)]])
+    : allGroups;
+  const visibleChunks = tlSelectedDate ? allGroups.get(tlSelectedDate) : chunks;
+
+  // (A) Activity Summary Bar + optional has_more & active date filter chip
+  const totalChunks = visibleChunks.length;
+  const uniqueFiles = new Set(visibleChunks.map(c => c.source_file)).size;
   let mostActiveDate = '', mostActiveCount = 0;
-  for (const [date, items] of groups) {
+  for (const [date, items] of allGroups) {
     if (items.length > mostActiveCount) { mostActiveCount = items.length; mostActiveDate = date; }
   }
-  const fmtDate = mostActiveDate ? new Date(mostActiveDate + 'T00:00:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric' }) : '';
-  tlStats.textContent = `${totalChunks} chunk${totalChunks !== 1 ? 's' : ''} \u00b7 ${uniqueFiles} file${uniqueFiles !== 1 ? 's' : ''} \u00b7 Most active: ${fmtDate} (${mostActiveCount} chunks)`;
+  const locale = _tlLocale();
+  const fmtDate = mostActiveDate
+    ? new Date(mostActiveDate + 'T00:00:00').toLocaleDateString(locale, { month: 'short', day: 'numeric' })
+    : '';
+  const summaryText = typeof t === 'function'
+    ? t('timeline.stats_summary', {
+        chunks: totalChunks,
+        files: uniqueFiles,
+        date: fmtDate,
+        count: mostActiveCount,
+      })
+    : `${totalChunks} chunk${totalChunks !== 1 ? 's' : ''} \u00b7 ${uniqueFiles} file${uniqueFiles !== 1 ? 's' : ''} \u00b7 Most active: ${fmtDate} (${mostActiveCount} chunks)`;
+
+  const parts = [`<span class="tl-stats-text">${escapeHtml(summaryText)}</span>`];
+  if (tlSelectedDate) {
+    const filterLabel = typeof t === 'function'
+      ? t('timeline.date_filter_active', { date: tlSelectedDate })
+      : `Filtered: ${tlSelectedDate}`;
+    const clearLabel = typeof t === 'function' ? t('timeline.date_filter_clear') : 'Clear';
+    parts.push(
+      `<span class="tl-date-filter-chip">${escapeHtml(filterLabel)} ` +
+      `<button type="button" class="btn-ghost btn-xs tl-date-filter-clear" aria-label="${escapeAttr(clearLabel)}">✕</button></span>`
+    );
+  }
+  if (currentTlHasMore) {
+    const truncText = typeof t === 'function'
+      ? t('timeline.truncated_notice', { count: chunks.length })
+      : `Showing top ${chunks.length} in range — narrow the date range or increase Limit`;
+    parts.push(`<span class="tl-truncated-badge" role="status">${escapeHtml(truncText)}</span>`);
+  }
+  tlStats.innerHTML = parts.join(' ');
+  tlStats.querySelector('.tl-date-filter-clear')?.addEventListener('click', () => {
+    tlSelectedDate = null;
+    renderTimeline(currentTlChunks);
+  });
   show(tlStats);
 
   // Render heatmap bar chart (scrollable track)
-  const heatmap = qs('tl-heatmap');
-  const maxCount = Math.max(...[...groups.values()].map(v => v.length));
-  const cols = [...groups].map(([date, items]) => {
+  const maxCount = Math.max(...[...allGroups.values()].map(v => v.length));
+  const cols = [...allGroups].map(([date, items]) => {
     const pct = Math.max(Math.round((items.length / maxCount) * 100), 4);
     const short = date.slice(5); // MM-DD
-    const fmtTip = new Date(date + 'T00:00:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
-    const tipText = `${fmtTip} — ${items.length} chunk${items.length !== 1 ? 's' : ''}`;
-    return `<div class="tl-heatmap-col" data-tooltip="${escapeAttr(tipText)}" data-date="${date}" role="button" tabindex="0" aria-label="${escapeAttr(tipText)}">
+    const fmtTip = new Date(date + 'T00:00:00').toLocaleDateString(locale, { month: 'short', day: 'numeric', year: 'numeric' });
+    const tipText = typeof t === 'function'
+      ? t('timeline.heatmap_tip', { date: fmtTip, count: items.length })
+      : `${fmtTip} — ${items.length} chunk${items.length !== 1 ? 's' : ''}`;
+    const isActive = tlSelectedDate === date;
+    return `<div class="tl-heatmap-col${isActive ? ' active' : ''}" data-tooltip="${escapeAttr(tipText)}" data-date="${date}" role="button" tabindex="0" aria-pressed="${isActive}" aria-label="${escapeAttr(tipText)}">
       <span class="tl-heatmap-count">${items.length}</span>
       <div class="tl-heatmap-bar" style="height:${pct}%"></div>
       <span class="tl-heatmap-label">${short}</span>
@@ -140,19 +261,9 @@ function renderTimeline(chunks) {
   heatmap.innerHTML = `<div class="tl-heatmap-track">${cols.join('')}</div>`;
   heatmap.querySelectorAll('.tl-heatmap-col').forEach(col => {
     const activate = () => {
-      heatmap.querySelectorAll('.tl-heatmap-col').forEach(c => c.classList.remove('active'));
-      col.classList.add('active');
-      const target = list.querySelector(`[data-tl-date="${col.dataset.date}"]`);
-      if (target) {
-        target.scrollIntoView({ behavior: 'smooth', block: 'start' });
-        // Flash the date heading
-        const heading = target.querySelector('.timeline-date-heading');
-        if (heading) {
-          heading.classList.remove('tl-date-flash');
-          void heading.offsetWidth; // reflow to restart animation
-          heading.classList.add('tl-date-flash');
-        }
-      }
+      const clickedDate = col.dataset.date;
+      tlSelectedDate = tlSelectedDate === clickedDate ? null : clickedDate;
+      renderTimeline(currentTlChunks);
     };
     col.addEventListener('click', activate);
     col.addEventListener('keydown', e => {
@@ -160,16 +271,31 @@ function renderTimeline(chunks) {
     });
   });
   show(heatmap);
-  // Scroll to latest (rightmost)
-  requestAnimationFrame(() => { heatmap.scrollLeft = heatmap.scrollWidth; });
+  // Scroll to latest (rightmost) only when no specific bar filter is active
+  if (!tlSelectedDate) {
+    requestAnimationFrame(() => { heatmap.scrollLeft = heatmap.scrollWidth; });
+  }
 
   list.innerHTML = '';
   if (tlViewMode === 'files') {
-    renderFileView(list, groups);
+    renderFileView(list, visibleGroups);
   } else {
-    renderChunkView(list, groups);
+    renderChunkView(list, visibleGroups);
   }
   show(list);
+}
+
+function _tlDateStatsHtml(chunkCount, fileCount) {
+  const chunksLabel = typeof t === 'function'
+    ? t('timeline.date_chunks', { count: chunkCount })
+    : `${chunkCount} chunk${chunkCount !== 1 ? 's' : ''}`;
+  const filesLabel = typeof t === 'function'
+    ? t('timeline.date_files', { count: fileCount })
+    : `${fileCount} file${fileCount !== 1 ? 's' : ''}`;
+  return `<span class="tl-date-stats">
+    <span class="tl-date-stat">${escapeHtml(chunksLabel)}</span>
+    <span class="tl-date-stat">${escapeHtml(filesLabel)}</span>
+  </span>`;
 }
 
 function renderChunkView(list, groups) {
@@ -180,24 +306,22 @@ function renderChunkView(list, groups) {
     const heading = document.createElement('div');
     heading.className = 'timeline-date-heading';
     const uniqueSources = new Set(items.map(c => c.source_file)).size;
-    heading.innerHTML = `
-      <span>${date}</span>
-      <span class="tl-date-stats">
-        <span class="tl-date-stat">${items.length} chunk${items.length !== 1 ? 's' : ''}</span>
-        <span class="tl-date-stat">${uniqueSources} file${uniqueSources !== 1 ? 's' : ''}</span>
-      </span>
-    `;
+    heading.innerHTML = `<span>${escapeHtml(date)}</span>${_tlDateStatsHtml(items.length, uniqueSources)}`;
     group.appendChild(heading);
 
     for (const c of items) {
       const item = document.createElement('div');
       item.className = 'timeline-item';
-      item.setAttribute('role', 'button');
-      item.setAttribute('tabindex', '0');
-      item.setAttribute('aria-expanded', 'false');
+
+      const toggle = document.createElement('div');
+      toggle.className = 'timeline-item-toggle';
+      toggle.setAttribute('role', 'button');
+      toggle.setAttribute('tabindex', '0');
+      toggle.setAttribute('aria-expanded', 'false');
       const time = localTimeShort(c.created_at); // local HH:MM
-      item.setAttribute('aria-label', `${basename(c.source_file)}, ${time}`);
-      const tagsHtml = c.tags.map(t => `<span class="timeline-tag">${escapeHtml(t)}</span>`).join('');
+      toggle.setAttribute('aria-label', `${basename(c.source_file)}, ${time}`);
+
+      const tagsHtml = c.tags.map(tg => `<span class="timeline-tag">${escapeHtml(tg)}</span>`).join('');
       const dot = `<span class="tl-type-dot" style="background:${fileTypeColor(c.source_file)}"></span>`;
       const sourcePath = c.source_file || '';
       const sourceName = basename(sourcePath);
@@ -206,43 +330,44 @@ function renderChunkView(list, groups) {
         ? t('timeline.open_in_source') : 'Open in source';
       const copyLabel = (typeof t === 'function')
         ? t('timeline.copy') : 'Copy';
-      item.innerHTML = `
+      toggle.innerHTML = `
         <div class="timeline-item-header">
           <span class="timeline-item-source" title="${escapeAttr(sourcePath)}">${dot}<span class="timeline-source-name">${escapeHtml(sourceName)}</span><span class="timeline-source-dir">${escapeHtml(truncate(sourceDir, 48))}</span></span>
           <span class="timeline-item-time">${time}</span>
         </div>
         <div class="timeline-item-snippet">${escapeHtml(c.content)}</div>
         <div class="tl-expand-tags">${tagsHtml}</div>
-        <div class="tl-expand-actions">
-          <button class="tl-btn-open" data-i18n="timeline.open_in_source">${escapeHtml(openLabel)}</button>
-          <button class="tl-btn-copy" data-i18n="timeline.copy">${escapeHtml(copyLabel)}</button>
-        </div>
       `;
-      // (C) Inline expansion: first click expand/collapse, action buttons navigate
+
+      const actions = document.createElement('div');
+      actions.className = 'tl-expand-actions';
+      actions.innerHTML = `
+        <button type="button" class="tl-btn-open" data-i18n="timeline.open_in_source">${escapeHtml(openLabel)}</button>
+        <button type="button" class="tl-btn-copy" data-i18n="timeline.copy">${escapeHtml(copyLabel)}</button>
+      `;
+
       const toggleExpand = () => {
         item.classList.toggle('tl-item-expanded');
-        item.setAttribute('aria-expanded', item.classList.contains('tl-item-expanded'));
+        toggle.setAttribute('aria-expanded', String(item.classList.contains('tl-item-expanded')));
       };
-      item.addEventListener('click', (e) => {
-        // If click is on an action button, handle separately
-        if (e.target.closest('.tl-expand-actions')) return;
-        toggleExpand();
-      });
-      item.addEventListener('keydown', (e) => {
-        if (e.target.closest('.tl-expand-actions')) return;
+      toggle.addEventListener('click', toggleExpand);
+      toggle.addEventListener('keydown', (e) => {
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault();
           toggleExpand();
         }
       });
-      item.querySelector('.tl-btn-open').addEventListener('click', (e) => {
+      actions.querySelector('.tl-btn-open').addEventListener('click', (e) => {
         e.stopPropagation();
         _navigateToSource(c.source_file, c.id);
       });
-      item.querySelector('.tl-btn-copy').addEventListener('click', (e) => {
+      actions.querySelector('.tl-btn-copy').addEventListener('click', (e) => {
         e.stopPropagation();
         copyToClipboard(c.content);
       });
+
+      item.appendChild(toggle);
+      item.appendChild(actions);
       group.appendChild(item);
     }
     list.appendChild(group);
@@ -258,13 +383,7 @@ function renderFileView(list, groups) {
     const uniqueSources = new Set(items.map(c => c.source_file)).size;
     const heading = document.createElement('div');
     heading.className = 'timeline-date-heading';
-    heading.innerHTML = `
-      <span>${date}</span>
-      <span class="tl-date-stats">
-        <span class="tl-date-stat">${items.length} chunk${items.length !== 1 ? 's' : ''}</span>
-        <span class="tl-date-stat">${uniqueSources} file${uniqueSources !== 1 ? 's' : ''}</span>
-      </span>
-    `;
+    heading.innerHTML = `<span>${escapeHtml(date)}</span>${_tlDateStatsHtml(items.length, uniqueSources)}`;
     group.appendChild(heading);
 
     // Sub-group by source_file
@@ -282,31 +401,44 @@ function renderFileView(list, groups) {
 
       const fileItem = document.createElement('div');
       fileItem.className = 'timeline-file-item';
-      fileItem.setAttribute('role', 'button');
-      fileItem.setAttribute('tabindex', '0');
-      fileItem.setAttribute('aria-expanded', 'false');
-      fileItem.setAttribute(
-        'aria-label',
-        `${fname}, ${fileChunks.length} chunk${fileChunks.length !== 1 ? 's' : ''}, last ${lastTime}`,
-      );
 
       const header = document.createElement('div');
       header.className = 'timeline-file-header';
+
+      const fileToggle = document.createElement('div');
+      fileToggle.className = 'timeline-file-toggle';
+      fileToggle.setAttribute('role', 'button');
+      fileToggle.setAttribute('tabindex', '0');
+      fileToggle.setAttribute('aria-expanded', 'false');
+      fileToggle.setAttribute(
+        'aria-label',
+        typeof t === 'function'
+          ? t('timeline.file_row_aria', { name: fname, count: fileChunks.length, time: lastTime })
+          : `${fname}, ${fileChunks.length} chunk${fileChunks.length !== 1 ? 's' : ''}, last ${lastTime}`,
+      );
+
       const dot = `<span class="tl-type-dot" style="background:${fileTypeColor(filePath)}"></span>`;
       const openSourceLabel = (typeof t === 'function')
         ? t('timeline.open_in_source') : 'Open in source';
-      header.innerHTML = `
+      fileToggle.innerHTML = `
         <span class="tl-file-chevron">▶</span>
-        ${dot}<span class="timeline-file-name" title="${escapeHtml(filePath)}">${escapeHtml(fname)}</span>
+        ${dot}<span class="timeline-file-name" title="${escapeAttr(filePath)}">${escapeHtml(fname)}</span>
         <span class="timeline-file-dir">${escapeHtml(truncate(fdir, 50))}</span>
         <span class="tl-file-count">${fileChunks.length}</span>
         <span class="tl-file-time">${lastTime}</span>
-        <button class="tl-file-open-source" data-i18n="timeline.open_in_source">${escapeHtml(openSourceLabel)}</button>
       `;
-      header.querySelector('.tl-file-open-source').addEventListener('click', (e) => {
+      header.appendChild(fileToggle);
+
+      const openBtn = document.createElement('button');
+      openBtn.type = 'button';
+      openBtn.className = 'tl-file-open-source';
+      openBtn.setAttribute('data-i18n', 'timeline.open_in_source');
+      openBtn.textContent = openSourceLabel;
+      openBtn.addEventListener('click', (e) => {
         e.stopPropagation();
         _navigateToSource(filePath);
       });
+      header.appendChild(openBtn);
       fileItem.appendChild(header);
 
       const preview = document.createElement('div');
@@ -325,7 +457,7 @@ function renderFileView(list, groups) {
         ci.setAttribute('tabindex', '0');
         const time = localTimeShort(c.created_at);
         ci.setAttribute('aria-label', `${c.chunk_type}, ${time}`);
-        const tagsHtml = c.tags.map(t => `<span class="timeline-tag">${escapeHtml(t)}</span>`).join('');
+        const tagsHtml = c.tags.map(tg => `<span class="timeline-tag">${escapeHtml(tg)}</span>`).join('');
         ci.innerHTML = `
           <div class="tl-fci-header">
             <span class="tl-fci-type">${escapeHtml(c.chunk_type)}</span>
@@ -350,13 +482,13 @@ function renderFileView(list, groups) {
       const toggleFileExpand = () => {
         const expanded = !chunkList.hidden;
         chunkList.hidden = expanded;
-        header.querySelector('.tl-file-chevron').textContent = expanded ? '▶' : '▼';
+        fileToggle.querySelector('.tl-file-chevron').textContent = expanded ? '▶' : '▼';
         fileItem.classList.toggle('tl-file-expanded', !expanded);
-        fileItem.setAttribute('aria-expanded', !expanded);
+        fileToggle.setAttribute('aria-expanded', String(!expanded));
       };
-      fileItem.addEventListener('click', toggleFileExpand);
-      fileItem.addEventListener('keydown', e => {
-        if (e.target.closest('.tl-file-open-source, .tl-file-chunk-item')) return;
+      fileToggle.addEventListener('click', toggleFileExpand);
+      preview.addEventListener('click', toggleFileExpand);
+      fileToggle.addEventListener('keydown', e => {
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault();
           toggleFileExpand();
@@ -368,6 +500,14 @@ function renderFileView(list, groups) {
     list.appendChild(group);
   }
 }
+
+window.addEventListener('langchange', () => {
+  if (currentTlChunks) {
+    renderTimeline(currentTlChunks);
+  } else if (!qs('tl-empty')?.hidden && qs('tl-list')?.hidden) {
+    resetTimelinePanel();
+  }
+});
 
 function showDetailFromChunk(c) {
   // Switch to search tab and populate the detail panel

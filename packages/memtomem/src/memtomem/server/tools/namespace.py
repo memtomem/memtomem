@@ -205,26 +205,34 @@ async def mem_ns_rename(
         # loader, so it could not move anything anyway.
         if type(old) is not str or not old or not await _is_stored_namespace(app.storage, old):
             raise
-    try:
-        result = await namespace_management.rename_namespace(
-            app.storage,
-            old,
-            new,
-            is_managed_source=app.index_engine.is_managed_source,
-            merge=merge,
-        )
-    except NamespaceConflictError as exc:
-        # Storage states the condition; this surface adds the remedy that
-        # exists *here* — an MCP caller can retry with merge=True, which a
-        # web user cannot. See the reason_code note on the exception.
-        if exc.reason_code == "target_exists":
-            raise NamespaceConflictError(
-                f"{exc}. Pass merge=True to consolidate into it — the target's "
-                f"description/color are kept, and chunks it already holds are "
-                f"dropped rather than duplicated",
-                reason_code=exc.reason_code,
-            ) from exc
-        raise
+    # ``merge=True`` can drop duplicate source chunks that an earlier provenance
+    # event still names. Spanned from before the storage await so a session
+    # switch cannot attribute that dangling id to the wrong session. Without
+    # ``merge`` every chunk keeps its id, so nothing is spanned: an end that
+    # overlaps it has nothing to flag.
+    async with untracked_write(app, admit=merge) as provenance_session_id:
+        try:
+            result = await namespace_management.rename_namespace(
+                app.storage,
+                old,
+                new,
+                is_managed_source=app.index_engine.can_create_source_sidecar,
+                merge=merge,
+            )
+        except NamespaceConflictError as exc:
+            # Storage states the condition; this surface adds the remedy that
+            # exists *here* — an MCP caller can retry with merge=True, which a
+            # web user cannot. See the reason_code note on the exception.
+            if exc.reason_code == "target_exists":
+                raise NamespaceConflictError(
+                    f"{exc}. Pass merge=True to consolidate into it — the target's "
+                    f"description/color are kept, and chunks it already holds are "
+                    f"dropped rather than duplicated",
+                    reason_code=exc.reason_code,
+                ) from exc
+            raise
+        if result.duplicates_dropped:
+            await flag_untracked_write(app, provenance_session_id)
     if not (result.chunks_moved or result.metadata_renamed or result.merged):
         # Nothing to move: a namespace is its chunks and its metadata row, and
         # this one had neither. Saying "Renamed" would be a lie.
@@ -318,7 +326,7 @@ async def mem_ns_assign(
             result = await namespace_management.assign_namespace(
                 app.storage,
                 namespace,
-                is_managed_source=app.index_engine.is_managed_source,
+                is_managed_source=app.index_engine.can_create_source_sidecar,
                 source_filter=source_filter,
                 old_namespace=old_namespace,
                 merge=merge,

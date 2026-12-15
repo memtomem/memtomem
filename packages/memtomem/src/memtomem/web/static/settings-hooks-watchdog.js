@@ -14,7 +14,20 @@ function _wdDot(status) {
 }
 
 function _wdLabel(status) {
-  return status === 'ok' ? 'OK' : status === 'warning' ? 'Warning' : 'Critical';
+  if (status === 'ok') return t('settings.watchdog.status_ok');
+  if (status === 'warning') return t('settings.watchdog.status_warning');
+  return t('settings.watchdog.status_critical');
+}
+
+function _hooksBucketLabel(bucket) {
+  const map = {
+    pending: 'settings.hooks.pending',
+    synced: 'settings.hooks.synced',
+    configured: 'settings.hooks.configured',
+    'target-only': 'settings.hooks.target_only',
+  };
+  const key = map[bucket];
+  return key ? t(key) : (bucket || '');
 }
 
 // ── Hooks Sync ──
@@ -110,7 +123,7 @@ function _renderHookRuleDetail(key, contentEl) {
     : (entry._bucket === 'configured' || entry._bucket === 'target-only')
       ? 'badge-muted'
       : 'badge-success';
-  html += `<span class="badge ${badgeClass}">${escapeHtml(entry._bucket || '')}</span>`;
+  html += `<span class="badge ${badgeClass}">${escapeHtml(_hooksBucketLabel(entry._bucket))}</span>`;
   html += `</div>`;
   html += `<div class="hooks-rule-detail-inner">`;
   html += _row(t('settings.hooks.detail.event'), entry.event);
@@ -138,6 +151,12 @@ function _renderHookRuleDetail(key, contentEl) {
   panel.innerHTML = html;
   panel.hidden = false;
   panel.setAttribute('data-hook-key', key);
+  contentEl.querySelectorAll('.hooks-rule-row').forEach(r => {
+    r.classList.toggle('active', r.dataset.hookKey === String(key));
+  });
+  if (typeof panel.scrollIntoView === 'function') {
+    try { panel.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); } catch { /* ignore */ }
+  }
 }
 
 function _hooksRuleActionPayload(entry, confirmPrivateToShared) {
@@ -747,7 +766,7 @@ async function loadHooksSync() {
 
     // Conflicts
     if (data.hooks.conflicts.length) {
-      html += '<h3 style="margin:1rem 0 0.5rem">Conflicts</h3>';
+      html += `<h3 class="hooks-section-title">${escapeHtml(t('settings.hooks.conflicts'))}</h3>`;
       for (const c of data.hooks.conflicts) {
         const label = _ruleLabel(c);
         const oldText = JSON.stringify(c.existing, null, 2);
@@ -778,13 +797,13 @@ async function loadHooksSync() {
     // raw JSON). The pre-rendered ``hooks-sync-preview`` block is gone —
     // power users get the same info via Click → Rule JSON.
     if (data.hooks.pending.length) {
-      html += '<h3 style="margin:1rem 0 0.5rem">Pending</h3>';
+      html += `<h3 class="hooks-section-title">${escapeHtml(t('settings.hooks.pending'))}</h3>`;
       data.hooks.pending.forEach((p, i) => {
         const label = _ruleLabel(p);
         const key = _pendingKeys[i];
         html += `<div class="hooks-sync-card hooks-rule-row" data-hook-key="${escapeHtml(key)}" tabindex="0" role="button">
           <div class="hooks-sync-card-header"><strong>${escapeHtml(label)}</strong>
-            <span class="badge badge-warning">will be added</span></div>
+            <span class="badge badge-warning">${escapeHtml(t('settings.hooks.will_be_added'))}</span></div>
         </div>`;
       });
     }
@@ -797,7 +816,7 @@ async function loadHooksSync() {
     // separator load-bearing.
     if (data.hooks.synced.length) {
       if (data.status !== 'in_sync') {
-        html += '<h3 style="margin:1rem 0 0.5rem">' + t('settings.hooks.synced') + '</h3>';
+        html += `<h3 class="hooks-section-title">${escapeHtml(t('settings.hooks.synced'))}</h3>`;
       }
       html += '<div class="hooks-synced-list text-muted">';
       data.hooks.synced.forEach((s, i) => {
@@ -1083,7 +1102,7 @@ async function loadWatchdogStatus() {
   try {
     const d = await api('GET', '/api/watchdog/status');
     if (!d.enabled) {
-      report.innerHTML = '<div class="empty-state">Health watchdog is disabled.<br><code>MEMTOMEM_HEALTH_WATCHDOG__ENABLED=true</code></div>';
+      report.innerHTML = `<div class="empty-state">${escapeHtml(t('settings.watchdog.disabled'))}<br><code>MEMTOMEM_HEALTH_WATCHDOG__ENABLED=true</code></div>`;
       _watchdogEnabled = false;
       return;
     }
@@ -1091,19 +1110,19 @@ async function loadWatchdogStatus() {
     const checks = d.checks || {};
     const names = Object.keys(checks).sort();
     if (!names.length) {
-      report.innerHTML = '<div class="empty-state">Watchdog is running but no checks recorded yet.</div>';
+      report.innerHTML = `<div class="empty-state">${escapeHtml(t('settings.watchdog.no_checks'))}</div>`;
       return;
     }
     const criticals = names.filter(n => checks[n].status === 'critical').length;
     const warnings = names.filter(n => checks[n].status === 'warning').length;
     let summary;
-    if (criticals > 0) summary = `<span class="health-dot health-down"></span> ${criticals} critical, ${warnings} warning`;
-    else if (warnings > 0) summary = `<span class="health-dot health-slow"></span> ${warnings} warning`;
-    else summary = `<span class="health-dot health-ok"></span> All checks OK`;
+    if (criticals > 0) summary = `<span class="health-dot health-down"></span> ${escapeHtml(t('settings.watchdog.summary_critical', { criticals, warnings }))}`;
+    else if (warnings > 0) summary = `<span class="health-dot health-slow"></span> ${escapeHtml(t('settings.watchdog.summary_warning', { warnings }))}`;
+    else summary = `<span class="health-dot health-ok"></span> ${escapeHtml(t('settings.watchdog.summary_ok'))}`;
 
     report.innerHTML = `
-      <div class="health-section" style="margin-bottom:16px">
-        <div style="display:flex;align-items:center;gap:8px;margin-bottom:12px;font-size:0.9rem">${summary} &mdash; ${names.length} checks</div>
+      <div class="health-section wd-section">
+        <div class="wd-summary-row">${summary} &mdash; ${escapeHtml(t('settings.watchdog.checks_count', { count: names.length }))}</div>
       </div>
       <div class="health-grid">
         ${names.map(n => {
@@ -1111,16 +1130,16 @@ async function loadWatchdogStatus() {
           const val = c.value || {};
           const detail = Object.entries(val).map(([k,v]) => `<span class="mono">${escapeHtml(String(k))}</span>: ${escapeHtml(String(v))}`).join(' &middot; ');
           return `<div class="health-card card">
-            <div class="health-card-title" style="display:flex;align-items:center;gap:6px">${_wdDot(c.status)} ${escapeHtml(String(n))}</div>
-            <div style="font-size:0.85rem;font-weight:600;margin:4px 0">${_wdLabel(c.status)}</div>
+            <div class="health-card-title wd-card-title">${_wdDot(c.status)} ${escapeHtml(String(n))}</div>
+            <div class="wd-card-status">${escapeHtml(_wdLabel(c.status))}</div>
             <div class="health-card-detail">${detail || '—'}</div>
-            <div class="health-card-detail" style="opacity:0.5">${escapeHtml(String(c.tier || ''))}</div>
+            <div class="health-card-detail wd-card-tier">${escapeHtml(String(c.tier || ''))}</div>
           </div>`;
         }).join('')}
       </div>
     `;
   } catch (e) {
-    report.innerHTML = `<div class="empty-state">Error: ${escapeHtml(String(e.message || ''))}</div>`;
+    report.innerHTML = `<div class="empty-state">${escapeHtml(t('settings.watchdog.load_error', { error: String(e.message || '') }))}</div>`;
   }
 }
 
@@ -1134,7 +1153,7 @@ async function runWatchdogNow() {
   const bar = qs('health-watchdog-status-bar');
   const btn = qs('health-watchdog-run-btn');
   btn.disabled = true;
-  btn.textContent = 'Running...';
+  btn.textContent = t('settings.watchdog.running');
   bar.style.display = 'none';
   try {
     await api('POST', '/api/watchdog/run');
@@ -1142,11 +1161,11 @@ async function runWatchdogNow() {
     // message shown before the reload would vanish as soon as it appeared.
     await loadWatchdogStatus();
     bar.className = 'status-msg ok';
-    bar.textContent = 'Health checks completed.';
+    bar.textContent = t('settings.watchdog.completed');
     bar.style.display = 'block';
   } catch (e) {
     bar.className = 'status-msg err';
-    bar.textContent = 'Run failed: ' + e.message;
+    bar.textContent = t('settings.watchdog.run_failed', { error: e.message });
     bar.style.display = 'block';
   } finally {
     btn.disabled = false;

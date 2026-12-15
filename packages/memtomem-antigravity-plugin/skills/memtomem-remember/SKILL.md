@@ -5,7 +5,7 @@ description: Save an explicit user-requested memory with memtomem. Use only when
 
 # Remember information
 
-Derive the content to remember from the current user request.
+Take the content to remember from the current user request. When the request states it (after a colon, in quotes, or as the sentence the user asks to keep), save that text exactly as written: do not reword, translate, summarize or correct it, and leave out the words that only ask for the save. Derive it from the conversation only when the request points at something said earlier.
 If the request does not clearly specify the content to remember, ask before calling a tool — and
 in a non-interactive context (a subagent or scripted run with nobody to ask), do not
 stall and do not guess: stop and report `insufficient_input` naming the missing content to remember.

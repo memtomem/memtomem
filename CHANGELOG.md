@@ -7,18 +7,333 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Changed
 
+- **Browser errors in the Web UI now reach the `mm web` log.** Uncaught script errors,
+  unhandled promise rejections and `/api` 5xx answers are posted to the same local server
+  (`POST /api/client-errors`, CSRF-guarded like every other write) and logged as one
+  `web.client_error` line at `WARNING`. A 5xx report carries the server's request ID, so it
+  lines up with the traceback. Reports never leave the machine; query strings on `/api`
+  URLs are cut, the home directory becomes `~`, secret-shaped text is masked, each error is
+  sent once per page load (at most 10), and the server logs at most 30 a minute.
+
+- **`mm web` tags every `/api` request with an ID and logs slow or failed requests.** Each
+  `/api` response carries an `X-Request-ID` header, and a 500 response also returns it as
+  `request_id`, so the error a user saw can be matched to its traceback. One `web.request`
+  line per request records the method, route template, status and duration: 5xx, unhandled
+  errors and requests over 1 s log at `WARNING`, 4xx at `INFO`, the rest at `DEBUG`. The
+  line leaves out the raw path, query string and bodies, and nothing is sent off the
+  machine. `mm web` now also honours `MEMTOMEM_LOG_LEVEL` and `MEMTOMEM_LOG_FORMAT`, like
+  the MCP server.
+
+- **The Web UI loads faster: static files are compressed and versioned assets are cached.**
+  `mm web` now gzip-compresses JS, CSS and HTML (about 2 MB down to about 0.5 MB on a cold
+  load) and serves each `?v=N` asset as `immutable` for a year when `N` names the bytes on
+  disk, so a reload no longer revalidates ~35 files. `index.html`, unversioned files and
+  `--dev` mode stay `no-cache`. `/api` responses are unchanged.
+
+- **The Web UI explains a fresh install instead of failing quietly.** Until `mm init` has
+  run, Home shows a "Finish setting up memtomem" card with the command, a copy button and a
+  "Check again" button that re-reads the setup state, so running `mm init` in a terminal no
+  longer needs a page reload. A server started before `mm init` asks for a restart once init
+  has run, because storage and the embedding model are only set up at startup. The header shows "Keyword search" for the `none` embedding
+  provider instead of `none/unknown`, and the expected 409 from the indexing-status probe
+  no longer logs a console warning.
+
+### Fixed
+
+- **Web UI accessibility: axe-core reports no WCAG 2.2 AA violations on the prod tabs except
+  one.** The main tab row is inside a navigation landmark again, controls whose visible
+  text differed from their accessible name now start their name with that text (language
+  toggle, header status chip, Home quick actions, command-palette button), config inputs
+  are named by their row label, the sources filter has a label, the results divider reports
+  its width, and muted text and status badges meet 4.5:1 contrast in the light theme. The
+  remaining violation, action buttons nested inside a source group's `<summary>`, needs a
+  layout change and is tracked separately.
+
+- **Web UI on phones: panels no longer shift 7px off the left edge.** The header's controls
+  overflowed a 390px screen, so activating a tab scrolled the page sideways (most visible
+  on Connections and Index). Header controls shrink to 40px (36px under 400px), the page
+  body clips instead of scrolling sideways, info dots use a 24px tap target instead of a
+  44px circle, and a source group's
+  Open/Index/Remove buttons are visible on touch screens instead of invisible while still
+  squeezing the folder name to an ellipsis.
+
+## [0.7.18] — 2026-12-14
+
+### Upgrading
+
+- **The plugins move their pin to 0.7.18 in the same release; a plugin from 0.7.17 that
+  starts the server and is not updated keeps launching 0.7.17.** This release delivers Claude
+  `0.5.56`, Codex `0.3.55`, `memtomem-automation` `0.3.32`, OpenCode `0.3.48`, Hermes
+  `0.1.35`, Antigravity `0.2.32`, Cursor `0.1.9`, OpenClaw `0.1.11` and Kimi `0.2.43`, a skills
+  bundle that starts no server, and the Hermes memory provider `0.2.3`. The Hermes catalog
+  entries install a pinned commit, so `hermes plugins install` keeps installing what that
+  commit carries until the catalog moves its pin. npm serves OpenCode `0.3.48` only after its
+  own tagged release. No Claude plugin directory release is made with 0.7.18, so that directory
+  keeps serving an older version. The Cursor and Antigravity plugins are not in a marketplace
+  yet; see 0.7.17's Upgrading notes.
+- **Claude automation plugin users: upgrade the CLI too, with `mm upgrade`.**
+  `memtomem-automation` 0.3.32 runs prompt search, write-time indexing and stop-time flushing
+  only when the `mm` on your `PATH` reports exactly 0.7.18. For a `uv tool` install run
+  `mm upgrade --version 0.7.18`; otherwise upgrade memtomem in the environment that supplies
+  that `mm`. Confirm with `mm --version`, then start a new Claude Code session.
+- **Manual MCP registrations and any other entry that launches an exact release keep serving
+  that release: move its pin to 0.7.18.** See 0.7.16's Upgrading notes for which entries this
+  covers.
+- **More files are indexed by default (#4073).** An install using the default
+  `indexing.supported_extensions` list (none saved in `config.json`, a `config.d` fragment or
+  the environment) indexes and embeds 17 more code extensions on its next scan, `.sh` included; see the Changed entry for how to keep the old set. A saved list
+  that holds only `.lock`, `.tmp` or `.bak` now falls back to the 27-extension default, while
+  a saved empty list stays empty.
+- **If you saved a custom `indexing.supported_extensions` list with 0.7.17, check
+  `indexing.memory_dirs`.** A later settings save could make 0.7.17 ignore, and then drop, the
+  `[indexing]` values in `config.json`; see the Fixed entry on the extension list surviving
+  another save.
+- **An older writer into a `read_only_memory_dirs` root is not reliably excluded by a 0.7.18
+  index pass, especially on its first write there (#4007).** 0.7.18 locks such a root with a runtime lock that earlier releases do not take, and
+  neither does `langchain-memtomem` 0.2.1, whose projection writer takes only the adjacent lock
+  even with core 0.7.18 installed. Upgrade every memtomem process that writes there together, and
+  do not run langchain-memtomem 0.2.1 writes into such a root alongside 0.7.18 indexing until it
+  is upgraded separately.
+- The entries below change what a 0.7.17 caller sees. Each names its entry; read it before
+  relying on the old behavior.
+  - `mem_import` and `POST /api/import` reports (`Excluded skipped`, `excluded_chunks`,
+    `excluded_source_files`) and the exclude-check refusal (#4083).
+  - Link-escaping destinations (#4101): `mem_fetch` and the importers refuse, an importer file
+    whose subdirectory links out is skipped, and `mem_session_end` succeeds without an archive.
+  - The changed-path refusal, and the web 409, for a target that became a directory (#4097).
+  - `mm uninstall` refusing a directory `storage.sqlite_path` (#4060) and its pid-file
+    warnings (#4082).
+  - `GET /api/timeline` answering 422 for a `since`/`until` without an offset (#4069).
+- **New installed packages.** On Windows the base install adds `tzdata`; the `code` extra (and
+  `all`) adds ten `tree-sitter-*` grammars (#4073). `orjson`, which `all` installs as a
+  dependency of `langgraph-sdk` and `langsmith`, has three advisories with no fixed release
+  yet (PYSEC-2026-4403, PYSEC-2026-4405, PYSEC-2026-4406). memtomem's own code does not call
+  it; those packages may.
+
+### Added
+
+- **`GET /api/timeline/activity` and a date range on `GET /api/timeline` (#4069).**
+  `/api/timeline/activity?days=1..365&tz=<IANA zone>` returns chunk counts per local day
+  (`counts`, `total_chunks`, `days`, `tz`; an unknown zone answers 422). `/api/timeline` accepts
+  `since` (inclusive) and `until` (exclusive) as ISO-8601 timestamps with an offset; they
+  override `days`. A timestamp without an offset, or `since` not before `until`, answers 422.
+  On Windows the base install now requires `tzdata>=2024.1` for the zone lookup.
+- **`POST /api/upload` takes an optional `namespace` query parameter (#4070).** Uploaded files
+  are indexed into that namespace, which must be one the server can write (400 otherwise); an
+  empty value is the same as leaving the parameter out.
+
+### Changed
+
+- **Default `indexing.supported_extensions` widened from 10 to 27 extensions, with multi-language AST and generic fallback chunking (#4073).**
+  The default set now adds 17 code extensions — `.pyi`, `.mjs`, `.cjs`, `.mts`, `.cts`,
+  `.go`, `.rs`, `.java`, `.c`, `.h`, `.cpp`, `.hpp`, `.cs`, `.kt`, `.swift`, `.rb`, and
+  `.sh` — alongside the existing `.md`, `.json`, `.yaml`, `.yml`, `.toml`, `.py`, `.js`,
+  `.ts`, `.tsx`, and `.jsx`.
+  - **Impact on existing installs:** Installations that never saved an explicit
+    `indexing.supported_extensions` list will begin indexing and embedding these files on
+    the next scan or watcher pass and, in a writable memory directory, creating a `.lock` sidecar
+    beside each indexed file (a `read_only_memory_dirs` root gets none; see the #4007 entry)
+    (note that `.sh` scripts commonly hold exported credentials, which the redaction gate
+    will flag or block). To opt out and keep the previous 10-extension default, save an
+    explicit `indexing.supported_extensions` list in `config.json` (or Web UI Settings).
+    Installations that already saved a custom list keep it until Reset, normalized as
+    described next, and a saved empty list still makes directory scans and watcher events
+    admit no file. At load,
+    entries are lowercased with a leading `.`, blank entries are discarded, and the reserved
+    internal suffixes (`.lock`, `.tmp`, `.bak`) are dropped with a warning; when at least one
+    reserved suffix was dropped and no entry remains, the list falls back to the
+    27-extension default.
+  - **New chunkers & optional grammars:** `memtomem[code]` adds 10 MIT-licensed `abi3`
+    `tree-sitter-*` packages (`go`, `rust`, `java`, `c`, `cpp`, `c-sharp`, `kotlin`,
+    `swift`, `ruby`, `bash`) with lossless non-bounded symbol+gap chunking and bounded
+    token-ceiling support. Without `memtomem[code]` — or for curated Tier-2 and custom
+    opt-in extensions — files fall back cleanly to a generic blank-line/line chunker.
+    Internal sidecar/temp/backup suffixes (`.lock`, `.tmp`, `.bak`) are rejected on all
+    write surfaces (`PATCH /api/config`, `mm config set`, MCP `mem_config`, which now
+    also supports writing `indexing.supported_extensions`) and dropped with a warning on
+    config load.
+  - **Web UI upload contract change:** `POST /api/upload`, `#upload-input`, and the
+    Search tab drag-and-drop filter now gate on the running engine's active
+    `supported_extensions` rather than a static 6-extension list. Previously `.txt`
+    uploads were accepted and saved on disk with 0 indexed chunks; `.txt` is now rejected
+    by default unless `.txt` is added to `indexing.supported_extensions` (which enables
+    both upload and indexing immediately). The Web UI extension chip cap is raised from
+    20 to 64 and `#chunk-type-filter` now includes `js_function`, `code_function`,
+    `code_class`, `code_block`, `rst_section`, and `raw_text`.
 - **A plain index pass checks unchanged sources faster (#2759).** It verifies each chunk
   using its stored content hash and metadata. After upgrading, the next plain index pass
   re-chunks each source once to renew its receipt. Unchanged chunks keep their embeddings.
   Until that pass, `mem_dedup_remove` refuses a source with an old receipt; run
-  `mm index <file>` to renew it.
+  `mm index <file>` to renew it, except in the passes the #4002 entry lists as recording no
+  receipt.
+
+- **Web UI redesign (#4071).** A command palette (`⌘K` / `Ctrl+K`, "Jump…" in the header)
+  opens tabs, settings pages, actions and saved or recent searches. The header settings dialog
+  is now "Quick Preferences" and links to the full Settings. Compose has Write and Preview
+  modes and a character, word and token counter. Timeline has a from/to date range and a
+  daily activity heatmap. The Tags tab hides auto-generated commit-SHA and harvest tags by
+  default, with a toggle to show them. Error toasts stay up longer the longer they are
+  (#4080).
+- **More status and listing reads run off the server's event loop (#4068, #4067).** Stats,
+  dense coverage, chunk-size distribution and source-listing reads run their SQLite queries in
+  a worker thread, and the memory-directory file count walks with `os.scandir`.
 
 ### Fixed
 
+- **A custom `indexing.supported_extensions` list survives saving another setting.** A settings
+  save from the Web UI, `mm config set` or `mem_config` wrote the list to `config.json` as the
+  text `"frozenset({'.md', '.py'})"`. In 0.7.17 the next start normally ignored every `[indexing]`
+  value in `config.json` with a warning, so `memory_dirs` and the other indexing settings saved
+  there fell back to what defaults, `config.d` fragments or environment variables gave. Such saves
+  now write a JSON array. A value still saved as that `frozenset(...)` text loads like the JSON
+  array it names, with the same normalization and reserved-suffix filtering (an empty one stays
+  empty). A save made while those values were being ignored could drop them from the file,
+  so check `indexing.memory_dirs` and add any missing directory again.
+
+- **On Windows, a failed cleanup of an old credential copy no longer costs a rotated Notion
+  refresh token (#3865).** A copy of the credential left by an earlier version is now removed before
+  the refresh request is sent, under the same lock. Before, the request went first and the
+  removal ran inside the save that followed, so a removal that failed left the old refresh token
+  stored after Notion had replaced it, and the connection had to be redone. When the removal
+  fails now, no request is sent and the stored connection is unchanged. A save that fails for
+  another reason after a refresh can still lose the rotated token, as before.
+- **On Windows, saving over a credential-store entry owned by another user name is reported
+  as a conflict (#3865).** Connecting a collection whose store slot holds an entry stored under a different
+  user name was reported as "The OS credential store is unavailable or locked", which retrying
+  or unlocking cannot fix. The error code is now `credential_conflict`; its message says the
+  slot is owned by a different user name, without naming that user name or the entry, and asks
+  you to check who owns it before reconnecting. memtomem still leaves the entry untouched.
+- **The file watcher keeps two roots that differ only by case as two watches (#4042).**
+  `FileWatcher` kept its watch handles, root identities and root probes in maps keyed by
+  `Path`, and `WindowsPath` equality and hashing ignore case even on a directory with
+  per-directory case sensitivity. On such a directory `Vault` and `vault` therefore shared
+  one entry: only one was scheduled with a handle that could be unscheduled, adding or
+  removing one of the two in `reconfigure` was missed, and a recovery probe of one made the
+  other look busy. The registration maps are now keyed by the path's string. The catch-up
+  scan bookkeeping (queue-overflow rescans and the scans queued when a watch is restored or
+  a root is added) is not part of this change; it stays keyed by `Path` until #4005 lands.
+
+- **The Codex, Kimi, Hermes, OpenClaw, Antigravity and Cursor `remember` skills now tell the
+  model to save a stated text as written (#3933).** Their first instruction told the model to
+  *derive* the content to remember from the request, which let it reword what the user had
+  stated: in one Codex run "receive explanations in Korean" was saved as "write explanations in
+  Korean". They now say to save a text the request states (after a colon, in quotes, or as the
+  sentence to keep) exactly as written, without rewording, translating, summarizing or
+  correcting it and without the words that only ask for the save, and to derive it only from
+  something said earlier in the conversation. The Hermes and OpenClaw user-scope skills no
+  longer let the model name the project inside a stated text. Claude Code's skill
+  (`$ARGUMENTS`) and OpenCode's command (`User input: $ARGUMENTS`) already passed the text as
+  given and are unchanged; the other workflows keep their wording.
+
+- **Opening the store on macOS no longer separates a policy summary whose key lacks the
+  suffix from its parent's redaction hold (#3923).** The move of a source from a pre-folding
+  key to the folded key (#2926) kept a move whenever the same chunks stayed hidden and
+  withheld at that moment. A policy-origin row stored under a key that does not end in
+  `.consolidated.md` (an import can write one) is judged by the key left after cutting the
+  suffix's length off its key. If such a row carried a redaction hold of its own, it moved alone and the
+  parent's redaction hold stayed under the old spelling; once the row's own hold was released,
+  search and reads by id returned it while the parent's hold was still in place. A source
+  whose key is one end of such a link, on either side, now stays where it is, and the
+  existing warning counts it. The parent is cut by SQLite, as the visibility checks cut it,
+  so a key with an embedded NUL character is linked where those checks link it.
+
+- **A keyed `mem_add` or `mem_batch_add` that is refused before its idempotency claim says
+  when another call holds the key (#3984).** Both tools answer most refusals before they take
+  the claim, so those refusals never have to release one, but the claim is also what tells a
+  call with the same `idempotency_key` aimed at another file that the key is in use. Such a
+  call that missed the first ledger lookup while the other call was still writing got its
+  own file's refusal, with that file's remedy (for example `source_too_large … Split the
+  file`), instead of "already in progress; retry shortly", or instead of the other call's
+  result once it had finished. Every refusal between the first lookup and the claim now
+  reads the ledger again (a timed-out file lock keeps its own "retry" answer) and answers
+  "in progress" while the key is pending and the replay once it is completed. A free key
+  still gets the refusal, and so does a ledger that is not read: while a task in this process
+  owns the write transaction, or while the connection holds a transaction no task owns. A read
+  that fails reports the store's error, as the first lookup would. When "in progress", the
+  replay or that error is answered in place of a refusal from the target file's preflight,
+  the refusal follows it as `Also:`, since its text is the only report of a hold the
+  preflight placed on the file's chunks, or failed to place.
+- **Budget migration, `mm uninstall` and the provenance key no longer act on a file that
+  `storage.sqlite_path` only names by its spelling (#4014).** With #3977, in this release, the
+  store refuses a `file:` value. The budget migration resolved such a value to an absolute
+  literal path first, which would have bypassed that refusal: both steps now refuse it before the tokenizer is opened or
+  anything is created, on the expanded spelling as the store checks it, and
+  `python -m memtomem.indexing.budget_migration` reports it, and a value with a NUL character,
+  as a usage error before reading the manifest. `mm uninstall` probed, listed and deleted
+  whatever a relative or `file:` value named in the directory it ran in; it now refuses with
+  exit 2, before any probe, when the value is a `file:` URI, `:memory:`, a relative path, a
+  `~user` path that cannot be expanded or a value with a NUL character, and names the kind of
+  value and the remedy (an absolute path) without echoing it. It also refuses with exit 2 a
+  value that names an existing directory, which 0.7.17 deleted with everything in it, or a
+  link to one; when the config cannot be read, the same check covers the default
+  `~/.memtomem/memtomem.db` (#4060). It does not fall back to the
+  default store, which a custom path leaves out of the inventory. The storage backend makes
+  the path absolute once, before it opens the database, and reports that path as `db_path`, so
+  the export/import provenance key stays next to the database after a working directory
+  change; a symlinked database keeps its key beside the configured name.
+- **Quitting the interactive `mm init` wizard leaves no memory directory or hook files behind
+  (#4023).** The memory-directory step created the directory as soon as the user agreed, and
+  the Claude Code hooks step wrote `.memtomem/settings.json` and merged it into
+  `~/.claude/settings.json` as soon as the user agreed. Quitting at a later step kept those
+  writes while no config was saved, and going back to choose another directory left the first
+  one created even when setup then completed. Both writes now happen right after
+  `~/.memtomem/config.json` is written, and only for the last answer given; a run that ends
+  before that writes neither. Going back to the directory step and entering the same new path
+  asks "Create it?" again, and a path that can never be a directory (one containing a NUL
+  character, or under an existing file) is asked for again. A failure
+  to create the directory or write the hooks is now reported after the config is saved, and
+  the run goes on, instead of offering retry, back or quit inside the step. Later steps see
+  only what already exists: a memory directory still waiting to be created no longer makes
+  `~/.claude` exist for the hooks step's Claude Code check, and is not found by provider-folder
+  discovery when it is (or would have created) `~/.claude/plans` or `~/.codex/memories`. A
+  later `mm init` checks again once they exist.
+- **`mm web` escapes control characters in the startup traceback and the background log tail
+  (#4027).** When the Web UI failed at startup, uvicorn printed the lifespan traceback as
+  Starlette formatted it, and `mm web -b` quoted the last 4000 bytes of the child's log as
+  read. An exception text holding a configured path with a control character reached the
+  terminal raw through both. The traceback's failure message and the quoted log tail now
+  show each control character as an escape (`\x07`), with their line breaks kept, and the
+  `See log:` path is escaped the same way. Only the startup failure message is rewritten;
+  uvicorn's other log lines are not escaped.
+- **After an edit was written, the web chunk Save says "nothing was changed" only when the
+  rollback restored the file (#4033).** When an edit was written and its re-index then
+  failed to read the file's stored namespace, `PATCH /api/chunks/{id}` answered 503 with
+  "nothing was changed. Retry" whatever the rollback had done. It now answers by the
+  restore's outcome, as `mem_edit` already does: a restore that failed (including the
+  refusal to write back through a file with more than one hard-linked name, #3985) answers
+  500 and says the file may still hold the edit; a source another process replaced answers
+  409 and says the replacement was left as found; a source missing when the rollback ran
+  answers 503 and says it was not recreated and a moved file may hold the edit. A restored
+  file, or a lookup that failed before the write, keeps the 503.
+- **A cancelled `mem_add`, `mem_batch_add` or `mem_fetch` no longer leaves a session looking
+  complete (#3939).** These tools caught only `Exception` (`mem_fetch` only a redaction
+  refusal) around their re-index, and a cancellation or an error raised by a later step
+  escaped before the provenance event was recorded. A cancellation once the chunks were
+  committed, and for `mem_fetch` an error raised by its re-index or tag merge, ended the
+  call before it recorded the session's `write-v1` event, without setting
+  `provenance_incomplete`, so a drained `mem_session_end` reported the session's provenance
+  as whole. Each tool now flags the session, and drops the search cache, when a cancellation
+  or an error ends it after its append or once its re-index has started, before its write
+  ticket is released, as `mem_index` has done since #3895. A `mem_batch_add` that replies
+  with the timed-out-after-append error now flags it too, and so does a `mem_fetch`
+  refused by the redaction guard once the engine has placed its redaction hold on the page,
+  including, conservatively, a hold with no older chunks to hide. A batch of only empty
+  entries flags conservatively once its re-index has started, even when that re-index
+  changes nothing. A `mem_ns_rename(merge=True)` that drops chunks already present in the
+  target now flags the active session as well (#4096); a rename without `merge` flags
+  nothing.
+- **The watcher's delete journal no longer creates an empty database where the store file
+  was removed (#4015).** The journal opened its short-lived writer with permission to create
+  a missing file: a delete callback that arrived while the
+  backend was still open, after the store file was removed from disk, left a new empty
+  database at that path. It now opens that file read-write only, so a missing store is an
+  error the watcher already treats as best-effort, and nothing is created. An in-memory
+  store, which has no file, is refused with a message saying so.
 - **`mm init` refuses its generated SQLite DB path when the home directory makes it a
   `file:` path (#4022).** With a relative home directory starting with `file:`, the
   default `~/.memtomem/memtomem.db` became `file:home/.memtomem/memtomem.db`; the preset
-  paths saved it, and storage then refused it at the first open. Without `--db-path`,
+  paths saved it, and with this release's `file:` refusal (#3977) storage would refuse it at
+  the first open. Without `--db-path`,
   `--non-interactive` and `--preset` now exit 2 with the storage refusal's text before any
   step runs or anything is written, and the setup-style picker asks again when a preset is
   chosen. The Advanced wizard still asks for the path. The message names setting the home
@@ -29,11 +344,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   query. Previously they could reuse a connection with an unfinished statement and return
   an older revision or report that a newly created target was missing.
 - **The `memtomem-memory` Hermes provider warns about a mirror target too large to render
-  and stops asking for it again (#4017).** Since #3986 the server answers such a render
-  `rendered: false` with a `source_too_large` error. The provider treated it like any other
-  unrendered reply: it asked for a re-render after every cooldown for as long as the session
-  ran, the server refused each one after reading and rendering the whole target, and nothing
-  told the Hermes user. The provider now warns once per Hermes process, memtomem entry name,
+  and stops asking for it again (#4017).** With #3986, in this release, the server answers
+  such a render `rendered: false` with a `source_too_large` error. A provider without this
+  change treats it like any other unrendered reply: it asks for a re-render after every
+  cooldown for as long as the session runs, the server refuses each one after reading and rendering the whole target, and nothing
+  tells the Hermes user. The provider now warns once per Hermes process, memtomem entry name,
   profile and target, naming the remedy (remove or shorten entries in that target until they
   fit), logs the error by name, and asks for no re-render; each write tries the render
   again. A re-render already scheduled for an earlier, different failure stays scheduled.
@@ -64,7 +379,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   `/api/memory-dirs/status` still lists the roots, counts every source as hidden (the Sources
   tree refuses) and adds the message as `visibility_unavailable`. The Home dashboard still
   renders its other panels, shows the counts `/api/stats` refused as "—", and shows the
-  repair message in place of the recent sources.
+  repair message in place of the recent sources; its file-type and chunk-size panels say
+  "Index statistics unavailable", and Settings → Reset shows the chunk count as "—" (#4076).
   `mem_status` reports the condition as a `project_dir_unavailable` warning instead of failing.
   A server bound with `mem_project_bind` keeps its project context, so its searches still read
   that project; project-scope writes check the tier's registration and refuse there too. This is
@@ -87,9 +403,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   Index-only deletes, reads and search are unaffected, and so are writers that replace the
   file instead of writing it in place, such as the Hermes mirror render.
 - **`mm web` ends with the configuration message when storage refuses its configuration at
-  startup (#4013).** A `ConfigError` raised while the Web UI opened storage, such as the
-  `file:` `storage.sqlite_path` refusal (#3977), was followed by
-  `Web UI failed during startup. See the startup log above.` The final error is now the
+  startup (#4013).** A `ConfigError` raised while the Web UI opened storage was followed by
+  `Web UI failed during startup. See the startup log above.`; this release's `file:`
+  `storage.sqlite_path` refusal (#3977) is one such error. The final error is now the
   configuration message, followed by the configuration hint other commands print. `mm web
   --background` said `did not start within 30s` for a child that had exited within a second
   or two; it now says `Web UI exited during startup (exit code N)` when its wait sees the
@@ -151,9 +467,67 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 - **`mm init` refuses a `file:` SQLite DB path instead of saving one storage then refuses
   (#4012).** `--db-path file:…` exits 2 with the storage refusal's text before any step
   runs or anything is written, and the Advanced wizard's `SQLite DB path` prompt asks
-  again. Previously a preset-based setup saved such a flag value, and the Advanced wizard
-  (which does not use the flag) saved such a prompt answer; init reported success, and
-  the first command that opened storage failed.
+  again. Otherwise, with this release's `file:` refusal (#3977), a preset-based setup would
+  save such a flag value, and the Advanced wizard (which does not use the flag) such a prompt
+  answer, report success, and leave the first command that opened storage to fail.
+
+- **Session-summary archives, `mem_fetch` and the Notion and Obsidian importers judge a
+  destination where it resolves (#4101).** In 0.7.17 a subdirectory of the user memory
+  directory that was a link into a registered `project_shared` tier was treated as `user`, so
+  these writes skipped the `project_shared` write checks. Such a destination is now refused:
+  `mem_fetch` and the importers answer with the scope refusal before fetching or writing, an
+  imported file whose own subdirectory links out is skipped and listed with the other symlink
+  skips, and `mem_session_end` keeps the summary on the session row but writes no archive.
+- **`mem_import` and `POST /api/import` skip bundle records under excluded source paths
+  (#4083).** Importing a bundle taken before an exclude was added brought the purged chunks
+  back into storage and search. Records whose mapped source path matches the user
+  `exclude_patterns` or the built-in denylist are now skipped, counted in a new
+  `Excluded skipped: N` report line and an `excluded_chunks` response field, and add the
+  `excluded_source_files` warning. If the exclude check itself fails, nothing is imported.
+- **Indexing a read-only memory root needs no lock sidecar (#4007).** A `read_only_memory_dirs`
+  root on a read-only mount or in a `0555` directory failed to index in 0.7.17, because each
+  file needed a `.<name>.lock` sidecar beside it. Indexing and namespace changes now take a
+  per-user runtime lock (under `source-locks/` in the runtime directory) and use an adjacent
+  sidecar only where one already exists, and every memory-file writer in core takes the runtime
+  lock first. A read-only root gets no sidecar.
+- **An append whose target became a directory is refused, not an internal error (#4097).** A web
+  add, promote or `mem_add` whose target file was replaced by a directory after its checks now
+  gets the same changed-path refusal as a path that changed in other ways (the web answers 409,
+  not 500), and so do chunk edits and deletes whose stored key became a directory. The refusal
+  messages callers see are the existing ones.
+- **`mm uninstall` removes runtime pid files under their lock (#4082).** It deletes
+  `server-<digest>.pid` and `server.pid` last, each under its own lock. A pid file held by a
+  server that started during the uninstall is left in place with a warning, instead of being
+  removed from under a live process; a pid file replaced before deletion, or one that cannot be
+  removed, is reported the same way.
+- **A re-index whose AI summary refresh fails no longer keeps its source hidden (#4081).** With
+  `indexing.auto_summarize` on, a held source whose re-index had committed stayed out of
+  search until a later clean pass when the summary step failed; a summary failure alone no
+  longer keeps it hidden.
+- **An index receipt and the chunk state it vouches for are read in one SQLite snapshot
+  (#4044).** A receipt is no longer checked against chunks from a different moment; a receipt
+  that another process invalidates during a pass is seen by the next pass.
+- **Web routes that read a source's raw text do their filesystem work in a worker thread
+  (#4079).** `GET /api/sources/content`, `/api/chunks/{id}/source` and
+  `/api/chunks/{id}/frontmatter` no longer stall every other Web UI request on a slow or
+  stalled mount. Their responses are unchanged.
+- **Reading a session's entities no longer pins a pooled SQLite reader to an old snapshot
+  (#4098).** A session with a malformed or incomplete event left the event cursor open, and
+  later reads through that connection could miss newer commits.
+
+### Documentation
+
+- **A guide for Korean keyword search under the agent plugins, linked from the Codex, Claude
+  Code, OpenCode, Antigravity, Cursor, OpenClaw, Kimi Code and Hermes READMEs (#3387).** The
+  MCP servers those plugins bundle start memtomem without the `korean` extra (Kimi Code's
+  skills bundle none), so on a store set to `search.tokenizer: kiwipiepy` that server falls
+  back to `unicode61` and inflected Korean queries can miss notes indexed the other way.
+  `docs/guides/korean-keyword-search.md` covers the diagnosis, why each host must end up with
+  one server that has the extra, how each host gets there, and the rebuild. Only the Hermes
+  README covered this before. Cursor (#4084) and OpenClaw (#4085) remain open. The
+  getting-started preset table points Korean-optimized users at the guide. The Claude Code,
+  Antigravity and Codex READMEs no longer call the `keep-manual` reconciliation
+  source-checkout only; the released `mm doctor` has run it since 0.7.1.
 
 ## [0.7.17] — 2026-12-07
 

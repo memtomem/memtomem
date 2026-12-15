@@ -86,8 +86,8 @@ function _ctxRenderCtxGlobal(bodyEl, data) {
     commands: 'settings.ctx.commands_title',
   };
   const counts = ['skills', 'agents', 'commands'].map((k) =>
-    `<span class="ctx-global-count"><strong>${escapeHtml(String(store[k] || 0))}</strong> `
-    + `${escapeHtml(t(_KIND_PLURAL[k]))}</span>`).join('');
+    `<button type="button" class="ctx-global-count ctx-global-count-btn" data-section="ctx-${k}"><strong>${escapeHtml(String(store[k] || 0))}</strong> `
+    + `${escapeHtml(t(_KIND_PLURAL[k]))}</button>`).join('');
 
   let driftHtml;
   if (!rows.length) {
@@ -101,6 +101,16 @@ function _ctxRenderCtxGlobal(bodyEl, data) {
   }
 
   bodyEl.innerHTML = `<div class="ctx-global-inventory">${counts}</div>${driftHtml}`;
+
+  bodyEl.querySelectorAll('.ctx-global-count-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (typeof _ctxTargetScope !== 'undefined') _ctxTargetScope = 'user';
+      if (typeof _ctxRefreshWriteBlockedState === 'function') _ctxRefreshWriteBlockedState();
+      if (typeof switchSettingsSection === 'function') {
+        switchSettingsSection(btn.dataset.section);
+      }
+    });
+  });
 
   bodyEl.querySelectorAll('.ctx-global-pull-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -130,7 +140,10 @@ async function loadCtxGlobal() {
     if (seq !== _ctxGlobalSeq) return;
     _ctxGlobalLast = null;
     bodyEl.innerHTML = `<div class="ctx-global-error" role="status">`
-      + `${escapeHtml(t('settings.ctx.global_load_failed'))}</div>`;
+      + `<span>${escapeHtml(t('settings.ctx.global_load_failed'))}</span> `
+      + `<button type="button" class="btn-ghost btn-xs ctx-global-retry-btn">${escapeHtml(t('common.retry'))}</button>`
+      + `</div>`;
+    bodyEl.querySelector('.ctx-global-retry-btn')?.addEventListener('click', () => loadCtxGlobal());
     _ctxCommitNavDot(navSeq, false);
     return;
   }

@@ -21,7 +21,7 @@ there, not the files here.
 
 - Cursor 3.27.22 or later, the version this plugin was verified against.
 - `uv` on the `PATH` Cursor starts MCP servers with. The server is started with
-  `uvx --python 3.12 --from 'memtomem[onnx]==0.7.17' memtomem-server`.
+  `uvx --python 3.12 --from 'memtomem[onnx]==0.7.18' memtomem-server`.
 - Python 3.12. uv uses a 3.12 it can find; if there is none, it downloads one (about
   70 MiB) on first start. If that is not possible (offline, or uv's Python downloads
   turned off), the server does not start; run `uv python install 3.12` once to fix it.
@@ -117,6 +117,14 @@ before it binds.
 Remember, index, setup and the three project workflows carry
 `disable-model-invocation: true`: Cursor runs them only when you invoke them with
 `/skill-name`, never on its own. Search, recall and status may be picked by the agent.
+
+## Korean keyword search
+
+This plugin starts memtomem without the `korean` extra. If your store uses the
+Korean-optimized preset (`search.tokenizer: kiwipiepy`), the server it starts falls
+back to another tokenizer and Korean keyword search can miss notes. Running your own
+Korean-capable server next to it does not fix that. See
+[Korean keyword search with agent plugins](https://github.com/memtomem/memtomem/blob/main/docs/guides/korean-keyword-search.md) for the repair.
 
 ## Network
 

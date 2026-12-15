@@ -22,7 +22,7 @@ there, not the files here.
 
 - Antigravity CLI (`agy`) 1.4.7 or later, the version this plugin was verified against.
 - `uv` on `PATH`. The server is started with
-  `uvx --python 3.12 --from 'memtomem[onnx]==0.7.17' memtomem-server`.
+  `uvx --python 3.12 --from 'memtomem[onnx]==0.7.18' memtomem-server`.
 - Python 3.12. uv uses a 3.12 it can find; if there is none, it downloads one (about
   70 MiB) on first start. If that is not possible — offline, or uv's Python downloads
   turned off — the server does not start; run `uv python install 3.12` once to fix it.
@@ -58,7 +58,7 @@ you copied elsewhere stays until you delete it.
 both servers run side by side: agy names the plugin's server `memtomem_memtomem`, so it
 does not replace your entry. Remove the hand-written one with `agy mcp remove memtomem`
 to keep a single server. To keep your manual registration and retain the plugin's
-nine skills instead, use the source-checkout
+nine skills instead, use the
 [skills-only reconciliation](../../docs/guides/mcp-clients.md#keep-manual-mcp-and-plugin-skills).
 It suppresses only the bundled MCP entry; plugin updates can restore that entry, so
 rerun the diagnostic after reinstalling. The manual server retains its existing
@@ -106,6 +106,14 @@ when the repository has no registered tier.
 must be absolute. They read whatever the server has, so after another skill has bound it,
 setup's verification search sees that repository's project tier too. The skills-only setup
 above, whose manual server already starts in your workspace, binds the same way.
+
+## Korean keyword search
+
+This plugin starts memtomem without the `korean` extra. If your store uses the
+Korean-optimized preset (`search.tokenizer: kiwipiepy`), the server it starts falls
+back to another tokenizer and Korean keyword search can miss notes. Running your own
+Korean-capable server next to it does not fix that. See
+[Korean keyword search with agent plugins](https://github.com/memtomem/memtomem/blob/main/docs/guides/korean-keyword-search.md) for the repair.
 
 ## Network
 

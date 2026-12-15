@@ -14,6 +14,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
+from memtomem.chunking.code_languages import DEFAULT_SUPPORTED_EXTENSIONS
 from memtomem.constants import InvalidNameError, writable_namespace_arg
 from memtomem.errors import NamespaceResolutionError, TransactionOwnedError
 from memtomem.storage.base import WRITER_WAIT_S
@@ -524,7 +525,7 @@ async def preview_namespace(
     )
 
 
-_ALLOWED_UPLOAD_EXTS = {".md", ".txt", ".json", ".yaml", ".yml", ".toml"}
+_ALLOWED_UPLOAD_EXTS: set[str] = set(DEFAULT_SUPPORTED_EXTENSIONS)
 
 
 @router.post(
@@ -554,6 +555,7 @@ _ALLOWED_UPLOAD_EXTS = {".md", ".txt", ".json", ".yaml", ".yml", ".toml"}
 async def upload_files(
     request: Request,
     force_unsafe: bool = False,
+    namespace: str | None = None,
     index_engine=Depends(get_index_engine),
     search_pipeline=Depends(get_search_pipeline),
 ) -> UploadResponse:
@@ -575,6 +577,7 @@ async def upload_files(
         quarantine_uploads,
     )
 
+    validated_ns = _writable_namespace_or_400(namespace)
     upload_dir = UPLOAD_DIR.expanduser()
     # Before ``quarantine_uploads``, not inside it: that context manager calls
     # ``prepare_upload_dir`` (which chmods the directory to 0700) and then
@@ -585,6 +588,13 @@ async def upload_files(
     if index_engine.is_read_only_source(upload_dir):
         raise HTTPException(status_code=409, detail=READ_ONLY_TARGET_DETAIL)
 
+    from memtomem.indexing.engine import IndexEngine
+
+    allowed_upload_exts: frozenset[str] | set[str] = (
+        index_engine.active_extensions()
+        if isinstance(index_engine, IndexEngine)
+        else _ALLOWED_UPLOAD_EXTS
+    )
     try:
         async with quarantine_uploads(request, upload_dir) as quarantined:
             # (item, name, accepted, error, the text guarded, whether the valve was used)
@@ -592,7 +602,7 @@ async def upload_files(
             for item in quarantined:
                 fname = item.filename
                 suffix = Path(fname).suffix.lower()
-                if suffix not in _ALLOWED_UPLOAD_EXTS:
+                if suffix not in allowed_upload_exts:
                     decisions.append((item, fname, False, f"Unsupported type: {suffix}", "", False))
                     continue
                 try:
@@ -647,6 +657,7 @@ async def upload_files(
                     # writer may have changed it since the promote.
                     stats = await index_engine.index_file(
                         dest,
+                        namespace=validated_ns,
                         ingress_guarded=True,
                         force_unsafe=bypassed,
                         valve_text=guarded_text,
@@ -952,8 +963,7 @@ async def add_memory(
 
     from memtomem.context._atomic import (
         _CRUD_SIDECAR_LOCK_BUDGET_S,
-        async_file_lock,
-        memory_lock_path,
+        async_writable_memory_file_lock,
     )
 
     tags = req.tags or []
@@ -969,7 +979,7 @@ async def add_memory(
     # no AppContext L1 lock; L2's in-process guard serializes web handlers too.
     # ``lock_held=True`` skips the nested engine acquire.
     try:
-        async with async_file_lock(memory_lock_path(target), timeout=_CRUD_SIDECAR_LOCK_BUDGET_S):
+        async with async_writable_memory_file_lock(target, timeout=_CRUD_SIDECAR_LOCK_BUDGET_S):
             # #2488: an excluded target would take the append and then re-index
             # to zeroed stats. Ahead of the overridable mix refusal.
             if index_engine.is_excluded(target):

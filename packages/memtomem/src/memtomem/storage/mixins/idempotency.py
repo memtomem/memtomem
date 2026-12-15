@@ -18,9 +18,11 @@ past the file-lock recheck and double-write (Codex review, #1573):
 
 ``idempotency_get`` is a side-effect-free read of a *completed* row, used on the
 fast replay path so a sequential retry short-circuits before re-running the
-write's redaction gates. Rows expire after ``IDEMPOTENCY_TTL_S`` (a crash
-between claim and complete leaves a pending row that the TTL purge reclaims);
-purge is lazy, mirroring the ``working_memory`` cleanup in :class:`ScratchMixin`.
+write's redaction gates. ``idempotency_peek`` reads a row's state, pending
+included, for a refusal answered before the claim (#3984). Rows expire after
+``IDEMPOTENCY_TTL_S`` (a crash between claim and complete leaves a pending row
+that the TTL purge reclaims); purge is lazy, mirroring the ``working_memory``
+cleanup in :class:`ScratchMixin`.
 """
 
 from __future__ import annotations
@@ -57,6 +59,35 @@ class IdempotencyMixin:
             (tool, key, self._now_iso()),
         ).fetchone()
         return row[0] if row is not None else None
+
+    async def idempotency_peek(self, tool: str, key: str) -> tuple[str, str | None]:
+        """What a claim of ``(tool, key)`` would meet now, without taking it (#3984).
+
+        Returns ``("completed", result)``, ``("pending", None)``, ``("absent", None)``
+        or ``("unknown", None)``. For a refusal answered before the claim: it
+        lets that caller tell a same-key call in flight on another file apart
+        from a free key.
+
+        ``unknown`` while any task, this one included, owns the writer
+        transaction, or while the writer connection has a transaction no task
+        owns: the read must neither wait (the caller holds a file lock) nor see
+        uncommitted rows. A row expiring exactly now is still held, as for the
+        claim, whose purge drops only ``expires_at < now``.
+        """
+        if self._transaction_owner is not None:
+            return ("unknown", None)
+        db = self._get_db()
+        if db.in_transaction:
+            return ("unknown", None)
+        row = db.execute(
+            "SELECT result FROM idempotency_ledger WHERE tool = ? AND key = ? AND expires_at >= ?",
+            (tool, key, self._now_iso()),
+        ).fetchone()
+        if row is None:
+            return ("absent", None)
+        if row[0] is None:
+            return ("pending", None)
+        return ("completed", row[0])
 
     async def idempotency_claim(
         self, tool: str, key: str, ttl_s: int = IDEMPOTENCY_TTL_S

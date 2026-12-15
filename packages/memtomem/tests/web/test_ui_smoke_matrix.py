@@ -198,6 +198,8 @@ def _api_payload(url: str, mode: str) -> dict[str, object]:
             "commands": [],
             "hooks": {"pending": [], "conflicts": [], "synced": []},
         }
+    if path == "/api/timeline/activity":
+        return {"counts": {"2026-07-01": 1}, "total_chunks": 1, "days": 365, "tz": "UTC"}
     if path == "/api/timeline":
         return {"chunks": [chunk], "total": 1, "has_more": False}
     if path.startswith("/api/dedup"):

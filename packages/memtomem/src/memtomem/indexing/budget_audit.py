@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from memtomem.chunking.bounded import TokenBudget
+from memtomem.chunking.code_languages import ALL_CODE_EXTENSIONS
 from memtomem.config import IndexingConfig
 from memtomem.indexing.engine import (
     IndexEngine,
@@ -26,8 +27,9 @@ from memtomem.indexing.engine import (
     _SourceTooLarge,
 )
 from memtomem.indexing.redaction_exemption import declared_exemption, indexer_text
+from memtomem.storage.sqlite_helpers import sqlite_file_uri
 
-CODE_SUFFIXES = {".py", ".js", ".ts", ".jsx", ".tsx", ".mjs"}
+CODE_SUFFIXES = ALL_CODE_EXTENSIONS
 
 
 def audit(db_path: Path, config: IndexingConfig, omitted: set[str]) -> dict[str, Any]:
@@ -37,7 +39,7 @@ def audit(db_path: Path, config: IndexingConfig, omitted: set[str]) -> dict[str,
     invalid_inputs = []
     maximum = 0
     total = 0
-    with sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True) as db:
+    with sqlite3.connect(sqlite_file_uri(db_path.resolve(), mode="ro"), uri=True) as db:
         db.execute("PRAGMA query_only=ON")
         columns = {r[1] for r in db.execute("PRAGMA table_info(chunks)")}
         if "retrieval_context" in columns:

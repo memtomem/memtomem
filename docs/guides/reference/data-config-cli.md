@@ -231,7 +231,10 @@ mem_do(action="collection_search", params={"collection": "slack", "query": "rele
 A successful search with zero matches returns `"results": []`. Failed searches
 return `error` and `code`; on the CLI they exit nonzero. `not_connected` and
 `reauth_required` lead to the connect command. `permission_denied` needs a
-provider permission or workspace change. `rate_limited` includes
+provider permission or workspace change. `credential_conflict` (Windows) means
+the credential store already holds an entry in that collection's slot under a
+different user name; you normally meet it while connecting. memtomem leaves it
+untouched, so check who owns it in Credential Manager before you reconnect. `rate_limited` includes
 `retry_after` in seconds when the provider supplies it. List reports local
 credential presence; search verifies current access. Disconnect removes the
 local credential. Use the provider’s settings to revoke the upstream grant.
@@ -456,7 +459,7 @@ all modes initialize storage and may create or initialize the database.
 
 ## CLI Reference
 
-The complete v0.7.17 top-level command catalog is grouped below. Run `mm
+The complete v0.7.18 top-level command catalog is grouped below. Run `mm
 <command> --help` for its subcommands and flags.
 
 | Area | Top-level commands |
@@ -561,7 +564,7 @@ mm reset --backup                      # snapshot the DB to <db>.pre-reset-<ts>.
 mm reset --force                       # bypass only the stale pid/web/DB-lock heuristics (not registry or barrier evidence)
 mm reset --json                        # emit a machine-readable ack instead of prose (also on mm add / mm purge)
 mm upgrade                             # uv-tool installs: on POSIX stop every MCP server and Web UI, reinstall, then recycle respawns
-mm upgrade --version 0.7.17 --dry-run  # preview an exact uv-tool reinstall (also: --grace, --extras, -y/--yes, --json)
+mm upgrade --version 0.7.18 --dry-run  # preview an exact uv-tool reinstall (also: --grace, --extras, -y/--yes, --json)
 # upgrade re-passes the extras in uv's tool receipt; if it is missing or unreadable, --dry-run shows "Extras: none detected" — pass --extras (e.g. all or onnx,web)
 # upgrade --json: dry runs add inventory_complete/warnings; a post-install partial failure adds cleanup_complete:false
 # when the first inventory refuses, a dry run's JSON would_kill/would_remove are empty; on macOS and Linux the text plan lists detected server and Web UI locks as not stopped
