@@ -28,10 +28,11 @@ from memtomem.server.tools._provenance import (
     SUMMARY_PROVENANCE_EXACT,
     SUMMARY_PROVENANCE_FALLBACK,
     SUMMARY_PROVENANCE_MANUAL,
+    mark_provenance_incomplete,
     provenance_gap_at_end,
     drop_pending_flag,
 )
-from memtomem.session_provenance import collect_provenance_chunk_ids
+from memtomem.session_provenance import collect_provenance_chunk_ids, write_contexts_match
 from memtomem.summarization import SessionTooLargeError, summarize_session
 
 logger = logging.getLogger(__name__)
@@ -648,7 +649,7 @@ async def _maybe_auto_summarize(
     skipped, ``summary_text`` is ``None``, ``skip_reason`` carries a short
     label suitable for the tool response (``"disabled"``, ``"no llm"``,
     ``"no session row"``, ``"no started_at"``, ``"below min_chunks"``,
-    ``"too large"``, ``"empty output"``, or ``"llm error"``),
+    ``"write context changed"``, ``"too large"``, ``"empty output"``, or ``"llm error"``),
     ``source_chunks`` is an empty list, and ``summary_provenance`` is
     ``None``.
 
@@ -732,6 +733,11 @@ async def _maybe_auto_summarize(
                         len(chunks),
                     )
                     use_provenance = False
+                elif not write_contexts_match(events, chunks):
+                    # A namespace fallback could select the same renamed chunk.
+                    # Never feed known changed context to the summary model.
+                    await mark_provenance_incomplete(app, session_id)
+                    return None, "write context changed", [], None
 
     if not use_provenance:
         started_at_str = session_row.get("started_at")
