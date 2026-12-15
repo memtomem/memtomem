@@ -750,3 +750,18 @@ def test_append_lock_creates_missing_parents_under_the_held_directory(tmp_path, 
     os.close(memory_writer.open_append_sidecar(lock))
     assert (moved / "nested" / lock.name).is_file()
     assert list(outside.iterdir()) == []
+
+
+def test_append_lock_without_dir_fd_refuses_a_visible_redirect(tmp_path, monkeypatch):
+    monkeypatch.setattr(memory_writer, "_HAS_DIR_FD", False)
+    root = tmp_path.resolve()
+    outside = root / "outside"
+    outside.mkdir()
+    _link_or_skip(root / "alias", outside, directory=True)
+    with pytest.raises(SourcePathChangedError):
+        memory_writer.open_append_sidecar(root / "alias" / "nested" / ".note.md.lock")
+    assert list(outside.iterdir()) == []
+
+    lock = root / "plain" / ".note.md.lock"
+    os.close(memory_writer.open_append_sidecar(lock))
+    assert lock.is_file()
