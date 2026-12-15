@@ -1754,23 +1754,12 @@ class TestAddProjectSharedGateB:
         assert consent_lines(caplog) == []
 
     @pytest.mark.asyncio
-    async def test_a_target_the_indexer_would_file_differently_is_refused(
+    async def test_a_memories_local_nested_under_a_shared_root_is_gated_as_shared(
         self, tmp_path, monkeypatch, caplog
     ):
-        """Ownership and spelling must agree, or nothing is written.
-
-        ``<shared-root>/sub/.memtomem/memories.local/x.md`` lands inside the
-        tree the shared root registered, so ownership says ``project_shared``.
-        The indexer classifies by path shape, finds the inner pattern first,
-        and would file the row as ``project_local``. Gating the write on the
-        stricter answer protects the write and not the row: ``mem_edit`` and
-        ``mem_delete`` read the tier from the row, so a note nobody could add
-        without consent would afterwards be rewritable without it.
-
-        Both halves matter, so both are asserted. Reverting the ownership rule
-        to the raw classifier makes the two answers agree on ``project_local``
-        and the write simply lands, unasked — which is why this test would
-        rather see a refusal than a confirmation prompt.
+        """A ``memories.local`` path nested under a registered shared root is
+        both owned and indexed as ``project_shared`` (#3980), so Gate B asks
+        before writing and Gate A hard-blocks ``force_unsafe=True``.
         """
         import logging
 
@@ -1787,15 +1776,20 @@ class TestAddProjectSharedGateB:
         store = self._store(tmp_path, "n", memory_dirs=[user_dir], project_memory_dirs=[shared])
         try:
             with caplog.at_level(logging.WARNING, logger="memtomem.privacy"):
-                refused = await store.add(self._SECRET, file=str(nested), force_unsafe=True)
+                unconfirmed = await store.add(self._SECRET, file=str(nested), force_unsafe=True)
+                blocked = await store.add(
+                    self._SECRET,
+                    file=str(nested),
+                    force_unsafe=True,
+                    confirm_project_shared=True,
+                )
         finally:
             await store.close()
 
-        assert refused["error"] == "tier_would_not_round_trip"
-        assert "project_shared" in refused["detail"]
-        assert "project_local" in refused["detail"]
+        assert unconfirmed["error"] == "project_shared_confirmation_required"
+        assert blocked["error"] == "redaction_blocked_project_shared"
         assert not nested.exists(), "nothing may land under the shared root"
-        assert consent_lines(caplog) == []
+        assert len(consent_lines(caplog)) == 1
 
     @pytest.mark.asyncio
     async def test_a_registered_root_that_cannot_name_its_own_tier_is_refused(

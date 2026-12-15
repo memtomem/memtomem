@@ -3500,7 +3500,12 @@ class IndexEngine:
         # already held for this, because a clean pass would lift the hold.
         # Same ``scope_val`` as ``_apply_scope`` above, under the same lock: a
         # tier unregistered after this point was not seen by either.
-        change = scope_change(((r[1], r[2]) for r in stored_scopes), scope_val, project_root)
+        change = scope_change(
+            ((r[1], r[2]) for r in stored_scopes),
+            scope_val,
+            project_root,
+            allow_nested_shared_escalation=True,
+        )
         if change is not None and (diff_result.to_upsert or held_scope_lost):
             # Held under the key this pass writes and ``_index_file_locked``
             # releases. Rows stored only under a legacy NFD spelling are
@@ -4606,7 +4611,10 @@ class IndexEngine:
             scope_change,
             scope_change_detail,
             twin_detail,
+            weaker_stored_scope,
+            weaker_tier_detail,
         )
+        from memtomem.memory_scope import TargetTierUnknown, project_tier_owning
         from memtomem.storage.sqlite_backend import SqliteBackend
         from memtomem.storage.sqlite_helpers import (
             source_twins,
@@ -4643,6 +4651,20 @@ class IndexEngine:
             return None
         decision_path = await asyncio.to_thread(resolve_path, Path(stored_key))
         scope_val, project_root = self._resolve_scope(decision_path)
+        try:
+            owning_tier = project_tier_owning(decision_path, self._config.project_memory_dirs)
+        except TargetTierUnknown as exc:
+            return f"{op} refused: {exc} Nothing was written."
+        weaker = weaker_stored_scope(((r[1], r[2]) for r in rows), owning_tier)
+        if weaker is not None:
+            return weaker_tier_detail(
+                weaker[0],
+                weaker[1],
+                stored_key,
+                op=op,
+                surface=surface,
+                can_reindex_in_place=(scope_val == owning_tier),
+            )
         change = scope_change(((r[1], r[2]) for r in rows), scope_val, project_root)
         if change is None:
             return None
