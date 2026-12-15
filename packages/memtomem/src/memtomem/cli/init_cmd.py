@@ -2063,6 +2063,8 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
         )
 
     effective = cfg.search.tokenizer
+    if exists:
+        state["_active_db_tokenizer"] = effective
     if not exists or before == (str(db_path), effective):
         return
 
@@ -2072,7 +2074,7 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
         )
     click.echo("  Rebuilding the keyword (FTS) index for the active database...")
     try:
-        built = _rebuild_fts(
+        _rebuild_fts(
             cfg,
             requested=state["tokenizer"],
             effective=effective,
@@ -2097,9 +2099,6 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
             f"      2. {_cli_command(state, f'config set search.tokenizer {effective}')}",
             fg="yellow",
         )
-    else:
-        if built != effective:
-            state["_fts_fallback_tokenizer"] = effective
 
 
 # Canonical hint prefix. ``_extra_hint_target`` picks the environment and
@@ -2391,9 +2390,14 @@ def _extra_install_hint(extras: list[str], state: dict | None = None) -> str:
     - ``uvx`` run → ``uvx --python 3.12 --from "memtomem[all]" memtomem
       init`` (see :func:`_uvx_extra_prefix`), with ``--non-interactive
       <same options>`` when ``state["non_interactive"]`` is set so a scripted
-      caller is not sent into the wizard. The run's own arguments are not
-      echoed; they can hold a key. A tool install is a separate environment,
-      not this command with the extras.
+      caller is not sent into the wizard. When ``korean`` is missing and the
+      active database already exists under a non-``unicode61`` tokenizer, the
+      hint returns ``uvx --python 3.12 --from "memtomem[all]" memtomem config
+      set search.tokenizer <tokenizer>`` instead (``config set`` rebuilds on
+      every run even when the saved value is unchanged, and ``[all]`` brings
+      any other missing extras along). The run's own arguments are not echoed;
+      they can hold a key. A tool install is a separate environment, not this
+      command with the extras.
     - PyPI / ``uv tool install`` (default) → ``uv tool install --reinstall
       "memtomem[all]"`` whichever extras are missing. ``--reinstall`` replaces
       the tool environment with exactly the extras it names: with uv 0.12.13,
@@ -2406,9 +2410,9 @@ def _extra_install_hint(extras: list[str], state: dict | None = None) -> str:
     ``_profile`` as PyPI install (matches the ``state=None`` default)."""
     target = _extra_hint_target(state)
     if target == "uvx":
-        fallback_tok = (state or {}).get("_fts_fallback_tokenizer")
-        if fallback_tok and extras == ["korean"]:
-            return _cli_command(state, f"config set search.tokenizer {fallback_tok}")
+        active_tok = (state or {}).get("_active_db_tokenizer")
+        if active_tok and active_tok != "unicode61" and "korean" in extras:
+            return _cli_command(state, f"config set search.tokenizer {active_tok}")
         rerun = " --non-interactive <same options>" if (state or {}).get("non_interactive") else ""
         return f"{_uvx_extra_prefix()} memtomem init{rerun}"
     if target in ("workspace", "project"):
@@ -3077,15 +3081,6 @@ def _emit_missing_extras_warning(
     elif "web" in missing:
         click.echo("      'mm web' will fail to start while it is missing.")
     click.echo(f"      → {_extra_install_hint(missing, state)}")
-    fallback_tok = state.get("_fts_fallback_tokenizer")
-    if (
-        _extra_hint_target(state) == "uvx"
-        and fallback_tok
-        and "korean" in missing
-        and missing != ["korean"]
-    ):
-        rebuild_cmd = _cli_command(state, f"config set search.tokenizer {fallback_tok}")
-        click.echo(f"      → rebuild keyword index: {rebuild_cmd}")
 
 
 def _emit_remote_inference_summary(config_path: Path, *, to_stderr: bool) -> None:

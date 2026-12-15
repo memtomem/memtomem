@@ -930,8 +930,9 @@ def test_unavailable_kiwipiepy_fallback_on_uvx_uses_uvx_config_set(
 def test_unavailable_kiwipiepy_fallback_on_uvx_with_other_missing_extras_surfaces_rebuild_cmd(
     home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """When ``uvx`` lacks both ``korean`` and ``web``, the summary must still
-    include the ``config set search.tokenizer`` command to rebuild the FTS index."""
+    """When ``uvx`` lacks both ``korean`` and ``web``, the primary extras hint
+    must be ``config set search.tokenizer`` (not ``memtomem init``) through
+    the same ``memtomem[all]`` prefix."""
     import click
 
     from memtomem.cli import init_cmd
@@ -970,4 +971,122 @@ def test_unavailable_kiwipiepy_fallback_on_uvx_with_other_missing_extras_surface
     plain = click.unstyle(fallback.output)
     assert fallback.exit_code == 0, fallback.output
     assert f"Run '{expected_cmd}' for a kiwipiepy index." in plain
-    assert f"      → rebuild keyword index: {expected_cmd}" in plain
+    assert [line for line in plain.splitlines() if line.startswith("      → ")] == [
+        f"      → {expected_cmd}"
+    ]
+    assert '"memtomem[all]" memtomem init' not in plain
+    assert "rebuild keyword index:" not in plain
+
+
+@pytest.mark.parametrize("missing_extras", [["korean"], ["korean", "web"]])
+def test_uvx_later_run_after_fallback_still_suggests_config_set(
+    home: Path, monkeypatch: pytest.MonkeyPatch, missing_extras: list[str]
+) -> None:
+    """A later ``uvx`` init run after a fallback skips the FTS rebuild because
+    ``config.json`` already names ``kiwipiepy``, so the missing-extras hint must
+    still point to ``config set search.tokenizer kiwipiepy`` rather than ``init``."""
+    import click
+
+    from memtomem.cli import init_cmd
+    from memtomem.cli.init_cmd import RuntimeProfile
+    from memtomem.storage import fts_tokenizer
+
+    store = _minimal_store_with_notes(home)
+    profile = RuntimeProfile(
+        cwd_install_type="pypi",
+        cwd_install_dir=None,
+        runtime_interpreter=Path(sys.executable),
+        workspace_venv_path=None,
+        mm_binary_origin="uvx",
+        runtime_matches_workspace=False,
+    )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(init_cmd, "_runtime_profile", lambda: profile)
+        patch.setattr(init_cmd, "_isatty", lambda: True)
+        patch.setattr(init_cmd, "_check_extras", lambda _state, _needed: (missing_extras, None))
+        patch.setitem(sys.modules, "kiwipiepy", None)
+        patch.setattr(fts_tokenizer, "_kiwi_instance", None)
+        patch.setattr(fts_tokenizer, "_kiwi_unavailable", False)
+
+        first = store.init(
+            "--preset",
+            "korean",
+            "--provider",
+            "none",
+            input=f"{store.memory_dir}\n3\n",
+        )
+        assert first.exit_code == 0, first.output
+        assert f"warning: FTS index rebuilt with unicode61 ({len(NOTES)} chunks)" in click.unstyle(
+            first.output
+        )
+
+        # Second run sees saved tokenizer == kiwipiepy and skips the rebuild.
+        later = store.init(
+            "--preset",
+            "korean",
+            "--provider",
+            "none",
+            input=f"{store.memory_dir}\n3\n",
+        )
+
+    expected_cmd = (
+        'uvx --python 3.12 --from "memtomem[all]" memtomem config set search.tokenizer kiwipiepy'
+    )
+    plain = click.unstyle(later.output)
+    assert later.exit_code == 0, later.output
+    assert REBUILT not in plain
+    assert "warning: FTS index rebuilt" not in plain
+    assert [line for line in plain.splitlines() if line.startswith("      → ")] == [
+        f"      → {expected_cmd}"
+    ]
+    assert '"memtomem[all]" memtomem init' not in plain
+
+    fts_tokenizer._kiwi_unavailable = False
+    fts_tokenizer._kiwi_instance = None
+    recovery = _mm("config", "set", "search.tokenizer", "kiwipiepy")
+    assert recovery.exit_code == 0, recovery.output
+    assert f"{REBUILT} kiwipiepy ({len(NOTES)} chunks)" in recovery.output
+    assert store.search_hits(QUERY_HEARD) == 1
+
+
+def test_uvx_missing_korean_without_existing_db_keeps_init_hint(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When no active database exists yet, a ``uvx`` run missing ``korean``
+    still suggests re-running ``memtomem init`` with ``[all]``."""
+    import click
+
+    from memtomem.cli import init_cmd
+    from memtomem.cli.init_cmd import RuntimeProfile
+
+    store = Store(home, home / "data" / "fresh.db")
+    assert not store.db.exists()
+    profile = RuntimeProfile(
+        cwd_install_type="pypi",
+        cwd_install_dir=None,
+        runtime_interpreter=Path(sys.executable),
+        workspace_venv_path=None,
+        mm_binary_origin="uvx",
+        runtime_matches_workspace=False,
+    )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(init_cmd, "_runtime_profile", lambda: profile)
+        patch.setattr(init_cmd, "_isatty", lambda: True)
+        patch.setattr(init_cmd, "_check_extras", lambda _state, _needed: (["korean"], None))
+
+        result = store.init(
+            "--preset",
+            "korean",
+            "--provider",
+            "none",
+            input=f"{store.memory_dir}\n3\n",
+        )
+
+    plain = click.unstyle(result.output)
+    assert result.exit_code == 0, result.output
+    assert not store.db.exists()
+    assert [line for line in plain.splitlines() if line.startswith("      → ")] == [
+        '      → uvx --python 3.12 --from "memtomem[all]" memtomem init'
+    ]

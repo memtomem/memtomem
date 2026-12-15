@@ -221,7 +221,7 @@ def _rebuild_fts(
     during_init: bool = False,
     retry_command: str | None = None,
     fallback_step: str | None = None,
-) -> str:
+) -> None:
     """Rebuild the FTS index so stored terms match the tokenizer queries use.
 
     Two things this has to get right, both of which the previous version got
@@ -314,7 +314,6 @@ def _rebuild_fts(
         )
     else:
         click.echo(f"FTS index rebuilt with {effective} ({count} chunks).")
-    return built
 
 
 def _fresh_effective_config() -> Mem2MemConfig:
