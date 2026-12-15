@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import ipaddress
 import re
-import socket
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
-from urllib.parse import ParseResult, urljoin, urlparse, urlunparse
+from urllib.parse import ParseResult, urlparse
 
 from memtomem.context._atomic import atomic_write_text
 from memtomem.egress_policy import blocked_address_reason
@@ -16,6 +15,8 @@ from memtomem.source_provenance import WriteTargetGuard, refuse_replace_target
 
 if TYPE_CHECKING:
     import httpx
+
+    from memtomem.egress_transport import Resolver
 
 # Hosts blocked at the syntactic level — never resolved further.
 _BLOCKED_HOSTS = {"localhost", "127.0.0.1", "::1", "0.0.0.0", "[::1]"}
@@ -61,25 +62,32 @@ def _is_blocked_address(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> 
 
 
 def _check_syntax(parsed: ParseResult) -> str:
-    """Validate scheme + hostname presence + IP-literal-policy. Returns the
-    lowercased hostname so callers don't re-call .lower() / .hostname.
+    """Validate scheme, hostname presence, port syntax, and host/IP-literal policy.
 
-    Split out from `_resolve_pinned_ip` so the legacy `_validate_url` and the
-    new `_validate_and_pin` share the same gates without duplicating logic.
+    Fast path run before connecting and on every redirect hop; DNS-level
+    classification runs inside :class:`~memtomem.egress_transport.EgressBackend`
+    when the socket opens (#2769).
     """
     if parsed.scheme not in ("http", "https"):
         raise ValueError(f"Unsupported URL scheme: {parsed.scheme!r}. Only http/https allowed.")
     if not parsed.hostname:
         raise ValueError("URL must include a hostname.")
+    try:
+        parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Malformed URL: invalid port for host {parsed.hostname!r}") from exc
 
-    hostname = parsed.hostname.lower()
-    if hostname in _BLOCKED_HOSTS:
+    hostname = parsed.hostname.lower().rstrip(".")
+    if not hostname:
+        raise ValueError("URL must include a hostname.")
+    if hostname in _BLOCKED_HOSTS or hostname.endswith(".localhost"):
         raise ValueError(f"Blocked host: {hostname}")
     if hostname.endswith(".local") or hostname.endswith(".internal"):
         raise ValueError(f"Blocked internal host: {hostname}")
 
     # If the hostname is itself an IP literal, reject it pre-DNS so platform
-    # quirks (decimal-encoded IPv4, IPv4-mapped IPv6, etc.) can't slip through.
+    # quirks (decimal-encoded IPv4, IPv4-mapped IPv6, etc.) can't slip through
+    # or trigger unnecessary DNS calls.
     try:
         literal = ipaddress.ip_address(hostname.strip("[]"))
     except ValueError:
@@ -90,219 +98,31 @@ def _check_syntax(parsed: ParseResult) -> str:
     return hostname
 
 
-def _resolve_pinned_ip(hostname: str) -> str | None:
-    """Resolve hostname, validate every returned IP, return the first.
-
-    Returns None if the resolver fails (gaierror) so callers can choose between
-    fail-open (legacy `_validate_url`) and fail-closed (`_validate_and_pin`).
-    Refuses mixed results: if any returned IP is blocked, the whole resolution
-    is rejected — otherwise an attacker who controls DNS could return one
-    public + one private and rely on connect-time selection.
-    """
-    try:
-        infos = socket.getaddrinfo(hostname, None, type=socket.SOCK_STREAM)
-    except socket.gaierror:
-        return None
-    if not infos:
-        return None
-
-    pinned: str | None = None
-    for info in infos:
-        # info[4] is the sockaddr tuple; the first element is always the
-        # address string for AF_INET / AF_INET6. mypy widens to `str | int`
-        # (because `getaddrinfo` is typed for the AF_PACKET case too) so we
-        # narrow explicitly. IPv6 may carry a scope id (`fe80::1%eth0`).
-        raw = info[4][0]
-        assert isinstance(raw, str)
-        ip_str = raw.split("%", 1)[0]
-        addr = ipaddress.ip_address(ip_str)
-        if _is_blocked_address(addr):
-            raise ValueError(f"Blocked private/reserved IP: {addr} (resolved from {hostname!r})")
-        if pinned is None:
-            pinned = ip_str
-    return pinned
-
-
-def _hostname_for_resolver(hostname: str) -> str:
-    """Return the form of `hostname` to pass to `socket.getaddrinfo`.
-
-    IP literals pass through unchanged. DNS names are IDNA-encoded — Python's
-    socket module is inconsistent across platforms about whether it auto-IDNA
-    encodes Unicode hostnames, so we do it ourselves to make IDN URLs work
-    portably (and to match what we'll later put on the wire).
-    """
-    if _is_ip_literal(hostname):
-        return hostname
-    return _ascii_hostname(hostname)
-
-
 def _validate_url(url: str) -> str:
-    """Validate URL: require http(s), block internal/private IPs.
-
-    Legacy entry point kept for callers that don't need the pinned IP. Failure
-    to resolve DNS is silently allowed here (the actual httpx connect will
-    surface the error) — for SSRF-sensitive paths use `_validate_and_pin`,
-    which fails closed and supplies the pinned IP for a connect-time pin.
-    """
-    hostname = _check_syntax(urlparse(url))
-    # Resolve as a side-effect so any private-IP DNS hit raises here.
-    _resolve_pinned_ip(_hostname_for_resolver(hostname))
+    """Validate URL: require http(s), valid syntax, and no blocked host/IP literal."""
+    _check_syntax(urlparse(url))
     return url
 
 
-def _validate_and_pin(url: str) -> tuple[str, str]:
-    """Validate URL and return (url, pinned_ip).
-
-    The pinned_ip is the IP returned by getaddrinfo at validation time. The
-    actual connection is made to that IP with the original hostname preserved
-    in the Host header (and SNI for TLS). This closes the validate-then-connect
-    TOCTOU window an attacker can use to swing DNS to a private address between
-    the two calls (CWE-918 SSRF via DNS rebinding).
-    """
-    hostname = _check_syntax(urlparse(url))
-    pinned = _resolve_pinned_ip(_hostname_for_resolver(hostname))
-    if pinned is None:
-        raise ValueError(f"DNS resolution failed for {hostname!r}; refusing to fetch.")
-    return url, pinned
+async def _enforce_request_syntax(request: httpx.Request) -> None:
+    """httpx request hook: enforce ``_check_syntax`` on the initial URL and every redirect."""
+    _check_syntax(urlparse(str(request.url)))
 
 
-def _rewrite_to_pinned_ip(url: str, pinned_ip: str) -> str:
-    """Replace the hostname in url with pinned_ip; preserve port/userinfo/path."""
-    parsed = urlparse(url)
-    host_for_netloc = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
-    netloc = host_for_netloc
-    if parsed.port is not None:
-        netloc = f"{host_for_netloc}:{parsed.port}"
-    if parsed.username:
-        userinfo = parsed.username
-        if parsed.password:
-            userinfo = f"{userinfo}:{parsed.password}"
-        netloc = f"{userinfo}@{netloc}"
-    return urlunparse(parsed._replace(netloc=netloc))
-
-
-def _is_ip_literal(host: str) -> bool:
-    """True if `host` is a bare IPv4/IPv6 address (no DNS lookup possible)."""
-    try:
-        ipaddress.ip_address(host)
-        return True
-    except ValueError:
-        return False
-
-
-def _ascii_hostname(host: str) -> str:
-    """IDNA-encode a DNS hostname to ASCII; pass already-ASCII hosts through.
-
-    HTTP headers and TLS SNI are ASCII-only — `bücher.example` must go on the
-    wire as `xn--bcher-kva.example`. `str.encode("idna")` is the stdlib path
-    (RFC 3490). We only call this for hostnames we've already classified as
-    DNS names (not IP literals).
-    """
-    try:
-        return host.encode("idna").decode("ascii")
-    except UnicodeError:
-        # `idna` codec rejects empty / overly-long / disallowed-codepoint
-        # labels. Fall back to the raw value — `_check_syntax` has already
-        # vetted the host shape, and a downstream encode error here is
-        # preferable to silently hiding a malformed hostname.
-        return host
-
-
-def _host_header(url: str) -> str:
-    """Return the Host header value (host[:port], no userinfo) from url.
-
-    Rules:
-    - IPv6 literal hosts keep their brackets (RFC 7230 §5.4) — `urlparse`
-      strips them, so re-add for any host that parses as an IP and contains
-      a colon. (DNS hostnames cannot contain `:`.)
-    - DNS hostnames are IDNA-encoded so a Unicode IDN like `bücher.example`
-      doesn't trip httpx's ASCII header encoder.
-    """
-    parsed = urlparse(url)
-    host = parsed.hostname or ""
-    if _is_ip_literal(host):
-        if ":" in host:
-            host = f"[{host}]"
-    else:
-        host = _ascii_hostname(host)
-    if parsed.port is None:
-        return host
-    return f"{host}:{parsed.port}"
-
-
-def _sni_hostname(url: str) -> str | None:
-    """Return the SNI hostname for HTTPS URLs, or None when SNI must be omitted.
-
-    RFC 6066 §3: SNI must be a DNS hostname, NOT an IP literal. When the user
-    supplied an IP-literal URL, return None so httpcore falls back to the
-    rewritten origin (= the pinned IP) — that matches what httpx does natively
-    for `https://1.2.3.4/` and the cert is validated against the IP. For DNS
-    hostnames we override SNI with the IDNA-encoded original so the TLS cert
-    is validated against the user-specified hostname rather than the pinned IP.
-    """
-    parsed = urlparse(url)
-    if parsed.scheme != "https" or not parsed.hostname:
-        return None
-    host = parsed.hostname
-    if _is_ip_literal(host):
-        return None
-    return _ascii_hostname(host)
-
-
-def _build_pinned_request(client: httpx.AsyncClient, url: str, pinned_ip: str) -> httpx.Request:
-    """Build a GET request that connects to pinned_ip with the original SNI/Host.
-
-    The TCP connection goes to the IP literal in the rewritten URL. The Host
-    header carries the original hostname so the upstream server still routes
-    correctly (vhosting). For HTTPS DNS URLs, the `sni_hostname` extension
-    forces the TLS handshake to use the original hostname for SNI + cert
-    validation — httpcore wires this into `start_tls(server_hostname=...)`.
-    For HTTPS IP-literal URLs we omit the override (RFC 6066 forbids IP-as-SNI).
-    """
-    connect_url = _rewrite_to_pinned_ip(url, pinned_ip)
-    headers = {"Host": _host_header(url)}
-    extensions: dict[str, str] = {}
-    sni = _sni_hostname(url)
-    if sni is not None:
-        extensions["sni_hostname"] = sni
-    return client.build_request("GET", connect_url, headers=headers, extensions=extensions)
-
-
-async def _send_pinned_chain(
-    client: httpx.AsyncClient, url: str, pinned_ip: str
+async def _stream_response(
+    client: httpx.AsyncClient, url: str
 ) -> tuple[bytes, httpx.Response, str]:
-    """Send a pinned request, follow redirects (re-pinning each hop), enforce size cap.
+    """Stream ``GET url`` (following redirects), enforcing the size cap and egress errors.
 
-    Returns (body_bytes, final_response, final_url). Caller owns the client
-    lifecycle. Streams the body so an over-cap response is rejected mid-flight
-    rather than after a full download.
+    Returns ``(body_bytes, final_response, final_url)``. Streams the body so an
+    over-cap response is rejected mid-flight rather than after a full download.
     """
-    redirects = 0
-    body_bytes = b""
-    final_resp: httpx.Response | None = None
-    request = _build_pinned_request(client, url, pinned_ip)
-    while True:
-        resp = await client.send(request, stream=True)
-        # `is_redirect` is True for ALL 3xx (incl. 304) per httpx 0.28; use
-        # `has_redirect_location` to distinguish followable redirects (status
-        # in {301,302,303,307,308} with Location header) from 304/malformed.
-        # Anything that lacks a usable Location falls through to the final-
-        # response branch so `raise_for_status()` surfaces the 3xx as an error
-        # instead of silently writing an empty markdown file.
-        if resp.has_redirect_location:
-            if redirects >= _MAX_REDIRECTS:
-                await resp.aclose()
-                raise ValueError(f"Too many redirects (>{_MAX_REDIRECTS})")
-            location = resp.headers["location"]
-            await resp.aclose()
-            next_url = urljoin(url, location)
-            next_url, next_ip = _validate_and_pin(next_url)
-            url = next_url
-            pinned_ip = next_ip
-            request = _build_pinned_request(client, url, pinned_ip)
-            redirects += 1
-            continue
-        try:
+    import httpx
+
+    from memtomem.egress_transport import egress_refusal
+
+    try:
+        async with client.stream("GET", url, follow_redirects=True) as resp:
             resp.raise_for_status()
             cl_header = resp.headers.get("content-length", "")
             try:
@@ -322,14 +142,14 @@ async def _send_pinned_chain(
                         f"Response body exceeds size cap ({_MAX_RESPONSE_BYTES} bytes)"
                     )
                 chunks.append(chunk)
-            body_bytes = b"".join(chunks)
-            final_resp = resp
-        finally:
-            await resp.aclose()
-        break
-
-    assert final_resp is not None
-    return body_bytes, final_resp, url
+            return b"".join(chunks), resp, str(resp.url)
+    except httpx.TooManyRedirects as exc:
+        raise ValueError(f"Too many redirects (>{_MAX_REDIRECTS})") from exc
+    except httpx.ConnectError as exc:
+        refused = egress_refusal(exc)
+        if refused is not None:
+            raise ValueError(str(refused)) from exc
+        raise
 
 
 async def fetch_url(
@@ -337,6 +157,7 @@ async def fetch_url(
     output_dir: Path,
     *,
     client: httpx.AsyncClient | None = None,
+    resolver: Resolver | None = None,
     force_unsafe: bool = False,
     scope: str = "user",
     index_guard: WriteTargetGuard | None = None,
@@ -346,6 +167,7 @@ async def fetch_url(
         url,
         output_dir,
         client=client,
+        resolver=resolver,
         force_unsafe=force_unsafe,
         scope=scope,
         index_guard=index_guard,
@@ -358,6 +180,7 @@ async def fetch_url_with_text(
     output_dir: Path,
     *,
     client: httpx.AsyncClient | None = None,
+    resolver: Resolver | None = None,
     force_unsafe: bool = False,
     scope: str = "user",
     index_guard: WriteTargetGuard | None = None,
@@ -368,11 +191,16 @@ async def fetch_url_with_text(
     guard scanned: an indexer told to honour ``force_unsafe`` binds the valve to
     those bytes (``IndexEngine.index_file(valve_text=…)``).
 
-    DNS-pinning: hostname is resolved once at validation time and the resulting
-    IP is used for the actual TCP connection. Each redirect hop is re-validated
-    + re-pinned. Original hostname is preserved in the Host header and TLS SNI
-    so vhosted/TLS-terminated servers still see a normal request. This defeats
-    DNS rebinding between validate and connect (CWE-918).
+    SSRF protection: ``_check_syntax`` rejects non-HTTP(S) schemes, blocked
+    hostnames (``localhost``, ``.local``, ``.internal``), and private/reserved
+    IP literals before connecting and on every redirect hop. When ``client`` is
+    not supplied, delivery goes through
+    :class:`~memtomem.egress_transport.EgressTransport` so
+    :class:`~memtomem.egress_transport.EgressBackend` resolves asynchronously,
+    refuses the whole DNS answer if any address is blocked, keeps the hostname
+    URL intact for ``Host`` / TLS SNI / cert verification, ignores ambient
+    environment proxies, and races allowed addresses with Happy Eyeballs
+    fallback (#2769).
 
     Args:
         url: The URL to fetch.
@@ -380,39 +208,36 @@ async def fetch_url_with_text(
         client: Optional pre-built `httpx.AsyncClient`, intended for tests
             that inject a `MockTransport`. The caller is responsible for
             closing it; production code should leave this `None`.
-        is_excluded: The indexer's exclusion predicate. When given, a
-            destination it excludes, or any symlinked destination, raises
-            :class:`FetchTargetRefusedError` before anything is written.
+        resolver: Optional async DNS resolver override for tests using the
+            managed :class:`~memtomem.egress_transport.EgressTransport`.
+        index_guard: Target guard checked before persisting the fetched file.
 
     Returns:
-        Path to the saved markdown file.
+        Path to the saved markdown file and the text written.
 
     Raises:
-        ValueError: If the URL targets a private/internal address, any redirect
-            hop does, DNS resolution fails, or the response exceeds the size cap.
+        ValueError: If the URL or any redirect targets a blocked host or
+            resolved private/internal address, exceeds the redirect limit, or
+            exceeds the response size cap.
+        httpx.HTTPError: On network, DNS resolution, or non-2xx HTTP failures.
     """
     import httpx
 
-    original_url, pinned_ip = _validate_and_pin(url)
-    saved_url = original_url
+    _check_syntax(urlparse(url))
 
     if client is None:
-        # Disable connection keepalive: the pool keys on (scheme, host, port).
-        # With an IP literal as host, two requests to different hostnames that
-        # happen to resolve to the same IP would reuse a TLS session negotiated
-        # with the first SNI — silently serving the second host's traffic over
-        # the wrong cert. A fresh TCP+TLS per request eliminates the leak.
-        limits = httpx.Limits(max_keepalive_connections=0, max_connections=10)
+        from memtomem.egress_transport import EgressTransport
+
         async with httpx.AsyncClient(
-            follow_redirects=False, timeout=_REQUEST_TIMEOUT, limits=limits
+            transport=EgressTransport(resolver=resolver),
+            follow_redirects=True,
+            max_redirects=_MAX_REDIRECTS,
+            timeout=_REQUEST_TIMEOUT,
+            event_hooks={"request": [_enforce_request_syntax]},
         ) as managed:
-            body_bytes, final_resp, saved_url = await _send_pinned_chain(
-                managed, original_url, pinned_ip
-            )
+            body_bytes, final_resp, saved_url = await _stream_response(managed, url)
     else:
-        body_bytes, final_resp, saved_url = await _send_pinned_chain(
-            client, original_url, pinned_ip
-        )
+        body_bytes, final_resp, saved_url = await _stream_response(client, url)
 
     encoding = final_resp.encoding or "utf-8"
     body = body_bytes.decode(encoding, errors="replace")
