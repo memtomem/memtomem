@@ -539,17 +539,35 @@ function _syncHeaderConfig() {
   if (!el) return;
   const parts = [];
   const emb = STATE.serverConfig?.embedding;
-  if (emb) parts.push(`${emb.provider || 'unknown'}/${emb.model || 'unknown'}`);
+  // Provider ``none`` is BM25-only: say what that means instead of the raw
+  // ``none/unknown`` pair. A provider with no model name shows alone.
+  if (emb) {
+    if (!emb.provider || emb.provider === 'none') {
+      // Fall back to English while the locale is still loading.
+      const key = 'header.sys_info.keyword_only';
+      const label = t(key);
+      parts.push(label && label !== key ? label : 'Keyword search');
+    }
+    else parts.push(emb.model ? `${emb.provider}/${emb.model}` : emb.provider);
+  }
   const stor = STATE.serverConfig?.storage;
   if (stor?.backend) parts.push(stor.backend);
   if (parts.length) {
     el.textContent = parts.join(' \u00B7 ');
     const tip = [];
-    if (emb) tip.push(`Embedding: ${emb.provider}/${emb.model} (${emb.dimension || '?'}d)`);
+    if (emb && emb.provider && emb.provider !== 'none') {
+      const model = emb.model ? `/${emb.model}` : '';
+      const dim = emb.dimension ? ` (${emb.dimension}d)` : '';
+      tip.push(`Embedding: ${emb.provider}${model}${dim}`);
+    } else if (emb) {
+      tip.push('Embedding: none (keyword search only)');
+    }
     if (stor?.backend) tip.push(`Storage: ${stor.backend}`);
     tip.push(t('header.sys_info_jump_title'));
     el.title = tip.join('\n');
-    el.setAttribute('aria-label', t('header.sys_info_jump_title'));
+    // The accessible name starts with the visible text (WCAG 2.5.3 Label in
+    // Name) so voice-control users can say what they see.
+    el.setAttribute('aria-label', `${el.textContent}, ${t('header.sys_info_jump_title')}`);
     if (sep) { sep.textContent = '|'; show(sep); }
   } else {
     el.textContent = '';
@@ -640,7 +658,8 @@ async function loadConfig() {
         const guidePart = guideDesc && guideDesc !== guideKey ? guideDesc : '';
         const tr = document.createElement('tr');
         tr.dataset.searchText = `${_configSectionName(section)} ${section} ${key} ${label} ${guidePart}`.toLocaleLowerCase();
-        tr.innerHTML = `<td class="config-key">${escapeHtml(label)}</td>`;
+        const labelId = `cfglbl-${section}-${key}`;
+        tr.innerHTML = `<td class="config-key" id="${escapeAttr(labelId)}">${escapeHtml(label)}</td>`;
         const td = document.createElement('td');
         td.className = 'config-val';
 
@@ -651,6 +670,23 @@ async function loadConfig() {
           else td.classList.add('config-readonly');
         } else {
           td.appendChild(_buildConfigInput(section, key, val));
+          // Name the control by its row label so screen readers announce
+          // "Batch Size" rather than an unlabeled spin button.
+          // Compare ids instead of building a selector from section/key.
+          const controlId = `cfg-${section}-${key}`;
+          const control = Array.from(td.querySelectorAll('[id]')).find(el => el.id === controlId);
+          const named = (el) => el.hasAttribute('aria-label') || el.hasAttribute('aria-labelledby');
+          if (control && control.type !== 'hidden') {
+            if (!named(control)) control.setAttribute('aria-labelledby', labelId);
+          } else {
+            // Custom widgets (exclude patterns, sliders) hold several controls:
+            // name the widget as a group so each control is announced in it.
+            const widget = td.firstElementChild;
+            if (widget && !widget.hasAttribute('role') && !named(widget)) {
+              widget.setAttribute('role', 'group');
+              widget.setAttribute('aria-labelledby', labelId);
+            }
+          }
         }
         tr.appendChild(td);
 

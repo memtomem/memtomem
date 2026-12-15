@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import math
 import os
+import pathlib
 import re
 import stat
 from collections.abc import Iterable, Iterator, Mapping
@@ -4243,8 +4244,16 @@ def _registration_list(existing: dict[str, Any], path: Path) -> list[object]:
     return list(loaded.indexing.project_memory_dirs)
 
 
-def _resolved_dirs(dirs: Iterable[object]) -> set[Path]:
-    return {Path(str(d)).expanduser().resolve() for d in dirs if isinstance(d, (str, Path))}
+def _resolved_dirs(dirs: Iterable[object]) -> set[str]:
+    """Resolve directory entries to case-preserving strings.
+
+    Keyed by ``str`` rather than ``Path`` because ``WindowsPath`` equality and
+    hashing fold case even on directories with per-directory case sensitivity
+    enabled (#4091).
+    """
+    return {
+        str(Path(str(d)).expanduser().resolve()) for d in dirs if isinstance(d, (str, pathlib.Path))
+    }
 
 
 def project_memory_dir_registered(target_dir: Path, config_path: Path | None = None) -> bool:
@@ -4258,7 +4267,7 @@ def project_memory_dir_registered(target_dir: Path, config_path: Path | None = N
     resolved = canonical_project_tier_dir(target_dir)
     path = config_path if config_path is not None else _override_path()
     existing = _read_registration_config(path)
-    return resolved in _resolved_dirs(_registration_list(existing, path))
+    return str(resolved) in _resolved_dirs(_registration_list(existing, path))
 
 
 def register_project_memory_dir(target_dir: Path, config_path: Path | None = None) -> bool:
@@ -4297,7 +4306,7 @@ def register_project_memory_dir(target_dir: Path, config_path: Path | None = Non
         indexing = existing["indexing"]
         effective = _registration_list(existing, path)
         registered = _resolved_dirs(effective)
-        if resolved in registered:
+        if str(resolved) in registered:
             return False
 
         effective.append(resolved)

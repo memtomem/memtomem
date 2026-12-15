@@ -12,6 +12,8 @@
 [![Status: beta](https://img.shields.io/badge/status-beta-orange)](#stability)
 [![memtomem/memtomem MCP server](https://glama.ai/mcp/servers/memtomem/memtomem/badges/score.svg)](https://glama.ai/mcp/servers/memtomem/memtomem)
 
+**[Try the Web UI in your browser](https://memtomem.github.io/memtomem/)**: an interactive demo over synthetic notes. There is nothing to install, and what you type stays in the page.
+
 ## Install
 
 You need [uv](https://docs.astral.sh/uv/getting-started/installation/), which also provides the `uvx` the plugins start their server with, and the agent you add the plugin to, installed and signed in ([Claude Code](https://code.claude.com/docs/en/quickstart), [Codex CLI](https://learn.chatgpt.com/docs/codex/cli)). Install the `mm` CLI:
@@ -170,6 +172,8 @@ mm web stop           # stop the tracked Web UI process
 ```
 
 `mm web` shows the polished page set. `mm web --dev` (or `MEMTOMEM_WEB__MODE=dev`) adds maintainer pages such as Sessions, Working Memory, and Health Report.
+
+To look around before installing, open the [browser demo](https://memtomem.github.io/memtomem/): the same Web UI over synthetic notes, where search, adding a memory and editing tags work, other changes are refused, and a reload starts over.
 
 <details>
 <summary><b>Other install options</b></summary>

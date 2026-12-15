@@ -315,6 +315,10 @@ async def get_bootstrap_state(request: Request) -> dict[str, Any]:
 
     if not configured:
         stage = "unconfigured"
+    elif getattr(request.app.state, "started_unconfigured", False):
+        # ``mm init`` ran after this server started: its storage and embedder
+        # were built without that config, and hot reload does not rebuild them.
+        stage = "restart_required"
     elif startup_state != "ready" or storage is None:
         stage = "startup_unavailable"
     elif mismatch:

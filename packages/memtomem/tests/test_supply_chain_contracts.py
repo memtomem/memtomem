@@ -103,6 +103,7 @@ def test_uv_toolchain_pin_matches_ci_release_and_sbom_workflows() -> None:
         "release-langchain.yml",
         "release-sbom.yml",
         "release-langchain-sbom.yml",
+        "web-demo.yml",
     ):
         text = (_ROOT / ".github" / "workflows" / name).read_text(encoding="utf-8")
         matches = re.findall(r'^\s*UV_VERSION:\s*"([^"]+)"\s*$', text, re.MULTILINE)

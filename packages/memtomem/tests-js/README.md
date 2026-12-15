@@ -9,8 +9,10 @@ Playwright runs. This package adds the missing layer.
 
 ## Layout
 
-- `package.json` — vitest + jsdom devDeps. No production deps; the
+- `package.json` — vitest + jsdom + ESLint devDeps. No production deps; the
   modules under test are loaded from disk verbatim, not imported.
+- `eslint.config.mjs` — ESLint config for the static modules (see
+  *Linting* below).
 - `vitest.config.mjs` — Vitest config (Node env, JSDOM is created
   per-test in `setup/jsdom-app.mjs`).
 - `setup/jsdom-app.mjs` — `bootApp()` helper that loads the production
@@ -30,6 +32,17 @@ npm test    # vitest run
 
 CI runs the same two commands — see `.github/workflows/ci.yml`
 (`test-js` job).
+
+## Linting
+
+```bash
+npm run lint   # ESLint over src/memtomem/web/static/*.js (vendor/ excluded)
+```
+
+The same `test-js` CI job runs it after `npm test`. The ruleset is
+`@eslint/js` recommended with a few rules turned off; `eslint.config.mjs`
+explains each exception (most come from the modules being classic
+scripts that share one global scope across files).
 
 ## Adding a test
 

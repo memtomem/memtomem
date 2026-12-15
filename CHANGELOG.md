@@ -5,6 +5,58 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Changed
+
+- **Browser errors in the Web UI now reach the `mm web` log.** Uncaught script errors,
+  unhandled promise rejections and `/api` 5xx answers are posted to the same local server
+  (`POST /api/client-errors`, CSRF-guarded like every other write) and logged as one
+  `web.client_error` line at `WARNING`. A 5xx report carries the server's request ID, so it
+  lines up with the traceback. Reports never leave the machine; query strings on `/api`
+  URLs are cut, the home directory becomes `~`, secret-shaped text is masked, each error is
+  sent once per page load (at most 10), and the server logs at most 30 a minute.
+
+- **`mm web` tags every `/api` request with an ID and logs slow or failed requests.** Each
+  `/api` response carries an `X-Request-ID` header, and a 500 response also returns it as
+  `request_id`, so the error a user saw can be matched to its traceback. One `web.request`
+  line per request records the method, route template, status and duration: 5xx, unhandled
+  errors and requests over 1 s log at `WARNING`, 4xx at `INFO`, the rest at `DEBUG`. The
+  line leaves out the raw path, query string and bodies, and nothing is sent off the
+  machine. `mm web` now also honours `MEMTOMEM_LOG_LEVEL` and `MEMTOMEM_LOG_FORMAT`, like
+  the MCP server.
+
+- **The Web UI loads faster: static files are compressed and versioned assets are cached.**
+  `mm web` now gzip-compresses JS, CSS and HTML (about 2 MB down to about 0.5 MB on a cold
+  load) and serves each `?v=N` asset as `immutable` for a year when `N` names the bytes on
+  disk, so a reload no longer revalidates ~35 files. `index.html`, unversioned files and
+  `--dev` mode stay `no-cache`. `/api` responses are unchanged.
+
+- **The Web UI explains a fresh install instead of failing quietly.** Until `mm init` has
+  run, Home shows a "Finish setting up memtomem" card with the command, a copy button and a
+  "Check again" button that re-reads the setup state, so running `mm init` in a terminal no
+  longer needs a page reload. A server started before `mm init` asks for a restart once init
+  has run, because storage and the embedding model are only set up at startup. The header shows "Keyword search" for the `none` embedding
+  provider instead of `none/unknown`, and the expected 409 from the indexing-status probe
+  no longer logs a console warning.
+
+### Fixed
+
+- **Web UI accessibility: axe-core reports no WCAG 2.2 AA violations on the prod tabs except
+  one.** The main tab row is inside a navigation landmark again, controls whose visible
+  text differed from their accessible name now start their name with that text (language
+  toggle, header status chip, Home quick actions, command-palette button), config inputs
+  are named by their row label, the sources filter has a label, the results divider reports
+  its width, and muted text and status badges meet 4.5:1 contrast in the light theme. The
+  remaining violation, action buttons nested inside a source group's `<summary>`, needs a
+  layout change and is tracked separately.
+
+- **Web UI on phones: panels no longer shift 7px off the left edge.** The header's controls
+  overflowed a 390px screen, so activating a tab scrolled the page sideways (most visible
+  on Connections and Index). Header controls shrink to 40px (36px under 400px), the page
+  body clips instead of scrolling sideways, info dots use a 24px tap target instead of a
+  44px circle, and a source group's
+  Open/Index/Remove buttons are visible on touch screens instead of invisible while still
+  squeezing the folder name to an ellipsis.
+
 ## [0.7.18] — 2026-12-14
 
 ### Upgrading

@@ -67,6 +67,7 @@ _CSRF_PROTECTED: frozenset[str] = frozenset(
         "chunks.delete_chunk",
         "chunks.edit_chunk",
         "chunks.update_chunk_tags",
+        "client_errors.report_client_error",
         "context_agents.create_agent",
         "context_agents.delete_agent",
         "context_agents.import_agent",
@@ -202,6 +203,10 @@ _REDACTION_PROTECTED: frozenset[str] = frozenset(
 )
 
 _REDACTION_EXEMPT: dict[str, str] = {
+    "client_errors.report_client_error": (
+        "browser error report written to the local log only, never to LTM; "
+        "secret-shaped spans are masked before logging"
+    ),
     "system.health_active": "active dependency checks only; no user content is persisted",
     "system_indexing.index_stream": (
         "path/options only; discovered file content is guarded by the indexing engine"
