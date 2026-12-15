@@ -89,18 +89,14 @@ def _assert_alias_is_gated_as_shared(alias: Path, canonical: Path, memory_dirs, 
     assert _raised(exc_info) == "TierWouldNotRoundTrip"
 
 
-def test_a_shared_tier_nested_in_a_local_tier_is_refused(tmp_path):
+def test_a_shared_tier_nested_in_a_local_tier_keeps_its_own_tier(tmp_path):
     mem = tmp_path / "mem"
     local = mem / "proj" / ".memtomem" / "memories.local"
     shared = local / "child" / ".memtomem" / "memories"
     shared.mkdir(parents=True)
 
-    with pytest.raises(Exception) as exc_info:
-        _resolve(shared / "notes.md", [mem], [local, shared])
-
-    assert _raised(exc_info) == "TierWouldNotRoundTrip"
-    assert "project_shared" in str(exc_info.value)
-    assert "project_local" in str(exc_info.value)
+    assert _resolve(shared / "notes.md", [mem], [local, shared]) == "project_shared"
+    assert _resolve(local / "notes.md", [mem], [local, shared]) == "project_local"
 
 
 def test_a_local_tier_nested_in_a_shared_tier_keeps_its_own_tier(tmp_path):
@@ -430,7 +426,7 @@ async def test_mcp_mem_add_refuses_an_alias_of_an_absent_tier(bm25_only_componen
 
 
 @pytest.mark.asyncio
-async def test_mcp_mem_add_refuses_a_file_in_a_shared_tier_nested_in_a_local_one(
+async def test_mcp_mem_add_gates_a_file_in_a_shared_tier_nested_in_a_local_one(
     bm25_only_components,
 ):
     from memtomem.server.tools import memory_crud
@@ -440,18 +436,27 @@ async def test_mcp_mem_add_refuses_a_file_in_a_shared_tier_nested_in_a_local_one
     shared = _register(comp, local / "child" / ".memtomem" / "memories")
     file = "proj/.memtomem/memories.local/child/.memtomem/memories/notes.md"
 
-    for key, kwargs in (
-        ("k1", {}),
-        ("k2", {"scope": "project_local"}),
-        ("k3", {"confirm_project_shared": True}),
-    ):
-        result = await memory_crud.mem_add(
-            "NEW ENTRY", file=file, idempotency_key=key, ctx=_mcp_ctx(comp), **kwargs
-        )
-        assert result.startswith("Error:"), (kwargs, result)
-        if "scope" not in kwargs:
-            _assert_states_the_mismatch_only(result)
+    unconfirmed = await memory_crud.mem_add(
+        "NEW ENTRY", file=file, idempotency_key="k1", ctx=_mcp_ctx(comp)
+    )
+    assert "confirm_project_shared=True" in unconfirmed, unconfirmed
+
+    wrong_scope = await memory_crud.mem_add(
+        "NEW ENTRY", file=file, idempotency_key="k2", scope="project_local", ctx=_mcp_ctx(comp)
+    )
+    assert wrong_scope.startswith("Error:"), wrong_scope
     assert not (shared / "notes.md").exists()
+
+    confirmed = await memory_crud.mem_add(
+        "NEW ENTRY",
+        file=file,
+        idempotency_key="k3",
+        confirm_project_shared=True,
+        ctx=_mcp_ctx(comp),
+    )
+    assert not confirmed.startswith("Error"), confirmed
+    chunks = await comp.storage.list_chunks_by_source(shared / "notes.md")
+    assert chunks and all(c.metadata.scope == "project_shared" for c in chunks)
 
 
 @pytest.mark.asyncio
@@ -752,7 +757,7 @@ def test_basestore_escalates_a_root_in_a_shared_tier_nested_in_a_local_one(tmp_p
     assert [p for p in (shared / "store").rglob("*") if p.is_file()], "the consented put landed"
 
 
-def test_hybridstore_refuses_a_path_in_a_shared_tier_nested_in_a_local_one(tmp_path, monkeypatch):
+def test_hybridstore_escalates_a_path_in_a_shared_tier_nested_in_a_local_one(tmp_path, monkeypatch):
     pytest.importorskip("langgraph")
     from memtomem.integrations.langgraph_hybrid_store import MemtomemHybridStore
 
@@ -762,11 +767,12 @@ def test_hybridstore_refuses_a_path_in_a_shared_tier_nested_in_a_local_one(tmp_p
     _register_env(monkeypatch, local, shared)
     path = shared / "hybrid.db"
 
-    with pytest.raises(Exception) as exc_info:
+    with pytest.raises(ValueError, match="confirm_project_shared"):
         MemtomemHybridStore(path, scope="project_local")
-
-    assert _raised(exc_info) == "TierWouldNotRoundTrip"
     assert not path.exists()
+
+    store = MemtomemHybridStore(path, scope="project_local", confirm_project_shared=True)
+    assert store.scope == "project_shared"
 
 
 @POSIX_ONLY
