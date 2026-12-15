@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import stat
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path, PurePath
@@ -98,13 +99,21 @@ _CHUNK_LOCK_MOVE_RETRIES = 3
 
 # ``mem_add``'s duplicate warning. The threshold is on the storage dense score,
 # ``1/(1+L2)``, not a cosine: for unit vectors 0.85 is a cosine of about 0.984.
-# Stored vectors embed the title heading with the body (and an untagged entry's
-# ``created`` line), so on one bge-m3 store the same body under another title
-# scored 0.894; an unrelated note, 0.50. Provisional until calibrated (#2944).
+# Target near copies. Lowering this to catch retitled entries also admits
+# changed claims (tools/retrieval-eval/measure_mem_add.py, #2944).
+_DUPLICATE_DENSE_MIN = 0.85
 # At most this many of the write's own chunks probe for neighbours; all of
 # them are excluded as "self".
-_DUPLICATE_DENSE_MIN = 0.85
 _DUPLICATE_PROBES = 8
+
+
+def _is_repost(stored: str, body: str) -> bool:
+    """Compare a complete untagged mem_add block, ignoring only its generated header."""
+    # Bounded chunking can move the heading into retrieval_context.
+    header = re.match(
+        r"(?:## [^\n]+\n\n)?> created: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+00:00\n\n", stored
+    )
+    return header is not None and stored[header.end() :] == body
 
 
 def _degraded_source_error(chunk_id: str) -> str:
@@ -1820,7 +1829,13 @@ async def _mem_add_core(
                 project_context_root=effective_project_root or _resolve_project_context_root(app),
                 as_of_unix=int(time.time()),
             )
-            dupes = [n for n in similar if n.score >= _DUPLICATE_DENSE_MIN]
+            # Compare only neighbours that passed the same visibility and self filters.
+            body = content.strip()
+            dupes = [
+                n
+                for n in similar
+                if n.score >= _DUPLICATE_DENSE_MIN or _is_repost(n.chunk.content, body)
+            ]
             if dupes:
                 result += "\n\n⚠ Similar memories found:"
                 for d in dupes[:3]:

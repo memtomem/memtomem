@@ -181,6 +181,18 @@ class TestRealNeighboursAreReported:
         assert warned[0].startswith("- (dense 1.00) ")
 
     @pytest.mark.asyncio
+    async def test_retitled_repost_below_cutoff(self, stack):
+        comp, _ = stack
+        body = "Deploys bake five minutes before the next rollout."
+        # Only the headings carry markers, so changing title lowers the score.
+        await _add(comp, body, title="vecmarkALPHA", file="first.md")
+        await _add(comp, body.replace("five", "ten"), title="vecmarkALPHA", file="other.md")
+        result = await _add(comp, body, title="vecmarkFAR", file="second.md")
+        (warning,) = _warned(result)
+        assert "five minutes" in warning
+        assert "(dense 0.80)" in warning
+
+    @pytest.mark.asyncio
     async def test_threshold_is_on_the_dense_score(self, stack):
         from memtomem.server.tools.memory_crud import _DUPLICATE_DENSE_MIN
 
