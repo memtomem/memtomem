@@ -18,13 +18,14 @@ import sys
 import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from memtomem._runtime_paths import _hint_quote
 from memtomem.indexing.privacy_gate import RemedySurface
 from memtomem.storage.sqlite_helpers import fold_path_form
 
 PROJECT_SCOPES = frozenset({"project_shared", "project_local"})
+_SCOPE_STRENGTH = {"user": 0, "project_local": 1, "project_shared": 2}
 
 
 @dataclass(frozen=True)
@@ -37,8 +38,34 @@ class ScopeChange:
     new_root: Path | None
 
 
+def _is_nested_shared_in_local(
+    stored_scope: str,
+    old_root: str | None,
+    new_scope: str,
+    new_root: str | None,
+) -> bool:
+    """Whether ``(new_scope, new_root)`` is a shared tier nested inside ``old_root``'s local tier."""
+    if stored_scope != "project_local" or new_scope != "project_shared":
+        return False
+    if old_root is None or new_root is None:
+        return False
+    if new_root == old_root:
+        return True
+    try:
+        rel = PurePosixPath(new_root.replace("\\", "/")).relative_to(
+            PurePosixPath(old_root.replace("\\", "/"))
+        )
+    except ValueError:
+        return False
+    return len(rel.parts) >= 2 and rel.parts[0] == ".memtomem" and rel.parts[1] == "memories.local"
+
+
 def scope_change(
-    stored: Iterable[tuple[str, str | None]], scope: str, project_root: Path | None
+    stored: Iterable[tuple[str, str | None]],
+    scope: str,
+    project_root: Path | None,
+    *,
+    allow_nested_shared_escalation: bool = False,
 ) -> ScopeChange | None:
     """The first stored ``(scope, project_root)`` that writing ``scope`` / ``project_root`` loses.
 
@@ -46,6 +73,11 @@ def scope_change(
     narrows who can read it. Roots compare by spelling, folded the way stored
     keys are, and are never resolved: a stored root whose directory has since
     become a symlink into another project must not compare equal to it.
+
+    When ``allow_nested_shared_escalation`` is ``True`` (used by re-indexing,
+    not by-id rewrites), a ``project_local`` row whose directory belongs to a
+    nested ``project_shared`` tier under the same project's local tier is
+    allowed to reconcile to ``project_shared`` (#3980).
     """
     new_root = fold_path_form(str(project_root)) if project_root is not None else None
     for stored_scope, stored_root in stored:
@@ -53,8 +85,54 @@ def scope_change(
             continue
         old_root = fold_path_form(str(stored_root)) if stored_root is not None else None
         if stored_scope != scope or old_root != new_root:
+            if allow_nested_shared_escalation and _is_nested_shared_in_local(
+                stored_scope, old_root, scope, new_root
+            ):
+                continue
             return ScopeChange(stored_scope, stored_root, scope, project_root)
     return None
+
+
+def weaker_stored_scope(
+    stored: Iterable[tuple[str, str | None]], owning_tier: str | None
+) -> tuple[str, str] | None:
+    """Return ``(stored_scope, owning_tier)`` if any stored row is weaker than ``owning_tier`` (#3980)."""
+    if owning_tier is None:
+        return None
+    target_strength = _SCOPE_STRENGTH.get(owning_tier, 0)
+    for stored_scope, _ in stored:
+        if _SCOPE_STRENGTH.get(stored_scope, 0) < target_strength:
+            return (stored_scope, owning_tier)
+    return None
+
+
+def weaker_tier_detail(
+    stored_scope: str,
+    owning_tier: str,
+    path: str,
+    *,
+    op: str,
+    surface: RemedySurface = "neutral",
+    can_reindex_in_place: bool = True,
+) -> str:
+    """Refusal detail when stored rows have a weaker scope than their directory's owning tier."""
+    name = Path(path).name
+    lead = (
+        f"{op} refused: {name} is stored as {stored_scope}, which is weaker than its "
+        f"directory's {owning_tier} tier; nothing was written."
+    )
+    if not can_reindex_in_place:
+        tab = "the Sources tab of the web UI (mm web)" if surface == "mcp" else "the Sources tab"
+        return (
+            f"{lead} Re-indexing at this spelling cannot change its tier; remove the stale rows "
+            f"from {tab} and re-index at the registered spelling, or edit the file directly instead."
+        )
+    if surface == "mcp":
+        return (
+            f"{lead} Re-index the file (mm index --force {_hint_quote(Path(path))}) so its rows "
+            f"carry {owning_tier}, then retry."
+        )
+    return f"{lead} Re-index the source so its rows carry {owning_tier}, then retry."
 
 
 def key_spellings(key: str) -> list[str]:
