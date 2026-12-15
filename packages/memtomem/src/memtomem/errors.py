@@ -126,14 +126,11 @@ class EmbeddingDimensionMismatchError(StorageError):
 
 
 class EmbeddingPolicyChangedError(StorageError):
-    """Raised instead of writing vectors under a stored policy this backend does not use.
+    """Refuse vectors incompatible with the stored embedding stamp (#2620, #3294).
 
-    A backend builds vectors under the policy it read at open. When the stored
-    row differs — another process (or another backend on the same file)
-    restamped it after that, or it already differed at open — vectors from
-    this backend would land under a row that does not describe them. The write
-    is refused and the backend enters the policy-mismatch degraded mode an
-    open-time mismatch does (#2620).
+    The provider, model, dimension or policy can change after embedding
+    but before the write lock is taken. The backend reports the same
+    mismatch as at open and enters degraded mode.
     """
 
 

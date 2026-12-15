@@ -139,6 +139,20 @@ def check_schema_downgrade(db: sqlite3.Connection) -> None:
         )
 
 
+def embedding_model_mismatch(
+    stored_provider: str, stored_model: str, provider: str, model: str
+) -> bool:
+    """Compare a recorded identity at open and under the vector write lock."""
+    return not embedding_identity_complete(stored_provider, stored_model) or bool(
+        provider
+        and model
+        and (
+            stored_provider != provider
+            or not same_embedding_model(stored_provider, stored_model, provider, model)
+        )
+    )
+
+
 def create_tables(
     db: sqlite3.Connection,
     meta: MetaManager,
@@ -434,18 +448,10 @@ def create_tables(
     if stored_provider is not None or stored_model is not None:
         # A partial stamp is unknown even when its recorded half matches
         # config. Never bless existing vectors with an inferred identity.
-        incomplete = not embedding_identity_complete(stored_provider, stored_model)
         stored_provider = stored_provider or ""
         stored_model = stored_model or ""
-        if incomplete or (
-            embedding_provider
-            and embedding_model
-            and (
-                stored_provider != embedding_provider
-                or not same_embedding_model(
-                    stored_provider, stored_model, embedding_provider, embedding_model
-                )
-            )
+        if embedding_model_mismatch(
+            stored_provider, stored_model, embedding_provider, embedding_model
         ):
             logger.warning(
                 "Stored embedding model %s/%s is incomplete or differs from configured %s/%s. "

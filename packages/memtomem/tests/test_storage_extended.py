@@ -1749,6 +1749,81 @@ class TestPolicyWriteFence:
         await b.initialize()
         return db_path, a, b
 
+    @pytest.mark.parametrize(
+        ("provider", "model", "dimension", "via_other_dimension"),
+        [
+            ("onnx", "other", 1024, False),
+            ("ollama", "bge-m3", 1024, False),
+            ("onnx", "bge-m3", 384, False),
+            ("onnx", "other", 1024, True),
+        ],
+    )
+    async def test_peer_reset_with_unchanged_policy(
+        self, tmp_path, provider, model, dimension, via_other_dimension
+    ):
+        from memtomem.errors import EmbeddingPolicyChangedError
+
+        db_path, a, b = await self._pair(tmp_path)
+        try:
+            if via_other_dimension:
+                await b.reset_embedding_meta(
+                    dimension=384, provider="onnx", model="small", policy_fingerprint=self._POLICY
+                )
+            await b.reset_embedding_meta(
+                dimension=dimension, provider=provider, model=model, policy_fingerprint=self._POLICY
+            )
+            with pytest.raises(EmbeddingPolicyChangedError):
+                await a.upsert_chunks([make_chunk(content="stale")])
+            assert await self._counts(db_path, a) == (0, 0)
+            mismatch = a.embedding_mismatch
+            assert mismatch is not None
+            assert mismatch["model_mismatch"] is (model != "bge-m3" or provider != "onnx")
+            assert mismatch["dimension_mismatch"] is (dimension != 1024)
+            assert mismatch["policy_mismatch"] is False
+            assert mismatch["stored"]["dimension"] == dimension
+            assert mismatch["configured"]["dimension"] == 1024
+        finally:
+            await b.close()
+            await a.close()
+
+    async def test_onnx_alias_restamp_allows_writes(self, tmp_path):
+        db_path, a, b = await self._pair(tmp_path)
+        try:
+            await b.reset_embedding_meta(
+                dimension=1024,
+                provider="onnx",
+                model="BAAI/bge-m3",
+                policy_fingerprint=self._POLICY,
+            )
+            await a.upsert_chunks([make_chunk(content="same model")])
+            assert await self._counts(db_path, a) == (1, 1)
+        finally:
+            await b.close()
+            await a.close()
+
+    @pytest.mark.parametrize("missing", ["provider", "model"])
+    async def test_partial_identity_stays_unknown(self, tmp_path, missing):
+        from memtomem.errors import EmbeddingPolicyChangedError
+
+        db_path, a, b = await self._pair(tmp_path)
+        try:
+            self._sql(
+                db_path,
+                "DELETE FROM _memtomem_meta WHERE key IN (?, ?)",
+                f"embedding_{missing}",
+                "embedding_policy_fingerprint",
+            )
+            with pytest.raises(EmbeddingPolicyChangedError):
+                await a.upsert_chunks([make_chunk(content="partial")])
+            mismatch = a.embedding_mismatch
+            assert mismatch is not None
+            assert mismatch["stored"][missing] == ""
+            assert mismatch["stored"]["policy_fingerprint"] is None
+            assert await self._counts(db_path, a) == (0, 0)
+        finally:
+            await b.close()
+            await a.close()
+
     async def test_a_peer_adopting_a_policy_refuses_the_older_backends_vectors(self, tmp_path):
         from memtomem.errors import EmbeddingPolicyChangedError
 
