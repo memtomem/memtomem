@@ -307,7 +307,7 @@ async def _decide(candidate_id: str, decision: str, reviewer: str, reason: str) 
                     from memtomem.tools.memory_mutation import preflight_refusal
 
                     async with async_writable_memory_file_lock(
-                        target, timeout=_CRUD_SIDECAR_LOCK_BUDGET_S
+                        target, resolved_append=True, timeout=_CRUD_SIDECAR_LOCK_BUDGET_S
                     ):
                         # The re-index judges the whole file: refuse a file whose
                         # content may not be indexed before appending (the claim
@@ -436,10 +436,13 @@ class _WriteSettled(Exception):
 def approve(candidate_id: str, reviewer: str, reason: str) -> None:
     """Approve and persist a candidate."""
     from memtomem.cli._errors import raise_cli_error
+    from memtomem.context._atomic import AppendLockError
     from memtomem.errors import ConfigError
 
     try:
         asyncio.run(_decide(candidate_id, "approved", reviewer, reason))
+    except AppendLockError as exc:
+        raise click.ClickException(str(exc)) from exc
     except ConfigError as e:
         raise_cli_error(e)
 
