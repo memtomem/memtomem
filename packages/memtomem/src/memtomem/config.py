@@ -3491,6 +3491,42 @@ _PROJECT_SCOPE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("project_local", re.compile(r"/\.memtomem/memories\.local(?:/|$)")),
     ("project_shared", re.compile(r"/\.memtomem/memories(?:/|$)")),
 )
+# Lookahead keeps the trailing ``/`` available as the start of a deeper nested
+# marker (e.g. ``/.memtomem/memories/.memtomem/memories.local``).
+_PROJECT_SCOPE_INNERMOST_RE = re.compile(r"/\.memtomem/(memories\.local|memories)(?=/|$)")
+
+
+def _innermost_project_marker(path: str | Path) -> tuple[str, Path] | None:
+    """Return ``(scope, project_root)`` for the innermost canonical marker in ``path``."""
+    raw = str(path)
+    s = raw.replace("\\", "/").rstrip("/")
+    last: re.Match[str] | None = None
+    for m in _PROJECT_SCOPE_INNERMOST_RE.finditer(s):
+        if m.start() > 0:
+            last = m
+    if last is None:
+        return None
+    scope = "project_local" if last.group(1) == "memories.local" else "project_shared"
+    return (scope, Path(raw[: last.start()]))
+
+
+def _leftmost_project_marker(s: str, path: str | Path) -> tuple[str, Path] | None:
+    """Return ``(scope, project_root)`` using ``_PROJECT_SCOPE_PATTERNS`` order."""
+    for scope_name, pat in _PROJECT_SCOPE_PATTERNS:
+        m = pat.search(s)
+        if m is None:
+            continue
+        memtomem_idx = m.start()
+        if memtomem_idx <= 0:
+            continue
+        return (scope_name, Path(str(path)[:memtomem_idx]))
+    return None
+
+
+def registered_root_tier(root: Path) -> str | None:
+    """The tier ``root`` names by its innermost canonical marker, or ``None``."""
+    marker = _innermost_project_marker(root)
+    return None if marker is None else marker[0]
 
 
 def resolve_registered_project_dir(d: Path | str) -> Path:
@@ -3572,35 +3608,39 @@ def classify_scope(
     (#3191). The registered roots are still resolved here.
     """
     s = str(path).replace("\\", "/").rstrip("/")
-    for scope_name, pat in _PROJECT_SCOPE_PATTERNS:
-        m = pat.search(s)
-        if m is None:
-            continue
-        # Project root is everything before ``/.memtomem/...``.
-        memtomem_idx = m.start()
-        if memtomem_idx <= 0:
-            continue
-        project_root = Path(str(path)[:memtomem_idx])
-        registered_roots = resolved_roots
-        if registered_roots is None and project_memory_dirs is not None:
-            registered_roots = resolve_project_memory_dirs(project_memory_dirs)
-        if registered_roots is not None:
-            if resolved:
+    if not any(m.start() > 0 for m in _PROJECT_SCOPE_INNERMOST_RE.finditer(s)):
+        return ("user", None)
+    registered_roots = resolved_roots
+    if registered_roots is None and project_memory_dirs is not None:
+        registered_roots = resolve_project_memory_dirs(project_memory_dirs)
+    if registered_roots is not None:
+        if resolved:
+            resolved_path = Path(str(path))
+        else:
+            try:
+                resolved_path = Path(str(path)).expanduser().resolve()
+            except OSError:
                 resolved_path = Path(str(path))
-            else:
-                try:
-                    resolved_path = Path(str(path)).expanduser().resolve()
-                except OSError:
-                    resolved_path = Path(str(path))
-            # The path qualifies if any registered project_memory_dir is
-            # an ancestor (the registered dir is the ``memories[/.local]``
-            # subdir, so ``path`` must live at or under it).
-            if not any(
-                resolved_path == r or _is_strictly_under(resolved_path, r) for r in registered_roots
-            ):
-                return ("user", None)
-        return (scope_name, project_root)
-    return ("user", None)
+        # Pick the deepest matching registered root component-for-component
+        # (case/Unicode aliases stay ``user`` here so they cannot key one file
+        # twice; #3980). That root's own innermost tier marker decides the
+        # scope, so a ``project_shared`` tier registered inside a
+        # ``project_local`` tier classifies as ``project_shared``.
+        matching = [
+            r
+            for r in registered_roots
+            if resolved_path == r or _is_strictly_under(resolved_path, r)
+        ]
+        if not matching:
+            return ("user", None)
+        owner = max(matching, key=lambda r: len(r.parts))
+        owned = _innermost_project_marker(owner)
+        if owned is not None:
+            return owned
+        fallback = _leftmost_project_marker(s, path)
+        return fallback if fallback is not None else ("user", None)
+    innermost = _innermost_project_marker(path)
+    return innermost if innermost is not None else ("user", None)
 
 
 def _is_strictly_under(child: Path, parent: Path) -> bool:

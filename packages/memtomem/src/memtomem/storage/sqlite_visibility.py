@@ -29,6 +29,7 @@ from collections.abc import Collection
 from pathlib import Path
 from typing import Sequence
 
+from memtomem.config import registered_root_tier
 from memtomem.models import (
     CONSOLIDATED_SUFFIX,
     ORIGIN_CONSOLIDATION_POLICY,
@@ -167,23 +168,39 @@ def project_local_path_sql(path: str, roots: Collection[Path]) -> tuple[str, lis
         f"CASE WHEN substr({norm}, -{len(_LOCAL_MARKER) + 1}) = '{_LOCAL_MARKER}' || char(10) "
         f"THEN length({norm}) - {len(_LOCAL_MARKER)} ELSE 0 END"
     )
-    prefixes = []
+    entries: list[dict[str, str | int]] = []
     for root in roots:
         key = fold_path_form(str(root))
-        prefixes.append(key if key.endswith(os.sep) else key + os.sep)
-    # ``key || sep`` starts with ``root || sep`` both when the key is the root
-    # and when it lies under it.
+        prefix = key if key.endswith(os.sep) else key + os.sep
+        own_tier = registered_root_tier(root)
+        # 1 = project_local, 0 = project_shared, -1 = markerless root (pattern fallback).
+        tier_code = (
+            1 if own_tier == "project_local" else (0 if own_tier == "project_shared" else -1)
+        )
+        entries.append({"p": prefix, "t": tier_code})
+    entries.sort(key=lambda entry: str(entry["p"]))
+    # Deepest matching root prefix decides, mirroring ``classify_scope`` (#3980):
+    # a nested ``project_shared`` root overrides an enclosing ``project_local``
+    # root. A markerless root falls back to the leftmost ``memories.local``
+    # marker check.
     # ``CASE`` rather than ``AND``, because SQLite does not promise an
     # evaluation order: a key without ``memories.local`` anywhere (no
-    # separator in it, so either spelling) costs one ``instr``, and only a key
-    # holding the full marker reaches the registration scan over the roots.
+    # separator in it, so either spelling) costs one ``instr``.
+    tier_lookup = (
+        f"(SELECT json_extract(r.value, '$.t') FROM json_each(?) r "  # nosec B608
+        f"WHERE substr({path} || ?, 1, length(json_extract(r.value, '$.p'))) "
+        f"= json_extract(r.value, '$.p') "
+        f"ORDER BY length(json_extract(r.value, '$.p')) DESC LIMIT 1)"
+    )
+    marker_ok = f"(CASE WHEN {slash} > 0 THEN {slash} ELSE {newline} END) > 1"
     fragment = (
         f"(CASE WHEN instr({path}, 'memories.local') = 0 THEN 0 "  # nosec B608
-        f"WHEN (CASE WHEN {slash} > 0 THEN {slash} ELSE {newline} END) > 1 "
-        f"THEN EXISTS (SELECT 1 FROM json_each(?) r "
-        f"WHERE substr({path} || ?, 1, length(r.value)) = r.value) ELSE 0 END)"
+        f"ELSE CASE {tier_lookup} "  # nosec B608
+        f"WHEN 1 THEN 1 "
+        f"WHEN -1 THEN CASE WHEN {marker_ok} THEN 1 ELSE 0 END "
+        f"ELSE 0 END END)"
     )
-    return fragment, [json.dumps(sorted(prefixes)), os.sep]
+    return fragment, [json.dumps(entries), os.sep]
 
 
 async def hidden_source_paths(storage: StorageBackend) -> set[Path]:
