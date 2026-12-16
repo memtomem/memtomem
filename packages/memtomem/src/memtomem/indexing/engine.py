@@ -1672,7 +1672,10 @@ class IndexEngine:
             )
             if not lock_path.parent.is_dir():
                 async with self._index_lock:
-                    return await run()
+                    # An adjacent-only writer may have created the directory
+                    # while we waited (#3345). Drop L3 before taking its L2.
+                    if not lock_path.parent.is_dir():
+                        return await run()
             remaining = max(_MEMORY_SIDECAR_LOCK_BUDGET_S - (time.monotonic() - lock_started), 0.0)
             if self.can_create_source_sidecar(lock_path.parent, index_roots):
                 await held.enter_async_context(async_file_lock(lock_path, timeout=remaining))
