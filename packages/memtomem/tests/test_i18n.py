@@ -170,17 +170,14 @@ class TestLocaleFiles:
     def test_wiki_dirty_tip_remediation_is_tier_portable(
         self, en: dict[str, str], ko: dict[str, str]
     ) -> None:
-        """The nav dirty-dot tooltip must lead with ``mm wiki commit`` —
-        the remediation that works on every tier. The web Commit button is
-        dev-mode-only (wiki write routes mount in dev), so a wording that
-        ONLY points at the Wiki section sends prod users to an affordance
-        that does not exist (0629 wiki-audit backlog f)."""
+        """Guide both notices to the per-artifact CLI even outside dev mode."""
         for name, data in [("en", en), ("ko", ko)]:
-            tip = data["settings.nav.ctx_wiki_dirty_tip"]
-            assert "mm wiki commit" in tip, (
-                f"{name}.json settings.nav.ctx_wiki_dirty_tip must name the "
-                f"tier-portable `mm wiki commit` remediation; got: {tip!r}"
-            )
+            for key in ("settings.nav.ctx_wiki_dirty_tip", "settings.ctx.wiki_install_uncommitted"):
+                tip = data[key]
+                assert "mm wiki <type> commit <name>" in tip, (
+                    f"{name}.json {key} must include the artifact type and name: {tip!r}"
+                )
+                assert "mm wiki commit" not in tip
 
     def test_wiki_behind_tip_remediation_is_runnable(
         self, en: dict[str, str], ko: dict[str, str]
@@ -1437,7 +1434,11 @@ class TestNoHardcodedStrings:
             )
 
         ko_desc = ko["settings.ctx.wiki_desc"]
-        if "~/.memtomem-wiki" not in ko_desc or "분리된 git 라이브러리" not in ko_desc:
+        if (
+            "~/.memtomem-wiki" not in ko_desc
+            or "분리된 Git 저장소" not in ko_desc
+            or "~/.memtomem" not in ko_desc.replace("~/.memtomem-wiki", "")
+        ):
             missing.append(f"  ko wiki_desc must frame ~/.memtomem-wiki as separate: {ko_desc!r}")
         if "현재 프로젝트의 .memtomem/ 저장소" not in ko_desc:
             missing.append(

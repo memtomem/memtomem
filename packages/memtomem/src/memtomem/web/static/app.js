@@ -10756,14 +10756,14 @@ function _renderSavedSelect() {
   const sel = qs('saved-queries-select');
   if (!sel) return;
   const list = _getSavedQueries();
-  sel.innerHTML = '<option value="">— Load saved —</option>' +
+  sel.innerHTML = `<option value="">${escapeHtml(t('search.adv_saved_load'))}</option>` +
     list.map((q, i) => `<option value="${i}">${escapeHtml(q.name)}</option>`).join('');
 }
 
 qs('save-query-btn').addEventListener('click', () => {
   const q = qs('search-input').value.trim();
   if (!q) { showToast(t('toast.enter_query'), 'error'); return; }
-  const name = prompt('Save search as:', q);
+  const name = prompt(t('search.save_prompt'), q);
   if (!name) return;
   const list = _getSavedQueries();
   list.push(_savedSearchEntry(name, q));
@@ -10803,11 +10803,12 @@ function _renderSavedBar() {
   if (!bar) return;
   const list = _getSavedQueries();
   if (!list.length) { hide(bar); return; }
-  bar.innerHTML = '<span class="saved-bar-label">Saved:</span>' +
+  const removeLabel = escapeAttr(t('search.history_remove_title'));
+  bar.innerHTML = `<span class="saved-bar-label">${escapeHtml(t('search.saved_bar_label'))}</span>` +
     list.map((q, i) =>
       `<span class="saved-chip" data-idx="${i}" title="${escapeAttr(q.query)}">` +
       `<span class="saved-chip-name">${escapeHtml(q.name)}</span>` +
-      `<button class="saved-chip-remove" data-idx="${i}" title="Remove">✕</button></span>`
+      `<button class="saved-chip-remove" data-idx="${i}" title="${removeLabel}" aria-label="${removeLabel}">✕</button></span>`
     ).join('');
   bar.querySelectorAll('.saved-chip-name').forEach(el => {
     el.addEventListener('click', () => {
@@ -10833,6 +10834,7 @@ function _renderSavedBar() {
   show(bar);
 }
 _renderSavedBar();
+window.addEventListener('langchange', () => { _renderSavedSelect(); _renderSavedBar(); });
 
 // ---------------------------------------------------------------------------
 // Source Chunks Browser (K3)

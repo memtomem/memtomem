@@ -28,7 +28,7 @@ from pathlib import Path
 
 import pytest
 
-from .conftest import install_default_stubs
+from .conftest import goto_after_i18n_init, install_default_stubs
 
 pytestmark = pytest.mark.browser
 
@@ -40,7 +40,10 @@ pytestmark = pytest.mark.browser
 # never fire.
 
 
-def test_api_add_403_triggers_confirm_and_retries_with_force_unsafe(page, mm_web_url: str) -> None:
+@pytest.mark.parametrize("lang", ["en", "ko"])
+def test_api_add_403_triggers_confirm_and_retries_with_force_unsafe(
+    page, mm_web_url: str, lang: str
+) -> None:
     """``POST /api/add`` 403 → confirm dialog naming hits/surface → click
     proceed → second POST carries ``force_unsafe: true`` in the body and
     the success toast renders.
@@ -91,7 +94,7 @@ def test_api_add_403_triggers_confirm_and_retries_with_force_unsafe(page, mm_web
 
     page.route("**/api/add", _add_handler)
 
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, probe_key="confirm.redaction_blocked_message", lang=lang)
     # Switch Index → Compose mode to reveal the Add form.
     page.locator("#tabbtn-index").click()
     page.locator("#index-mode-compose").click()
@@ -99,15 +102,18 @@ def test_api_add_403_triggers_confirm_and_retries_with_force_unsafe(page, mm_web
     page.locator("#add-btn").click()
 
     # The confirm dialog should appear with the matched-pattern count and
-    # the localized surface label. The default locale is English and the
-    # surface key ``surface.web_api_add`` resolves to "Add memory".
+    # the localized surface label.
     page.wait_for_function(
         "() => !document.getElementById('confirm-modal').hidden",
         timeout=2_000,
     )
     message = page.locator("#confirm-message").text_content() or ""
     assert "2" in message, f"hit count missing from dialog: {message!r}"
-    assert "Add memory" in message, f"surface label missing from dialog: {message!r}"
+    surface = "메모리 추가" if lang == "ko" else "Add memory"
+    assert surface in message, f"surface label missing from dialog: {message!r}"
+    if lang == "ko":
+        assert "비밀값" in message and "감사 로그" in message
+        assert "검사를 건너뛰고 저장" in page.locator("#confirm-ok-btn").inner_text()
 
     # ``page.expect_request`` yields to Playwright's event loop while
     # waiting; a Python-side ``time.sleep`` would block the loop and the

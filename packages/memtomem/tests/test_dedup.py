@@ -1965,3 +1965,38 @@ async def test_merge_that_would_cascade_to_the_keeper_is_rolled_back(
 def test_scan_threshold_defaults_to_the_named_constant(method):
     default = inspect.signature(method).parameters["threshold"].default
     assert default == DEFAULT_NEAR_THRESHOLD
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pending", [False, True])
+async def test_near_scan_screens_the_whole_summary_path(storage, memory_dir, pending):
+    from memtomem.models import CONSOLIDATED_SUFFIX
+
+    parent = memory_dir / "parent.md"
+    shared = Path(str(parent) + CONSOLIDATED_SUFFIX)
+    vector = [0.1] * 1024
+
+    def row(path, body, origin=None):
+        return Chunk(
+            content=body,
+            metadata=ChunkMetadata(source_file=path, origin=origin),
+            embedding=vector,
+        )
+
+    probe = row(memory_dir / "probe.md", "probe")
+    ordinary = row(shared, "ordinary")
+    summary = row(shared, "summary", ORIGIN_CONSOLIDATION_POLICY)
+    await storage.upsert_chunks([probe, ordinary, summary, row(parent, "parent")])
+    scanner = DedupScanner(storage)
+    pairs = await scanner.scan()
+    assert any({p.chunk_a.id, p.chunk_b.id} == {probe.id, ordinary.id} for p in pairs)
+
+    if pending:
+        assert storage.queue_source_check_sync(parent)
+    else:
+        await storage.hold_source(parent, "scan_missing")
+    # Ranked search still judges each row independently.
+    assert {r.chunk.id for r in await storage.dense_search(vector)} == {probe.id, ordinary.id}
+    pairs, coverage = await scanner.scan_with_coverage()
+    assert coverage.eligible == coverage.probed == 1
+    assert pairs == []

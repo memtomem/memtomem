@@ -460,6 +460,7 @@ class DedupScanner:
             results = await self._storage.dense_search(
                 embedding,
                 top_k=6,
+                path_visibility=True,
                 project_context_root=chunk.metadata.project_root,
             )
             for r in results:

@@ -43,6 +43,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 - Duplicate scans omit exact and near matches between two stored spellings of
   the same file. `mem_dedup_scan` reports how many pairs it skipped (#3408).
 
+- **`mm init` describes an embedding mismatch correctly.** It said the MCP server would fail
+  to start. The server starts in degraded mode, so the warning now says what that limits:
+  search uses keywords only, and adding, editing, indexing or importing memories is refused.
+  It also shows how many stored vectors a reset deletes before asking to confirm it (#4152).
+
 - **Web UI accessibility: axe-core reports no WCAG 2.2 AA violations on the prod tabs except
   one.** The main tab row is inside a navigation landmark again, controls whose visible
   text differed from their accessible name now start their name with that text (language
