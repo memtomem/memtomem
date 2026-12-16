@@ -254,6 +254,13 @@ class SourceRelinkedError(RetryableError):
     """
 
 
+def _walk_leaf_key(path: Path, roots: IndexRoots | None) -> str:
+    """Like own_leaf_key, reusing a configured parent's walk resolution (#2966)."""
+    if roots is not None and path.parent in roots.dirs:
+        return fold_path_form(str(roots.resolve_dir(path.parent) / path.name))
+    return own_leaf_key(path)
+
+
 def _decision_path(file_path: Path) -> Path:
     """One resolution of ``file_path``: the path a pass judges a file under and takes its key from.
 
@@ -307,7 +314,9 @@ class _SourceTooLarge(Exception):
         self.size = size
 
 
-def _read_regular_descriptor(descriptor: int) -> tuple[bytes, os.stat_result]:
+def _read_regular_descriptor(
+    descriptor: int, *, expected: os.stat_result | None = None
+) -> tuple[bytes, os.stat_result]:
     """The content of the regular file behind ``descriptor``, and its ``fstat``.
 
     The size is checked on the descriptor and again on what was read, since the
@@ -316,6 +325,10 @@ def _read_regular_descriptor(descriptor: int) -> tuple[bytes, os.stat_result]:
     info = os.fstat(descriptor)
     if not stat_module.S_ISREG(info.st_mode):
         raise _SourceNotRegular
+    # A link can come and go entirely inside the open. Compare with the
+    # pre-exclusion stat before consuming any bytes from this descriptor.
+    if expected is not None and not os.path.samestat(expected, info):
+        raise SourceRelinkedError("Source changed between stat and open; retry")
     if info.st_size > _MAX_INDEX_FILE_BYTES:
         raise _SourceTooLarge(info.st_size)
     chunks: list[bytes] = []
@@ -332,15 +345,16 @@ def _read_regular_descriptor(descriptor: int) -> tuple[bytes, os.stat_result]:
     return data, info
 
 
-def _read_source_bytes(path: str | Path) -> bytes:
+def _read_source_bytes(path: str | Path, *, expected: os.stat_result | None = None) -> bytes:
     """Read the source at ``path`` without waiting on a pipe, no further than the limit.
 
-    A symlink is followed. Raises ``OSError`` where the path does not open or
+    A symlink is followed. With ``expected``, a different file raises
+    :class:`SourceRelinkedError` before the read. Raises ``OSError`` where the path does not open or
     read, :class:`_SourceNotRegular` or :class:`_SourceTooLarge`.
     """
     descriptor = os.open(path, _SOURCE_READ_FLAGS)
     try:
-        return _read_regular_descriptor(descriptor)[0]
+        return _read_regular_descriptor(descriptor, expected=expected)[0]
     finally:
         os.close(descriptor)
 
@@ -923,6 +937,7 @@ class IndexEngine:
             result, _ = await self._index_file_locked(
                 fp,
                 force,
+                leaf_key=_walk_leaf_key(fp, index_roots),
                 namespace=namespace,
                 force_unsafe=force_unsafe,
                 path_scope=path_scope,
@@ -1388,6 +1403,7 @@ class IndexEngine:
         path: Path,
         force: bool,
         *,
+        leaf_key: str,
         namespace: str | None = None,
         on_chunk_progress: Callable[[int, int], None] | None = None,
         force_unsafe: bool = False,
@@ -1524,6 +1540,7 @@ class IndexEngine:
                     new_source_namespace=new_source_namespace,
                     walk_root=walk_root,
                     index_roots=index_roots,
+                    leaf_key=leaf_key,
                     purge_key=purge_key,
                     relink_key=relink_key,
                     append_region=append_region,
@@ -2037,12 +2054,13 @@ class IndexEngine:
         # is spelled as it was stored (#2878). A caller that names the file it
         # wrote purges that file's key: resolving the parent now would follow
         # a directory replaced since the write (#3320).
-        purge_key: str | None = None
-        if purge_if_excluded:
-            purge_key = own_leaf_key(file_path) if written_source is None else written_source.key
+        # Capture the named leaf before resolving the work path or waiting
+        # for locks. Non-regular cleanup also needs this key without a purge.
+        leaf_key = own_leaf_key(file_path) if written_source is None else written_source.key
+        purge_key = leaf_key if purge_if_excluded else None
         # The relink check runs inside the locks too, so a hold-only call must
         # not stop at the early exclusion return below (#3164).
-        relink_key = own_leaf_key(file_path) if hold_if_relinked else None
+        relink_key = leaf_key if hold_if_relinked else None
         if (
             purge_key is None
             and relink_key is None
@@ -2087,6 +2105,7 @@ class IndexEngine:
             result, duration = await self._index_file_locked(
                 work_path,
                 force,
+                leaf_key=leaf_key,
                 namespace=namespace,
                 force_unsafe=force_unsafe,
                 ingress_guarded=ingress_guarded,
@@ -2277,6 +2296,7 @@ class IndexEngine:
         explicit_ns: str | None = None,
         *,
         source_key: str | None = None,
+        resolved_roots: frozenset[Path] | None = None,
         force: bool = False,
         reassign: bool = False,
         new_source_namespace: str | None = None,
@@ -2326,7 +2346,7 @@ class IndexEngine:
                 f"could not read the stored namespace for {file_path}: {exc}"
             ) from exc
         ruled, rule_directed = self._resolve_namespace_directed(
-            file_path, None, resolved=source_key is not None
+            file_path, None, resolved_roots=resolved_roots
         )
 
         if reassign:
@@ -2485,7 +2505,11 @@ class IndexEngine:
         return self._resolve_namespace_directed(file_path, explicit_ns)[0]
 
     def _resolve_namespace_directed(
-        self, file_path: Path, explicit_ns: str | None, *, resolved: bool = False
+        self,
+        file_path: Path,
+        explicit_ns: str | None,
+        *,
+        resolved_roots: frozenset[Path] | None = None,
     ) -> tuple[str | None, bool]:
         """:meth:`_resolve_namespace`, plus whether anything *chose* the answer.
 
@@ -2517,11 +2541,13 @@ class IndexEngine:
             # ADR-0011: include project_memory_dirs so a file at the root
             # of a registered project_shared dir does not pick up the
             # ``memories`` literal as its namespace.
-            parent = file_path.parent if resolved else file_path.parent.resolve()
-            memory_roots = {
-                resolve_path(Path(d).expanduser()) for d in self._config.all_index_roots()
-            }
-            if parent not in memory_roots:
+            parent = file_path.parent
+            if resolved_roots is None:
+                parent = parent.resolve()
+                resolved_roots = frozenset(
+                    resolve_path(Path(d).expanduser()) for d in self._config.all_index_roots()
+                )
+            if parent not in resolved_roots:
                 name = parent.name
                 if name and name not in (".", "") and self._addressable(name, "enable_auto_ns"):
                     return name, True
@@ -2856,6 +2882,7 @@ class IndexEngine:
         new_source_namespace: str | None = None,
         walk_root: Path | None = None,
         index_roots: IndexRoots | None = None,
+        leaf_key: str | None = None,
         purge_key: str | None = None,
         relink_key: str | None = None,
         append_region: AppendRegion | None = None,
@@ -2876,6 +2903,8 @@ class IndexEngine:
         # by ``written_key``: ``file_path`` is not resolved again for any of them.
         written_key = None if written_source is None else written_source.key
         hold_key = written_key if read_key is None else read_key
+        if leaf_key is None:  # Direct calls without the locking wrapper.
+            leaf_key = own_leaf_key(file_path) if written_key is None else written_key
 
         # Return shape: total/indexed/skipped/deleted (ints), errors (list[str]),
         # new_chunk_ids (list[UUID]), and resolved_namespace (str | None) when
@@ -2941,11 +2970,9 @@ class IndexEngine:
         # content read) and BEFORE the exclude guard, so an excluded file that
         # was swapped for a same-named directory is still cleaned up. (#1566)
         if not stat_module.S_ISREG(stat_result.st_mode):
-            # Keyed before the wait, next to the stat that judged it: a path
-            # relinked during the wait would delete the link target's rows.
-            gone_key = norm_path(file_path)
+            # Never follow a link put in place of the directory after stat.
             async with self._storage.transaction(wait=WRITER_WAIT_S):
-                deleted = await self._storage.delete_by_source(Path(gone_key), as_stored=True)
+                deleted = await self._storage.delete_by_source(Path(leaf_key), as_stored=True)
             return {
                 "total": 0,
                 "indexed": 0,
@@ -2971,10 +2998,10 @@ class IndexEngine:
         # or removed mid-walk is honoured here exactly as without the memo.
         user_spec = self._get_user_exclude_spec()
         current_roots = self._config.all_index_roots()
-        guard_roots: list[Path] | IndexRoots = (
+        guard_roots = (
             index_roots
             if index_roots is not None and tuple(current_roots) == index_roots.dirs
-            else current_roots
+            else IndexRoots(current_roots)
         )
         # Exclusion must precede the read. Judge all layers on one path,
         # then check it against the read below or before skipping/purging.
@@ -3032,7 +3059,9 @@ class IndexEngine:
         read_started = time.monotonic()
         try:
             if opened is None:
-                content = _decoded_source(_read_source_bytes(file_path), file_path.name)
+                content = _decoded_source(
+                    _read_source_bytes(file_path, expected=stat_result), file_path.name
+                )
             else:
                 content = _opened_text(opened, file_path.name)
         except _SourceTooLarge as exc:
@@ -3077,6 +3106,13 @@ class IndexEngine:
         source_key = fold_path_form(str(decision_path))
         if decision_path != guard_path:
             raise SourceRelinkedError("Source path changed after exclusion check; retry")
+        # Reuse the roots resolved by exclusion. A root relinked while we
+        # await the namespace lookup must not turn its name into a namespace.
+        resolved_roots = (
+            frozenset(guard_roots.resolve_dir(d) for d in guard_roots.dirs)
+            if namespace is None and self._ns_config.enable_auto_ns
+            else None
+        )
         read_ms = (time.monotonic() - read_started) * 1000
         # Skip binary files (null bytes indicate non-text content)
         if "\x00" in content[:8192]:
@@ -3188,6 +3224,7 @@ class IndexEngine:
             decision_path,
             namespace,
             source_key=source_key,
+            resolved_roots=resolved_roots,
             force=force,
             reassign=reassign_namespaces,
             new_source_namespace=new_source_namespace,
@@ -4103,6 +4140,7 @@ class IndexEngine:
                         result, _ = await self._index_file_locked(
                             resolve_path(fp),
                             force,
+                            leaf_key=_walk_leaf_key(fp, stream_index_roots),
                             namespace=namespace,
                             on_chunk_progress=cb,
                             force_unsafe=force_unsafe,

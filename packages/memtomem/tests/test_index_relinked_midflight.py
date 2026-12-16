@@ -15,7 +15,7 @@ while it is blocked, then lets it continue.
 from __future__ import annotations
 
 import asyncio
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from unittest import mock
 from unittest.mock import AsyncMock
@@ -29,6 +29,7 @@ from memtomem.indexing.engine import PrivacyRejection, SourceRelinkedError
 from memtomem.indexing.watcher import FileWatcher
 from memtomem.storage.source_holds import REDACTION_BLOCKED_HOLD, RELINKED_HOLD
 from memtomem.storage.sqlite_helpers import norm_path
+from test_index_source_bounded_read import _as_the_stat_returns
 
 pytestmark = pytest.mark.requires_symlinks
 
@@ -434,7 +435,7 @@ def _temporary_link(path: Path, target: Path):
     aside = path.with_suffix(".aside")
     path.rename(aside)
     try:
-        path.symlink_to(target, target_is_directory=aside.is_dir())
+        path.symlink_to(target, target_is_directory=target.is_dir())
         yield
     finally:
         if path.is_symlink():
@@ -533,8 +534,9 @@ async def test_temporary_link_to_excluded_target_does_not_purge(
     assert "edited" in _contents_under(components.storage, norm_path(a))[0]
 
 
+@pytest.mark.parametrize("configured_root", [False, True])
 async def test_auto_namespace_uses_the_parent_seen_at_read(
-    components, engine, memory_dir, monkeypatch
+    components, engine, memory_dir, monkeypatch, configured_root
 ):
     parent = memory_dir / "plans"
     other = memory_dir / "other"
@@ -542,6 +544,8 @@ async def test_auto_namespace_uses_the_parent_seen_at_read(
     other.mkdir()
     a = parent / "a.md"
     a.write_text(_A, encoding="utf-8")
+    if configured_root:
+        engine._config.memory_dirs = [parent]
     engine._ns_config.enable_auto_ns = True
     real = engine._resolve_namespace_directed
 
@@ -553,4 +557,54 @@ async def test_auto_namespace_uses_the_parent_seen_at_read(
     # Windows cannot rename the parent with a sidecar lock open in it.
     stats = await engine.index_file(a, lock_held=True)
     assert stats.indexed_chunks == 1, stats
-    assert await components.storage.namespaces_for_source(a) == ["plans"]
+    expected = "default" if configured_root else "plans"
+    assert await components.storage.namespaces_for_source(a) == [expected]
+
+
+@pytest.mark.parametrize("target_text", [_B, ""], ids=["excluded-text", "empty"])
+async def test_link_only_during_read_refuses_the_wrong_file(
+    components, engine, memory_dir, monkeypatch, target_text
+):
+    a, b = memory_dir / "a.md", memory_dir / "b.md"
+    a.write_text(_A, encoding="utf-8")
+    assert (await engine.index_file(a)).indexed_chunks == 1
+    before = await components.storage.get_chunk_index_state(a)
+    b.write_text(target_text, encoding="utf-8")
+    engine._config.exclude_patterns = ["**/b.md"]
+    assert engine.is_excluded(b)
+    read = engine_mod._read_source_bytes
+    calls = []
+
+    def swapped(path, **kwargs):
+        calls.append(path)
+        with _temporary_link(a, b):
+            return read(path, **kwargs)
+
+    monkeypatch.setattr(engine_mod, "_read_source_bytes", swapped)
+    with pytest.raises(SourceRelinkedError):
+        await engine.index_file(a, force=True)
+    assert calls == [a]
+    assert not a.is_symlink()
+    assert await components.storage.get_chunk_index_state(a) == before
+    assert not await components.storage.get_chunk_index_state(b)
+
+
+async def test_nonregular_cleanup_does_not_follow_a_temporary_link(
+    components, engine, memory_dir, monkeypatch
+):
+    a, b = await _two_sources(engine, memory_dir)
+    before = await components.storage.get_chunk_index_state(b)
+    a.unlink()
+    a.mkdir()
+    # Put the link in place as the locked stat returns its directory result.
+    # This exercises the swap even when cleanup never resolves the path.
+    with ExitStack() as stack:
+        seen = _as_the_stat_returns(
+            monkeypatch, a, lambda: stack.enter_context(_temporary_link(a, b))
+        )
+        stats = await engine.index_file(a)
+        assert seen == [a]
+        assert a.is_symlink()
+    assert stats.deleted_chunks == 1
+    assert await components.storage.get_chunk_index_state(b) == before
+    assert not await components.storage.get_chunk_index_state(a)
