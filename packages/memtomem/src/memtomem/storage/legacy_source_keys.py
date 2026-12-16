@@ -49,6 +49,7 @@ import logging
 import sqlite3
 from collections import defaultdict
 from dataclasses import dataclass
+from typing import NamedTuple
 
 from memtomem.errors import RetryableError
 from memtomem.models import CONSOLIDATED_SUFFIX, ORIGIN_CONSOLIDATION_POLICY
@@ -287,12 +288,25 @@ def rekey_legacy_source_keys(db: sqlite3.Connection) -> RekeyResult:
     return RekeyResult(moved, left)
 
 
+class _StoredChunk(NamedTuple):
+    """Identity, ownership and every input to compute_diff, before decoding."""
+
+    id: str
+    content_hash: str
+    namespace: str
+    scope: str
+    project_root: str | None
+    heading_hierarchy: str
+    tags: str
+    valid_from_unix: int | None
+    valid_to_unix: int | None
+    retrieval_context: str
+
+
 @dataclass(frozen=True)
 class StoredSpelling:
     generation: int
-    # Recheck identity and ownership at commit: an import can write without
-    # taking the file lock or changing the visibility generation.
-    rows: tuple[tuple[str, str, str, str, str | None], ...]
+    rows: tuple[_StoredChunk, ...]
 
 
 class LegacyKeyLookup:
@@ -355,11 +369,14 @@ def _snapshot(db: sqlite3.Connection, source: str, aliases: list[str]) -> dict[s
             "SELECT generation FROM source_visibility_generations WHERE source_file=?", (key,)
         ).fetchone()
         rows = db.execute(
-            "SELECT id, content_hash, namespace, scope, project_root FROM chunks "
+            "SELECT id, content_hash, namespace, scope, project_root, heading_hierarchy, "
+            "tags, valid_from_unix, valid_to_unix, retrieval_context FROM chunks "
             "WHERE source_file=? ORDER BY id",
             (key,),
         )
-        generations[key] = StoredSpelling(row[0] if row else 0, tuple(rows))
+        generations[key] = StoredSpelling(
+            row[0] if row else 0, tuple(_StoredChunk(*r) for r in rows)
+        )
     return generations
 
 

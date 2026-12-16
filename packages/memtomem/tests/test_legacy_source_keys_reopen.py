@@ -1055,3 +1055,71 @@ async def test_live_reindex_keeps_a_hidden_policy_summary_with_its_parent(config
         assert not await _found(comp, "hiddenheron")
     finally:
         await close_components(comp)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("column", "value"),
+    [
+        ("heading_hierarchy", '["Changed"]'),
+        ("tags", '["changed"]'),
+        ("valid_from_unix", 123),
+        ("valid_to_unix", 456),
+        ("retrieval_context", "changed context"),
+    ],
+)
+async def test_live_reindex_rejects_metadata_changed_after_diff_read(
+    config, monkeypatch, column, value
+) -> None:
+    from memtomem.errors import RetryableError
+
+    comp = await _open(config)
+    try:
+        path = _note(config, "café.md", "unchangedheron")
+        key = await _indexed(comp, path)
+        legacy = _nfd(key)
+        _move_key(comp, key, legacy)
+        original = comp.storage.chunk_index_state_for_key
+
+        def read_then_change(source):
+            state = original(source)
+            if source == legacy:
+                other = sqlite3.connect(config.storage.sqlite_path)
+                try:
+                    other.execute(
+                        f"UPDATE chunks SET {column}=? WHERE source_file=?", (value, legacy)
+                    )
+                    other.commit()
+                finally:
+                    other.close()
+            return state
+
+        monkeypatch.setattr(comp.storage, "chunk_index_state_for_key", read_then_change)
+        with pytest.raises(RetryableError, match="Source rows or visibility changed"):
+            await comp.index_engine.index_file(path)
+        assert _keys(comp, key, legacy) == {legacy}
+        assert (
+            _db(comp)
+            .execute("SELECT 1 FROM source_index_receipts WHERE source_file=?", (key,))
+            .fetchone()
+            is None
+        )
+    finally:
+        await close_components(comp)
+
+
+@pytest.mark.asyncio
+async def test_live_snapshot_reads_only_committed_spellings(config) -> None:
+    comp = await _open(config)
+    try:
+        key = await _indexed(comp, _note(config, "café.md", "oneheron"))
+        legacy = _nfd(key)
+        _move_key(comp, key, legacy)
+        before = await comp.storage.legacy_source_snapshot(key)
+        assert legacy in before
+        async with comp.storage.transaction():
+            _db(comp).execute("UPDATE chunks SET source_file=? WHERE source_file=?", (key, legacy))
+            assert await comp.storage.legacy_source_snapshot(key) == before
+        assert not await comp.storage.legacy_source_snapshot(key)
+    finally:
+        await close_components(comp)

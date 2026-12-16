@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import sys
 import threading
 import unicodedata
 from pathlib import Path
@@ -29,6 +28,7 @@ from helpers import StubCtx
 from memtomem.server.context import AppContext
 from memtomem.server.tools.memory_crud import mem_delete, mem_edit
 from memtomem.storage import sqlite_helpers
+from memtomem.storage.legacy_source_keys import _move
 from memtomem.storage.sqlite_helpers import (
     _source_identity,
     source_twins,
@@ -62,14 +62,16 @@ def _respelled(target: Path) -> str:
 
 async def _twinned(comp, target: Path, second: str) -> None:
     """Index ``target``, then give the store a second set of rows under ``second``."""
-    target.write_text(_NOTE, encoding="utf-8")
-    stats = await comp.index_engine.index_file(target)
-    assert not stats.errors, stats.errors
-    db = comp.storage._get_db()
-    db.execute("UPDATE chunks SET source_file=? WHERE source_file=?", (second, str(target)))
-    db.commit()
-    stats = await comp.index_engine.index_file(target, force=True)
-    assert not stats.errors, stats.errors
+    # A re-index of the target consumes a legacy spelling. Seed distinct
+    # chunk IDs first, then move the donor without another indexing pass.
+    donor = target.with_name("twin-donor.md")
+    for path in (target, donor):
+        path.write_text(_NOTE, encoding="utf-8")
+        stats = await comp.index_engine.index_file(path)
+        assert not stats.errors, stats.errors
+    async with comp.storage.transaction():
+        _move(comp.storage._get_db(), sqlite_helpers.norm_path(donor), second)
+    donor.unlink()
     assert _counts(comp) == {str(target): 2, second: 2}
 
 
@@ -377,16 +379,20 @@ async def test_a_key_whose_own_rows_just_went_is_still_refused(
     assert detail is not None and "under two spellings of its path" in detail
 
 
-@pytest.mark.skipif(sys.platform != "darwin", reason="NFC/NFD keys name one file on macOS only")
 @pytest.mark.asyncio
 async def test_a_legacy_nfd_key_is_a_twin_and_the_tab_removes_only_it(
-    bm25_only_components,
+    bm25_only_components, monkeypatch
 ) -> None:
+    monkeypatch.setattr(sqlite_helpers, "FOLDS_UNICODE_FORMS", True)
     comp, mem_dir = bm25_only_components
     target = mem_dir / unicodedata.normalize("NFC", "café.md")
     nfd = unicodedata.normalize("NFD", str(target))
     assert nfd != str(target)
     await _twinned(comp, target, nfd)
+    # On a volume that distinguishes the two spellings, give them one inode.
+    if not Path(nfd).exists():
+        Path(nfd).hardlink_to(target)
+    assert _chunk_id(comp, str(target)) != _chunk_id(comp, nfd)
     before = target.read_bytes()
     ctx = StubCtx(AppContext.from_components(comp))
 

@@ -27,6 +27,7 @@ import pytest
 import memtomem.indexing.engine as engine_mod
 from memtomem.errors import RetryableError, StorageError, TransactionOwnedError
 from memtomem.indexing.engine import PrivacyRejection
+from memtomem.storage import sqlite_helpers
 from memtomem.storage.source_holds import REDACTION_BLOCKED_HOLD, SCOPE_LOST_HOLD
 from memtomem.storage.sqlite_helpers import norm_path
 
@@ -36,6 +37,12 @@ from ._writer_overlap import CEILING_S, Queued, until_queued
 # Assembled at runtime so the literal never sits in the tree as a key.
 _SECRET = "AKIA" + "IOSFODNN7EXAMPLE"
 _NOTE = "# Note\n\n## Plans\n\nalpha falcon body\n"
+
+
+@pytest.fixture(params=[False, True], ids=["distinct-keys", "folded-keys"])
+def key_folding(request, monkeypatch):
+    """Exercise macOS legacy-key discovery while the writer is busy on every host."""
+    monkeypatch.setattr(sqlite_helpers, "FOLDS_UNICODE_FORMS", request.param)
 
 
 class _Owner:
@@ -284,6 +291,7 @@ async def test_a_refused_mutation_holds_once_the_owner_finishes(components, engi
     assert _hold_reason(components.storage, path) == REDACTION_BLOCKED_HOLD
 
 
+@pytest.mark.usefixtures("key_folding")
 async def test_a_redaction_hold_that_times_out_is_still_reported_and_retryable(
     components, engine, memory_dir, monkeypatch
 ):
@@ -413,6 +421,7 @@ def _reason_under(storage, key: str) -> str | None:
 _OTHER = "# B\n\n## S\n\nbeta heron\n"
 
 
+@pytest.mark.usefixtures("key_folding")
 async def test_a_non_regular_file_relinked_during_the_wait_deletes_only_its_own_rows(
     components, engine, memory_dir, tmp_path
 ):
@@ -480,6 +489,7 @@ def _contents_under(storage, key: str) -> list[tuple[str, str]]:
     )
 
 
+@pytest.mark.usefixtures("key_folding")
 async def test_an_emptied_file_relinked_during_the_scope_wait_stops_and_deletes_nothing(
     components, engine, memory_dir, tmp_path
 ):
@@ -506,6 +516,7 @@ async def test_an_emptied_file_relinked_during_the_scope_wait_stops_and_deletes_
     assert _contents_under(components.storage, b_key) == b_before
 
 
+@pytest.mark.usefixtures("key_folding")
 async def test_a_forced_reindex_relinked_during_the_scope_wait_leaves_the_target_alone(
     bm25_only_components, tmp_path
 ):

@@ -3361,14 +3361,26 @@ class SqliteBackend(
 
         if not sqlite_helpers.FOLDS_UNICODE_FORMS:
             return {}
-        db = await self._get_db_when_idle(wait=WRITER_WAIT_S)
-        if db.in_transaction:
+        # This runs before stat, the file read and the privacy gate. Waiting
+        # here would let a relink during the wait become the source we read,
+        # or a timeout mask a privacy refusal. Keep the writer wait after
+        # the read. A busy writer's uncommitted rows cannot seed this pass.
+        if self._transaction_owner is not None or (
+            self._db is not None and self._db.in_transaction
+        ):
             from memtomem.storage.legacy_source_keys import legacy_snapshot
 
-            return legacy_snapshot(db, source)
+            async with self._lease_read_db() as reader:
+                with sqlite_helpers.read_snapshot(reader):
+                    return legacy_snapshot(reader, source)
+
+        # No await between checking ownership and finishing the read. The
+        # candidate cache follows local writes via this connection's triggers.
+        db = self._get_db()
         if self._legacy_lookup is None:
             self._legacy_lookup = LegacyKeyLookup(db)
-        return self._legacy_lookup.snapshot(db, source)
+        with sqlite_helpers.read_snapshot(db):
+            return self._legacy_lookup.snapshot(db, source)
 
     async def get_chunk_index_state(
         self, source_file: Path

@@ -3197,7 +3197,7 @@ class IndexEngine:
         from memtomem.storage.sqlite_backend import SqliteBackend
 
         legacy_namespaces = tuple(
-            row[2] for spelling in (legacy or {}).values() for row in spelling.rows
+            row.namespace for spelling in (legacy or {}).values() for row in spelling.rows
         )
         ns_decision = await self._namespace_decision(
             decision_path,
@@ -3415,8 +3415,7 @@ class IndexEngine:
             async with self._storage.transaction(wait=WRITER_WAIT_S):
                 if legacy:
                     _require_same_source(file_path, source_key)
-                    assert scope_db is not None
-                    reconcile_legacy_rows(scope_db, source_key, legacy)
+                    reconcile_legacy_rows(self._legacy_storage()._get_db(), source_key, legacy)
                 deleted = await self._storage.delete_by_source(Path(source_key), as_stored=True)
             return {
                 "total": 0,
@@ -3472,10 +3471,10 @@ class IndexEngine:
             )
         existing_state = await self._storage.get_chunk_index_state(file_path)
         if legacy:
-            assert isinstance(self._storage, SqliteBackend)
+            legacy_storage = self._legacy_storage()
             for key in legacy:
                 if key != source_key:
-                    existing_state.update(self._storage.chunk_index_state_for_key(key))
+                    existing_state.update(legacy_storage.chunk_index_state_for_key(key))
         diff_result = compute_diff(existing_state, new_chunks)
         chunk_positions = {id(chunk): index + 1 for index, chunk in enumerate(new_chunks)}
         # ``new_chunk_ids`` in the return shape is documented as "freshly
@@ -3686,8 +3685,7 @@ class IndexEngine:
             _require_same_source(file_path, source_key)
             await self._validate_source_commit(file_path)
             if legacy:
-                assert scope_db is not None
-                reconcile_legacy_rows(scope_db, source_key, legacy)
+                reconcile_legacy_rows(self._legacy_storage()._get_db(), source_key, legacy)
             carried_sources = await self._summary_coverage_to_carry(
                 file_path, decision_path, existing_state, diff_result
             )
@@ -4588,6 +4586,14 @@ class IndexEngine:
         without touching call sites.
         """
         return classify_scope(file_path, self._config.project_memory_dirs, resolved=resolved)
+
+    def _legacy_storage(self) -> SqliteBackend:
+        """Only SQLite produces a legacy source snapshot."""
+        from memtomem.storage.sqlite_backend import SqliteBackend
+
+        if not isinstance(self._storage, SqliteBackend):
+            raise StorageError("Legacy source reconciliation requires SQLite storage")
+        return self._storage
 
     def _stored_source_keys(self, *, db: sqlite3.Connection | None = None) -> list[str]:
         """Every distinct stored source key, read as :meth:`_stored_scope_rows` reads.
