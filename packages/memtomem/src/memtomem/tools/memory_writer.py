@@ -11,7 +11,8 @@ import os
 import re
 import stat
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import StrEnum
@@ -747,16 +748,7 @@ def _create_judged(source_path: Path) -> IO[str]:
     """
     if not _HAS_DIR_FD:
         return _create_judged_by_path(source_path)
-    if not source_path.is_absolute():
-        raise SourceReplacedError(
-            f"{source_path} could not be resolved when it was read; nothing was written"
-        )
-    dir_fd = os.open(source_path.anchor, _O_WALK | _O_DIRECTORY)
-    try:
-        for name in source_path.parent.parts[1:]:
-            child = _enter_directory(dir_fd, name, source_path)
-            os.close(dir_fd)
-            dir_fd = child
+    with _creation_parent(source_path) as dir_fd:
         # ``O_NOFOLLOW`` is redundant beside ``O_CREAT | O_EXCL``, which already
         # refuses a symlink in the final component on POSIX; it is kept anyway.
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_APPEND | _O_NOFOLLOW
@@ -769,9 +761,49 @@ def _create_judged(source_path: Path) -> IO[str]:
                     "nothing was written"
                 ) from exc
             raise
+    return _text_appender(fd)
+
+
+@contextmanager
+def _creation_parent(source_path: Path) -> Iterator[int]:
+    """Hold the parent of a resolved append target or its adjacent lock (#2819)."""
+    if not source_path.is_absolute() or ".." in source_path.parts:
+        raise SourceReplacedError(
+            f"{source_path} could not be resolved when it was read; nothing was written"
+        )
+    dir_fd = os.open(source_path.anchor, _O_WALK | _O_DIRECTORY)
+    try:
+        for name in source_path.parent.parts[1:]:
+            child = _enter_directory(dir_fd, name, source_path)
+            os.close(dir_fd)
+            dir_fd = child
+        yield dir_fd
     finally:
         os.close(dir_fd)
-    return _text_appender(fd)
+
+
+def open_append_sidecar(path: Path) -> int:
+    """Open the adjacent lock under the parent the append gates judged.
+
+    Windows lacks dir_fd and O_NOFOLLOW. Refuse visible redirects there, but
+    a concurrent swap can still redirect directory or empty lock creation.
+    """
+    flags = os.O_RDWR | os.O_CREAT | _O_NOFOLLOW | _O_NONBLOCK
+    if _HAS_DIR_FD and _O_NOFOLLOW and _O_DIRECTORY:
+        with _creation_parent(path) as parent:
+            fd = os.open(path.name, flags, 0o600, dir_fd=parent)
+    else:
+        if resolve_path(path) != path:
+            raise SourcePathChangedError(_CHANGED_PATH.format(key=path))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, flags, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise SourcePathChangedError(_CHANGED_PATH.format(key=path))
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 def _enter_directory(parent_fd: int, name: str, source_path: Path) -> int:

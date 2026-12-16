@@ -48,6 +48,7 @@ from memtomem.storage.sqlite_helpers import resolve_path
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    "AppendLockError",
     "COPY_SKIP_NAMES",
     "DIRTY_SKIP_SUFFIXES",
     "StrictTreeError",
@@ -300,7 +301,7 @@ def _lock_path_for(data_path: Path) -> Path:
     return data_path.parent / f".{data_path.name}.lock"
 
 
-def memory_lock_path(data_path: Path) -> Path:
+def memory_lock_path(data_path: Path, *, resolved: bool = False) -> Path:
     """L2 sidecar path for a MEMORY file — always keyed on the resolved path.
 
     The memory-file domain's invariant is **one resolved path, one sidecar**,
@@ -316,7 +317,8 @@ def memory_lock_path(data_path: Path) -> Path:
     acquire. ``test_context_c0_prelude_guard`` enforces that on every site it
     classifies ``MEMORY_L2``. ``expanduser`` because config-derived memory dirs
     may still carry a ``~``; ``resolve`` is non-strict, so a day file that does
-    not exist yet still gets its parents resolved.
+    not exist yet still gets its parents resolved. Pass ``resolved=True`` only
+    for a path already resolved by the writer, to preserve that decision.
 
     **Hard links are not unified.** A hard-linked name has no target to resolve
     to, so each name of such a file gets its own sidecar and writers through
@@ -329,7 +331,7 @@ def memory_lock_path(data_path: Path) -> Path:
     resolves only the root and keys on the artifact NAME, so flat ``<name>.md``
     and dir ``<name>/`` share one lock (ADR-0030 §6).
     """
-    return _lock_path_for(resolve_path(data_path.expanduser()))
+    return _lock_path_for(data_path if resolved else resolve_path(data_path.expanduser()))
 
 
 # --- Memory-file cross-process CRUD serialization (issue #1587) -------------
@@ -560,7 +562,7 @@ async def async_memory_file_lock(data_path: Path, *, timeout: float) -> AsyncIte
 _DETACHED_LOCK_DIRNAME = "source-locks"
 
 
-def detached_source_lock_key(data_path: Path) -> str:
+def detached_source_lock_key(data_path: Path, *, resolved: bool = False) -> str:
     """Name of the detached lock for *data_path*: a digest of its resolved path.
 
     The adjacent sidecar needs no folding, because two spellings of one file
@@ -574,8 +576,8 @@ def detached_source_lock_key(data_path: Path) -> str:
     Two sources can share a key. A caller that takes several of these locks
     takes each KEY once: the lock is not reentrant.
     """
-    resolved = str(resolve_path(data_path.expanduser()))
-    folded = unicodedata.normalize("NFC", resolved).casefold()
+    source = data_path if resolved else resolve_path(data_path.expanduser())
+    folded = unicodedata.normalize("NFC", str(source)).casefold()
     return hashlib.sha256(folded.encode("utf-8", "surrogatepass")).hexdigest()
 
 
@@ -585,17 +587,47 @@ def ordered_detached_sources(sources: Iterable[Path]) -> list[Path]:
     return [by_key[key] for key in sorted(by_key)]
 
 
+class AppendLockError(OSError):
+    """An append was refused before acquiring its adjacent lock."""
+
+
+def _open_append_lock(path: Path) -> int:
+    from memtomem.tools.memory_writer import open_append_sidecar
+
+    try:
+        return open_append_sidecar(path)
+    except OSError as exc:
+        raise AppendLockError(
+            "Could not open the memory file lock safely; nothing was written."
+        ) from exc
+
+
 @asynccontextmanager
 async def async_writable_memory_file_lock(
-    data_path: Path, *, timeout: float
+    data_path: Path, *, timeout: float, resolved_append: bool = False
 ) -> AsyncIterator[None]:
-    """Lock a writable memory file across both read-only and adjacent-sidecar peers."""
-    source = resolve_path(data_path.expanduser())
-    sidecar = memory_lock_path(source)
+    """Lock a writable memory file across both read-only and adjacent-sidecar peers.
+
+    Append callers pass the absolute path their gates judged. Resolving it
+    again here could put the sidecar beside a newly substituted link target.
+    Other writers keep sharing the resolved target's lock through aliases.
+    """
+    source = data_path if resolved_append else resolve_path(data_path.expanduser())
     deadline = time.monotonic() + timeout
-    async with async_detached_source_lock(source, timeout=timeout):
-        async with async_file_lock(sidecar, timeout=max(0.0, deadline - time.monotonic())):
-            yield
+    sidecar = memory_lock_path(source, resolved=True)
+    async with async_detached_source_lock(source, timeout=timeout, resolved=True):
+        remaining = max(0.0, deadline - time.monotonic())
+        if resolved_append:
+            async with _sidecar_lock(
+                sidecar,
+                timeout=remaining,
+                create_parent=False,
+                opener=_open_append_lock,
+            ):
+                yield
+        else:
+            async with async_file_lock(sidecar, timeout=remaining):
+                yield
 
 
 @contextmanager
@@ -608,10 +640,10 @@ def writable_memory_file_lock(data_path: Path) -> Iterator[None]:
         yield
 
 
-def _detached_lock_path(data_path: Path) -> Path:
+def _detached_lock_path(data_path: Path, *, resolved: bool = False) -> Path:
     from memtomem._runtime_paths import runtime_dir
 
-    name = f"{detached_source_lock_key(data_path)}.lock"
+    name = f"{detached_source_lock_key(data_path, resolved=resolved)}.lock"
     return runtime_dir() / _DETACHED_LOCK_DIRNAME / name
 
 
@@ -643,7 +675,9 @@ def _prepare_detached_lock_dir() -> None:
 
 
 @asynccontextmanager
-async def async_detached_source_lock(data_path: Path, *, timeout: float) -> AsyncIterator[None]:
+async def async_detached_source_lock(
+    data_path: Path, *, timeout: float, resolved: bool = False
+) -> AsyncIterator[None]:
     """L2d: the runtime lock shared by memory-file readers and writers.
 
     See the lock-order block above for who takes it and in what order. Takes
@@ -656,7 +690,7 @@ async def async_detached_source_lock(data_path: Path, *, timeout: float) -> Asyn
     falls back to creating a sidecar beside the source.
     """
     async with _sidecar_lock(
-        _detached_lock_path(data_path),
+        _detached_lock_path(data_path, resolved=resolved),
         timeout=timeout,
         create_parent=False,
         prepare=_prepare_detached_lock_dir,
@@ -751,6 +785,7 @@ async def _sidecar_lock(
     degrade_on_missing_parent: bool = False,
     prepare: Callable[[], None] | None = None,
     existing_only: bool = False,
+    opener: Callable[[Path], int] | None = None,
 ) -> AsyncIterator[bool]:
     """Shared body of :func:`async_file_lock` and :func:`async_memory_file_lock`.
 
@@ -770,6 +805,8 @@ async def _sidecar_lock(
     It is how a caller readies the lock's directory under that guard: the
     guard is taken here and is not reentrant, so a caller that took it first
     would wait for itself.
+
+    ``opener`` lets append writers create the parent and lock in one descriptor walk.
 
     ``existing_only`` opens the lock file without creating it and without
     following a link. No file there is an answer, not an error: layer 1 alone
@@ -802,11 +839,12 @@ async def _sidecar_lock(
             yield False
             return
         try:
-            fd = (
-                existing
-                if existing is not None
-                else os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
-            )
+            if existing is not None:
+                fd = existing
+            elif opener is not None:
+                fd = opener(lock_path)
+            else:
+                fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
         except (FileNotFoundError, NotADirectoryError):
             # Deciding here rather than on a prior ``is_dir()`` is what keeps
             # this race-free in the direction that matters: nothing is ever

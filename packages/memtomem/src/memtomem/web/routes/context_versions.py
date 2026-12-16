@@ -424,7 +424,11 @@ async def create_artifact_version(
                     ),
                 )
     except TimeoutError:
-        raise _error(503, "busy", "Version create timed out — another sync may be in progress")
+        raise _error(
+            503,
+            "busy",
+            "Version create timed out — another gateway operation or edit to this item may be in progress",
+        )
     except VersionError as exc:
         raise _version_http(exc) from exc
 
@@ -569,7 +573,11 @@ async def enable_artifact_versioning(
                     "migrated": True,
                 }
     except TimeoutError:
-        raise _error(503, "busy", "Enable versioning timed out — another sync may be in progress")
+        raise _error(
+            503,
+            "busy",
+            "Enable versioning timed out — another gateway operation may be in progress",
+        )
     except FileNotFoundError as exc:
         # The flat file vanished mid-rename (external deletion under the lock).
         raise _error(404, "missing", _PATH_RE.sub("<path>", str(exc)))
@@ -636,7 +644,11 @@ async def promote_artifact_label(
                     op=_promote_and_load,
                 )
     except TimeoutError:
-        raise _error(503, "busy", "Label promote timed out — another sync may be in progress")
+        raise _error(
+            503,
+            "busy",
+            "Label promote timed out — another gateway operation or edit to this item may be in progress",
+        )
     except VersionError as exc:
         raise _version_http(exc) from exc
 
@@ -686,7 +698,11 @@ async def delete_artifact_label(
                     op=_delete_and_load,
                 )
     except TimeoutError:
-        raise _error(503, "busy", "Label delete timed out — another sync may be in progress")
+        raise _error(
+            503,
+            "busy",
+            "Label delete timed out — another gateway operation or edit to this item may be in progress",
+        )
     except VersionError as exc:
         raise _version_http(exc) from exc
 

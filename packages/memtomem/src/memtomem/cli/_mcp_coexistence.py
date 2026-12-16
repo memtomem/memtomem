@@ -25,6 +25,8 @@ from memtomem.cli._claude_mcp import (
     _mapping,
     _object,
     _plugin_servers,
+    coverage_warning,
+    inspect_claude_mcp,
 )
 
 # System-wide Codex configuration files; the presence of either one makes the inspection
@@ -127,6 +129,40 @@ def _codex_policy_unknown(data: dict, report: Report) -> bool:
     return unknown
 
 
+def _codex_home() -> Path:
+    return Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex"))).expanduser()
+
+
+def registration_warnings() -> list[str]:
+    """Best-effort static checks for plain doctor, without invoking client CLIs."""
+    from memtomem.context._kimi_home import kimi_code_home
+
+    claude = inspect_claude_mcp(manual_only=True)
+    warnings = [f["coverage_warning"] for f in claude.findings if f.get("coverage_warning")]
+    for codex, home in ((True, _codex_home), (False, kimi_code_home)):
+        report = Report()
+        try:
+            if codex:
+                data = _toml(home() / "config.toml", report)
+            else:
+                data = _object(home() / "mcp.json", report, "Kimi Code")
+        except (OSError, ValueError, RuntimeError):
+            continue
+        key = "mcp_servers" if codex else "mcpServers"
+        for name, entry in _mapping(data, key, report, "MCP").items():
+            if not isinstance(entry, dict) or not _candidate(name, entry):
+                continue
+            if entry.get("enabled", True) is not True or entry.get("disabled", False) is not False:
+                continue
+            if _launch(entry) is None or _has_tool_policy(entry):
+                continue
+            location = "Codex config.toml" if codex else "Kimi Code mcp.json"
+            warning = coverage_warning(entry, location, codex_name=name if codex else None)
+            if warning:
+                warnings.append(warning)
+    return warnings
+
+
 def inspect_host(client: str) -> Report:
     report = Report()
     try:
@@ -139,11 +175,7 @@ def inspect_host(client: str) -> Report:
 
 def _inspect_host(client: str, report: Report) -> None:
     codex = client == "codex"
-    root = (
-        Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex"))).expanduser()
-        if codex
-        else Path.home() / ".gemini/config"
-    )
+    root = _codex_home() if codex else Path.home() / ".gemini/config"
     path = root / ("config.toml" if codex else "mcp_config.json")
     data = _toml(path, report) if codex else _object(path, report, "Antigravity MCP")
     key = "mcp_servers" if codex else "mcpServers"
@@ -189,6 +221,11 @@ def _inspect_host(client: str, report: Report) -> None:
             "manual_registration",
             "Manual memtomem registration found.",
             state=state,
+            coverage_warning=(
+                coverage_warning(entry, "Codex config.toml", codex_name=name)
+                if codex and state == "configured"
+                else None
+            ),
         )
         if state == "configured":
             manual.append(name)

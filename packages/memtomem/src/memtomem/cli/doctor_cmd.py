@@ -640,6 +640,9 @@ def doctor(
     a count alone cannot distinguish an abandoned server from a busy machine.
     Scripts should read ``--json`` rather than the exit code.
 
+    Also checks manual Claude, .mcp.json, Kimi Code and Codex entries for the
+    update coverage tool setting without starting client processes.
+
     With --claude-mcp, inspect Claude registrations instead (no MCP connections):
     0 = no detected conflict, 1 = duplicate risk, 2 = incomplete inspection.
 
@@ -682,6 +685,17 @@ def doctor(
         _check_registry_hygiene(snapshot),
         _check_shared_daemons(),
     ]
+    from memtomem.cli._mcp_coexistence import registration_warnings
+
+    if warnings := registration_warnings():
+        results.append(
+            CheckResult(
+                "mcp-update-coverage",
+                "warn",
+                "Check MCP registration settings for mem_update_coverage.",
+                "\n".join(warnings),
+            )
+        )
     status = _overall_status(results)
 
     if as_json:
