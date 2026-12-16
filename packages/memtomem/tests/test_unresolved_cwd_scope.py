@@ -100,12 +100,16 @@ async def projects(bm25_only_components, tmp_path):
 
 @pytest.fixture
 def gone(monkeypatch):
-    """``os.getcwd`` fails as it does in a deleted directory."""
+    """``os.getcwd`` fails for the lookup, as it does in a deleted directory.
+
+    Only for the lookup: Windows' ``resolve`` calls ``os.getcwd`` for an absolute
+    path too, so a failure everywhere would make every healthy path unresolvable.
+    """
 
     def _getcwd():
         raise FileNotFoundError(errno.ENOENT, "No such file or directory")
 
-    monkeypatch.setattr(project_context.os, "getcwd", _getcwd)
+    monkeypatch.setattr(project_context, "os", SimpleNamespace(getcwd=_getcwd))
 
 
 def _web_app(comp):
