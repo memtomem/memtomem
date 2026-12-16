@@ -348,10 +348,9 @@ you configure it:
 | Personal live search collections | The search text goes to the single selected app. Notion also receives a fixed search during connection verification. Notion searches carry a filter meant to keep them on workspace search; if it does not hold on a workspace-owned connection that gains AI search after connecting, a search can also reach that workspace's connected sources before the connection is blocked, more than one when searches overlap ([details](reference/data-config-cli.md#live-search-collections)). Results return directly to the CLI or MCP caller. | Explicit [collection search or connection](reference/data-config-cli.md#live-search-collections) |
 | `webhook` URLs | The query for search events, the question for ask events, the file path for add events | Each matching event |
 
-What decides the destination is the endpoint each provider actually calls,
-not the provider's name: an `openai` provider pointed at a local vLLM or LM
-Studio server stays local, and an `ollama` provider pointed at another host
-does not. A `base_url` on `localhost`, `127.0.0.1`, or `::1` keeps the request
+Check each provider’s endpoint to see where it sends requests. An `openai`
+provider can use a local vLLM or LM Studio server. An `ollama` provider can
+send requests to another host. A `base_url` on `localhost`, `127.0.0.1`, or `::1` keeps the request
 on your machine, unless your environment routes HTTP through a proxy
 (memtomem's HTTP clients honor the standard proxy environment variables) or
 the local server itself forwards requests to a hosted model. The `openai` LLM provider with no `base_url` set uses the LLM
@@ -660,7 +659,7 @@ An **empty list** (`"memory_dirs": []`, set by editing `config.json` or
 via the env override) is a valid "index nothing" state — useful for
 keeping a throwaway server's file watcher off your live memory
 directories. Search and project-tier operations keep working, and read
-surfaces like `mem_context_compose` simply return no user-tier pinned
+tools such as `mem_context_compose` return no user-tier pinned
 blocks. Writes that need the user-tier base directory (`mem_add`
 without a project scope, `mem_pinned_set`, approving a review
 candidate) refuse with a configuration error naming
@@ -721,8 +720,8 @@ What refuses, and what does not:
   `read_only_memory_dirs` will not stop `mm context` or `mm wiki` from
   writing it.
 
-The remedy is the one the error names — edit the file in whatever tool
-owns it, then reindex.
+Edit the file in the tool that manages it, then reindex it as the error
+message suggests.
 
 ```json
 {
@@ -905,7 +904,7 @@ web/infra/language code extensions such as `.php`, `.scala`, `.dart`, `.lua`,
 while directory scans and Web UI uploads require adding them to
 `indexing.supported_extensions`. Any other UTF-8 text/code extension you
 explicitly add to `indexing.supported_extensions` (for example `.txt` or `.org`)
-is routed through the generic block/line chunker automatically — note that
+automatically uses the generic block/line chunker.
 `IndexEngine` rejects files with NUL bytes in the first 8,192 bytes and decodes
 non-UTF-8 text with replacement characters, so only opt in UTF-8 text/code
 extensions. Existing installations that saved an explicit
@@ -1728,7 +1727,7 @@ In `core` mode, use `mem_do(action="...", params={...})` to access any non-core 
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `MEMTOMEM_WEB__MODE` | `prod` | Web UI surface: `prod` shows the polished page set; `dev` adds opt-in maintainer pages |
+| `MEMTOMEM_WEB__MODE` | `prod` | `prod` shows the standard dashboard. Use `dev` to include maintainer pages |
 | `MEMTOMEM_WEB__HOST` | `127.0.0.1` | Bind address for the `memtomem-web` entry point (overridden by its `--host`). `mm web` does not read it; pass `mm web --host` |
 | `MEMTOMEM_WEB__PORT` | `8080` | Bind port for the `memtomem-web` entry point (overridden by its `--port`). `mm web` does not read it; pass `mm web --port` |
 | `MEMTOMEM_WEB__CSRF_ENFORCE` | `true` | CSRF protection for the Web UI's mutating endpoints; set `0`/`false`/`no` only for emergency rollback |

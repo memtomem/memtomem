@@ -1,18 +1,18 @@
 # langchain-memtomem
 
-A [LangGraph](https://github.com/langchain-ai/langgraph) `BaseStore` whose
-`search(query=...)` runs the [memtomem](https://github.com/memtomem/memtomem)
-search pipeline — query expansion, BM25 and dense fusion, optional
-cross-encoder rerank, time decay, MMR, entity boost — over one Markdown
-projection per item, in an index the store owns.
+This [LangGraph](https://github.com/langchain-ai/langgraph) `BaseStore` uses
+[memtomem](https://github.com/memtomem/memtomem) for `search(query=...)`.
+It indexes a Markdown copy of each item. The search pipeline supports query
+expansion, BM25 and dense vector fusion, optional cross-encoder reranking,
+time decay, MMR, and entity boosting.
 
-- **Each item is a file a person can open and diff.** A JSON record is the
-  source of truth; an indexed item also has a Markdown projection beside it.
-- **The index is the store's.** It lives under the root you choose, built
-  from a configuration the store assembles itself: nothing from your own
-  memtomem's `config.json`, `config.d` or `MEMTOMEM_*` variables reaches it,
-  and the store writes its records and index only under its root. It reads
-  that configuration once, to find which project tier the root is in.
+- **Inspect changes to an item.** Each item has a JSON record you can open
+  and compare. The store generates a Markdown projection alongside each
+  indexed record.
+- **Keep the index separate.** The store writes its records and index under
+  the root you choose. It reads your memtomem configuration once to identify
+  the root’s project tier. It builds its own index configuration independently
+  of your `config.json`, `config.d`, and `MEMTOMEM_*` variables.
   Outside the root, the store can also touch memtomem's shared paths: with
   ONNX embedding or the default reranker, model files are downloaded to
   memtomem's model cache (`~/.memtomem/cache/fastembed` unless
@@ -22,9 +22,9 @@ projection per item, in an index the store owns.
   aged stale entries from the instance registries it reads. With memtomem 0.7.18
   or later, writing or repairing an item also takes a lock file for that item
   under the runtime directory's `source-locks/`. `docs/protocol.md` lists these.
-- **The store is the application's memory**, not the developer's: its
-  namespaces are your users and threads. If you want to read it from your
-  own memtomem, add `<root>/projections` to `indexing.read_only_memory_dirs`
+- **Organize application memory by user and thread.** Use namespaces to
+  separate users and threads. To search the store from your personal
+  memtomem installation, add `<root>/projections` to `indexing.read_only_memory_dirs`
   in your personal configuration. Indexing it while the store writes is safe
   only with langchain-memtomem 0.2.2 or later on the writing side and memtomem
   0.7.18 or later on both sides, run as the same OS user on

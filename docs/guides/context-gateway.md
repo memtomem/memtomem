@@ -111,8 +111,8 @@ Four words carry the whole feature:
 - **Pull** — brings a runtime's existing copy *back in* to the Store. Use it
   once, when an artifact only lives in a tool and you want memtomem to own it.
 
-Because Push is one-way, the Store is the source of truth: edit there, Push, and
-every runtime gets the same copy. A change you make directly in a runtime's
+Edit the copy in the Store, then use Push to send it to each
+selected runtime. A change you make directly in a runtime's
 config directory is overwritten the next time you Push that artifact — Pull it
 first if you want to keep it.
 

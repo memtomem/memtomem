@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { bootApp } from './setup/jsdom-app.mjs';
 
-const UNITS_EN = 'Sources are the files you add. Chunks are the searchable pieces. Memories are everything together.';
+const UNITS_EN = 'Sources are the files you add. Each file is split into searchable chunks. Together, they form your memory collection.';
 const UNITS_KO = '소스는 추가한 파일, 청크는 검색 단위 조각, 기억은 전체 모음입니다.';
 
 describe('First-run welcome card + units glossary (S1.5 / S1.7)', () => {

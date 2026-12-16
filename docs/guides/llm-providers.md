@@ -1,6 +1,6 @@
 # LLM Providers
 
-memtomem can optionally use an LLM to enhance several features. LLM is **disabled by default** — all core functionality (search, indexing, tagging) works without it.
+Search, indexing, and tagging work without an LLM. You can enable one for the features below. LLM support is **disabled by default**.
 
 > **A hosted LLM receives your note text.** When the configured endpoint is a hosted service
 > (Anthropic, OpenAI, OpenRouter, or any server not on your machine), the features below send

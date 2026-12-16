@@ -1,14 +1,17 @@
 # memtomem for Kimi Code
 
-This is a portable Kimi Code skill bundle, not a plugin. It carries the same
-workflow contracts shipped for Claude Code and Codex CLI, including the
-session loop — `memtomem-handoff` saves a checkpoint when a session ends and
-loads it back with `resume`, `memtomem-brief` compiles the project context and
-the open handoff IDs when the next session starts, and `memtomem-harvest`
-turns finished work and recent commits into durable memories (see
-[Project workflows](../../docs/guides/project-workflows.md)). Kimi loads the
-skills from its Agent Skills directory while MCP registration remains a
-separate, explicit step.
+This portable skill bundle gives Kimi Code the same project workflows as
+Claude Code and Codex CLI. Kimi loads the skills from its Agent Skills
+directory. Register the MCP server separately.
+
+- Use `memtomem-handoff` to save a checkpoint at the end of a session and
+  `resume` to load it later.
+- Run `memtomem-brief` at the start of a session to review project context
+  and open handoff IDs.
+- Use `memtomem-harvest` to save decisions and fixes from completed work
+  and recent commits.
+
+See [Project workflows](../../docs/guides/project-workflows.md).
 
 ## Use from this repository
 
@@ -36,7 +39,7 @@ the [cross-runtime handoff guide](../../docs/guides/integrations/cross-runtime-h
 
 ## Korean keyword search
 
-Kimi Code has no bundled memtomem server: the one it runs is your own `mcp.json` entry.
+Kimi Code starts the server you register in `mcp.json`. The bundle doesn’t include a server.
 If your store uses the Korean-optimized preset (`search.tokenizer: kiwipiepy`), that entry
 needs the `korean` extra (`memtomem[all]` includes it), and so does every other agent's
 server that opens the same store. See [Korean keyword search with agent plugins](https://github.com/memtomem/memtomem/blob/main/docs/guides/korean-keyword-search.md).

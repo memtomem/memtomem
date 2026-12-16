@@ -21,8 +21,8 @@ about 1.8 GB between them, 8 of them on the same store, while the busiest averag
 the friction of several writers on one store, such as the
 [`concurrent_server_writers`](mcp-clients.md#one-server-at-a-time) warning.
 
-It does not make sessions more robust. A daemon that crashes or is stopped ends every
-session that shares it.
+If the daemon stops or crashes, every session that shares it
+ends.
 
 ## Turn it on
 

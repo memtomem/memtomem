@@ -1,6 +1,6 @@
 # Cursor x memtomem Integration Guide
 
-**Audience**: Developers using Cursor who want to enhance project knowledge search with memtomem
+**Audience**: Cursor users who need to search project notes and documentation
 **Prerequisites**: memtomem installation complete ([Quick Start](../getting-started.md)), Cursor installed
 **Estimated Time**: About 10 minutes
 
@@ -51,7 +51,7 @@ Create or edit the `~/.cursor/mcp.json` file:
 
 Restart Cursor after configuring.
 
-> **If you already have `mcpServers`**: Simply add the `"memtomem"` key to the existing object.
+> If your configuration already contains `mcpServers`, add the `"memtomem"` key to that object.
 >
 > The server reads `~/.memtomem/config.json`. Use an `env` block only for an
 > intentional client-specific override; environment variables take highest

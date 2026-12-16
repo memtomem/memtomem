@@ -27,7 +27,7 @@ write-time indexing.
   uv configuration names) and caches them. If uv finds no Python 3.12, it also
   downloads a managed CPython 3.12 build from Astral's `python-build-standalone`
   releases; with Python downloads disabled in your uv configuration, the server
-  does not start until a Python 3.12 is installed. The plugin ships no hooks,
+  does not start until Python 3.12 is installed. The plugin ships no hooks,
   scripts, or binaries of its own.
 - **Local storage.** Memories stay in your Markdown files; the search index is a
   SQLite database at `~/.memtomem/memtomem.db` unless you configure another path.

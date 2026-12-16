@@ -4,16 +4,16 @@ memtomem supports three embedding providers: **ONNX** (local, no server), **Olla
 
 ## Which provider should I choose?
 
-Embeddings are **opt-in** — out of the box memtomem runs keyword-only search with no model and no server. Pick a provider by what you need:
+By default, memtomem uses keyword search without an embedding model or server. To add semantic search, choose an embedding provider.
 
-- **Stay on the default (`none`)** — BM25 keyword search, no model download, no server. Works immediately, and is the fastest no-download first proof — the `mm init` **Minimal** preset selects it.
+- **Default (`none`)** — The **Minimal** preset in `mm init` uses BM25 keyword search. You can start searching without downloading a model.
 - **Want semantic ("by meaning") search?** → **ONNX** with `multilingual-e5-small`. Runs locally in-process on CPU, ~490 MB downloaded automatically on first use, and covers English plus Korean / Chinese / Japanese. It is the ONNX default, the model both the English and Korean-optimized `mm init` presets use, and the wizard's default choice when the `onnx` extra is installed. Without it, the wizard defaults to **Minimal**.
 - **Want the smallest English-only download?** → **ONNX** with `all-MiniLM-L6-v2` (~90 MB) or `bge-small-en-v1.5` (~67 MB).
 - **Already run an Ollama server?** → **Ollama** with `nomic-embed-text`, to reuse that daemon instead of embedding in-process.
 - **Want cloud accuracy with no local compute?** → **OpenAI** with `text-embedding-3-small` (needs an API key; text is sent to OpenAI).
 - **Multilingual with a larger model?** → **`bge-m3`** on ONNX or Ollama (1024-dim; ~2.3 GB on ONNX).
 
-BM25-only search looks first for chunks that match every term of your query; when it finds any, chunks that match only some of the terms are left out of its keyword results. A related note that lacks one query word, such as an older decision a newer note replaced in different words, can be missing from the results. Embeddings can bring such notes back, and so can a shorter query using words both notes share.
+BM25 first looks for chunks that match every term in your query. If it finds any, it excludes partial matches. You might miss an older decision if the newer note uses different wording. Try fewer terms that appear in both notes, or enable embeddings to search by meaning.
 
 Switch any time with `mm init` (interactive) or `mm embedding-reset` (handles the dimension migration safely). Whichever you pick, set the provider, model, and dimension together — choose a row from the table below.
 

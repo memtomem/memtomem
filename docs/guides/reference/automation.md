@@ -449,7 +449,7 @@ differ from the ones the run counted.
 
 A `dedup_scan` schedule walks the store, one pool per run:
 
-- **Each run scans the pool after the one the last finished run scanned.**
+- **Each run picks up at the next pool after the last completed scan.**
   The first run scans the first pool (the first `max_scan` scannable chunks
   in chunk-id order). A run that reaches the end of the store (`remaining`
   is `0`) makes the next run start from the first pool again, which is also
@@ -475,12 +475,11 @@ A `dedup_scan` schedule walks the store, one pool per run:
   [Deduplication](organization-maintenance.md#deduplication)).
 - **Runs of one schedule that overlap** (a `run-now` while a dispatched run
   is in flight, or a run still going at its next slot) start from the same
-  position and scan the same pool, and the position is the one the last of
-  them to finish writes. A run that finishes after others have moved on
-  puts the position back at the end of its own pool: the pools after it are
-  scanned again, and a chunk added in the meantime before that position
-  waits for the next walk from the start. If that happens on every walk,
-  such a chunk can stay unscanned.
+  position and scan the same pool. The last run to finish sets the next
+  starting position. If other runs have already advanced, a late finish can
+  move the position back. Later pools are then scanned again. New chunks
+  before that position must wait until the scan restarts from the beginning.
+  Repeated overlaps can leave those chunks unscanned indefinitely.
 
 > Phase A is direct-cron only. Natural-language schedules
 > (`spec="every Sunday 3am"`) and `disable`/`enable` commands arrive in
