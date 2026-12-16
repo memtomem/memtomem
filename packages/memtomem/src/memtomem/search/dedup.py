@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections import defaultdict
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -110,6 +111,7 @@ class DedupCoverage:
     # read from. Zero means this scan reached the end of the store.
     remaining: int = 0
     next_after: UUID | None = None  # the pool's last id while ``remaining`` > 0
+    source_twins: int = 0  # omitted pairs under two keys for one file (#3408)
 
 
 def same_source_read_only(a: Chunk, b: Chunk) -> bool:
@@ -125,8 +127,32 @@ def same_source_read_only(a: Chunk, b: Chunk) -> bool:
     return (
         a.metadata.source_read_only
         and b.metadata.source_read_only
-        and a.metadata.source_file == b.metadata.source_file
+        # Windows Path equality folds case even in case-sensitive directories.
+        and str(a.metadata.source_file) == str(b.metadata.source_file)
     )
+
+
+def _without_source_twins(pairs: list[DedupCandidate]) -> list[DedupCandidate]:
+    """Check each distinct pair of stored paths once per scan, off the event loop.
+
+    Keep repeated passages under the very same key. Only a second spelling
+    confirmed by file identity is the storage duplication from #3408.
+    """
+    from memtomem.storage.sqlite_helpers import source_twins
+
+    checked: dict[tuple[str, str], bool] = {}
+    kept = []
+    for pair in pairs:
+        a = str(pair.chunk_a.metadata.source_file)
+        b = str(pair.chunk_b.metadata.source_file)
+        if a != b:
+            keys = (a, b) if a < b else (b, a)
+            if keys not in checked:
+                checked[keys] = bool(source_twins(a, [b]))
+            if checked[keys]:
+                continue
+        kept.append(pair)
+    return kept
 
 
 class DedupScanner:
@@ -180,8 +206,8 @@ class DedupScanner:
         to the rest, so a pool with more pairs than one call returns is listed
         by scanning it again with the next offset. Two such pages line up only
         when both scans produce the same list. The exact pairs come first and
-        their order depends on the pool alone. The near pairs after them depend
-        on which neighbours the vector search keeps when several sit at an
+        their order follows the pool after filtering file aliases. The near
+        pairs depend on which neighbours the vector search keeps when several sit at an
         equal distance at its cut, a choice it does not promise
         (``dense_search``); a near pair that enters or leaves the list between
         two scans shifts the positions of the pairs after it.
@@ -221,12 +247,19 @@ class DedupScanner:
         )
         candidates.extend(near)
 
+        # Both phases can find twins, including a neighbour outside the pool.
+        # Remove them before paging so they consume neither a slot nor an offset.
+        found = len(candidates)
+        if candidates:
+            candidates = await asyncio.to_thread(_without_source_twins, candidates)
+
         # Exact first, then by score descending
         candidates.sort(key=lambda c: (not c.exact, -c.score))
 
         return candidates[offset : offset + limit], replace(
             coverage,
             same_source_read_only=len(omitted),
+            source_twins=found - len(candidates),
             pairs_found=len(candidates),
             after=after,
             remaining=remaining,
