@@ -40,6 +40,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- Duplicate scans omit exact and near matches between two stored spellings of
+  the same file. `mem_dedup_scan` reports how many pairs it skipped (#3408).
+
 - **Web UI accessibility: axe-core reports no WCAG 2.2 AA violations on the prod tabs except
   one.** The main tab row is inside a navigation landmark again, controls whose visible
   text differed from their accessible name now start their name with that text (language
