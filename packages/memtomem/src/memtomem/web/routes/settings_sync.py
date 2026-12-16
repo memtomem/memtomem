@@ -972,7 +972,7 @@ async def apply_settings_sync(
         raise _error(
             503,
             "busy",
-            "Settings sync timed out — another sync may be in progress. Most "
+            "Settings sync timed out — another gateway operation may be in progress. Most "
             "targets were aborted unwritten, but one may have been too far "
             "along to stop, and any written before the timeout stay written. "
             "Re-run the sync to see the current state.",
@@ -1209,7 +1209,11 @@ async def resolve_conflict(
                     "reason": f"Rule '{label}' replaced with memtomem's version",
                 }
     except TimeoutError:
-        raise _error(503, "busy", "Resolve timed out — another sync may be in progress")
+        raise _error(
+            503,
+            "busy",
+            "Resolve timed out — another gateway operation or settings write may be in progress",
+        )
 
 
 class RuleActionRequest(BaseModel):
@@ -1406,7 +1410,11 @@ async def delete_target_rule(
                     canonical_path=canonical_path,
                 )
     except TimeoutError:
-        raise _error(503, "busy", "Delete timed out — another sync may be in progress")
+        raise _error(
+            503,
+            "busy",
+            "Delete timed out — another gateway operation or settings write may be in progress",
+        )
 
 
 @router.post("/settings-sync/rules/promote")
@@ -1582,7 +1590,11 @@ async def promote_target_rule(
                     canonical_path=canonical_path,
                 )
     except TimeoutError:
-        raise _error(503, "busy", "Promote timed out — another sync may be in progress")
+        raise _error(
+            503,
+            "busy",
+            "Promote timed out — another gateway operation or settings write may be in progress",
+        )
 
 
 # ── cross-project per-hook copy (#1281, campaign #1270 A-11) ─────────

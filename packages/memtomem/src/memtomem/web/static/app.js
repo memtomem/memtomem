@@ -2814,19 +2814,26 @@ async function checkEmbeddingMismatch() {
       }, { once: true });
     }
 
-    qs('emb-reset-btn').addEventListener('click', async () => {
-      const empty = data.coverage?.total === 0 && data.vector_count === 0;
-      const warned = await showConfirm({
-        title: t('confirm.emb_reset_title'),
-        message: t(empty ? 'confirm.emb_reset_empty' : 'confirm.emb_reset_msg', {
-          provider: data.configured.provider,
-          model: data.configured.model,
-          dimension: data.configured.dimension,
-        }),
-        confirmText: t('confirm.emb_reset_btn'),
-      });
-      if (!warned) return;
+    const resetBtn = qs('emb-reset-btn');
+    resetBtn.addEventListener('click', async () => {
+      resetBtn.disabled = true;
       try {
+        // Another writer may have changed the store since the banner appeared.
+        const current = await api('GET', '/api/embedding-status');
+        if (!current.has_mismatch) {
+          hide(banner);
+          return;
+        }
+        const empty = current.coverage?.total === 0 && current.vector_count === 0;
+        const { provider, model, dimension } = current.configured;
+        const warned = await showConfirm({
+          title: t('confirm.emb_reset_title'),
+          message: t(empty ? 'confirm.emb_reset_empty' : 'confirm.emb_reset_msg', {
+            provider, model, dimension,
+          }),
+          confirmText: t('confirm.emb_reset_btn'),
+        });
+        if (!warned) return;
         const res = await api('POST', '/api/embedding-reset', undefined, { timeout: 120_000 });
         hide(banner);
         sessionStorage.removeItem('m2m-emb-banner-dismissed');
@@ -2834,8 +2841,10 @@ async function checkEmbeddingMismatch() {
         showToast(res.message, 'success');
       } catch (err) {
         showToast(t('toast.reset_failed', { error: err.message }), 'error');
+      } finally {
+        resetBtn.disabled = false;
       }
-    }, { once: true });
+    });
   } catch (e) { console.warn('[emb-check]', e); }
 }
 
@@ -7529,7 +7538,8 @@ function _renderDocumentView(chunks, container, path) {
   // Copy All button
   const copyBtn = document.createElement('button');
   copyBtn.className = 'btn-ghost btn-xs document-copy-btn';
-  copyBtn.textContent = 'Copy All';
+  copyBtn.textContent = t('chunks.doc_copy_all');
+  copyBtn.setAttribute('data-i18n', 'chunks.doc_copy_all');
   copyBtn.addEventListener('click', e => {
     e.stopPropagation();
     copyToClipboard(fullText);
@@ -7560,7 +7570,8 @@ function _renderDocumentView(chunks, container, path) {
 
     const editBtn = document.createElement('button');
     editBtn.className = 'btn-ghost btn-xs doc-chunk-edit-btn';
-    editBtn.textContent = 'Edit';
+    editBtn.textContent = t('chunks.card_edit');
+    editBtn.setAttribute('data-i18n', 'chunks.card_edit');
     editBtn.title = `lines ${c.start_line}–${c.end_line}`;
     editBtn.addEventListener('click', e => {
       e.stopPropagation();
@@ -7588,10 +7599,11 @@ function _startChunkEdit(card, chunk, sourcePath) {
   actionsDiv.className = 'chunk-card-edit-actions';
   const saveBtn = document.createElement('button');
   saveBtn.className = 'btn-primary btn-xs';
-  saveBtn.textContent = 'Save';
+  saveBtn.textContent = t('common.save');
   const cancelBtn = document.createElement('button');
   cancelBtn.className = 'btn-ghost btn-xs';
-  cancelBtn.textContent = 'Cancel';
+  cancelBtn.textContent = t('common.cancel');
+  cancelBtn.setAttribute('data-i18n', 'common.cancel');
   actionsDiv.appendChild(saveBtn);
   actionsDiv.appendChild(cancelBtn);
   editArea.appendChild(actionsDiv);
@@ -7630,7 +7642,7 @@ function _startChunkEdit(card, chunk, sourcePath) {
     const newContent = ta.value;
     if (newContent === base.text) { closeEditor(); return; }
     saveBtn.disabled = true;
-    saveBtn.textContent = 'Saving…';
+    saveBtn.textContent = t('chunks.edit_saving');
     ta.readOnly = true;  // what is typed now would not be in this save
     try {
       const resp = await saveChunkBody(chunk.id, {
@@ -7639,7 +7651,7 @@ function _startChunkEdit(card, chunk, sourcePath) {
       });
       if (resp === null) {
         saveBtn.disabled = false;
-        saveBtn.textContent = 'Save';
+        saveBtn.textContent = t('common.save');
         ta.readOnly = false;
         return;
       }
@@ -7660,7 +7672,7 @@ function _startChunkEdit(card, chunk, sourcePath) {
       _markChunkSaved(chunk.id);
       _requestBrowserRefresh(sourcePath);
     } catch (err) {
-      saveBtn.textContent = 'Save';
+      saveBtn.textContent = t('common.save');
       ta.readOnly = false;
       if (err.status === 409 && err.message === 'edit_base_mismatch') {
         // Keep the draft; the base it was written against is gone.
@@ -8021,7 +8033,9 @@ qs('add-btn').addEventListener('click', async () => {
   }
 
   // Click on drop zone opens file picker
-  drop.addEventListener('click', () => input.click());
+  drop.addEventListener('click', () => {
+    if (!_refuseUploadWithoutExtensions()) input.click();
+  });
   input.addEventListener('change', () => { addFiles(Array.from(input.files)); input.value = ''; });
 
   // Drag & drop
@@ -8030,11 +8044,12 @@ qs('add-btn').addEventListener('click', async () => {
   drop.addEventListener('drop', e => {
     e.preventDefault();
     drop.classList.remove('drag-over');
+    if (_refuseUploadWithoutExtensions()) return;
     addFiles(Array.from(e.dataTransfer.files));
   });
 
   btn.addEventListener('click', async () => {
-    if (!selectedFiles.length) return;
+    if (!selectedFiles.length || _refuseUploadWithoutExtensions()) return;
     btnLoading(btn, true);
     hide(msg); hide(result);
 
@@ -10757,14 +10772,14 @@ function _renderSavedSelect() {
   const sel = qs('saved-queries-select');
   if (!sel) return;
   const list = _getSavedQueries();
-  sel.innerHTML = '<option value="">— Load saved —</option>' +
+  sel.innerHTML = `<option value="">${escapeHtml(t('search.adv_saved_load'))}</option>` +
     list.map((q, i) => `<option value="${i}">${escapeHtml(q.name)}</option>`).join('');
 }
 
 qs('save-query-btn').addEventListener('click', () => {
   const q = qs('search-input').value.trim();
   if (!q) { showToast(t('toast.enter_query'), 'error'); return; }
-  const name = prompt('Save search as:', q);
+  const name = prompt(t('search.save_prompt'), q);
   if (!name) return;
   const list = _getSavedQueries();
   list.push(_savedSearchEntry(name, q));
@@ -10804,11 +10819,12 @@ function _renderSavedBar() {
   if (!bar) return;
   const list = _getSavedQueries();
   if (!list.length) { hide(bar); return; }
-  bar.innerHTML = '<span class="saved-bar-label">Saved:</span>' +
+  const removeLabel = escapeAttr(t('search.history_remove_title'));
+  bar.innerHTML = `<span class="saved-bar-label">${escapeHtml(t('search.saved_bar_label'))}</span>` +
     list.map((q, i) =>
       `<span class="saved-chip" data-idx="${i}" title="${escapeAttr(q.query)}">` +
       `<span class="saved-chip-name">${escapeHtml(q.name)}</span>` +
-      `<button class="saved-chip-remove" data-idx="${i}" title="Remove">✕</button></span>`
+      `<button class="saved-chip-remove" data-idx="${i}" title="${removeLabel}" aria-label="${removeLabel}">✕</button></span>`
     ).join('');
   bar.querySelectorAll('.saved-chip-name').forEach(el => {
     el.addEventListener('click', () => {
@@ -10834,6 +10850,7 @@ function _renderSavedBar() {
   show(bar);
 }
 _renderSavedBar();
+window.addEventListener('langchange', () => { _renderSavedSelect(); _renderSavedBar(); });
 
 // ---------------------------------------------------------------------------
 // Source Chunks Browser (K3)
@@ -11033,25 +11050,41 @@ qs('group-toggle').addEventListener('click', () => {
 // N2: Drag-to-index on search tab
 // ---------------------------------------------------------------------------
 
+// An empty list is a real setting: nothing can be indexed, so uploads are off.
+// ``STATE.allowedUploadExtensions`` stays unset until the config has loaded.
 function _syncUploadExtensions(rawExts) {
   const reserved = new Set(['.lock', '.tmp', '.bak']);
   const exts = Array.from(new Set(
-    (Array.isArray(rawExts) ? rawExts : [])
+    rawExts
       .map(e => String(e == null ? '' : e).trim().toLowerCase())
       .map(e => (e && !e.startsWith('.') ? '.' + e : e))
       .filter(e => e && e !== '.' && !reserved.has(e))
   )).sort();
-  if (!exts.length) return;
   STATE.allowedUploadExtensions = new Set(exts);
   const inputEl = qs('upload-input');
-  if (inputEl) inputEl.accept = exts.join(',');
+  if (inputEl) {
+    inputEl.accept = exts.join(',');
+    inputEl.disabled = !exts.length;
+  }
   const extEl = qs('upload-drop-ext');
   if (extEl) {
-    extEl.textContent = exts.length > 10
-      ? exts.slice(0, 10).join(' ') + ` (+${exts.length - 10})`
-      : exts.join(' ');
+    extEl.dataset.i18n = exts.length ? 'index.upload_ext' : 'index.upload_no_extensions';
+    if (!exts.length) {
+      extEl.textContent = t('index.upload_no_extensions');
+    } else {
+      extEl.textContent = exts.length > 10
+        ? exts.slice(0, 10).join(' ') + ` (+${exts.length - 10})`
+        : exts.join(' ');
+    }
     extEl.title = exts.join(', ');
   }
+}
+
+// Returns true, after telling the user why, when no file type can be uploaded.
+function _refuseUploadWithoutExtensions() {
+  if (STATE.allowedUploadExtensions?.size !== 0) return false;
+  showToast(t('index.upload_no_extensions'), 'error');
+  return true;
 }
 
 function _isAllowedUploadFile(filename) {
@@ -11060,7 +11093,7 @@ function _isAllowedUploadFile(filename) {
   if (dot <= 0) return false;
   const suffix = name.slice(dot);
   const allowed = STATE.allowedUploadExtensions;
-  if (allowed && allowed.size > 0) return allowed.has(suffix);
+  if (allowed) return allowed.has(suffix);
   const inputEl = qs('upload-input');
   if (inputEl && inputEl.accept) {
     return inputEl.accept.split(',').map(s => s.trim().toLowerCase()).includes(suffix);
@@ -11090,6 +11123,7 @@ function _isAllowedUploadFile(filename) {
     e.preventDefault();
     _dragCnt = 0;
     hide(qs('search-drop-overlay'));
+    if (_refuseUploadWithoutExtensions()) return;
     const files = [...e.dataTransfer.files].filter(f => _isAllowedUploadFile(f.name));
     if (!files.length) { showToast(t('toast.file_filter'), 'error'); return; }
     const fd = new FormData();

@@ -5225,7 +5225,12 @@ class TestEmbeddingStatus:
             return_value={"vectors": vectors}, side_effect=OSError() if vectors is None else None
         )
         data = (await client.get("/api/embedding-status")).json()
-        assert data["vector_count"] == vectors
+        if mismatch:
+            storage.read_embedding_stamp_fresh.assert_awaited_once()
+            assert data["vector_count"] == vectors
+        else:
+            storage.read_embedding_stamp_fresh.assert_not_called()
+            assert data["vector_count"] is None
 
     async def test_coverage_reports_full(self, app, client: AsyncClient):
         app.state.storage.get_dense_coverage = AsyncMock(

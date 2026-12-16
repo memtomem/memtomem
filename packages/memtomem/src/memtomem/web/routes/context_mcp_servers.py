@@ -205,7 +205,11 @@ async def create_mcp_server(
                     )
                 atomic_write_text(path, body.content)
     except TimeoutError:
-        raise _error(503, "busy", "MCP server create timed out — another sync may be in progress")
+        raise _error(
+            503,
+            "busy",
+            "MCP server create timed out — another gateway operation may be in progress",
+        )
     except McpServerParseError as exc:
         # Path-free detail at the loopback boundary (#1412): a syntax error
         # embeds the resolved canonical path in ``str(exc)``. ``raise … from``
@@ -269,7 +273,11 @@ async def _update_mcp_server_impl(
                 atomic_write_text(path, body.content)
                 new_mtime_ns = path.stat().st_mtime_ns
     except TimeoutError:
-        raise _error(503, "busy", "MCP server update timed out — another sync may be in progress")
+        raise _error(
+            503,
+            "busy",
+            "MCP server update timed out — another gateway operation may be in progress",
+        )
     except McpServerParseError as exc:
         # Path-free detail at the loopback boundary (#1412); see create route.
         raise _error(422, "parse", exc.safe_message) from exc
@@ -356,7 +364,11 @@ async def delete_mcp_server(
                             }
                         )
     except TimeoutError:
-        raise _error(503, "busy", "MCP server delete timed out — another sync may be in progress")
+        raise _error(
+            503,
+            "busy",
+            "MCP server delete timed out — another gateway operation may be in progress",
+        )
     return {"deleted": removed, "skipped": skipped}
 
 
@@ -538,4 +550,6 @@ async def sync_mcp_servers(
             async with _gateway_lock:
                 return await _sync_mcp_servers_core(project_root)
     except TimeoutError:
-        raise _error(503, "busy", "MCP server push timed out — another sync may be in progress")
+        raise _error(
+            503, "busy", "MCP server push timed out — another gateway operation may be in progress"
+        )

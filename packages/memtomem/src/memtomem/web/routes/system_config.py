@@ -475,6 +475,33 @@ async def _rebuild_fts_for_patch(app, storage, hr, receipt) -> ConfigFtsRebuildS
     return ConfigFtsRebuildSummary(tokenizer=built, rebuilt_rows=count, warning=fallback)
 
 
+async def _reconfigure_watcher_for_patch(app, *, persisted: bool) -> None:
+    """Make the running file watcher admit the new ``supported_extensions``.
+
+    Reads the live config: a lock-free read can reload a newer one from disk
+    while the PATCH waits on the FTS rebuild.
+    """
+    watcher = getattr(app.state, "file_watcher", None)
+    if watcher is None:
+        return
+    try:
+        await watcher.reconfigure(app.state.config.indexing)
+    except Exception as exc:
+        logger.exception("Could not reconfigure the file watcher")
+        advice = (
+            "Retry or restart mm web."
+            if persisted
+            else "Send the same change again. It was not saved, so restarting mm web drops it."
+        )
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "indexing.supported_extensions was applied, but the file watcher could not be "
+                f"updated. {advice}"
+            ),
+        ) from exc
+
+
 @router.patch("/config", response_model=ConfigPatchResponse)
 async def patch_config(
     req: ConfigPatchRequest,
@@ -491,6 +518,7 @@ async def patch_config(
     tokenizer_changed = False
     fts_rebuild: ConfigFtsRebuildSummary | None = None
     onnx_batch_changed = False
+    extensions_changed = False
     rerank_changed = False
     # Deferred live-fanout state (#1567): the reranker swap and tokenizer/FTS
     # rebuild are held back until AFTER a successful persist so a persist
@@ -670,6 +698,9 @@ async def patch_config(
                             tokenizer_changed = True
                         if full_key == "embedding.onnx_batch_size" and old_val != coerced:
                             onnx_batch_changed = True
+                        # A same-value save retries a watcher update that failed.
+                        if full_key == "indexing.supported_extensions":
+                            extensions_changed = True
 
                         old_show = str(old_val)
                         new_show = str(coerced)
@@ -754,6 +785,8 @@ async def patch_config(
                     # swap or the rebuild does.
                     if applied or rerank_changed:
                         search_pipeline.invalidate_cache()
+                    if extensions_changed:
+                        await _reconfigure_watcher_for_patch(request.app, persisted=persist)
     except TimeoutError:
         raise HTTPException(503, "Config update timed out — another update may be in progress")
 
@@ -1486,13 +1519,12 @@ async def get_embedding_status(storage=Depends(get_storage)) -> EmbeddingStatusR
         except Exception:
             logger.debug("dense coverage query failed", exc_info=True)
 
-    # Coverage counts only vectors attached to chunks. Reset also drops orphans.
-    vector_count = await embedding_vector_count(storage)
     mismatch = getattr(storage, "embedding_mismatch", None)
     if mismatch is None:
-        return EmbeddingStatusResponse(
-            has_mismatch=False, stored=stored_out, coverage=coverage_out, vector_count=vector_count
-        )
+        return EmbeddingStatusResponse(has_mismatch=False, stored=stored_out, coverage=coverage_out)
+
+    # Only the reset dialog needs the raw count, including orphan vectors.
+    vector_count = await embedding_vector_count(storage)
     return EmbeddingStatusResponse(
         has_mismatch=True,
         dimension_mismatch=mismatch["dimension_mismatch"],

@@ -48,6 +48,43 @@ def embedding_identity_complete(provider: str | None, model: str | None) -> bool
     return bool(provider) and ((provider or "").lower() == "none" or bool(model))
 
 
+def model_mismatch_for_stamp(
+    stored_provider: str | None,
+    stored_model: str | None,
+    configured_provider: str,
+    configured_model: str,
+) -> tuple[str, str, str, str] | None:
+    """Compare stored and configured provider/model using open-time rules (#2422, #2463).
+
+    Neither row present is unknown (no mismatch). Once either row exists, a
+    partial identity is a mismatch even when its recorded half matches config,
+    and a complete pair compares provider verbatim and model via
+    :func:`same_embedding_model` when both configured fields are non-empty.
+    """
+    if stored_provider is None and stored_model is None:
+        return None
+    incomplete = not embedding_identity_complete(stored_provider, stored_model)
+    norm_stored_provider = stored_provider or ""
+    norm_stored_model = stored_model or ""
+    if incomplete or (
+        configured_provider
+        and configured_model
+        and (
+            norm_stored_provider != configured_provider
+            or not same_embedding_model(
+                norm_stored_provider, norm_stored_model, configured_provider, configured_model
+            )
+        )
+    ):
+        return (
+            norm_stored_provider,
+            norm_stored_model,
+            configured_provider,
+            configured_model,
+        )
+    return None
+
+
 def require_complete_embedding_identity(provider: str | None, model: str | None) -> None:
     """Refuse recovery to an identity whose missing half cannot be inferred."""
     if not embedding_identity_complete(provider, model):

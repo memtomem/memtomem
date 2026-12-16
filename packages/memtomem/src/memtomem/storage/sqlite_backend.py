@@ -24,7 +24,7 @@ from uuid import UUID
 import sqlite_vec
 
 from memtomem._store_identity import is_file_uri_target
-from memtomem.embedding.identity import embedding_identity_complete
+from memtomem.embedding.identity import embedding_identity_complete, model_mismatch_for_stamp
 from memtomem.config import StorageConfig
 from memtomem.errors import (
     ConfigError,
@@ -593,45 +593,92 @@ class SqliteBackend(
             self._embedding_max_sequence_tokens,
         )
 
-    def _fence_vector_write(self, db: sqlite3.Connection) -> None:
-        """Refuse to write vectors under a policy row that no longer matches (#2620).
+    _STAMP_KEYS = (
+        "embedding_dimension",
+        "embedding_provider",
+        "embedding_model",
+        "embedding_policy_fingerprint",
+        "embedding_max_sequence_tokens",
+    )
 
-        The policy is read at open and cached, and the vectors about to be
-        written were embedded under that cache, before the write lock was
-        taken. Another process — or another backend on this file — can
-        restamp the row in between, and the vectors would then land under a
-        row that does not describe them. Called on *db* immediately before a
-        ``chunks_vec`` insert, after the call's first write statement, so the
+    def _fence_vector_write(self, db: sqlite3.Connection) -> None:
+        """Refuse to write vectors under an embedding stamp that no longer matches (#2620, #3294).
+
+        The identity and policy are read at open and cached, and the vectors
+        about to be written were embedded under that cache, before the write
+        lock was taken. Another process — or another backend on this file —
+        can restamp the rows in between, and the vectors would then land under
+        rows that do not describe them. Called on *db* immediately before a
+        ``chunks_vec`` mutation, after the call's first write statement, so the
         write lock is held (``BEGIN IMMEDIATE`` inside ``transaction()``, the
-        implicit ``BEGIN`` of that first DML otherwise) and the row read here
+        implicit ``BEGIN`` of that first DML otherwise) and the rows read here
         cannot change before the insert commits.
 
-        Runs on every vector write, including after a refusal: a degraded
-        backend's cache still differs from the row, and callers that passed
-        the mismatch gates before the refusal must not get through. Chunk
-        reads never carry vectors, so metadata-only re-upserts do not reach
-        it. On a mismatch the backend enters the open-time degraded mode.
+        Compares the full stored identity (dimension, provider, model under
+        ``same_embedding_model``, policy) with the backend's cached one using
+        the open-time predicates, keeping the missing/partial "unknown" rules
+        from #2619 and #2422. Runs on every vector write, including after a
+        refusal: a degraded backend's cache still differs from the rows, and
+        callers that passed the mismatch gates before the refusal must not get
+        through. Chunk reads never carry vectors, so metadata-only re-upserts
+        do not reach it. On a mismatch the backend enters the open-time
+        degraded mode.
         """
         rows = dict(
             db.execute(
-                "SELECT key, value FROM _memtomem_meta WHERE key IN (?, ?)",
-                ("embedding_policy_fingerprint", "embedding_max_sequence_tokens"),
+                "SELECT key, value FROM _memtomem_meta WHERE key IN (?,?,?,?,?)",
+                self._STAMP_KEYS,
             ).fetchall()
         )
-        stored_policy = rows.get("embedding_policy_fingerprint")
-        if not self._policy_differs(stored_policy):
-            return
-        # The stored limit is only reported, never compared. A malformed one
-        # must not stop the mismatch from being recorded and raised.
+
+        cfg_dim = self._dim_mismatch[1] if self._dim_mismatch is not None else self._dimension
+        raw_dim = rows.get("embedding_dimension")
         try:
-            stored_max = int(rows["embedding_max_sequence_tokens"])
-        except (KeyError, TypeError, ValueError):
-            stored_max = None
-        self._set_policy_mismatch(stored_policy, stored_max)
+            stored_dim = int(raw_dim) if raw_dim is not None else None
+        except (TypeError, ValueError):
+            stored_dim = None
+        dim_mismatch = (
+            (stored_dim, cfg_dim) if stored_dim is not None and stored_dim != cfg_dim else None
+        )
+
+        model_mismatch = model_mismatch_for_stamp(
+            rows.get("embedding_provider"),
+            rows.get("embedding_model"),
+            self._embedding_provider,
+            self._embedding_model,
+        )
+
+        stored_policy = rows.get("embedding_policy_fingerprint")
+        if self._policy_differs(stored_policy):
+            # The stored limit is only reported, never compared. A malformed one
+            # must not stop the mismatch from being recorded and raised.
+            try:
+                stored_max = int(rows["embedding_max_sequence_tokens"])
+            except (KeyError, TypeError, ValueError):
+                stored_max = None
+            policy_mismatch: tuple[str, str, int | None, int | None] | None = (
+                stored_policy,
+                self._embedding_policy_fingerprint,
+                stored_max,
+                self._embedding_max_sequence_tokens,
+            )
+        else:
+            policy_mismatch = None
+
+        if dim_mismatch is None and model_mismatch is None and policy_mismatch is None:
+            return
+
+        if dim_mismatch is not None:
+            self._dim_mismatch = dim_mismatch
+        if model_mismatch is not None:
+            self._model_mismatch = model_mismatch
+        if policy_mismatch is not None:
+            self._policy_mismatch = policy_mismatch
+
         raise EmbeddingPolicyChangedError.vetted(
-            "The stored embedding policy differs from the one this process embeds "
-            "with, so its vectors were not written. Run 'mm embedding-reset' (CLI) "
-            "or mem_embedding_reset (MCP) to see the stored and configured policies "
+            "The stored embedding identity or policy differs from the one this process "
+            "embeds with, so its vectors were not written. Run 'mm embedding-reset' (CLI) "
+            "or mem_embedding_reset (MCP) to see the stored and configured settings "
             "and the recovery options."
         )
 
@@ -2265,6 +2312,16 @@ class SqliteBackend(
                 # race-loser case): there are no rowids to scrub or repopulate.
                 new_rowids = list(new_rowid_map.values())
                 if new_rowids:
+                    vec_inserts = [
+                        (new_rowid_map[str(c.id)], serialize_f32(c.embedding))
+                        for c in to_insert
+                        if c.embedding and str(c.id) in new_rowid_map
+                    ]
+                    # Fence before touching chunks_vec so a peer reset to dim=0
+                    # (which drops chunks_vec) degrades cleanly instead of failing
+                    # on a missing table.
+                    if vec_inserts and self._has_vec_table:
+                        self._fence_vector_write(db)
                     for rowid_batch in _param_batches(new_rowids):
                         db.execute(
                             f"DELETE FROM chunks_fts "
@@ -2290,13 +2347,7 @@ class SqliteBackend(
                             if str(c.id) in new_rowid_map
                         ],
                     )
-                    vec_inserts = [
-                        (new_rowid_map[str(c.id)], serialize_f32(c.embedding))
-                        for c in to_insert
-                        if c.embedding and str(c.id) in new_rowid_map
-                    ]
                     if vec_inserts and self._has_vec_table:
-                        self._fence_vector_write(db)
                         db.executemany(
                             "INSERT INTO chunks_vec(rowid, embedding) VALUES (?,?)",
                             vec_inserts,
@@ -3511,14 +3562,6 @@ class SqliteBackend(
         async with self._lease_read_db() as db:
             return int(self._cached_vec_row_count(db))
 
-    _STAMP_KEYS = (
-        "embedding_dimension",
-        "embedding_provider",
-        "embedding_model",
-        "embedding_policy_fingerprint",
-        "embedding_max_sequence_tokens",
-    )
-
     @classmethod
     def _stamp_on_disk(cls, db: sqlite3.Connection) -> dict[str, Any]:
         """The embedding stamp and vector count as the file has them now.
@@ -3527,10 +3570,9 @@ class SqliteBackend(
         are the raw rows (``None`` / ``""`` for a missing one), not
         canonicalized, so two reads compare exactly.
         """
-        placeholders = ",".join("?" * len(cls._STAMP_KEYS))
         rows = dict(
             db.execute(
-                f"SELECT key, value FROM _memtomem_meta WHERE key IN ({placeholders})",
+                "SELECT key, value FROM _memtomem_meta WHERE key IN (?,?,?,?,?)",
                 cls._STAMP_KEYS,
             ).fetchall()
         )
@@ -3565,7 +3607,7 @@ class SqliteBackend(
         write lock before the revert publishes.
         """
         async with self._lease_read_db() as db:
-            return self._stamp_on_disk(db)
+            return await self._run_read_in_thread(db, self._stamp_on_disk)
 
     def confirm_embedding_stamp(
         self,
