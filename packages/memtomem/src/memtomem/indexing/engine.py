@@ -1672,7 +1672,10 @@ class IndexEngine:
             )
             if not lock_path.parent.is_dir():
                 async with self._index_lock:
-                    return await run()
+                    # An adjacent-only writer may have created the directory
+                    # while we waited (#3345). Drop L3 before taking its L2.
+                    if not lock_path.parent.is_dir():
+                        return await run()
             remaining = max(_MEMORY_SIDECAR_LOCK_BUDGET_S - (time.monotonic() - lock_started), 0.0)
             if self.can_create_source_sidecar(lock_path.parent, index_roots):
                 await held.enter_async_context(async_file_lock(lock_path, timeout=remaining))
@@ -2687,7 +2690,7 @@ class IndexEngine:
             if key is None:
                 retained = await asyncio.to_thread(self._retained_key, file_path)
             else:
-                retained = key if RetainRule.prepare(self._config).retains_key(key) else None
+                retained = await asyncio.to_thread(self._retained_stored_key, key)
             if retained is not None:
                 async with self._storage.transaction(wait=WRITER_WAIT_S):
                     shown = await self._storage.release_absence_hold(retained)
@@ -2711,6 +2714,20 @@ class IndexEngine:
             "mutated": held,
         }
 
+    def _retained_stored_key(self, key: str) -> str | None:
+        """``key`` if it is genuinely absent and a retain dir keeps it, else ``None``.
+
+        A dangling symlink at ``key`` is a file replaced by a link rather than a
+        vanished file, so it is held instead of released as an archive
+        (#2904, #3937).
+        """
+        try:
+            if Path(key).is_symlink():
+                return None
+        except (OSError, ValueError):
+            return None
+        return key if RetainRule.prepare(self._config).retains_key(key) else None
+
     def _retained_key(self, file_path: Path) -> str | None:
         """The stored key of ``file_path`` if a retain dir keeps it, else ``None``.
 
@@ -2719,7 +2736,7 @@ class IndexEngine:
         could otherwise release a key outside every retain dir.
         """
         key = norm_path(file_path)
-        return key if RetainRule.prepare(self._config).retains_key(key) else None
+        return self._retained_stored_key(key)
 
     async def _extract_entities_for(self, chunks: Sequence[Chunk]) -> int:
         """Rewrite ``chunk_entities`` for chunks whose content was just written.
@@ -2841,9 +2858,9 @@ class IndexEngine:
         on_mutation: Callable[[], None] | None = None,
     ) -> IndexFileResult:
         # ``read_key`` is the source's key as ``_index_file_locked`` took it,
-        # before the ``stat`` below: where the read finds something other than a
-        # regular file, a key resolved only then, or after the ``stat``, would
-        # name the target of a link put there since (#3844).
+        # before the ``stat`` below: where ``stat`` or the read cannot open the
+        # source, a key resolved only then, or after the ``stat``, would name the
+        # target of a link put there since (#3844, #3937).
         #
         # ``opened`` is the descriptor of the file ``written_source`` names,
         # already checked to be that file (``_index_file_locked``, #3320). With
@@ -2851,6 +2868,7 @@ class IndexEngine:
         # judged under ``written_source.source_path``, and every hold is keyed
         # by ``written_key``: ``file_path`` is not resolved again for any of them.
         written_key = None if written_source is None else written_source.key
+        hold_key = written_key if read_key is None else read_key
 
         # Return shape: total/indexed/skipped/deleted (ints), errors (list[str]),
         # new_chunk_ids (list[UUID]), and resolved_namespace (str | None) when
@@ -2884,9 +2902,9 @@ class IndexEngine:
             # File deleted/renamed away (NotADirectoryError: a parent component
             # was replaced by a file, so the path cannot exist) — purge its
             # stale chunks instead of a silent no-op.
-            return await self._delete_missing_source(file_path, path_scope=path_scope)
+            return await self._delete_missing_source(file_path, path_scope=path_scope, key=hold_key)
         except OSError as exc:
-            held = await self._hold_waiting(file_path, f"stat_error:{exc.errno}", key=written_key)
+            held = await self._hold_waiting(file_path, f"stat_error:{exc.errno}", key=hold_key)
             return {
                 "total": 0,
                 "indexed": 0,
@@ -3023,17 +3041,17 @@ class IndexEngine:
             return _too_large_result(file_path, exc.size)
         except (FileNotFoundError, NotADirectoryError):
             # Unlinked between stat and read (TOCTOU). (#1566)
-            return await self._delete_missing_source(file_path, path_scope=path_scope)
+            return await self._delete_missing_source(file_path, path_scope=path_scope, key=hold_key)
         except _SourceNotRegular:
             # Replaced since the ``stat`` by a directory, a pipe or a device,
-            # or by a link to one. Held rather than deleted, under ``read_key``;
+            # or by a link to one. Held rather than deleted, under ``hold_key``;
             # the next pass's ``stat`` judges what stands there. Something is at
             # the path, so a retain dir does not show it as an archive (#2833).
             return await self._delete_missing_source(
-                file_path, path_scope=path_scope, absent=False, key=read_key
+                file_path, path_scope=path_scope, absent=False, key=hold_key
             )
         except OSError as exc:
-            held = await self._hold_waiting(file_path, f"read_error:{exc.errno}", key=written_key)
+            held = await self._hold_waiting(file_path, f"read_error:{exc.errno}", key=hold_key)
             return {
                 "total": 0,
                 "indexed": 0,
@@ -3488,7 +3506,12 @@ class IndexEngine:
         # already held for this, because a clean pass would lift the hold.
         # Same ``scope_val`` as ``_apply_scope`` above, under the same lock: a
         # tier unregistered after this point was not seen by either.
-        change = scope_change(((r[1], r[2]) for r in stored_scopes), scope_val, project_root)
+        change = scope_change(
+            ((r[1], r[2]) for r in stored_scopes),
+            scope_val,
+            project_root,
+            allow_nested_shared_escalation=True,
+        )
         if change is not None and (diff_result.to_upsert or held_scope_lost):
             # Held under the key this pass writes and ``_index_file_locked``
             # releases. Rows stored only under a legacy NFD spelling are
@@ -4594,7 +4617,10 @@ class IndexEngine:
             scope_change,
             scope_change_detail,
             twin_detail,
+            weaker_stored_scope,
+            weaker_tier_detail,
         )
+        from memtomem.memory_scope import TargetTierUnknown, project_tier_owning
         from memtomem.storage.sqlite_backend import SqliteBackend
         from memtomem.storage.sqlite_helpers import (
             source_twins,
@@ -4631,6 +4657,20 @@ class IndexEngine:
             return None
         decision_path = await asyncio.to_thread(resolve_path, Path(stored_key))
         scope_val, project_root = self._resolve_scope(decision_path)
+        try:
+            owning_tier = project_tier_owning(decision_path, self._config.project_memory_dirs)
+        except TargetTierUnknown as exc:
+            return f"{op} refused: {exc} Nothing was written."
+        weaker = weaker_stored_scope(((r[1], r[2]) for r in rows), owning_tier)
+        if weaker is not None:
+            return weaker_tier_detail(
+                weaker[0],
+                weaker[1],
+                stored_key,
+                op=op,
+                surface=surface,
+                can_reindex_in_place=(scope_val == owning_tier),
+            )
         change = scope_change(((r[1], r[2]) for r in rows), scope_val, project_root)
         if change is None:
             return None

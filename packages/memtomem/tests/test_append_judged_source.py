@@ -881,8 +881,7 @@ async def test_web_add_boundary_ignores_breaks_only_splitlines_sees(day_file):
     """``str.splitlines`` also breaks at ``\\x0c``; chunk line numbers do not (#2765).
 
     Counting the earlier entry that way put the boundary 40 lines late, past
-    every chunk of the next entry, so none of them got its tag. The entry opens
-    with its own ``##`` heading, so the merge loop is what tags it (#2762).
+    every chunk of the next entry, so the fallback merge loop missed it.
     """
     comp, _, source = day_file
     sections = "\n\n".join(

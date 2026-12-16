@@ -28,7 +28,7 @@ Windows는 `.venv/bin/python` 대신 `.venv/Scripts/python.exe`를 사용합니�
 설치한 가상환경의 Python 커널을 선택한 뒤 **Run All**을 실행하세요.
 시작 셀의 Python 경로/버전을 확인하면 커널 설치 혼동을 줄일 수 있습니다.
 패키지 설치에는 인터넷이 필요하지만 실습에는 API 키·임베딩 모델·외부 DB가 필요 없습니다.
-이 실습은 **0.5.0 이상**에서 동작합니다. ZIP만 가지고 있어도 위 명령 그대로 실행됩니다.
+이 실습에는 **0.5.0 이상**이 필요합니다. ZIP 파일만 내려받아도 위 명령을 그대로 실행할 수 있습니다.
 저장소를 받았다면 소스에서 설치해도 같습니다:
 
 ```bash
@@ -39,7 +39,7 @@ uv pip install --python .venv/bin/python -e 'packages/memtomem[code]' jupyterlab
 `lab.py`는 CLI가 렌더링한 텍스트를 되파싱하지 않고 검색 결과의 `chunk_id`로 색인에서 본문을 직접
 읽으므로, 출력 형식이 바뀌어도 영향을 받지 않고 색인 스키마가 바뀌면 조용히 통과하는 대신 오류를 냅니다.
 
-## 어떤 경험을 하나요?
+## 지난 결정의 근거 찾기
 
 1. **legacy callback을 지워도 될까?** 채택 결정, Python 정책, production JSON을 함께 찾습니다.
 2. **재시도는 몇 번이지?** 알림 5회, 결제 webhook 3회, 작업 2회와 폐기된 설정을 구분합니다.
@@ -53,7 +53,7 @@ uv pip install --python .venv/bin/python -e 'packages/memtomem[code]' jupyterlab
 ## 프로젝트 지도
 
 `project/` 아래에 인증, 결제, 알림, 백그라운드 작업, 파일 관리, 리포트의 6개 영역이 있습니다.
-각 영역에는 25개 파일이 있습니다. 6월 pilot, 7월 장애 관찰, 8월 채택 결정과 후속 작업을 연결했습니다.
+각 영역에는 25개 파일이 있습니다. 6월 시범 운영, 7월 장애 관찰, 8월 채택 결정과 후속 작업을 연결했습니다.
 
 | 형식 | 파일 | 역할 |
 |---|---:|---|
@@ -65,7 +65,7 @@ uv pip install --python .venv/bin/python -e 'packages/memtomem[code]' jupyterlab
 
 주요 정책 코드는 표준 라이브러리로 실행되는 작은 구현입니다.
 실제 SaaS 서버나 인증·결제 시스템 전체를 구축한 것은 아닙니다.
-운영 정의 파일은 읽고 검색하기 위한 합성 자료이며 배포하지 않습니다.
+운영 정의 파일은 검색 실습용으로 만든 예시입니다. 실제로 배포하지 않습니다.
 
 ## 검색 단위와 실습 경계
 
@@ -74,7 +74,7 @@ uv pip install --python .venv/bin/python -e 'packages/memtomem[code]' jupyterlab
   기본 병합 설정의 청크 수와 같다고 주장하지 않습니다. 노트북 표는 실제 SQLite 색인에서 측정합니다.
 - 검색은 BM25입니다. 같은 식별어를 찾는 데 적합하며 한국어 질문을 영어 표현으로 자동 번역하지 않습니다.
 - `source_filter`는 파일명 부분 일치로 종류를 좁힙니다. 특정 정답 파일 한 개를 몰래 선택하지 않습니다.
-  전체 검색에서 단서를 찾은 뒤 결정·구현·production이라는 문서 종류를 명시적으로 확인합니다.
+  전체 검색으로 단서를 찾은 뒤 출처가 결정 문서인지, 구현 코드인지, 운영 설정(production)인지 확인합니다.
 - 0.5.0은 결과 수를 제한한 뒤 출처 필터를 적용합니다. 실측: `--source-filter production.json`에
   `--top-k 1`은 0건, `--top-k 5`는 rank 5로 1건을 돌려줍니다. 그래서 도우미는 출처 조건이 있을 때
   최대 100개 후보를 요청하고 그중 상위 5개(본문 표시는 1~3개)를 보여줍니다.
@@ -85,7 +85,7 @@ uv pip install --python .venv/bin/python -e 'packages/memtomem[code]' jupyterlab
 - 검색 순위는 현재 정책의 권위를 보장하지 않습니다. `current`, `superseded`, `proposed` 상태와 개정 근거를 읽습니다.
 - `lab.py`는 원본을 임시 홈으로 복사하며, 부모 프로세스의 HOME·환경·작업 경로를 바꾸지 않습니다.
   CLI 자식마다 Python socket의 `connect`, `connect_ex`, `sendto`, `create_connection`을 차단합니다.
-  이는 해당 API에 대한 검증이며 모든 네이티브 네트워크 경로를 가로채는 운영체제 방화벽은 아닙니다.
+  이 검사는 해당 API에만 적용됩니다. 운영체제 방화벽처럼 모든 네트워크 연결을 차단하지는 않습니다.
 - 변경 실습은 복사본만 수정합니다. 마지막 셀은 임시 홈(복사본·저장소)을 삭제합니다.
   Core 0.7.9 이상에서는 색인한 복사본 파일마다 빈 잠금 파일이 사용자별 런타임 디렉터리
   (`/tmp/memtomem-<euid>/source-locks/`, Windows는 Local AppData 알려진 폴더의
@@ -123,7 +123,7 @@ python tools/build_slateharbor_bundle.py --output /tmp/slateharbor-first-user.zi
 ```
 
 ZIP에는 노트북, 샘플, 생성·검증 도구, 라이선스만 들어갑니다. 개인 설정·실행 출력·실습 DB는 포함하지 않습니다.
-실행 증거와 미검증 항목은 [VALIDATION.md](VALIDATION.md)에 기록합니다.
+실행 결과와 확인하지 못한 항목은 [VALIDATION.md](VALIDATION.md)에 기록합니다.
 
 ## 실제 Claude로 이어가기
 

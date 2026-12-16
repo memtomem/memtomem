@@ -580,7 +580,14 @@ async def collect_status_report(app: AppContext) -> dict:
         except Exception:
             logger.debug("dense coverage query failed", exc_info=True)
 
-    db_path_resolved = Path(config.storage.sqlite_path).expanduser().resolve()
+    from memtomem.storage.sqlite_helpers import (
+        open_storage_db_path,
+        open_storage_identity_path,
+        resolve_path,
+    )
+
+    db_path_resolved = open_storage_db_path(app.storage, config.storage.sqlite_path)
+    identity_path = open_storage_identity_path(app.storage, config.storage.sqlite_path)
 
     warnings: list[dict] = []
     # Sections the config loaders read and rejected (#2385 item 3). A stale
@@ -728,15 +735,15 @@ async def collect_status_report(app: AppContext) -> dict:
     # registry probe is filesystem work behind a bounded cross-process
     # lock, so it runs off the event loop; any failure or incomplete pass
     # yields no warning (fail-open — this is an advisory, never a guess).
-    try:
-        concurrent = await asyncio.to_thread(_collect_concurrent_writers, db_path_resolved)
-        if concurrent is not None:
-            warnings.append(concurrent)
-    except Exception:
-        logger.debug("concurrent-writer detection failed", exc_info=True)
+    if identity_path is not None:
+        try:
+            concurrent = await asyncio.to_thread(_collect_concurrent_writers, identity_path)
+            if concurrent is not None:
+                warnings.append(concurrent)
+        except Exception:
+            logger.debug("concurrent-writer detection failed", exc_info=True)
 
     from memtomem.indexing.watcher import effective_watcher_backend
-    from memtomem.storage.sqlite_helpers import resolve_path
 
     return {
         "inference": _inference_status(config),
@@ -1885,11 +1892,18 @@ async def _revert_to_stored_locked(
     # explicit, so ``memory_dirs`` and the other lists keep their identity.
     prior_embedding = _ConfigSectionSnapshot(embedding)
     prior_indexing = _ConfigSectionSnapshot(indexing)
-    prior_policy = (storage._embedding_policy_fingerprint, storage._embedding_max_sequence_tokens)
+    prior_identity = (
+        storage._embedding_provider,
+        storage._embedding_model,
+        storage._embedding_policy_fingerprint,
+        storage._embedding_max_sequence_tokens,
+    )
     prior_budget = storage._chunk_budget_config
     _adopt_section(embedding, restamped)
     for name in PROFILE_INDEXING_FIELDS:
         object.__setattr__(indexing, name, getattr(restamped_indexing, name))
+    storage._embedding_provider = stored["provider"]
+    storage._embedding_model = stored["model"]
     storage._embedding_policy_fingerprint = stored_policy
     storage._embedding_max_sequence_tokens = stored_max_tokens
     # What ``configure_chunk_budget`` stores, set here so the rollback below
@@ -1946,7 +1960,12 @@ async def _revert_to_stored_locked(
     except BaseException:
         prior_embedding.restore()
         prior_indexing.restore()
-        storage._embedding_policy_fingerprint, storage._embedding_max_sequence_tokens = prior_policy
+        (
+            storage._embedding_provider,
+            storage._embedding_model,
+            storage._embedding_policy_fingerprint,
+            storage._embedding_max_sequence_tokens,
+        ) = prior_identity
         storage._chunk_budget_config = prior_budget
         # Only unpublished resources belong to this rollback. The pipeline
         # owns its reranker once built; closing both would double-close it.

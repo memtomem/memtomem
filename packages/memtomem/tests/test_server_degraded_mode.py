@@ -2205,3 +2205,60 @@ async def test_revert_cleans_only_unpublished_search_resources(
         assert stats.rerank_applied and results[0].chunk.content == "second"
     finally:
         await close_components(comp)
+
+
+async def test_revert_to_stored_updates_cached_identity_for_write_fence(tmp_path, monkeypatch):
+    """After reverting from a model/dimension mismatch, vector writes pass the #3294 fence."""
+    from memtomem.embedding import factory as embedding_factory
+    from memtomem.server.tools.status_config import _revert_to_stored
+
+    comp, _rerankers, _llm = await _search_feature_components(tmp_path, monkeypatch)
+    app = _make_app(comp)
+    monkeypatch.setattr(embedding_factory, "create_embedder", lambda _config: _FakeEmbedder())
+    try:
+        assert app.storage.embedding_mismatch is not None
+        assert app.storage.embedding_mismatch["model_mismatch"] is True
+        await _revert_to_stored(app)
+        assert app.storage.embedding_mismatch is None
+        assert app.storage._embedding_provider == app.config.embedding.provider
+        assert app.storage._embedding_model == app.config.embedding.model
+        from helpers import make_chunk
+
+        written = await app.storage.upsert_chunks(
+            [make_chunk(content="after revert", embedding=[0.2] * app.config.embedding.dimension)]
+        )
+        assert written == 1
+    finally:
+        await close_components(comp)
+
+
+async def test_revert_from_an_unset_provider_reaches_the_stored_embedding(
+    tmp_path, monkeypatch, budget_checks
+):
+    """#4094: with ``provider="none"`` the model is empty, so opening the store
+    skips the provider/model comparison. The mismatch then named the configured
+    provider as the stored one, and every revert was refused as a restamp."""
+    from memtomem.config import EmbeddingConfig
+
+    config = _degraded_config(tmp_path, monkeypatch)
+    config.embedding = EmbeddingConfig(provider="none", model="", dimension=0)
+    _restamp_db(config, **_E5_STAMP)
+    comp = await create_components(config)
+    try:
+        app = _make_app(comp)
+        mismatch = app.storage.embedding_mismatch
+        assert mismatch is not None
+        assert (mismatch["stored"]["provider"], mismatch["stored"]["model"]) == (
+            _E5_STAMP["provider"],
+            _E5_STAMP["model"],
+        )
+        assert (mismatch["configured"]["provider"], mismatch["configured"]["model"]) == ("none", "")
+
+        await _revert_recording_embedder_config(app)
+
+        assert app.config.embedding.provider == "onnx"
+        assert app.config.embedding.model == "intfloat/multilingual-e5-small"
+        assert app.config.embedding.dimension == 384
+        assert app.storage.embedding_mismatch is None
+    finally:
+        await close_components(comp)

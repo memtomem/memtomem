@@ -126,7 +126,7 @@ Both write to `~/.claude.json` — no need to edit that file by hand.
 
 These commands reuse the persistent environment that provides `mm`. If you
 intentionally do not install memtomem, replace `memtomem-server` with `uvx
---python 3.12 --isolated --from "memtomem[all]==0.7.17" memtomem-server`. That
+--python 3.12 --isolated --from "memtomem[all]==0.7.18" memtomem-server`. That
 launch needs a Python 3.12 that uv can find or download. Where uv may not
 download Python on its own (`python-downloads = "never"` or `"manual"` in its
 configuration) and only a newer Python is installed, it stops with `No interpreter
@@ -138,7 +138,7 @@ For the safe plugin experience (bundled MCP server plus nine focused skills),
 install `/plugin install memtomem@memtomem`. Prompt retrieval and write-time
 indexing are a separate opt-in `/plugin install memtomem-automation@memtomem`.
 Note that both manual commands above differ from the plugin's pinned launch
-command (`uvx --python 3.12 --from 'memtomem[onnx]==0.7.17' memtomem-server`), so Claude Code
+command (`uvx --python 3.12 --from 'memtomem[onnx]==0.7.18' memtomem-server`), so Claude Code
 does not suppress the plugin's copy: installing the plugin on top of a manual entry can run
 **two** servers against the same store, and `/mcp` shows which are connected.
 The [Claude Code integration guide](integrations/claude-code.md) shows how to
@@ -372,16 +372,16 @@ Call mem_status to check the memtomem connection status
 
 ## 8. OpenCode
 
-This page pins `opencode-memtomem@0.3.47`, the npm plugin built for this core
-version (bundling core `0.7.17`). It becomes installable only after the release
+This page pins `opencode-memtomem@0.3.48`, the npm plugin built for this core
+version (bundling core `0.7.18`). It becomes installable only after the release
 workflow that its versioned `opencode-v*` tag starts has published it, and that happens
 after the version bump merges, so a page read from `main` in between can name a
 version npm does not serve yet. Before copying the configuration below, run
-`npm view opencode-memtomem@0.3.47 version`: it prints the requested version
+`npm view opencode-memtomem@0.3.48 version`: it prints the requested version
 once npm serves it and fails while it does not; add the pin only once it
 prints. An earlier published release follows its own release's docs, not this
 page. Add the pinned plugin through OpenCode's plugin form —
-`{"plugin": ["opencode-memtomem@0.3.47"]}` in `opencode.json`. The plugin
+`{"plugin": ["opencode-memtomem@0.3.48"]}` in `opencode.json`. The plugin
 supplies an exact-pinned MCP server, nine commands, three read-only skills,
 and conservative permissions. Upgrade any pin still on `0.1.3` or older:
 those bundle pre-`0.3.14` cores, whose `mcp` dependency has no `<2` upper
@@ -396,7 +396,7 @@ skills — configure the released MCP server directly instead:
   "mcp": {
     "memtomem": {
       "type": "local",
-      "command": ["uvx", "--python", "3.12", "--isolated", "--from", "memtomem[all]==0.7.17", "memtomem-server"],
+      "command": ["uvx", "--python", "3.12", "--isolated", "--from", "memtomem[all]==0.7.18", "memtomem-server"],
       "enabled": true,
       "timeout": 60000,
       "environment": {"MEMTOMEM_TOOL_MODE": "core", "MEMTOMEM_EXTRA_TOOLS": "mem_update_coverage"}
@@ -626,7 +626,7 @@ The groups below are task groups for reading, not the category names that
 | **History** | `mem_search_history`, `mem_search_feedback`, `mem_search_suggest` |
 | **Conflict** | `mem_conflict_check` |
 | **Importance** | `mem_importance_scan` |
-| **Entity** | `mem_entity_scan`, `mem_entity_search` (optional `scope`) |
+| **Entity** | `mem_entity_scan`, `mem_entity_search` (optional `scope`), `mem_entity_graph` (optional `scope`, `as_of`) |
 | **Temporal** | `mem_timeline` (optional `scope`), `mem_activity` |
 | **Policy** | `mem_policy_add`, `mem_policy_list`, `mem_policy_delete`, `mem_policy_run` |
 | **Schedule** | `mem_schedule_register`, `mem_schedule_list`, `mem_schedule_run_now`, `mem_schedule_delete` (cron-driven compaction, decay, dead-link cleanup, dedup; also reachable as `mem_do` actions) |
@@ -644,7 +644,7 @@ The groups below are task groups for reading, not the category names that
 
 \* Exposed as an individual tool only under `MEMTOMEM_TOOL_MODE=full`, or when `MEMTOMEM_EXTRA_TOOLS` names it. The actions stay reachable in `core` and `standard` mode through the dispatcher — `mem_do(action="config", params={...})`, `mem_do(action="embedding_reset", params={...})`, `mem_do(action="reset", params={...})` — and the CLI equivalents are `mm config`, `mm embedding-reset`, and `mm reset`.
 
-> **Tool mode**: Set `MEMTOMEM_TOOL_MODE` to `core` (9 names, default), `standard` (39 names), or `full` (95 names) to control how many tools are exposed. In `core` mode, use `mem_do(action="...", params={...})` to access any non-core action. Fewer tools = less context usage for AI agents. `MEMTOMEM_EXTRA_TOOLS` names registered tools a deployment exposes individually on top of its mode (see [Configuration](configuration.md#tool-mode)).
+> **Tool mode**: Set `MEMTOMEM_TOOL_MODE` to `core` (9 names, default), `standard` (39 names), or `full` (96 names) to control how many tools are exposed. In `core` mode, use `mem_do(action="...", params={...})` to access any non-core action. Fewer tools = less context usage for AI agents. `MEMTOMEM_EXTRA_TOOLS` names registered tools a deployment exposes individually on top of its mode (see [Configuration](configuration.md#tool-mode)).
 
 `mem_candidate_propose(content, source, source_ref, idempotency_key)` lets an
 external agent submit a review candidate without writing durable memory.
@@ -1097,7 +1097,7 @@ host's check can see a duplicate differs:
 
 The `--mcp-client`, `--reconcile` and `--apply` options below need memtomem
 0.7.1 or later (`mm --version`). Without `mm` on your `PATH`, as in a uvx-only
-setup, run each command as `uvx --from 'memtomem==0.7.17' mm doctor …`:
+setup, run each command as `uvx --from 'memtomem==0.7.18' mm doctor …`:
 
 ```bash
 mm doctor --mcp-client claude
@@ -1158,7 +1158,11 @@ than silently discarded when rewriting a file.
 
 Antigravity plugins must resolve beneath `~/.gemini/config/plugins/`; project and
 shared source directories, including Git worktrees inside that install directory,
-require manual review. A valid Antigravity manifest may omit `name` when its directory
+require manual review. Claude plugins installed from a local directory marketplace
+(when `claude plugin list --json` reports `readFromFolder` or `known_marketplaces.json`
+records a `directory` source) are loaded from that source directory rather than the
+plugin cache, so `mm doctor` reports an incomplete inspection (`2`) and refuses
+reconciliation rather than editing the cache or source checkout. A valid Antigravity manifest may omit `name` when its directory
 is named `memtomem`. Codex project/profile layers and
 memtomem plugin policy beyond boolean `enabled` are reported as incomplete. This
 includes [plugin-scoped MCP server policies](https://developers.openai.com/plugins/build/plugins#configure-installed-server-policy)
@@ -1187,7 +1191,7 @@ checks predict configuration behavior; they do not prove process count or store 
 3. Verify the install is reachable: `mm --version` (or `uvx --from memtomem mm --version` for uvx-only setups) — side-effect-free
 4. From inside the editor, ask it to call the `mem_status` tool — a successful response confirms the MCP handshake reached the server
 
-> Running `uvx --python 3.12 --isolated --from "memtomem[all]==0.7.17" memtomem-server`
+> Running `uvx --python 3.12 --isolated --from "memtomem[all]==0.7.18" memtomem-server`
 > bare in a terminal prints
 > a setup hint (MCP client configuration plus the network-transport
 > examples from §12) and exits — it is **not** a "does it serve?" smoke

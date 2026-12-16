@@ -1535,6 +1535,166 @@ def test_the_journal_uri_carries_the_target_unchanged_and_no_authority(target: s
     assert unquote(uri[len("file:") : -len("?mode=rw")]) == target
 
 
+# ---- #4062: the reader pool and rebuild_fts never create a store -------------
+
+
+async def test_private_readers_do_not_create_a_missing_target(tmp_path: Path):
+    """A private reader on a vanished store is an error, not a new empty one (#4062)."""
+    source = tmp_path / "a.md"
+    backend = SqliteBackend(StorageConfig(sqlite_path=str(tmp_path / "store.db")), dimension=4)
+    await backend.initialize()
+    missing = tmp_path / "gone" / "missing.db"
+    missing.parent.mkdir()
+    real_target = backend._reader_target
+    try:
+        await backend.upsert_chunks([_make_chunk("in the store", source=source)])
+        backend._reader_target = str(missing)
+        async with contextlib.AsyncExitStack() as stack:
+            await _lease_every_pooled_reader(backend, stack)
+            with pytest.raises(sqlite3.OperationalError):
+                with backend._lease_read_db_sync() as db:
+                    db.execute("SELECT COUNT(*) FROM chunks").fetchone()
+        assert sorted(p.name for p in missing.parent.iterdir()) == []
+    finally:
+        backend._reader_target = real_target
+        await backend.close()
+
+
+async def test_rebuild_fts_does_not_create_a_missing_target(tmp_path: Path):
+    """``rebuild_fts`` opens the writer's file read-write, never with create permission (#4062)."""
+    source = tmp_path / "a.md"
+    backend = SqliteBackend(StorageConfig(sqlite_path=str(tmp_path / "store.db")), dimension=4)
+    await backend.initialize()
+    missing = tmp_path / "gone" / "missing.db"
+    missing.parent.mkdir()
+    real_target = backend._reader_target
+    try:
+        await backend.upsert_chunks([_make_chunk("in the store", source=source)])
+        backend._reader_target = str(missing)
+        with pytest.raises(sqlite3.OperationalError):
+            await backend.rebuild_fts()
+        assert sorted(p.name for p in missing.parent.iterdir()) == []
+    finally:
+        backend._reader_target = real_target
+        await backend.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="an open SQLite file cannot be unlinked")
+async def test_private_readers_do_not_recreate_a_removed_store(tmp_path: Path):
+    """A private reader on a store removed under the open backend is an error (#4062)."""
+    store_dir = tmp_path / "store"
+    store_dir.mkdir()
+    source = tmp_path / "a.md"
+    backend = SqliteBackend(StorageConfig(sqlite_path=str(store_dir / "store.db")), dimension=4)
+    await backend.initialize()
+    try:
+        await backend.upsert_chunks([_make_chunk("in the store", source=source)])
+        for name in ("store.db", "store.db-wal", "store.db-shm"):
+            (store_dir / name).unlink(missing_ok=True)
+        async with contextlib.AsyncExitStack() as stack:
+            await _lease_every_pooled_reader(backend, stack)
+            with pytest.raises(sqlite3.OperationalError):
+                with backend._lease_read_db_sync() as db:
+                    db.execute("SELECT COUNT(*) FROM chunks").fetchone()
+        assert sorted(p.name for p in store_dir.iterdir()) == []
+    finally:
+        await backend.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="an open SQLite file cannot be unlinked")
+async def test_rebuild_fts_does_not_recreate_a_removed_store(tmp_path: Path):
+    """``rebuild_fts`` on a store removed under the open backend is an error (#4062)."""
+    store_dir = tmp_path / "store"
+    store_dir.mkdir()
+    source = tmp_path / "a.md"
+    backend = SqliteBackend(StorageConfig(sqlite_path=str(store_dir / "store.db")), dimension=4)
+    await backend.initialize()
+    try:
+        await backend.upsert_chunks([_make_chunk("in the store", source=source)])
+        for name in ("store.db", "store.db-wal", "store.db-shm"):
+            (store_dir / name).unlink(missing_ok=True)
+        with pytest.raises(sqlite3.OperationalError):
+            await backend.rebuild_fts()
+        assert sorted(p.name for p in store_dir.iterdir()) == []
+    finally:
+        await backend.close()
+
+
+async def test_private_reader_and_rebuild_fts_still_serve_an_existing_store(
+    storage: SqliteBackend, tmp_path: Path
+):
+    """On a store that is still there, the no-create opens read and rebuild as before (#4062)."""
+    source = tmp_path / "a.md"
+    await storage.upsert_chunks([_make_chunk("rebuild me", source=source)])
+    async with contextlib.AsyncExitStack() as stack:
+        await _lease_every_pooled_reader(storage, stack)
+        with storage._lease_read_db_sync() as db:
+            assert all(db is not c for c in storage._read_pool)
+            assert db.execute("SELECT COUNT(*) FROM chunks").fetchone()[0] == 1
+    assert await storage.rebuild_fts() == 1
+    assert len(await storage.bm25_search("rebuild", project_context_root=None)) == 1
+
+
+async def test_private_reader_and_rebuild_fts_reopen_a_store_named_with_uri_characters(
+    tmp_path: Path,
+):
+    """URI delimiter characters in the store's name stay part of the filename (#4062)."""
+    name = "store #1 %23?.db" if sys.platform != "win32" else "store #1 %23.db"
+    source = tmp_path / "a.md"
+    backend = SqliteBackend(StorageConfig(sqlite_path=str(tmp_path / name)), dimension=4)
+    await backend.initialize()
+    try:
+        await backend.upsert_chunks([_make_chunk("in the store", source=source)])
+        async with contextlib.AsyncExitStack() as stack:
+            await _lease_every_pooled_reader(backend, stack)
+            with backend._lease_read_db_sync() as db:
+                assert all(db is not c for c in backend._read_pool)
+                assert db.execute("SELECT COUNT(*) FROM chunks").fetchone()[0] == 1
+        assert await backend.rebuild_fts() == 1
+        assert sorted(p.name for p in tmp_path.iterdir() if p.suffix == ".db") == [name]
+    finally:
+        await backend.close()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows verbatim path prefix")
+async def test_private_reader_and_rebuild_fts_reopen_a_verbatim_windows_store(tmp_path: Path):
+    """A ``\\\\?\\`` store spelling reaches SQLite unchanged through the readers' URI (#4062)."""
+    source = tmp_path / "a.md"
+    configured = "\\\\?\\" + str(tmp_path / "store.db")
+    backend = SqliteBackend(StorageConfig(sqlite_path=configured), dimension=4)
+    await backend.initialize()
+    try:
+        assert (backend._reader_target or "").startswith("\\\\?\\")
+        await backend.upsert_chunks([_make_chunk("in the store", source=source)])
+        async with contextlib.AsyncExitStack() as stack:
+            await _lease_every_pooled_reader(backend, stack)
+            with backend._lease_read_db_sync() as db:
+                assert db.execute("SELECT COUNT(*) FROM chunks").fetchone()[0] == 1
+        assert await backend.rebuild_fts() == 1
+    finally:
+        await backend.close()
+
+
+async def test_an_in_memory_store_lends_private_readers_and_never_lands_on_disk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """A ``:memory:`` store keeps its private memory readers and creates no file (#4062)."""
+    monkeypatch.chdir(tmp_path)
+    backend = SqliteBackend(StorageConfig(sqlite_path=":memory:"), dimension=4)
+    await backend.initialize()
+    try:
+        async with contextlib.AsyncExitStack() as stack:
+            await _lease_every_pooled_reader(backend, stack)
+            with backend._lease_read_db_sync() as db:
+                assert all(db is not c for c in backend._read_pool)
+                assert db.execute("SELECT 1").fetchone() == (1,)
+        with pytest.raises(sqlite3.OperationalError):
+            await backend.rebuild_fts()
+        assert list(tmp_path.iterdir()) == []
+    finally:
+        await backend.close()
+
+
 async def test_the_watcher_journal_refuses_after_a_refused_reinitialize(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):

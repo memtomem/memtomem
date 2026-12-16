@@ -674,7 +674,10 @@ class TestDedupJobCoverage:
             return_value={str(a.id): [0.0], str(b.id): [1.0]}
         )
 
-        async def dense_search(embedding, top_k, project_context_root=None):
+        async def dense_search(
+            embedding, top_k, project_context_root=None, *, path_visibility=False
+        ):
+            assert path_visibility is True
             other = b if embedding == [0.0] else a
             return [SearchResult(chunk=other, score=0.97, rank=1, source="dense")]
 

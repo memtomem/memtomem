@@ -553,6 +553,18 @@ class TestStorageExtended:
         assert storage._model_mismatch is None
         assert storage.embedding_mismatch is None
 
+    async def test_mismatch_after_a_reset_names_the_reset_embedding(self, components):
+        """A mismatch raised after a reset must not report the identity read at open."""
+        storage = components.storage
+        await storage.reset_embedding_meta(
+            dimension=768, provider="openai", model="text-embedding-3-small"
+        )
+
+        storage._policy_mismatch = ("stored-policy", "configured-policy", None, None)
+
+        stored = storage.embedding_mismatch["stored"]
+        assert (stored["provider"], stored["model"]) == ("openai", "text-embedding-3-small")
+
     async def test_reset_embedding_meta_clears_mismatch_flags(self, components):
         """reset_embedding_meta() must clear any pending mismatch flags."""
         storage = components.storage
@@ -1956,3 +1968,217 @@ class TestPolicyWriteFence:
         with pytest.raises(StorageStartupError) as excinfo:
             await again.initialize()
         assert isinstance(excinfo.value.__cause__, ValueError)
+
+    async def test_a_peer_model_only_reset_refuses_the_older_backends_vectors(self, tmp_path):
+        """#3294: changing only the model (same dimension and policy) trips the fence."""
+        from memtomem.errors import EmbeddingPolicyChangedError
+
+        db_path = tmp_path / "model-only.db"
+
+        def ollama(model: str) -> SqliteBackend:
+            return SqliteBackend(
+                StorageConfig(sqlite_path=db_path),
+                dimension=1024,
+                embedding_provider="ollama",
+                embedding_model=model,
+                embedding_policy_fingerprint="ollama:v1",
+            )
+
+        a = ollama("mxbai-embed-large")
+        await a.initialize()
+        b = ollama("mxbai-embed-large")
+        await b.initialize()
+        try:
+            await b.reset_embedding_meta(
+                dimension=1024,
+                provider="ollama",
+                model="bge-m3",
+                policy_fingerprint="ollama:v1",
+            )
+            with pytest.raises(EmbeddingPolicyChangedError):
+                await a.upsert_chunks([make_chunk(content="written by a")])
+            assert await self._counts(db_path, a) == (0, 0)
+            mismatch = a.embedding_mismatch
+            assert mismatch is not None
+            assert mismatch["dimension_mismatch"] is False
+            assert mismatch["model_mismatch"] is True
+            assert mismatch["policy_mismatch"] is False
+            assert mismatch["stored"]["model"] == "bge-m3"
+            assert mismatch["configured"]["model"] == "mxbai-embed-large"
+        finally:
+            await b.close()
+            await a.close()
+
+    async def test_a_peer_dimension_only_reset_degrades_cleanly_before_vec0(self, tmp_path):
+        """#3294: a dimension-only reset raises EmbeddingPolicyChangedError instead of vec0 error."""
+        from memtomem.errors import EmbeddingPolicyChangedError
+
+        db_path, a, b = await self._pair(tmp_path)
+        try:
+            await b.reset_embedding_meta(
+                dimension=384,
+                provider="onnx",
+                model="bge-m3",
+                policy_fingerprint=self._POLICY,
+            )
+            for content in ("first", "second"):
+                with pytest.raises(EmbeddingPolicyChangedError):
+                    await a.upsert_chunks([make_chunk(content=content)])
+            assert await self._counts(db_path, a) == (0, 0)
+            mismatch = a.embedding_mismatch
+            assert mismatch is not None
+            assert mismatch["dimension_mismatch"] is True
+            assert mismatch["model_mismatch"] is False
+            assert mismatch["policy_mismatch"] is False
+            assert mismatch["stored"]["dimension"] == 384
+            assert mismatch["configured"]["dimension"] == 1024
+        finally:
+            await b.close()
+            await a.close()
+
+    async def test_a_peer_reset_to_dim_zero_degrades_cleanly_on_insert(self, tmp_path):
+        """#3294: a peer reset to dim=0 drops chunks_vec; insert still fences before touching it."""
+        from memtomem.errors import EmbeddingPolicyChangedError
+
+        db_path, a, b = await self._pair(tmp_path)
+        try:
+            await b.reset_embedding_meta(
+                dimension=0,
+                provider="none",
+                model="",
+                policy_fingerprint="none:v1",
+            )
+            with pytest.raises(EmbeddingPolicyChangedError):
+                await a.upsert_chunks([make_chunk(content="written by a")])
+            assert await self._counts(db_path, a) == (0, 0)
+            mismatch = a.embedding_mismatch
+            assert mismatch is not None
+            assert mismatch["dimension_mismatch"] is True
+        finally:
+            await b.close()
+            await a.close()
+
+    async def test_a_restamp_returning_to_the_old_dimension_still_fences(self, tmp_path):
+        """#3294: 384 -> 1024 -> 384 under a different model (or after already degrading) fences."""
+        from memtomem.errors import EmbeddingPolicyChangedError
+
+        db_path = tmp_path / "roundtrip-dim.db"
+
+        def backend(dim: int, provider: str, model: str, policy: str) -> SqliteBackend:
+            return SqliteBackend(
+                StorageConfig(sqlite_path=db_path),
+                dimension=dim,
+                embedding_provider=provider,
+                embedding_model=model,
+                embedding_policy_fingerprint=policy,
+                embedding_max_sequence_tokens=dim,
+            )
+
+        a = backend(384, "onnx", "multilingual-e5-small", "onnx:v1:max_sequence_tokens=384")
+        await a.initialize()
+        b = backend(384, "onnx", "multilingual-e5-small", "onnx:v1:max_sequence_tokens=384")
+        await b.initialize()
+        try:
+            # 384 -> 1024 -> 384 with a different model sharing 384d and the same policy row.
+            await b.reset_embedding_meta(
+                dimension=1024,
+                provider="onnx",
+                model="bge-m3",
+                policy_fingerprint="onnx:v1:max_sequence_tokens=1024",
+            )
+            await b.reset_embedding_meta(
+                dimension=384,
+                provider="onnx",
+                model="bge-small-en-v1.5",
+                policy_fingerprint="onnx:v1:max_sequence_tokens=384",
+            )
+            with pytest.raises(EmbeddingPolicyChangedError):
+                await a.upsert_chunks([make_chunk(content="stale 384d", embedding=[0.1] * 384)])
+            assert await self._counts(db_path, a) == (0, 0)
+            assert a.embedding_mismatch is not None
+            assert a.embedding_mismatch["model_mismatch"] is True
+        finally:
+            await b.close()
+            await a.close()
+
+    async def test_identity_fence_respects_alias_and_unknown_rules(self, tmp_path):
+        """ONNX aliases do not trip; missing identity is unknown, partial identity trips."""
+        from memtomem.errors import EmbeddingPolicyChangedError
+
+        db_path = tmp_path / "identity-rules.db"
+        a = SqliteBackend(
+            StorageConfig(sqlite_path=db_path),
+            dimension=384,
+            embedding_provider="onnx",
+            embedding_model="multilingual-e5-small",
+            embedding_policy_fingerprint="onnx:v1:max_sequence_tokens=384",
+            embedding_max_sequence_tokens=384,
+        )
+        await a.initialize()
+        try:
+            # ONNX alias spelling matches (#2463).
+            self._sql(
+                db_path,
+                "UPDATE _memtomem_meta SET value=? WHERE key='embedding_model'",
+                "intfloat/multilingual-e5-small",
+            )
+            await a.upsert_chunks([make_chunk(content="onnx alias", embedding=[0.1] * 384)])
+
+            # Missing identity rows (both provider & model absent) and missing dimension row
+            # keep the #2619/#2422 unknown-not-mismatch rule.
+            self._sql(
+                db_path,
+                "DELETE FROM _memtomem_meta WHERE key IN "
+                "('embedding_provider', 'embedding_model', 'embedding_dimension')",
+            )
+            await a.upsert_chunks([make_chunk(content="identity absent", embedding=[0.1] * 384)])
+            assert a.embedding_mismatch is None
+            assert await self._counts(db_path, a) == (2, 2)
+
+            # Partial identity (provider present, model missing) is a #2422 mismatch.
+            self._sql(
+                db_path,
+                "INSERT OR REPLACE INTO _memtomem_meta(key, value) VALUES ('embedding_dimension', '384')",
+            )
+            self._sql(
+                db_path,
+                "INSERT OR REPLACE INTO _memtomem_meta(key, value) VALUES ('embedding_provider', 'onnx')",
+            )
+            with pytest.raises(EmbeddingPolicyChangedError):
+                await a.upsert_chunks([make_chunk(content="partial stamp", embedding=[0.1] * 384)])
+            assert await self._counts(db_path, a) == (2, 2)
+            mismatch = a.embedding_mismatch
+            assert mismatch is not None and mismatch["model_mismatch"] is True
+        finally:
+            await a.close()
+
+    async def test_a_backend_opened_with_model_mismatch_refuses_vectors(self, tmp_path):
+        from memtomem.errors import EmbeddingPolicyChangedError
+
+        db_path = tmp_path / "opened-model-mismatch.db"
+        first = SqliteBackend(
+            StorageConfig(sqlite_path=db_path),
+            dimension=1024,
+            embedding_provider="ollama",
+            embedding_model="bge-m3",
+            embedding_policy_fingerprint="ollama:v1",
+        )
+        await first.initialize()
+        await first.close()
+
+        a = SqliteBackend(
+            StorageConfig(sqlite_path=db_path),
+            dimension=1024,
+            embedding_provider="ollama",
+            embedding_model="mxbai-embed-large",
+            embedding_policy_fingerprint="ollama:v1",
+        )
+        await a.initialize()
+        try:
+            assert a.embedding_mismatch is not None
+            assert a.embedding_mismatch["model_mismatch"] is True
+            with pytest.raises(EmbeddingPolicyChangedError):
+                await a.upsert_chunks([make_chunk(content="degraded write")])
+            assert await self._counts(db_path, a) == (0, 0)
+        finally:
+            await a.close()

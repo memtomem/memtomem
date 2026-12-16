@@ -148,6 +148,29 @@ class TestReplaceChunkBody:
         assert "Replaced second half." in result
         assert "Second half of body." not in result
 
+    def test_heading_led_written_entry_preserves_header_on_edit(self, tmp_path: Path):
+        """An entry written via ``format_entry_block`` with its own ``## ``
+        heading keeps its heading and blockquote header across a body edit (#2762)."""
+        from memtomem.tools.memory_writer import format_entry_block
+
+        f = tmp_path / "memory.md"
+        f.write_text(format_entry_block("## Mine\n\nOld body.", tags=["x"]), encoding="utf-8")
+        lines = f.read_text(encoding="utf-8").splitlines()
+        replace_chunk_body(
+            f,
+            start_line=2,
+            end_line=len(lines),
+            new_content="New body.",
+            base=IndexedBase("Old body."),
+            expected_source_span_hash=source_span_hash(lines, 2, len(lines)),
+        )
+        result = f.read_text(encoding="utf-8")
+        assert "## Mine" in result
+        assert "> created: " in result
+        assert '> tags: ["x"]' in result
+        assert "New body." in result
+        assert "Old body." not in result
+
     def test_trailing_newline_preserved(self, tmp_path: Path):
         """Files with a trailing newline retain it; files without don't gain one."""
         f1 = tmp_path / "with_nl.md"

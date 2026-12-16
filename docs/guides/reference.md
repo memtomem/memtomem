@@ -98,10 +98,7 @@ The rest of what the database recorded is in no file, and a rebuild starts it ov
 - **Tag changes made after writing.** Auto-tagging and renaming, merging, deleting or replacing
   tags change the database only, so a rebuild returns each chunk to the tags its file holds.
 - **Creation time, for text without a `> created:` line of its own.** A hand-written section
-  and an entry whose header a full-replacement edit removed are dated by the re-index. An entry
-  whose content opened with its own `## ` heading is not reliably dated by its entry either: the
-  header is written above that heading, where it leads no section of the entry (its tags are not
-  applied), and the entry keeps the header's time only when chunk merging happens to join them.
+  and an entry whose header a full-replacement edit removed are dated by the re-index.
 - **Working state:** access and usage counts, importance scores, links made with `mem_link`,
   summaries made by consolidation policies, sessions, schedules, and memory policies.
 
@@ -147,8 +144,8 @@ sequenceDiagram
 
 ## MCP Tools at a Glance
 
-memtomem provides **95 MCP tools**. The table below is a curated selection
-grouped by task; all 95 are listed in
+memtomem provides **96 MCP tools**. The table below is a curated selection
+grouped by task; all 96 are listed in
 [Available MCP Tools](mcp-clients.md#available-mcp-tools).
 
 | Category | Tools | What they do |
@@ -220,7 +217,7 @@ Actions marked † have no individual tool at all and are reachable only through
 | `crud` | yes | `add_redaction_stats`, `batch_add`, `delete`, `edit` |
 | `data` | no | `export`, `import` |
 | `decisions` | no | `decision_record` |
-| `entity` | no | `entity_scan`, `entity_search` |
+| `entity` | no | `entity_graph`, `entity_scan`, `entity_search` |
 | `formation` | no | `candidate_evidence`, `candidate_list`, `candidate_propose`, `candidate_recover`, `candidate_review`, `formation_scan` |
 | `importers` | no | `fetch`, `hermes_mirror_apply`†, `import_notion`, `import_obsidian`, `ingest`† |
 | `maintenance` | no | `cleanup_orphans`, `consolidate`, `consolidate_apply`, `decay_expire`, `decay_scan`, `dedup_merge`, `dedup_remove`, `dedup_scan`, `importance_scan`, `watchdog` |

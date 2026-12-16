@@ -402,6 +402,74 @@ class TestStoragePathThatNamesNoOneFile:
         assert "mode=rwc" not in result.output
         assert "\x1b[31m" not in result.output
 
+    def test_directory_path_is_refused_and_sentinel_survives(self, home, tmp_path, monkeypatch):
+        datadir = tmp_path / "datadir"
+        datadir.mkdir()
+        sentinel = datadir / "sentinel.txt"
+        sentinel.write_text("keep me", encoding="utf-8")
+        state = _seed_state(home)
+        (state / "config.json").write_text(
+            json.dumps({"storage": {"sqlite_path": str(datadir)}}), encoding="utf-8"
+        )
+        kept = [datadir, sentinel, state / "memtomem.db", state / "memtomem.db-wal"]
+        reached = self._forbid_probes(monkeypatch)
+        result = CliRunner().invoke(cli, ["uninstall", "-y"])
+        self._assert_refused(result, reached, kept, kind="directory")
+        assert sentinel.read_text(encoding="utf-8") == "keep me"
+
+    def test_symlink_to_directory_path_is_refused_and_target_survives(
+        self, home, tmp_path, monkeypatch
+    ):
+        datadir = tmp_path / "datadir"
+        datadir.mkdir()
+        sentinel = datadir / "sentinel.txt"
+        sentinel.write_text("keep me", encoding="utf-8")
+        link = tmp_path / "db-link"
+        try:
+            link.symlink_to(datadir, target_is_directory=True)
+        except OSError:
+            pytest.skip("symlinks unavailable")
+        state = _seed_state(home)
+        (state / "config.json").write_text(
+            json.dumps({"storage": {"sqlite_path": str(link)}}), encoding="utf-8"
+        )
+        kept = [datadir, sentinel, state / "memtomem.db", state / "memtomem.db-wal"]
+        reached = self._forbid_probes(monkeypatch)
+        result = CliRunner().invoke(cli, ["uninstall", "-y"])
+        self._assert_refused(result, reached, kept, kind="directory")
+        assert link.is_symlink()
+        assert sentinel.read_text(encoding="utf-8") == "keep me"
+
+    def test_directory_path_without_probe_stubs_survives_uninstall_yes(
+        self, home, tmp_path, monkeypatch
+    ):
+        datadir = tmp_path / "datadir"
+        datadir.mkdir()
+        sentinel = datadir / "sentinel.txt"
+        sentinel.write_text("keep me", encoding="utf-8")
+        monkeypatch.setenv("MEMTOMEM_STORAGE__SQLITE_PATH", str(datadir))
+        result = CliRunner().invoke(cli, ["uninstall", "-y"])
+        self._assert_refused(result, [], [datadir, sentinel], kind="directory")
+        assert "MEMTOMEM_STORAGE__SQLITE_PATH" in result.output
+        assert sentinel.read_text(encoding="utf-8") == "keep me"
+
+    def test_symlink_to_regular_file_db_is_not_refused(self, home, tmp_path):
+        real_db = tmp_path / "real.db"
+        real_db.write_bytes(b"sqlite-fake")
+        link = tmp_path / "linked.db"
+        try:
+            link.symlink_to(real_db)
+        except OSError:
+            pytest.skip("symlinks unavailable")
+        state = _seed_state(home)
+        (state / "config.json").write_text(
+            json.dumps({"storage": {"sqlite_path": str(link)}}), encoding="utf-8"
+        )
+        result = CliRunner().invoke(cli, ["uninstall", "-y"])
+        assert result.exit_code == 0, result.output
+        assert not os.path.lexists(link)
+        assert real_db.exists()
+
 
 # -------------------------------------------------------------------- 6
 

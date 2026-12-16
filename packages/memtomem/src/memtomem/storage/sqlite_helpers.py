@@ -16,6 +16,7 @@ from functools import lru_cache
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path, PurePath
+from urllib.parse import quote
 
 from memtomem.models import NamespaceFilter, has_namespace_prefix
 
@@ -87,6 +88,52 @@ def resolve_path(p: Path) -> Path:
         return p.resolve()
     except RuntimeError:
         return Path(os.path.realpath(p))
+
+
+def open_storage_db_path(
+    storage: object | None,
+    configured_path: str | Path,
+) -> Path:
+    """Return the opened DB path for *storage*, else resolve *configured_path*.
+
+    Prefers ``storage.store_file_path`` (the writer's ``PRAGMA database_list``
+    file, absolute and symlink-resolved at open time). For an open in-memory
+    store (``storage.db_path == Path(":memory:")``), returns ``Path(":memory:")``.
+    Falls back to resolving *configured_path* when *storage* is absent, closed,
+    or a test double without real ``Path`` attributes (#4061).
+    """
+    store_file = getattr(storage, "store_file_path", None)
+    if isinstance(store_file, Path):
+        return store_file
+    opened = getattr(storage, "db_path", None)
+    if isinstance(opened, Path):
+        if str(opened) == ":memory:":
+            return opened
+        opened_path = getattr(storage, "_opened_path", None)
+        if isinstance(opened_path, Path) and opened_path is opened:
+            return resolve_path(opened)
+    return resolve_path(Path(configured_path).expanduser())
+
+
+def open_storage_identity_path(
+    storage: object | None,
+    configured_path: str | Path,
+) -> Path | None:
+    """Return the opened DB file path for store-identity digests, or ``None``.
+
+    Returns ``None`` when *storage* is an open non-file store (``:memory:``)
+    so callers never stat a literal ``:memory:`` file in the working directory
+    (#4061).
+    """
+    path = open_storage_db_path(storage, configured_path)
+    if str(path) == ":memory:":
+        return None
+    if (
+        isinstance(getattr(storage, "_opened_path", None), Path)
+        and getattr(storage, "store_file_path", None) is None
+    ):
+        return None
+    return path
 
 
 # Windows reports a link that loops as ERROR_CANT_RESOLVE_FILENAME, not
@@ -746,3 +793,16 @@ def quote_ident(name: str) -> str:
     (which the backend imports) can use it without an import cycle.
     """
     return '"' + name.replace('"', '""') + '"'
+
+
+def sqlite_file_uri(target: str | os.PathLike[str], *, mode: str) -> str:
+    """Authority-free ``file:`` URI for ``sqlite3.connect(..., uri=True)``.
+
+    Every character outside RFC 3986 unreserved characters is percent-encoded,
+    separators included, so ``?`` / ``#`` cannot truncate the path as a query
+    or fragment and Windows UNC / ``\\\\?\\`` spellings cannot place a host in
+    the URI authority (where SQLite rejects non-localhost hosts or strips
+    ``localhost``). Does not resolve ``target``; callers that need symlink
+    resolution pass an already-resolved path (#4015, #4063).
+    """
+    return f"file:{quote(os.fspath(target), safe='')}?mode={mode}"

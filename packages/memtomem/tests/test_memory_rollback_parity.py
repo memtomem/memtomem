@@ -143,7 +143,9 @@ _WRITER = "tools/memory_writer.py"
 #: read is the point. ``append_entry`` and ``append_blocks`` delegate here rather
 #: than opening, and these create only at the path the preflight judged (#3289):
 #: by directory descriptor, and by path where there is no ``dir_fd``.
-_CREATORS = frozenset({"_create_judged", "_create_judged_by_path"})
+#: The append lock is created before preflight. It takes the adjacent
+#: .name.lock path only, never the source being edited (#2819).
+_CREATORS = frozenset({"_create_judged", "_create_judged_by_path", "open_append_sidecar"})
 
 _CREATING_MODE_CHARS = "wax"
 
@@ -267,5 +269,5 @@ def test_the_declared_creator_really_creates(name):
     fn = _writer_functions()[name]
     assert _creating_writes(fn), (
         f"{name} no longer creates; it is on the creator allowlist precisely "
-        "because mem_add's append must create its target file"
+        "because mem_add may create its target or its adjacent lock"
     )

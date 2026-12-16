@@ -5,16 +5,34 @@ All notable changes to `langchain-memtomem` are recorded here. The format follow
 
 ## [Unreleased]
 
+## [0.2.2] — 2026-12-14
+
 ### Fixed
 
+- With memtomem 0.7.18 or later, every item write and repair takes memtomem's per-user runtime
+  lock for the item's projection before it creates or opens the lock file beside the projection
+  (#4007, for #2501). memtomem 0.7.18 indexes a root listed in `indexing.read_only_memory_dirs`
+  under that runtime lock and creates no lock file there, so while such an index works on one
+  of the store's projections, the store's write to that same projection waits, its first write
+  included. The index takes the lock file by file: an item first written while a pass is
+  running can be missed by that pass.
+  That holds only inside one runtime lock domain: the store and the indexing process run as the
+  same OS user on the same host, use the same memtomem runtime directory, and reach the
+  projection by the same resolved path. With memtomem before 0.7.18 the store takes only the
+  lock beside the projection, as 0.2.1 did, and writing into a root that such a process indexes
+  as read-only is not safe: upgrade memtomem together with this package.
+  With memtomem 0.7.18 or later an item write or repair also needs a usable runtime directory
+  (`/tmp/memtomem-<uid>` on POSIX), and so does `open` on a store that already holds items,
+  because `open` repairs each item under its lock. A directory that cannot be used fails the
+  write, or `open`, with `OSError` (`PermissionError`, naming the fix, when the directory fails
+  memtomem's checks), and the store does not fall back to the lock beside the projection alone.
 - `MemtomemPipelineStore(root=)` and `MemtomemPipelineStore.open(root)` refuse a root the
   constructor cannot normalise to an absolute path (#3983): an unknown `~user` on POSIX, which
   raised `RuntimeError`, or a relative root that cannot be resolved (under a deleted working
   directory, say), which was kept relative and so named wherever the process stood later. With memtomem 0.7.17 or later the refusal is memtomem's
   `TargetTierUnknown`, the error `open` already raises when the root's tier cannot be told;
   with memtomem before 0.7.17 (the supported range starts at 0.7.9), which lacks that name, it
-  is `ValueError`. The message names no path. Errors the store raises after that step are
-  unchanged.
+  is `ValueError`. The message names no path.
 
 ## [0.2.1] — 2026-11-15
 

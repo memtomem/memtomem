@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-from pathlib import Path
 
 import click
 
@@ -69,9 +68,12 @@ def watchdog_history(check_name: str, hours: float) -> None:
 async def _watchdog_status(as_json: bool) -> None:
     from memtomem.cli._bootstrap import cli_components
     from memtomem.server.health_store import HealthStore
+    from memtomem.storage.sqlite_helpers import open_storage_db_path
 
     async with cli_components() as comp:
-        db_path = Path(comp.config.storage.sqlite_path).expanduser().resolve()
+        db_path = open_storage_db_path(
+            getattr(comp, "storage", None), comp.config.storage.sqlite_path
+        )
         store = HealthStore(db_path, max_snapshots=1000)
         store.initialize()
         try:
@@ -118,9 +120,12 @@ async def _watchdog_run(as_json: bool) -> None:
 async def _watchdog_history(check_name: str, hours: float) -> None:
     from memtomem.cli._bootstrap import cli_components
     from memtomem.server.health_store import HealthStore
+    from memtomem.storage.sqlite_helpers import open_storage_db_path
 
     async with cli_components() as comp:
-        db_path = Path(comp.config.storage.sqlite_path).expanduser().resolve()
+        db_path = open_storage_db_path(
+            getattr(comp, "storage", None), comp.config.storage.sqlite_path
+        )
         store = HealthStore(db_path, max_snapshots=1000)
         store.initialize()
         try:

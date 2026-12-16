@@ -13,6 +13,7 @@ import subprocess
 import sys
 import time
 import tomllib
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -33,7 +34,7 @@ from memtomem.cli._index_progress import (
 from memtomem._claude_plugin_contract import LAUNCH_ENV
 from memtomem._runtime_paths import _hint_quote, scrub_text
 from memtomem.cli.init_presets import PRESETS, _VALID_PRESETS, get_preset
-from memtomem.config import validate_default_namespace_write
+from memtomem.config import EmbeddingConfig, validate_default_namespace_write
 from memtomem.cli.wizard import (
     StepRetry,
     WizardCancel,
@@ -153,7 +154,8 @@ def _load_pyproject(pyproject: Path) -> dict | None:
     """Parse *pyproject*, or ``None`` when it is missing, not a regular file
     (opening a FIFO would block), unreadable (including a ``PermissionError``
     on a symlink whose target the user cannot access, which ``Path.exists()``
-    and ``Path.is_file()`` raise on Python 3.13), not valid UTF-8
+    and ``Path.is_file()`` raise on Python 3.12 and 3.13 — measured on 3.12.12
+    and 3.13.9; 3.14.7 answers ``False``), not valid UTF-8
     (``tomllib`` raises ``UnicodeDecodeError`` for that, not
     ``TOMLDecodeError``) or not valid TOML. Callers pass the path without an
     ``exists()`` check of their own.
@@ -423,7 +425,7 @@ class RuntimeProfile:
 
     Built once at :func:`init` entry (via :func:`_runtime_profile`) and
     threaded through ``state["_profile"]`` so downstream call sites
-    (:func:`_collect_missing_extras`, :func:`_extra_install_hint`,
+    (:func:`_check_extras`, :func:`_extra_install_hint`,
     :func:`_emit_cwd_runtime_mismatch_banner`, ``Next steps`` ``run_prefix``)
     read from one consistent struct instead of independently re-deriving the
     cwd / runtime axes.
@@ -468,7 +470,13 @@ class RuntimeProfile:
       ``UV_PROJECT_ENVIRONMENT`` value the wizard's environment held, as given
       (``workspace_venv_path`` is derived from it); ``None`` otherwise. The
       ``uv run`` registration carries it so the MCP client's server runs in the
-      environment the extras were checked in (#3524)."""
+      environment the extras were checked in (#3524).
+    - ``selected_workspace_env_path`` — the environment path uv selects for
+      the workspace root (:func:`_uv_project_environment`), whether or not it
+      exists on disk yet; ``None`` for ``pypi`` or when uv could not name the
+      root. Used by :func:`_write_config_and_summary` so the sync line names
+      the selected environment (for example a custom ``UV_PROJECT_ENVIRONMENT``)
+      instead of assuming ``.venv`` (#3525)."""
 
     cwd_install_type: CwdInstallType
     cwd_install_dir: Path | None
@@ -479,6 +487,7 @@ class RuntimeProfile:
     workspace_env_error: str | None = None
     uv_project_environment: str | None = None
     workspace_env_unusable: bool = False
+    selected_workspace_env_path: Path | None = None
 
 
 # ``uv workspace dir`` reads manifests only: it runs no build backend, needs no
@@ -613,6 +622,7 @@ def _runtime_profile() -> RuntimeProfile:
 
     runtime_interpreter = Path(sys.executable)
     workspace_venv_path: Path | None = None
+    selected_workspace_env_path: Path | None = None
     workspace_env_error: str | None = None
     workspace_env_unusable = False
     uv_project_environment: str | None = None
@@ -622,6 +632,7 @@ def _runtime_profile() -> RuntimeProfile:
         root, workspace_env_error = _uv_workspace_root(cwd_install_dir)
         if root is not None:
             env = _uv_project_environment(root, uv_project_environment)
+            selected_workspace_env_path = env
             # Only a path that is not there is an environment not created yet, the
             # case the summary answers with a sync line and the scripted run accepts
             # (#3523). Anything else that is not a directory — a file there, a file
@@ -678,6 +689,7 @@ def _runtime_profile() -> RuntimeProfile:
         workspace_env_error=workspace_env_error,
         uv_project_environment=uv_project_environment,
         workspace_env_unusable=workspace_env_unusable,
+        selected_workspace_env_path=selected_workspace_env_path,
     )
 
 
@@ -811,7 +823,7 @@ def _step_embedding(state: dict) -> None:
             click.secho("  fastembed not installed.", fg="yellow")
             # Use the install-type-aware hint so the inline message matches
             # what the summary would otherwise print, then mark the warning
-            # as already surfaced so ``_collect_missing_extras`` skips it.
+            # as already surfaced so ``_check_extras`` skips it.
             # A checkout's hint is prose naming a directory, not a command to paste.
             checkout = _extra_hint_target(state) in ("workspace", "project")
             lead = "To enable it" if checkout else "Get it with"
@@ -1654,12 +1666,12 @@ def _emit_plugin_coexistence_note() -> None:
     click.echo("    mm doctor --claude-mcp")
 
 
-def _preflight_mcp_choice(choice: int) -> bool:
+def _preflight_mcp_choice(choice: int, *, registration: bool = False) -> bool:
     if choice not in (1, 2):
         return True
     from memtomem.cli._claude_mcp import preflight
 
-    return preflight()
+    return preflight(registration=registration)
 
 
 def _emit_mcp_paste_hints() -> None:
@@ -1950,38 +1962,204 @@ def _maybe_offer_embedding_reset(state: dict, *, interactive: bool) -> None:
         )
 
 
+@dataclass(frozen=True)
+class _EmbeddingResetTarget:
+    """What a reset may stamp for this run, or why it must not run.
+
+    ``reason`` and ``detail`` are user-facing sentences without indentation;
+    the caller renders them under its own heading.
+    """
+
+    embedding: EmbeddingConfig | None = None
+    reason: str | None = None
+    detail: str | None = None
+
+
+def _embedding_reset_target(state: dict) -> _EmbeddingResetTarget:
+    """The embedding settings this run's DB will be opened with next.
+
+    ``mm init`` has just written ``config.json`` from *state*, so the effective
+    config is the one the MCP server loads on its next start — and it is the
+    only source for the policy fields the wizard never prompts for
+    (``max_sequence_tokens``, the ONNX variant). Stamping a model default there
+    instead would leave the store describing vectors nobody will write (#4077).
+
+    Returns no embedding — with a reason — when that config cannot be trusted:
+    the saved file's embedding section was rejected, the effective identity is
+    incomplete (whether from a rejected fragment or an empty model for a real
+    provider), or the effective config names an identity the wizard did not
+    save (including whitespace-padded provider overrides that
+    :func:`~memtomem.embedding.factory.create_embedder` rejects). Guessing
+    either way would restamp the store with a policy the next open disagrees
+    with, which is the failure this reconciliation exists to remove.
+    """
+    from memtomem.config_signature import build_fresh_config
+    from memtomem.embedding.identity import (
+        embedding_identity_complete,
+        embedding_identity_label,
+        same_embedding_model,
+    )
+    from memtomem.errors import ConfigError
+
+    chosen = EmbeddingConfig(
+        provider=state["provider"],
+        model=state["model"],
+        dimension=state["dimension"],
+    )
+    # Same loader as the server and ``mm embedding-reset``: defaults (+ env),
+    # then ``config.d``, then ``config.json``. ``migrate=False`` because
+    # ``mm init`` has just written that file itself, and the tolerant override
+    # mode because a rejected section is reported through ``load_diagnostics``
+    # below rather than as an exception.
+    try:
+        cfg = build_fresh_config(migrate=False, strict_overrides=False, quiet=True)
+    except (ConfigError, OSError, ValueError) as exc:
+        return _EmbeddingResetTarget(
+            reason="the saved configuration could not be loaded, so the policy it will "
+            "open this database with is unknown.",
+            detail=f"{type(exc).__name__}: {exc}",
+        )
+    rejected = [entry for entry in cfg.load_diagnostics if entry.section == "embedding"]
+    effective = cfg.embedding
+    saved_rejected = next((entry for entry in rejected if entry.layer == "config.json"), None)
+    if saved_rejected is not None:
+        return _EmbeddingResetTarget(
+            reason=(
+                "the saved configuration rejects its own embedding section, so what "
+                "opens this database next is not what this run saved."
+            ),
+            detail=f"{saved_rejected.path} ({saved_rejected.layer}): {saved_rejected.error}",
+        )
+    if not embedding_identity_complete(effective.provider, effective.model):
+        if rejected:
+            entry = rejected[0]
+            return _EmbeddingResetTarget(
+                reason=(
+                    "a rejected config fragment left the effective embedding identity "
+                    "incomplete, so what opens this database next is unknown."
+                ),
+                detail=f"{entry.path} ({entry.layer}): {entry.error}",
+            )
+        return _EmbeddingResetTarget(
+            reason=(
+                "the effective embedding identity is incomplete, so what opens this "
+                "database next cannot be stamped safely."
+            ),
+            detail=(
+                f"in effect: {embedding_identity_label(effective.provider, effective.model)} "
+                f"({effective.dimension}d, max_sequence_tokens={effective.max_sequence_tokens})"
+            ),
+        )
+    if (
+        (effective.provider or "").lower() != (chosen.provider or "").lower()
+        or (effective.provider or "") != (effective.provider or "").strip()
+        or not same_embedding_model(
+            effective.provider, effective.model, chosen.provider, chosen.model
+        )
+        or effective.dimension != chosen.dimension
+    ):
+        return _EmbeddingResetTarget(
+            reason="the config that opens this database next names a different embedding "
+            "identity than this run saved, so a reset would stamp a policy nothing uses.",
+            detail=(
+                f"in effect: {effective.provider}/{effective.model} "
+                f"({effective.dimension}d, max_sequence_tokens={effective.max_sequence_tokens})"
+            ),
+        )
+    return _EmbeddingResetTarget(embedding=effective)
+
+
+def _warn_embedding_reset_skipped(state: dict, target: _EmbeddingResetTarget) -> None:
+    """Say why the DB was left alone instead of restamping it on a guess."""
+    click.echo()
+    click.secho(
+        "  Existing DB left untouched — the embedding config disagrees with this run:",
+        fg="yellow",
+        bold=True,
+    )
+    click.echo(f"    Wizard saved: {state['provider']}/{state['model']} ({state['dimension']}d)")
+    click.echo(f"    Why:          {target.reason}")
+    click.echo(f"    Detail:       {target.detail}")
+    click.echo()
+    click.echo(
+        "  Fix the embedding section in ~/.memtomem/config.json (or the overriding "
+        "MEMTOMEM_EMBEDDING__* variable),"
+    )
+    click.echo("  then run 'mm embedding-reset --mode status'.")
+
+
 async def _check_embedding_mismatch(state: dict, *, interactive: bool) -> None:
-    from memtomem.config import StorageConfig
+    from memtomem.config import StorageConfig, embedding_policy_fingerprint
+    from memtomem.embedding.identity import (
+        embedding_reset_cost,
+        embedding_reset_counts,
+        store_has_nothing_to_reset,
+    )
     from memtomem.storage.sqlite_backend import SqliteBackend
 
+    target = _embedding_reset_target(state)
+    if target.embedding is None:
+        _warn_embedding_reset_skipped(state, target)
+        return
+    embedding = target.embedding
+    policy_fingerprint = embedding_policy_fingerprint(embedding)
     storage_cfg = StorageConfig(sqlite_path=Path(state["db_path"]).expanduser())
+    # Opened *without* the configured policy on purpose: ``create_tables``
+    # backfills a missing policy row from a configured fingerprint (#2619), and
+    # this pass only diagnoses. Writing the new policy into the old store before
+    # the user confirms would hand it vectors it does not hold. The policy is
+    # compared below from the recorded row instead.
     storage = SqliteBackend(
         storage_cfg,
-        dimension=state["dimension"],
-        embedding_provider=state["provider"],
-        embedding_model=state["model"],
+        dimension=embedding.dimension,
+        embedding_provider=embedding.provider,
+        embedding_model=embedding.model,
         strict_dim_check=False,
         fts_tokenizer=state.get("tokenizer") or "unicode61",
     )
     await storage.initialize()
     try:
         mismatch = getattr(storage, "embedding_mismatch", None)
-        if mismatch is None:
+        stored = storage.stored_embedding_info
+        stored_policy = stored["policy_fingerprint"]
+        # An absent row is unknown, not a mismatch (#2619): the store never
+        # recorded a policy, and only a reset can record one.
+        policy_mismatch = stored_policy is not None and stored_policy != policy_fingerprint
+        if mismatch is None and not policy_mismatch:
             return
 
-        stored = mismatch["stored"]
-        configured = mismatch["configured"]
+        shown_stored = mismatch["stored"] if mismatch else stored
         click.echo()
         click.secho("  Existing DB detected — embedding mismatch:", fg="yellow", bold=True)
         click.echo(
-            f"    DB stored:  {stored['provider']}/{stored['model']} ({stored['dimension']}d)"
+            f"    DB stored:  {shown_stored['provider']}/{shown_stored['model']} "
+            f"({shown_stored['dimension']}d)"
         )
         click.echo(
-            f"    New config: {configured['provider']}/{configured['model']} "
-            f"({configured['dimension']}d)"
+            f"    New config: {embedding.provider}/{embedding.model} ({embedding.dimension}d)"
         )
+        if policy_mismatch:
+            # The identity lines can be identical here, so name what differs:
+            # same model, different vector space (a cap or profile change).
+            click.echo(
+                f"    DB policy:  {stored_policy} "
+                f"(max_sequence_tokens={stored['max_sequence_tokens']})"
+            )
+            click.echo(
+                f"    New policy: {policy_fingerprint} "
+                f"(max_sequence_tokens={embedding.max_sequence_tokens})"
+            )
         click.echo()
-        click.echo("  The MCP server will fail to start until this is resolved.")
+        click.echo("  Until this is resolved, the MCP server runs in degraded mode: search uses")
+        click.echo(
+            "  keywords only, and adding, editing, indexing or importing memories is refused."
+        )
+        chunks, vectors = await embedding_reset_counts(storage)
+        store_is_empty = store_has_nothing_to_reset(chunks, vectors)
+        if store_is_empty:
+            click.echo("  This store holds no chunks or vectors, so a reset deletes nothing.")
+        elif chunks is not None:
+            click.echo(f"  {embedding_reset_cost(chunks, vectors)}")
 
         if not interactive:
             click.secho(
@@ -1993,29 +2171,117 @@ async def _check_embedding_mismatch(state: dict, *, interactive: bool) -> None:
 
         click.echo()
         if click.confirm(
-            "  Reset vector index now? (chunks table preserved, re-index required)",
+            "  Reset the vector index now?"
+            if store_is_empty
+            else "  Delete all stored vectors and reset the vector index now?",
             default=True,
         ):
+            # Same stamp as ``mm embedding-reset --mode apply-current``: both
+            # identity and policy come from the validated effective config, so
+            # the rows and the vectors a later ``mm index --force`` writes agree.
             await storage.reset_embedding_meta(
-                dimension=state["dimension"],
-                provider=state["provider"],
-                model=state["model"],
+                dimension=embedding.dimension,
+                provider=embedding.provider,
+                model=embedding.model,
+                policy_fingerprint=policy_fingerprint,
+                max_sequence_tokens=embedding.max_sequence_tokens,
             )
             click.secho(
-                f"  Vector index reset to {state['provider']}/{state['model']} "
-                f"({state['dimension']}d). Run 'mm index --force <path>' to "
+                f"  Vector index reset to {embedding.provider}/{embedding.model} "
+                f"({embedding.dimension}d). Run 'mm index --force <path>' to "
                 "re-embed — a plain 'mm index' matches the surviving chunks by "
                 "content hash and writes no vectors.",
                 fg="green",
             )
         else:
             click.secho(
-                "  Skipped. Run 'mm embedding-reset --mode apply-current' before "
-                "starting the MCP server.",
+                "  Skipped. Run 'mm embedding-reset --mode apply-current' to resolve it later.",
                 fg="yellow",
             )
     finally:
         await storage.close()
+
+
+def _previous_fts_target() -> tuple[str, str] | None:
+    """Snapshot the active database and tokenizer before init replaces config.json."""
+    from memtomem.config_signature import build_fresh_config
+
+    try:
+        # Strict reading distinguishes a broken file from a real unicode61 setting.
+        cfg = build_fresh_config(migrate=False, quiet=True, validate_profile=False)
+        return str(cfg.storage.sqlite_path.expanduser()), cfg.search.tokenizer
+    except Exception:
+        # The wizard can repair a broken configuration. An existing index then
+        # needs rebuilding because its previous tokenizer is unknown.
+        return None
+
+
+def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
+    """Reconcile vectors first, then rebuild the keyword index search will read."""
+    from memtomem.cli.config_cmd import _fresh_effective_config, _rebuild_fts
+    from memtomem.errors import ConfigError, EmbeddingDimensionMismatchError
+
+    try:
+        cfg = _fresh_effective_config()
+        db_path = cfg.storage.sqlite_path.expanduser()
+        exists = db_path.exists()
+    except (ConfigError, OSError, RuntimeError, ValueError) as exc:
+        click.secho(
+            f"  Could not verify the saved index settings ({type(exc).__name__}). "
+            "Check the configuration before rebuilding the keyword index.",
+            fg="yellow",
+        )
+        return
+
+    # An environment override can select a different store. Never offer to
+    # reset one database and print recovery commands that would reset another.
+    if str(db_path) == str(Path(state["db_path"]).expanduser()):
+        _maybe_offer_embedding_reset(state, interactive=not state["non_interactive"])
+    else:
+        status_cmd = _cli_command(state, "embedding-reset --mode status")
+        click.secho(
+            "  The active database differs from the saved path. Skipping the wizard's "
+            f"vector reset. Run '{status_cmd}' to check the active store.",
+            fg="yellow",
+        )
+
+    effective = cfg.search.tokenizer
+    if exists:
+        state["_active_db_tokenizer"] = effective
+    if not exists or before == (str(db_path), effective):
+        return
+
+    if before is None:
+        click.echo(
+            f"  Search tokenizer: unknown (the previous config was unreadable) -> {effective}."
+        )
+    click.echo("  Rebuilding the keyword (FTS) index for the active database...")
+    try:
+        _rebuild_fts(
+            cfg,
+            requested=state["tokenizer"],
+            effective=effective,
+            during_init=True,
+            retry_command=_cli_command(state, f"config set search.tokenizer {state['tokenizer']}"),
+            fallback_step=_fts_fallback_recovery_step(state, effective),
+        )
+    except EmbeddingDimensionMismatchError:
+        # A populated zero-dimensional store cannot open under a dense provider.
+        # Other mismatches (including a switch to Minimal) still allow BM25.
+        click.secho(
+            "  The configuration is saved, but the keyword (FTS) index was not rebuilt. "
+            "The active database has dimension 0 and needs an embedding reset before "
+            "it can open with this provider. Keyword search may miss notes. Run in order:",
+            fg="yellow",
+        )
+        click.secho(
+            f"      1. {_cli_command(state, 'embedding-reset --mode apply-current')}",
+            fg="yellow",
+        )
+        click.secho(
+            f"      2. {_cli_command(state, f'config set search.tokenizer {effective}')}",
+            fg="yellow",
+        )
 
 
 # Canonical hint prefix. ``_extra_hint_target`` picks the environment and
@@ -2040,7 +2306,7 @@ _PROJECT_SYNC: str = "run the project's usual uv sync, with all its options,"
 
 
 # Probe snippet for extras presence in a foreign Python. ``find_spec`` is
-# cheaper than ``__import__`` and matches ``_collect_missing_extras``'s
+# cheaper than ``__import__`` and matches ``_check_extras``'s
 # historical semantic.
 _PROBE_EXTRAS_CODE: str = (
     "import json, importlib.util as u; "
@@ -2197,8 +2463,8 @@ def _inline_extra_installed(state: dict, module: str) -> bool | None:
 
 def _workspace_needs_sync(state: dict) -> bool:
     """True iff source/project install detected and the environment uv names is
-    not there — a fresh clone / fresh worktree. The summary shows a ``.venv not
-    found`` sync line in this case (after the extras the config and Next steps
+    not there — a fresh clone / fresh worktree. The summary shows an
+    environment-not-found sync line in this case (after the extras the config and Next steps
     need, for a project, and for a source checkout whose root does not show them
     requested) instead of a missing-extras warning that would have probed the
     wrong interpreter. False when uv could not name the environment: nothing
@@ -2256,6 +2522,28 @@ def _uvx_extra_prefix() -> str:
     return 'uvx --python 3.12 --from "memtomem[all]"'
 
 
+def _cli_command(state: dict | None, subcommand: str) -> str:
+    """Format a follow-up CLI command for the active install environment.
+
+    Reuses :func:`_extra_hint_target` and :func:`_uvx_extra_prefix` so recovery
+    commands target the same environment as ``Next steps`` and the extras hints.
+    """
+    target = _extra_hint_target(state)
+    if target in ("workspace", "project"):
+        return f"uv run mm {subcommand}"
+    if target == "uvx":
+        return f"{_uvx_extra_prefix()} memtomem {subcommand}"
+    return f"mm {subcommand}"
+
+
+def _fts_fallback_recovery_step(state: dict | None, effective: str) -> str:
+    """Actionable follow-up printed when an init-time FTS rebuild falls back."""
+    cmd = _cli_command(state, f"config set search.tokenizer {effective}")
+    if _extra_hint_target(state) == "uvx":
+        return f"Run '{cmd}' for a {effective} index."
+    return f"Install it and run '{cmd}' for a {effective} index."
+
+
 def _extra_install_hint(extras: list[str], state: dict | None = None) -> str:
     """Return the recovery for one or more missing extras, branched by
     :func:`_extra_hint_target`.
@@ -2285,9 +2573,14 @@ def _extra_install_hint(extras: list[str], state: dict | None = None) -> str:
     - ``uvx`` run → ``uvx --python 3.12 --from "memtomem[all]" memtomem
       init`` (see :func:`_uvx_extra_prefix`), with ``--non-interactive
       <same options>`` when ``state["non_interactive"]`` is set so a scripted
-      caller is not sent into the wizard. The run's own arguments are not
-      echoed; they can hold a key. A tool install is a separate environment,
-      not this command with the extras.
+      caller is not sent into the wizard. When ``korean`` is missing and the
+      active database already exists under a non-``unicode61`` tokenizer, the
+      hint returns ``uvx --python 3.12 --from "memtomem[all]" memtomem config
+      set search.tokenizer <tokenizer>`` instead (``config set`` rebuilds on
+      every run even when the saved value is unchanged, and ``[all]`` brings
+      any other missing extras along). The run's own arguments are not echoed;
+      they can hold a key. A tool install is a separate environment, not this
+      command with the extras.
     - PyPI / ``uv tool install`` (default) → ``uv tool install --reinstall
       "memtomem[all]"`` whichever extras are missing. ``--reinstall`` replaces
       the tool environment with exactly the extras it names: with uv 0.12.13,
@@ -2300,6 +2593,9 @@ def _extra_install_hint(extras: list[str], state: dict | None = None) -> str:
     ``_profile`` as PyPI install (matches the ``state=None`` default)."""
     target = _extra_hint_target(state)
     if target == "uvx":
+        active_tok = (state or {}).get("_active_db_tokenizer")
+        if active_tok and active_tok != "unicode61" and "korean" in extras:
+            return _cli_command(state, f"config set search.tokenizer {active_tok}")
         rerun = " --non-interactive <same options>" if (state or {}).get("non_interactive") else ""
         return f"{_uvx_extra_prefix()} memtomem init{rerun}"
     if target in ("workspace", "project"):
@@ -2724,13 +3020,6 @@ def _maybe_offer_startup_backfill(state: dict) -> None:
         state["startup_backfill"] = True
 
 
-def _collect_missing_extras(state: dict) -> list[str]:
-    """Return ordered list of missing extras the chosen config will need.
-
-    Empty when they could not be checked; :func:`_check_extras` says why."""
-    return _check_extras(state)[0]
-
-
 def _check_extras(state: dict, needed: list[str] | None = None) -> tuple[list[str], str | None]:
     """Return ``(missing, unchecked)``: the ordered missing extras the chosen
     config will need, and ``None`` — or, when they could not be checked, an
@@ -2745,8 +3034,8 @@ def _check_extras(state: dict, needed: list[str] | None = None) -> tuple[list[st
     run. When uv could not name that environment, its path is not usable, it has
     no interpreter yet, or its interpreter could not be probed, the extras are
     unchecked: no other interpreter stands in (#3523). Callers branch on
-    :func:`_workspace_needs_sync` first, which shows a ``.venv`` not found sync
-    line in place of this check.
+    :func:`_workspace_needs_sync` first, which shows an environment-not-found
+    sync line in place of this check.
 
     Everything else (PyPI / ``uv tool install``) uses in-process
     ``find_spec`` as before — it matches the ``mm`` binary the wizard is
@@ -3014,7 +3303,11 @@ def _emit_remote_inference_summary(config_path: Path, *, to_stderr: bool) -> Non
 
 
 def _write_config_and_summary(
-    state: dict, base_dir: Path | None = None, fresh: bool = False
+    state: dict,
+    base_dir: Path | None = None,
+    fresh: bool = False,
+    *,
+    after_config_save: Callable[[], None] | None = None,
 ) -> None:
     """Write config files and show summary (runs after all steps).
 
@@ -3248,6 +3541,11 @@ def _write_config_and_summary(
     click.echo(f"  Config: {config_path}")
     # Only once the config is saved, and before anything below can end the run (#4023).
     _apply_deferred_wizard_writes(state)
+    # Reconcile indexes before MCP registration or summary hooks can raise:
+    # once ``config.json`` carries the new tokenizer, a retry sees no config
+    # change and would otherwise skip the rebuild permanently (#4089).
+    if after_config_save is not None:
+        after_config_save()
 
     if fresh:
         # Reset block replaces Preserved when --fresh was passed; the keys it
@@ -3286,7 +3584,7 @@ def _write_config_and_summary(
     # Re-read immediately before registration. A previously absent plugin may
     # have been enabled while the wizard was running. Do not mutate the user's
     # choice: both checks must inspect the same requested operation.
-    if not _preflight_mcp_choice(mcp_choice):
+    if not _preflight_mcp_choice(mcp_choice, registration=True):
         mcp_choice = 3
     if mcp_choice == 1:
         claude_cmd = ["claude", "mcp", "add", "memtomem", "-s", "user"]
@@ -3311,7 +3609,9 @@ def _write_config_and_summary(
             wrote_registration = True
             click.secho("  Claude Code: configured (user scope)", fg="green")
             _emit_plugin_coexistence_note()
-        elif "already exists" in (result.stderr or "") and not _preflight_mcp_choice(1):
+        elif "already exists" in (result.stderr or "") and not _preflight_mcp_choice(
+            1, registration=True
+        ):
             click.secho("  Claude Code: existing registration confirmed — skipped", fg="green")
         else:
             raise click.ClickException(
@@ -3380,9 +3680,9 @@ def _write_config_and_summary(
     # paths (minimal/english/korean) skip that step entirely — check here so
     # every path surfaces the gap.
     #
-    # Source/project install + workspace .venv absent (fresh worktree) →
+    # Source/project install + workspace env absent (fresh worktree) →
     # the missing-extras probe has no authoritative interpreter to query;
-    # show a ``.venv not found`` sync line instead, which a project precedes
+    # show an environment-not-found sync line instead, which a project precedes
     # with the extras its config and Next steps need (#3511, #3820), and a
     # checkout too when its root does not show them requested (#3526). Otherwise probe the
     # workspace venv (if present) or in-process and emit the regular
@@ -3412,8 +3712,14 @@ def _write_config_and_summary(
     needed = _extras_needed(effective)
     if _workspace_needs_sync(state):
         click.echo()
+        env_path = profile.selected_workspace_env_path or (
+            _uv_project_environment(profile.cwd_install_dir, profile.uv_project_environment)
+            if profile.cwd_install_dir is not None
+            else Path(".venv")
+        )
+        env_shown = scrub_text(str(env_path))
         if source_install:
-            sync_line = f"Workspace .venv not found — {_extra_install_hint([], state)} first."
+            sync_line = f"Workspace {env_shown} not found — {_extra_install_hint([], state)} first."
             # memtomem's own root requests `memtomem[all]`; a root that does not show
             # the extras requested gets them named before the sync (#3526).
             root = profile.cwd_install_dir
@@ -3427,7 +3733,7 @@ def _write_config_and_summary(
                 )
         else:
             shown = scrub_text(str(profile.cwd_install_dir))
-            sync_line = f"Project .venv not found — {_PROJECT_SYNC} in {shown} first."
+            sync_line = f"Project {env_shown} not found — {_PROJECT_SYNC} in {shown} first."
             # A sync installs only what the requirement names (#3511). Nothing is
             # probed here and the requirement may already be `memtomem[all]`, so
             # the edit is conditional. `web` is always named: Next steps run
@@ -4336,5 +4642,9 @@ def init(
             )
 
     state["non_interactive"] = non_interactive
-    _write_config_and_summary(state, fresh=fresh)
-    _maybe_offer_embedding_reset(state, interactive=not non_interactive)
+    previous_fts = _previous_fts_target()
+    _write_config_and_summary(
+        state,
+        fresh=fresh,
+        after_config_save=lambda: _reconcile_indexes(state, previous_fts),
+    )

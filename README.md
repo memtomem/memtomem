@@ -2,6 +2,8 @@
 
 **English** · [한국어](README.ko.md)
 
+[Official website](https://memtomem.com/ltm/) · [한국어](https://memtomem.com/ko/ltm/) · [Try a handoff](https://memtomem.com/ltm/#handoff) · [Documentation](https://memtomem.com/ltm/overview/) · [Python SDK docs](https://memtomem.com/developers/memtomem/)
+
 > Local-first long-term memory for AI coding agents: Markdown files you own, found again with hybrid keyword + semantic search. Core usage is hook-free by default: memory changes happen only when you or your agent call memtomem.
 
 [![PyPI](https://img.shields.io/pypi/v/memtomem)](https://pypi.org/project/memtomem/)
@@ -11,6 +13,8 @@
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
 [![Status: beta](https://img.shields.io/badge/status-beta-orange)](#stability)
 [![memtomem/memtomem MCP server](https://glama.ai/mcp/servers/memtomem/memtomem/badges/score.svg)](https://glama.ai/mcp/servers/memtomem/memtomem)
+
+**[Try the Web UI in your browser](https://memtomem.github.io/memtomem/)**: an interactive demo over synthetic notes. There is nothing to install, and what you type stays in the page.
 
 ## Install
 
@@ -171,6 +175,8 @@ mm web stop           # stop the tracked Web UI process
 
 `mm web` shows the polished page set. `mm web --dev` (or `MEMTOMEM_WEB__MODE=dev`) adds maintainer pages such as Sessions, Working Memory, and Health Report.
 
+To look around before installing, open the [browser demo](https://memtomem.github.io/memtomem/): the same Web UI over synthetic notes, where search, adding a memory and editing tags work, other changes are refused, and a reload starts over.
+
 <details>
 <summary><b>Other install options</b></summary>
 
@@ -190,7 +196,7 @@ uv add 'memtomem[all]' && uv run mm init    # all commands need `uv run` prefix
 
 **No install** (uvx on demand):
 ```bash
-claude mcp add memtomem -s user -e MEMTOMEM_EXTRA_TOOLS=mem_update_coverage -- uvx --python 3.12 --isolated --from "memtomem[all]==0.7.17" memtomem-server
+claude mcp add memtomem -s user -e MEMTOMEM_EXTRA_TOOLS=mem_update_coverage -- uvx --python 3.12 --isolated --from "memtomem[all]==0.7.18" memtomem-server
 ```
 
 Like the install, this launch needs a Python 3.12 that uv can find or download ([1. Install](#1-install) says what to do where it cannot). With only a newer Python, install memtomem with that Python and register `-- memtomem-server` instead, as the [MCP clients guide](docs/guides/mcp-clients.md#1-claude-code) shows.
@@ -202,7 +208,7 @@ Like the install, this launch needs a Python 3.12 that uv can find or download (
 
 - **`mm --version` shows an older version than the [latest release](https://github.com/memtomem/memtomem/releases)** right after installing: `uv` is likely serving cached PyPI metadata. Re-run with `uv tool install 'memtomem[all]' --refresh`, or clear the cache first with `uv cache clean memtomem`. To upgrade an existing uv tool install, use `mm upgrade` rather than re-running `uv tool install`; see the [CLI reference](docs/guides/reference/data-config-cli.md#cli-reference) for what it preserves and stops.
 - **`mm: command not found`**: `uv tool install` drops the shim into `~/.local/bin`, which is not on `$PATH` in fresh shells on macOS/Linux. Run `uv tool update-shell`, then open a new shell and re-run `mm --version`.
-- **Duplicate tools after upgrading the Claude plugin**: re-check `/mcp` after reloading. The plugin launches `memtomem[onnx]==0.7.17`. A manual registration whose launch differs — base-only `memtomem`, or the ONNX launch pinned to an earlier release — no longer matches for deduplication. Confirm the manual entry's name and scope, then align its launch command with the plugin or remove the redundant registration.
+- **Duplicate tools after upgrading the Claude plugin**: re-check `/mcp` after reloading. The plugin launches `memtomem[onnx]==0.7.18`. A manual registration whose launch differs — base-only `memtomem`, or the ONNX launch pinned to an earlier release — no longer matches for deduplication. Confirm the manual entry's name and scope, then align its launch command with the plugin or remove the redundant registration.
 - **Indexing vs. discovery (Claude Code)**: provider memory folders that setup auto-discovers (such as `~/.claude/projects/*/memory/`) are added to the search *index*. That is separate from the Web UI's opt-in Context Gateway scan of `~/.claude/projects/`, which discovers project *roots* for Skills, Commands, and Subagents; see [Configuration → Context Gateway](docs/guides/configuration.md#context-gateway).
 
 </details>
@@ -265,11 +271,12 @@ These are **experimental** — their behaviour, output, or format can still chan
 
 ## Documentation
 
-Hosted at **[memtomem.com](https://memtomem.com)** and available as Markdown in this repo.
+Read the [LTM documentation](https://memtomem.com/ltm/overview/) online or browse the Markdown files in this repo.
 
 | Guide | Description |
 |-------|-------------|
 | [Getting Started](docs/guides/getting-started.md) | Install, configure, save and find your first memory |
+| [Python SDK quickstart](https://memtomem.com/developers/memtomem/) | Save and search notes, [choose a store](https://memtomem.com/developers/memtomem/stores/), or browse the [API reference](https://memtomem.com/developers/memtomem/api/) |
 | [Plugin quickstart](docs/guides/plugin-quickstart.md) | Save and find a memory from Claude Code or Codex CLI in 10–15 minutes |
 | [한국어 바이브코딩 빠른 시작](docs/guides/vibe-coding-getting-started-ko.md) | Claude Code·Codex CLI에서 10~15분 안에 기억 저장·검색 |
 | [Project workflows](docs/guides/project-workflows.md) | handoff, brief, and harvest: modes, checks, and names per host |

@@ -318,7 +318,9 @@ def test_disabled_and_other_project_plugins_do_not_supply_connection(
 
 def test_disabled_manual_preserved_and_not_replaced(sandbox):
     manual(sandbox, local_extra={"disabledMcpServers": ["memtomem"]})
-    assert checks.inspect_claude_mcp().exit_code == 0
+    report = checks.inspect_claude_mcp()
+    assert report.exit_code == 0
+    assert not any(f.get("coverage_warning") for f in report.findings)
     with pytest.raises(click.exceptions.Exit):
         checks.preflight()
     plugin(sandbox)
@@ -472,6 +474,7 @@ def test_init_preserves_existing_connection_and_initializes_store(
     )
     assert result.exit_code == 0, result.output
     assert "additional MCP registration skipped" in result.output
+    assert result.output.count("MEMTOMEM_EXTRA_TOOLS") == (1 if existing == "manual" else 0)
     assert (sandbox.home / ".memtomem/config.json").is_file()
     assert not (sandbox.project / ".mcp.json").exists()
     assert all(p.read_bytes() == value for p, value in original.items())
@@ -779,6 +782,7 @@ def test_init_with_skills_only_plugin(sandbox, mode):
     )
     assert result.exit_code == 0, result.output
     assert "additional MCP registration skipped" in result.output
+    assert result.output.count("MEMTOMEM_EXTRA_TOOLS") == 1
 
 
 @pytest.mark.parametrize("state", ["pending", "unknown"])
@@ -891,3 +895,181 @@ def test_unresolved_tool_policy_never_supplies_a_usable_connection(sandbox, poli
     assert "skills_only" not in result.output and "reconcile_noop" not in result.output
     assert not json.loads(result.output)["reusable_registration"]
     assert all(p.read_bytes() == raw for p, raw in before.items())
+
+
+@pytest.mark.parametrize("choice", ["keep-manual", "keep-plugin"])
+def test_local_directory_marketplace_read_from_folder_is_incomplete_and_refuses_reconcile(
+    sandbox, choice
+):
+    cache_root = plugin(sandbox)
+    checkout = sandbox.home / "checkout/packages/memtomem-claude-plugin"
+    write(checkout / ".claude-plugin/plugin.json", {"name": "memtomem"})
+    write(checkout / ".mcp.json", {"mcpServers": {"memtomem": pinned()}})
+    sandbox.rows[0]["readFromFolder"] = str(checkout)
+    manual(sandbox)
+    before = {p: p.read_bytes() for p in sandbox.home.rglob("*.json")}
+    report = checks.inspect_claude_mcp()
+    assert report.exit_code == 2
+    assert not report.complete
+    assert not report.reusable
+    assert not ({"native_dedup", "plugin_install_risk", "skills_only"} & codes(report))
+    assert any("local directory marketplace" in f["message"] for f in report.findings)
+    result = CliRunner().invoke(
+        cli, ["doctor", "--mcp-client", "claude", "--reconcile", choice, "--apply", "--json"]
+    )
+    assert result.exit_code == 2, result.output
+    payload = json.loads(result.output)
+    assert payload["status"] == "incomplete"
+    assert any(f["code"] == "reconcile_refused" for f in payload["findings"])
+    assert (cache_root / ".mcp.json").read_bytes() == before[cache_root / ".mcp.json"]
+    assert all(p.read_bytes() == raw for p, raw in before.items())
+    init_result = CliRunner().invoke(cli, ["init", "--non-interactive", "--mcp", "claude"])
+    assert init_result.exit_code == 2
+
+
+def test_known_marketplaces_directory_source_is_incomplete_even_without_read_from_folder(
+    sandbox, monkeypatch
+):
+    custom = sandbox.home / "custom-claude"
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(custom))
+    cache_root = plugin(sandbox)
+    manual(sandbox, entry=pinned())
+    # Move .claude.json into CLAUDE_CONFIG_DIR so custom config_dir holds the manual entry.
+    write(custom / ".claude.json", json.loads((sandbox.home / ".claude.json").read_text()))
+    write(
+        custom / "plugins/known_marketplaces.json",
+        {
+            "memtomem": {
+                "source": {"source": "directory", "path": str(sandbox.home / "checkout")},
+                "installLocation": str(sandbox.home / "checkout"),
+            }
+        },
+    )
+    before_cache = (cache_root / ".mcp.json").read_bytes()
+    result = CliRunner().invoke(
+        cli,
+        ["doctor", "--mcp-client", "claude", "--reconcile", "keep-manual", "--apply", "--json"],
+    )
+    assert result.exit_code == 2, result.output
+    payload = json.loads(result.output)
+    assert payload["status"] == "incomplete"
+    assert "native_dedup" not in {f["code"] for f in payload["findings"]}
+    assert any(f["code"] == "reconcile_refused" for f in payload["findings"])
+    assert (cache_root / ".mcp.json").read_bytes() == before_cache
+
+
+def test_known_marketplaces_github_source_keeps_cache_reconciliation(sandbox):
+    cache_root = plugin(sandbox)
+    manual(sandbox)
+    write(
+        sandbox.home / ".claude/plugins/known_marketplaces.json",
+        {
+            "memtomem": {
+                "source": {"source": "github", "repo": "memtomem/memtomem"},
+            }
+        },
+    )
+    result = CliRunner().invoke(
+        cli,
+        ["doctor", "--mcp-client", "claude", "--reconcile", "keep-manual", "--apply", "--json"],
+    )
+    assert result.exit_code == 0, result.output
+    assert json.loads((cache_root / ".mcp.json").read_text()) == {"mcpServers": {}}
+
+
+def test_corrupt_known_marketplaces_fails_closed_without_secret_leak(sandbox):
+    plugin(sandbox)
+    marketplaces = sandbox.home / ".claude/plugins/known_marketplaces.json"
+    marketplaces.parent.mkdir(parents=True, exist_ok=True)
+    marketplaces.write_text('{"secret": "do-not-leak",', encoding="utf-8")
+    report = checks.inspect_claude_mcp()
+    assert report.exit_code == 2
+    assert "do-not-leak" not in json.dumps(report.payload())
+
+
+def test_disabled_local_directory_plugin_stays_disabled(sandbox):
+    plugin(sandbox, enabled=False)
+    sandbox.rows[0]["readFromFolder"] = str(
+        sandbox.home / "checkout/packages/memtomem-claude-plugin"
+    )
+    report = checks.inspect_claude_mcp()
+    assert report.exit_code == 0
+    assert "plugin_disabled" in codes(report)
+
+
+@pytest.mark.parametrize("scope", ["user", "local", "project"])
+def test_coverage_setting_is_independent_of_launch_match(sandbox, scope):
+    manual(
+        sandbox,
+        scope=scope,
+        entry={
+            "command": "uvx",
+            "args": ["--isolated", "--from", "memtomem[all]", "memtomem-server"],
+            "env": {"MEMTOMEM_EXTRA_TOOLS": "mem_update_coverage_old,private"},
+        },
+    )
+    result = CliRunner().invoke(cli, ["doctor", "--claude-mcp", "--json"])
+    assert result.exit_code == 1  # pre-existing prospective plugin risk
+    finding = next(
+        f for f in json.loads(result.output)["findings"] if f["code"] == "manual_registration"
+    )
+    assert "MEMTOMEM_EXTRA_TOOLS" in finding["coverage_warning"]
+    assert "private" not in result.output
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        None,
+        [],
+        {"MEMTOMEM_EXTRA_TOOLS": 42},
+        {"MEMTOMEM_EXTRA_TOOLS": "other, mem_update_coverage , more"},
+    ],
+)
+def test_no_hint_for_invalid_or_present_setting(sandbox, env):
+    manual(sandbox, entry={"command": "memtomem-server", "env": env})
+    assert not any(f.get("coverage_warning") for f in checks.inspect_claude_mcp().findings)
+
+
+def test_plain_doctor_checks_files_without_client_inventory(sandbox, monkeypatch):
+    monkeypatch.setenv("CODEX_HOME", str(sandbox.home))
+    monkeypatch.setenv("KIMI_CODE_HOME", str(sandbox.home))
+    monkeypatch.setenv("MEMTOMEM_EXTRA_TOOLS", "mem_update_coverage")
+    entry = {"command": "memtomem-server"}
+    write(sandbox.project / ".mcp.json", {"mcpServers": {"memtomem": entry}})
+    write(
+        sandbox.home / "mcp.json",
+        {"mcpServers": {"memtomem": entry, "other": {"command": "other"}}},
+    )
+    config = sandbox.home / "config.toml"
+    config.write_text(
+        '[mcp_servers.memtomem]\ncommand="memtomem-server"\n[mcp_servers.memtomem.tools.read]\napproval_mode="auto"\n',
+        encoding="utf-8",
+    )
+    original = config.read_bytes()
+    result = CliRunner().invoke(cli, ["doctor", "--json"])
+    assert result.exit_code == 0, result.output
+    check = next(
+        c for c in json.loads(result.output)["checks"] if c["name"] == "mcp-update-coverage"
+    )
+    assert check["status"] == "warn"
+    assert check["detail"].count("MEMTOMEM_EXTRA_TOOLS") == 3
+    assert ".mcp.json" in check["detail"] and "Kimi Code" in check["detail"]
+    assert "[mcp_servers.memtomem.env]" in check["detail"]
+    assert sandbox.calls == []
+    assert config.read_bytes() == original
+
+
+def test_init_already_exists_race_shows_hint_once(sandbox, monkeypatch, capsys):
+    from .test_init_cmd import _make_init_state
+
+    state = _make_init_state(sandbox.home)
+    state["mcp_choice"] = 1
+
+    def register(*args, **kwargs):
+        manual(sandbox)
+        return SimpleNamespace(returncode=1, stderr="already exists")
+
+    monkeypatch.setattr(init_cmd, "_run", register)
+    init_cmd._write_config_and_summary(state, sandbox.home)
+    assert capsys.readouterr().out.count("MEMTOMEM_EXTRA_TOOLS") == 1

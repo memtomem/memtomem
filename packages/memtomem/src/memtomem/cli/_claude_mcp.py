@@ -94,6 +94,68 @@ def _mapping(data: dict, key: str, report: Report, label: str) -> dict:
     return value
 
 
+def _has_read_from_folder(row: dict) -> bool:
+    """Return True when Claude reports reading the plugin from a local folder."""
+    if "readFromFolder" not in row:
+        return False
+    value = row["readFromFolder"]
+    if value is None:
+        return False
+    if isinstance(value, str):
+        return bool(value.strip())
+    return True
+
+
+def _read_known_marketplaces(config_dir: Path, report: Report) -> dict | None:
+    local = Report()
+    data = _object(config_dir / "plugins/known_marketplaces.json", local, "Claude marketplaces")
+    report.snapshots.update(local.snapshots)
+    report.findings.extend(local.findings)
+    report.complete &= local.complete
+    return data if local.complete else None
+
+
+def _is_directory_marketplace_plugin(
+    row: dict,
+    marketplaces: dict | None,
+    marketplaces_loaded: bool,
+    config_dir: Path,
+    report: Report,
+) -> tuple[bool, dict | None, bool]:
+    """Return whether the plugin is loaded from a local directory marketplace."""
+    if _has_read_from_folder(row):
+        report.unknown(
+            "memtomem plugin is read from a local directory marketplace; "
+            "manage its MCP configuration manually and verify `/mcp`."
+        )
+        return True, marketplaces, marketplaces_loaded
+    if not marketplaces_loaded:
+        marketplaces = _read_known_marketplaces(config_dir, report)
+        marketplaces_loaded = True
+    if marketplaces is None:
+        return True, marketplaces, marketplaces_loaded
+    identity = row.get("id")
+    if not isinstance(identity, str) or "@" not in identity:
+        return False, marketplaces, marketplaces_loaded
+    entry = marketplaces.get(identity.split("@", 1)[1])
+    if entry is None:
+        return False, marketplaces, marketplaces_loaded
+    if not isinstance(entry, dict):
+        report.unknown("Claude marketplace metadata must be an object.")
+        return True, marketplaces, marketplaces_loaded
+    source = entry.get("source")
+    if source is not None and not isinstance(source, dict):
+        report.unknown("Claude marketplace source must be an object.")
+        return True, marketplaces, marketplaces_loaded
+    if isinstance(source, dict) and source.get("source") == "directory":
+        report.unknown(
+            "memtomem plugin is read from a local directory marketplace; "
+            "manage its MCP configuration manually and verify `/mcp`."
+        )
+        return True, marketplaces, marketplaces_loaded
+    return False, marketplaces, marketplaces_loaded
+
+
 def _plugin_servers(path: Path, report: Report) -> dict | None:
     """Distinguish an omitted/empty bundle from a failed local parse.
 
@@ -256,7 +318,24 @@ def _effective_plugins(cwd: Path, report: Report) -> list[dict]:
     return list(selected.values())
 
 
-def _inspect_claude_mcp() -> Report:
+def coverage_warning(entry: dict, location: str, *, codex_name: str | None = None) -> str | None:
+    """Describe only the explicit setting, never the running server's tool list."""
+    env = entry.get("env", {})
+    extra = env.get("MEMTOMEM_EXTRA_TOOLS", "") if isinstance(env, dict) else None
+    if not isinstance(extra, str) or "mem_update_coverage" in map(str.strip, extra.split(",")):
+        return None
+    fix = """Add "MEMTOMEM_EXTRA_TOOLS": "mem_update_coverage" to this entry's env"""
+    if codex_name is not None:
+        name = codex_name if re.fullmatch(r"[a-zA-Z0-9_-]+", codex_name) else "<server>"
+        fix = f'Set MEMTOMEM_EXTRA_TOOLS = "mem_update_coverage" in [mcp_servers.{name}.env]'
+    return (
+        f"{location}: this entry does not explicitly list mem_update_coverage. "
+        f"{fix} or append the tool name to the existing comma-separated list. "
+        "Inherited settings or full tool mode may already expose the tool."
+    )
+
+
+def _inspect_claude_mcp(*, manual_only: bool = False) -> Report:
     """Inspect the current project and account, including prospective install risk."""
     report = Report()
     cwd = Path.cwd().resolve()
@@ -374,9 +453,18 @@ def _inspect_claude_mcp() -> Report:
         if state == "configured" and _has_tool_policy(entry):
             report.unknown("Manual memtomem tool policy needs effective-configuration review.")
             state = "unclassified"
+        # Plain doctor also checks .mcp.json as a standalone client file,
+        # independently of Claude's approval of that project.
+        warning = None
+        if state == "configured" or (
+            manual_only and state == "pending_approval" and _launch(entry) is not None
+        ):
+            location = ".mcp.json" if scope == "project" else f"Claude {scope}"
+            warning = coverage_warning(entry, f"{location} ({safe_name})")
         report.add(
             "manual_registration",
             "Manual memtomem registration found.",
+            coverage_warning=warning,
             name=safe_name,
             scope=scope,
             state=state,
@@ -394,11 +482,23 @@ def _inspect_claude_mcp() -> Report:
             continue
         manual.append((name, entry))
 
+    if manual_only:
+        return report
+
     plugins: list[dict] = []
     skills_only = False
+    unverified_enabled_plugin = False
+    marketplaces: dict | None = None
+    marketplaces_loaded = False
     for row in _effective_plugins(cwd, report):
         if row.get("enabled") is False:
             report.add("plugin_disabled", "memtomem plugin is disabled.")
+            continue
+        is_local_dir, marketplaces, marketplaces_loaded = _is_directory_marketplace_plugin(
+            row, marketplaces, marketplaces_loaded, config_dir, report
+        )
+        if is_local_dir:
+            unverified_enabled_plugin = True
             continue
         install_path = row.get("installPath")
         if (
@@ -407,6 +507,7 @@ def _inspect_claude_mcp() -> Report:
             or not Path(install_path).is_absolute()
         ):
             report.unknown("memtomem plugin installation path unavailable.")
+            unverified_enabled_plugin = True
             continue
         manifest = _object(
             Path(install_path) / ".claude-plugin/plugin.json",
@@ -416,13 +517,16 @@ def _inspect_claude_mcp() -> Report:
         )
         if manifest.get("name") != "memtomem":
             report.unknown("memtomem plugin manifest identity is unsupported.")
+            unverified_enabled_plugin = True
             continue
         if manifest.get("mcpServers", "./.mcp.json") != "./.mcp.json":
             report.unknown("Custom memtomem plugin MCP manifest needs manual review.")
+            unverified_enabled_plugin = True
             continue
         plugin_path = Path(install_path) / ".mcp.json"
         servers = _plugin_servers(plugin_path, report)
         if servers is None:
+            unverified_enabled_plugin = True
             continue
         if not servers:
             report.plugin_paths.append(plugin_path)
@@ -437,9 +541,11 @@ def _inspect_claude_mcp() -> Report:
         entry = servers.get("memtomem")
         if len(servers) != 1 or not isinstance(entry, dict) or _launch(entry) is None:
             report.unknown("memtomem plugin launch configuration is unsupported.")
+            unverified_enabled_plugin = True
             continue
         if _has_tool_policy(entry):
             report.unknown("Plugin MCP tool policy needs effective-configuration review.")
+            unverified_enabled_plugin = True
             continue
         report.plugin_paths.append(plugin_path)
         # /mcp can disable the bundled server without disabling its plugin.
@@ -480,7 +586,7 @@ def _inspect_claude_mcp() -> Report:
         }
     )
     for _, entry in manual:
-        if skills_only and not plugins:
+        if (skills_only or unverified_enabled_plugin) and not plugins:
             continue
         if _launch(entry) is None:
             continue
@@ -510,9 +616,9 @@ def _inspect_claude_mcp() -> Report:
     return report
 
 
-def inspect_claude_mcp() -> Report:
+def inspect_claude_mcp(*, manual_only: bool = False) -> Report:
     try:
-        return _inspect_claude_mcp()
+        return _inspect_claude_mcp(manual_only=manual_only)
     except (OSError, ValueError, RuntimeError):
         report = Report()
         report.unknown("Claude configuration paths could not be inspected safely.")
@@ -532,6 +638,8 @@ def emit_report(report: Report, *, as_json: bool = False, client: str = "claude"
             else ""
         )
         click.echo(f"  {finding['message']}{label}")
+        if warning := finding.get("coverage_warning"):
+            click.echo(f"    Warning: {warning}")
         for detail in ("path", "backup"):
             if detail in finding:
                 click.echo(f"    {detail}: {finding[detail]}")
@@ -561,7 +669,7 @@ def emit_report(report: Report, *, as_json: bool = False, client: str = "claude"
                 click.echo(f"  To keep the manual setup instead: {finding['uninstall_command']}")
 
 
-def preflight() -> bool:
+def preflight(*, registration: bool = False) -> bool:
     """Return whether to register; preserve existing setups and refuse unknowns."""
     report = inspect_claude_mcp()
     if not report.complete or report.current_risk:
@@ -574,6 +682,10 @@ def preflight() -> bool:
         click.echo(
             "  Claude Code: memtomem is already configured — additional MCP registration skipped. Verify the connection in /mcp."
         )
+        if registration:
+            for finding in report.findings:
+                if warning := finding.get("coverage_warning"):
+                    click.echo(f"  Warning: {warning}")
         return False
     if any(
         row["code"] in {"manual_registration", "plugin_server_disabled"} for row in report.findings

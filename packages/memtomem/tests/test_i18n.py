@@ -170,17 +170,14 @@ class TestLocaleFiles:
     def test_wiki_dirty_tip_remediation_is_tier_portable(
         self, en: dict[str, str], ko: dict[str, str]
     ) -> None:
-        """The nav dirty-dot tooltip must lead with ``mm wiki commit`` —
-        the remediation that works on every tier. The web Commit button is
-        dev-mode-only (wiki write routes mount in dev), so a wording that
-        ONLY points at the Wiki section sends prod users to an affordance
-        that does not exist (0629 wiki-audit backlog f)."""
+        """Guide both notices to the per-artifact CLI even outside dev mode."""
         for name, data in [("en", en), ("ko", ko)]:
-            tip = data["settings.nav.ctx_wiki_dirty_tip"]
-            assert "mm wiki commit" in tip, (
-                f"{name}.json settings.nav.ctx_wiki_dirty_tip must name the "
-                f"tier-portable `mm wiki commit` remediation; got: {tip!r}"
-            )
+            for key in ("settings.nav.ctx_wiki_dirty_tip", "settings.ctx.wiki_install_uncommitted"):
+                tip = data[key]
+                assert "mm wiki <type> commit <name>" in tip, (
+                    f"{name}.json {key} must include the artifact type and name: {tip!r}"
+                )
+                assert "mm wiki commit" not in tip
 
     def test_wiki_behind_tip_remediation_is_runnable(
         self, en: dict[str, str], ko: dict[str, str]
@@ -568,6 +565,21 @@ class TestNoHardcodedStrings:
             f"Found re-introduced #698 empty-state literals in app.js: {bad}. "
             "Use t('tags.empty_msg') / t('tags.empty_hint') instead."
         )
+
+    def test_no_hardcoded_search_empty_states(self) -> None:
+        """The Search tab's empty, no-result and failure states rendered in
+        English under the Korean locale (seen on the web demo). They must go
+        through ``t('search.empty_text')`` / ``t('search.no_results')`` /
+        ``t('search.no_results_hint')`` / ``t('search.failed')``."""
+        text = (_STATIC_JS_DIR / "app.js").read_text(encoding="utf-8")
+        forbidden = [
+            "'Enter a query to search'",
+            "'No results found'",
+            "'Try different keywords or filters'",
+            "'Search failed'",
+        ]
+        bad = [s for s in forbidden if s in text]
+        assert not bad, f"Found hardcoded Search empty-state literals in app.js: {bad}"
 
     def test_embedding_mismatch_keys_present(self, en: dict[str, str], ko: dict[str, str]) -> None:
         """The embedding-mismatch banner (#976) must route through locale
@@ -1422,7 +1434,11 @@ class TestNoHardcodedStrings:
             )
 
         ko_desc = ko["settings.ctx.wiki_desc"]
-        if "~/.memtomem-wiki" not in ko_desc or "분리된 git 라이브러리" not in ko_desc:
+        if (
+            "~/.memtomem-wiki" not in ko_desc
+            or "분리된 Git 저장소" not in ko_desc
+            or "~/.memtomem" not in ko_desc.replace("~/.memtomem-wiki", "")
+        ):
             missing.append(f"  ko wiki_desc must frame ~/.memtomem-wiki as separate: {ko_desc!r}")
         if "현재 프로젝트의 .memtomem/ 저장소" not in ko_desc:
             missing.append(
@@ -1736,10 +1752,13 @@ class TestNoHardcodedStrings:
             for attr in [
                 f'data-i18n="home.action.{action}"',
                 f'data-i18n-title="home.action.{action}_title"',
-                f'data-i18n-aria-label="home.action.{action}_title"',
             ]:
                 if attr not in tag:
                     bad.append(f"  id={el_id!r} missing attribute: {attr}")
+            # The visible label is the accessible name (WCAG 2.5.3 Label in
+            # Name); the longer ``_title`` text stays a tooltip/description.
+            if "aria-label" in tag:
+                bad.append(f"  id={el_id!r} must not override its visible label with aria-label")
 
         for locale_name, locale in [("en", en), ("ko", ko)]:
             for action in ids:

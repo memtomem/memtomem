@@ -58,13 +58,39 @@ def _stub_skills_list(page) -> None:
     )
 
 
+def _wait_for_skills_section_ready(page, scope: str | None = None) -> None:
+    """Wait until ``loadCtxList('skills')`` has populated ``data-canonical-count``.
+
+    ``loadCtxList`` clears ``sectionEl.dataset.canonicalCount`` synchronously
+    and restores it inside ``_ctxRefreshSectionState`` once the scope-group
+    fetch finishes; clicking Push before then reads ``'0'`` (#3976).
+    """
+    scope_clause = (
+        f" && Boolean(document.querySelector("
+        f"'#ctx-control-bar .ctx-tier-filter button[data-scope={json.dumps(scope)}].active'))"
+        if scope is not None
+        else ""
+    )
+    page.wait_for_function(
+        "() => {"
+        "  const groups = document.querySelectorAll('#ctx-skills-list .ctx-scope-group').length;"
+        "  const section = document.getElementById('settings-ctx-skills');"
+        "  return groups > 0 && Boolean(section && section.dataset.canonicalCount !== undefined)"
+        f"{scope_clause};"
+        "}",
+        timeout=5_000,
+    )
+
+
 def _open_skills_list(page) -> None:
     page.evaluate("() => activateTab('settings')")
     page.evaluate("() => switchSettingsSection('ctx-skills')")
-    page.wait_for_function(
-        "() => document.querySelectorAll('#ctx-skills-list .ctx-scope-group').length > 0",
-        timeout=5_000,
-    )
+    _wait_for_skills_section_ready(page)
+
+
+def _switch_skills_tier(page, scope: str) -> None:
+    page.locator(f"#ctx-control-bar .ctx-tier-filter button[data-scope='{scope}']").click()
+    _wait_for_skills_section_ready(page, scope=scope)
 
 
 def test_section_sync_confirm_names_artifact_count(page, mm_web_url: str) -> None:
@@ -140,7 +166,7 @@ def test_section_sync_confirm_shows_impact_and_overwrite_warning(page, mm_web_ur
     assert page.locator("#confirm-warning").is_hidden()
 
 
-def test_push_runtime_selection_survives_retries_then_resets(page, mm_web_url: str) -> None:
+def _run_push_runtime_selection_flow(page, mm_web_url: str) -> None:
     install_default_stubs(page)
     _stub_skills_list(page)
     replies = iter(
@@ -159,8 +185,9 @@ def test_push_runtime_selection_survives_retries_then_resets(page, mm_web_url: s
     page.goto(mm_web_url)
     _open_skills_list(page)
     push = page.locator("#settings-ctx-skills .ctx-sync-btn")
-    page.locator("#ctx-control-bar .ctx-tier-filter button[data-scope='user']").click()
+    _switch_skills_tier(page, "user")
     push.click()
+    page.wait_for_selector("#confirm-modal:not([hidden])", timeout=2_000)
     choices = page.get_by_role("group", name="Runtimes")
     for name in ("Claude Code", "Antigravity", "Codex", "Kimi"):
         choices.get_by_role("checkbox", name=name, exact=True).uncheck()
@@ -180,14 +207,41 @@ def test_push_runtime_selection_survives_retries_then_resets(page, mm_web_url: s
         assert "target_scope=user" in post.value.url
         assert post.value.post_data_json == {"runtimes": ["claude", "codex"], **flags}
 
-    page.locator("#ctx-control-bar .ctx-tier-filter button[data-scope='project_shared']").click()
+    # Wait for the sync completion handler (toast + loadCtxList) before
+    # switching back so its post-sync reload cannot race the tier switch.
+    page.wait_for_selector("#toast-container .toast.toast-success", timeout=4_000)
+    _switch_skills_tier(page, "project_shared")
     push.click()
+    page.wait_for_selector("#confirm-modal:not([hidden])", timeout=2_000)
     assert choices.get_by_role("checkbox", name="Kimi").is_checked()
     with page.expect_request(
         lambda req: "/skills/sync" in req.url and req.method == "POST"
     ) as post:
         ok.click()
     assert post.value.post_data is None
+
+
+def test_push_runtime_selection_survives_retries_then_resets(page, mm_web_url: str) -> None:
+    _run_push_runtime_selection_flow(page, mm_web_url)
+
+
+def test_push_runtime_selection_handles_slow_tier_reload(page, mm_web_url: str) -> None:
+    """Delaying GET /api/context/skills forces the #3976 reload window between
+    switching tiers and clicking Push."""
+    page.add_init_script(
+        "() => {"
+        "  const origFetch = window.fetch.bind(window);"
+        "  window.fetch = async (input, init) => {"
+        "    const url = typeof input === 'string' ? input : (input && input.url) || '';"
+        "    const method = ((init && init.method) || 'GET').toUpperCase();"
+        "    if (method === 'GET' && url.includes('/api/context/skills')) {"
+        "      await new Promise((r) => setTimeout(r, 80));"
+        "    }"
+        "    return origFetch(input, init);"
+        "  };"
+        "}"
+    )
+    _run_push_runtime_selection_flow(page, mm_web_url)
 
 
 def test_import_confirm_names_destination_and_dry_run_preview(page, mm_web_url: str) -> None:

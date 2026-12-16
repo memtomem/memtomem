@@ -62,9 +62,9 @@ class TestExtractQueryEntities:
         ]
 
     def test_technology_needs_word_boundary(self):
-        # The extractor's known-tech scan is a plain substring `find`, so "git"
-        # hits inside "digit". Query-side that would be a phantom third of the
-        # coverage denominator.
+        # "git" inside "digit" would be a phantom third of the coverage
+        # denominator. The extractor's known-tech scan and the query-side
+        # re-check both require a whole word.
         assert extract_query_entities("digit parsing", ["technology"]) == []
         assert extract_query_entities("git rebase", ["technology"]) == [("technology", "git")]
 

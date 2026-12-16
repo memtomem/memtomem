@@ -381,17 +381,33 @@ _MEMORY = "memory"
 _RELATIVE = "relative"
 _UNEXPANDABLE = "unexpandable"
 _NUL = "nul"
+_DIRECTORY = "directory"
+
+
+def _is_directory_target(path: Path) -> bool:
+    """True when *path* is an existing directory, a link to one, or a junction."""
+    try:
+        if path.is_junction():
+            return True
+    except OSError:
+        pass
+    try:
+        return stat.S_ISDIR(os.stat(path, follow_symlinks=True).st_mode)
+    except OSError:
+        return False
 
 
 def _configured_db_path(configured: Path | str) -> Path:
     """The database file a loaded ``storage.sqlite_path`` names, or raise.
 
-    A ``file:`` URI, ``:memory:``, a relative path and a path whose ``~user``
-    cannot be expanded are refused rather than replaced by the default store:
-    with a custom path configured the default store is not part of the
-    inventory, so substituting it would make a store the config never selected
-    deletable. Expansion happens here, outside the loader's ``except``, so a
-    failure to expand is not taken for an unreadable config.
+    A ``file:`` URI, ``:memory:``, a relative path, a path whose ``~user``
+    cannot be expanded and an existing directory (or link/junction to one)
+    are refused rather than replaced by the default store or deleted as a
+    database: with a custom path configured the default store is not part of
+    the inventory, so substituting it would make a store the config never
+    selected deletable, and staging a directory as the database would
+    ``rmtree`` its contents. Expansion happens here, outside the loader's
+    ``except``, so a failure to expand is not taken for an unreadable config.
     """
     from memtomem._store_identity import is_file_uri_target
 
@@ -414,6 +430,8 @@ def _configured_db_path(configured: Path | str) -> Path:
         raise _StorePathRefused(_FILE_URI)
     if not expanded.is_absolute():
         raise _StorePathRefused(_RELATIVE)
+    if _is_directory_target(expanded):
+        raise _StorePathRefused(_DIRECTORY)
     return expanded
 
 
@@ -440,7 +458,10 @@ def _load_config_safely() -> tuple[Path, str | None]:
         load_config_overrides(cfg, migrate=False)
         configured = cfg.storage.sqlite_path
     except Exception as exc:  # broad: uninstall must never abort on config
-        return _DEFAULT_STATE_DIR / _DEFAULT_DB_NAME, f"{type(exc).__name__}: {exc}"
+        default_db = _DEFAULT_STATE_DIR / _DEFAULT_DB_NAME
+        if _is_directory_target(default_db):
+            raise _StorePathRefused(_DIRECTORY) from exc
+        return default_db, f"{type(exc).__name__}: {exc}"
     return _configured_db_path(configured), None
 
 
@@ -453,6 +474,7 @@ def _refuse_store_path(kind: str) -> None:
         "directory memtomem ran in",
         _UNEXPANDABLE: "cannot be expanded to a path",
         _NUL: "contains a NUL character, which no file name can hold",
+        _DIRECTORY: "names a directory, not a database file",
     }[kind]
     click.secho(f"storage.sqlite_path {what}. Refusing to delete state.", fg="red")
     from memtomem.config import env_binding_owning

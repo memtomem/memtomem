@@ -208,10 +208,15 @@ def _cfg_value(section: object, model: type, name: str):
 
 
 def _build_config_response(
-    cfg, *, mtime_ns: int = -1, reload_error: str | None = None
+    cfg,
+    *,
+    mtime_ns: int = -1,
+    reload_error: str | None = None,
+    storage: object | None = None,
 ) -> ConfigResponse:
     """Build ConfigResponse from a Mem2MemConfig instance."""
     from memtomem.config import EmbeddingConfig, IndexingConfig
+    from memtomem.storage.sqlite_helpers import open_storage_db_path
 
     return ConfigResponse(
         embedding=ConfigEmbeddingOut(
@@ -230,7 +235,7 @@ def _build_config_response(
         ),
         storage=ConfigStorageOut(
             backend=cfg.storage.backend,
-            sqlite_path=str(Path(cfg.storage.sqlite_path).expanduser().resolve()),
+            sqlite_path=str(open_storage_db_path(storage, cfg.storage.sqlite_path)),
             collection_name=cfg.storage.collection_name,
         ),
         search=ConfigSearchOut(
@@ -317,11 +322,13 @@ async def get_config_endpoint(
         logger.warning("reload_if_stale raised unexpectedly during GET /config", exc_info=True)
 
     cfg = app.state.config if getattr(app.state, "config", None) is not None else config
+    live_storage = getattr(app.state, "storage", None) or storage
     err = hr.get_reload_error(app)
     return _build_config_response(
         cfg,
         mtime_ns=hr.get_config_mtime_ns(),
         reload_error=err.message if err is not None else None,
+        storage=live_storage,
     )
 
 
@@ -463,6 +470,33 @@ async def _rebuild_fts_for_patch(app, storage, hr, receipt) -> ConfigFtsRebuildS
     return ConfigFtsRebuildSummary(tokenizer=built, rebuilt_rows=count, warning=fallback)
 
 
+async def _reconfigure_watcher_for_patch(app, *, persisted: bool) -> None:
+    """Make the running file watcher admit the new ``supported_extensions``.
+
+    Reads the live config: a lock-free read can reload a newer one from disk
+    while the PATCH waits on the FTS rebuild.
+    """
+    watcher = getattr(app.state, "file_watcher", None)
+    if watcher is None:
+        return
+    try:
+        await watcher.reconfigure(app.state.config.indexing)
+    except Exception as exc:
+        logger.exception("Could not reconfigure the file watcher")
+        advice = (
+            "Retry or restart mm web."
+            if persisted
+            else "Send the same change again. It was not saved, so restarting mm web drops it."
+        )
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "indexing.supported_extensions was applied, but the file watcher could not be "
+                f"updated. {advice}"
+            ),
+        ) from exc
+
+
 @router.patch("/config", response_model=ConfigPatchResponse)
 async def patch_config(
     req: ConfigPatchRequest,
@@ -479,6 +513,7 @@ async def patch_config(
     tokenizer_changed = False
     fts_rebuild: ConfigFtsRebuildSummary | None = None
     onnx_batch_changed = False
+    extensions_changed = False
     rerank_changed = False
     # Deferred live-fanout state (#1567): the reranker swap and tokenizer/FTS
     # rebuild are held back until AFTER a successful persist so a persist
@@ -658,6 +693,9 @@ async def patch_config(
                             tokenizer_changed = True
                         if full_key == "embedding.onnx_batch_size" and old_val != coerced:
                             onnx_batch_changed = True
+                        # A same-value save retries a watcher update that failed.
+                        if full_key == "indexing.supported_extensions":
+                            extensions_changed = True
 
                         old_show = str(old_val)
                         new_show = str(coerced)
@@ -742,6 +780,8 @@ async def patch_config(
                     # swap or the rebuild does.
                     if applied or rerank_changed:
                         search_pipeline.invalidate_cache()
+                    if extensions_changed:
+                        await _reconfigure_watcher_for_patch(request.app, persisted=persist)
     except TimeoutError:
         raise HTTPException(503, "Config update timed out — another update may be in progress")
 

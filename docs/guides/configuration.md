@@ -1719,7 +1719,7 @@ The keys may come either from the config surface above or from the Langfuse SDK'
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `MEMTOMEM_TOOL_MODE` | `core` | Which MCP names are exposed: `core` (9), `standard` (39 incl. `mem_do`), `full` (95 tools) |
+| `MEMTOMEM_TOOL_MODE` | `core` | Which MCP names are exposed: `core` (9), `standard` (39 incl. `mem_do`), `full` (96 tools) |
 | `MEMTOMEM_EXTRA_TOOLS` | *(unset)* | Comma-separated registered tool names exposed individually on top of the mode (no effect in `full`). A deployment that launches the server lists the tool its skill needs, so the skill's own allowlist can name it instead of being granted `mem_do`; the plugins' bundled server configurations set `mem_update_coverage`, which their `harvest` workflow needs outside `topic` mode, and so does every registration `mm init --mcp` writes (the `mm init` of memtomem 0.7.2 and earlier did not); a hand-written entry, or one an older `mm init` wrote, has to add it. If you also set it in the environment your MCP client inherits, use the same combined list (your names plus `mem_update_coverage`) in both places, or unset the inherited one and keep the combined list in the entry. Deployment configuration, not an authorization boundary: an unknown name is logged and ignored, and the surface only ever gains registered names. |
 
 In `core` mode, use `mem_do(action="...", params={...})` to access any non-core action; `mem_do(action="help")` lists them. Fewer tools means less context usage for AI agents.
@@ -1800,8 +1800,8 @@ carry the `MEMTOMEM_` prefix.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `MEMTOMEM_LOG_LEVEL` | `INFO` | `memtomem-server` log level (`DEBUG`, `INFO`, `WARNING`, ...) |
-| `MEMTOMEM_LOG_FORMAT` | `text` | `memtomem-server` log format: `text` or `json` |
+| `MEMTOMEM_LOG_LEVEL` | `INFO` | `memtomem-server` and `mm web` log level (`DEBUG`, `INFO`, `WARNING`, ...). In `mm web`, `DEBUG` adds one `web.request` line per `/api` request |
+| `MEMTOMEM_LOG_FORMAT` | `text` | `memtomem-server` and `mm web` log format: `text` or `json` |
 | `MEMTOMEM_WIKI_PATH` | `~/.memtomem-wiki` | Override the wiki store location (ADR-0008) |
 | `MEMTOMEM_FASTEMBED_CACHE` | `~/.memtomem/cache/fastembed` | Select ONNX / `fastembed` model snapshot storage (also selectable with `FASTEMBED_CACHE_PATH`). Xet cache data stays at `HF_XET_CACHE` (default `HF_HOME/xet/`), with logs normally in its `logs/` directory; memtomem preserves Hugging Face defaults. See [Embeddings](embeddings.md#onnx-local-no-server) for log-only relocation. |
 | `MEMTOMEM_INDEX_DEBOUNCE_QUEUE` | `~/.memtomem/index_debounce_queue.json` | Test-only override of the file-watcher debounce queue file path; not meant for normal use |

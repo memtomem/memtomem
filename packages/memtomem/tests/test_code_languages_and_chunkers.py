@@ -485,6 +485,48 @@ class TestConfigAndEngineContracts:
         warnings_text = "\n".join(r.getMessage() for r in caplog.records)
         assert "falling back to defaults" in warnings_text
 
+    @pytest.mark.parametrize("saved", [[], [""]])
+    def test_config_json_load_keeps_an_empty_list_empty(
+        self,
+        saved: list[str],
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        # A list saved empty admitted no file to a directory scan or a watcher event
+        # before reserved suffixes were filtered at load; it must not widen to the
+        # defaults on upgrade.
+        _WARNED_DROPPED_EXTENSIONS.clear()
+        mem_dir = tmp_path / "notes"
+        mem_dir.mkdir()
+        (mem_dir / "note.md").write_text("# kept out\n", encoding="utf-8")
+        override = tmp_path / "config.json"
+        override.write_text(
+            json.dumps(
+                {"indexing": {"memory_dirs": [str(mem_dir)], "supported_extensions": saved}}
+            ),
+            encoding="utf-8",
+        )
+        monkeypatch.setattr("memtomem.config._CONFIG_OVERRIDE_PATH", override)
+        cfg = Mem2MemConfig()
+        with caplog.at_level(logging.WARNING, logger="memtomem.config"):
+            load_config_overrides(cfg, migrate=False)
+        assert cfg.indexing.memory_dirs == [mem_dir]
+        assert cfg.indexing.supported_extensions == frozenset()
+        assert "falling back to defaults" not in caplog.text
+        engine = IndexEngine(storage=None, embedder=None, config=cfg.indexing)  # type: ignore[arg-type]
+        assert engine.discover_indexable_files(mem_dir, True, path_scope="explicit") == []
+        loop = asyncio.new_event_loop()
+        try:
+            q: asyncio.Queue[Path] = asyncio.Queue()
+            handler = _MarkdownEventHandler(q, loop, engine.active_extensions())
+            loop.run_until_complete(asyncio.sleep(0))
+            handler._enqueue(str(mem_dir / "note.md"))
+            loop.run_until_complete(asyncio.sleep(0))
+            assert q.empty()
+        finally:
+            loop.close()
+
     def test_config_json_load_drops_reserved_without_losing_memory_dirs(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:

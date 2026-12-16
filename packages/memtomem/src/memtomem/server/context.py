@@ -69,17 +69,19 @@ async def _stop_quietly(resource: object | None, stage: str) -> bool:
 
 
 def _same_tier(left: object, right: object) -> bool:
-    """Compare one tier of index roots, ignoring how each was spelled.
+    """Compare one tier of index roots, preserving case while expanding ``~``.
 
     The saved config collapses the home prefix to ``~`` and stores strings,
     while a live ``IndexingConfig`` may hold ``Path`` objects — so the same
     directory arrives in two shapes. Normalizing the way
     ``IndexingConfig.all_index_roots`` does (plus ``expanduser``) keeps a
     round-trip through disk from reading as a change and triggering a
-    pointless re-watch on every tool call.
+    pointless re-watch on every tool call. Comparing the normalized strings
+    rather than ``Path`` objects keeps ``WindowsPath`` case-folding from
+    masking a case-only root replacement on a case-sensitive directory (#4090).
     """
-    return [Path(d).expanduser() for d in left] == [  # type: ignore[union-attr]
-        Path(d).expanduser()
+    return [str(Path(d).expanduser()) for d in left] == [  # type: ignore[union-attr]
+        str(Path(d).expanduser())
         for d in right  # type: ignore[union-attr]
     ]
 
@@ -435,7 +437,16 @@ class AppContext:
         filesystems the fold merely makes two genuinely distinct files
         share a lock — needless serialization, never corruption.
         """
-        return str(path.expanduser().resolve()).casefold()
+        return AppContext.resolved_memory_file_lock_key(path.expanduser().resolve())
+
+    @staticmethod
+    def resolved_memory_file_lock_key(path: Path) -> str:
+        """:meth:`memory_file_lock_key` for a path that is already resolved.
+
+        An append passes the path its gates judged. Resolving it again would
+        follow a link swapped in since, and key the link's target (#4161).
+        """
+        return str(path).casefold()
 
     def get_memory_file_lock(self, path: Path | str) -> asyncio.Lock:
         """Return the per-file ``asyncio.Lock`` for ``path`` (issue #1570).
@@ -444,8 +455,9 @@ class AppContext:
         read → rewrite → re-index → rollback span so concurrent MCP CRUD
         tools cannot lose updates or splice over a stale line range.
         ``path`` may be a ``Path`` (canonicalized here) or a ``str`` that
-        MUST already come from :meth:`memory_file_lock_key` — passing a raw
-        string path would silently key a second lock for the same file.
+        MUST already come from :meth:`memory_file_lock_key` or
+        :meth:`resolved_memory_file_lock_key` — passing a raw string path
+        would silently key a second lock for the same file.
         Get-or-create is race-free: a single event loop never suspends
         between the ``dict`` read and write below.
 
@@ -1270,8 +1282,13 @@ class AppContext:
         """
         from memtomem._instance_registry import RegisteredInstance, register_instance
         from memtomem._settlement import settle_shielded_result
+        from memtomem.storage.sqlite_helpers import open_storage_identity_path
 
-        db_path = Path(comp.config.storage.sqlite_path).expanduser().resolve()
+        db_path = open_storage_identity_path(
+            getattr(comp, "storage", None), comp.config.storage.sqlite_path
+        )
+        if db_path is None:
+            return
         future = asyncio.ensure_future(asyncio.to_thread(register_instance, db_path))
         result, cancelled = await settle_shielded_result(future, what="instance registration")
         if isinstance(result, RegisteredInstance):

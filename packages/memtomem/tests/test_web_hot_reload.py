@@ -36,7 +36,7 @@ from httpx import ASGITransport, AsyncClient
 
 from memtomem.web import hot_reload as _hot_reload
 from memtomem.web.app import create_app
-from .helpers import init_git_repo, set_home
+from .helpers import init_git_repo, set_home, write_new_revision
 
 
 # ---------------------------------------------------------------------------
@@ -44,27 +44,17 @@ from .helpers import init_git_repo, set_home
 # ---------------------------------------------------------------------------
 
 
-def _bump_mtime(path: Path) -> None:
-    """Force mtime_ns to move forward — needed on filesystems where two
-    consecutive writes can land in the same ns bucket on fast hardware."""
-    st = path.stat()
-    new_ns = st.st_mtime_ns + 1_000_000  # +1ms
-    os.utime(path, ns=(new_ns, new_ns))
-
-
 def _write_config(home: Path, data: dict[str, Any]) -> Path:
     cfg = home / ".memtomem" / "config.json"
     cfg.parent.mkdir(parents=True, exist_ok=True)
-    cfg.write_text(json.dumps(data), encoding="utf-8")
-    _bump_mtime(cfg)
+    write_new_revision(cfg, json.dumps(data))
     return cfg
 
 
 def _write_fragment(home: Path, name: str, data: dict[str, Any]) -> Path:
     frag = home / ".memtomem" / "config.d" / name
     frag.parent.mkdir(parents=True, exist_ok=True)
-    frag.write_text(json.dumps(data), encoding="utf-8")
-    _bump_mtime(frag)
+    write_new_revision(frag, json.dumps(data))
     return frag
 
 
@@ -205,6 +195,30 @@ async def test_patch_reload_does_not_migrate_legacy_config(
         assert not cfg.with_name(".config.json.lock").exists()
 
 
+def test_two_writes_in_one_clock_tick_get_different_signatures(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Every test here needs its second write to look newer than its first (#4190)."""
+    tick_ns = 1_700_000_000_000_000_000
+    real_write_text = Path.write_text
+
+    def _write_at_tick(self: Path, *args: Any, **kwargs: Any) -> int:
+        written = real_write_text(self, *args, **kwargs)
+        os.utime(self, ns=(tick_ns, tick_ns))
+        return written
+
+    monkeypatch.setattr(Path, "write_text", _write_at_tick)
+
+    cfg = _write_config(home, {"mmr": {"enabled": False}})
+    first_mtime_ns = cfg.stat().st_mtime_ns
+    first_signature = _hot_reload.current_signature()
+
+    _write_config(home, {"mmr": {"enabled": True}})
+
+    assert cfg.stat().st_mtime_ns > first_mtime_ns
+    assert _hot_reload.current_signature() != first_signature
+
+
 # ---------------------------------------------------------------------------
 # Test 1 — read-through reload on stale GET
 # ---------------------------------------------------------------------------
@@ -301,6 +315,133 @@ async def test_external_poll_interval_edit_waits_for_the_next_observer_build(
     (built_from,) = create.call_args.args
     assert built_from.watcher_poll_interval_ms == 2000
     assert watcher._observer is replacement
+
+
+def _watch_with(app, watcher_config) -> Any:
+    """Attach a running watcher to *app*, with a mock observer and a real handler."""
+    from memtomem.indexing.watcher import FileWatcher
+
+    watcher = FileWatcher(app.state.index_engine, watcher_config)
+    watcher._observer = MagicMock(name="observer")
+    watcher._observer_backend = "native"
+    watcher._handler = watcher._make_handler(asyncio.get_running_loop())
+    app.state.file_watcher = watcher
+    return watcher
+
+
+@pytest.mark.parametrize("persist", ["true", "false"])
+@pytest.mark.parametrize(
+    ("before", "after", "new_file"),
+    [([".md"], [".md", ".go"], "main.go"), ([], [".md"], "note.md")],
+    ids=["addition", "empty to non-empty"],
+)
+async def test_patch_supported_extensions_reaches_the_watcher(
+    home: Path, app, client: AsyncClient, before, after, new_file: str, persist: str
+):
+    _write_config(home, {"indexing": {"watcher_backend": "native", "supported_extensions": before}})
+    app.state.config = _hot_reload._build_fresh_config()
+    app.state.config_signature = _hot_reload.current_signature()
+    watcher = _watch_with(app, app.state.config.indexing)
+
+    watcher._handler._enqueue(str(home / new_file))
+    await asyncio.sleep(0)
+    assert watcher._queue.empty()
+
+    resp = await client.patch(
+        f"/api/config?persist={persist}", json={"indexing": {"supported_extensions": after}}
+    )
+    assert resp.status_code == 200, resp.text
+
+    watcher._handler._enqueue(str(home / new_file))
+    await asyncio.sleep(0)
+    assert watcher._queue.get_nowait() == home / new_file
+
+
+async def test_patch_keeps_the_watcher_on_a_config_reloaded_during_the_rebuild(
+    home: Path, app, client: AsyncClient
+):
+    watcher = _watch_with(app, app.state.config.indexing)
+
+    async def external_edit_then_read(**_kwargs) -> int:
+        _write_config(
+            home,
+            {
+                "indexing": {"watcher_backend": "native", "supported_extensions": [".rs"]},
+                "search": {"tokenizer": "kiwipiepy"},
+            },
+        )
+        assert (await client.get("/api/config")).status_code == 200
+        return 0
+
+    app.state.storage.rebuild_fts = AsyncMock(side_effect=external_edit_then_read)
+    app.state.storage.fts_tokenizer_effective = "kiwipiepy"
+    app.state.storage.fts_tokenizer = "kiwipiepy"
+
+    resp = await client.patch(
+        "/api/config?persist=true",
+        json={
+            "indexing": {"supported_extensions": [".md", ".go"]},
+            "search": {"tokenizer": "kiwipiepy"},
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    app.state.storage.rebuild_fts.assert_awaited_once()
+    assert app.state.config.indexing.supported_extensions == {".rs"}
+
+    for name in ("main.go", "lib.rs"):
+        watcher._handler._enqueue(str(home / name))
+    await asyncio.sleep(0)
+    assert watcher._queue.get_nowait() == home / "lib.rs"
+    assert watcher._queue.empty()
+
+
+@pytest.mark.parametrize(
+    ("persist", "advice"),
+    [
+        ("true", "Retry or restart mm web."),
+        ("false", "Send the same change again. It was not saved, so restarting mm web drops it."),
+    ],
+)
+async def test_patch_supported_extensions_reports_a_watcher_failure_and_retries(
+    home: Path, app, client: AsyncClient, persist: str, advice: str
+):
+    watcher = MagicMock(reconfigure=AsyncMock(side_effect=OSError("observer failed")))
+    app.state.file_watcher = watcher
+
+    async def patch_extensions():
+        return await client.patch(
+            f"/api/config?persist={persist}",
+            json={"indexing": {"supported_extensions": [".md", ".go"]}},
+        )
+
+    resp = await patch_extensions()
+    assert resp.status_code == 503
+    assert resp.json()["detail"] == (
+        "indexing.supported_extensions was applied, but the file watcher could not be updated. "
+        + advice
+    )
+    assert app.state.config.indexing.supported_extensions == {".md", ".go"}
+    if persist == "true":
+        saved = json.loads((home / ".memtomem" / "config.json").read_text(encoding="utf-8"))
+        assert sorted(saved["indexing"]["supported_extensions"]) == [".go", ".md"]
+    app.state.search_pipeline.invalidate_cache.assert_called_once_with()
+
+    watcher.reconfigure.side_effect = None
+    resp = await patch_extensions()
+    assert resp.status_code == 200, resp.text
+    assert watcher.reconfigure.await_count == 2
+
+
+async def test_patch_leaves_the_watcher_alone_when_extensions_do_not_change(
+    home: Path, app, client: AsyncClient
+):
+    watcher = MagicMock(reconfigure=AsyncMock())
+    app.state.file_watcher = watcher
+
+    resp = await client.patch("/api/config", json={"indexing": {"max_chunk_tokens": 384}})
+
+    assert resp.status_code == 200
+    watcher.reconfigure.assert_not_awaited()
 
 
 async def test_mem_init_tier_reaches_running_web_on_config_read(
@@ -673,8 +814,7 @@ async def test_invalid_json_surfaces_error_but_keeps_stale_config(
     app.state.config_signature = _hot_reload.current_signature()
 
     cfg_path = home / ".memtomem" / "config.json"
-    cfg_path.write_text('{"search":', encoding="utf-8")  # truncated JSON
-    _bump_mtime(cfg_path)
+    write_new_revision(cfg_path, '{"search":')  # truncated JSON
 
     resp = await client.get("/api/config")
     assert resp.status_code == 200
@@ -700,8 +840,7 @@ async def test_non_json_structural_error_also_surfaces(home: Path, app, client: 
     app.state.config_signature = _hot_reload.current_signature()
 
     cfg_path = home / ".memtomem" / "config.json"
-    cfg_path.write_text('["not", "a", "dict"]', encoding="utf-8")  # valid JSON, wrong shape
-    _bump_mtime(cfg_path)
+    write_new_revision(cfg_path, '["not", "a", "dict"]')  # valid JSON, wrong shape
 
     resp = await client.get("/api/config")
     assert resp.status_code == 200
@@ -717,8 +856,7 @@ async def test_patch_refused_while_disk_is_broken(home: Path, app, client: Async
     app.state.config_signature = _hot_reload.current_signature()
 
     cfg_path = home / ".memtomem" / "config.json"
-    cfg_path.write_text('{"search":', encoding="utf-8")
-    _bump_mtime(cfg_path)
+    write_new_revision(cfg_path, '{"search":')
 
     # Prime the error via a GET first.
     await client.get("/api/config")
@@ -739,8 +877,7 @@ async def test_reload_error_clears_after_fix(home: Path, app, client: AsyncClien
     app.state.config_signature = _hot_reload.current_signature()
 
     cfg_path = home / ".memtomem" / "config.json"
-    cfg_path.write_text('{"search":', encoding="utf-8")
-    _bump_mtime(cfg_path)
+    write_new_revision(cfg_path, '{"search":')
     bad_resp = await client.get("/api/config")
     assert bad_resp.json()["config_reload_error"] is not None
 
@@ -1051,8 +1188,7 @@ class TestReloadIfStale:
         old = app.state.config
 
         cfg_path = home / ".memtomem" / "config.json"
-        cfg_path.write_text('{"search":', encoding="utf-8")
-        _bump_mtime(cfg_path)
+        write_new_revision(cfg_path, '{"search":')
 
         assert await _hot_reload.reload_if_stale(app) is False
         assert app.state.config is old
@@ -1381,8 +1517,7 @@ class TestReloadErrorReleaseIsCompositeAware:
 
         app = create_app(lifespan=None, mode="dev")
         _write_config(home, {"mmr": {"enabled": False}})
-        frag.write_text(json.dumps({"search": {"default_top_k": 5}}), encoding="utf-8")
-        _bump_mtime(frag)
+        write_new_revision(frag, json.dumps({"search": {"default_top_k": 5}}))
         app.state.config = _hot_reload._build_fresh_config()
         app.state.config_signature = _hot_reload.current_signature()
         app.state.last_reload_error = None
@@ -1390,8 +1525,7 @@ class TestReloadErrorReleaseIsCompositeAware:
         override_mtime_before = _hot_reload.get_config_mtime_ns()
 
         # An attempt against a fragment edit fails.
-        frag.write_text(json.dumps({"search": {"default_top_k": 6}}), encoding="utf-8")
-        _bump_mtime(frag)
+        write_new_revision(frag, json.dumps({"search": {"default_top_k": 6}}))
         monkeypatch.setattr(
             bounded,
             "validate_budget_configuration",
@@ -1403,8 +1537,7 @@ class TestReloadErrorReleaseIsCompositeAware:
 
         # The fragment is corrected. config.json never moved.
         monkeypatch.setattr(bounded, "validate_budget_configuration", lambda *a, **k: None)
-        frag.write_text(json.dumps({"search": {"default_top_k": 7}}), encoding="utf-8")
-        _bump_mtime(frag)
+        write_new_revision(frag, json.dumps({"search": {"default_top_k": 7}}))
         assert _hot_reload.get_config_mtime_ns() == override_mtime_before, (
             "fixture no longer exercises the fragment-only path"
         )
@@ -1446,8 +1579,7 @@ class TestReloadErrorReleaseIsCompositeAware:
         frag_dir = home / ".memtomem" / "config.d"
         frag_dir.mkdir(parents=True, exist_ok=True)
         frag = frag_dir / "10-local.json"
-        frag.write_text(json.dumps({"search": {"default_top_k": 7}}), encoding="utf-8")
-        _bump_mtime(frag)
+        write_new_revision(frag, json.dumps({"search": {"default_top_k": 7}}))
         assert live.at_mtime_ns == _hot_reload.get_config_mtime_ns(), (
             "fixture no longer exercises the fragment-only path"
         )

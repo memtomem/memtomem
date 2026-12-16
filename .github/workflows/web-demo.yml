@@ -1,0 +1,98 @@
+name: Web UI demo
+
+# Builds the browser-only Web UI demo (tools/web-demo/README.md) and, on main,
+# publishes it to the gh-pages branch that GitHub Pages serves. The demo replays
+# responses recorded from a real `mm web` over a synthetic corpus, so it is
+# re-recorded whenever the server or the UI changes.
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "packages/memtomem/src/**"
+      - "tools/web-demo/**"
+      - ".github/workflows/web-demo.yml"
+      - "uv.lock"
+  pull_request:
+    branches: [main]
+    paths:
+      - "tools/web-demo/**"
+      - ".github/workflows/web-demo.yml"
+  workflow_dispatch:
+
+# Keep in step with UV_VERSION in ci.yml.
+env:
+  UV_VERSION: "0.11.16"
+
+jobs:
+  # Pull requests: build and check only, with a read-only token.
+  check:
+    name: build and smoke-test the demo
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    concurrency:
+      group: web-demo-check-${{ github.ref }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+      - run: uv python pin 3.12
+      - run: uv sync --frozen
+      - run: uv run playwright install --with-deps chromium
+      - run: uv run python tools/web-demo/record.py --out build/web-demo/fixtures.json
+      - run: >-
+          uv run python tools/web-demo/build.py
+          --fixtures build/web-demo/fixtures.json
+          --out build/web-demo/site
+      - run: uv run python tools/web-demo/smoke.py --site build/web-demo/site
+
+  # main: the same build, then publish. Only this job, which runs merged code,
+  # gets a write token, and only its last step uses it.
+  publish:
+    name: build and publish the demo
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    concurrency:
+      group: web-demo-publish
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+      - run: uv python pin 3.12
+      - run: uv sync --frozen
+      - run: uv run playwright install --with-deps chromium
+      - run: uv run python tools/web-demo/record.py --out build/web-demo/fixtures.json
+      - run: >-
+          uv run python tools/web-demo/build.py
+          --fixtures build/web-demo/fixtures.json
+          --out build/web-demo/site
+      - run: uv run python tools/web-demo/smoke.py --site build/web-demo/site
+      - name: Publish to gh-pages
+        # The branch is rebuilt from scratch each time, so it never accumulates
+        # history.
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cd build/web-demo/site
+          git init -q -b gh-pages
+          git add -A
+          git -c user.name="github-actions[bot]" \
+              -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              commit -q -m "Deploy the Web UI demo from ${GITHUB_SHA}"
+          git push -q --force \
+            "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" gh-pages

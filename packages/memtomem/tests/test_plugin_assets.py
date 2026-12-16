@@ -487,6 +487,111 @@ def test_generated_plugin_assets_are_in_sync() -> None:
     assert completed.returncode == 0, completed.stdout + completed.stderr
 
 
+@pytest.mark.parametrize(
+    "existing_body",
+    [
+        pytest.param("stale text\n", id="stale"),
+        pytest.param("", id="empty"),
+    ],
+)
+def test_render_project_workflows_guide_updates_only_marker_block(
+    existing_body: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The renderer rewrites the marked version block in place and preserves all other prose."""
+    module = _renderer()
+    guide = tmp_path / "project-workflows.md"
+    guide.write_text(
+        "Lead paragraph.\n"
+        "<!-- plugin-versions:start -->\n"
+        f"{existing_body}"
+        "<!-- plugin-versions:end -->\n"
+        "Trailing paragraph.\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(module, "PROJECT_WORKFLOWS_GUIDE", guide)
+    rendered = module.expected_files()[guide]  # type: ignore[attr-defined]
+    contract = _contract()
+    core = contract["core"]["version"]
+    plugins = contract["plugins"]
+    assert rendered.startswith("Lead paragraph.\n<!-- plugin-versions:start -->\n")
+    assert f"memtomem `{core}` and these plugin versions:\n" in rendered
+    assert f"`claude` {plugins['claude_version']}" in rendered
+    assert f"`cursor` {plugins['cursor_version']}." in rendered
+    assert rendered.endswith("\n<!-- plugin-versions:end -->\nTrailing paragraph.\n")
+    assert "stale text" not in rendered
+
+
+@pytest.mark.parametrize(
+    "bad_text",
+    [
+        pytest.param("No markers here.\n", id="missing"),
+        pytest.param(
+            "<!-- plugin-versions:start -->\nonly start\n",
+            id="missing-end",
+        ),
+        pytest.param(
+            "<!-- plugin-versions:end -->\nreversed\n<!-- plugin-versions:start -->\n",
+            id="reversed",
+        ),
+        pytest.param(
+            "<!-- plugin-versions:start -->\na\n<!-- plugin-versions:end -->\n"
+            "<!-- plugin-versions:start -->\nb\n<!-- plugin-versions:end -->\n",
+            id="duplicate",
+        ),
+        pytest.param(
+            "prefix <!-- plugin-versions:start -->\na\n<!-- plugin-versions:end -->\n",
+            id="inline-start",
+        ),
+    ],
+)
+def test_render_project_workflows_guide_rejects_malformed_markers(
+    bad_text: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _renderer()
+    guide = tmp_path / "project-workflows.md"
+    guide.write_text(bad_text, encoding="utf-8")
+    monkeypatch.setattr(module, "PROJECT_WORKFLOWS_GUIDE", guide)
+    with pytest.raises(ValueError, match="plugin-versions"):
+        module.expected_files()  # type: ignore[attr-defined]
+
+
+def test_renderer_check_catches_guide_version_drift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`--check` fails when the guide's marked block drifts from contract.toml."""
+    module = _renderer()
+    guide = tmp_path / "project-workflows.md"
+    guide.write_text(
+        "Intro\n<!-- plugin-versions:start -->\n"
+        "memtomem `0.0.0` and these plugin versions:\n"
+        "`claude` 0.0.0.\n"
+        "<!-- plugin-versions:end -->\nOutro\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(module, "ROOT", tmp_path)
+    monkeypatch.setattr(module, "PROJECT_WORKFLOWS_GUIDE", guide)
+    # Keep expected_files() focused on the temp guide so main() does not rewrite repo files.
+    monkeypatch.setattr(
+        module,
+        "expected_files",
+        lambda: {
+            guide: module._render_project_workflows_guide(  # type: ignore[attr-defined]
+                guide.read_text(encoding="utf-8"), _contract()
+            )
+        },
+    )
+
+    monkeypatch.setattr(sys, "argv", [str(_RENDERER), "--check"])
+    assert module.main() == 1  # type: ignore[attr-defined]
+    assert "drift: project-workflows.md" in capsys.readouterr().err
+
+    monkeypatch.setattr(sys, "argv", [str(_RENDERER)])
+    assert module.main() == 0  # type: ignore[attr-defined]
+
+    monkeypatch.setattr(sys, "argv", [str(_RENDERER), "--check"])
+    assert module.main() == 0  # type: ignore[attr-defined]
+
+
 @pytest.mark.parametrize("skill", sorted(_RENDERED_SKILLS))
 def test_rendered_skill_frontmatter_is_a_yaml_mapping(skill: str) -> None:
     """Every rendered SKILL.md must carry frontmatter a YAML parser accepts.
@@ -1722,9 +1827,9 @@ def test_brief_workflow_pins_read_only_project_local_contract() -> None:
         "Do not interpret or summarize handoff body text in this briefing",
         "resume <handoff_id>",
         'scope="user"',
-        'namespace="*"',
-        "without a `tag_filter` so untagged personal preferences and rules are found in every namespace, even when an active session or agent namespace is set",
-        "treat those as historical candidates and cite each result's namespace",
+        'namespace="!system"',
+        "without a `tag_filter` so untagged personal preferences and rules are included",
+        "Cite each result's namespace",
         "Do not call any write or indexing tool during this workflow",
         "**Minimal mode** runs when the request names none",
         "In topic mode, run steps 1, 2, 3, 4, and 6. In minimal mode, run steps 2, 3, 4, and 5",
@@ -2633,12 +2738,8 @@ def test_handoff_resume_points_to_brief_without_searching() -> None:
     assert "Do not run it and do not search from this workflow" in resume
 
 
-def test_brief_and_harvest_user_preference_reads_select_every_namespace() -> None:
-    """Drive the namespace the workflows pass on user-scope reads through the real search core.
-
-    Omitting ``namespace`` inherits an active session namespace, and ``"default"`` hides
-    preferences stored under ``personal`` or a namespace rule, so both workflows pass ``"*"``.
-    """
+def test_brief_and_harvest_user_preference_reads_ignore_ambient_namespace() -> None:
+    """Only harvest's duplicate check should include system namespaces."""
     import asyncio
 
     from memtomem.models import NamespaceFilter
@@ -2650,7 +2751,7 @@ def test_brief_and_harvest_user_preference_reads_select_every_namespace() -> Non
         r'`namespace="([^"]+)"` and `scope="user"`'
         r'|`query=<task>`, `scope="user"`, `namespace="([^"]+)"`'
     )
-    passed = set()
+    selectors = {}
     for workflow in ("brief", "harvest"):
         body = (_ROOT / f"packages/memtomem-plugin-assets/workflows/{workflow}.md").read_text(
             encoding="utf-8"
@@ -2658,9 +2759,8 @@ def test_brief_and_harvest_user_preference_reads_select_every_namespace() -> Non
         flat = " ".join(body.split())
         # brief's host-native read shares the parameter order; it has its own test below.
         values = {a or b for a, b in read_pattern.findall(flat)} - {_HOST_NATIVE_GLOB}
-        assert values, workflow
-        passed |= values
-    assert passed == {"*"}
+        (selectors[workflow],) = values
+    assert selectors == {"brief": "!system", "harvest": "*"}
 
     class _Pipeline:
         def __init__(self) -> None:
@@ -2683,12 +2783,17 @@ def test_brief_and_harvest_user_preference_reads_select_every_namespace() -> Non
         return pipeline.namespaces[0]
 
     assert asyncio.run(_forwarded(None)) == "agent-runtime:worker-1"
-    assert asyncio.run(_forwarded("*")) == "*"
-
-    ns_filter = NamespaceFilter.parse("*", system_prefixes=("archive:",))
-    assert ns_filter is not None
-    for namespace in ("default", "personal", "agent-runtime:worker-1", "archive:old"):
-        assert ns_filter.matches(namespace), namespace
+    for workflow, selector in selectors.items():
+        forwarded = asyncio.run(_forwarded(selector))
+        assert forwarded == selector
+        ns_filter = NamespaceFilter.parse(
+            forwarded, system_prefixes=("archive:", "agent-runtime:", "private:")
+        )
+        assert ns_filter is not None
+        for namespace in ("default", "personal", "private-notes"):
+            assert ns_filter.matches(namespace), namespace
+        for namespace in ("archive:old", "agent-runtime:worker-1", "private:old"):
+            assert ns_filter.matches(namespace) == (workflow == "harvest"), namespace
 
 
 _HOST_NATIVE_GLOB = "claude*:*-<host-slug>"
@@ -3020,7 +3125,7 @@ from pathlib import Path
 with Path(os.environ["FAKE_MM_LOG"]).open("a", encoding="utf-8") as handle:
     handle.write(json.dumps(sys.argv[1:]) + "\\n")
 if sys.argv[1:] == ["--version"]:
-    print(os.environ.get("FAKE_MM_VERSION", "mm, version 0.7.17"))
+    print(os.environ.get("FAKE_MM_VERSION", "mm, version 0.7.18"))
 elif sys.argv[1:2] == ["search"]:
     if os.environ.get("FAKE_MM_SEARCH_FAIL"):
         print(sys.argv[2], file=sys.stderr)
@@ -3137,7 +3242,7 @@ def test_automation_reports_incompatible_dependency(fake_mm: tuple[dict[str, str
     result = _dispatch("SessionStart", {"hook_event_name": "SessionStart"}, env)
     assert result.returncode == 0
     output = json.loads(result.stdout)
-    assert "requires mm 0.7.17" in output["hookSpecificOutput"]["additionalContext"]
+    assert "requires mm 0.7.18" in output["hookSpecificOutput"]["additionalContext"]
     _dispatch(
         "UserPromptSubmit",
         {"hook_event_name": "UserPromptSubmit", "prompt": "A sufficiently long prompt"},
@@ -3485,7 +3590,8 @@ def test_project_workflows_guide_matches_the_workflow_contract() -> None:
         "최대 1,200자(가중 없이 셈)를 넘지 않습니다" in ko_guide
     ), (target, weight)
     assert "레코드는 펜스 줄을 포함한 전체를 기준으로," in ko_guide
-    assert "한 chunk에 들어가도록 하기 위한 목표이며 보장은 아닙니다" in ko_guide
+    assert "기록을 한 청크에 담기 위한 기준입니다" in ko_guide
+    assert "목표를 지켜도 기록이 여러 청크로 나뉠 수 있습니다" in ko_guide
     assert "필드 한도와 1,200자를 지키면 목표를 넘더라도 저장하고" in ko_guide
     assert "지킬 수 없으면 저장하지 않고 걸리는 값을 알립니다" in ko_guide
     assert "- `mem_add` 결과에 나온 `Entry chunks` 값" in ko_guide
@@ -3518,25 +3624,15 @@ def test_project_workflows_guide_matches_the_workflow_contract() -> None:
             assert host_rows[label][column] == "—", label
             assert host_rows[label][4].startswith("not shipped"), label
 
-    # Version line: the core version and every plugin version the contract names.
-    # Whitespace-tolerant (prose reflows) and token-bounded: the version must be the whole
-    # token, so `0.5.260`, `0.5.26.1`, `0.5.26rc1` and `0.5.26-rc.1` are all rejected for
-    # `0.5.26`, while a sentence-ending period or a list separator may follow it.
-    core = re.escape(contract["core"]["version"])
-    assert re.search(rf"memtomem\s+`{core}`", guide)
-    token_end = r"(?=[\s,;·]|\.(?!\S)|$)"
-    pin_patterns = [rf"memtomem\s+`{core}`"]
-    for plugin in ("claude", "codex", "opencode", "kimi", "antigravity", "cursor"):
-        version = contract["plugins"][f"{plugin}_version"]
-        pattern = rf"`{plugin}`\s+{re.escape(version)}{token_end}"
-        assert re.search(pattern, guide), (plugin, version)
-        pin_patterns.append(pattern)
-    # #3736: those are the versions this checkout pins, and the tag-published channels lag
-    # behind them, so the paragraph that lists them all says both rather than "shipped".
+    # #2979 / #3736: the core and plugin version pins live inside the renderer-owned
+    # marker block (drift-checked by test_generated_plugin_assets_are_in_sync), and that
+    # block must sit inside the single paragraph framing them as checkout pins rather than
+    # shipped releases.
     version_paragraphs = [
         " ".join(paragraph.split())
         for paragraph in re.split(r"\n\s*\n", guide)
-        if all(re.search(pattern, paragraph) for pattern in pin_patterns)
+        if "<!-- plugin-versions:start -->" in paragraph
+        and "<!-- plugin-versions:end -->" in paragraph
     ]
     assert len(version_paragraphs) == 1, version_paragraphs
     assert "as this checkout's contract pins them" in version_paragraphs[0]

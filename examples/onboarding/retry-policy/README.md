@@ -1,8 +1,8 @@
 # 새 세션에서 프로젝트 결정 다시 찾기
 
 **대상:** 코딩 에이전트·바이브 코딩 사용자. 모든 데이터는 가상이며 실제 고객 사례가 아닙니다.
-이 작은 프로젝트는 재시도 정책과 legacy callback 유지 근거를 제공합니다.
-항상 지켜야 할 규칙은 AGENTS.md/CLAUDE.md에 두고, memtomem은 과거 결정과 근거를 명시적으로 찾아볼 때 사용합니다.
+이 예제 프로젝트에는 재시도 정책과 기존 콜백(legacy callback)을 유지한 이유가 담겨 있습니다.
+항상 지켜야 할 규칙은 AGENTS.md/CLAUDE.md에 적고, 과거의 결정과 근거는 memtomem에서 찾아보세요.
 
 ## 1. 코드 없이 먼저 확인할 것
 
@@ -26,7 +26,7 @@ Python 3.12 이상과 uv가 필요합니다. 최초 패키지 설치만 인터�
 
 ```bash
 uv venv .venv
-uv pip install --python .venv/bin/python "memtomem==0.7.17"
+uv pip install --python .venv/bin/python "memtomem==0.7.18"
 uv run --python .venv/bin/python --no-project python demo.py
 ```
 
@@ -37,7 +37,7 @@ Windows에서는 `.venv/Scripts/python.exe`를 사용합니다.
 
 ## 4. 실제 코딩 클라이언트에서 따라 하기
 
-이 단계는 본인 저장소에 **가상 실습 기억을 명시적으로 쓰는** 별도 작업입니다.
+이 단계에서 저장 명령을 실행하면 **본인 저장소에 실습용 메모가 추가됩니다.**
 실제 프로젝트 규칙을 저장하려면 먼저 기존 가이드의 project_local 초기화 절차를 따르세요.
 플러그인 설치만으로 이 프로젝트나 대화 전체가 색인되지 않습니다.
 
@@ -55,13 +55,13 @@ $memtomem-remember 스킬로 가상 실습 결정을 저장해줘: Retry policy:
 $memtomem-search 스킬로 "Retry policy"를 찾고 원본 경로를 보여줘.
 ```
 
-다른 MCP 클라이언트에서는 같은 내용으로 `mem_add`를 호출한 뒤 `mem_search`를 명시적으로 요청하세요.
+다른 MCP 클라이언트에서는 같은 내용으로 `mem_add`를 호출한 뒤 `mem_search`를 직접 요청하세요.
 저장된 원본 경로를 기록한 다음 **새 대화/새 thread**에서 검색 지시문만 다시 실행합니다.
 결정·이유·같은 원본 경로를 찾으면 성공입니다. 답변만 비슷하거나 도구 호출이 없으면 미검증입니다.
 
 ## 5. ADR로 작업 판단하기
 
-`docs/auth-callback-adr.md`만 명시적으로 색인하세요. 홈 전체나 실제 비밀 문서를 색인하지 않습니다.
+`docs/auth-callback-adr.md`만 색인하세요. 홈 전체나 실제 비밀 문서를 색인하지 않습니다.
 
 ```bash
 mm index docs/auth-callback-adr.md
@@ -82,7 +82,7 @@ mm search "legacy callback" --format context
 - 검색 결과 없음: 실제 저장한 단어로 검색하고 status의 DB 경로를 비교합니다.
 - 다른 클라이언트 결과 불일치: 같은 저장소·namespace·프로젝트 문맥인지 확인합니다.
 - 임시 demo 결과가 평소 저장소에 없음: 의도된 격리입니다. 4단계는 별도 실행하세요.
-- 실습 기억 정리: 저장 시 기록한 실습 원본만 확인해 삭제합니다. 저장소 전체 reset은 하지 않습니다.
+- 실습을 마치면 저장할 때 기록한 경로를 확인하고 실습용 원본만 삭제하세요. 저장소 전체를 초기화하지 마세요.
 - **연습:** ADR에 새로운 이유를 추가하고 같은 파일을 다시 색인해 검색 결과를 확인하세요.
 - **힌트:** 수정한 파일을 `mm index`로 다시 색인합니다. 원본 파일이 기준입니다.
 

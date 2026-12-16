@@ -132,8 +132,16 @@ const I18N = (() => {
     applyDOM();
     // Update the toggle button label
     const btn = document.getElementById('lang-toggle');
-    if (btn) btn.textContent = lang === 'ko' ? 'KO' : 'EN';
+    if (btn) _labelLangToggle(btn, lang);
     window.dispatchEvent(new CustomEvent('langchange', { detail: { lang } }));
+  }
+
+  /** Show the current language code and name the button after it: the
+   *  accessible name starts with the visible text (WCAG 2.5.3). */
+  function _labelLangToggle(btn, lang) {
+    const code = lang === 'ko' ? 'KO' : 'EN';
+    btn.textContent = code;
+    btn.setAttribute('aria-label', `${code}, ${t('header.lang_toggle_aria')}`);
   }
 
   /** Initialise: detect language, load locale, apply. */
@@ -146,7 +154,7 @@ const I18N = (() => {
     applyDOM();
     const btn = document.getElementById('lang-toggle');
     if (btn) {
-      btn.textContent = lang === 'ko' ? 'KO' : 'EN';
+      _labelLangToggle(btn, lang);
       btn.addEventListener('click', () => {
         // setLang dispatches langchange itself once the new locale is
         // loaded and applyDOM has run.

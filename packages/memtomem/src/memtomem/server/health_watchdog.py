@@ -54,9 +54,13 @@ class HealthWatchdog:
         if not self._config.enabled:
             return
 
-        from pathlib import Path
+        from memtomem.storage.sqlite_helpers import open_storage_db_path
 
-        db_path = Path(self._app.config.storage.sqlite_path).expanduser().resolve()
+        try:
+            storage: object | None = self._app.storage
+        except RuntimeError:
+            storage = None
+        db_path = open_storage_db_path(storage, self._app.config.storage.sqlite_path)
         self._store = HealthStore(db_path, self._config.max_snapshots)
         self._store.initialize()
         self._maintenance = MaintenanceExecutor(self._app, self._config)

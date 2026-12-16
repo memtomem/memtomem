@@ -29,7 +29,7 @@ memtomem은 AI가 이전 대화와 프로젝트 결정을 세션 너머에서도
 |---|---|---|
 | 현재 대화 | 지금 풀고 있는 문제, 임시 아이디어 | 새 세션에서 사라질 수 있음 |
 | `CLAUDE.md` / `AGENTS.md` | 반드시 지켜야 할 프로젝트 규칙과 검증 명령 | 작업 시작부터 적용되는 지침 |
-| memtomem | 과거 결정, 조사 결과, 반복 절차 | 명시적으로 저장·검색하며 여러 도구가 같은 저장소를 사용 가능 |
+| memtomem | 과거 결정, 조사 결과, 반복 절차 | 필요할 때 직접 저장하고 여러 도구에서 같은 저장소를 검색 |
 
 - **항상 지켜야 하는 규칙**은 `CLAUDE.md`나 `AGENTS.md`에 둡니다.
 - **나중에 찾아볼 결정과 근거**는 memtomem에 둡니다.
@@ -88,8 +88,8 @@ Claude Code와 Codex CLI 중 어느 쪽을 쓰더라도 완전히 새 환경에�
   채워 넣습니다.
 
 ```bash
-uvx --python 3.12 --from 'memtomem[onnx]==0.7.17' mm init --preset minimal --non-interactive --mcp skip
-uvx --python 3.12 --from 'memtomem[onnx]==0.7.17' mm status
+uvx --python 3.12 --from 'memtomem[onnx]==0.7.18' mm init --preset minimal --non-interactive --mcp skip
+uvx --python 3.12 --from 'memtomem[onnx]==0.7.18' mm status
 ```
 
 이 명령과 플러그인이 서버를 띄우는 명령은 `--python 3.12`를 넘기므로,
@@ -123,7 +123,7 @@ database path는 나중에 두 도구가 같은 저장소를 보는지 확인할
 미리 봅니다.
 
 ```bash
-uvx --python 3.12 --from 'memtomem[onnx]==0.7.17' mm config show
+uvx --python 3.12 --from 'memtomem[onnx]==0.7.18' mm config show
 ```
 
 경고가 나오면(일부는 stderr로 나옵니다) fragment나 설정이 쓴 대로 적용되지
@@ -139,7 +139,7 @@ uvx --python 3.12 --from 'memtomem[onnx]==0.7.17' mm config show
 터미널을 **온보딩 프로젝트 루트**에서 엽니다. 다음 진단도 같은 폴더에서 실행합니다.
 
 ```bash
-uvx --python 3.12 --from "memtomem[all]==0.7.17" mm doctor --claude-mcp
+uvx --python 3.12 --from "memtomem[all]==0.7.18" mm doctor --claude-mcp
 ```
 
 플러그인은 `mm`을 PATH에 설치하지 않으므로 위의 고정 버전 명령을 사용합니다.
@@ -149,10 +149,9 @@ CLI를 별도로 설치했다면 `mm doctor --claude-mcp`도 같은 진단입니
 `1`은 중복 위험, `2`는 확인 불완전입니다. `0`이 실제 MCP 연결 성공을 뜻하지는 않습니다.
 별도 `[all]` 환경에서 진단해도 플러그인 서버의 패키지를 설치하거나 고치지는 않습니다.
 
-플러그인 설치 전에는 이 진단이 실행한 릴리스가 알고 있는 플러그인 기동 명령과 기존 등록을
-비교합니다. 마켓플레이스의 플러그인이 그 릴리스보다 새것이면 기동 명령이 다를 수 있으므로,
-여기서 나온 `0`은 예측입니다. 설치 후에 진단을 한 번 더 실행하세요. 그때는 설치된
-플러그인의 실제 명령과 비교합니다.
+설치 전에는 진단 도구가 현재 버전에 내장된 플러그인 실행 명령을 기존 등록 정보와 비교합니다.
+마켓플레이스에 더 최신 버전이 올라와 있다면 실행 명령이 다를 수 있어 결과가 `0`이어도 중복 가능성이 남습니다.
+설치 후에 진단을 한 번 더 실행하세요. 이때는 설치한 플러그인의 실제 실행 명령과 비교합니다.
 
 기존 수동 등록이 있으면 Claude Code의 `/mcp`에서 이름·범위와 플러그인 서버를 구분합니다.
 플러그인을 사용할 프로젝트에서는 **수동 서버만 이 프로젝트에서 비활성화**합니다.
@@ -170,14 +169,14 @@ claude plugin list --json
 claude plugin details memtomem@memtomem
 ```
 
-이미 설치되어 있다면 marketplace를 갱신한 뒤 설치된 버전을 업데이트합니다.
+플러그인이 이미 설치돼 있다면 마켓플레이스와 플러그인을 차례로 업데이트하세요.
 
 ```bash
 claude plugin marketplace update memtomem
 claude plugin update memtomem@memtomem --scope project
 ```
 
-설치 목록에서 해당 프로젝트의 `memtomem@memtomem` 항목을 확인하세요.
+설치 목록에서 사용할 프로젝트의 `memtomem@memtomem` 항목을 확인하세요.
 `version`과 `projectPath`가 맞고 **`enabled: true`**여야 합니다.
 컴포넌트 목록에는 `status`를 포함한 스킬 9개와 MCP 서버 `memtomem` 1개가 있어야 합니다.
 
@@ -199,7 +198,7 @@ claude plugin list --json
 Claude Code에서 `/reload-plugins`를 실행합니다. 명령이 없거나 이전 도구 목록이 남아 있으면
 Claude Code를 종료하고 **같은 프로젝트에서 새 세션**을 엽니다.
 `/mcp`에서 플러그인 서버가 연결됐는지, 수동 서버와 도구가 두 묶음으로 노출되지 않는지 확인합니다.
-플러그인 자체가 활성 상태여도 `/mcp`에서 해당 서버만 꺼져 있을 수 있습니다.
+플러그인이 켜져 있어도 `/mcp`에서 memtomem 서버만 꺼져 있을 수 있습니다.
 
 ```text
 /memtomem:status
@@ -208,7 +207,7 @@ Claude Code를 종료하고 **같은 프로젝트에서 새 세션**을 엽니�
 실제 MCP 도구 호출이 보이고 앞서 본 storage와 database path가 일치하면 연결 확인을 마칩니다.
 설치 메시지·도구 이름만 보이는 상태나 내부 오류를 성공으로 처리하지 않습니다.
 오류가 있으면 플러그인의 실제 실행 명령과 의존성을 확인하세요. 기본 서버 핀은
-`memtomem[onnx]==0.7.17`입니다. 활성화 확인과 데이터 조회 성공은 서로 다른 단계입니다.
+`memtomem[onnx]==0.7.18`입니다. 활성화 확인과 데이터 조회 성공은 서로 다른 단계입니다.
 
 Codex CLI를 쓴다면 이 절은 건너뛰고 경로 B만 진행하세요.
 
@@ -222,8 +221,8 @@ codex plugin add memtomem@memtomem
 codex
 ```
 
-설치 뒤에는 새 Codex thread를 시작해야 플러그인 skill과 MCP 서버가
-로드됩니다. 새 thread에서 다음처럼 요청합니다.
+설치 후 새 Codex 스레드를 열면 플러그인 스킬과 MCP 서버를 불러옵니다.
+새 스레드에서 다음과 같이 요청하세요.
 
 ```text
 $memtomem-status 스킬로 현재 기억 저장소 상태를 확인해줘.
@@ -262,12 +261,12 @@ $memtomem-search 스킬로 "코드 식별자는 원문"을 찾고 출처도 보�
 기본 BM25 검색은 의미 번역보다 실제 단어 일치에 강하므로, 첫 검증에서는
 저장 문장에 그대로 들어 있는 `코드 식별자는 원문`을 사용합니다.
 
-`remember`는 사용자가 명시적으로 요청해야 실행되는 write workflow입니다.
-AI가 대화 중 임의로 모든 내용을 저장하는 동작이 아닙니다.
+`remember`는 사용자가 명시적으로 요청한 내용만 저장합니다.
+대화 전체가 자동으로 저장되지는 않습니다.
 
 ## 6. 새 세션에서 다시 찾기
 
-사용 중인 도구를 새 세션이나 새 thread로 열고 다시 검색합니다.
+사용 중인 도구에서 새 세션이나 스레드를 열고 다시 검색하세요.
 
 Claude Code:
 
@@ -287,8 +286,7 @@ $memtomem-search 스킬로 "코드 식별자는 원문"을 찾고 출처도 보�
 
 ### 기존 문서를 한 번 인덱싱
 
-홈 디렉터리나 저장소 전체보다 문서·ADR처럼 검색할 가치가 있고 secret이
-없는 작은 경로부터 시작하세요.
+홈 디렉터리나 저장소 전체를 색인하기 전에 문서나 ADR이 있는 작은 폴더부터 선택하세요. 비밀값이 없는지 먼저 확인하세요.
 
 Claude Code:
 
@@ -307,16 +305,15 @@ $memtomem-setup 스킬로 /path/to/project/docs를 인덱싱하고 검색까지 
 
 ### 프로젝트 전용 기억 저장소 만들기
 
-“이 프로젝트에서는 PR 전에 특정 테스트를 실행한다”처럼 한 프로젝트에만
-해당하는 기억은 실제 Git 저장소 루트에서 별도 초기화합니다.
+“이 프로젝트에서는 PR 전에 특정 테스트를 실행한다”처럼 한 프로젝트에만 필요한 내용을 저장하려면 Git 저장소 루트에서 다음 명령을 실행하세요.
 
 ```bash
-uvx --python 3.12 --from 'memtomem[onnx]==0.7.17' mm mem init --scope project_local
+uvx --python 3.12 --from 'memtomem[onnx]==0.7.18' mm mem init --scope project_local
 ```
 
-이 명령은 Git에 올라가지 않는 로컬 기억 계층을 만들고 등록합니다. 실행
-후에는 Claude Code를 reload하거나 Codex에서 새 thread를 열어야 새 저장
-범위가 보입니다. Git 저장소가 아닌 폴더에서는 먼저 올바른 프로젝트
+이 명령은 Git에서 추적하지 않는 프로젝트 전용 기억 저장소를 만들고 등록합니다.
+새 저장 범위를 보려면 Claude Code에서 플러그인을 다시 불러오거나 Codex에서 새 스레드를 여세요.
+Git 저장소가 아닌 폴더에서는 먼저 올바른 프로젝트
 루트로 이동하세요.
 
 이제 다음과 같은 프로젝트 결정을 저장할 수 있습니다.
@@ -396,11 +393,11 @@ uvx --python 3.12 --from 'memtomem[onnx]==0.7.17' mm mem init --scope project_lo
 | 증상 | 먼저 할 일 |
 |---|---|
 | `uvx`를 찾지 못함 | uv 공식 설치 안내를 따른 뒤 새 터미널에서 `uvx --version`을 확인합니다. |
-| 플러그인을 찾지 못함 | marketplace 목록을 확인하고 설치 명령을 다시 실행합니다. |
-| workflow/skill이 보이지 않음 | Claude는 reload 또는 새 세션, Codex는 새 thread를 시작합니다. |
+| 플러그인을 찾지 못함 | 마켓플레이스 목록을 확인하고 설치 명령을 다시 실행합니다. |
+| 워크플로나 스킬이 보이지 않음 | Claude에서는 플러그인을 다시 불러오거나 새 세션을 여세요. Codex에서는 새 스레드를 시작하세요. |
 | 저장소가 초기화되지 않았다고 나옴 | `config.d/` fragment나 `MEMTOMEM_*` 환경 변수가 저장소를 지정한다면 초기화하지 마세요. `mm status`는 `config.json`이 없으면 멈춥니다. [공통 준비](#2-공통-준비-사용자-기억-저장소를-한-번-초기화)의 `mm config show` 미리 보기를 실행하고 플러그인 status 확인으로 database path를 확인합니다. 새 저장소라면 공통 준비의 `mm init ... --mcp skip`과 `mm status`를 다시 실행합니다. |
 | 프로젝트 기억을 저장할 수 없음 | 실제 Git 루트에서 `mm mem init --scope project_local`을 실행하고 도구를 다시 엽니다. |
-| 검색 결과가 0건 | status에서 chunk 수를 보고 저장 문장에 실제로 있는 단어로 다시 검색합니다. |
+| 검색 결과가 없음 | `status`에서 청크 수를 확인하고 저장한 문장에 있는 단어로 다시 검색하세요. |
 | Claude와 Codex의 결과가 다름 | database path를 비교하고, 프로젝트 기억이면 프로젝트 루트와 저장 범위도 확인합니다. |
 
 상세한 진단은 [Operations & troubleshooting](reference/operations.md), 수동 MCP
@@ -409,9 +406,9 @@ uvx --python 3.12 --from 'memtomem[onnx]==0.7.17' mm mem init --scope project_lo
 ## 완료 체크
 
 - [ ] `uvx`와 Claude Code 또는 Codex CLI 하나가 실행된다.
-- [ ] 사용자 기억 저장소를 minimal preset과 `--mcp skip`으로 초기화했거나, 기존 저장소의 database path를 확인했다.
+- [ ] Minimal 프리셋과 `--mcp skip`으로 사용자 기억 저장소를 초기화했거나, 기존 저장소의 database path를 확인했다.
 - [ ] 플러그인 status에서 storage와 database path를 확인했다.
-- [ ] 개인 선호 하나를 명시적으로 저장했다.
+- [ ] 개인 선호 하나를 직접 저장했다.
 - [ ] 같은 단어로 검색해 문장과 source path를 찾았다.
 - [ ] 새 세션에서 같은 기억을 다시 찾았다.
 - [ ] 프로젝트 전체와 대화 전체가 자동 저장되지 않음을 이해한다.
