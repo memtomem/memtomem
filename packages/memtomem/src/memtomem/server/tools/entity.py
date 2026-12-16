@@ -1,4 +1,4 @@
-"""Tools: mem_entity_scan, mem_entity_search."""
+"""Tools: mem_entity_scan, mem_entity_search, mem_entity_graph."""
 
 from __future__ import annotations
 
@@ -268,3 +268,230 @@ async def mem_entity_search(
             lines.append(f"  Context: {r['content_preview']}...")
 
     return "\n".join(lines)
+
+
+def _format_evidence(rows: list[dict], indent: str) -> list[str]:
+    lines = []
+    for ev in rows:
+        span = f":{ev['start_line']}-{ev['end_line']}" if ev["end_line"] else ""
+        lines.append(f"{indent}↳ {ev['source_file']}{span} (chunk {ev['chunk_id']})")
+        if ev["content_preview"]:
+            lines.append(f"{indent}  “{ev['content_preview']}”")
+    return lines
+
+
+@mcp.tool()
+@tool_handler
+@register("entity")
+async def mem_entity_graph(
+    entity: str,
+    entity_type: str | None = None,
+    connect_to: str | None = None,
+    connect_to_type: str | None = None,
+    neighbor_types: list[str] | None = None,
+    max_hops: int = 3,
+    limit: int = 15,
+    evidence: int = 1,
+    as_of: str | None = None,
+    namespace: str | None = None,
+    scope: str | None = None,
+    ctx: CtxType = None,
+) -> str:
+    """Show what an entity is connected to, or how two entities are connected.
+
+    The graph is derived when asked: two entities are linked when the same
+    chunk mentions both, and every link cites the chunks it comes from. Nothing
+    is stored, so it always matches the index and needs no rebuild.
+
+    Args:
+        entity: Entity value to start from (exact, case-insensitive), e.g. "Redis"
+        entity_type: Its type, when the value is stored under more than one
+            (person, date, decision, action_item, technology, concept)
+        connect_to: A second entity value. Given, the answer is the shortest
+            chain of co-mentions found from ``entity`` to it (the answer says
+            when a shorter one may exist); omitted, the answer is ``entity``'s
+            neighbours.
+        connect_to_type: Type of ``connect_to``, when ambiguous
+        neighbor_types: Only list neighbours of these types (neighbour mode)
+        max_hops: Longest chain to look for, 1-4 (default 3)
+        limit: Maximum neighbours to list, 1-100 (default 15)
+        evidence: Source chunks to cite per link, 0-5 (default 1)
+        as_of: ``YYYY-MM-DD`` or ``YYYY-QN``. The graph as it stood then: only
+            notes whose validity window covers that date count. Default: today,
+            so notes retired with ``valid_to`` drop out.
+        namespace: Exact name, comma list, glob (``proj:*``) or ``!system``.
+            Omitted, the session namespace applies; with neither, system
+            namespaces (``archive:*`` by default) are hidden.
+        scope: ADR-0011 tier filter — value, comma list (``user,project_local``)
+            or glob (``project_*``), not both. Omitted, the default merge
+            applies: inside a project ``user`` + that project's tiers, outside
+            one ``user`` only.
+    """
+    import time
+
+    from memtomem.services.search_service import InvalidTemporalBoundError, parse_as_of_bound
+    from memtomem.storage.mixins.entities import ENTITY_BACKFILL_DONE
+    from memtomem.tools.entity_extraction import _VALID_ENTITY_TYPES
+    from memtomem.tools.entity_graph import (
+        MAX_HOPS_LIMIT,
+        PATH_FANOUT,
+        GraphBoundary,
+        find_path,
+        node_key,
+    )
+
+    entity = entity.strip()
+    if not entity:
+        return "Error: entity must not be empty."
+    if not 1 <= limit <= 100:
+        return f"Error: limit must be between 1 and 100, got {limit}."
+    if not 1 <= max_hops <= MAX_HOPS_LIMIT:
+        return f"Error: max_hops must be between 1 and {MAX_HOPS_LIMIT}, got {max_hops}."
+    if not 0 <= evidence <= 5:
+        return f"Error: evidence must be between 0 and 5, got {evidence}."
+    given_types = [
+        t for t in (entity_type, connect_to_type, *(neighbor_types or [])) if t is not None
+    ]
+    invalid = sorted(set(given_types) - set(_VALID_ENTITY_TYPES))
+    if invalid:
+        return (
+            f"Error: unknown entity type(s): {', '.join(invalid)}. "
+            f"Valid types: {', '.join(sorted(_VALID_ENTITY_TYPES))}."
+        )
+    try:
+        NamespaceFilter.parse(namespace)
+        scope = validate_scope_vocabulary(scope)
+        scope_filter = ScopeFilter.parse(scope)
+        as_of_unix = parse_as_of_bound(as_of)
+    except (InvalidFilterSyntaxError, InvalidTemporalBoundError) as e:
+        return f"Error: {e}"
+
+    app = await _get_app_initialized(ctx)
+    storage = app.storage
+    boundary = GraphBoundary(
+        namespace_filter=NamespaceFilter.parse(
+            namespace or app.current_namespace,
+            system_prefixes=tuple(app.config.search.system_namespace_prefixes),
+        ),
+        scope_filter=scope_filter,
+        project_context_root=_resolve_project_context_root(app),
+        as_of_unix=as_of_unix if as_of_unix is not None else int(time.time()),
+    )
+
+    # ADR-0034's honesty rule, inherited: an answer read from an index with a
+    # known coverage gap says so instead of passing for a complete one.
+    backfill_state = await storage.entity_backfill_get_state()
+    footer: list[str] = []
+    if backfill_state != ENTITY_BACKFILL_DONE:
+        footer = [
+            "",
+            "Note: entity coverage is incomplete on this store "
+            f"(entity_backfill_v1={backfill_state or 'not started'}), so links may be "
+            "missing. Run mem_entity_scan to fill the gap.",
+        ]
+    when = f" as of {as_of}" if as_of else ""
+
+    async def resolve(value: str, etype: str | None) -> tuple[dict | None, str]:
+        nodes = await storage.resolve_entity_nodes(value, etype, **boundary.kwargs())
+        if nodes:
+            return nodes[0], ""
+        # Behind the same boundary as the lookup that just missed, validity
+        # window included: a suggestion must be an entity this call would find.
+        near = await storage.suggest_entity_nodes(value, etype, limit=5, **boundary.kwargs())
+        names = [f"{r['entity_type']}: {r['entity_value']}" for r in near]
+        hint = f" Similar entities: {'; '.join(names)}." if names else ""
+        typed = f" of type {etype}" if etype else ""
+        return None, f"No entity '{value}'{typed} found{when}.{hint}"
+
+    start, problem = await resolve(entity, entity_type)
+    if start is None:
+        return "\n".join([problem, *footer])
+    start_key = node_key(start["entity_type"], start["entity_value"])
+    start_label = f"{start['entity_type']}: {start['entity_value']}"
+
+    if connect_to is not None and connect_to.strip():
+        goal, problem = await resolve(connect_to.strip(), connect_to_type)
+        if goal is None:
+            return "\n".join([problem, *footer])
+        goal_key = node_key(goal["entity_type"], goal["entity_value"])
+        goal_label = f"{goal['entity_type']}: {goal['entity_value']}"
+        if goal_key == start_key:
+            return f"Error: entity and connect_to are the same entity ({start_label})."
+        result = await find_path(storage, start_key, goal_key, boundary, max_hops=max_hops)
+        if not result.hops:
+            reason = (
+                f"No connection found within {max_hops} hop(s)"
+                if result.truncated
+                else "No connection exists"
+            )
+            tail = (
+                " The search stopped at a limit, so one may still exist."
+                if result.truncated
+                else ""
+            )
+            return "\n".join(
+                [f"{reason} between {start_label} and {goal_label}{when}.{tail}", *footer]
+            )
+        lines = [
+            f"{start_label} → {goal_label}: connected in {len(result.hops)} hop(s){when}",
+        ]
+        for i, hop in enumerate(result.hops, 1):
+            src = start["entity_value"] if i == 1 else result.hops[i - 2]["entity_value"]
+            lines.append(
+                f"\n{i}. {src} — {hop['entity_type']}: {hop['entity_value']} "
+                f"(together in {hop['chunks']} chunk(s), {hop['sources']} file(s))"
+            )
+            if evidence:
+                rows = await storage.get_entity_edge_evidence(
+                    hop["from"], hop["to"], limit=evidence, **boundary.kwargs()
+                )
+                lines.extend(_format_evidence(rows, "   "))
+        if result.shorter_possible:
+            lines.extend(
+                [
+                    "",
+                    "Note: an entity on the way has more links than the search reads "
+                    f"({PATH_FANOUT} per entity), so a shorter chain may exist.",
+                ]
+            )
+        return "\n".join([*lines, *footer])
+
+    neighbors = await storage.get_entity_neighbors(
+        start_key[0],
+        start_key[1],
+        neighbor_types=neighbor_types,
+        limit=limit,
+        **boundary.kwargs(),
+    )
+    lines = [
+        f"{start_label} — mentioned in {start['chunks']} chunk(s) "
+        f"across {start['sources']} file(s){when}"
+    ]
+    if not neighbors:
+        lines.append("No other entity is mentioned alongside it.")
+        return "\n".join([*lines, *footer])
+    # A full page may be a cut one. Count before calling it the neighbourhood.
+    total = len(neighbors)
+    if total >= limit:
+        total = await storage.count_entity_neighbors(
+            start_key[0], start_key[1], neighbor_types=neighbor_types, **boundary.kwargs()
+        )
+    shown = (
+        f"{len(neighbors)} of {total}, strongest first; raise limit to see more"
+        if total > len(neighbors)
+        else f"{len(neighbors)}, strongest first"
+    )
+    lines.append(f"Connected entities ({shown}):")
+    for n in neighbors:
+        first, last = (n["first_seen"] or "")[:10], (n["last_seen"] or "")[:10]
+        seen_when = first if first == last else f"{first} → {last}"
+        lines.append(
+            f"\n- **{n['entity_type']}**: {n['entity_value']} "
+            f"— {n['chunks']} chunk(s), {n['sources']} file(s), seen {seen_when}"
+        )
+        if evidence:
+            rows = await storage.get_entity_edge_evidence(
+                start_key, (n["entity_type"], n["key"]), limit=evidence, **boundary.kwargs()
+            )
+            lines.extend(_format_evidence(rows, "  "))
+    return "\n".join([*lines, *footer])

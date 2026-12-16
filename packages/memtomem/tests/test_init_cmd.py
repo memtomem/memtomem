@@ -5529,7 +5529,9 @@ class TestMcpChoiceOneClaudeAddBranches:
         set_home(monkeypatch, tmp_path)
         monkeypatch.chdir(tmp_path)
         decisions = iter([True, True, False])
-        monkeypatch.setattr(init_cmd, "_preflight_mcp_choice", lambda choice: next(decisions))
+        monkeypatch.setattr(
+            init_cmd, "_preflight_mcp_choice", lambda choice, *, registration=False: next(decisions)
+        )
         monkeypatch.setattr(
             init_cmd,
             "_run",
@@ -5801,7 +5803,9 @@ class TestRegistrationEnv:
 
         set_home(monkeypatch, tmp_path)
         monkeypatch.chdir(tmp_path)
-        monkeypatch.setattr(init_cmd, "_preflight_mcp_choice", lambda c: False)
+        monkeypatch.setattr(
+            init_cmd, "_preflight_mcp_choice", lambda c, *, registration=False: False
+        )
         monkeypatch.setattr(init_cmd, "_run", no_run)
         state = _make_init_state(tmp_path)
         state["mcp_choice"] = choice
@@ -5820,7 +5824,9 @@ class TestRegistrationEnv:
         set_home(monkeypatch, tmp_path)
         monkeypatch.chdir(tmp_path)
         decisions = iter([True, True, False])
-        monkeypatch.setattr(init_cmd, "_preflight_mcp_choice", lambda choice: next(decisions))
+        monkeypatch.setattr(
+            init_cmd, "_preflight_mcp_choice", lambda choice, *, registration=False: next(decisions)
+        )
         monkeypatch.setattr(
             init_cmd,
             "_run",
@@ -8137,6 +8143,9 @@ class TestReinstallEmbeddingReconciliation:
         out = capsys.readouterr().out
         assert "Existing DB detected" in out
         assert "mm embedding-reset --mode apply-current" in out
+        assert "degraded mode" in out
+        assert "fail to start" not in out
+        assert "a reset deletes nothing" in out
 
         # Stored meta is unchanged — non-interactive path must never reset.
         from memtomem.config import StorageConfig
@@ -8382,6 +8391,7 @@ class TestReinstallEmbeddingReconciliation:
                 policy_fingerprint="onnx:v1:max_sequence_tokens=1024",
                 max_sequence_tokens=1024,
                 content="legacy bge memo",
+                embedding=[0.1] * 1024,
             )
         )
 
@@ -8394,11 +8404,20 @@ class TestReinstallEmbeddingReconciliation:
                 "db_path": str(db_path),
             }
         )
-        monkeypatch.setattr(click, "confirm", lambda *a, **kw: True)
+        prompts: list[str] = []
+
+        def confirm(text: str, **_kwargs: object) -> bool:
+            prompts.append(text)
+            return True
+
+        monkeypatch.setattr(click, "confirm", confirm)
         _maybe_offer_embedding_reset(state, interactive=True)
 
         out = capsys.readouterr().out
         assert "Existing DB detected" in out
+        assert "Reset drops 1 vector row(s); 1 chunk(s) stay" in out
+        assert len(prompts) == 1
+        assert "Delete all stored vectors" in prompts[0]
         assert "onnx:v1:max_sequence_tokens=1024" in out
         assert "onnx:v1:max_sequence_tokens=2048" in out
         assert "Vector index reset" in out

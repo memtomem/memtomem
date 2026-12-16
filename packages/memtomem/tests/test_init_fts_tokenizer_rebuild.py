@@ -1,0 +1,1092 @@
+"""``mm init`` rebuilds the FTS index when it changes the effective tokenizer.
+
+Regression for #4089. A preset switch (Korean-optimized ``kiwipiepy`` ↔
+Minimal / English ``unicode61``) wrote ``search.tokenizer`` but left the
+SQLite FTS index built with the previous tokenizer, so BM25 keyword search
+silently missed notes until the user ran ``mm config set search.tokenizer``.
+English ↔ Korean-optimized share one embedding model, so ``mm init`` reported
+no embedding mismatch for that switch and said nothing about the index.
+
+Every test here goes through the real CLI group (``mm init`` / ``mm add`` /
+``mm search`` / ``mm config set`` / ``mm embedding-reset``) against a
+temporary HOME and a real SQLite file, and judges the outcome by what a
+search returns or by what is stored in ``chunks_fts`` — not by whether a
+rebuild function was called. The Korean measurements disable dense search
+(``MEMTOMEM_SEARCH__ENABLE_DENSE=false``), because a dense hit hides a BM25
+miss (the issue's own note).
+
+Hermetic: no embedding model is built (``create_embedder`` is guarded to the
+``none`` provider), the fastembed cache is pointed into the temp dir, and no
+provider memory folder or editor account is inspected.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+
+from helpers import set_home
+
+NOTE_GATEWAY = "결제 게이트웨이는 카나리 배포를 사용합니다."
+NOTE_HEARD = "회의 내용을 들었습니다."
+NOTES = (NOTE_GATEWAY, NOTE_HEARD)
+
+# ``듣다`` against a kiwipiepy index: the query splits to ``듣* 다*`` and the
+# note stores ``듣``; a unicode61 index holds ``들었습니다.`` whole, so the
+# prefix ``듣*`` finds nothing.
+QUERY_HEARD = "듣다"
+# ``게이트웨이는`` the other way round: unicode61 keeps the word whole, a
+# kiwipiepy index stores ``게이트웨이 는``.
+QUERY_GATEWAY = "게이트웨이는"
+
+REBUILT = "FTS index rebuilt with"
+PENDING = "keyword (FTS) index was not rebuilt"
+
+
+# ---------------------------------------------------------------------------
+# Harness
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """An isolated HOME with a cwd beside it, and no way out to a model.
+
+    Provider memory folders are "none detected" so the English / Korean
+    presets add nothing from the developer's real ``~/.claude`` or ``~/.codex``.
+    """
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    set_home(monkeypatch, fake_home)
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+    # ``mm add`` / ``mm search`` gate on this import-time constant (the same
+    # three-layer isolation as ``test_cli_index_noop_e2e``); a module imported
+    # under another test's HOME would otherwise answer "not configured".
+    from memtomem.cli import _bootstrap
+
+    monkeypatch.setattr(_bootstrap, "_CONFIG_PATH", fake_home / ".memtomem" / "config.json")
+
+    monkeypatch.setattr(
+        "memtomem.config._detect_provider_dirs",
+        lambda: {"claude-memory": [], "claude-plans": [], "codex": []},
+    )
+    # BM25 only: a dense hit alone returns the row and hides the miss.
+    monkeypatch.setenv("MEMTOMEM_SEARCH__ENABLE_DENSE", "false")
+    monkeypatch.setenv("MEMTOMEM_FASTEMBED_CACHE", str(tmp_path / "fastembed-cache"))
+    for name in ("MEMTOMEM_SEARCH__TOKENIZER", "MEMTOMEM_STORAGE__SQLITE_PATH"):
+        monkeypatch.delenv(name, raising=False)
+
+    # No test here may build a real embedder: that downloads a model. The
+    # ``none`` provider's NoopEmbedder is the only one allowed through.
+    from memtomem.runtime import components
+
+    real_create_embedder = components.create_embedder
+
+    def _no_real_embedder(embedding_config):
+        assert embedding_config.provider == "none", (
+            f"this test tried to build a {embedding_config.provider} embedder"
+        )
+        return real_create_embedder(embedding_config)
+
+    monkeypatch.setattr(components, "create_embedder", _no_real_embedder)
+    return fake_home
+
+
+@pytest.fixture
+def onnx_extra() -> None:
+    """``mm init --non-interactive`` refuses the English / Korean presets
+    without the ``onnx`` extra, so those tests need it installed."""
+    if importlib.util.find_spec("fastembed") is None:
+        pytest.skip("the onnx extra (fastembed) is not installed")
+
+
+def _mm(*args: str, input: str | None = None):
+    from memtomem.cli import cli
+
+    return CliRunner().invoke(cli, list(args), input=input)
+
+
+class Store:
+    """One ``mm`` installation: a HOME, a memory dir and a database."""
+
+    def __init__(self, home: Path, db: Path | None = None) -> None:
+        self.home = home
+        self.memory_dir = home / "cwd" / "memories"
+        self.memory_dir.mkdir(parents=True, exist_ok=True)
+        self.db = db or home / "data" / "memtomem.db"
+
+    def init(self, *extra: str, input: str | None = None):
+        """``mm init`` with this store's paths. Scripted, unless *input* is
+        given — then the wizard runs and reads *input*."""
+        args = ["init"] if input is not None else ["init", "--non-interactive"]
+        args += [
+            "--memory-dir",
+            str(self.memory_dir),
+            "--db-path",
+            str(self.db),
+            "--mcp",
+            "skip",
+            *extra,
+        ]
+        return _mm(*args, input=input)
+
+    def config_tokenizer(self) -> str:
+        data = json.loads((self.home / ".memtomem" / "config.json").read_text(encoding="utf-8"))
+        return data["search"]["tokenizer"]
+
+    def search_hits(self, query: str) -> int:
+        """Hits from ``mm search``: what a user sees, with dense search off."""
+        result = _mm("search", query, "--json")
+        assert result.exit_code == 0, result.output
+        return len(json.loads(result.stdout))
+
+    def fts_terms(self) -> dict[int, str]:
+        """The terms stored in the FTS index, by chunk rowid."""
+        conn = sqlite3.connect(self.db)
+        try:
+            return dict(conn.execute("SELECT rowid, content FROM chunks_fts ORDER BY rowid"))
+        finally:
+            conn.close()
+
+    def stored_dimension(self) -> int:
+        conn = sqlite3.connect(self.db)
+        try:
+            row = conn.execute(
+                "SELECT value FROM _memtomem_meta WHERE key='embedding_dimension'"
+            ).fetchone()
+            return int(row[0]) if row else -1
+        finally:
+            conn.close()
+
+
+def _seed_notes(notes: tuple[str, ...] = NOTES) -> None:
+    """``mm add`` each note under whatever config is in effect."""
+    for note in notes:
+        result = _mm("add", note, "--json")
+        assert result.exit_code == 0, result.output
+
+
+def _bm25_hits(query: str) -> int:
+    """BM25 hits under the config a fresh process loads (file + environment).
+
+    Storage level, so it needs no embedder: used where the saved provider is
+    ``onnx`` and ``mm search`` would build the model first.
+    """
+    from memtomem.cli.config_cmd import _fresh_effective_config
+    from memtomem.storage.factory import create_storage
+
+    storage = create_storage(_fresh_effective_config())
+
+    async def _run() -> int:
+        try:
+            await storage.initialize()
+            return len(await storage.bm25_search(query))
+        finally:
+            await storage.close()
+
+    return asyncio.run(_run())
+
+
+def _minimal_store_with_notes(home: Path, db: Path | None = None) -> Store:
+    """A BM25-only install with the two notes indexed under ``unicode61``."""
+    store = Store(home, db)
+    assert store.init("--preset", "minimal").exit_code == 0
+    _seed_notes()
+    assert len(store.fts_terms()) == len(NOTES)
+    return store
+
+
+# ---------------------------------------------------------------------------
+# 1. English <-> Korean, same embeddings: the index follows the preset
+# ---------------------------------------------------------------------------
+
+
+class TestSwitchWithoutEmbeddingMismatch:
+    """Both sides use ``--provider none``: no embedding mismatch is reported
+    and no model exists — the issue's "no mismatch" English <-> Korean switch
+    reduced to what a download-free ``mm search`` can measure."""
+
+    def test_korean_to_english_restores_the_missed_note(self, home: Path) -> None:
+        """Index built with kiwipiepy, then ``mm init`` switches to English.
+
+        Control first: the starting index is built with the source tokenizer
+        explicitly and finds ``듣다``; the same notes under unicode61 find
+        ``게이트웨이는``. After ``mm init --preset english`` alone they have to
+        be found too — the row was missed before (#4089)."""
+        store = _minimal_store_with_notes(home)
+        assert store.init("--preset", "korean", "--provider", "none").exit_code == 0
+        assert _mm("config", "set", "search.tokenizer", "kiwipiepy").exit_code == 0
+        assert "게이트웨이 는" in " ".join(store.fts_terms().values())
+        assert store.search_hits(QUERY_HEARD) == 1
+
+        result = store.init("--preset", "english", "--provider", "none")
+
+        assert result.exit_code == 0, result.output
+        assert "Existing DB detected" not in result.output
+        assert store.search_hits(QUERY_GATEWAY) == 1
+        assert "게이트웨이 는" not in " ".join(store.fts_terms().values())
+        assert f"{REBUILT} unicode61 ({len(NOTES)} chunks)" in result.output
+
+    def test_english_to_korean_restores_the_missed_note(self, home: Path) -> None:
+        """Index built with unicode61, then ``mm init`` switches to Korean."""
+        store = _minimal_store_with_notes(home)
+        assert store.init("--preset", "english", "--provider", "none").exit_code == 0
+        assert _mm("config", "set", "search.tokenizer", "unicode61").exit_code == 0
+        assert store.search_hits(QUERY_GATEWAY) == 1
+        assert store.search_hits(QUERY_HEARD) == 0
+
+        result = store.init("--preset", "korean", "--provider", "none")
+
+        assert result.exit_code == 0, result.output
+        assert "Existing DB detected" not in result.output
+        assert store.search_hits(QUERY_HEARD) == 1
+        assert "듣 었" in " ".join(store.fts_terms().values())
+        assert f"{REBUILT} kiwipiepy ({len(NOTES)} chunks)" in result.output
+
+    def test_onnx_presets_switch_rebuilds_the_index(self, home: Path, onnx_extra: None) -> None:
+        """The issue's exact presets: English <-> Korean-optimized, both
+        ``onnx/multilingual-e5-small``.
+
+        The store is stamped ``onnx/384`` the documented way (embedding reset
+        over notes indexed while BM25-only), so the switch reports no
+        embedding mismatch. BM25 is measured at the storage level because
+        ``mm search`` under an ``onnx`` config builds the model first."""
+        store = _minimal_store_with_notes(home)
+        assert store.init("--preset", "english").exit_code == 0
+        assert _mm("embedding-reset", "--mode", "apply-current", "--yes").exit_code == 0
+        assert store.stored_dimension() == 384
+        assert _mm("config", "set", "search.tokenizer", "unicode61").exit_code == 0
+        assert _bm25_hits(QUERY_GATEWAY) == 1
+        assert _bm25_hits(QUERY_HEARD) == 0
+
+        result = store.init("--preset", "korean")
+
+        assert result.exit_code == 0, result.output
+        assert "Existing DB detected" not in result.output
+        assert _bm25_hits(QUERY_HEARD) == 1
+        assert f"{REBUILT} kiwipiepy ({len(NOTES)} chunks)" in result.output
+
+        back = store.init("--preset", "english")
+
+        assert back.exit_code == 0, back.output
+        assert _bm25_hits(QUERY_GATEWAY) == 1
+        assert f"{REBUILT} unicode61 ({len(NOTES)} chunks)" in back.output
+
+        # Nothing above fetched a model.
+        cache = home.parent / "fastembed-cache"
+        assert not cache.exists() or not any(cache.iterdir())
+
+
+# ---------------------------------------------------------------------------
+# 2. Only an existing target database with a changed effective tokenizer
+# ---------------------------------------------------------------------------
+
+
+class TestRebuildScope:
+    def test_return_to_a_store_built_with_another_tokenizer(self, home: Path) -> None:
+        store = _minimal_store_with_notes(home)
+        assert _mm("config", "set", "search.tokenizer", "kiwipiepy").exit_code == 0
+        assert store.search_hits(QUERY_HEARD) == 1
+
+        other = Store(home, home / "data" / "other.db")
+        assert other.init("--preset", "minimal").exit_code == 0
+        assert not other.db.exists()
+        # Both init calls select unicode61, but the first DB still has Korean terms.
+        result = store.init("--preset", "minimal")
+
+        assert result.exit_code == 0, result.output
+        assert store.search_hits(QUERY_GATEWAY) == 1
+        assert not other.db.exists()
+
+    @pytest.mark.parametrize("effective_dimension", [0, 384])
+    def test_only_the_active_database_can_block_the_rebuild(
+        self,
+        home: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        onnx_extra: None,
+        effective_dimension: int,
+    ) -> None:
+        saved = _minimal_store_with_notes(home)
+        active = Store(home, home / "data" / "active.db")
+        shutil.copy2(saved.db, active.db)
+        assert saved.init("--preset", "english").exit_code == 0
+        # Give only one of the two stores the dimension required by the preset.
+        if effective_dimension == 384:
+            monkeypatch.setenv("MEMTOMEM_STORAGE__SQLITE_PATH", str(active.db))
+        assert _mm("embedding-reset", "--mode", "apply-current", "--yes").exit_code == 0
+        monkeypatch.setenv("MEMTOMEM_STORAGE__SQLITE_PATH", str(active.db))
+        assert active.stored_dimension() == effective_dimension
+        saved_before = saved.fts_terms()
+        active_before = active.fts_terms()
+
+        result = saved.init("--preset", "korean")
+
+        assert result.exit_code == 0, result.output
+        assert saved.fts_terms() == saved_before
+        assert active.stored_dimension() == effective_dimension
+        if effective_dimension == 384:
+            assert "mm embedding-reset --mode apply-current" not in result.output
+            assert REBUILT in result.output
+            assert _bm25_hits(QUERY_HEARD) == 1
+        else:
+            assert PENDING in result.output
+            assert "1. mm embedding-reset --mode apply-current" in result.output
+            assert "2. mm config set search.tokenizer kiwipiepy" in result.output
+            assert active.fts_terms() == active_before
+
+    def test_korean_to_minimal_keeps_the_vector_index(self, home: Path, onnx_extra: None) -> None:
+        import sqlite_vec
+
+        store = _minimal_store_with_notes(home)
+        assert store.init("--preset", "korean").exit_code == 0
+        assert _mm("embedding-reset", "--mode", "apply-current", "--yes").exit_code == 0
+        assert _mm("config", "set", "search.tokenizer", "kiwipiepy").exit_code == 0
+        assert _bm25_hits(QUERY_HEARD) == 1
+        # Seed one real vector without downloading the model.
+        vector = sqlite_vec.serialize_float32([0.01] * 384)
+        with closing(sqlite3.connect(store.db)) as db:
+            db.enable_load_extension(True)
+            sqlite_vec.load(db)
+            rowid = db.execute("SELECT rowid FROM chunks LIMIT 1").fetchone()[0]
+            db.execute("INSERT INTO chunks_vec(rowid, embedding) VALUES (?, ?)", (rowid, vector))
+            db.commit()
+
+        result = store.init("--preset", "minimal")
+
+        assert result.exit_code == 0, result.output
+        assert PENDING not in result.output
+        assert store.stored_dimension() == 384
+        assert store.search_hits(QUERY_GATEWAY) == 1
+        with closing(sqlite3.connect(store.db)) as db:
+            db.enable_load_extension(True)
+            sqlite_vec.load(db)
+            assert db.execute("SELECT rowid, embedding FROM chunks_vec").fetchall() == [
+                (rowid, vector)
+            ]
+
+    def test_fresh_install_creates_no_database(self, home: Path) -> None:
+        """No database at the target path: nothing to rebuild, none is created."""
+        store = Store(home)
+
+        result = store.init("--preset", "korean", "--provider", "none")
+
+        assert result.exit_code == 0, result.output
+        assert REBUILT not in result.output
+        assert not store.db.exists()
+
+    def test_same_effective_tokenizer_leaves_the_index_alone(self, home: Path) -> None:
+        """Re-running a preset that changes nothing rebuilds nothing — even
+        when the index is stale, so ``mm init`` never repeats the expensive
+        step on every run. The repair for a stale index stays ``mm config set``."""
+        store = _minimal_store_with_notes(home)
+        assert _mm("config", "set", "search.tokenizer", "kiwipiepy").exit_code == 0
+        # The state #4089 used to leave behind: unicode61 configured, index kiwipiepy.
+        config_path = home / ".memtomem" / "config.json"
+        data = json.loads(config_path.read_text(encoding="utf-8"))
+        data["search"]["tokenizer"] = "unicode61"
+        config_path.write_text(json.dumps(data), encoding="utf-8")
+        assert store.search_hits(QUERY_GATEWAY) == 0
+        before = store.fts_terms()
+
+        result = store.init("--preset", "english", "--provider", "none")
+
+        assert result.exit_code == 0, result.output
+        assert store.config_tokenizer() == "unicode61"
+        assert REBUILT not in result.output
+        assert PENDING not in result.output
+        assert store.fts_terms() == before
+        assert store.search_hits(QUERY_GATEWAY) == 0
+
+    def test_unreadable_previous_config_is_rebuilt_rather_than_trusted(self, home: Path) -> None:
+        """A config.json that is not JSON is backed up and replaced, and a
+        load answers "unicode61" — the default — for the tokenizer the
+        previous install used. Unknown counts as changed: the index is
+        rebuilt instead of trusted."""
+        store = _minimal_store_with_notes(home)
+        assert store.init("--preset", "korean", "--provider", "none").exit_code == 0
+        assert _mm("config", "set", "search.tokenizer", "kiwipiepy").exit_code == 0
+        (home / ".memtomem" / "config.json").write_text("{not json", encoding="utf-8")
+
+        result = store.init("--preset", "english", "--provider", "none")
+
+        assert result.exit_code == 0, result.output
+        assert (
+            "Search tokenizer: unknown (the previous config was unreadable) -> unicode61"
+            in result.output
+        )
+        assert store.search_hits(QUERY_GATEWAY) == 1
+        assert f"{REBUILT} unicode61 ({len(NOTES)} chunks)" in result.output
+
+    def test_environment_override_means_no_change(
+        self, home: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``MEMTOMEM_SEARCH__TOKENIZER`` outranks config.json: writing a new
+        value to the file does not change what search tokenizes with, so
+        there is nothing to rebuild for."""
+        store = _minimal_store_with_notes(home)
+        assert store.init("--preset", "korean", "--provider", "none").exit_code == 0
+        assert _mm("config", "set", "search.tokenizer", "kiwipiepy").exit_code == 0
+        before = store.fts_terms()
+        monkeypatch.setenv("MEMTOMEM_SEARCH__TOKENIZER", "unicode61")
+
+        result = store.init("--preset", "english", "--provider", "none")
+
+        assert result.exit_code == 0, result.output
+        assert store.config_tokenizer() == "unicode61"
+        assert REBUILT not in result.output
+        assert store.fts_terms() == before
+
+    def test_environment_named_database_is_the_one_rebuilt(
+        self, home: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``MEMTOMEM_STORAGE__SQLITE_PATH`` outranks the saved path: the
+        database search reads is that one, so it is the one rebuilt. The path
+        ``mm init`` was given keeps the index it had."""
+        saved = _minimal_store_with_notes(home)
+        effective = Store(home, home / "data" / "effective.db")
+        # Under the override, ``mm add`` indexes the memory file — by now four
+        # entries — into ``effective.db`` and nothing reaches ``saved.db``.
+        monkeypatch.setenv("MEMTOMEM_STORAGE__SQLITE_PATH", str(effective.db))
+        _seed_notes()
+        assert _mm("config", "set", "search.tokenizer", "kiwipiepy").exit_code == 0
+        monkeypatch.delenv("MEMTOMEM_STORAGE__SQLITE_PATH")
+        assert _mm("config", "set", "search.tokenizer", "kiwipiepy").exit_code == 0
+        saved_before = saved.fts_terms()
+        effective_before = effective.fts_terms()
+        assert len(saved_before) == len(NOTES) < len(effective_before)
+        assert "게이트웨이 는" in " ".join(effective_before.values())
+        monkeypatch.setenv("MEMTOMEM_STORAGE__SQLITE_PATH", str(effective.db))
+
+        result = saved.init("--preset", "english", "--provider", "none")
+
+        assert result.exit_code == 0, result.output
+        assert f"{REBUILT} unicode61 ({len(effective_before)} chunks)" in result.output
+        assert "게이트웨이 는" not in " ".join(effective.fts_terms().values())
+        assert saved.fts_terms() == saved_before
+
+    def test_a_different_database_is_left_alone(
+        self, home: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Pointing ``mm init`` at a second database rebuilds that one — it
+        was indexed under the old tokenizer too — and the first keeps its index."""
+        first = _minimal_store_with_notes(home)
+        assert first.init("--preset", "korean", "--provider", "none").exit_code == 0
+        assert _mm("config", "set", "search.tokenizer", "kiwipiepy").exit_code == 0
+        first_before = first.fts_terms()
+
+        second = Store(home, home / "data" / "second.db")
+        monkeypatch.setenv("MEMTOMEM_STORAGE__SQLITE_PATH", str(second.db))
+        _seed_notes()  # indexed with kiwipiepy, the tokenizer in effect
+        monkeypatch.delenv("MEMTOMEM_STORAGE__SQLITE_PATH")
+        second_before = second.fts_terms()
+        assert "게이트웨이 는" in " ".join(second_before.values())
+
+        result = second.init("--preset", "english", "--provider", "none")
+
+        assert result.exit_code == 0, result.output
+        assert f"{REBUILT} unicode61 ({len(second_before)} chunks)" in result.output
+        assert "게이트웨이 는" not in " ".join(second.fts_terms().values())
+        # Every gateway chunk — the memory file now holds the note twice — is found.
+        gateway_chunks = sum("게이트웨이" in terms for terms in second_before.values())
+        assert gateway_chunks == 2
+        assert second.search_hits(QUERY_GATEWAY) == gateway_chunks
+        assert first.fts_terms() == first_before
+
+
+# ---------------------------------------------------------------------------
+# 3. Minimal -> Korean: the embedding mismatch has to be resolved first
+# ---------------------------------------------------------------------------
+
+
+class TestMinimalToKoreanDimensionConflict:
+    """Minimal stores ``provider=none`` / dim 0; Korean configures ``onnx`` /
+    384. The ordinary open the rebuild uses refuses that mismatch, so the
+    rebuild has to wait for the embedding reset — it must not bypass the
+    guard, and the user must be told."""
+
+    def test_non_interactive_saves_config_and_names_the_ordered_recovery(
+        self, home: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from memtomem.storage.sqlite_backend import SqliteBackend
+
+        store = _minimal_store_with_notes(home)
+        before = store.fts_terms()
+        rebuilds: list[str] = []
+
+        async def _refusing_rebuild(self, **kwargs):
+            rebuilds.append("rebuild_fts")
+            raise AssertionError("the rebuild must not run over an unresolved mismatch")
+
+        monkeypatch.setattr(SqliteBackend, "rebuild_fts", _refusing_rebuild)
+
+        result = store.init("--preset", "korean")
+
+        assert result.exit_code == 0, result.output
+        # The configuration is saved ...
+        assert store.config_tokenizer() == "kiwipiepy"
+        # ... the mismatch is reported the way it always was, without a reset ...
+        assert "Existing DB detected" in result.output
+        assert "mm embedding-reset --mode apply-current" in result.output
+        assert store.stored_dimension() == 0
+        # ... and the pending index is named with commands that work in order.
+        assert PENDING in result.output
+        assert "1. mm embedding-reset --mode apply-current" in result.output
+        assert "2. mm config set search.tokenizer kiwipiepy" in result.output
+        assert REBUILT not in result.output
+        assert "rebuild failed" not in result.output
+        assert rebuilds == []
+        assert store.fts_terms() == before
+
+    def test_printed_recovery_commands_restore_the_note_in_order(self, home: Path) -> None:
+        """Following the printed commands, in the printed order, ends with a
+        kiwipiepy index that finds ``듣다``."""
+        store = _minimal_store_with_notes(home)
+        assert store.init("--preset", "korean").exit_code == 0
+
+        assert _mm("embedding-reset", "--mode", "apply-current", "--yes").exit_code == 0
+        # The reset alone leaves the index as it was.
+        assert _bm25_hits(QUERY_HEARD) == 0
+        assert _mm("config", "set", "search.tokenizer", "kiwipiepy").exit_code == 0
+
+        assert _bm25_hits(QUERY_HEARD) == 1
+
+    def test_interactive_declined_reset_leaves_the_index_pending(
+        self, home: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("memtomem.cli.init_cmd._isatty", lambda: True)
+        store = _minimal_store_with_notes(home)
+        before = store.fts_terms()
+        # A legacy store may have no recorded policy. Checking whether it
+        # can rebuild FTS must not stamp the policy the user just declined.
+        policy_keys = ("embedding_policy_fingerprint", "embedding_max_sequence_tokens")
+        with closing(sqlite3.connect(store.db)) as db:
+            db.execute("DELETE FROM _memtomem_meta WHERE key IN (?, ?)", policy_keys)
+            db.commit()
+
+        # Wizard: memory dir, MCP "3" (skip), vector reset "n".
+        result = store.init("--preset", "korean", input=f"{store.memory_dir}\n3\nn\n")
+
+        assert result.exit_code == 0, result.output
+        assert "Skipped" in result.output
+        assert "Vector index reset" not in result.output
+        with closing(sqlite3.connect(store.db)) as db:
+            assert not db.execute(
+                "SELECT key FROM _memtomem_meta WHERE key IN (?, ?)", policy_keys
+            ).fetchall()
+        assert store.config_tokenizer() == "kiwipiepy"
+        assert store.stored_dimension() == 0
+        assert PENDING in result.output
+        assert "2. mm config set search.tokenizer kiwipiepy" in result.output
+        assert REBUILT not in result.output
+        assert store.fts_terms() == before
+
+    def test_interactive_accepted_reset_rebuilds_after_it(
+        self, home: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Yes to the vector reset: the reset runs first, the rebuild second."""
+        monkeypatch.setattr("memtomem.cli.init_cmd._isatty", lambda: True)
+        store = _minimal_store_with_notes(home)
+
+        result = store.init("--preset", "korean", input=f"{store.memory_dir}\n3\ny\n")
+
+        assert result.exit_code == 0, result.output
+        assert "Vector index reset" in result.output
+        assert f"{REBUILT} kiwipiepy ({len(NOTES)} chunks)" in result.output
+        assert result.output.index("Vector index reset") < result.output.index(REBUILT)
+        assert store.stored_dimension() == 384
+        assert PENDING not in result.output
+        assert _bm25_hits(QUERY_HEARD) == 1
+
+
+# ---------------------------------------------------------------------------
+# 4. A failed rebuild: saved config, working retry, released resources
+# ---------------------------------------------------------------------------
+
+
+class TestFailedRebuild:
+    def test_failure_is_reported_and_the_retry_command_works(
+        self, home: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from memtomem.errors import StorageError
+        from memtomem.storage.sqlite_backend import SqliteBackend
+
+        store = _minimal_store_with_notes(home)
+        assert store.init("--preset", "korean", "--provider", "none").exit_code == 0
+        before = store.fts_terms()
+        closed: list[object] = []
+        failed_in: list[object] = []
+        real_close = SqliteBackend.close
+
+        async def _failing_rebuild(self, **kwargs):
+            failed_in.append(self)
+            raise StorageError("simulated rebuild failure")
+
+        async def _recording_close(self):
+            closed.append(self)
+            await real_close(self)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(SqliteBackend, "rebuild_fts", _failing_rebuild)
+            patch.setattr(SqliteBackend, "close", _recording_close)
+            result = store.init("--preset", "english", "--provider", "none")
+
+        assert result.exit_code == 1
+        assert store.config_tokenizer() == "unicode61"
+        assert "search.tokenizer was saved, but the FTS index rebuild failed" in result.output
+        assert "simulated rebuild failure" in result.output
+        assert "Re-run 'mm config set search.tokenizer unicode61' to retry." in result.output
+        assert REBUILT not in result.output
+        # The storage whose rebuild raised was closed. On Windows an open
+        # SQLite handle refuses a rename, so the rename below is the resource
+        # check; the list only says which close ran.
+        assert len(failed_in) == 1
+        assert failed_in[0] in closed
+        moved = store.db.with_suffix(".db.moved")
+        os.replace(store.db, moved)
+        os.replace(moved, store.db)
+        assert store.fts_terms() == before
+
+        # The retry the message names is a real rebuild.
+        retry = _mm("config", "set", "search.tokenizer", "unicode61")
+
+        assert retry.exit_code == 0, retry.output
+        assert f"{REBUILT} unicode61 ({len(NOTES)} chunks)" in retry.output
+        assert store.search_hits(QUERY_GATEWAY) == 1
+
+
+# ---------------------------------------------------------------------------
+# 5. The interactive picker shares the save flow
+# ---------------------------------------------------------------------------
+
+
+def test_interactive_picker_switch_rebuilds_the_index(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The default wizard path (preset picker) saves through the same tail as
+    ``--non-interactive``, so the rebuild happens there too."""
+    monkeypatch.setattr("memtomem.cli.init_cmd._isatty", lambda: True)
+    store = _minimal_store_with_notes(home)
+    assert store.init("--preset", "korean", "--provider", "none").exit_code == 0
+    assert _mm("config", "set", "search.tokenizer", "kiwipiepy").exit_code == 0
+    assert store.search_hits(QUERY_HEARD) == 1
+
+    # Picker "2" (English), memory dir, MCP "3" (skip).
+    result = store.init("--provider", "none", input=f"2\n{store.memory_dir}\n3\n")
+
+    assert result.exit_code == 0, result.output
+    assert store.config_tokenizer() == "unicode61"
+    assert f"{REBUILT} unicode61 ({len(NOTES)} chunks)" in result.output
+    assert store.search_hits(QUERY_GATEWAY) == 1
+
+
+# ---------------------------------------------------------------------------
+# 6. Post-save failure and missing-tokenizer fallback recovery
+# ---------------------------------------------------------------------------
+
+
+def test_mcp_registration_failure_still_rebuilds_before_retry(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failure after ``config.json`` is saved must not strand the old FTS index.
+
+    MCP registration runs after the config write and can raise
+    ``click.ClickException``. If index reconciliation waited until after
+    registration, retrying with ``--mcp skip`` would see the already-updated
+    config, treat the tokenizer as unchanged, and leave the old index in place.
+    """
+    from memtomem.cli import init_cmd
+
+    store = _minimal_store_with_notes(home)
+    assert store.init("--preset", "korean", "--provider", "none").exit_code == 0
+    assert _mm("config", "set", "search.tokenizer", "kiwipiepy").exit_code == 0
+    assert store.search_hits(QUERY_HEARD) == 1
+    assert "게이트웨이 는" in " ".join(store.fts_terms().values())
+
+    def _failing_claude_add(cmd: list[str], timeout: int = 30, output: bool = True):
+        if cmd[:3] == ["claude", "mcp", "add"]:
+            return subprocess.CompletedProcess(
+                cmd, returncode=1, stdout="", stderr="simulated mcp failure"
+            )
+        raise AssertionError(f"unexpected subprocess command: {cmd!r}")
+
+    monkeypatch.setattr(init_cmd, "_preflight_mcp_choice", lambda _choice, **_kwargs: True)
+    monkeypatch.setattr(init_cmd, "_run", _failing_claude_add)
+
+    failed = _mm(
+        "init",
+        "--non-interactive",
+        "--preset",
+        "english",
+        "--provider",
+        "none",
+        "--memory-dir",
+        str(store.memory_dir),
+        "--db-path",
+        str(store.db),
+        "--mcp",
+        "claude",
+    )
+
+    assert failed.exit_code != 0
+    assert "Claude MCP registration failed" in failed.output
+    assert store.config_tokenizer() == "unicode61"
+    assert f"{REBUILT} unicode61 ({len(NOTES)} chunks)" in failed.output
+    assert store.search_hits(QUERY_GATEWAY) == 1
+
+    # Retrying with ``--mcp skip`` now finishes cleanly and keeps the rebuilt index.
+    retry = store.init("--preset", "english", "--provider", "none")
+
+    assert retry.exit_code == 0, retry.output
+    assert REBUILT not in retry.output
+    assert store.search_hits(QUERY_GATEWAY) == 1
+
+
+def test_unavailable_kiwipiepy_fallback_prints_a_working_recovery_step(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When ``kiwipiepy`` is unavailable during ``mm init``, the printed recovery
+    command must actually rebuild the index once ``kiwipiepy`` is installed.
+
+    Telling init users to "re-run this command" would hit the unchanged-config
+    check on the next ``mm init`` and leave the ``unicode61`` fallback in place.
+    """
+    from memtomem.cli import init_cmd
+    from memtomem.storage import fts_tokenizer
+
+    store = _minimal_store_with_notes(home)
+    assert store.search_hits(QUERY_HEARD) == 0
+
+    with monkeypatch.context() as patch:
+        patch.setattr(init_cmd, "_isatty", lambda: True)
+        patch.setattr(init_cmd, "_check_extras", lambda _state, _needed: (["korean"], None))
+        patch.setattr(init_cmd, "_install_extras", lambda *_a, **_kw: False)
+        patch.setitem(sys.modules, "kiwipiepy", None)
+        patch.setattr(fts_tokenizer, "_kiwi_instance", None)
+        patch.setattr(fts_tokenizer, "_kiwi_unavailable", False)
+
+        # Interactive preset switch: memory dir, MCP "3" (skip).
+        fallback = store.init(
+            "--preset",
+            "korean",
+            "--provider",
+            "none",
+            input=f"{store.memory_dir}\n3\n",
+        )
+
+    assert fallback.exit_code == 0, fallback.output
+    assert store.config_tokenizer() == "kiwipiepy"
+    assert f"warning: FTS index rebuilt with unicode61 ({len(NOTES)} chunks)" in fallback.output
+    assert "re-run this command" not in fallback.output
+    recovery_cmd = "mm config set search.tokenizer kiwipiepy"
+    assert recovery_cmd in fallback.output
+    # During fallback, the index was built with unicode61, not kiwipiepy.
+    assert "게이트웨이 는" not in " ".join(store.fts_terms().values())
+
+    # Simulate installing kiwipiepy (fresh process state with kiwipiepy importable).
+    monkeypatch.setattr(fts_tokenizer, "_kiwi_unavailable", False)
+
+    # Re-running ``mm init`` alone skips because config already names kiwipiepy.
+    rerun = store.init("--preset", "korean", "--provider", "none")
+    assert rerun.exit_code == 0, rerun.output
+    assert REBUILT not in rerun.output
+    assert store.search_hits(QUERY_HEARD) == 0
+
+    # Following the printed recovery command actually rebuilds with kiwipiepy.
+    recovery = _mm(*recovery_cmd.split()[1:])
+    assert recovery.exit_code == 0, recovery.output
+    assert f"{REBUILT} kiwipiepy ({len(NOTES)} chunks)" in recovery.output
+    assert store.search_hits(QUERY_HEARD) == 1
+
+
+@pytest.mark.parametrize("kind", ["project", "source"])
+def test_unavailable_kiwipiepy_fallback_in_checkout_uses_uv_run_mm(
+    home: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    """In a workspace/project install, the recovery hint must use ``uv run mm``
+    instead of bare ``mm`` which can resolve to a separate tool environment."""
+    from memtomem.cli import init_cmd
+    from memtomem.cli.init_cmd import RuntimeProfile
+    from memtomem.storage import fts_tokenizer
+
+    store = _minimal_store_with_notes(home)
+    assert store.search_hits(QUERY_HEARD) == 0
+    checkout_root = home.parent / f"{kind}-checkout"
+    (checkout_root / ".venv").mkdir(parents=True)
+    profile = RuntimeProfile(
+        cwd_install_type=kind,  # type: ignore[arg-type]
+        cwd_install_dir=checkout_root,
+        runtime_interpreter=Path(sys.executable),
+        workspace_venv_path=checkout_root / ".venv",
+        mm_binary_origin="uv-tool",
+        runtime_matches_workspace=False,
+    )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(init_cmd, "_runtime_profile", lambda: profile)
+        patch.setattr(init_cmd, "_isatty", lambda: True)
+        patch.setattr(init_cmd, "_check_extras", lambda _state, _needed: (["korean"], None))
+        patch.setitem(sys.modules, "kiwipiepy", None)
+        patch.setattr(fts_tokenizer, "_kiwi_instance", None)
+        patch.setattr(fts_tokenizer, "_kiwi_unavailable", False)
+
+        fallback = store.init(
+            "--preset",
+            "korean",
+            "--provider",
+            "none",
+            input=f"{store.memory_dir}\n3\n",
+        )
+
+    assert fallback.exit_code == 0, fallback.output
+    assert store.config_tokenizer() == "kiwipiepy"
+    assert f"warning: FTS index rebuilt with unicode61 ({len(NOTES)} chunks)" in fallback.output
+    assert (
+        "Install it and run 'uv run mm config set search.tokenizer kiwipiepy' "
+        "for a kiwipiepy index."
+    ) in fallback.output
+    assert "'mm config set search.tokenizer kiwipiepy'" not in fallback.output
+    assert "re-run this command" not in fallback.output
+
+    fts_tokenizer._kiwi_unavailable = False
+    fts_tokenizer._kiwi_instance = None
+    recovery = _mm("config", "set", "search.tokenizer", "kiwipiepy")
+    assert recovery.exit_code == 0, recovery.output
+    assert f"{REBUILT} kiwipiepy ({len(NOTES)} chunks)" in recovery.output
+    assert store.search_hits(QUERY_HEARD) == 1
+
+
+def test_unavailable_kiwipiepy_fallback_on_uvx_uses_uvx_config_set(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Under ``uvx``, both the fallback warning and the summary extra hint must
+    print ``uvx ... memtomem config set search.tokenizer kiwipiepy`` rather than
+    re-running ``memtomem init`` (which would skip the rebuild)."""
+    import click
+
+    from memtomem.cli import init_cmd
+    from memtomem.cli.init_cmd import RuntimeProfile
+    from memtomem.storage import fts_tokenizer
+
+    store = _minimal_store_with_notes(home)
+    assert store.search_hits(QUERY_HEARD) == 0
+    profile = RuntimeProfile(
+        cwd_install_type="pypi",
+        cwd_install_dir=None,
+        runtime_interpreter=Path(sys.executable),
+        workspace_venv_path=None,
+        mm_binary_origin="uvx",
+        runtime_matches_workspace=False,
+    )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(init_cmd, "_runtime_profile", lambda: profile)
+        patch.setattr(init_cmd, "_isatty", lambda: True)
+        patch.setattr(init_cmd, "_check_extras", lambda _state, _needed: (["korean"], None))
+        patch.setitem(sys.modules, "kiwipiepy", None)
+        patch.setattr(fts_tokenizer, "_kiwi_instance", None)
+        patch.setattr(fts_tokenizer, "_kiwi_unavailable", False)
+
+        fallback = store.init(
+            "--preset",
+            "korean",
+            "--provider",
+            "none",
+            input=f"{store.memory_dir}\n3\n",
+        )
+
+    expected_cmd = (
+        'uvx --python 3.12 --from "memtomem[all]" memtomem config set search.tokenizer kiwipiepy'
+    )
+    plain = click.unstyle(fallback.output)
+    assert fallback.exit_code == 0, fallback.output
+    assert f"warning: FTS index rebuilt with unicode61 ({len(NOTES)} chunks)" in plain
+    assert f"Run '{expected_cmd}' for a kiwipiepy index." in plain
+    assert "Install it and run" not in plain
+    assert "'mm config set search.tokenizer kiwipiepy'" not in plain
+    assert f"      → {expected_cmd}" in plain
+    assert '"memtomem[all]" memtomem init' not in plain
+
+    fts_tokenizer._kiwi_unavailable = False
+    fts_tokenizer._kiwi_instance = None
+    recovery = _mm("config", "set", "search.tokenizer", "kiwipiepy")
+    assert recovery.exit_code == 0, recovery.output
+    assert f"{REBUILT} kiwipiepy ({len(NOTES)} chunks)" in recovery.output
+    assert store.search_hits(QUERY_HEARD) == 1
+
+
+def test_unavailable_kiwipiepy_fallback_on_uvx_with_other_missing_extras_surfaces_rebuild_cmd(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When ``uvx`` lacks both ``korean`` and ``web``, the primary extras hint
+    must be ``config set search.tokenizer`` (not ``memtomem init``) through
+    the same ``memtomem[all]`` prefix."""
+    import click
+
+    from memtomem.cli import init_cmd
+    from memtomem.cli.init_cmd import RuntimeProfile
+    from memtomem.storage import fts_tokenizer
+
+    store = _minimal_store_with_notes(home)
+    profile = RuntimeProfile(
+        cwd_install_type="pypi",
+        cwd_install_dir=None,
+        runtime_interpreter=Path(sys.executable),
+        workspace_venv_path=None,
+        mm_binary_origin="uvx",
+        runtime_matches_workspace=False,
+    )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(init_cmd, "_runtime_profile", lambda: profile)
+        patch.setattr(init_cmd, "_isatty", lambda: True)
+        patch.setattr(init_cmd, "_check_extras", lambda _state, _needed: (["korean", "web"], None))
+        patch.setitem(sys.modules, "kiwipiepy", None)
+        patch.setattr(fts_tokenizer, "_kiwi_instance", None)
+        patch.setattr(fts_tokenizer, "_kiwi_unavailable", False)
+
+        fallback = store.init(
+            "--preset",
+            "korean",
+            "--provider",
+            "none",
+            input=f"{store.memory_dir}\n3\n",
+        )
+
+    expected_cmd = (
+        'uvx --python 3.12 --from "memtomem[all]" memtomem config set search.tokenizer kiwipiepy'
+    )
+    plain = click.unstyle(fallback.output)
+    assert fallback.exit_code == 0, fallback.output
+    assert f"Run '{expected_cmd}' for a kiwipiepy index." in plain
+    assert [line for line in plain.splitlines() if line.startswith("      → ")] == [
+        f"      → {expected_cmd}"
+    ]
+    assert '"memtomem[all]" memtomem init' not in plain
+    assert "rebuild keyword index:" not in plain
+
+
+@pytest.mark.parametrize("missing_extras", [["korean"], ["korean", "web"]])
+def test_uvx_later_run_after_fallback_still_suggests_config_set(
+    home: Path, monkeypatch: pytest.MonkeyPatch, missing_extras: list[str]
+) -> None:
+    """A later ``uvx`` init run after a fallback skips the FTS rebuild because
+    ``config.json`` already names ``kiwipiepy``, so the missing-extras hint must
+    still point to ``config set search.tokenizer kiwipiepy`` rather than ``init``."""
+    import click
+
+    from memtomem.cli import init_cmd
+    from memtomem.cli.init_cmd import RuntimeProfile
+    from memtomem.storage import fts_tokenizer
+
+    store = _minimal_store_with_notes(home)
+    profile = RuntimeProfile(
+        cwd_install_type="pypi",
+        cwd_install_dir=None,
+        runtime_interpreter=Path(sys.executable),
+        workspace_venv_path=None,
+        mm_binary_origin="uvx",
+        runtime_matches_workspace=False,
+    )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(init_cmd, "_runtime_profile", lambda: profile)
+        patch.setattr(init_cmd, "_isatty", lambda: True)
+        patch.setattr(init_cmd, "_check_extras", lambda _state, _needed: (missing_extras, None))
+        patch.setitem(sys.modules, "kiwipiepy", None)
+        patch.setattr(fts_tokenizer, "_kiwi_instance", None)
+        patch.setattr(fts_tokenizer, "_kiwi_unavailable", False)
+
+        first = store.init(
+            "--preset",
+            "korean",
+            "--provider",
+            "none",
+            input=f"{store.memory_dir}\n3\n",
+        )
+        assert first.exit_code == 0, first.output
+        assert f"warning: FTS index rebuilt with unicode61 ({len(NOTES)} chunks)" in click.unstyle(
+            first.output
+        )
+
+        # Second run sees saved tokenizer == kiwipiepy and skips the rebuild.
+        later = store.init(
+            "--preset",
+            "korean",
+            "--provider",
+            "none",
+            input=f"{store.memory_dir}\n3\n",
+        )
+
+    expected_cmd = (
+        'uvx --python 3.12 --from "memtomem[all]" memtomem config set search.tokenizer kiwipiepy'
+    )
+    plain = click.unstyle(later.output)
+    assert later.exit_code == 0, later.output
+    assert REBUILT not in plain
+    assert "warning: FTS index rebuilt" not in plain
+    assert [line for line in plain.splitlines() if line.startswith("      → ")] == [
+        f"      → {expected_cmd}"
+    ]
+    assert '"memtomem[all]" memtomem init' not in plain
+
+    fts_tokenizer._kiwi_unavailable = False
+    fts_tokenizer._kiwi_instance = None
+    recovery = _mm("config", "set", "search.tokenizer", "kiwipiepy")
+    assert recovery.exit_code == 0, recovery.output
+    assert f"{REBUILT} kiwipiepy ({len(NOTES)} chunks)" in recovery.output
+    assert store.search_hits(QUERY_HEARD) == 1
+
+
+def test_uvx_missing_korean_without_existing_db_keeps_init_hint(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When no active database exists yet, a ``uvx`` run missing ``korean``
+    still suggests re-running ``memtomem init`` with ``[all]``."""
+    import click
+
+    from memtomem.cli import init_cmd
+    from memtomem.cli.init_cmd import RuntimeProfile
+
+    store = Store(home, home / "data" / "fresh.db")
+    assert not store.db.exists()
+    profile = RuntimeProfile(
+        cwd_install_type="pypi",
+        cwd_install_dir=None,
+        runtime_interpreter=Path(sys.executable),
+        workspace_venv_path=None,
+        mm_binary_origin="uvx",
+        runtime_matches_workspace=False,
+    )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(init_cmd, "_runtime_profile", lambda: profile)
+        patch.setattr(init_cmd, "_isatty", lambda: True)
+        patch.setattr(init_cmd, "_check_extras", lambda _state, _needed: (["korean"], None))
+
+        result = store.init(
+            "--preset",
+            "korean",
+            "--provider",
+            "none",
+            input=f"{store.memory_dir}\n3\n",
+        )
+
+    plain = click.unstyle(result.output)
+    assert result.exit_code == 0, result.output
+    assert not store.db.exists()
+    assert [line for line in plain.splitlines() if line.startswith("      → ")] == [
+        '      → uvx --python 3.12 --from "memtomem[all]" memtomem init'
+    ]

@@ -21,7 +21,7 @@ from __future__ import annotations
 import json
 import pytest
 
-from .conftest import install_default_stubs
+from .conftest import goto_after_i18n_init, install_default_stubs
 
 pytestmark = pytest.mark.browser
 
@@ -202,7 +202,8 @@ def _stub_hooks_api(page, payload: dict, *, promote=None, delete=None) -> None:
     page.route("**/api/**", _api)
 
 
-def _open_hooks_sync(page) -> None:
+def _open_hooks_sync(page, url: str, lang: str = "en") -> None:
+    goto_after_i18n_init(page, url, probe_key="settings.hooks.pending_count", lang=lang)
     page.evaluate("() => activateTab('context-gateway')")
     page.evaluate("() => switchSettingsSection('hooks-sync')")
     # Wait until the badge mounts — the rest of the assertions depend on
@@ -225,8 +226,7 @@ def test_no_source_state_suppresses_target_line(page, mm_web_url: str) -> None:
     install_default_stubs(page)
     _stub_settings_sync(page, _NO_SOURCE_GET)
 
-    page.goto(mm_web_url)
-    _open_hooks_sync(page)
+    _open_hooks_sync(page, mm_web_url)
 
     target = page.locator("#hooks-sync-status .hooks-status-target")
     assert target.count() == 0, (
@@ -250,8 +250,7 @@ def test_no_source_state_disables_sync_now_button(page, mm_web_url: str) -> None
     install_default_stubs(page)
     _stub_settings_sync(page, _NO_SOURCE_GET)
 
-    page.goto(mm_web_url)
-    _open_hooks_sync(page)
+    _open_hooks_sync(page, mm_web_url)
 
     btn = page.locator("#hooks-sync-btn")
     btn.wait_for(state="attached", timeout=4_000)
@@ -273,8 +272,7 @@ def test_no_hooks_state_is_not_rendered_as_in_sync(page, mm_web_url: str) -> Non
     install_default_stubs(page)
     _stub_settings_sync(page, _NO_HOOKS_GET)
 
-    page.goto(mm_web_url)
-    _open_hooks_sync(page)
+    _open_hooks_sync(page, mm_web_url)
 
     badge = page.locator("#hooks-sync-status .badge")
     badge.wait_for(state="attached", timeout=4_000)
@@ -296,8 +294,7 @@ def test_no_hooks_state_lists_actual_target_hooks(page, mm_web_url: str) -> None
     install_default_stubs(page)
     _stub_settings_sync(page, _NO_HOOKS_WITH_TARGET_GET)
 
-    page.goto(mm_web_url)
-    _open_hooks_sync(page)
+    _open_hooks_sync(page, mm_web_url)
 
     content = page.locator("#hooks-sync-content").text_content() or ""
     assert "Configured in target" in content
@@ -318,8 +315,7 @@ def test_no_source_state_lists_actual_target_hooks(page, mm_web_url: str) -> Non
     install_default_stubs(page)
     _stub_settings_sync(page, _NO_SOURCE_WITH_TARGET_GET)
 
-    page.goto(mm_web_url)
-    _open_hooks_sync(page)
+    _open_hooks_sync(page, mm_web_url)
 
     content = page.locator("#hooks-sync-content").text_content() or ""
     assert "Configured in target" in content
@@ -331,8 +327,7 @@ def test_target_hook_detail_renders_delete_and_promote_actions(page, mm_web_url:
     install_default_stubs(page)
     _stub_settings_sync(page, _NO_SOURCE_WITH_TARGET_GET)
 
-    page.goto(mm_web_url)
-    _open_hooks_sync(page)
+    _open_hooks_sync(page, mm_web_url)
 
     page.locator(".hooks-rule-row--configured").first.click()
     detail = page.locator("#hooks-rule-detail")
@@ -347,8 +342,7 @@ def test_target_hook_detail_renders_delete_and_promote_actions(page, mm_web_url:
 def test_delete_target_hook_posts_exact_rule_identity(page, mm_web_url: str) -> None:
     install_default_stubs(page)
     _stub_settings_sync(page, _NO_SOURCE_WITH_TARGET_GET)
-    page.goto(mm_web_url)
-    _open_hooks_sync(page)
+    _open_hooks_sync(page, mm_web_url)
 
     page.locator(".hooks-rule-row--configured").first.click()
     page.locator(".hooks-rule-delete-btn").click()
@@ -380,8 +374,7 @@ def test_promote_private_target_hook_confirms_before_post(page, mm_web_url: str)
 
     _stub_hooks_api(page, _NO_SOURCE_WITH_TARGET_GET, promote=_promote)
 
-    page.goto(mm_web_url)
-    _open_hooks_sync(page)
+    _open_hooks_sync(page, mm_web_url)
 
     page.locator(".hooks-rule-row--configured").first.click()
     page.locator(".hooks-rule-promote-btn").click()
@@ -415,8 +408,7 @@ def test_promote_with_remove_original_posts_delete(page, mm_web_url: str) -> Non
 
     _stub_hooks_api(page, _NO_SOURCE_WITH_TARGET_GET, promote=_promote, delete=_delete)
 
-    page.goto(mm_web_url)
-    _open_hooks_sync(page)
+    _open_hooks_sync(page, mm_web_url)
 
     page.locator(".hooks-rule-row--configured").first.click()
     page.locator(".hooks-rule-promote-btn").click()
@@ -452,8 +444,7 @@ def test_bulk_promote_target_only_hooks(page, mm_web_url: str) -> None:
 
     _stub_hooks_api(page, _NO_SOURCE_WITH_TWO_TARGET_GET, promote=_promote)
 
-    page.goto(mm_web_url)
-    _open_hooks_sync(page)
+    _open_hooks_sync(page, mm_web_url)
 
     bulk = page.locator(".hooks-promote-all-btn")
     bulk.wait_for(state="attached", timeout=4_000)
@@ -489,8 +480,7 @@ def test_in_sync_state_restores_target_line_and_enabled_button(page, mm_web_url:
     install_default_stubs(page)
     _stub_settings_sync(page, _IN_SYNC_GET)
 
-    page.goto(mm_web_url)
-    _open_hooks_sync(page)
+    _open_hooks_sync(page, mm_web_url)
 
     target = page.locator("#hooks-sync-status .hooks-status-target")
     target.wait_for(state="attached", timeout=4_000)
