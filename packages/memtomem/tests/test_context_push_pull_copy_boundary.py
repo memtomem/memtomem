@@ -69,9 +69,7 @@ exempt span (the real trees carry one match per site exemption). It does not
 prove the trees are free of Sync/Import copy: a spelling no pattern names still
 passes (the hyphen patterns name ``re-``/``reverse-`` and ``<word>-import``, not
 every compound), ``web/schemas/`` is not walked, a file in
-:data:`_OTHER_FEATURE_FILES` is not read at all, and the timeout suffix
-``another sync may be in progress`` is not policed — whether "sync" is wrong
-there depends on which lock each site waits on.
+:data:`_OTHER_FEATURE_FILES` is not read at all.
 
 A label glued to a following word is caught only at a token start of a
 concatenated literal, and only before an ASCII capital ``A``–``Z``: written as
@@ -197,6 +195,7 @@ _STALE_ACTION_COPY = (
     # (``f"{spec.kind.capitalize()} import timed out …"``), so the literal is
     # lowercase.
     r"(?i)\b(sync|import) timed out",
+    r"another sync may be in progress",
     # OpenAPI descriptions — published as the endpoint's docs.
     r"(?i)preview the import\b",
     r"would-import\b",
@@ -1551,6 +1550,7 @@ def test_site_exemption_is_scoped_to_its_function_and_span(tmp_path: Path) -> No
     )
     pattern = r"(?i)\b(sync|import) timed out"
     assert _found(tmp_path / "a", {site.relpath: source}) == {
+        (site.relpath, 2, r"another sync may be in progress"),
         (site.relpath, 5, pattern),
         (site.relpath, 8, pattern),
     }

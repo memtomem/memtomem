@@ -137,13 +137,18 @@ def test_md_remove_of_a_covered_dir_warns_and_deletes_nothing(page, mm_web_url: 
     assert posted == [{"path": "/tmp/work/notes", "delete_chunks": False}]
 
 
-def test_md_remove_when_status_refresh_fails_offers_no_chunk_delete(page, mm_web_url: str) -> None:
+@pytest.mark.parametrize("lang", ["en", "ko"])
+def test_md_remove_when_status_refresh_fails_offers_no_chunk_delete(
+    page, mm_web_url: str, lang: str
+) -> None:
     """The cached status offers 7 chunks, but the refetch fails: the dialog
     must not show a count it could not refresh."""
     install_default_stubs(page)
     _stub_status(page, None)
     posted = _stub_remove(page)
-    goto_after_i18n_init(page, mm_web_url, probe_key="confirm.memory_dir_counts_unavailable")
+    goto_after_i18n_init(
+        page, mm_web_url, probe_key="confirm.memory_dir_counts_unavailable", lang=lang
+    )
 
     page.evaluate(
         """() => {
@@ -155,9 +160,12 @@ def test_md_remove_when_status_refresh_fails_offers_no_chunk_delete(page, mm_web
     )
     page.locator("#confirm-modal").wait_for(state="visible")
     assert page.locator("#confirm-extra-row").is_hidden()
-    assert page.locator("#confirm-warning").text_content() == page.evaluate(
-        "() => t('confirm.memory_dir_counts_unavailable')"
-    )
+    warning = page.locator("#confirm-warning").inner_text()
+    assert warning == page.evaluate("() => t('confirm.memory_dir_counts_unavailable')")
+    if lang == "ko":
+        message = page.locator("#confirm-message").inner_text()
+        assert "/tmp/work/notes" in message and "폴더와 파일은 그대로 남습니다" in message
+        assert "청크는 남습니다" in warning
 
     page.locator("#confirm-ok-btn").click()
     page.evaluate("() => window.__mdRemoveDone")

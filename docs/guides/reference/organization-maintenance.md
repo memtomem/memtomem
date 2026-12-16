@@ -408,6 +408,7 @@ Which doctor to run:
 | To check | Run |
 |---|---|
 | server and Web UI processes, runtime directory | `mm doctor` |
+| manual MCP entries for the update coverage tool | `mm doctor` checks Claude user and local settings, `./.mcp.json`, Kimi Code and Codex. A warning means the entry does not explicitly list `mem_update_coverage` in `MEMTOMEM_EXTRA_TOOLS`. Inherited settings or full tool mode may still expose it. |
 | a store's disk / index / DB drift | `mm memory doctor` |
 | the private multi-device sync repo | `mm sync-doctor` |
 | client hook settings across tiers & unportable commands | `mm context settings-doctor` |

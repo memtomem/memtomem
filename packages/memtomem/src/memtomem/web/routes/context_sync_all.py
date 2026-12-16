@@ -346,7 +346,7 @@ async def sync_all_context(
         raise _error(
             503,
             "busy",
-            "Push All timed out — another sync may be in progress. Phases "
+            "Push All timed out — another gateway operation may be in progress. Phases "
             "that completed before the timeout have already written their "
             "runtime files; re-run to converge.",
         )
@@ -489,7 +489,7 @@ async def sync_all_projects_context(
                         "error_kind": "busy",
                         "http_status": 503,
                         "message": (
-                            "push timed out for this project — another sync may "
+                            "push timed out for this project — another gateway operation may "
                             "be in progress. Phases that completed before the "
                             "timeout have already written their runtime files; "
                             "re-run to converge."
