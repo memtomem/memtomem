@@ -40,6 +40,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **The Web UI no longer offers uploads when no file extensions are allowed.** With an empty
+  `indexing.supported_extensions`, the Upload panel and Search drag-and-drop kept offering the
+  previous types, and the server then rejected every file. Both now refuse the files and point
+  to Settings, until an extension is added. (#4108)
+
 - **Entity extraction no longer records a technology for a word that only contains its
   name.** The index-time scan for known technology names was a substring search, so
   "storage" and "average" recorded `rag`, "restart" recorded `rest`, "trust" recorded `rust`
