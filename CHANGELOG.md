@@ -59,6 +59,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   previous types, and the server then rejected every file. Both now refuse the files and point
   to Settings, until an extension is added. (#4108)
 
+- **Changing `indexing.supported_extensions` in Settings now reaches the running file watcher
+  (#4109).** `PATCH /api/config` updated the index engine, but the watcher kept admitting the
+  old extensions until `mm web` restarted, so files of a newly added type were not indexed on
+  change. If the watcher can't be updated, the request answers 503 and says the setting itself
+  was applied.
+
 - **Entity extraction no longer records a technology for a word that only contains its
   name.** The index-time scan for known technology names was a substring search, so
   "storage" and "average" recorded `rag`, "restart" recorded `rest`, "trust" recorded `rust`
