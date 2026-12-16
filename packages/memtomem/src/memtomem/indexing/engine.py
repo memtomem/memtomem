@@ -2175,8 +2175,16 @@ class IndexEngine:
         """
         if key is None:
             key = await asyncio.to_thread(norm_path, file_path)
+        return await self._hold_stored_keys((key,), reason)
+
+    async def _hold_stored_keys(self, keys: Iterable[str], reason: str) -> bool:
+        """Hide every captured spelling together under the same writer wait."""
+        held = False
         async with self._storage.transaction(wait=WRITER_WAIT_S):
-            return await self._storage.hold_source(Path(key), reason, as_stored=True)
+            for key in keys:
+                if await self._storage.hold_source(Path(key), reason, as_stored=True):
+                    held = True
+        return held
 
     async def is_duplicate(
         self,
@@ -2641,19 +2649,6 @@ class IndexEngine:
         """
         return self._containing_index_root(path) is not None
 
-    async def _hold_spellings(
-        self, path: Path, reason: str, key: str | None, aliases: dict[str, StoredSpelling] | None
-    ) -> bool:
-        """A refusal hides every spelling captured for this file before the read."""
-        if not aliases or key not in aliases:
-            return await self._hold_waiting(path, reason, key=key)
-        held = False
-        async with self._storage.transaction(wait=WRITER_WAIT_S):
-            for spelling in aliases:
-                if await self._storage.hold_source(Path(spelling), reason, as_stored=True):
-                    held = True
-        return held
-
     async def _hold_blocked_source(
         self, path: Path, exc: PrivacyRejection, *, aliases: dict[str, StoredSpelling] | None = None
     ) -> None:
@@ -2669,7 +2664,10 @@ class IndexEngine:
         for the caller to retry rather than raised.
         """
         try:
-            held = await self._hold_spellings(path, REDACTION_BLOCKED_HOLD, exc.source_key, aliases)
+            if aliases and exc.source_key in aliases:
+                held = await self._hold_stored_keys(aliases, REDACTION_BLOCKED_HOLD)
+            else:
+                held = await self._hold_waiting(path, REDACTION_BLOCKED_HOLD, key=exc.source_key)
         except Exception as hold_exc:
             exc.mark_unheld()
             logger.error(
@@ -3559,7 +3557,8 @@ class IndexEngine:
             allow_nested_shared_escalation=True,
         )
         if change is not None and (aliases or diff_result.to_upsert or held_scope_lost):
-            held = await self._hold_spellings(file_path, SCOPE_LOST_HOLD, source_key, aliases)
+            hold_keys = aliases or (source_key,)
+            held = await self._hold_stored_keys(hold_keys, SCOPE_LOST_HOLD)
             logger.warning(
                 "Refusing to re-index %s: its %s rows would become %s",
                 file_path.name,
@@ -3574,8 +3573,7 @@ class IndexEngine:
                 "errors": [scope_change_detail(change, str(file_path))],
                 # True only when every stored row is under a held key, so the
                 # source's memory really is hidden: surfaces tell the caller so.
-                "scope_held": bool(stored_scopes)
-                and all(r[0] in (aliases or (source_key,)) for r in stored_scopes),
+                "scope_held": bool(stored_scopes) and all(r[0] in hold_keys for r in stored_scopes),
                 "mutated": held,
             }
 
