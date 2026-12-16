@@ -14,7 +14,7 @@ import json
 
 import pytest
 
-from .conftest import install_default_stubs
+from .conftest import goto_after_i18n_init, install_default_stubs
 
 pytestmark = pytest.mark.browser
 
@@ -63,13 +63,30 @@ def _stub_settings_sync(page, payload: dict) -> None:
     page.route("**/api/settings-sync", _handler)
 
 
-def _open_hooks_sync(page) -> None:
+def _open_hooks_sync(page, url: str, lang: str = "en") -> None:
+    goto_after_i18n_init(page, url, probe_key="settings.hooks.pending_count", lang=lang)
     page.evaluate("() => activateTab('settings')")
     page.evaluate("() => switchSettingsSection('hooks-sync')")
     page.wait_for_function(
         "() => document.querySelectorAll('#hooks-sync-content .hooks-rule-row').length > 0",
         timeout=5_000,
     )
+
+
+@pytest.mark.parametrize(
+    ("lang", "heading", "badge"),
+    [
+        ("ko", "동기화할 때 추가할 훅", "훅 1개 추가 예정"),
+        ("en", "Hooks to add on sync", "Hooks to add on sync: 1"),
+    ],
+)
+def test_pending_heading_and_count(page, mm_web_url: str, lang, heading, badge) -> None:
+    install_default_stubs(page)
+    _stub_settings_sync(page, _MIXED_GET)
+    _open_hooks_sync(page, mm_web_url, lang)
+
+    assert page.locator("#hooks-sync-status .badge").first.inner_text() == badge
+    assert heading in page.locator("#hooks-sync-content .hooks-section-title").all_inner_texts()
 
 
 def test_clicking_synced_rule_opens_detail_panel(page, mm_web_url: str) -> None:
@@ -79,8 +96,7 @@ def test_clicking_synced_rule_opens_detail_panel(page, mm_web_url: str) -> None:
     install_default_stubs(page)
     _stub_settings_sync(page, _MIXED_GET)
 
-    page.goto(mm_web_url)
-    _open_hooks_sync(page)
+    _open_hooks_sync(page, mm_web_url)
 
     # The visible label is ``PostToolUse:Edit`` but ``data-hook-key`` is
     # now an index (#962 review fold — duplicate (event, matcher) rules
@@ -111,8 +127,7 @@ def test_clicking_pending_rule_opens_same_detail_panel(page, mm_web_url: str) ->
     install_default_stubs(page)
     _stub_settings_sync(page, _MIXED_GET)
 
-    page.goto(mm_web_url)
-    _open_hooks_sync(page)
+    _open_hooks_sync(page, mm_web_url)
 
     # Pending row sits in the Pending section above the Synced bucket.
     page.locator(".hooks-rule-row:not(.hooks-rule-row--synced)").first.click()
@@ -135,8 +150,7 @@ def test_detail_panel_swaps_content_on_second_click(page, mm_web_url: str) -> No
     install_default_stubs(page)
     _stub_settings_sync(page, _MIXED_GET)
 
-    page.goto(mm_web_url)
-    _open_hooks_sync(page)
+    _open_hooks_sync(page, mm_web_url)
 
     page.locator(".hooks-rule-row.hooks-rule-row--synced").first.click()
     page.wait_for_function(
@@ -210,8 +224,7 @@ def test_duplicate_event_matcher_rules_keep_distinct_detail(page, mm_web_url: st
     }
     _stub_settings_sync(page, payload)
 
-    page.goto(mm_web_url)
-    _open_hooks_sync(page)
+    _open_hooks_sync(page, mm_web_url)
 
     rows = page.locator(".hooks-rule-row[data-hook-key]")
     assert rows.count() == 2, (

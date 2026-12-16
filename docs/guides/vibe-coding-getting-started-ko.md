@@ -267,7 +267,7 @@ AI가 대화 중 임의로 모든 내용을 저장하는 동작이 아닙니다.
 
 ## 6. 새 세션에서 다시 찾기
 
-사용 중인 도구를 새 세션이나 새 thread로 열고 다시 검색합니다.
+사용 중인 도구에서 새 세션이나 스레드를 열고 다시 검색하세요.
 
 Claude Code:
 
@@ -397,10 +397,10 @@ uvx --python 3.12 --from 'memtomem[onnx]==0.7.18' mm mem init --scope project_lo
 |---|---|
 | `uvx`를 찾지 못함 | uv 공식 설치 안내를 따른 뒤 새 터미널에서 `uvx --version`을 확인합니다. |
 | 플러그인을 찾지 못함 | marketplace 목록을 확인하고 설치 명령을 다시 실행합니다. |
-| workflow/skill이 보이지 않음 | Claude는 reload 또는 새 세션, Codex는 새 thread를 시작합니다. |
+| 워크플로나 스킬이 보이지 않음 | Claude에서는 플러그인을 다시 불러오거나 새 세션을 여세요. Codex에서는 새 스레드를 시작하세요. |
 | 저장소가 초기화되지 않았다고 나옴 | `config.d/` fragment나 `MEMTOMEM_*` 환경 변수가 저장소를 지정한다면 초기화하지 마세요. `mm status`는 `config.json`이 없으면 멈춥니다. [공통 준비](#2-공통-준비-사용자-기억-저장소를-한-번-초기화)의 `mm config show` 미리 보기를 실행하고 플러그인 status 확인으로 database path를 확인합니다. 새 저장소라면 공통 준비의 `mm init ... --mcp skip`과 `mm status`를 다시 실행합니다. |
 | 프로젝트 기억을 저장할 수 없음 | 실제 Git 루트에서 `mm mem init --scope project_local`을 실행하고 도구를 다시 엽니다. |
-| 검색 결과가 0건 | status에서 chunk 수를 보고 저장 문장에 실제로 있는 단어로 다시 검색합니다. |
+| 검색 결과가 없음 | `status`에서 청크 수를 확인하고 저장한 문장에 있는 단어로 다시 검색하세요. |
 | Claude와 Codex의 결과가 다름 | database path를 비교하고, 프로젝트 기억이면 프로젝트 루트와 저장 범위도 확인합니다. |
 
 상세한 진단은 [Operations & troubleshooting](reference/operations.md), 수동 MCP
