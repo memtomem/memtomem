@@ -205,7 +205,43 @@ describe('Sources list after a looping project directory refuses it (#4048)', ()
     expectRefusal();
   });
 
-  it('ignores the refusal of a load that a newer one replaced', async () => {
+  it('counts a late refusal when the newer load failed', async () => {
+    const old = held();
+    answers.sources = old.promise;
+    const load = window.loadSources();
+    await settle();
+    answers.sources = failed('server broke');
+    await window.loadSources();
+    expect(list().textContent).toContain('server broke');
+
+    old.release(refused());
+    await load;
+    expectRefusal();
+    sort('chunks');
+    expectRefusal();
+  });
+
+  it('lets a newer load that succeeds replace a refusal that came in while it was out', async () => {
+    const old = held();
+    const newer = held();
+    answers.sources = old.promise;
+    const oldLoad = window.loadSources();
+    await settle();
+    answers.sources = newer.promise;
+    const newerLoad = window.loadSources();
+    await settle();
+
+    old.release(refused());
+    await oldLoad;
+    expectRefusal();
+    newer.release(ok(SOURCES));
+    await newerLoad;
+    expect(rows()).toEqual([A, B]);
+    sort('chunks');
+    expect(rows()).toEqual([A, B]);
+  });
+
+  it('ignores a late refusal when a newer load succeeded', async () => {
     const old = held();
     answers.sources = old.promise;
     const load = window.loadSources();

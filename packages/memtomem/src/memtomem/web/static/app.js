@@ -5561,13 +5561,13 @@ function _setActiveSourcesVendor(vendor) {
 
 // A newer load or a successful source deletion supersedes an in-flight tree response.
 let _sourcesLoadGen = 0;
-// Counts loads only. A refusal carries no rows, so a deletion does not
-// supersede it; only a newer load does (#4048).
-let _sourcesLoadSeq = 0;
+// The generation of the last load whose rows were applied. Only such a load
+// supersedes an older load's refusal (#4048): a deletion, or a newer load
+// that failed or is still out, says nothing about the rows on hand.
+let _sourcesAppliedGen = 0;
 
 async function loadSources() {
   const gen = ++_sourcesLoadGen;
-  const seq = ++_sourcesLoadSeq;
   let refused = false;
   // Single-panel Sources: vendor grouping (사용자 / Claude / Codex) is the
   // only classification axis. We pull every memory_dir's status and every
@@ -5588,7 +5588,7 @@ async function loadSources() {
       // here and not in the catch below, which sees only the first of the two
       // requests to fail.
       api('GET', '/api/sources?limit=10000').catch((err) => {
-        if (err && err.status === 409 && seq === _sourcesLoadSeq) {
+        if (err && err.status === 409 && gen > _sourcesAppliedGen) {
           refused = true;
           _refuseSources(err.message);
         }
@@ -5596,6 +5596,7 @@ async function loadSources() {
       }),
     ]);
     if (gen !== _sourcesLoadGen) return;
+    _sourcesAppliedGen = gen;
     STATE.sourcesRefusal = '';
     const statusByPath = {};
     for (const entry of (statusResp && statusResp.dirs) || []) {
