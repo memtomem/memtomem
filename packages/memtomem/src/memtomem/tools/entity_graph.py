@@ -25,7 +25,7 @@ PATH_HOP_TYPES: tuple[str, ...] = ("person", "technology", "concept")
 MAX_HOPS_LIMIT = 4
 # Nodes expanded per path search. Each expansion is one indexed query.
 _MAX_EXPANSIONS = 150
-_PATH_FANOUT = 40
+PATH_FANOUT = 40
 
 NodeKey = tuple[str, str]
 
@@ -59,6 +59,10 @@ class PathResult:
     # than exhausting the graph, so "no path" means "none found", not "none
     # exists".
     truncated: bool = False
+    # True when a path was found but a node nearer the start had more
+    # neighbours than one read returns, so a chain through one of the
+    # neighbours left unread could be shorter than ``hops``.
+    shorter_possible: bool = False
 
 
 def node_key(entity_type: str, value: str) -> NodeKey:
@@ -79,10 +83,17 @@ async def find_path(
 ) -> PathResult:
     """Shortest chain of co-mentions from ``start`` to ``goal``.
 
-    Breadth-first, so the first path found has the fewest hops; neighbours are
-    visited strongest link first, so among equally short paths the one found
-    leans on the better-attested links. Intermediate nodes are limited to
-    ``hop_types``; the goal may be of any type.
+    Breadth-first over what each read returns; neighbours are visited
+    strongest link first, so among equally short paths the one found leans on
+    the better-attested links. Intermediate nodes are limited to ``hop_types``;
+    the goal may be of any type.
+
+    A read returns at most ``PATH_FANOUT`` neighbours, so the path found is
+    the shortest only among the links that were read. Two things keep that
+    honest. The goal is pinned to the front of every read, so a direct link to
+    it is never one of the links left out. And when a node was read only in
+    part early enough that a chain through its unread neighbours could be
+    shorter than the one found, the result says so (``shorter_possible``).
     """
     if start == goal:
         return PathResult()
@@ -90,21 +101,29 @@ async def find_path(
     seen: dict[NodeKey, tuple[NodeKey, dict] | None] = {start: None}
     frontier = [start]
     expansions = 0
-    # A node with more neighbours than one read returns was only partly
-    # explored, so a miss after that is not proof of absence either.
-    capped = False
+    # Per level: whether some node expanded at that level had more neighbours
+    # than one read returns. Any such node was only partly explored, so a miss
+    # after it is not proof of absence.
+    capped_levels: list[bool] = []
     types = sorted({*hop_types, goal[0]})
 
-    for _ in range(max_hops):
+    for level in range(max_hops):
+        capped_levels.append(False)
         next_frontier: list[NodeKey] = []
         for node in frontier:
             if expansions >= _MAX_EXPANSIONS:
                 return PathResult(truncated=True)
             expansions += 1
             rows = await storage.get_entity_neighbors(
-                node[0], node[1], neighbor_types=types, limit=_PATH_FANOUT, **boundary.kwargs()
+                node[0],
+                node[1],
+                neighbor_types=types,
+                limit=PATH_FANOUT,
+                pin=goal,
+                **boundary.kwargs(),
             )
-            capped = capped or len(rows) >= _PATH_FANOUT
+            if len(rows) >= PATH_FANOUT:
+                capped_levels[level] = True
             for row in rows:
                 key = (row["entity_type"], row["key"])
                 if key in seen:
@@ -113,10 +132,17 @@ async def find_path(
                     continue
                 seen[key] = (node, row)
                 if key == goal:
-                    return PathResult(hops=_unwind(seen, goal))
+                    # The path has ``level + 1`` hops. A neighbour left unread
+                    # at level ``j`` sits ``j + 1`` hops out and, the goal
+                    # being pinned, needs at least one more hop to reach it:
+                    # ``j + 2`` in all, shorter only when ``j < level - 1``.
+                    return PathResult(
+                        hops=_unwind(seen, goal),
+                        shorter_possible=any(capped_levels[: max(level - 1, 0)]),
+                    )
                 next_frontier.append(key)
         if not next_frontier:
-            return PathResult(truncated=capped)
+            return PathResult(truncated=any(capped_levels))
         frontier = next_frontier
     # Ran out of hops with nodes still unexplored: not an exhaustive "no".
     return PathResult(truncated=True)

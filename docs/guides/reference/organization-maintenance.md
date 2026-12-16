@@ -352,7 +352,8 @@ the same rules as a search:
 - `as_of` defaults to today, so a note you retired with `valid_to` drops out of
   the graph. Pass a date to see the graph as of that date.
 - `entity` matches a stored value exactly, ignoring case. If nothing matches,
-  the answer lists similar entities. When a value is stored under more than one
+  the answer lists similar entities, from the same namespace, scope and date
+  the lookup used. When a value is stored under more than one
   type, the most-mentioned type is used unless you pass `entity_type`.
 
 A path uses only people, technologies and concepts as intermediate steps,
@@ -360,6 +361,13 @@ because a date would connect every note written that day. `max_hops` is 3 by
 default and at most 4. If the search stops at a limit, the answer says no
 connection was *found*, not that none exists. If entity coverage is incomplete
 on the store, the answer says so and names `mem_entity_scan` as the fix.
+
+The search reads the 40 strongest links of each entity it passes through. A
+direct link between the two entities is always found. A longer path is the
+shortest among the links that were read, and the answer says when one of the
+entities on the way had more links than that, so a shorter chain may exist.
+Likewise, when an entity has more neighbours than `limit`, the list is headed
+"15 of 46" instead of passing for the whole neighbourhood.
 
 Links mean "mentioned together", nothing more specific. Use the cited chunk to
 see what the notes actually say.

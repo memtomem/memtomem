@@ -308,8 +308,9 @@ async def mem_entity_graph(
         entity_type: Its type, when the value is stored under more than one
             (person, date, decision, action_item, technology, concept)
         connect_to: A second entity value. Given, the answer is the shortest
-            chain of co-mentions from ``entity`` to it; omitted, the answer is
-            ``entity``'s neighbours.
+            chain of co-mentions found from ``entity`` to it (the answer says
+            when a shorter one may exist); omitted, the answer is ``entity``'s
+            neighbours.
         connect_to_type: Type of ``connect_to``, when ambiguous
         neighbor_types: Only list neighbours of these types (neighbour mode)
         max_hops: Longest chain to look for, 1-4 (default 3)
@@ -333,6 +334,7 @@ async def mem_entity_graph(
     from memtomem.tools.entity_extraction import _VALID_ENTITY_TYPES
     from memtomem.tools.entity_graph import (
         MAX_HOPS_LIMIT,
+        PATH_FANOUT,
         GraphBoundary,
         find_path,
         node_key,
@@ -393,15 +395,10 @@ async def mem_entity_graph(
         nodes = await storage.resolve_entity_nodes(value, etype, **boundary.kwargs())
         if nodes:
             return nodes[0], ""
-        near = await storage.search_entities(
-            entity_type=etype,
-            value=value,
-            namespace_filter=boundary.namespace_filter,
-            limit=50,
-            scope_filter=boundary.scope_filter,
-            project_context_root=boundary.project_context_root,
-        )
-        names = list(dict.fromkeys(f"{r['entity_type']}: {r['entity_value']}" for r in near))[:5]
+        # Behind the same boundary as the lookup that just missed, validity
+        # window included: a suggestion must be an entity this call would find.
+        near = await storage.suggest_entity_nodes(value, etype, limit=5, **boundary.kwargs())
+        names = [f"{r['entity_type']}: {r['entity_value']}" for r in near]
         hint = f" Similar entities: {'; '.join(names)}." if names else ""
         typed = f" of type {etype}" if etype else ""
         return None, f"No entity '{value}'{typed} found{when}.{hint}"
@@ -449,6 +446,14 @@ async def mem_entity_graph(
                     hop["from"], hop["to"], limit=evidence, **boundary.kwargs()
                 )
                 lines.extend(_format_evidence(rows, "   "))
+        if result.shorter_possible:
+            lines.extend(
+                [
+                    "",
+                    "Note: an entity on the way has more links than the search reads "
+                    f"({PATH_FANOUT} per entity), so a shorter chain may exist.",
+                ]
+            )
         return "\n".join([*lines, *footer])
 
     neighbors = await storage.get_entity_neighbors(
@@ -465,7 +470,18 @@ async def mem_entity_graph(
     if not neighbors:
         lines.append("No other entity is mentioned alongside it.")
         return "\n".join([*lines, *footer])
-    lines.append(f"Connected entities ({len(neighbors)}, strongest first):")
+    # A full page may be a cut one. Count before calling it the neighbourhood.
+    total = len(neighbors)
+    if total >= limit:
+        total = await storage.count_entity_neighbors(
+            start_key[0], start_key[1], neighbor_types=neighbor_types, **boundary.kwargs()
+        )
+    shown = (
+        f"{len(neighbors)} of {total}, strongest first; raise limit to see more"
+        if total > len(neighbors)
+        else f"{len(neighbors)}, strongest first"
+    )
+    lines.append(f"Connected entities ({shown}):")
     for n in neighbors:
         first, last = (n["first_seen"] or "")[:10], (n["last_seen"] or "")[:10]
         seen_when = first if first == last else f"{first} → {last}"

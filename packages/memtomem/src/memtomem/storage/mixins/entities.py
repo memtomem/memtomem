@@ -485,6 +485,110 @@ class EntityMixin:
             for r in rows
         ]
 
+    async def suggest_entity_nodes(
+        self,
+        value: str,
+        entity_type: str | None = None,
+        *,
+        namespace_filter: NamespaceFilter | None = None,
+        scope_filter: ScopeFilter | None = None,
+        project_context_root: Path | None = None,
+        as_of_unix: int | None = None,
+        min_confidence: float = 0.0,
+        limit: int = 5,
+    ) -> list[dict]:
+        """Graph nodes whose value contains ``value``, most-mentioned first.
+
+        The "did you mean" for a value ``resolve_entity_nodes`` did not find.
+        It reads behind the same boundary fragment, validity window included,
+        so it cannot name an entity the graph would then refuse to resolve —
+        ``search_entities`` has no window and would offer one that only a
+        retired note mentions.
+        """
+        scope_sql, scope_params = self._entity_graph_scope_sql(
+            namespace_filter, scope_filter, project_context_root, as_of_unix
+        )
+        query = (
+            "SELECT e.entity_type, MIN(e.entity_value), COUNT(DISTINCT c.id) "
+            "FROM chunk_entities e JOIN chunks c ON c.id = e.chunk_id "
+            "WHERE e.entity_value LIKE ? ESCAPE '\\' AND e.confidence >= ? "
+        )
+        params: list = [f"%{escape_like(value)}%", min_confidence]
+        if entity_type:
+            query += "AND e.entity_type = ? "
+            params.append(entity_type)
+        query += (
+            f"AND {scope_sql} "  # nosec B608
+            "GROUP BY e.entity_type, lower(e.entity_value) "
+            "ORDER BY 3 DESC, 1, 2 LIMIT ?"
+        )
+        params.extend(scope_params)
+        params.append(limit)
+        async with self._lease_read_db() as db:
+            rows = db.execute(query, params).fetchall()
+        return [{"entity_type": r[0], "entity_value": r[1], "chunks": r[2]} for r in rows]
+
+    @staticmethod
+    def _entity_neighbor_from_where(
+        entity_type: str,
+        value: str,
+        neighbor_types: list[str] | None,
+        min_confidence: float,
+        scope_sql: str,
+        scope_params: list,
+    ) -> tuple[str, list]:
+        """``FROM … WHERE …`` shared by the neighbour list and its count."""
+        from memtomem.storage.sqlite_helpers import placeholders
+
+        sql = (
+            "FROM chunk_entities a "
+            "JOIN chunk_entities b ON b.chunk_id = a.chunk_id "
+            "JOIN chunks c ON c.id = a.chunk_id "
+            "WHERE a.entity_type = ? AND a.entity_value = ? COLLATE NOCASE "
+            "AND a.confidence >= ? AND b.confidence >= ? "
+            "AND NOT (b.entity_type = a.entity_type "
+            "AND b.entity_value = a.entity_value COLLATE NOCASE) "
+        )
+        params: list = [entity_type, value, min_confidence, min_confidence]
+        if neighbor_types:
+            sql += f"AND b.entity_type IN ({placeholders(len(neighbor_types))}) "
+            params.extend(neighbor_types)
+        sql += f"AND {scope_sql} "
+        params.extend(scope_params)
+        return sql, params
+
+    async def count_entity_neighbors(
+        self,
+        entity_type: str,
+        value: str,
+        *,
+        neighbor_types: list[str] | None = None,
+        namespace_filter: NamespaceFilter | None = None,
+        scope_filter: ScopeFilter | None = None,
+        project_context_root: Path | None = None,
+        as_of_unix: int | None = None,
+        min_confidence: float = 0.0,
+    ) -> int:
+        """How many neighbours ``get_entity_neighbors`` would list with no limit.
+
+        What lets a caller that got a full page say "15 of 46" instead of
+        passing the page off as the whole neighbourhood.
+        """
+        scope_sql, scope_params = self._entity_graph_scope_sql(
+            namespace_filter, scope_filter, project_context_root, as_of_unix
+        )
+        from_where, params = self._entity_neighbor_from_where(
+            entity_type, value, neighbor_types, min_confidence, scope_sql, scope_params
+        )
+        # Fixed internal fragments; caller values are bound.
+        query = (
+            "SELECT COUNT(*) FROM (SELECT 1 "  # nosec B608
+            f"{from_where}GROUP BY b.entity_type, lower(b.entity_value))"
+        )
+        async with self._lease_read_db() as db:
+            row = db.execute(query, params).fetchone()
+        return int(row[0])
+
     async def get_entity_neighbors(
         self,
         entity_type: str,
@@ -497,6 +601,7 @@ class EntityMixin:
         as_of_unix: int | None = None,
         min_confidence: float = 0.0,
         limit: int = 20,
+        pin: tuple[str, str] | None = None,
     ) -> list[dict]:
         """Entities mentioned in the same chunk as ``(entity_type, value)``.
 
@@ -504,34 +609,31 @@ class EntityMixin:
         distinct files, then by name so the order is total. ``first_seen`` /
         ``last_seen`` are the oldest and newest ``created_at`` among those
         chunks.
-        """
-        from memtomem.storage.sqlite_helpers import placeholders
 
+        ``pin`` names one neighbour — ``(entity_type, lowercased value)`` — to
+        sort ahead of that ranking when it is a neighbour at all. A path search
+        pins its goal, so a ``limit`` smaller than the neighbourhood can never
+        hide a direct link to it behind stronger ones.
+        """
         scope_sql, scope_params = self._entity_graph_scope_sql(
             namespace_filter, scope_filter, project_context_root, as_of_unix
         )
+        from_where, params = self._entity_neighbor_from_where(
+            entity_type, value, neighbor_types, min_confidence, scope_sql, scope_params
+        )
+        order = "4 DESC, 5 DESC, 1, 2"
+        if pin is not None:
+            order = f"(b.entity_type = ? AND lower(b.entity_value) = ?) DESC, {order}"
+            params.extend(pin)
+        # Fixed internal fragments; caller values are bound.
         query = (
-            "SELECT b.entity_type, lower(b.entity_value), MIN(b.entity_value), "
+            "SELECT b.entity_type, lower(b.entity_value), MIN(b.entity_value), "  # nosec B608
             "COUNT(DISTINCT c.id), COUNT(DISTINCT c.source_file), "
             "MIN(c.created_at), MAX(c.created_at) "
-            "FROM chunk_entities a "
-            "JOIN chunk_entities b ON b.chunk_id = a.chunk_id "
-            "JOIN chunks c ON c.id = a.chunk_id "
-            "WHERE a.entity_type = ? AND a.entity_value = ? COLLATE NOCASE "
-            "AND a.confidence >= ? AND b.confidence >= ? "
-            "AND NOT (b.entity_type = a.entity_type "
-            "AND b.entity_value = a.entity_value COLLATE NOCASE) "
-        )
-        params: list = [entity_type, value, min_confidence, min_confidence]
-        if neighbor_types:
-            query += f"AND b.entity_type IN ({placeholders(len(neighbor_types))}) "
-            params.extend(neighbor_types)
-        query += (
-            f"AND {scope_sql} "  # nosec B608
+            f"{from_where}"
             "GROUP BY b.entity_type, lower(b.entity_value) "
-            "ORDER BY 4 DESC, 5 DESC, 1, 2 LIMIT ?"
+            f"ORDER BY {order} LIMIT ?"
         )
-        params.extend(scope_params)
         params.append(limit)
         async with self._lease_read_db() as db:
             rows = db.execute(query, params).fetchall()

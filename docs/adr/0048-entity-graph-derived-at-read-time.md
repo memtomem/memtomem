@@ -47,8 +47,12 @@ linked when one chunk mentions both. The strength of a link is the number of
 distinct chunks that do, then the number of distinct source files.
 
 Nothing is written. No table, no column, no relation type, no job. Neighbours
-are one indexed self-join on `chunk_entities`; a path is a bounded breadth-first
-search over that same read.
+are one self-join on `chunk_entities`; a path is a bounded breadth-first search
+over that same read. The join is indexed on `chunk_id`. Finding the entity's
+own rows is indexed by type only: values compare `COLLATE NOCASE` and
+`idx_entities_type_value` is a binary index, so that step reads every row of
+the entity's type. An index that folds case would be a schema change, which
+this ADR does not make; see §Consequences on cost.
 
 ### D2 — Every edge cites its chunks
 
@@ -75,6 +79,15 @@ returned is not a node. `as_of` defaults to now, so a note retired with
 - A path search stops at a hop limit, an expansion budget and a per-node
   fan-out. If it stopped at any of them without finding a path, the answer is
   "none found within the limit", never "no connection exists".
+- A path that was found is the shortest among the links that were read, not
+  necessarily in the graph. The goal is sorted to the front of every read, so
+  a direct link is never left out by the fan-out. When a node read only in
+  part sits early enough that a chain through its unread neighbours could be
+  shorter, the answer says a shorter chain may exist.
+- A neighbour list cut at `limit` gives the full count ("15 of 46").
+- The "similar entities" offered for a value that did not resolve are read
+  behind the same boundary as the lookup (D3), validity window included. An
+  entity only a retired note mentions is not suggested.
 
 ### D5 — Stepping stones are things with names
 

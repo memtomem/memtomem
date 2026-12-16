@@ -15,7 +15,7 @@ import pytest
 from helpers import make_chunk
 
 from memtomem.models import NamespaceFilter
-from memtomem.tools.entity_graph import GraphBoundary, find_path, node_key
+from memtomem.tools.entity_graph import PATH_FANOUT, GraphBoundary, find_path, node_key
 
 pytestmark = pytest.mark.asyncio
 
@@ -29,6 +29,15 @@ async def _note(storage, content, entities, *, source="a.md", namespace="default
         str(chunk.id), [{"entity_type": t, "entity_value": v} for t, v in entities]
     )
     return chunk
+
+
+async def _hub(storage, hub, count):
+    """Give ``hub`` ``count`` neighbours T00.. that each share two chunks with it."""
+    for i in range(count):
+        for j in range(2):
+            await _note(
+                storage, f"hub {i} {j}", [hub, ("technology", f"T{i:02d}")], source=f"hub{i}-{j}.md"
+            )
 
 
 class TestNeighbors:
@@ -91,6 +100,34 @@ class TestNeighbors:
         assert await names(3_000) == ["Bob"]
         assert sorted(await names(None)) == ["Alice", "Bob"]
 
+    async def test_count_is_the_length_of_the_unlimited_list(self, storage):
+        await _note(storage, "1", [("technology", "Redis"), ("person", "Alice")])
+        await _note(storage, "2", [("technology", "redis"), ("person", "alice")], source="b.md")
+        await _note(storage, "3", [("technology", "Redis"), ("person", "Bob"), ("concept", "x")])
+        await _note(
+            storage, "4", [("technology", "Redis"), ("person", "Carol")], valid_to_unix=1_000
+        )
+
+        count = storage.count_entity_neighbors
+
+        assert await count("technology", "redis") == 4
+        assert await count("technology", "redis", neighbor_types=["person"]) == 3
+        assert await count("technology", "redis", as_of_unix=2_000) == 3
+        assert await count("technology", "nothing") == 0
+
+    async def test_pin_puts_a_weak_neighbour_first(self, storage):
+        await _hub(storage, ("person", "Alice"), 3)
+        await _note(storage, "weak", [("person", "Alice"), ("person", "Bob")])
+
+        async def first(**kwargs):
+            rows = await storage.get_entity_neighbors("person", "alice", limit=2, **kwargs)
+            return [r["entity_value"] for r in rows]
+
+        assert await first() == ["T00", "T01"]
+        assert await first(pin=("person", "bob")) == ["Bob", "T00"]
+        # Pinning something that is not a neighbour changes nothing.
+        assert await first(pin=("person", "nobody")) == ["T00", "T01"]
+
     async def test_evidence_names_the_chunks_holding_both(self, storage):
         both = await _note(
             storage, "Alice set up Redis", [("technology", "Redis"), ("person", "Alice")]
@@ -120,6 +157,34 @@ class TestResolve:
         nodes = await storage.resolve_entity_nodes("atlas")
 
         assert [(n["entity_type"], n["chunks"]) for n in nodes] == [("person", 2), ("concept", 1)]
+
+    async def test_suggestions_are_substring_matches_inside_the_boundary(self, storage):
+        await _note(storage, "x", [("technology", "GitHub")])
+        await _note(storage, "y", [("technology", "github"), ("technology", "GitLab")])
+        await _note(storage, "z", [("technology", "Gitea")], valid_to_unix=1_000)
+        await _note(storage, "w", [("technology", "git-svn")], namespace="other")
+
+        async def names(**kwargs):
+            rows = await storage.suggest_entity_nodes("git", **kwargs)
+            return [r["entity_value"] for r in rows]
+
+        # Most-mentioned first, then by name as stored (byte order).
+        assert await names() == ["GitHub", "GitLab", "Gitea", "git-svn"]
+        # A retired note's entity is not offered once its window has closed...
+        assert await names(as_of_unix=2_000) == ["GitHub", "GitLab", "git-svn"]
+        # ...nor one outside the namespace.
+        assert await names(namespace_filter=NamespaceFilter.parse("default")) == [
+            "GitHub",
+            "GitLab",
+            "Gitea",
+        ]
+        assert await names(limit=1) == ["GitHub"]
+
+    async def test_suggestion_wildcards_are_literal(self, storage):
+        await _note(storage, "x", [("technology", "GitHub")])
+
+        assert await storage.suggest_entity_nodes("%") == []
+        assert await storage.suggest_entity_nodes("g_t") == []
 
 
 class TestPath:
@@ -171,6 +236,61 @@ class TestPath:
         assert result.hops == []
         assert result.truncated is True
 
+    async def test_a_direct_link_is_found_behind_a_full_fanout(self, storage):
+        # More strong neighbours than one read returns, and the goal the
+        # weakest of them: the read must still see it, or the search reports a
+        # detour as the connection.
+        await _hub(storage, ("person", "Alice"), PATH_FANOUT + 5)
+        await _note(storage, "direct", [("person", "Alice"), ("person", "Bob")])
+        await _note(storage, "detour", [("technology", "T00"), ("person", "Bob")])
+
+        result = await find_path(
+            storage, node_key("person", "Alice"), node_key("person", "Bob"), GraphBoundary()
+        )
+
+        assert [h["entity_value"] for h in result.hops] == ["Bob"]
+        assert result.shorter_possible is False
+
+    async def test_a_two_hop_path_is_shortest_even_when_the_start_was_cut(self, storage):
+        # No direct link exists (the goal is pinned, so it would have been
+        # read), and nothing is shorter than two hops otherwise.
+        await _hub(storage, ("person", "Alice"), PATH_FANOUT + 5)
+        await _note(storage, "detour", [("technology", "T00"), ("person", "Bob")])
+
+        result = await find_path(
+            storage, node_key("person", "Alice"), node_key("person", "Bob"), GraphBoundary()
+        )
+
+        assert [h["entity_value"] for h in result.hops] == ["T00", "Bob"]
+        assert result.shorter_possible is False
+
+    async def test_a_longer_path_past_a_cut_node_admits_a_shorter_one_may_exist(self, storage):
+        # Alice — weak — Bob is two hops, but "weak" is behind the fan-out
+        # limit, so the search finds the three-hop chain through T00.
+        await _hub(storage, ("person", "Alice"), PATH_FANOUT + 5)
+        await _note(storage, "a", [("person", "Alice"), ("concept", "weak")])
+        await _note(storage, "b", [("concept", "weak"), ("person", "Bob")])
+        await _note(storage, "c", [("technology", "T00"), ("concept", "caching")])
+        await _note(storage, "d", [("concept", "caching"), ("person", "Bob")])
+
+        result = await find_path(
+            storage, node_key("person", "Alice"), node_key("person", "Bob"), GraphBoundary()
+        )
+
+        assert [h["entity_value"] for h in result.hops] == ["T00", "caching", "Bob"]
+        assert result.shorter_possible is True
+
+    async def test_a_miss_after_a_cut_node_is_not_a_definite_no(self, storage):
+        await _hub(storage, ("person", "Alice"), PATH_FANOUT + 5)
+        await _note(storage, "elsewhere", [("person", "Bob"), ("concept", "island")])
+
+        result = await find_path(
+            storage, node_key("person", "Alice"), node_key("person", "Bob"), GraphBoundary()
+        )
+
+        assert result.hops == []
+        assert result.truncated is True
+
 
 class TestTool:
     @pytest.fixture
@@ -213,6 +333,38 @@ class TestTool:
         assert "1. Alice — technology: Redis" in out
         assert "2. Redis — person: Bob" in out
 
+    async def test_a_cut_neighbour_list_says_how_many_there_are(self, storage, call):
+        await _hub(storage, ("person", "Alice"), 5)
+
+        cut = await call(entity="Alice", limit=3, evidence=0)
+        whole = await call(entity="Alice", limit=5, evidence=0)
+
+        assert "Connected entities (3 of 5, strongest first; raise limit to see more):" in cut
+        assert "Connected entities (5, strongest first):" in whole
+
+    async def test_path_says_when_a_shorter_one_may_exist(self, storage, call):
+        await _hub(storage, ("person", "Alice"), PATH_FANOUT + 5)
+        await _note(storage, "c", [("technology", "T00"), ("concept", "caching")])
+        await _note(storage, "d", [("concept", "caching"), ("person", "Bob")])
+
+        out = await call(entity="Alice", connect_to="Bob", evidence=0)
+
+        assert "connected in 3 hop(s)" in out
+        assert f"({PATH_FANOUT} per entity), so a shorter chain may exist." in out
+
+    async def test_no_connection_is_definite_only_when_the_graph_was_exhausted(self, storage, call):
+        await _note(storage, "1", [("person", "Alice"), ("technology", "Redis")])
+        await _note(storage, "2", [("person", "Bob"), ("concept", "island")])
+        await _note(storage, "3", [("technology", "Redis"), ("concept", "caching")])
+        await _note(storage, "4", [("concept", "caching"), ("person", "Carol")])
+
+        assert (await call(entity="Alice", connect_to="Bob", max_hops=4)).startswith(
+            "No connection exists between person: Alice and person: Bob."
+        )
+        limited = await call(entity="Alice", connect_to="Carol", max_hops=2)
+        assert limited.startswith("No connection found within 2 hop(s)")
+        assert "one may still exist" in limited
+
     async def test_incomplete_coverage_is_disclosed(self, storage, call):
         await _note(storage, "x", [("technology", "Redis"), ("person", "Alice")])
         await storage.entity_backfill_set_state("stale")
@@ -234,7 +386,9 @@ class TestTool:
             storage, "x", [("technology", "Redis"), ("person", "Alice")], valid_to_unix=86_400
         )
 
-        assert (await call(entity="redis")).startswith("No entity 'redis' found.")
+        # Gone, and not offered back as a "similar" entity either: a suggestion
+        # the same call would then fail to find is a leak, not a hint.
+        assert await call(entity="redis") == "No entity 'redis' found."
         assert "Alice" in await call(entity="redis", as_of="1970-01-01")
 
     @pytest.mark.parametrize(
