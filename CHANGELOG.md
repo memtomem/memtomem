@@ -5,6 +5,20 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Added
+
+- **`mem_entity_graph` shows what an entity is connected to, and how two entities are
+  connected.** Two entities are linked when the same chunk mentions both; neighbours come
+  back strongest first, and `connect_to` returns the shortest chain it finds between two
+  entities. Every link cites the chunks it comes from. The graph is computed from the entity index
+  when asked, so nothing is stored and nothing needs rebuilding, and it follows the same
+  `namespace`, `scope` and `as_of` rules as a search: a note retired with `valid_to` drops
+  out, and `as_of` shows the graph as of a date. An answer says so when entity coverage is
+  incomplete, when a path search stopped at a limit, when a shorter path may exist than the
+  one found, and when the neighbour list is longer than the `limit` shown. Available as
+  `mem_do(action="entity_graph")` in `core` mode; `full` mode now has 96 tools. See
+  ADR-0048.
+
 ### Changed
 
 - **Browser errors in the Web UI now reach the `mm web` log.** Uncaught script errors,
@@ -39,6 +53,35 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   no longer logs a console warning.
 
 ### Fixed
+
+- **The Web UI no longer offers uploads when no file extensions are allowed.** With an empty
+  `indexing.supported_extensions`, the Upload panel and Search drag-and-drop kept offering the
+  previous types, and the server then rejected every file. Both now refuse the files and point
+  to Settings, until an extension is added. (#4108)
+
+- **Changing `indexing.supported_extensions` in Settings now reaches the running file watcher
+  (#4109).** `PATCH /api/config` updated the index engine, but the watcher kept admitting the
+  old extensions until `mm web` restarted, so files of a newly added type were not indexed on
+  change. If the watcher can't be updated, the request answers 503 and says the setting itself
+  was applied.
+
+- **Entity extraction no longer records a technology for a word that only contains its
+  name.** The index-time scan for known technology names was a substring search, so
+  "storage" and "average" recorded `rag`, "restart" recorded `rest`, "trust" recorded `rust`
+  and "github" also recorded `git`, at the same confidence as a real mention. A name now has
+  to be a whole word, with the boundary the query side already used: a Hangul, kana or Han
+  neighbour still ends the word (`redis를` records `redis`), while a letter, digit or `_`
+  does not (`redis_url` and `python3` record nothing). Chunks written from now on get the
+  corrected rows; rows already stored stay until the chunk is re-indexed or you run
+  `mem_entity_scan(overwrite=True)`. (#4182)
+
+- Duplicate scans omit exact and near matches between two stored spellings of
+  the same file. `mem_dedup_scan` reports how many pairs it skipped (#3408).
+
+- **`mm init` describes an embedding mismatch correctly.** It said the MCP server would fail
+  to start. The server starts in degraded mode, so the warning now says what that limits:
+  search uses keywords only, and adding, editing, indexing or importing memories is refused.
+  It also shows how many stored vectors a reset deletes before asking to confirm it (#4152).
 
 - **Web UI accessibility: axe-core reports no WCAG 2.2 AA violations on the prod tabs except
   one.** The main tab row is inside a navigation landmark again, controls whose visible

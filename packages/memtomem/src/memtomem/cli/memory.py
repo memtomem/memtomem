@@ -394,6 +394,7 @@ async def _add(
 
         from memtomem.context._atomic import (
             _CRUD_SIDECAR_LOCK_BUDGET_S,
+            AppendLockError,
             async_writable_memory_file_lock,
         )
 
@@ -413,7 +414,7 @@ async def _add(
                 raise click.ClickException(READ_ONLY_TARGET_DETAIL)
             try:
                 async with async_writable_memory_file_lock(
-                    target, timeout=_CRUD_SIDECAR_LOCK_BUDGET_S
+                    target, resolved_append=True, timeout=_CRUD_SIDECAR_LOCK_BUDGET_S
                 ):
                     # Resolved inside the lock, like ``_mem_add_core`` — the write is
                     # attributed to whichever session is live at write time, not at
@@ -498,6 +499,8 @@ async def _add(
                                 "mm add", outcome="appended", surface="cli"
                             ).removeprefix("Error: ")
                         ) from exc
+            except AppendLockError as exc:
+                raise click.ClickException(str(exc)) from exc
             except TimeoutError as exc:
                 raise click.ClickException(
                     f"{target} is locked by another process (another server or "

@@ -1827,9 +1827,9 @@ def test_brief_workflow_pins_read_only_project_local_contract() -> None:
         "Do not interpret or summarize handoff body text in this briefing",
         "resume <handoff_id>",
         'scope="user"',
-        'namespace="*"',
-        "without a `tag_filter` so untagged personal preferences and rules are found in every namespace, even when an active session or agent namespace is set",
-        "treat those as historical candidates and cite each result's namespace",
+        'namespace="!system"',
+        "without a `tag_filter` so untagged personal preferences and rules are included",
+        "Cite each result's namespace",
         "Do not call any write or indexing tool during this workflow",
         "**Minimal mode** runs when the request names none",
         "In topic mode, run steps 1, 2, 3, 4, and 6. In minimal mode, run steps 2, 3, 4, and 5",
@@ -2738,12 +2738,8 @@ def test_handoff_resume_points_to_brief_without_searching() -> None:
     assert "Do not run it and do not search from this workflow" in resume
 
 
-def test_brief_and_harvest_user_preference_reads_select_every_namespace() -> None:
-    """Drive the namespace the workflows pass on user-scope reads through the real search core.
-
-    Omitting ``namespace`` inherits an active session namespace, and ``"default"`` hides
-    preferences stored under ``personal`` or a namespace rule, so both workflows pass ``"*"``.
-    """
+def test_brief_and_harvest_user_preference_reads_ignore_ambient_namespace() -> None:
+    """Only harvest's duplicate check should include system namespaces."""
     import asyncio
 
     from memtomem.models import NamespaceFilter
@@ -2755,7 +2751,7 @@ def test_brief_and_harvest_user_preference_reads_select_every_namespace() -> Non
         r'`namespace="([^"]+)"` and `scope="user"`'
         r'|`query=<task>`, `scope="user"`, `namespace="([^"]+)"`'
     )
-    passed = set()
+    selectors = {}
     for workflow in ("brief", "harvest"):
         body = (_ROOT / f"packages/memtomem-plugin-assets/workflows/{workflow}.md").read_text(
             encoding="utf-8"
@@ -2763,9 +2759,8 @@ def test_brief_and_harvest_user_preference_reads_select_every_namespace() -> Non
         flat = " ".join(body.split())
         # brief's host-native read shares the parameter order; it has its own test below.
         values = {a or b for a, b in read_pattern.findall(flat)} - {_HOST_NATIVE_GLOB}
-        assert values, workflow
-        passed |= values
-    assert passed == {"*"}
+        (selectors[workflow],) = values
+    assert selectors == {"brief": "!system", "harvest": "*"}
 
     class _Pipeline:
         def __init__(self) -> None:
@@ -2788,12 +2783,17 @@ def test_brief_and_harvest_user_preference_reads_select_every_namespace() -> Non
         return pipeline.namespaces[0]
 
     assert asyncio.run(_forwarded(None)) == "agent-runtime:worker-1"
-    assert asyncio.run(_forwarded("*")) == "*"
-
-    ns_filter = NamespaceFilter.parse("*", system_prefixes=("archive:",))
-    assert ns_filter is not None
-    for namespace in ("default", "personal", "agent-runtime:worker-1", "archive:old"):
-        assert ns_filter.matches(namespace), namespace
+    for workflow, selector in selectors.items():
+        forwarded = asyncio.run(_forwarded(selector))
+        assert forwarded == selector
+        ns_filter = NamespaceFilter.parse(
+            forwarded, system_prefixes=("archive:", "agent-runtime:", "private:")
+        )
+        assert ns_filter is not None
+        for namespace in ("default", "personal", "private-notes"):
+            assert ns_filter.matches(namespace), namespace
+        for namespace in ("archive:old", "agent-runtime:worker-1", "private:old"):
+            assert ns_filter.matches(namespace) == (workflow == "harvest"), namespace
 
 
 _HOST_NATIVE_GLOB = "claude*:*-<host-slug>"

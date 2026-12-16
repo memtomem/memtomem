@@ -403,6 +403,7 @@ class SearchOpsMixin:
         *,
         exhaustive: bool = False,
         escalate: bool = True,
+        path_visibility: bool = False,
         deadline: float | None = None,
     ) -> list[SearchResult]:
         """``escalate=False`` keeps a non-exhaustive search to its first KNN pass.
@@ -462,6 +463,8 @@ class SearchOpsMixin:
             # The hold gate belongs in the outer SQL result. It preserves the
             # adaptive KNN retry when hidden rows fill the inner pool, while only
             # visible rows are decoded into Python Chunk objects.
+            # Dedup neighbours follow the same whole-path rule as the scan pool.
+            visibility = visible_path_sql("c.source_file") if path_visibility else VISIBLE_SOURCE_C
             sql_metadata_filter = (
                 dataclass_replace(metadata_filter, tags_any=())
                 if metadata_filter is not None and metadata_filter.tags_any
@@ -503,7 +506,7 @@ class SearchOpsMixin:
                            LIMIT ?
                        ) sub
                        JOIN chunks c ON c.rowid = sub.rowid
-                       WHERE {VISIBLE_SOURCE_C} {ns_clause} {scope_clause} {metadata_clause}
+                       WHERE {visibility} {ns_clause} {scope_clause} {metadata_clause}
                        ORDER BY sub.distance, {tie_break}, c.id
                        LIMIT ?"""
                 # Trailing ``c.id`` gives the outer ordering a unique final tiebreak

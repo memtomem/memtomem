@@ -68,7 +68,7 @@ describe('_hooksPostRuleAction stale-write 409 discrimination', () => {
 
   it('throws on non-409 failures', async () => {
     const window = await bootWithRuleActionResponse(503, {
-      detail: 'Delete timed out — another sync may be in progress',
+      detail: 'Delete timed out — another gateway operation or settings write may be in progress',
     });
     await expect(window._hooksPostRuleAction('delete', ENTRY, false)).rejects.toThrow(
       /timed out/,
