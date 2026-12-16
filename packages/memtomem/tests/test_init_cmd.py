@@ -5529,7 +5529,9 @@ class TestMcpChoiceOneClaudeAddBranches:
         set_home(monkeypatch, tmp_path)
         monkeypatch.chdir(tmp_path)
         decisions = iter([True, True, False])
-        monkeypatch.setattr(init_cmd, "_preflight_mcp_choice", lambda choice: next(decisions))
+        monkeypatch.setattr(
+            init_cmd, "_preflight_mcp_choice", lambda choice, *, registration=False: next(decisions)
+        )
         monkeypatch.setattr(
             init_cmd,
             "_run",
@@ -5801,7 +5803,9 @@ class TestRegistrationEnv:
 
         set_home(monkeypatch, tmp_path)
         monkeypatch.chdir(tmp_path)
-        monkeypatch.setattr(init_cmd, "_preflight_mcp_choice", lambda c: False)
+        monkeypatch.setattr(
+            init_cmd, "_preflight_mcp_choice", lambda c, *, registration=False: False
+        )
         monkeypatch.setattr(init_cmd, "_run", no_run)
         state = _make_init_state(tmp_path)
         state["mcp_choice"] = choice
@@ -5820,7 +5824,9 @@ class TestRegistrationEnv:
         set_home(monkeypatch, tmp_path)
         monkeypatch.chdir(tmp_path)
         decisions = iter([True, True, False])
-        monkeypatch.setattr(init_cmd, "_preflight_mcp_choice", lambda choice: next(decisions))
+        monkeypatch.setattr(
+            init_cmd, "_preflight_mcp_choice", lambda choice, *, registration=False: next(decisions)
+        )
         monkeypatch.setattr(
             init_cmd,
             "_run",
