@@ -221,6 +221,8 @@
   "search.adv_saved": "Saved Searches",
   "search.adv_saved_load": "— Load saved —",
   "search.adv_save_btn": "Save",
+  "search.save_prompt": "Save search as:",
+  "search.saved_bar_label": "Saved:",
   "search.adv_export_label": "Export Results",
   "search.adv_export_all": "All Results",
   "search.bulk_count": "{count} selected",

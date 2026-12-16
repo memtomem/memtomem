@@ -221,6 +221,8 @@
   "search.adv_saved": "저장된 검색",
   "search.adv_saved_load": "— 저장 목록 —",
   "search.adv_save_btn": "저장",
+  "search.save_prompt": "저장할 검색 이름:",
+  "search.saved_bar_label": "저장됨:",
   "search.adv_export_label": "결과 내보내기",
   "search.adv_export_all": "전체 결과",
   "search.bulk_count": "{count}개 선택됨",
