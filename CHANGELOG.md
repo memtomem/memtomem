@@ -60,6 +60,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   messages built from it such as the one `mm init` prints, now name the provider and model
   the store records (#4094, #4078).
 
+- **The Web UI no longer offers uploads when no file extensions are allowed.** With an empty
+  `indexing.supported_extensions`, the Upload panel and Search drag-and-drop kept offering the
+  previous types, and the server then rejected every file. Both now refuse the files and point
+  to Settings, until an extension is added. (#4108)
+
 - **Changing `indexing.supported_extensions` in Settings now reaches the running file watcher
   (#4109).** `PATCH /api/config` updated the index engine, but the watcher kept admitting the
   old extensions until `mm web` restarted, so files of a newly added type were not indexed on
