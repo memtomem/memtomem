@@ -53,9 +53,9 @@ def extract_query_entities(
     Wraps the regex extractor. Two query-side adjustments over raw extraction:
 
     - ``technology`` hits are re-checked with a word-boundary match. The
-      extractor's known-tech scan uses plain substring ``find`` (fine for prose
-      where a stray hit is one entity among many, misleading for a 3-word query
-      where "git" inside "digit" would be a third of the coverage denominator).
+      extractor's known-tech scan applies the same boundary, so this no longer
+      drops anything; it stays because in a 3-word query one phantom hit
+      ("git" inside "digit") would be a third of the coverage denominator.
     - The result is capped deterministically by ``(position, type, value)`` so
       the same query always yields the same key set — the boost has to be
       reproducible for cached and replayed searches.
