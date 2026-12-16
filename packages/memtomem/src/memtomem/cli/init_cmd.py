@@ -1654,12 +1654,12 @@ def _emit_plugin_coexistence_note() -> None:
     click.echo("    mm doctor --claude-mcp")
 
 
-def _preflight_mcp_choice(choice: int) -> bool:
+def _preflight_mcp_choice(choice: int, *, registration: bool = False) -> bool:
     if choice not in (1, 2):
         return True
     from memtomem.cli._claude_mcp import preflight
 
-    return preflight()
+    return preflight(registration=registration)
 
 
 def _emit_mcp_paste_hints() -> None:
@@ -3443,7 +3443,7 @@ def _write_config_and_summary(
     # Re-read immediately before registration. A previously absent plugin may
     # have been enabled while the wizard was running. Do not mutate the user's
     # choice: both checks must inspect the same requested operation.
-    if not _preflight_mcp_choice(mcp_choice):
+    if not _preflight_mcp_choice(mcp_choice, registration=True):
         mcp_choice = 3
     if mcp_choice == 1:
         claude_cmd = ["claude", "mcp", "add", "memtomem", "-s", "user"]
@@ -3468,7 +3468,9 @@ def _write_config_and_summary(
             wrote_registration = True
             click.secho("  Claude Code: configured (user scope)", fg="green")
             _emit_plugin_coexistence_note()
-        elif "already exists" in (result.stderr or "") and not _preflight_mcp_choice(1):
+        elif "already exists" in (result.stderr or "") and not _preflight_mcp_choice(
+            1, registration=True
+        ):
             click.secho("  Claude Code: existing registration confirmed — skipped", fg="green")
         else:
             raise click.ClickException(
