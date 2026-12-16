@@ -834,27 +834,26 @@ class FileWatcher:
     def _present_root_prefixes(self) -> tuple[str, ...]:
         """Text prefixes of the paths events carry under the roots present now.
 
-        ``start`` watches a root by its resolved path. A root absent then is
-        watched by what its path resolved to at the time, and if it appears as a
-        symlink, that is no longer its resolved path. So each root also counts
-        as configured, and with only its parent resolved. A root with several
-        missing levels that come back as links can still have another spelling;
-        its rows wait until a start finds one of these.
+        These are the roots ``start`` just found and watches, by the keys it
+        watches them under. A root absent at an earlier start was watched by what
+        its path resolved to then; if it has since appeared as a symlink, that is
+        not its key now. So each root also counts with only its parent resolved,
+        and as configured. A root with several missing levels that come back as
+        links can still have another spelling; its rows wait until a start finds
+        one of these.
         """
-        prefixes: set[str] = set()
-        for configured in self._config.all_index_roots():
-            spelled = Path(os.path.abspath(Path(configured).expanduser()))
-            key = str(resolve_path(spelled))
-            if self._watch_root_ids.get(key) is not None:
-                prefixes |= {
-                    fold_path_form(root).casefold().rstrip(os.sep) + os.sep
-                    for root in (
-                        key,
-                        str(spelled),
-                        str(resolve_path(spelled.parent) / spelled.name),
-                    )
-                }
-        return tuple(prefixes)
+        spellings: set[str] = set()
+        for configured, watched in zip(
+            self._config.all_index_roots(), self._configured_roots(), strict=True
+        ):
+            if self._watch_root_ids.get(str(watched)) is None:
+                continue
+            spelled = Path(configured).expanduser()
+            # The parent as written, not ``abspath``'s: ``link/..`` is the parent
+            # of the link's target.
+            parent_resolved = resolve_path(spelled.parent) / spelled.name
+            spellings |= {str(watched), str(parent_resolved), os.path.abspath(spelled)}
+        return tuple(fold_path_form(s).casefold().rstrip(os.sep) + os.sep for s in spellings)
 
     async def _replay_deferred_edits(self, roots: tuple[str, ...]) -> None:
         """Queue the edits an earlier watcher on this store could not index (#4047).
@@ -870,7 +869,7 @@ class FileWatcher:
         a path it turns away keeps its row.
         """
         storage = getattr(self._engine, "_storage", None)
-        if storage is None or not hasattr(type(storage), "get_deferred_reindexes"):
+        if not roots or storage is None or not hasattr(type(storage), "get_deferred_reindexes"):
             return
         extensions = self._active_extensions()
         try:

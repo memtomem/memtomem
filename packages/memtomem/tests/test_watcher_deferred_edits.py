@@ -593,6 +593,67 @@ async def test_a_root_that_appeared_as_a_symlink_is_replayed(stack, tmp_path, li
     assert await _restarted_index_has(comp, data / "note.md", "new-marker")
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="creating a symlink needs a privilege there")
+@pytest.mark.parametrize("appeared_as_link", [False, True])
+async def test_a_root_configured_through_a_link_and_dotdot_is_replayed(
+    stack, tmp_path, appeared_as_link
+):
+    """``link/..`` is the parent of the link's target, not of the link. Dropping it
+    as text names another directory than the one ``start`` watches."""
+    comp, _ = stack
+    base = tmp_path.resolve()
+    (base / "a").mkdir()
+    (base / "b" / "c").mkdir(parents=True)
+    (base / "a" / "link").symlink_to(base / "b" / "c", target_is_directory=True)
+    comp.config.indexing.memory_dirs = [base / "a" / "link" / ".." / "vault"]
+    (watched,) = _watcher(comp)._configured_roots()
+    assert watched == base / "b" / "vault"
+    real = base / "data" if appeared_as_link else watched
+    real.mkdir()
+    (real / "note.md").write_text("# Note\n\nnew-marker body\n", encoding="utf-8")
+    await comp.storage.defer_reindexes([watched / "note.md"])
+    if appeared_as_link:
+        watched.symlink_to(real, target_is_directory=True)
+
+    assert await _restarted_index_has(comp, real / "note.md", "new-marker")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="creating a symlink needs a privilege there")
+async def test_a_root_that_is_a_symlink_is_replayed(stack, tmp_path):
+    """The ordinary case: watched, and reported, by the path the link leads to."""
+    comp, _ = stack
+    data, vault = tmp_path.resolve() / "data", tmp_path.resolve() / "vault"
+    data.mkdir()
+    vault.symlink_to(data, target_is_directory=True)
+    comp.config.indexing.memory_dirs = [vault]
+    note = data / "note.md"
+    watcher = _watcher(comp)
+    with mock.patch.object(comp.index_engine, "index_file", side_effect=TimeoutError):
+        await watcher.start()
+        assert list(watcher._watches) == [str(data)]
+        _edit(watcher, note, "new-marker")
+        await _deferred(watcher, note)
+        await watcher.stop()
+
+    assert await _restarted_index_has(comp, note, "new-marker")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="creating a symlink needs a privilege there")
+async def test_a_root_whose_missing_parent_appeared_as_a_symlink_is_replayed(stack, tmp_path):
+    comp, _ = stack
+    base = tmp_path.resolve()
+    configured = base / "parent" / "vault"
+    comp.config.indexing.memory_dirs = [configured]
+    assert _watcher(comp)._configured_roots() == [configured]
+    await comp.storage.defer_reindexes([configured / "note.md"])
+    real = base / "elsewhere" / "vault"
+    real.mkdir(parents=True)
+    (real / "note.md").write_text("# Note\n\nnew-marker body\n", encoding="utf-8")
+    (base / "parent").symlink_to(base / "elsewhere", target_is_directory=True)
+
+    assert await _restarted_index_has(comp, real / "note.md", "new-marker")
+
+
 async def test_a_store_that_cannot_record_still_retries_in_memory(stack, caplog):
     comp, mem_dir = stack
     note = mem_dir / "note.md"
