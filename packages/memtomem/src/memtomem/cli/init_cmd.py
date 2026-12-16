@@ -2079,6 +2079,11 @@ def _warn_embedding_reset_skipped(state: dict, target: _EmbeddingResetTarget) ->
 
 async def _check_embedding_mismatch(state: dict, *, interactive: bool) -> None:
     from memtomem.config import StorageConfig, embedding_policy_fingerprint
+    from memtomem.embedding.identity import (
+        embedding_reset_cost,
+        embedding_reset_counts,
+        store_has_nothing_to_reset,
+    )
     from memtomem.storage.sqlite_backend import SqliteBackend
 
     target = _embedding_reset_target(state)
@@ -2134,7 +2139,16 @@ async def _check_embedding_mismatch(state: dict, *, interactive: bool) -> None:
                 f"(max_sequence_tokens={embedding.max_sequence_tokens})"
             )
         click.echo()
-        click.echo("  The MCP server will fail to start until this is resolved.")
+        click.echo("  Until this is resolved, the MCP server runs in degraded mode: search uses")
+        click.echo(
+            "  keywords only, and adding, editing, indexing or importing memories is refused."
+        )
+        chunks, vectors = await embedding_reset_counts(storage)
+        store_is_empty = store_has_nothing_to_reset(chunks, vectors)
+        if store_is_empty:
+            click.echo("  This store holds no chunks or vectors, so a reset deletes nothing.")
+        elif chunks is not None:
+            click.echo(f"  {embedding_reset_cost(chunks, vectors)}")
 
         if not interactive:
             click.secho(
@@ -2146,7 +2160,9 @@ async def _check_embedding_mismatch(state: dict, *, interactive: bool) -> None:
 
         click.echo()
         if click.confirm(
-            "  Reset vector index now? (chunks table preserved, re-index required)",
+            "  Reset the vector index now?"
+            if store_is_empty
+            else "  Delete all stored vectors and reset the vector index now?",
             default=True,
         ):
             # Same stamp as ``mm embedding-reset --mode apply-current``: both
@@ -2168,8 +2184,7 @@ async def _check_embedding_mismatch(state: dict, *, interactive: bool) -> None:
             )
         else:
             click.secho(
-                "  Skipped. Run 'mm embedding-reset --mode apply-current' before "
-                "starting the MCP server.",
+                "  Skipped. Run 'mm embedding-reset --mode apply-current' to resolve it later.",
                 fg="yellow",
             )
     finally:
