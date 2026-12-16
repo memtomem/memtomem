@@ -722,7 +722,7 @@ def test_mcp_registration_failure_still_rebuilds_before_retry(
             )
         raise AssertionError(f"unexpected subprocess command: {cmd!r}")
 
-    monkeypatch.setattr(init_cmd, "_preflight_mcp_choice", lambda _choice: True)
+    monkeypatch.setattr(init_cmd, "_preflight_mcp_choice", lambda _choice, **_kwargs: True)
     monkeypatch.setattr(init_cmd, "_run", _failing_claude_add)
 
     failed = _mm(
