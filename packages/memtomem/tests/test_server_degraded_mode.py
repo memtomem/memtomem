@@ -2230,3 +2230,35 @@ async def test_revert_to_stored_updates_cached_identity_for_write_fence(tmp_path
         assert written == 1
     finally:
         await close_components(comp)
+
+
+async def test_revert_from_an_unset_provider_reaches_the_stored_embedding(
+    tmp_path, monkeypatch, budget_checks
+):
+    """#4094: with ``provider="none"`` the model is empty, so opening the store
+    skips the provider/model comparison. The mismatch then named the configured
+    provider as the stored one, and every revert was refused as a restamp."""
+    from memtomem.config import EmbeddingConfig
+
+    config = _degraded_config(tmp_path, monkeypatch)
+    config.embedding = EmbeddingConfig(provider="none", model="", dimension=0)
+    _restamp_db(config, **_E5_STAMP)
+    comp = await create_components(config)
+    try:
+        app = _make_app(comp)
+        mismatch = app.storage.embedding_mismatch
+        assert mismatch is not None
+        assert (mismatch["stored"]["provider"], mismatch["stored"]["model"]) == (
+            _E5_STAMP["provider"],
+            _E5_STAMP["model"],
+        )
+        assert (mismatch["configured"]["provider"], mismatch["configured"]["model"]) == ("none", "")
+
+        await _revert_recording_embedder_config(app)
+
+        assert app.config.embedding.provider == "onnx"
+        assert app.config.embedding.model == "intfloat/multilingual-e5-small"
+        assert app.config.embedding.dimension == 384
+        assert app.storage.embedding_mismatch is None
+    finally:
+        await close_components(comp)

@@ -6,7 +6,7 @@
 ## 코딩 에이전트: 90초 화면 녹화
 
 1. 0–15초: 문제 제시 — “지난 세션에서 재시도 횟수를 왜 제한했을까요?”
-   [샘플 README](retry-policy/README.md)의 격리 설치를 먼저 완료합니다.
+   [샘플 README](retry-policy/README.md)에 따라 먼저 별도 환경에 설치하세요.
 2. 15–40초: `python examples/onboarding/retry-policy/demo.py` 실행.
    빈 저장소 → 결정 저장 → 새 CLI 프로세스에서 이유 검색을 설명합니다.
    실제 명령 출력만 보여 주세요. 편집으로 만든 출력을 실행 결과처럼 쓰지 않습니다.
@@ -22,9 +22,9 @@
 ## LangGraph: 2분 화면 녹화
 
 1. 0–20초: 05 노트북의 설치와 임시 저장소 설명. API 키가 필요 없음을 안내합니다.
-2. 20–60초: 새 thread의 방문 횟수는 초기화되지만 같은 사용자의 선호는 유지됩니다.
+2. 20–60초: 새 스레드에서 방문 횟수는 1부터 다시 시작하지만 같은 사용자의 선호는 유지됩니다.
    다른 사용자의 네임스페이스에서는 결과가 나오지 않습니다. 네임스페이스만으로 접근 권한을 제한할 수 없다는 점도 설명하세요.
-3. 60–100초: 06에서 BM25 검색 → 초안 → 명시적 승인 → Markdown 저장을 보여 줍니다.
+3. 60–100초: 06에서 BM25 검색 → 초안 → 사용자 승인 → Markdown 저장을 보여 줍니다.
    기본 응답은 템플릿이며 LLM 생성이 아닙니다.
 4. 100–120초: 각각 PASS 6개와 `SKIP LLM`을 보여 줍니다.
    선택형 Responses API는 유료이며 기본 꺼짐, 생성 초안은 자동 저장하지 않습니다.
@@ -40,7 +40,7 @@ demo that retrieves a retry-policy decision and its ADR source. Start with the
 local CLI proof, then verify the workflow in your connected AI client.”
 
 **KO / LangGraph:** “대화 상태와 오래 남길 기억은 다릅니다.
-API 키 없이 실행하는 한국어 노트북 두 개로 thread 상태, 사용자 기억,
+API 키 없이 실행하는 한국어 노트북 두 개로 스레드 상태, 사용자 기억,
 근거 검색과 승인 후 저장을 구분해 보세요.”
 
 **EN / LangGraph:** “Conversation state is not durable memory. Two self-contained

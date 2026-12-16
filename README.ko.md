@@ -17,7 +17,7 @@ Claude Code나 Codex CLI를 쓴다면 [바이브코딩 빠른 시작](docs/guide
 - [uv](https://docs.astral.sh/uv/getting-started/installation/). 플러그인이 서버를 시작할 때 쓰는 `uvx`도 함께 설치됩니다. uv가 찾거나 내려받을 수 있는 Python 3.12가 필요합니다.
 - 플러그인을 추가할 에이전트([Claude Code](https://code.claude.com/docs/en/quickstart) 또는 [Codex CLI](https://learn.chatgpt.com/docs/codex/cli)). 설치하고 로그인한 상태여야 합니다.
 
-OpenCode, Kimi Code, Antigravity, Cursor는 각자의 설치 절차가 있습니다. 영어 README의 [Coding agents](README.md#coding-agents)를 보세요. 그 밖의 MCP 클라이언트는 [MCP Client Setup](docs/guides/mcp-clients.md)에 있습니다.
+OpenCode, Kimi Code, Antigravity, Cursor의 설치 방법은 영어 README의 [Coding agents](README.md#coding-agents)에서 확인하세요. 다른 MCP 클라이언트를 사용한다면 [MCP Client Setup](docs/guides/mcp-clients.md)을 참고하세요.
 
 ## 세션 루프
 
@@ -39,7 +39,7 @@ OpenCode, Kimi Code, Antigravity, Cursor는 각자의 설치 절차가 있습니
 
 - **메모는 일반 Markdown 파일입니다.** 직접 읽고 수정하거나 Git으로 변경 이력을 관리할 수 있습니다. 일별 파일(day-file)의 네임스페이스를 포함해 검색 인덱스는 이 `.md` 파일들로 다시 만들 수 있습니다. 태그 수정 내역과 작업 상태는 데이터베이스에만 저장됩니다([인덱스를 다시 만들 때 복원되는 정보](docs/guides/reference.md#what-a-rebuild-restores)).
 - **기본 설정에서는 직접 호출할 때만 작동합니다.** CLI에서 `mm add`를 실행하거나 MCP로 `mem_add`, `mem_index` 등을 호출하세요. 클라이언트 훅은 필요할 때 따로 설치하거나 제거할 수 있습니다.
-- **저장소 하나를 여러 도구가 씁니다.** Claude Code, Codex CLI, OpenCode, Kimi Code, Antigravity가 로컬 저장소 하나를 함께 쓰고, 어떤 MCP 클라이언트든 그 저장소를 검색할 수 있습니다.
+- **여러 도구에서 같은 메모를 찾을 수 있습니다.** Claude Code, Codex CLI, OpenCode, Kimi Code, Antigravity가 하나의 로컬 저장소를 공유합니다. 다른 MCP 클라이언트에서도 이 저장소를 검색할 수 있습니다.
 
 ## 데이터는 내 컴퓨터에
 
@@ -49,7 +49,7 @@ memtomem 서버는 내 컴퓨터에서 실행되고, 데이터베이스와 Markd
 - 루프백 주소로 보낸 요청도 HTTP 프록시를 거치거나 로컬 서버가 외부 모델에 전달하면 내 컴퓨터 밖으로 나갈 수 있습니다.
 - MCP 도구는 요청한 AI 클라이언트에 메모 본문을 돌려줍니다. 그 뒤 클라이언트가 모델 제공업체에 어떤 내용을 보낼지는 memtomem이 제어할 수 없습니다.
 
-설정마다 무엇을, 언제, 어디로 보내는지는 [What leaves your machine](docs/guides/configuration.md#what-leaves-your-machine)에 정리되어 있습니다.
+설정별 전송 내용과 시점, 목적지는 [What leaves your machine](docs/guides/configuration.md#what-leaves-your-machine)에 정리되어 있습니다.
 
 ## 한국어 메모와 검색
 
@@ -82,7 +82,7 @@ memtomem 서버는 내 컴퓨터에서 실행되고, 데이터베이스와 Markd
 
 ## 안정성
 
-memtomem은 베타(`0.x`)입니다. 어떤 기능이 어떤 조건으로 바뀌는지는 영어 README의 [Stability](README.md#stability)에 있습니다.
+memtomem은 베타(`0.x`)입니다. 기능별 변경 조건은 영어 README의 [Stability](README.md#stability)에 있습니다.
 
 ## 피드백과 기여
 

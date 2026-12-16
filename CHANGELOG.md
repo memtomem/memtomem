@@ -54,6 +54,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **`mem_embedding_reset(mode="revert_to_stored")` works when the configured provider is
+  `none`.** It was refused on every call with advice to restart the server, because the
+  mismatch report named the configured provider as the stored one. The report, and the
+  messages built from it such as the one `mm init` prints, now name the provider and model
+  the store records (#4094, #4078).
+
 - **The Web UI no longer offers uploads when no file extensions are allowed.** With an empty
   `indexing.supported_extensions`, the Upload panel and Search drag-and-drop kept offering the
   previous types, and the server then rejected every file. Both now refuse the files and point
