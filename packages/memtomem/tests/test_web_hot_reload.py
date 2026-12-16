@@ -36,7 +36,7 @@ from httpx import ASGITransport, AsyncClient
 
 from memtomem.web import hot_reload as _hot_reload
 from memtomem.web.app import create_app
-from .helpers import init_git_repo, set_home
+from .helpers import init_git_repo, set_home, write_new_revision
 
 
 # ---------------------------------------------------------------------------
@@ -44,27 +44,17 @@ from .helpers import init_git_repo, set_home
 # ---------------------------------------------------------------------------
 
 
-def _bump_mtime(path: Path) -> None:
-    """Force mtime_ns to move forward — needed on filesystems where two
-    consecutive writes can land in the same ns bucket on fast hardware."""
-    st = path.stat()
-    new_ns = st.st_mtime_ns + 1_000_000  # +1ms
-    os.utime(path, ns=(new_ns, new_ns))
-
-
 def _write_config(home: Path, data: dict[str, Any]) -> Path:
     cfg = home / ".memtomem" / "config.json"
     cfg.parent.mkdir(parents=True, exist_ok=True)
-    cfg.write_text(json.dumps(data), encoding="utf-8")
-    _bump_mtime(cfg)
+    write_new_revision(cfg, json.dumps(data))
     return cfg
 
 
 def _write_fragment(home: Path, name: str, data: dict[str, Any]) -> Path:
     frag = home / ".memtomem" / "config.d" / name
     frag.parent.mkdir(parents=True, exist_ok=True)
-    frag.write_text(json.dumps(data), encoding="utf-8")
-    _bump_mtime(frag)
+    write_new_revision(frag, json.dumps(data))
     return frag
 
 
@@ -203,6 +193,30 @@ async def test_patch_reload_does_not_migrate_legacy_config(
         assert cfg.read_bytes() == before
         assert cfg.stat().st_mtime_ns == mtime
         assert not cfg.with_name(".config.json.lock").exists()
+
+
+def test_two_writes_in_one_clock_tick_get_different_signatures(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Every test here needs its second write to look newer than its first (#4190)."""
+    tick_ns = 1_700_000_000_000_000_000
+    real_write_text = Path.write_text
+
+    def _write_at_tick(self: Path, *args: Any, **kwargs: Any) -> int:
+        written = real_write_text(self, *args, **kwargs)
+        os.utime(self, ns=(tick_ns, tick_ns))
+        return written
+
+    monkeypatch.setattr(Path, "write_text", _write_at_tick)
+
+    cfg = _write_config(home, {"mmr": {"enabled": False}})
+    first_mtime_ns = cfg.stat().st_mtime_ns
+    first_signature = _hot_reload.current_signature()
+
+    _write_config(home, {"mmr": {"enabled": True}})
+
+    assert cfg.stat().st_mtime_ns > first_mtime_ns
+    assert _hot_reload.current_signature() != first_signature
 
 
 # ---------------------------------------------------------------------------
@@ -800,8 +814,7 @@ async def test_invalid_json_surfaces_error_but_keeps_stale_config(
     app.state.config_signature = _hot_reload.current_signature()
 
     cfg_path = home / ".memtomem" / "config.json"
-    cfg_path.write_text('{"search":', encoding="utf-8")  # truncated JSON
-    _bump_mtime(cfg_path)
+    write_new_revision(cfg_path, '{"search":')  # truncated JSON
 
     resp = await client.get("/api/config")
     assert resp.status_code == 200
@@ -827,8 +840,7 @@ async def test_non_json_structural_error_also_surfaces(home: Path, app, client: 
     app.state.config_signature = _hot_reload.current_signature()
 
     cfg_path = home / ".memtomem" / "config.json"
-    cfg_path.write_text('["not", "a", "dict"]', encoding="utf-8")  # valid JSON, wrong shape
-    _bump_mtime(cfg_path)
+    write_new_revision(cfg_path, '["not", "a", "dict"]')  # valid JSON, wrong shape
 
     resp = await client.get("/api/config")
     assert resp.status_code == 200
@@ -844,8 +856,7 @@ async def test_patch_refused_while_disk_is_broken(home: Path, app, client: Async
     app.state.config_signature = _hot_reload.current_signature()
 
     cfg_path = home / ".memtomem" / "config.json"
-    cfg_path.write_text('{"search":', encoding="utf-8")
-    _bump_mtime(cfg_path)
+    write_new_revision(cfg_path, '{"search":')
 
     # Prime the error via a GET first.
     await client.get("/api/config")
@@ -866,8 +877,7 @@ async def test_reload_error_clears_after_fix(home: Path, app, client: AsyncClien
     app.state.config_signature = _hot_reload.current_signature()
 
     cfg_path = home / ".memtomem" / "config.json"
-    cfg_path.write_text('{"search":', encoding="utf-8")
-    _bump_mtime(cfg_path)
+    write_new_revision(cfg_path, '{"search":')
     bad_resp = await client.get("/api/config")
     assert bad_resp.json()["config_reload_error"] is not None
 
@@ -1178,8 +1188,7 @@ class TestReloadIfStale:
         old = app.state.config
 
         cfg_path = home / ".memtomem" / "config.json"
-        cfg_path.write_text('{"search":', encoding="utf-8")
-        _bump_mtime(cfg_path)
+        write_new_revision(cfg_path, '{"search":')
 
         assert await _hot_reload.reload_if_stale(app) is False
         assert app.state.config is old
@@ -1508,8 +1517,7 @@ class TestReloadErrorReleaseIsCompositeAware:
 
         app = create_app(lifespan=None, mode="dev")
         _write_config(home, {"mmr": {"enabled": False}})
-        frag.write_text(json.dumps({"search": {"default_top_k": 5}}), encoding="utf-8")
-        _bump_mtime(frag)
+        write_new_revision(frag, json.dumps({"search": {"default_top_k": 5}}))
         app.state.config = _hot_reload._build_fresh_config()
         app.state.config_signature = _hot_reload.current_signature()
         app.state.last_reload_error = None
@@ -1517,8 +1525,7 @@ class TestReloadErrorReleaseIsCompositeAware:
         override_mtime_before = _hot_reload.get_config_mtime_ns()
 
         # An attempt against a fragment edit fails.
-        frag.write_text(json.dumps({"search": {"default_top_k": 6}}), encoding="utf-8")
-        _bump_mtime(frag)
+        write_new_revision(frag, json.dumps({"search": {"default_top_k": 6}}))
         monkeypatch.setattr(
             bounded,
             "validate_budget_configuration",
@@ -1530,8 +1537,7 @@ class TestReloadErrorReleaseIsCompositeAware:
 
         # The fragment is corrected. config.json never moved.
         monkeypatch.setattr(bounded, "validate_budget_configuration", lambda *a, **k: None)
-        frag.write_text(json.dumps({"search": {"default_top_k": 7}}), encoding="utf-8")
-        _bump_mtime(frag)
+        write_new_revision(frag, json.dumps({"search": {"default_top_k": 7}}))
         assert _hot_reload.get_config_mtime_ns() == override_mtime_before, (
             "fixture no longer exercises the fragment-only path"
         )
@@ -1573,8 +1579,7 @@ class TestReloadErrorReleaseIsCompositeAware:
         frag_dir = home / ".memtomem" / "config.d"
         frag_dir.mkdir(parents=True, exist_ok=True)
         frag = frag_dir / "10-local.json"
-        frag.write_text(json.dumps({"search": {"default_top_k": 7}}), encoding="utf-8")
-        _bump_mtime(frag)
+        write_new_revision(frag, json.dumps({"search": {"default_top_k": 7}}))
         assert live.at_mtime_ns == _hot_reload.get_config_mtime_ns(), (
             "fixture no longer exercises the fragment-only path"
         )
