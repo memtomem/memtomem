@@ -4539,6 +4539,30 @@ class TestKoreanKeywordSearchGuide:
             )
         assert -1 < repair.find("`search.tokenizer` set to `kiwipiepy`") < rebuild
 
+    def test_the_hermes_readme_counts_a_pending_switch_to_kiwi_as_affected(self) -> None:
+        from memtomem.server.tools.status_config import _tokenizer_warning
+
+        storage = types.SimpleNamespace(
+            fts_tokenizer="unicode61", fts_tokenizer_effective="unicode61"
+        )
+        warning = _tokenizer_warning("kiwipiepy", storage)
+        assert warning is not None and warning["kind"] == "tokenizer_switch_pending"
+        text = _read(_REPO_ROOT / "packages/memtomem-hermes-plugin/README.md")
+        section = text.split("## Korean keyword search\n", 1)[1].split("\n## ", 1)[0]
+        check = " ".join(
+            section.split("Ask Hermes for memtomem status", 1)[1].split("\n\n")[0].split()
+        )
+        assert (
+            "When it shows `search.tokenizer` as `kiwipiepy`, either of these warnings means "
+            "this server is affected: `tokenizer_fallback` or `tokenizer_switch_pending`."
+        ) in check
+        # The README may describe the warning only by what its detail says on such a store.
+        state = "backend is still set to"
+        assert state in warning["detail"] and state in check
+        for absent in ("fallen back", "cannot be found"):
+            assert absent not in warning["detail"]
+            assert absent not in check
+
     def test_the_reconcile_rows_name_real_doctor_choices(self) -> None:
         rows = self._host_rows()
         doctor = _CLI.commands["doctor"]
