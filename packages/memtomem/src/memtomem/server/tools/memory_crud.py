@@ -1563,7 +1563,7 @@ async def _mem_add_core(
                     return await refused(f"Error: {READ_ONLY_TARGET_DETAIL}")
                 try:
                     async with (
-                        app.get_memory_file_lock(target),
+                        app.get_memory_file_lock(AppContext.resolved_memory_file_lock_key(target)),
                         async_writable_memory_file_lock(
                             target,
                             resolved_append=True,
@@ -2978,7 +2978,7 @@ async def mem_batch_add(
                     return await refused(f"Error: {READ_ONLY_TARGET_DETAIL}")
                 try:
                     async with (
-                        app.get_memory_file_lock(target),
+                        app.get_memory_file_lock(AppContext.resolved_memory_file_lock_key(target)),
                         async_writable_memory_file_lock(
                             target,
                             resolved_append=True,
