@@ -123,6 +123,9 @@ TABLE: dict[str, dict[str, str]] = {
         "mem_do": "action",
         "mem_edit": "chunk_id new_content base_hash",
         "mem_embedding_reset": "mode",
+        "mem_entity_graph": (
+            "entity entity_type connect_to connect_to_type neighbor_types as_of namespace scope"
+        ),
         "mem_entity_scan": "namespace entity_types",
         "mem_entity_search": "entity_type value namespace scope",
         "mem_eval": "since namespace",

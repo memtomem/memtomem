@@ -92,6 +92,7 @@ VALIDATED_SCOPE_SURFACES: frozenset[tuple[str, str]] = frozenset(
         ("server/tools/recall.py", "mem_recall"),
         ("server/tools/temporal.py", "mem_timeline"),
         ("server/tools/entity.py", "mem_entity_search"),
+        ("server/tools/entity.py", "mem_entity_graph"),
         ("server/tools/ask.py", "mem_ask"),
         ("cli/memory.py", "_recall"),
         # The in-process backstop: every surface validates up front so it
