@@ -410,6 +410,7 @@
   "index.upload_hint": "Drop files here or",
   "index.upload_browse": "browse",
   "index.upload_ext": ".md .json .yaml .yml .toml .py .js .ts .go .rs .java …",
+  "index.upload_no_extensions": "Uploads are off because no file extensions are allowed. Add some in Settings.",
   "index.upload_btn": "Upload & Index",
   "index.upload_usage_label": "Saved in",
   "index.upload_usage_count_one": "{count} file",
