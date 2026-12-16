@@ -21,6 +21,7 @@ import threading
 import unicodedata
 from pathlib import Path
 from types import SimpleNamespace
+from uuid import UUID
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -541,3 +542,46 @@ async def test_import_refuses_an_alternate_source_spelling(bm25_only_components,
     stats = await import_chunks(comp.storage, comp.embedder, bundle, on_conflict="duplicate")
     assert stats.failed_chunks == 2
     assert _counts(comp) == {str(other): 2}
+
+
+@pytest.mark.asyncio
+async def test_redaction_block_hides_both_spellings_until_clean_reindex(bm25_only_components):
+    from memtomem.indexing.engine import PrivacyRejection
+
+    comp, root = bm25_only_components
+    target = root / "note.md"
+    other = root / "NOTE.md"
+    await _twinned(comp, target, str(other))
+    if not other.exists():
+        os.link(target, other)
+    secret = "AKIA" + "IOSFODNN7EXAMPLE"
+    target.write_text(f"## Credentials\n\naws key {secret}\n", encoding="utf-8")
+    with pytest.raises(PrivacyRejection):
+        await comp.index_engine.index_file(target)
+    assert not await comp.storage.bm25_search("heron")
+    target.write_text(_NOTE, encoding="utf-8")
+    assert not (await comp.index_engine.index_file(target)).errors
+    assert not await comp.storage.get_held_sources()
+    assert len(await comp.storage.bm25_search("heron")) == 2
+
+
+@pytest.mark.asyncio
+async def test_batch_cannot_create_both_spellings_together(bm25_only_components):
+    from memtomem.errors import StorageError
+
+    comp, root = bm25_only_components
+    target = root / "note.md"
+    other = root / "NOTE.md"
+    await _twinned(comp, target, str(other))
+    if not other.exists():
+        os.link(target, other)
+    if sqlite_helpers.norm_path(target) == sqlite_helpers.norm_path(other):
+        pytest.skip("both inputs normalize to one key")
+    chunks = await comp.storage.get_chunks_batch(
+        [UUID(_chunk_id(comp, str(target))), UUID(_chunk_id(comp, str(other), "second"))]
+    )
+    for key in (target, other):
+        await comp.storage.delete_by_source(key, as_stored=True)
+    with pytest.raises(StorageError, match="another spelling"):
+        await comp.storage.upsert_chunks(list(chunks.values()))
+    assert not _counts(comp)

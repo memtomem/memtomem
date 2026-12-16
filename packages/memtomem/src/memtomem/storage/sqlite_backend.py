@@ -2361,11 +2361,7 @@ class SqliteBackend(
             # Imports and metadata writers have no file snapshot. Check under
             # the SQLite write lock, including twins introduced in one batch.
             if source_key is None:
-                for key in set(norm_sources.values()):
-                    if self._source_keys.aliases(db, key):
-                        raise StorageError(
-                            "File indexed under another spelling. Re-index the file before importing."
-                        )
+                self._source_keys.reject_twins(db, set(norm_sources.values()))
             if not self._in_transaction:
                 db.commit()
         except StorageError:

@@ -50,7 +50,7 @@ import sqlite3
 from collections import defaultdict
 from dataclasses import dataclass
 
-from memtomem.errors import RetryableError
+from memtomem.errors import RetryableError, StorageError
 from memtomem.models import CONSOLIDATED_SUFFIX, ORIGIN_CONSOLIDATION_POLICY
 from memtomem.storage import sqlite_helpers
 from memtomem.storage.sqlite_source_holds_ops import SourceHoldOps
@@ -322,13 +322,17 @@ class SourceKeyLookup:
         self._keys[sqlite_helpers._caseless(key)].add(key)
         self._keys[sqlite_helpers._uppercased(key)].add(key)
 
-    def aliases(self, db: sqlite3.Connection, source: str) -> list[str]:
+    def _refresh(self, db: sqlite3.Connection) -> None:
         version = db.execute("PRAGMA data_version").fetchone()[0]
         if self._version != version:
             self._keys.clear()
             for (key,) in db.execute("SELECT DISTINCT source_file FROM chunks"):
                 self._remember(key)
-            self._version = version
+            # A scan inside a transaction may omit a key that rollback
+            # restores. data_version does not change on a local rollback.
+            self._version = None if db.in_transaction else version
+
+    def _aliases(self, db: sqlite3.Connection, source: str) -> list[str]:
         candidates = self._keys.get(sqlite_helpers._caseless(source), set()) | self._keys.get(
             sqlite_helpers._uppercased(source), set()
         )
@@ -345,7 +349,17 @@ class SourceKeyLookup:
         ]
 
     def snapshot(self, db: sqlite3.Connection, source: str) -> dict[str, StoredSpelling]:
-        return _snapshot(db, source, self.aliases(db, source))
+        self._refresh(db)
+        return _snapshot(db, source, self._aliases(db, source))
+
+    def reject_twins(self, db: sqlite3.Connection, sources: set[str]) -> None:
+        """Check a whole import against the same view, including its own inserts."""
+        self._refresh(db)
+        for source in sources:
+            if self._aliases(db, source):
+                raise StorageError(
+                    "File indexed under another spelling. Re-index the file before importing."
+                )
 
 
 def _snapshot(db: sqlite3.Connection, source: str, aliases: list[str]) -> dict[str, StoredSpelling]:

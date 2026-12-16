@@ -1002,6 +1002,14 @@ async def test_live_lookup_sees_another_writer_without_rescanning_each_file(conf
             other.commit()
         finally:
             other.close()
+        # An uncommitted removal can be the first lookup since the
+        # external commit. A local rollback must restore the candidate.
+        with pytest.raises(RuntimeError, match="abort"):
+            async with comp.storage.transaction():
+                db.execute("DELETE FROM chunks WHERE source_file=?", (legacy,))
+                assert not await comp.storage.source_alias_snapshot(key)
+                raise RuntimeError("abort")
+        assert legacy in await comp.storage.source_alias_snapshot(key)
         path.write_text("## Note\n\ntwoheron lives here\n", encoding="utf-8")
         stats = await comp.index_engine.index_file(path)
         assert not stats.errors, stats

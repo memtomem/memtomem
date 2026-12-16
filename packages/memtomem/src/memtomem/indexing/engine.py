@@ -1539,7 +1539,7 @@ class IndexEngine:
                     on_mutation=on_mutation,
                 )
             except PrivacyRejection as exc:
-                await self._hold_blocked_source(path, exc)
+                await self._hold_blocked_source(path, exc, aliases=aliases)
                 raise
             except SourceRelinkedError:
                 # The pass rolled back its writes. A caller that wrote the
@@ -2641,7 +2641,22 @@ class IndexEngine:
         """
         return self._containing_index_root(path) is not None
 
-    async def _hold_blocked_source(self, path: Path, exc: PrivacyRejection) -> None:
+    async def _hold_spellings(
+        self, path: Path, reason: str, key: str | None, aliases: dict[str, StoredSpelling] | None
+    ) -> bool:
+        """A refusal hides every spelling captured for this file before the read."""
+        if not aliases or key not in aliases:
+            return await self._hold_waiting(path, reason, key=key)
+        held = False
+        async with self._storage.transaction(wait=WRITER_WAIT_S):
+            for spelling in aliases:
+                if await self._storage.hold_source(Path(spelling), reason, as_stored=True):
+                    held = True
+        return held
+
+    async def _hold_blocked_source(
+        self, path: Path, exc: PrivacyRejection, *, aliases: dict[str, StoredSpelling] | None = None
+    ) -> None:
         """Hide the chunks a now-refused file already had (#2629).
 
         The guard refuses the file's current content, so its stored chunks
@@ -2654,7 +2669,7 @@ class IndexEngine:
         for the caller to retry rather than raised.
         """
         try:
-            held = await self._hold_waiting(path, REDACTION_BLOCKED_HOLD, key=exc.source_key)
+            held = await self._hold_spellings(path, REDACTION_BLOCKED_HOLD, exc.source_key, aliases)
         except Exception as hold_exc:
             exc.mark_unheld()
             logger.error(
@@ -3544,11 +3559,7 @@ class IndexEngine:
             allow_nested_shared_escalation=True,
         )
         if change is not None and (aliases or diff_result.to_upsert or held_scope_lost):
-            # Held under the key this pass writes and ``_index_file_locked``
-            # releases. A refused pass cannot reconcile other spellings.
-            # Their rows retain their original scope and visibility (#2926).
-            key = source_key
-            held = await self._hold_waiting(file_path, SCOPE_LOST_HOLD, key=key)
+            held = await self._hold_spellings(file_path, SCOPE_LOST_HOLD, source_key, aliases)
             logger.warning(
                 "Refusing to re-index %s: its %s rows would become %s",
                 file_path.name,
@@ -3561,9 +3572,10 @@ class IndexEngine:
                 "skipped": 0,
                 "deleted": 0,
                 "errors": [scope_change_detail(change, str(file_path))],
-                # True only when every stored row is under the held key, so the
+                # True only when every stored row is under a held key, so the
                 # source's memory really is hidden: surfaces tell the caller so.
-                "scope_held": bool(stored_scopes) and all(r[0] == key for r in stored_scopes),
+                "scope_held": bool(stored_scopes)
+                and all(r[0] in (aliases or (source_key,)) for r in stored_scopes),
                 "mutated": held,
             }
 
