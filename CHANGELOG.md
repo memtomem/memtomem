@@ -54,6 +54,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **A `mem_add` or `mem_batch_add` cancelled while it writes its entry no longer leaves the
+  session's provenance reported as complete (#4066).** The cancel ended the call but not the
+  write, so the entry could reach the file with no event for it, after the file's locks had
+  already been released. The call now waits for a write that has started, marks the session
+  `provenance_incomplete`, and then ends. A write still waiting for a free thread when the call
+  handles the cancel is dropped, as before.
+
 - **`mem_embedding_reset(mode="revert_to_stored")` works when the configured provider is
   `none`.** It was refused on every call with advice to restart the server, because the
   mismatch report named the configured provider as the stored one. The report, and the
