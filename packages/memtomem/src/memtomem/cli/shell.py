@@ -260,10 +260,10 @@ async def _cmd_add(comp, args: list[str]) -> None:
 
         click.secho(READ_ONLY_TARGET_DETAIL, fg="red")
         return
-    target.parent.mkdir(parents=True, exist_ok=True)
 
     from memtomem.context._atomic import (
         _CRUD_SIDECAR_LOCK_BUDGET_S,
+        AppendLockError,
         async_writable_memory_file_lock,
     )
     from memtomem.indexing.engine import PrivacyRejection
@@ -279,7 +279,9 @@ async def _cmd_add(comp, args: list[str]) -> None:
     # memory write: the preflight's answer is about the file as it stands, and
     # only the lock keeps it standing until the re-index reads it.
     try:
-        async with async_writable_memory_file_lock(target, timeout=_CRUD_SIDECAR_LOCK_BUDGET_S):
+        async with async_writable_memory_file_lock(
+            target, resolved_append=True, timeout=_CRUD_SIDECAR_LOCK_BUDGET_S
+        ):
             refusal, judged = await preflight_refusal(
                 comp.index_engine, target, op="add", needs_valve=False, surface="shell"
             )
@@ -311,6 +313,9 @@ async def _cmd_add(comp, args: list[str]) -> None:
                     fg="red",
                 )
                 return
+    except AppendLockError as exc:
+        click.secho(str(exc), fg="red")
+        return
     except TimeoutError:
         click.secho(f"{target.name} is locked by another writer; retry.", fg="red")
         return

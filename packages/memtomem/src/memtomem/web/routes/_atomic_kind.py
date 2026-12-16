@@ -492,7 +492,7 @@ async def create_artifact(
         raise _error(
             503,
             "busy",
-            f"{spec.kind.capitalize()} create timed out — another sync may be in progress",
+            f"{spec.kind.capitalize()} create timed out — another gateway operation or edit to this item may be in progress",
         )
     return {"name": name, "canonical_path": _safe_rel(path, project_root)}
 
@@ -587,7 +587,7 @@ async def update_artifact(
         raise _error(
             503,
             "busy",
-            f"{spec.kind.capitalize()} update timed out — another sync may be in progress",
+            f"{spec.kind.capitalize()} update timed out — another gateway operation or edit to this item may be in progress",
         )
     if status == "gone":
         raise _error(404, "missing", f"{spec.kind} {name!r} not found")
@@ -719,7 +719,7 @@ async def delete_artifact(
         raise _error(
             503,
             "busy",
-            f"{spec.kind.capitalize()} delete timed out — another sync may be in progress",
+            f"{spec.kind.capitalize()} delete timed out — another gateway operation or edit to this item may be in progress",
         )
 
     if gate_envelope is not None:
@@ -939,7 +939,7 @@ async def sync_artifacts(
         raise _error(
             503,
             "busy",
-            f"{spec.kind_plural.capitalize()} push timed out — another sync may be in progress",
+            f"{spec.kind_plural.capitalize()} push timed out — another gateway operation may be in progress",
         )
 
 
@@ -995,7 +995,7 @@ async def import_artifacts(
         raise _error(
             503,
             "busy",
-            f"{spec.kind_plural.capitalize()} pull timed out — another sync may be in progress",
+            f"{spec.kind_plural.capitalize()} pull timed out — another gateway operation may be in progress",
         )
     except click.ClickException as exc:
         # project_shared Gate A privacy block → 422 (see context_skills.import_skills).
@@ -1054,7 +1054,7 @@ async def import_artifact(
         raise _error(
             503,
             "busy",
-            f"{spec.kind.capitalize()} pull timed out — another sync may be in progress",
+            f"{spec.kind.capitalize()} pull timed out — another gateway operation may be in progress",
         )
     except click.ClickException as exc:
         # project_shared Gate A privacy block → 422 (see context_skills.import_skills).

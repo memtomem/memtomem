@@ -3056,6 +3056,53 @@ class TestEstimateTokens:
 class TestIndexFile:
     """Integration tests for index_file with mocked embedder."""
 
+    async def test_parent_created_while_waiting_for_index_lock(
+        self, bm25_only_components, monkeypatch
+    ):
+        """An adjacent-only writer must get the first index of its new file (#3345)."""
+        components, root = bm25_only_components
+        engine = components.index_engine
+        path = root / "new" / "note.md"
+        queued = asyncio.Event()
+        acquire = engine._index_lock.acquire
+
+        async def signal_wait():
+            queued.set()
+            return await acquire()
+
+        attempted = asyncio.Event()
+        sidecar = atomic_mod.async_file_lock
+
+        @contextlib.asynccontextmanager
+        async def observe_sidecar(key, *, timeout):
+            attempted.set()
+            async with sidecar(key, timeout=timeout):
+                yield
+
+        monkeypatch.setattr(atomic_mod, "async_file_lock", observe_sidecar)
+        async with contextlib.AsyncExitStack() as writer:
+            async with engine._index_lock:
+                monkeypatch.setattr(engine._index_lock, "acquire", signal_wait)
+                other = asyncio.create_task(engine.index_file(path))
+                await asyncio.wait_for(queued.wait(), 5)
+                path.parent.mkdir()
+                await writer.enter_async_context(
+                    sidecar(atomic_mod.memory_lock_path(path), timeout=5)
+                )
+                path.write_text("# New note\n\nFirst write.\n", encoding="utf-8")
+
+            # Wait for contention or a premature index, without a scheduling sleep.
+            other.add_done_callback(lambda _: attempted.set())
+            await asyncio.wait_for(attempted.wait(), 5)
+            assert not engine._index_lock.locked()
+            first = await engine.index_file(path, namespace="writer", lock_held=True)
+
+        second = await asyncio.wait_for(other, 5)
+        assert first.new_chunk_ids
+        assert not second.errors and second.indexed_chunks == 0
+        chunks = await components.storage.list_chunks_by_source(path)
+        assert {chunk.metadata.namespace for chunk in chunks} == {"writer"}
+
     async def test_index_markdown_file(self, components, memory_dir):
         """Index a markdown file with two headings; verify chunks stored."""
         md_content = (

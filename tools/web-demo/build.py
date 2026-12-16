@@ -39,7 +39,7 @@ BANNER = """\
     <span data-demo-lang="en"><strong>Demo</strong> · synthetic data in your browser only;
       changes reset on reload. <a href="https://github.com/memtomem/memtomem#install">Install memtomem</a>
       to use it with your own notes.</span>
-    <span data-demo-lang="ko" hidden><strong>데모</strong> · 브라우저 안에서만 동작하는 합성 데이터입니다.
+    <span data-demo-lang="ko" hidden><strong>데모</strong> · 예시 데이터로 브라우저 안에서만 실행됩니다.
       새로고침하면 초기화됩니다. 내 노트로 쓰려면
       <a href="https://github.com/memtomem/memtomem/blob/main/README.ko.md">memtomem을 설치</a>하세요.</span>
   </div>

@@ -614,7 +614,7 @@ async function loadHooksSync() {
     // Status badge
     const badges = {
       in_sync: { cls: 'badge-success', text: t('settings.hooks.in_sync') },
-      out_of_sync: { cls: 'badge-warning', text: `${data.hooks?.pending?.length || 0} ${t('settings.hooks.pending')}` },
+      out_of_sync: { cls: 'badge-warning', text: t('settings.hooks.pending_count', { count: data.hooks?.pending?.length || 0 }) },
       conflicts: { cls: 'badge-danger', text: `${data.hooks?.conflicts?.length || 0} ${t('settings.hooks.conflicts')}` },
       no_hooks: { cls: 'badge-muted', text: t('settings.hooks.no_hooks') },
       no_source: { cls: 'badge-muted', text: t('settings.hooks.no_source') },
