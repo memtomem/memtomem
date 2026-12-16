@@ -167,7 +167,9 @@ async def seed_wiki_override(asset_type: AssetType, name: str, body: OverrideSee
         ) from exc
     except TimeoutError as exc:
         raise _error(
-            503, "busy", "wiki override seed timed out — another sync may be in progress"
+            503,
+            "busy",
+            "wiki override seed timed out — another gateway operation may be in progress",
         ) from exc
     return {
         "seeded": True,
@@ -357,7 +359,9 @@ async def edit_wiki_override(
         wiki_dirty = await asyncio.to_thread(store.is_dirty)
     except TimeoutError as exc:
         raise _error(
-            503, "busy", "wiki override save timed out — another sync may be in progress"
+            503,
+            "busy",
+            "wiki override save timed out — another gateway operation may be in progress",
         ) from exc
     return JSONResponse(
         content={
@@ -533,7 +537,9 @@ async def edit_wiki_canonical(
         wiki_dirty = await asyncio.to_thread(store.is_dirty)
     except TimeoutError as exc:
         raise _error(
-            503, "busy", "wiki canonical save timed out — another sync may be in progress"
+            503,
+            "busy",
+            "wiki canonical save timed out — another gateway operation may be in progress",
         ) from exc
     return JSONResponse(
         content={
