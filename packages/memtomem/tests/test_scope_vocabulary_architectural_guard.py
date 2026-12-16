@@ -131,8 +131,22 @@ PERMISSIVE_SCOPE_SITES: frozenset[tuple[str, str]] = frozenset(
         # option no safer — the same reasoning as the ``_provenance.py``
         # forwarders in ``test_validate_namespace_architectural_guard.py``.
         ("cli/search.py", "_search_with_components"),
+        # Asks whether a validated filter reaches a project tier, to decide how
+        # strictly the caller's directory must resolve. It reads no rows.
+        ("runtime/project_context.py", "_reaches_project_tier"),
     }
 )
+
+# The functions that read with a caller-supplied ``scope`` and look the project
+# context up for it. Each MUST pass that scope to the lookup: ``None`` means
+# "outside every project" to a project-tier filter, so the lookup refuses such a
+# filter when the caller's directory cannot be resolved, and it can only do that
+# when it is told (#4050). ``run_search`` is handed its context, and ``_search``
+# leaves the lookup to ``_search_with_components``.
+SCOPED_CONTEXT_LOOKUPS: frozenset[tuple[str, str]] = (
+    VALIDATED_SCOPE_SURFACES
+    - {("services/search_service.py", "run_search"), ("cli/search.py", "_search")}
+) | {("cli/search.py", "_search_with_components")}
 
 # ---------------------------------------------------------------------------
 # AST helpers
@@ -141,6 +155,14 @@ PERMISSIVE_SCOPE_SITES: frozenset[tuple[str, str]] = frozenset(
 _SRC_ROOT = pathlib.Path(__file__).resolve().parents[1] / "src" / "memtomem"
 _GATE = "validate_scope_vocabulary"
 _SEARCH_CALLEES: frozenset[str] = frozenset({"search", "run_search"})
+_CONTEXT_LOOKUPS: frozenset[str] = frozenset(
+    {
+        "_resolve_project_context_root",
+        "_resolve_project_context_from_dirs",
+        # ``cli/search.py`` imports the first one under this name.
+        "_resolve_project_context_root_from_cwd",
+    }
+)
 
 FunctionNode = ast.AsyncFunctionDef | ast.FunctionDef
 
@@ -253,6 +275,14 @@ def _calls_gate_on_scope(node: FunctionNode) -> bool:
     return False
 
 
+def _calls_context_lookup(call: ast.Call) -> bool:
+    """A lookup called directly, or handed to ``asyncio.to_thread`` as the web route does."""
+    target = call.func
+    if _callee_name(target) == "to_thread" and call.args:
+        target = call.args[0]
+    return _callee_name(target) in _CONTEXT_LOOKUPS
+
+
 def _sink_keys() -> list[tuple[str, str]]:
     """Every discovered sink's registry key, duplicates preserved."""
     return [
@@ -294,6 +324,24 @@ def test_declared_validated_surfaces_call_the_vocabulary_gate(rel: str, fn_name:
         f"contain ``{_GATE}(scope)``. Restore the call ahead of opening the store (and "
         "forward what it returns), or move the entry to PERMISSIVE_SCOPE_SITES with a reason."
     )
+
+
+@pytest.mark.parametrize("rel, fn_name", sorted(SCOPED_CONTEXT_LOOKUPS))
+def test_scoped_reads_pass_their_scope_to_the_context_lookup(rel: str, fn_name: str) -> None:
+    (node,) = [node for path, node, _ in _iter_functions() if path == rel and node.name == fn_name]
+    lookups = [
+        sub for sub in ast.walk(node) if isinstance(sub, ast.Call) and _calls_context_lookup(sub)
+    ]
+    assert lookups, (
+        f"{rel}::{fn_name} no longer looks the project context up itself. Name the function "
+        "that does in SCOPED_CONTEXT_LOOKUPS, so its lookup is checked instead."
+    )
+    for call in lookups:
+        assert any(kw.arg == "scope" for kw in call.keywords), (
+            f"{rel}::{fn_name} line {call.lineno}: pass ``scope=`` to the project-context "
+            "lookup, or a project-tier read from a directory that cannot be resolved reads "
+            "every project's rows (#4050)."
+        )
 
 
 def test_no_unclassified_scope_sinks() -> None:
