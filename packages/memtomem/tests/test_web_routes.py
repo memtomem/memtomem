@@ -6973,20 +6973,15 @@ class TestRemoveMemoryDirChunkCleanup:
         assert self._deleted(app) == [key]
 
     @pytest.mark.usefixtures("folds_unicode_forms")
-    async def test_remove_checks_case_identity_at_original_unicode_addresses(
+    async def test_remove_keeps_rows_under_a_case_alias(
         self, app, client: AsyncClient, tmp_path: Path, monkeypatch
     ) -> None:
         base = tmp_path.resolve()
-        removed, other = base / CAFE_NFD, base / CAFE_NFD.upper()
-        key = other / "stored.md"
+        removed, other = base / "notes", base / "Notes"
+        key = other / CAFE_NFC / "stored.md"
         app.state.config.indexing.memory_dirs = [removed, base / "keep"]
         self._serve_rows(app, [(key, 4)])
-        # A folding platform can mount a volume with distinct Unicode forms.
-        # Using either normalized spelling as an lstat address fails the test.
-        identities = {str(removed): (1, 1), str(other): (1, 2)}
-        monkeypatch.setattr(
-            "memtomem.storage.sqlite_helpers._source_identity", identities.__getitem__
-        )
+        monkeypatch.setattr("memtomem.storage.sqlite_helpers._source_identity", lambda p: (1, 1))
         with patch("memtomem.web.routes.system.save_config_overrides"):
             resp = await client.post(
                 "/api/memory-dirs/remove", json={"path": str(removed), "delete_chunks": True}

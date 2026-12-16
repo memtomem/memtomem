@@ -9,6 +9,7 @@ from pydantic import ValidationError
 from memtomem.config import IndexingConfig
 from memtomem.indexing.dir_stats import (
     IndexRoots,
+    _count_files_on_disk,
     _longest_owning_prefix,
     memory_dir_stats,
     remove_sweeps_nothing,
@@ -57,7 +58,7 @@ async def test_owner_and_counts_follow_directory_identity(roots):
         assert str(resolve_owning_memory_dir(source, configured)) == str(named if same else other)
 
     prefix, survivor = norm_dir_prefix(named), norm_dir_prefix(other)
-    assert swept_on_remove(str(source), prefix, []) is same
+    assert not swept_on_remove(str(source), str(named), [])
     assert not swept_on_remove(str(source), prefix, [survivor])
     assert remove_sweeps_nothing(prefix, [survivor]) is same
 
@@ -134,59 +135,52 @@ def test_a_stored_case_spelling_that_became_a_link_does_not_change_owners(roots)
     "other_id, owned, swept", [((1, 2), True, False), ((1, 3), False, True), (None, False, False)]
 )
 def test_unverified_survivor_keeps_a_missing_source(tmp_path, monkeypatch, other_id, owned, swept):
-    removed, alias = tmp_path / "Vault", tmp_path / "vault"
-    survivor, spelled = alias / "NOTES", alias / "Notes"
+    removed = tmp_path / "vault"
+    survivor, spelled = removed / "NOTES", removed / "Notes"
     key = str(spelled / "missing.md")
-    identities = {
-        str(removed): (1, 1),
-        str(alias): (1, 1),
-        str(survivor): other_id,
-        str(spelled): (1, 2),
-    }
+    identities = {str(survivor): other_id, str(spelled): (1, 2)}
     # Looking up an unlisted path (including the missing leaf) fails this test.
-    monkeypatch.setattr(sqlite_helpers, "_source_identity", lambda p: identities[str(p)])
+    monkeypatch.setattr(sqlite_helpers, "_source_identity", identities.__getitem__)
     assert (root_relative_path(key, str(survivor)) == "missing.md") is owned
     assert swept_on_remove(key, str(removed), [str(survivor)]) is swept
-    assert swept_on_remove(key, str(survivor), []) is owned
+    assert not swept_on_remove(key, str(survivor), [])
 
 
 @pytest.mark.usefixtures("folds_unicode_forms")
-def test_removing_a_case_alias_keeps_a_possibly_folded_key(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "original, stored, removed",
+    [
+        ("Notes", "Notes", "notes"),
+        ("Notes/cafe\u0301", "Notes/café", "notes/café"),
+        ("\u212a/Notes", "K/Notes", "K/notes"),
+    ],
+)
+def test_only_a_literal_prefix_can_sweep_a_stored_key(original, stored, removed, monkeypatch):
+    key = sqlite_helpers.fold_path_form(str(Path(original) / "a.md"))
+    assert key == str(Path(stored) / "a.md")
+    monkeypatch.setattr(sqlite_helpers, "_source_identity", lambda path: (1, 2))
+    alias = str(Path(removed))
+    assert root_relative_path(key, alias) == "a.md"
+    assert not swept_on_remove(key, alias, [])
+    assert swept_on_remove(key, str(Path(stored)), [])
+
+
+def test_disk_count_reuses_directory_identities_for_the_whole_walk(tmp_path, monkeypatch):
     base = tmp_path.resolve()
-    original = base / "CAFE\u0301" / "a.md"
-    key = sqlite_helpers.norm_path(original)
-    stored_root, removed = str(base / "CAFÉ"), str(base / "café")
-    assert key == str(Path(stored_root) / "a.md")
-    assert key != str(original)
-    # Both NFC spellings reach the same entry, even when the original NFD
-    # directory that supplied the stored key is a separate entry.
-    identities = {stored_root: (1, 2), removed: (1, 2)}
-    monkeypatch.setattr(sqlite_helpers, "_source_identity", identities.__getitem__)
-    memo = sqlite_helpers.RootMatchCache()
-    assert root_relative_path(key, removed, memo=memo) == "a.md"
-    assert not swept_on_remove(key, str(base), [removed], memo=memo)
-    assert swept_on_remove(key, stored_root, [], memo=memo)
-    assert not swept_on_remove(key, removed, [], memo=memo)
+    root, alias = base / "Notes", base / "notes"
+    root.mkdir()
+    for i in range(5):
+        (root / f"{i}.md").touch()
+    calls = []
 
+    def identity(path):
+        calls.append(path)
+        return (1, 2)
 
-@pytest.mark.usefixtures("folds_unicode_forms")
-def test_removing_a_case_alias_keeps_a_key_under_a_folded_ancestor(tmp_path, monkeypatch):
-    base = tmp_path.resolve()
-    key = sqlite_helpers.norm_path(base / "CAFE\u0301" / "Notes" / "a.md")
-    removed, stored = base / "CAFÉ" / "notes", base / "CAFÉ" / "Notes"
-    assert key == str(stored / "a.md")
-    identities = {str(removed): (1, 1), str(stored): (1, 1)}
-    monkeypatch.setattr(sqlite_helpers, "_source_identity", identities.__getitem__)
-    assert root_relative_path(key, str(removed)) == "a.md"
-    assert not swept_on_remove(key, str(base), [str(removed)])
-    assert not swept_on_remove(key, str(removed), [])
-
-
-def test_removing_a_case_alias_ignores_unicode_below_the_last_lookup(monkeypatch):
-    removed, stored = Path("notes"), Path("Notes")
-    identities = {str(removed): (1, 1), str(stored): (1, 1)}
-    monkeypatch.setattr(sqlite_helpers, "_source_identity", identities.__getitem__)
-    assert swept_on_remove(str(stored / "café" / "résumé.md"), str(removed / "café"), [])
+    monkeypatch.setattr(sqlite_helpers, "_source_identity", identity)
+    # Supply the alternate prefix even where resolve() canonicalizes case.
+    assert _count_files_on_disk(root, frozenset({".md"}), [alias], root_prefixes=[str(alias)]) == 5
+    assert sorted(calls) == sorted([str(root), str(alias)])
 
 
 def test_verified_aliases_use_registration_order_on_every_host(tmp_path, monkeypatch):

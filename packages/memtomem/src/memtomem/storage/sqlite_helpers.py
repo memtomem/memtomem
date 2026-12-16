@@ -16,7 +16,6 @@ from functools import cache, lru_cache
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path, PurePath
-from typing import Literal
 from urllib.parse import quote
 
 from memtomem.models import NamespaceFilter, has_namespace_prefix
@@ -424,15 +423,12 @@ class RootMatchCache:
         self.identity = cache(_source_identity)
 
 
-SweepRootRole = Literal["removed", "surviving"]
-
-
 def root_relative_path(
     target: str,
     root: str,
     *,
     memo: RootMatchCache | None = None,
-    sweep_role: SweepRootRole | None = None,
+    allow_unknown: bool = False,
 ) -> str | None:
     """Return the suffix of a normalized path under a root, or '' for the root itself.
 
@@ -441,10 +437,9 @@ def root_relative_path(
     Each differently spelled directory component must name the same entry on
     disk. Using lstat prevents a new symlink at an old spelling from claiming
     another root's rows. Equal components need no lookup, so a missing child
-    can still be attributed to its existing parent. In a remove sweep, a
-    surviving root with unavailable identity keeps the row. The removed root
-    can claim a case alias only if the whole key prefix used for identity
-    lookups is stable under NFD normalization.
+    can still be attributed to its existing parent. A surviving root in a remove
+    sweep uses ``allow_unknown`` to keep a row when identity is unavailable.
+    A verified mismatch in any component still rules out that root.
     """
     prefix = root if root.endswith(os.sep) else root + os.sep
     if target.startswith(prefix):
@@ -470,13 +465,6 @@ def root_relative_path(
                 return None
             differences.append(depth)
 
-    # Even an identically spelled ancestor may have been folded to NFC at
-    # storage time. The deepest lstat walks through all of those ancestors.
-    if sweep_role == "removed" and differences:
-        lookup_parts = target_parts[: differences[-1]]
-        if not all(unicodedata.is_normalized("NFD", part) for part in lookup_parts):
-            return None
-
     # Reject unrelated roots above before touching the filesystem at a shared
     # ancestor such as Users/users.
     identity = memo.identity if memo else _source_identity
@@ -484,7 +472,7 @@ def root_relative_path(
         root_id = identity(str(Path(*root_parts[:depth])))
         target_id = identity(str(Path(*target_parts[:depth])))
         if root_id is None or target_id is None:
-            if sweep_role != "surviving":
+            if not allow_unknown:
                 return None
         elif root_id != target_id:
             return None

@@ -1037,8 +1037,9 @@ async def remove_memory_dir(
     Body: ``{path: str, delete_chunks?: bool}``. ``delete_chunks=False`` (the
     default) is the safe behaviour — only the registration is removed,
     indexed chunks stay searchable. ``delete_chunks=True`` additionally
-    drops the chunks of every source under the removed dir that no
-    still-configured index root contains. A nested root, an enclosing root,
+    drops chunks whose stored keys match the removed directory's literal
+    prefix after Unicode form folding, unless a configured root still
+    contains the source. A nested root, an enclosing root,
     or the same path listed in another tier keeps its sources, since it would
     index them again anyway (#2524, #2534). The dir's status
     ``delete_chunk_count``, which the confirm dialog shows, is a preview of
@@ -1062,8 +1063,8 @@ async def remove_memory_dir(
       before this request: another tab, the CLI, a ``config.json`` edit, or
       the watcher. The sweep applies the rule to the roots and rows present
       when it runs, so it can delete more or fewer chunks than the dialog
-      showed. A possible surviving owner with unreadable directory identity
-      also keeps its rows even if the earlier count attributed them here.
+      showed. Rows counted through a case alias stay indexed, as do rows
+      with a possible surviving owner whose identity cannot be checked.
       More only when a nested root went away or files were indexed
       under the dir, which leaves chunks under the dir that no remaining root
       would index. The route does not re-check the count, because any
@@ -1157,13 +1158,10 @@ async def remove_memory_dir(
                     from memtomem.indexing.engine import swept_on_remove
 
                     # Use the address checked above. A second resolve could
-                    # follow a swapped symlink (#2539); NFC could name a
-                    # different physical directory on a mounted volume.
+                    # follow a swapped symlink (#2539).
                     removed = str(resolved)
                     # Every root still configured now that this one is gone. A
-                    # source any of them contains stays (#2524, #2534); the
-                    # status ``delete_chunk_count`` the dialog shows applies the
-                    # same rule.
+                    # source any of them contains stays (#2524, #2534).
                     surviving = [
                         resolved_spelling(Path(p).expanduser())
                         for p in config.indexing.all_index_roots()

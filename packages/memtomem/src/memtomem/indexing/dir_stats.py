@@ -28,7 +28,6 @@ from memtomem.storage.sqlite_helpers import (
 
 if TYPE_CHECKING:
     from memtomem.storage.base import StorageBackend
-    from memtomem.storage.sqlite_helpers import SweepRootRole
 
 # Re-exported (not redefined) so the four call sites that import it from this
 # module keep working while ``config`` can validate read-only roots with the
@@ -485,8 +484,8 @@ def _longest_owning_prefix(
     ``prefixes`` are :func:`norm_dir_prefix` strings. Both are computed by the
     caller so a loop over many sources normalises each path once. This is the longest-prefix rule of
     :func:`resolve_owning_memory_dir`, which the Sources tree uses, applied to
-    strings that are already normalised. The status counts and the web remove
-    sweep use it so that each source belongs to exactly one root. (#2524)
+    strings that are already normalised. The status counts use it so that each
+    source belongs to exactly one root. (#2524)
     """
     best: str | None = None
     best_depth = -1
@@ -511,37 +510,28 @@ def swept_on_remove(
 ) -> bool:
     """True when removing the root at ``removed_prefix`` should delete ``target``.
 
-    A source is swept when it lies under the removed root and no index root
-    that survives the removal still contains it. A surviving root that
-    contains the source (a nested root, an ancestor, or the same path listed
-    in another tier) would index it again on its next walk or watcher event,
-    so deleting it would only make it disappear for a while (#2534). Pass the
-    stored key and the resolved roots in their original spellings. Legacy keys
-    still match a literal Unicode-form-folded prefix (#2878), but filesystem
-    identity must be checked at the original addresses.
+    A stored key may have lost its original spelling when folded to NFC.
+    Only the literal form-folded prefix can authorize deletion (#2878).
+    A surviving root can also protect rows through a case alias, even when
+    directory identity is temporarily unavailable (#2534).
     """
     folded = fold_path_form(target)
+    if not folded.startswith(os.path.join(fold_path_form(removed_prefix), "")):
+        return False
 
-    def under(root: str, role: SweepRootRole) -> bool:
-        prefix = os.path.join(fold_path_form(root), "")
-        return folded.startswith(prefix) or bool(
-            root_relative_path(target, root, memo=memo, sweep_role=role)
-        )
-
-    return under(removed_prefix, "removed") and not any(
-        under(root, "surviving") for root in surviving_prefixes
-    )
+    for root in surviving_prefixes:
+        if folded.startswith(os.path.join(fold_path_form(root), "")):
+            return False
+        if root_relative_path(target, root, memo=memo, allow_unknown=True):
+            return False
+    return True
 
 
 def remove_sweeps_nothing(removed_prefix: str, surviving_prefixes: Iterable[str]) -> bool:
     """True when a surviving root contains the whole removed root.
 
-    That root is an ancestor of the removed one or the same path, so
-    :func:`swept_on_remove` is false for every source under it. Otherwise the
-    sweep deletes exactly the sources the removed root owns under the
-    longest-prefix rule, because a surviving root inside it already owns its
-    own sources. So the status count of what a remove would delete is either
-    0 or the root's exclusive ``chunk_count`` (#2534).
+    Otherwise the exclusive chunk count is an estimate: the sweep also
+    preserves rows attributed to the removed root through a case alias.
     """
     return any(root_relative_path(removed_prefix, p) is not None for p in surviving_prefixes)
 
@@ -670,10 +660,10 @@ def _count_files_on_disk(
                         if (via_junction or entry.is_symlink())
                         else fold_path_form(entry.path)
                     )
-                    if _longest_owning_prefix(key, prefixes) != own_prefix:
+                    if _longest_owning_prefix(key, prefixes, memo=memo) != own_prefix:
                         continue
                     if _under_nested_worktree(
-                        entry_path, roots, worktree_cache, root_prefixes=roots_prefixes
+                        entry_path, roots, worktree_cache, root_prefixes=roots_prefixes, memo=memo
                     ):
                         continue
                     count += 1
@@ -794,8 +784,7 @@ async def memory_dir_stats(
     for row in rows:
         # row = (Path, chunk_count, last_updated, namespaces, ...)
         source_path, count, last_updated = row[0], row[1], row[2]
-        # The stored key, not where it resolves now: the remove sweep deletes
-        # by the same key, so the dialog's count matches it (#2878).
+        # Use the stored key even if the path has since become a symlink (#2878).
         owner = _longest_owning_prefix(fold_path_form(str(source_path)), prefixes, memo=memo)
         if owner is None:
             continue
