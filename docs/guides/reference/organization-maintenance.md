@@ -330,6 +330,40 @@ something in it.
 
 > **LLM enhancement**: When LLM is enabled, `mem_entity_scan` uses LLM-based structured extraction for higher accuracy (especially person names and decisions). With LLM disabled it uses regex/pattern matching. When an LLM call fails, the chunk is left unchanged (see above) and nothing from the regex fallback is stored.
 
+### Entity graph
+
+`mem_entity_graph` answers what an entity is connected to, and how two entities
+are connected. Two entities are linked when the same chunk mentions both, and
+every link names the chunks it comes from:
+
+```
+mem_entity_graph(entity="Redis")                          # neighbours, strongest first
+mem_entity_graph(entity="Redis", neighbor_types=["person"])
+mem_entity_graph(entity="Alice", connect_to="Bob")        # shortest chain of co-mentions
+mem_entity_graph(entity="Redis", as_of="2026-Q1")         # the graph as it stood then
+```
+
+The graph is not stored. It is computed from the entity index when you ask, so
+it always matches the index and there is nothing to rebuild after an edit
+([ADR-0048](../../adr/0048-entity-graph-derived-at-read-time.md)). It follows
+the same rules as a search:
+
+- `namespace` and `scope` work as they do in `mem_entity_search`.
+- `as_of` defaults to today, so a note you retired with `valid_to` drops out of
+  the graph. Pass a date to see the graph as of that date.
+- `entity` matches a stored value exactly, ignoring case. If nothing matches,
+  the answer lists similar entities. When a value is stored under more than one
+  type, the most-mentioned type is used unless you pass `entity_type`.
+
+A path uses only people, technologies and concepts as intermediate steps,
+because a date would connect every note written that day. `max_hops` is 3 by
+default and at most 4. If the search stops at a limit, the answer says no
+connection was *found*, not that none exists. If entity coverage is incomplete
+on the store, the answer says so and names `mem_entity_scan` as the fix.
+
+Links mean "mentioned together", nothing more specific. Use the cited chunk to
+see what the notes actually say.
+
 ### Decay and expiration
 
 Score decay reduces relevance of older memories:

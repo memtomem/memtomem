@@ -401,3 +401,192 @@ class EntityMixin:
                 "SELECT entity_type, COUNT(*) FROM chunk_entities GROUP BY entity_type ORDER BY COUNT(*) DESC"
             ).fetchall()
         return {r[0]: r[1] for r in rows}
+
+    # --- Derived entity graph (ADR-0048) -------------------------------------
+    #
+    # Nothing below writes. A node is ``(entity_type, lower(entity_value))``,
+    # an edge is "these two entities are mentioned in the same chunk", and both
+    # are computed from ``chunk_entities`` at read time, so the graph cannot
+    # disagree with the index it is read from and has nothing to migrate,
+    # compact or reset.
+
+    @staticmethod
+    def _entity_graph_scope_sql(
+        namespace_filter: NamespaceFilter | None,
+        scope_filter: ScopeFilter | None,
+        project_context_root: Path | None,
+        as_of_unix: int | None,
+    ) -> tuple[str, list]:
+        """WHERE fragment (chunks aliased ``c``) every graph read shares.
+
+        Held sources, the namespace filter, the ADR-0011 scope context and the
+        validity window, in that order — the same boundary ``search_entities``
+        applies plus the window search applies, so the graph never shows an
+        entity a search from the same place could not have returned.
+        """
+        frag = VISIBLE_SOURCE_C
+        params: list = []
+        if namespace_filter is not None:
+            ns_frag, ns_params = namespace_sql(namespace_filter, column_alias="c.")
+            if ns_frag:
+                frag += f" AND ({ns_frag})"
+                params.extend(ns_params)
+        scope_frag, scope_params = scope_context_sql(
+            scope_filter, project_context_root, column_alias="c."
+        )
+        frag += f" AND ({scope_frag})"
+        params.extend(scope_params)
+        if as_of_unix is not None:
+            # Inclusive on both ends, ``NULL`` unbounded: ``chunk_valid_at``.
+            frag += (
+                " AND (c.valid_from_unix IS NULL OR c.valid_from_unix <= ?)"
+                " AND (c.valid_to_unix IS NULL OR c.valid_to_unix >= ?)"
+            )
+            params.extend((as_of_unix, as_of_unix))
+        return frag, params
+
+    async def resolve_entity_nodes(
+        self,
+        value: str,
+        entity_type: str | None = None,
+        *,
+        namespace_filter: NamespaceFilter | None = None,
+        scope_filter: ScopeFilter | None = None,
+        project_context_root: Path | None = None,
+        as_of_unix: int | None = None,
+        min_confidence: float = 0.0,
+    ) -> list[dict]:
+        """Graph nodes whose value equals ``value`` (case-insensitive, exact).
+
+        One row per entity type the value is stored under, most-mentioned
+        first. Exact for the reason ``get_matching_entities`` is: a substring
+        would resolve "git" to "github".
+        """
+        scope_sql, scope_params = self._entity_graph_scope_sql(
+            namespace_filter, scope_filter, project_context_root, as_of_unix
+        )
+        query = (
+            "SELECT e.entity_type, MIN(e.entity_value), COUNT(DISTINCT c.id), "
+            "COUNT(DISTINCT c.source_file) "
+            "FROM chunk_entities e JOIN chunks c ON c.id = e.chunk_id "
+            "WHERE e.entity_value = ? COLLATE NOCASE AND e.confidence >= ? "
+        )
+        params: list = [value, min_confidence]
+        if entity_type:
+            query += "AND e.entity_type = ? "
+            params.append(entity_type)
+        # Fixed internal fragments; caller values are bound.
+        query += f"AND {scope_sql} GROUP BY e.entity_type ORDER BY 3 DESC, 1"  # nosec B608
+        params.extend(scope_params)
+        async with self._lease_read_db() as db:
+            rows = db.execute(query, params).fetchall()
+        return [
+            {"entity_type": r[0], "entity_value": r[1], "chunks": r[2], "sources": r[3]}
+            for r in rows
+        ]
+
+    async def get_entity_neighbors(
+        self,
+        entity_type: str,
+        value: str,
+        *,
+        neighbor_types: list[str] | None = None,
+        namespace_filter: NamespaceFilter | None = None,
+        scope_filter: ScopeFilter | None = None,
+        project_context_root: Path | None = None,
+        as_of_unix: int | None = None,
+        min_confidence: float = 0.0,
+        limit: int = 20,
+    ) -> list[dict]:
+        """Entities mentioned in the same chunk as ``(entity_type, value)``.
+
+        Ranked by how many distinct chunks carry both, then by how many
+        distinct files, then by name so the order is total. ``first_seen`` /
+        ``last_seen`` are the oldest and newest ``created_at`` among those
+        chunks.
+        """
+        from memtomem.storage.sqlite_helpers import placeholders
+
+        scope_sql, scope_params = self._entity_graph_scope_sql(
+            namespace_filter, scope_filter, project_context_root, as_of_unix
+        )
+        query = (
+            "SELECT b.entity_type, lower(b.entity_value), MIN(b.entity_value), "
+            "COUNT(DISTINCT c.id), COUNT(DISTINCT c.source_file), "
+            "MIN(c.created_at), MAX(c.created_at) "
+            "FROM chunk_entities a "
+            "JOIN chunk_entities b ON b.chunk_id = a.chunk_id "
+            "JOIN chunks c ON c.id = a.chunk_id "
+            "WHERE a.entity_type = ? AND a.entity_value = ? COLLATE NOCASE "
+            "AND a.confidence >= ? AND b.confidence >= ? "
+            "AND NOT (b.entity_type = a.entity_type "
+            "AND b.entity_value = a.entity_value COLLATE NOCASE) "
+        )
+        params: list = [entity_type, value, min_confidence, min_confidence]
+        if neighbor_types:
+            query += f"AND b.entity_type IN ({placeholders(len(neighbor_types))}) "
+            params.extend(neighbor_types)
+        query += (
+            f"AND {scope_sql} "  # nosec B608
+            "GROUP BY b.entity_type, lower(b.entity_value) "
+            "ORDER BY 4 DESC, 5 DESC, 1, 2 LIMIT ?"
+        )
+        params.extend(scope_params)
+        params.append(limit)
+        async with self._lease_read_db() as db:
+            rows = db.execute(query, params).fetchall()
+        return [
+            {
+                "entity_type": r[0],
+                "key": r[1],
+                "entity_value": r[2],
+                "chunks": r[3],
+                "sources": r[4],
+                "first_seen": r[5],
+                "last_seen": r[6],
+            }
+            for r in rows
+        ]
+
+    async def get_entity_edge_evidence(
+        self,
+        a: tuple[str, str],
+        b: tuple[str, str],
+        *,
+        namespace_filter: NamespaceFilter | None = None,
+        scope_filter: ScopeFilter | None = None,
+        project_context_root: Path | None = None,
+        as_of_unix: int | None = None,
+        min_confidence: float = 0.0,
+        limit: int = 2,
+    ) -> list[dict]:
+        """The chunks that mention both ``a`` and ``b``, newest first."""
+        scope_sql, scope_params = self._entity_graph_scope_sql(
+            namespace_filter, scope_filter, project_context_root, as_of_unix
+        )
+        query = (
+            "SELECT DISTINCT c.id, c.source_file, c.start_line, c.end_line, c.content, "
+            "c.created_at "
+            "FROM chunk_entities a "
+            "JOIN chunk_entities b ON b.chunk_id = a.chunk_id "
+            "JOIN chunks c ON c.id = a.chunk_id "
+            "WHERE a.entity_type = ? AND a.entity_value = ? COLLATE NOCASE "
+            "AND b.entity_type = ? AND b.entity_value = ? COLLATE NOCASE "
+            "AND a.confidence >= ? AND b.confidence >= ? "
+            f"AND {scope_sql} "  # nosec B608
+            "ORDER BY c.created_at DESC, c.id LIMIT ?"
+        )
+        params = [a[0], a[1], b[0], b[1], min_confidence, min_confidence, *scope_params, limit]
+        async with self._lease_read_db() as db:
+            rows = db.execute(query, params).fetchall()
+        return [
+            {
+                "chunk_id": r[0],
+                "source_file": r[1],
+                "start_line": r[2],
+                "end_line": r[3],
+                "content_preview": " ".join((r[4] or "").split())[:160],
+                "created_at": r[5],
+            }
+            for r in rows
+        ]

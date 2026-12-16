@@ -135,6 +135,7 @@ DEFERRED_NS_SURFACES: frozenset[tuple[str, str, str]] = frozenset(
         ("browse.py", "mem_list", "namespace"),
         ("entity.py", "mem_entity_scan", "namespace"),
         ("entity.py", "mem_entity_search", "namespace"),
+        ("entity.py", "mem_entity_graph", "namespace"),
         ("evaluation.py", "mem_eval", "namespace"),
         ("export_import.py", "mem_export", "namespace"),
         ("importance.py", "mem_importance_scan", "namespace"),

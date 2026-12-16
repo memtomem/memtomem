@@ -5,6 +5,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Added
+
+- **`mem_entity_graph` shows what an entity is connected to, and how two entities are
+  connected.** Two entities are linked when the same chunk mentions both; neighbours come
+  back strongest first, and `connect_to` returns the shortest chain between two entities.
+  Every link cites the chunks it comes from. The graph is computed from the entity index
+  when asked, so nothing is stored and nothing needs rebuilding, and it follows the same
+  `namespace`, `scope` and `as_of` rules as a search: a note retired with `valid_to` drops
+  out, and `as_of` shows the graph as of a date. An answer says so when entity coverage is
+  incomplete or a path search stopped at a limit. Available as
+  `mem_do(action="entity_graph")` in `core` mode; `full` mode now has 96 tools. See
+  ADR-0048.
+
 ### Changed
 
 - **Browser errors in the Web UI now reach the `mm web` log.** Uncaught script errors,
