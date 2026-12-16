@@ -104,6 +104,45 @@ class TestExtractTechnologies:
         assert "docker" in values
         assert "kubernetes" in values
 
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "Increase storage for the average pod.",  # "rag" x2
+            "Restart the standby, then trust the replica.",  # "rest", "rust"
+            "digit parsing",  # "git"
+            "The fragment was restored.",  # "rag", "rest"
+            "resté",  # an accented letter is still part of the word
+            "redis_url and python3",  # joined by "_" or a digit: one word, as on the query side
+        ],
+    )
+    def test_known_tech_inside_a_longer_word_is_not_recorded(self, text):
+        # #4182: the scan was a substring search, so "storage" put ``rag`` and
+        # "restart" put ``rest`` on every chunk that used those words.
+        assert _values(text, "technology") == []
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            ("Push to github and gitlab.", ["github", "gitlab"]),  # no separate "git"
+            ("We ship javascript.", ["javascript"]),  # no separate "java"
+            ("See k8s/storage for the REST API.", ["k8s", "REST"]),
+            ("redis를 쓰자", ["redis"]),
+            ("用python写", ["python"]),
+            ("dockerで動かす", ["docker"]),
+        ],
+    )
+    def test_known_tech_is_a_whole_word(self, text, expected):
+        assert _values(text, "technology") == expected
+
+    def test_known_tech_position_is_the_whole_word_mention(self):
+        # "digit" comes first and is not a mention; the entity is the later "git".
+        (entity,) = extract_entities("digit, then git rebase", ["technology"])
+        assert (entity.entity_value, entity.position) == ("git", 12)
+
+    def test_known_tech_keeps_the_first_spelling(self):
+        entities = extract_entities("REST first, then rest again", ["technology"])
+        assert [(e.entity_value, e.position) for e in entities] == [("REST", 0)]
+
     def test_pascal_case(self):
         entities = extract_entities("Integrated with SuperWidget library", ["technology"])
         values = [e.entity_value for e in entities]
@@ -170,6 +209,7 @@ class TestCJKNeighbour:
             ("Ask @alice about the rollout.", "@alice에게 물어봄", "person"),
             ("Released on 2026-11-10.", "2026-11-10에 배포한 것", "date"),
             ("We moved search to OpenSearch.", "OpenSearch를 쓰는 이유", "technology"),
+            ("We cache sessions in Redis.", "redis를 쓰는 이유", "technology"),
         ],
     )
     def test_chunk_and_query_share_the_key(self, chunk_text, query, entity_type):

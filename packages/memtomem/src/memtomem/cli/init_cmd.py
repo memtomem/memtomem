@@ -13,6 +13,7 @@ import subprocess
 import sys
 import time
 import tomllib
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -2078,6 +2079,11 @@ def _warn_embedding_reset_skipped(state: dict, target: _EmbeddingResetTarget) ->
 
 async def _check_embedding_mismatch(state: dict, *, interactive: bool) -> None:
     from memtomem.config import StorageConfig, embedding_policy_fingerprint
+    from memtomem.embedding.identity import (
+        embedding_reset_cost,
+        embedding_reset_counts,
+        store_has_nothing_to_reset,
+    )
     from memtomem.storage.sqlite_backend import SqliteBackend
 
     target = _embedding_reset_target(state)
@@ -2133,7 +2139,16 @@ async def _check_embedding_mismatch(state: dict, *, interactive: bool) -> None:
                 f"(max_sequence_tokens={embedding.max_sequence_tokens})"
             )
         click.echo()
-        click.echo("  The MCP server will fail to start until this is resolved.")
+        click.echo("  Until this is resolved, the MCP server runs in degraded mode: search uses")
+        click.echo(
+            "  keywords only, and adding, editing, indexing or importing memories is refused."
+        )
+        chunks, vectors = await embedding_reset_counts(storage)
+        store_is_empty = store_has_nothing_to_reset(chunks, vectors)
+        if store_is_empty:
+            click.echo("  This store holds no chunks or vectors, so a reset deletes nothing.")
+        elif chunks is not None:
+            click.echo(f"  {embedding_reset_cost(chunks, vectors)}")
 
         if not interactive:
             click.secho(
@@ -2145,7 +2160,9 @@ async def _check_embedding_mismatch(state: dict, *, interactive: bool) -> None:
 
         click.echo()
         if click.confirm(
-            "  Reset vector index now? (chunks table preserved, re-index required)",
+            "  Reset the vector index now?"
+            if store_is_empty
+            else "  Delete all stored vectors and reset the vector index now?",
             default=True,
         ):
             # Same stamp as ``mm embedding-reset --mode apply-current``: both
@@ -2167,12 +2184,93 @@ async def _check_embedding_mismatch(state: dict, *, interactive: bool) -> None:
             )
         else:
             click.secho(
-                "  Skipped. Run 'mm embedding-reset --mode apply-current' before "
-                "starting the MCP server.",
+                "  Skipped. Run 'mm embedding-reset --mode apply-current' to resolve it later.",
                 fg="yellow",
             )
     finally:
         await storage.close()
+
+
+def _previous_fts_target() -> tuple[str, str] | None:
+    """Snapshot the active database and tokenizer before init replaces config.json."""
+    from memtomem.config_signature import build_fresh_config
+
+    try:
+        # Strict reading distinguishes a broken file from a real unicode61 setting.
+        cfg = build_fresh_config(migrate=False, quiet=True, validate_profile=False)
+        return str(cfg.storage.sqlite_path.expanduser()), cfg.search.tokenizer
+    except Exception:
+        # The wizard can repair a broken configuration. An existing index then
+        # needs rebuilding because its previous tokenizer is unknown.
+        return None
+
+
+def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
+    """Reconcile vectors first, then rebuild the keyword index search will read."""
+    from memtomem.cli.config_cmd import _fresh_effective_config, _rebuild_fts
+    from memtomem.errors import ConfigError, EmbeddingDimensionMismatchError
+
+    try:
+        cfg = _fresh_effective_config()
+        db_path = cfg.storage.sqlite_path.expanduser()
+        exists = db_path.exists()
+    except (ConfigError, OSError, RuntimeError, ValueError) as exc:
+        click.secho(
+            f"  Could not verify the saved index settings ({type(exc).__name__}). "
+            "Check the configuration before rebuilding the keyword index.",
+            fg="yellow",
+        )
+        return
+
+    # An environment override can select a different store. Never offer to
+    # reset one database and print recovery commands that would reset another.
+    if str(db_path) == str(Path(state["db_path"]).expanduser()):
+        _maybe_offer_embedding_reset(state, interactive=not state["non_interactive"])
+    else:
+        status_cmd = _cli_command(state, "embedding-reset --mode status")
+        click.secho(
+            "  The active database differs from the saved path. Skipping the wizard's "
+            f"vector reset. Run '{status_cmd}' to check the active store.",
+            fg="yellow",
+        )
+
+    effective = cfg.search.tokenizer
+    if exists:
+        state["_active_db_tokenizer"] = effective
+    if not exists or before == (str(db_path), effective):
+        return
+
+    if before is None:
+        click.echo(
+            f"  Search tokenizer: unknown (the previous config was unreadable) -> {effective}."
+        )
+    click.echo("  Rebuilding the keyword (FTS) index for the active database...")
+    try:
+        _rebuild_fts(
+            cfg,
+            requested=state["tokenizer"],
+            effective=effective,
+            during_init=True,
+            retry_command=_cli_command(state, f"config set search.tokenizer {state['tokenizer']}"),
+            fallback_step=_fts_fallback_recovery_step(state, effective),
+        )
+    except EmbeddingDimensionMismatchError:
+        # A populated zero-dimensional store cannot open under a dense provider.
+        # Other mismatches (including a switch to Minimal) still allow BM25.
+        click.secho(
+            "  The configuration is saved, but the keyword (FTS) index was not rebuilt. "
+            "The active database has dimension 0 and needs an embedding reset before "
+            "it can open with this provider. Keyword search may miss notes. Run in order:",
+            fg="yellow",
+        )
+        click.secho(
+            f"      1. {_cli_command(state, 'embedding-reset --mode apply-current')}",
+            fg="yellow",
+        )
+        click.secho(
+            f"      2. {_cli_command(state, f'config set search.tokenizer {effective}')}",
+            fg="yellow",
+        )
 
 
 # Canonical hint prefix. ``_extra_hint_target`` picks the environment and
@@ -2413,6 +2511,28 @@ def _uvx_extra_prefix() -> str:
     return 'uvx --python 3.12 --from "memtomem[all]"'
 
 
+def _cli_command(state: dict | None, subcommand: str) -> str:
+    """Format a follow-up CLI command for the active install environment.
+
+    Reuses :func:`_extra_hint_target` and :func:`_uvx_extra_prefix` so recovery
+    commands target the same environment as ``Next steps`` and the extras hints.
+    """
+    target = _extra_hint_target(state)
+    if target in ("workspace", "project"):
+        return f"uv run mm {subcommand}"
+    if target == "uvx":
+        return f"{_uvx_extra_prefix()} memtomem {subcommand}"
+    return f"mm {subcommand}"
+
+
+def _fts_fallback_recovery_step(state: dict | None, effective: str) -> str:
+    """Actionable follow-up printed when an init-time FTS rebuild falls back."""
+    cmd = _cli_command(state, f"config set search.tokenizer {effective}")
+    if _extra_hint_target(state) == "uvx":
+        return f"Run '{cmd}' for a {effective} index."
+    return f"Install it and run '{cmd}' for a {effective} index."
+
+
 def _extra_install_hint(extras: list[str], state: dict | None = None) -> str:
     """Return the recovery for one or more missing extras, branched by
     :func:`_extra_hint_target`.
@@ -2442,9 +2562,14 @@ def _extra_install_hint(extras: list[str], state: dict | None = None) -> str:
     - ``uvx`` run → ``uvx --python 3.12 --from "memtomem[all]" memtomem
       init`` (see :func:`_uvx_extra_prefix`), with ``--non-interactive
       <same options>`` when ``state["non_interactive"]`` is set so a scripted
-      caller is not sent into the wizard. The run's own arguments are not
-      echoed; they can hold a key. A tool install is a separate environment,
-      not this command with the extras.
+      caller is not sent into the wizard. When ``korean`` is missing and the
+      active database already exists under a non-``unicode61`` tokenizer, the
+      hint returns ``uvx --python 3.12 --from "memtomem[all]" memtomem config
+      set search.tokenizer <tokenizer>`` instead (``config set`` rebuilds on
+      every run even when the saved value is unchanged, and ``[all]`` brings
+      any other missing extras along). The run's own arguments are not echoed;
+      they can hold a key. A tool install is a separate environment, not this
+      command with the extras.
     - PyPI / ``uv tool install`` (default) → ``uv tool install --reinstall
       "memtomem[all]"`` whichever extras are missing. ``--reinstall`` replaces
       the tool environment with exactly the extras it names: with uv 0.12.13,
@@ -2457,6 +2582,9 @@ def _extra_install_hint(extras: list[str], state: dict | None = None) -> str:
     ``_profile`` as PyPI install (matches the ``state=None`` default)."""
     target = _extra_hint_target(state)
     if target == "uvx":
+        active_tok = (state or {}).get("_active_db_tokenizer")
+        if active_tok and active_tok != "unicode61" and "korean" in extras:
+            return _cli_command(state, f"config set search.tokenizer {active_tok}")
         rerun = " --non-interactive <same options>" if (state or {}).get("non_interactive") else ""
         return f"{_uvx_extra_prefix()} memtomem init{rerun}"
     if target in ("workspace", "project"):
@@ -3171,7 +3299,11 @@ def _emit_remote_inference_summary(config_path: Path, *, to_stderr: bool) -> Non
 
 
 def _write_config_and_summary(
-    state: dict, base_dir: Path | None = None, fresh: bool = False
+    state: dict,
+    base_dir: Path | None = None,
+    fresh: bool = False,
+    *,
+    after_config_save: Callable[[], None] | None = None,
 ) -> None:
     """Write config files and show summary (runs after all steps).
 
@@ -3405,6 +3537,11 @@ def _write_config_and_summary(
     click.echo(f"  Config: {config_path}")
     # Only once the config is saved, and before anything below can end the run (#4023).
     _apply_deferred_wizard_writes(state)
+    # Reconcile indexes before MCP registration or summary hooks can raise:
+    # once ``config.json`` carries the new tokenizer, a retry sees no config
+    # change and would otherwise skip the rebuild permanently (#4089).
+    if after_config_save is not None:
+        after_config_save()
 
     if fresh:
         # Reset block replaces Preserved when --fresh was passed; the keys it
@@ -4495,5 +4632,9 @@ def init(
             )
 
     state["non_interactive"] = non_interactive
-    _write_config_and_summary(state, fresh=fresh)
-    _maybe_offer_embedding_reset(state, interactive=not non_interactive)
+    previous_fts = _previous_fts_target()
+    _write_config_and_summary(
+        state,
+        fresh=fresh,
+        after_config_save=lambda: _reconcile_indexes(state, previous_fts),
+    )
