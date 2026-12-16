@@ -295,54 +295,82 @@ class TestPath:
 
 _PROJECT_A = Path("/proj/a")
 _PROJECT_B = Path("/proj/b")
-# The note each boundary case hides: a second link on Redis, to a person nobody
-# else mentions.
-_HIDDEN = [("technology", "Redis"), ("person", "Mallory")]
+_ARCHIVE_HIDDEN = NamespaceFilter.parse(None, system_prefixes=("archive:",))
 
 
-async def _hide_in_another_namespace(storage):
-    await _note(storage, "hidden", _HIDDEN, source="hidden.md", namespace="other")
-    return {"namespace_filter": NamespaceFilter.parse("default")}
-
-
-async def _hide_in_a_system_namespace(storage):
-    await _note(storage, "hidden", _HIDDEN, source="hidden.md", namespace="archive:2025")
-    return {"namespace_filter": NamespaceFilter.parse(None, system_prefixes=("archive:",))}
-
-
-async def _hide_in_another_project(storage):
-    await _note(
-        storage,
-        "hidden",
-        _HIDDEN,
-        source="hidden.md",
-        scope="project_shared",
-        project_root=_PROJECT_B,
-    )
-    return {"project_context_root": _PROJECT_A}
-
-
-async def _hide_in_a_project_seen_from_outside(storage):
-    await _note(
-        storage,
-        "hidden",
-        _HIDDEN,
-        source="hidden.md",
-        scope="project_shared",
-        project_root=_PROJECT_B,
-    )
-    return {}
-
-
-async def _hide_behind_a_source_hold(storage):
-    chunk = await _note(storage, "hidden", _HIDDEN, source="hidden.md")
+async def _hold(storage, chunk):
     assert await storage.hold_source(chunk.metadata.source_file, "scan_missing")
-    return {}
 
 
-async def _hide_outside_its_validity_window(storage):
-    await _note(storage, "hidden", _HIDDEN, source="hidden.md", valid_to_unix=1_000)
-    return {"as_of_unix": 2_000}
+async def _queue_check(storage, chunk):
+    assert storage.queue_source_check_sync(chunk.metadata.source_file)
+
+
+def _hidden(case_id, *, shown_by=None, hidden_by=None, then=None, **note):
+    """One way of hiding a note.
+
+    ``note`` is how the note is written, ``shown_by`` a boundary that shows it
+    and ``hidden_by`` one that does not. ``then`` runs between the two checks,
+    for a hide that is an event (a hold) instead of a place to read from.
+    """
+    return pytest.param(note, shown_by or {}, hidden_by or {}, then, id=case_id)
+
+
+_HIDING = [
+    _hidden(
+        "another_namespace",
+        namespace="other",
+        hidden_by={"namespace_filter": NamespaceFilter.parse("default")},
+    ),
+    _hidden(
+        "a_system_namespace",
+        namespace="archive:2025",
+        hidden_by={"namespace_filter": _ARCHIVE_HIDDEN},
+    ),
+    _hidden(
+        "another_project",
+        scope="project_shared",
+        project_root=_PROJECT_B,
+        shown_by={"project_context_root": _PROJECT_B},
+        hidden_by={"project_context_root": _PROJECT_A},
+    ),
+    _hidden(
+        "another_projects_local_tier",
+        scope="project_local",
+        project_root=_PROJECT_B,
+        shown_by={"project_context_root": _PROJECT_B},
+        hidden_by={"project_context_root": _PROJECT_A},
+    ),
+    _hidden(
+        "a_project_seen_from_outside",
+        scope="project_shared",
+        project_root=_PROJECT_B,
+        shown_by={"project_context_root": _PROJECT_B},
+    ),
+    _hidden(
+        "this_project_under_an_explicit_user_scope",
+        scope="project_shared",
+        project_root=_PROJECT_A,
+        shown_by={"project_context_root": _PROJECT_A},
+        hidden_by={"project_context_root": _PROJECT_A, "scope_filter": ScopeFilter.parse("user")},
+    ),
+    _hidden("a_source_hold", then=_hold),
+    _hidden("a_pending_source_check", then=_queue_check),
+    # Both ends of the window are inclusive: shown on the bound, hidden one
+    # second past it.
+    _hidden(
+        "past_its_validity_window",
+        valid_to_unix=1_000,
+        shown_by={"as_of_unix": 1_000},
+        hidden_by={"as_of_unix": 1_001},
+    ),
+    _hidden(
+        "before_its_validity_window",
+        valid_from_unix=2_000,
+        shown_by={"as_of_unix": 2_000},
+        hidden_by={"as_of_unix": 1_999},
+    ),
+]
 
 
 class TestBoundary:
@@ -353,37 +381,82 @@ class TestBoundary:
     entity, or quote a chunk, the caller was not shown.
     """
 
-    @pytest.mark.parametrize(
-        "hide",
-        [
-            _hide_in_another_namespace,
-            _hide_in_a_system_namespace,
-            _hide_in_another_project,
-            _hide_in_a_project_seen_from_outside,
-            _hide_behind_a_source_hold,
-            _hide_outside_its_validity_window,
-        ],
-        ids=lambda hide: hide.__name__.removeprefix("_hide_"),
-    )
-    async def test_every_read_leaves_a_hidden_note_out(self, storage, hide):
-        await _note(storage, "shown", [("technology", "Redis"), ("person", "Alice")])
-        boundary = await hide(storage)
-        redis, mallory = ("technology", "redis"), ("person", "mallory")
-
-        assert await storage.resolve_entity_nodes("Mallory", **boundary) == []
-        assert await storage.suggest_entity_nodes("Mall", **boundary) == []
-        neighbours = await storage.get_entity_neighbors(*redis, **boundary)
-        assert [r["entity_value"] for r in neighbours] == ["Alice"]
-        assert await storage.count_entity_neighbors(*redis, **boundary) == 1
-        assert await storage.get_entity_edge_evidence(redis, mallory, **boundary) == []
-        # The counts on a node that is shown do not include the hidden note.
-        (node,) = await storage.resolve_entity_nodes("Redis", **boundary)
-        assert (node["chunks"], node["sources"]) == (1, 1)
-        # No path leads through it or to it, and that "no" is definite.
-        result = await find_path(
-            storage, node_key("person", "Alice"), mallory, GraphBoundary(**boundary)
+    @pytest.mark.parametrize(("note", "shown_by", "hidden_by", "then"), _HIDING)
+    async def test_every_read_leaves_a_hidden_note_out(
+        self, storage, note, shown_by, hidden_by, then
+    ):
+        # Two notes anyone can read, with nothing connecting Alice to Bob...
+        shown = await _note(storage, "shown", [("technology", "Redis"), ("person", "Alice")])
+        await _note(storage, "apart", [("person", "Bob"), ("concept", "island")], source="b.md")
+        # ...and the note under test. It is the only one to mention Mallory,
+        # the only link from Redis or Alice to Bob, and a second mention of
+        # the Redis–Alice pair the first note already links.
+        hidden = await _note(
+            storage,
+            "hidden",
+            [
+                ("technology", "Redis"),
+                ("person", "Alice"),
+                ("person", "Mallory"),
+                ("person", "Bob"),
+            ],
+            source="hidden.md",
+            **note,
         )
-        assert (result.hops, result.truncated) == ([], False)
+        redis, alice, bob, mallory = (
+            ("technology", "redis"),
+            ("person", "alice"),
+            ("person", "bob"),
+            ("person", "mallory"),
+        )
+
+        async def read(boundary):
+            neighbours = await storage.get_entity_neighbors(*redis, **boundary)
+            evidence = await storage.get_entity_edge_evidence(redis, alice, **boundary)
+            path = await find_path(storage, alice, bob, GraphBoundary(**boundary))
+            to_mallory = await find_path(storage, alice, mallory, GraphBoundary(**boundary))
+            return {
+                "mallory": await storage.resolve_entity_nodes("Mallory", **boundary),
+                "suggested": await storage.suggest_entity_nodes("Mall", **boundary),
+                "neighbours": {r["entity_value"]: r["chunks"] for r in neighbours},
+                "count": await storage.count_entity_neighbors(*redis, **boundary),
+                "redis_alice_evidence": {r["chunk_id"] for r in evidence},
+                "redis_bob_evidence": await storage.get_entity_edge_evidence(
+                    redis, bob, **boundary
+                ),
+                "redis_chunks": (await storage.resolve_entity_nodes("Redis", **boundary))[0][
+                    "chunks"
+                ],
+                "alice_to_bob": ([h["entity_value"] for h in path.hops], path.truncated),
+                "alice_to_mallory": (to_mallory.hops, to_mallory.truncated),
+            }
+
+        # Where the note can be read it is all there, so the absences below
+        # are the boundary at work and not a note that was never linked.
+        before = await read(shown_by)
+        assert [n["entity_value"] for n in before["mallory"]] == ["Mallory"]
+        assert before["neighbours"] == {"Alice": 2, "Bob": 1, "Mallory": 1}
+        assert before["redis_alice_evidence"] == {str(shown.id), str(hidden.id)}
+        assert before["alice_to_bob"] == (["Bob"], False)
+
+        if then is not None:
+            await then(storage, hidden)
+
+        after = await read(hidden_by)
+        assert after == {
+            "mallory": [],
+            "suggested": [],
+            # Alice stays a neighbour, on the strength of the shown note alone.
+            "neighbours": {"Alice": 1},
+            "count": 1,
+            "redis_alice_evidence": {str(shown.id)},
+            "redis_bob_evidence": [],
+            "redis_chunks": 1,
+            # Both ends are visible and the only link between them is not: no
+            # path, and a definite no, since nothing was cut short.
+            "alice_to_bob": ([], False),
+            "alice_to_mallory": ([], False),
+        }
 
     async def test_a_project_sees_its_own_notes_and_the_user_tier(self, storage):
         await _note(storage, "user", [("technology", "Redis"), ("person", "Alice")])
@@ -509,6 +582,9 @@ class TestTool:
     async def test_system_namespaces_are_hidden_until_named(self, storage, call):
         await _note(storage, "live", [("technology", "Redis"), ("person", "Alice")])
         await _note(
+            storage, "also live", [("technology", "Redis"), ("person", "Dave")], source="d.md"
+        )
+        await _note(
             storage,
             "archived",
             [("technology", "Redis"), ("person", "Carol")],
@@ -518,13 +594,39 @@ class TestTool:
 
         default = await call(entity="redis")
         named = await call(entity="redis", namespace="archive:2025")
+        cut = await call(entity="redis", limit=1)
 
         assert "Alice" in default and "Carol" not in default
         assert "Carol" in named and "Alice" not in named
-        # A path does not cross into the archive either, and says so definitely.
+        # The total a cut list reports counts what the caller may see, no more.
+        assert "Connected entities (1 of 2," in cut
+        # An entity only the archive mentions does not resolve, as an endpoint either.
         assert (await call(entity="Alice", connect_to="Carol")).startswith(
             "No entity 'Carol' found."
         )
+
+    async def test_a_path_does_not_cross_a_note_the_caller_cannot_see(self, storage, call):
+        # Both people are visible. The only note linking Redis to Bob is archived.
+        await _note(storage, "live", [("person", "Alice"), ("technology", "Redis")])
+        await _note(storage, "apart", [("person", "Bob"), ("concept", "island")], source="b.md")
+        await _note(
+            storage,
+            "archived bridge",
+            [("technology", "Redis"), ("person", "Bob")],
+            source="old.md",
+            namespace="archive:2025",
+        )
+
+        default = await call(entity="Alice", connect_to="Bob", max_hops=4)
+        widened = await call(
+            entity="Alice", connect_to="Bob", max_hops=4, namespace="default,archive:2025"
+        )
+
+        assert default.startswith("No connection exists between person: Alice and person: Bob.")
+        assert "old.md" not in default and "archived bridge" not in default
+        # Naming the archive is what opens the path, and its hop cites the archived note.
+        assert "connected in 2 hop(s)" in widened
+        assert "old.md" in widened and "archived bridge" in widened
 
     async def test_the_session_namespace_stands_in_for_an_omitted_one(self, storage, call):
         await _note(storage, "w", [("technology", "Redis"), ("person", "Alice")], namespace="work")
@@ -554,6 +656,15 @@ class TestTool:
             project_root=_PROJECT_A,
         )
 
+        await _note(
+            storage,
+            "theirs",
+            [("technology", "Redis"), ("person", "Mallory")],
+            source="theirs.md",
+            scope="project_shared",
+            project_root=_PROJECT_B,
+        )
+
         outside = await call(entity="redis")
         call.where.project_root = _PROJECT_A
         inside = await call(entity="redis")
@@ -562,6 +673,8 @@ class TestTool:
         assert "Alice" in outside and "Bob" not in outside
         assert "Alice" in inside and "Bob" in inside
         assert "Alice" in narrowed and "Bob" not in narrowed
+        # Being inside one project does not open the others.
+        assert not any("Mallory" in out for out in (outside, inside, narrowed))
 
     async def test_a_held_source_is_neither_a_link_nor_evidence(self, storage, call):
         await _note(storage, "shown", [("technology", "Redis"), ("person", "Alice")])
