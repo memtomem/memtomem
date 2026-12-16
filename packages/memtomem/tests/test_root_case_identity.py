@@ -169,13 +169,24 @@ def test_removing_a_case_alias_keeps_a_possibly_folded_key(tmp_path, monkeypatch
     assert not swept_on_remove(key, removed, [], memo=memo)
 
 
-def test_removing_a_case_alias_only_checks_differently_spelled_root_components(
-    tmp_path, monkeypatch
-):
-    removed, stored = tmp_path / "café" / "notes", tmp_path / "café" / "NOTES"
+@pytest.mark.usefixtures("folds_unicode_forms")
+def test_removing_a_case_alias_keeps_a_key_under_a_folded_ancestor(tmp_path, monkeypatch):
+    base = tmp_path.resolve()
+    key = sqlite_helpers.norm_path(base / "CAFE\u0301" / "Notes" / "a.md")
+    removed, stored = base / "CAFÉ" / "notes", base / "CAFÉ" / "Notes"
+    assert key == str(stored / "a.md")
     identities = {str(removed): (1, 1), str(stored): (1, 1)}
     monkeypatch.setattr(sqlite_helpers, "_source_identity", identities.__getitem__)
-    assert swept_on_remove(str(stored / "résumé.md"), str(removed), [])
+    assert root_relative_path(key, str(removed)) == "a.md"
+    assert not swept_on_remove(key, str(base), [str(removed)])
+    assert not swept_on_remove(key, str(removed), [])
+
+
+def test_removing_a_case_alias_ignores_unicode_below_the_last_lookup(monkeypatch):
+    removed, stored = Path("notes"), Path("Notes")
+    identities = {str(removed): (1, 1), str(stored): (1, 1)}
+    monkeypatch.setattr(sqlite_helpers, "_source_identity", identities.__getitem__)
+    assert swept_on_remove(str(stored / "café" / "résumé.md"), str(removed / "café"), [])
 
 
 def test_verified_aliases_use_registration_order_on_every_host(tmp_path, monkeypatch):

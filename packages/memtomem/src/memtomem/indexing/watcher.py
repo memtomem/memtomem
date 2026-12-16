@@ -801,7 +801,7 @@ class FileWatcher:
                         logger.debug("Could not restore file watch for %s", path, exc_info=True)
                         continue
                     root_ids[path] = identity
-                    self._rescan_due.setdefault(Path(path), 0)
+                    self._rescan_due.setdefault(path, 0)
                     logger.info("Restored file watching for %s; queued a catch-up scan", path)
 
     async def _replay_pending_checks(self) -> None:
@@ -1200,7 +1200,7 @@ class FileWatcher:
                 self._watches = replacement_watches
                 self._watch_root_ids = root_ids
                 for path in recovered:
-                    self._rescan_due.setdefault(Path(path), 0)
+                    self._rescan_due.setdefault(path, 0)
                 handler._supported = self._active_extensions(config)
                 self._config = config
                 self._recheck_wakeup.set()
@@ -1239,7 +1239,7 @@ class FileWatcher:
                 root_ids[path] = self._watch_root_ids.get(path, root_ids[path])
             for path in added:
                 if path in self._watch_root_ids:
-                    self._rescan_due.setdefault(Path(path), 0)
+                    self._rescan_due.setdefault(path, 0)
             self._watch_root_ids = root_ids
             handler._supported = self._active_extensions(config)
             self._config = config

@@ -16,6 +16,7 @@ from functools import cache, lru_cache
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path, PurePath
+from typing import Literal
 from urllib.parse import quote
 
 from memtomem.models import NamespaceFilter, has_namespace_prefix
@@ -442,7 +443,8 @@ def root_relative_path(
     another root's rows. Equal components need no lookup, so a missing child
     can still be attributed to its existing parent. In a remove sweep, a
     surviving root with unavailable identity keeps the row. The removed root
-    can claim a case alias only if each differing key component is form-stable.
+    can claim a case alias only if the whole key prefix used for identity
+    lookups is stable under NFD normalization.
     """
     prefix = root if root.endswith(os.sep) else root + os.sep
     if target.startswith(prefix):
@@ -464,13 +466,16 @@ def root_relative_path(
     differences = []
     for depth, (left, right) in enumerate(zip(root_parts, target_parts), 1):
         if left != right:
-            # The stored NFC spelling can reach a different directory from
-            # the NFD name that produced it, even when both NFC aliases agree.
-            if sweep_role == "removed" and not unicodedata.is_normalized("NFD", right):
-                return None
             if _caseless(left) != _caseless(right) and _uppercased(left) != _uppercased(right):
                 return None
             differences.append(depth)
+
+    # Even an identically spelled ancestor may have been folded to NFC at
+    # storage time. The deepest lstat walks through all of those ancestors.
+    if sweep_role == "removed" and differences:
+        lookup_parts = target_parts[: differences[-1]]
+        if not all(unicodedata.is_normalized("NFD", part) for part in lookup_parts):
+            return None
 
     # Reject unrelated roots above before touching the filesystem at a shared
     # ancestor such as Users/users.
