@@ -1015,9 +1015,10 @@ async def _write_summary_archive(
             await settle_shielded_result(index, what="session summary archive index")
         else:
             _, cancelled = await settle_shielded_value(index, what="session summary archive index")
-    app.search_pipeline.invalidate_cache()
-    if cancelled is not None:
-        raise cancelled
+        app.search_pipeline.invalidate_cache()
+        if cancelled is not None:
+            # Raise inside the lock so an unlock failure cannot mask cancellation (#2229).
+            raise cancelled
     stats = index.result()
 
     if not stats.indexed_chunks:

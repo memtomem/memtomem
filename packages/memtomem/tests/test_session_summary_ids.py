@@ -18,6 +18,7 @@ import contextlib
 import os
 import threading
 import uuid
+from unittest.mock import Mock
 
 import pytest
 
@@ -247,7 +248,10 @@ async def test_a_cancel_keeps_the_sidecar_until_the_write_thread_is_done(
     assert all(r.chunk.metadata.source_file != prepared.target for r in hidden)
 
 
-async def test_cancel_during_archive_index_waits_for_the_index(bm25_only_components, monkeypatch):
+@pytest.mark.parametrize("fail_unlock", [False, True])
+async def test_cancel_during_archive_index_waits_for_the_index(
+    bm25_only_components, monkeypatch, fail_unlock
+):
     components, _ = bm25_only_components
     app = AppContext.from_components(components)
     prepared = _prepare(app, "zqshort summary body")
@@ -255,10 +259,16 @@ async def test_cancel_during_archive_index_waits_for_the_index(bm25_only_compone
     started = asyncio.Event()
     release = asyncio.Event()
 
+    unlock = Mock(side_effect=OSError("unlock failed"))
+
     async def index_file(*args, **kwargs):
         started.set()
         await release.wait()
-        return await real_index(*args, **kwargs)
+        stats = await real_index(*args, **kwargs)
+        if fail_unlock:
+            # Fail only the archive lock release, after indexing has finished.
+            monkeypatch.setattr(_atomic.portalocker, "unlock", unlock)
+        return stats
 
     monkeypatch.setattr(app.index_engine, "index_file", index_file)
     task = asyncio.create_task(session._write_summary_archive(app, prepared))
@@ -273,7 +283,10 @@ async def test_cancel_during_archive_index_waits_for_the_index(bm25_only_compone
         assert not task.done()
     finally:
         release.set()
-    with pytest.raises(asyncio.CancelledError, match="first"):
+    with pytest.raises(asyncio.CancelledError) as exc:
         await task
+    assert exc.value.args == ("first",)
+    if fail_unlock:
+        unlock.assert_called()
     assert not lock.locked()
     assert {row.metadata.namespace for row in await _rows(app, prepared)} == {prepared.namespace}
