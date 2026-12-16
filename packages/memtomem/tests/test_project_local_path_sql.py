@@ -47,7 +47,10 @@ def base(tmp_path) -> Path:
 def _cases(base: Path) -> list[tuple[str, str, frozenset[Path], bool]]:
     local = base / "p" / ".memtomem" / "memories.local"
     shared = base / "p" / ".memtomem" / "memories"
+    nested_shared = local / "child" / ".memtomem" / "memories"
+    nested_local = shared / "child" / ".memtomem" / "memories.local"
     roots = frozenset({local, shared})
+    nested_roots = frozenset({local, nested_shared, shared, nested_local})
     repo = frozenset({base / "repo"})
     sep = os.sep
     return [
@@ -59,6 +62,30 @@ def _cases(base: Path) -> list[tuple[str, str, frozenset[Path], bool]]:
             str(local / "x" / ".memtomem" / "memories.local" / "y.md"),
             roots,
             True,
+        ),
+        (
+            "a registered shared tier nested inside a local tier",
+            str(nested_shared / "s.md"),
+            nested_roots,
+            False,
+        ),
+        (
+            "an unregistered shared path inside a registered local tier",
+            str(nested_shared / "s.md"),
+            roots,
+            True,
+        ),
+        (
+            "a registered local tier nested inside a shared tier",
+            str(nested_local / "l.md"),
+            nested_roots,
+            True,
+        ),
+        (
+            "an unregistered local path inside a registered shared tier",
+            str(nested_local / "l.md"),
+            roots,
+            False,
         ),
         (
             "a sibling of the root",

@@ -1015,3 +1015,118 @@ async def test_an_edit_that_keeps_the_effective_backend_installs_the_raw_value(
         rebuild.assert_not_called()
     finally:
         await ctx.close()
+
+
+class _FoldedPath(type(Path())):  # type: ignore[misc]
+    """A ``Path`` that compares and hashes case-insensitively, like ``WindowsPath``."""
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, _FoldedPath):
+            return NotImplemented
+        return str(self).casefold() == str(other).casefold()
+
+    def __hash__(self) -> int:
+        return hash(str(self).casefold())
+
+
+def test_same_tier_detects_case_only_replacement_under_folded_path(
+    _isolated_config_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#4090: ``WindowsPath`` equality folds case, so ``_same_tier`` must compare
+    strings after ``expanduser()`` rather than ``Path`` objects."""
+    from memtomem.server import context as context_mod
+
+    monkeypatch.setattr(context_mod, "Path", _FoldedPath)
+
+    upper = _isolated_config_home / "Vault"
+    lower = _isolated_config_home / "vault"
+
+    assert context_mod._same_tier(["~/Vault"], [upper]) is True
+    assert context_mod._same_tier([upper], [lower]) is False
+    assert context_mod._same_tier(["~/vault"], [upper]) is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tier",
+    [
+        "memory_dirs",
+        "project_memory_dirs",
+        "read_only_memory_dirs",
+        "retain_missing_dirs",
+    ],
+)
+async def test_case_only_root_replacement_reconfigures_watcher(
+    _isolated_config_home: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tier: str,
+) -> None:
+    """#4090: replacing ``Vault`` with ``vault`` in any root tier must reach
+    ``watcher.reconfigure`` even when ``Path`` equality ignores case."""
+    import os
+
+    from memtomem.indexing import watcher as watcher_mod
+    from memtomem.server import context as context_mod
+
+    baseline_user = tmp_path / "user"
+    upper = tmp_path / "Vault"
+    lower = tmp_path / "vault"
+    baseline_user.mkdir()
+
+    def _write_tier(value: list[Path]) -> None:
+        indexing_payload: dict[str, object] = {
+            "memory_dirs": [str(baseline_user)],
+        }
+        if tier == "memory_dirs":
+            indexing_payload["memory_dirs"] = [str(d) for d in value]
+        else:
+            indexing_payload[tier] = [str(d) for d in value]
+        cfg_path = _isolated_config_home / ".memtomem" / "config.json"
+        before_mtime = cfg_path.stat().st_mtime_ns if cfg_path.exists() else 0
+        cfg_path.write_text(
+            json.dumps({"indexing": indexing_payload}),
+            encoding="utf-8",
+        )
+        st = cfg_path.stat()
+        if st.st_mtime_ns <= before_mtime:
+            os.utime(cfg_path, ns=(st.st_atime_ns, before_mtime + 1_000_000))
+
+    _write_tier([upper])
+    config = Mem2MemConfig()
+    if tier == "memory_dirs":
+        config.indexing.memory_dirs = [upper]
+    else:
+        config.indexing.memory_dirs = [baseline_user]
+        setattr(config.indexing, tier, [upper])
+
+    components = Components(
+        config=config,
+        storage=object(),  # type: ignore[arg-type]
+        embedder=object(),  # type: ignore[arg-type]
+        index_engine=object(),  # type: ignore[arg-type]
+        search_pipeline=object(),  # type: ignore[arg-type]
+    )
+    watcher = _fake_watcher()
+    ctx = AppContext(config=config)
+    with (
+        patch(
+            "memtomem.server.component_factory.create_components",
+            return_value=components,
+        ),
+        patch.object(watcher_mod, "FileWatcher", lambda *a, **k: watcher),
+    ):
+        await ctx.ensure_initialized()
+
+    monkeypatch.setattr(context_mod, "Path", _FoldedPath)
+    _write_tier([lower])
+    await ctx.reconcile_watched_roots()
+
+    watcher.reconfigure.assert_awaited_once()
+    updated = getattr(ctx.config.indexing, tier)
+    assert [str(p) for p in updated] == [str(lower)]
+
+    # Banked once applied: the next call costs only the signature.
+    with patch("memtomem.server.context.build_fresh_config") as rebuild:
+        await ctx.reconcile_watched_roots()
+    rebuild.assert_not_called()

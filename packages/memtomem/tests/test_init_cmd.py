@@ -5529,7 +5529,9 @@ class TestMcpChoiceOneClaudeAddBranches:
         set_home(monkeypatch, tmp_path)
         monkeypatch.chdir(tmp_path)
         decisions = iter([True, True, False])
-        monkeypatch.setattr(init_cmd, "_preflight_mcp_choice", lambda choice: next(decisions))
+        monkeypatch.setattr(
+            init_cmd, "_preflight_mcp_choice", lambda choice, *, registration=False: next(decisions)
+        )
         monkeypatch.setattr(
             init_cmd,
             "_run",
@@ -5801,7 +5803,9 @@ class TestRegistrationEnv:
 
         set_home(monkeypatch, tmp_path)
         monkeypatch.chdir(tmp_path)
-        monkeypatch.setattr(init_cmd, "_preflight_mcp_choice", lambda c: False)
+        monkeypatch.setattr(
+            init_cmd, "_preflight_mcp_choice", lambda c, *, registration=False: False
+        )
         monkeypatch.setattr(init_cmd, "_run", no_run)
         state = _make_init_state(tmp_path)
         state["mcp_choice"] = choice
@@ -5820,7 +5824,9 @@ class TestRegistrationEnv:
         set_home(monkeypatch, tmp_path)
         monkeypatch.chdir(tmp_path)
         decisions = iter([True, True, False])
-        monkeypatch.setattr(init_cmd, "_preflight_mcp_choice", lambda choice: next(decisions))
+        monkeypatch.setattr(
+            init_cmd, "_preflight_mcp_choice", lambda choice, *, registration=False: next(decisions)
+        )
         monkeypatch.setattr(
             init_cmd,
             "_run",
@@ -7877,12 +7883,34 @@ class TestPresetWizardBackNav:
 
 class TestReinstallEmbeddingReconciliation:
     """mm init must detect and offer to fix embedding mismatches left by a
-    previous install (e.g. provider=none → onnx switch leaves DB at dim=0)."""
+    previous install (e.g. provider=none → onnx switch leaves DB at dim=0).
+
+    Every case pins HOME (and drops ``MEMTOMEM_*``) because the reset stamps
+    the embedding policy from the effective config: without that, a developer's
+    ``~/.memtomem/config.json`` would decide what a temp DB records."""
 
     @staticmethod
-    async def _seed_db(db_path: Path, provider: str, model: str, dimension: int) -> None:
-        """Create a SQLite DB pre-initialised as if a prior install wrote it."""
+    async def _seed_db(
+        db_path: Path,
+        provider: str,
+        model: str,
+        dimension: int,
+        *,
+        policy_fingerprint: str = "",
+        max_sequence_tokens: int | None = None,
+        content: str | None = None,
+        embedding: list[float] | None = None,
+    ) -> None:
+        """Create a SQLite DB pre-initialised as if a prior install wrote it.
+
+        ``policy_fingerprint`` / ``max_sequence_tokens`` write the policy rows a
+        previous install stamped, and ``content`` inserts one chunk, so a seed
+        can reproduce "old install with data" rather than an empty store. Pass
+        ``embedding`` with a matching dimension to give that chunk a vector
+        (dim=0 stores hold no ``chunks_vec``).
+        """
         from memtomem.config import StorageConfig
+        from memtomem.models import Chunk, ChunkMetadata
         from memtomem.storage.sqlite_backend import SqliteBackend
 
         storage = SqliteBackend(
@@ -7890,10 +7918,165 @@ class TestReinstallEmbeddingReconciliation:
             dimension=dimension,
             embedding_provider=provider,
             embedding_model=model,
+            embedding_policy_fingerprint=policy_fingerprint,
+            embedding_max_sequence_tokens=max_sequence_tokens,
             strict_dim_check=False,
         )
         await storage.initialize()
-        await storage.close()
+        try:
+            if content is not None:
+                await storage.upsert_chunks(
+                    [
+                        Chunk(
+                            content=content,
+                            metadata=ChunkMetadata(
+                                source_file=Path("/tmp/legacy.md"), namespace="default"
+                            ),
+                            content_hash="hash-legacy-4077",
+                            embedding=embedding,
+                        )
+                    ]
+                )
+        finally:
+            await storage.close()
+
+    @staticmethod
+    def _isolate_home(monkeypatch: pytest.MonkeyPatch, home: Path) -> None:
+        """A temp HOME with no ``MEMTOMEM_*`` override from the developer's shell.
+
+        The reset now reads the effective embedding config (``config.json`` +
+        ``config.d`` + env) to stamp the policy, so a leaked override or a real
+        ``~/.memtomem`` would stamp settings that belong to another install.
+        """
+        for var in [name for name in os.environ if name.startswith("MEMTOMEM_")]:
+            monkeypatch.delenv(var, raising=False)
+        home.mkdir(parents=True, exist_ok=True)
+        set_home(monkeypatch, home)
+
+    @staticmethod
+    def _stub_wizard_host(monkeypatch: pytest.MonkeyPatch, home: Path) -> None:
+        """Pin the wizard's host probes and its config path to the temp HOME."""
+        from memtomem.cli import _bootstrap
+
+        monkeypatch.setattr("memtomem.cli.init_cmd._isatty", lambda: True)
+        monkeypatch.setattr(
+            "memtomem.config._detect_provider_dirs",
+            lambda: {"claude-memory": [], "claude-plans": [], "codex": []},
+        )
+        monkeypatch.setattr(_bootstrap, "_CONFIG_PATH", home / ".memtomem" / "config.json")
+
+    def _wizard_home(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+        """An isolated HOME with ``~/.memtomem`` ready for a wizard run."""
+        home = tmp_path / "home"
+        self._isolate_home(monkeypatch, home)
+        self._stub_wizard_host(monkeypatch, home)
+        (home / ".memtomem").mkdir(parents=True, exist_ok=True)
+        return home
+
+    @staticmethod
+    def _write_config(
+        home: Path, provider: str, model: str, dimension: int, **embedding_pins: object
+    ) -> Path:
+        """The ``config.json`` ``mm init`` leaves behind: the wizard's identity.
+
+        ``embedding_pins`` adds fields the wizard never prompts for (a raised
+        ``max_sequence_tokens``, say), which the reset has to read from here.
+        """
+        import json
+
+        path = home / ".memtomem" / "config.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        embedding = {"provider": provider, "model": model, "dimension": dimension}
+        embedding.update(embedding_pins)
+        path.write_text(json.dumps({"embedding": embedding}), encoding="utf-8")
+        return path
+
+    @staticmethod
+    def _run_wizard(home: Path, *, answer: str = "y", args: list[str] | None = None):
+        """The real wizard on the English preset; *answer* replies to the reset.
+
+        Input is the picker (``2``), the memory dir, the provider-dirs prompt,
+        the MCP choice, and the reset confirmation the helper adds last.
+        """
+        from click.testing import CliRunner
+
+        from memtomem.cli.init_cmd import init
+
+        memory_dir = home / "memories"
+        return CliRunner().invoke(
+            init, list(args or []), input=f"2\n{memory_dir}\ny\n3\n{answer}\n"
+        )
+
+    @staticmethod
+    def _effective_config() -> Mem2MemConfig:
+        """The config the next open of this HOME's DB loads from disk.
+
+        The canonical loader the server and ``mm embedding-reset`` use:
+        defaults (+ env), then ``config.d``, then ``config.json``.
+        ``migrate=False`` because ``mm init`` has just written that file.
+        """
+        from memtomem.config_signature import build_fresh_config
+
+        return build_fresh_config(migrate=False, quiet=True)
+
+    @staticmethod
+    def _meta_rows(db_path: Path) -> dict[str, str]:
+        """The whole ``_memtomem_meta`` table, read with sqlite3 only.
+
+        Deliberately not the product: a diagnostic open that writes must not be
+        able to hide behind the connection that wrote it.
+        """
+        import sqlite3
+
+        with sqlite3.connect(db_path) as db:
+            return dict(db.execute("SELECT key, value FROM _memtomem_meta").fetchall())
+
+    @classmethod
+    def _embedding_meta(cls, db_path: Path) -> dict[str, str]:
+        """The embedding rows as stored on disk."""
+        return {
+            key: value
+            for key, value in cls._meta_rows(db_path).items()
+            if key.startswith("embedding")
+        }
+
+    @staticmethod
+    def _chunk_contents(db_path: Path) -> list[str]:
+        import sqlite3
+
+        with sqlite3.connect(db_path) as db:
+            return [row[0] for row in db.execute("SELECT content FROM chunks ORDER BY content")]
+
+    @staticmethod
+    def _reopen(db_path: Path, cfg: Mem2MemConfig) -> tuple[dict | None, dict, dict]:
+        """Open the DB the way the server does: (mismatch, stored info, coverage)."""
+        import asyncio
+
+        from memtomem.config import StorageConfig, embedding_policy_fingerprint
+        from memtomem.storage.sqlite_backend import SqliteBackend
+
+        async def _open() -> tuple[dict | None, dict, dict]:
+            storage = SqliteBackend(
+                StorageConfig(sqlite_path=db_path),
+                dimension=cfg.embedding.dimension,
+                embedding_provider=cfg.embedding.provider,
+                embedding_model=cfg.embedding.model,
+                embedding_policy_fingerprint=embedding_policy_fingerprint(cfg.embedding),
+                embedding_max_sequence_tokens=cfg.embedding.max_sequence_tokens,
+                strict_dim_check=False,
+                fts_tokenizer=cfg.search.tokenizer,
+            )
+            await storage.initialize()
+            try:
+                return (
+                    storage.embedding_mismatch,
+                    storage.stored_embedding_info,
+                    await storage.get_dense_coverage(),
+                )
+            finally:
+                await storage.close()
+
+        return asyncio.run(_open())
 
     def test_fresh_db_is_noop(self, tmp_path: Path) -> None:
         """No DB at db_path → helper returns silently without prompting."""
@@ -7908,12 +8091,14 @@ class TestReinstallEmbeddingReconciliation:
         # otherwise block on stdin if the helper tried to prompt).
         _maybe_offer_embedding_reset(state, interactive=True)
 
-    def test_matching_db_is_noop(self, tmp_path: Path) -> None:
+    def test_matching_db_is_noop(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """DB already on the target provider/dim → no prompt."""
         import asyncio
 
         from memtomem.cli.init_cmd import _maybe_offer_embedding_reset
 
+        self._isolate_home(monkeypatch, tmp_path / "home")
+        self._write_config(tmp_path / "home", "onnx", "bge-m3", 1024)
         db_path = tmp_path / "memtomem.db"
         asyncio.run(self._seed_db(db_path, "onnx", "bge-m3", 1024))
 
@@ -7929,13 +8114,18 @@ class TestReinstallEmbeddingReconciliation:
         _maybe_offer_embedding_reset(state, interactive=True)
 
     def test_mismatch_non_interactive_warns_without_reset(
-        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
     ) -> None:
         """Under -y, helper must print a recovery hint and leave DB untouched."""
         import asyncio
 
         from memtomem.cli.init_cmd import _maybe_offer_embedding_reset
 
+        self._isolate_home(monkeypatch, tmp_path / "home")
+        self._write_config(tmp_path / "home", "onnx", "bge-m3", 1024)
         db_path = tmp_path / "memtomem.db"
         asyncio.run(self._seed_db(db_path, "none", "", 0))  # legacy NoopEmbedder
 
@@ -7980,6 +8170,8 @@ class TestReinstallEmbeddingReconciliation:
 
         from memtomem.cli.init_cmd import _maybe_offer_embedding_reset
 
+        self._isolate_home(monkeypatch, tmp_path / "home")
+        self._write_config(tmp_path / "home", "onnx", "bge-m3", 1024)
         db_path = tmp_path / "memtomem.db"
         asyncio.run(self._seed_db(db_path, "none", "", 0))
 
@@ -8035,6 +8227,8 @@ class TestReinstallEmbeddingReconciliation:
 
         from memtomem.cli.init_cmd import _maybe_offer_embedding_reset
 
+        self._isolate_home(monkeypatch, tmp_path / "home")
+        self._write_config(tmp_path / "home", "onnx", "bge-m3", 1024)
         db_path = tmp_path / "memtomem.db"
         asyncio.run(self._seed_db(db_path, "none", "", 0))
 
@@ -8056,6 +8250,894 @@ class TestReinstallEmbeddingReconciliation:
         out = capsys.readouterr().out
         assert "Skipped" in out
         assert "mm embedding-reset --mode apply-current" in out
+
+    def test_wizard_reset_restamps_policy_and_max_sequence_tokens(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """#4077: the confirmed reset must restamp the whole embedding policy.
+
+        A Minimal install (``none:v1``, 1024-token cap row) that already holds a
+        chunk is re-initialised through the real wizard onto the English preset
+        (onnx / multilingual-e5-small / 384). The reset used to rewrite only
+        provider/model/dimension, so the DB kept ``none:v1`` and the stale 1024
+        cap and the next open under the new config reported a policy mismatch —
+        after printing that the reset had succeeded. Here the rows on disk must
+        equal what ``mm embedding-reset --mode apply-current`` stamps for the
+        same config, the chunk must survive, and the reopen must be clean.
+        """
+        import asyncio
+
+        from memtomem.config import embedding_policy_fingerprint
+
+        home = self._wizard_home(monkeypatch, tmp_path)
+        db_path = home / ".memtomem" / "memtomem.db"
+        asyncio.run(
+            self._seed_db(
+                db_path,
+                "none",
+                "",
+                0,
+                policy_fingerprint="none:v1",
+                max_sequence_tokens=1024,
+                content="legacy minimal memo",
+            )
+        )
+
+        result = self._run_wizard(home)
+
+        assert result.exit_code == 0, result.output
+        assert "Vector index reset" in result.output
+        assert "mm index --force <path>" in result.output
+
+        cfg = self._effective_config()
+        rows = self._embedding_meta(db_path)
+        assert rows["embedding_provider"] == cfg.embedding.provider == "onnx"
+        assert rows["embedding_model"] == cfg.embedding.model == "multilingual-e5-small"
+        assert rows["embedding_dimension"] == str(cfg.embedding.dimension) == "384"
+        # The regression: the policy row and the cap row must describe the new
+        # vectors, not the store the reset replaced.
+        assert rows["embedding_policy_fingerprint"] == embedding_policy_fingerprint(cfg.embedding)
+        assert rows["embedding_policy_fingerprint"] != "none:v1"
+        assert rows["embedding_max_sequence_tokens"] == str(cfg.embedding.max_sequence_tokens)
+        assert rows["embedding_max_sequence_tokens"] == "512"
+
+        # The reset drops vectors only; the surviving chunk is what a later
+        # ``mm index --force`` re-embeds.
+        assert self._chunk_contents(db_path) == ["legacy minimal memo"]
+
+        mismatch, stored, _ = self._reopen(db_path, cfg)
+        assert mismatch is None, mismatch
+        assert stored["policy_fingerprint"] == embedding_policy_fingerprint(cfg.embedding)
+        assert stored["max_sequence_tokens"] == cfg.embedding.max_sequence_tokens
+
+    def test_wizard_reset_stamps_what_apply_current_stamps(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The wizard entry and ``apply-current`` must agree row for row (#4077).
+
+        The recovery command has always written the full policy; the wizard's
+        own reset is the one that lagged. Seeding two identical DBs — one reset
+        by the wizard, one by ``mm embedding-reset --mode apply-current --yes``
+        under the same config — turns "same settings" into an equality of the
+        stored rows instead of a restatement of the implementation.
+        """
+        import asyncio
+        import shutil
+
+        from click.testing import CliRunner
+
+        from memtomem.cli import cli
+
+        home = self._wizard_home(monkeypatch, tmp_path)
+        db_path = home / ".memtomem" / "memtomem.db"
+        asyncio.run(
+            self._seed_db(
+                db_path,
+                "none",
+                "",
+                0,
+                policy_fingerprint="none:v1",
+                max_sequence_tokens=1024,
+                content="legacy minimal memo",
+            )
+        )
+        apply_current_copy = tmp_path / "apply-current.db"
+        shutil.copy2(db_path, apply_current_copy)
+
+        wizard = self._run_wizard(home)
+        assert wizard.exit_code == 0, wizard.output
+        assert "Vector index reset" in wizard.output
+
+        # The recovery command reads the config the wizard just wrote; the env
+        # override only redirects it at the copy, which is why it also proves
+        # an override cannot move a reset onto another store.
+        monkeypatch.setenv("MEMTOMEM_STORAGE__SQLITE_PATH", str(apply_current_copy))
+        reset = CliRunner().invoke(cli, ["embedding-reset", "--mode", "apply-current", "--yes"])
+
+        assert reset.exit_code == 0, reset.output
+        assert "DB reset to onnx/multilingual-e5-small (384d)." in reset.output
+        assert self._embedding_meta(db_path) == self._embedding_meta(apply_current_copy)
+
+    def test_policy_only_mismatch_resets_from_the_effective_config(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """A same-identity policy change is a mismatch, and the cap follows config.
+
+        Identity (provider/model/dimension) can match while the policy differs —
+        a raised ``max_sequence_tokens`` is the cheapest example. The reset must
+        read that cap from the effective config, not from a model default, or
+        the store would be stamped with a policy the server never uses.
+        """
+        import asyncio
+
+        from memtomem.cli.init_cmd import _maybe_offer_embedding_reset
+        from memtomem.config import embedding_policy_fingerprint
+
+        home = self._wizard_home(monkeypatch, tmp_path)
+        db_path = home / ".memtomem" / "memtomem.db"
+        self._write_config(home, "onnx", "bge-m3", 1024, max_sequence_tokens=2048)
+        asyncio.run(
+            self._seed_db(
+                db_path,
+                "onnx",
+                "bge-m3",
+                1024,
+                policy_fingerprint="onnx:v1:max_sequence_tokens=1024",
+                max_sequence_tokens=1024,
+                content="legacy bge memo",
+            )
+        )
+
+        state = _make_init_state(tmp_path)
+        state.update(
+            {
+                "provider": "onnx",
+                "model": "bge-m3",
+                "dimension": 1024,
+                "db_path": str(db_path),
+            }
+        )
+        monkeypatch.setattr(click, "confirm", lambda *a, **kw: True)
+        _maybe_offer_embedding_reset(state, interactive=True)
+
+        out = capsys.readouterr().out
+        assert "Existing DB detected" in out
+        assert "onnx:v1:max_sequence_tokens=1024" in out
+        assert "onnx:v1:max_sequence_tokens=2048" in out
+        assert "Vector index reset" in out
+
+        cfg = self._effective_config()
+        rows = self._embedding_meta(db_path)
+        assert rows["embedding_policy_fingerprint"] == "onnx:v1:max_sequence_tokens=2048"
+        assert rows["embedding_policy_fingerprint"] == embedding_policy_fingerprint(cfg.embedding)
+        assert rows["embedding_max_sequence_tokens"] == "2048"
+        assert self._chunk_contents(db_path) == ["legacy bge memo"]
+        assert self._reopen(db_path, cfg)[0] is None
+
+    def test_policy_follows_a_config_d_fragment(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A ``config.d`` fragment's cap reaches the stamp, not a model default.
+
+        Fragments load before ``config.json``, so a field only the fragment sets
+        is part of the effective config the server will use. Reading the policy
+        from anywhere else (a built-in default) would restamp this DB with a
+        policy the next open disagrees with.
+        """
+        import asyncio
+        import json
+
+        from memtomem.cli.init_cmd import _maybe_offer_embedding_reset
+
+        home = self._wizard_home(monkeypatch, tmp_path)
+        config_dir = home / ".memtomem"
+        db_path = config_dir / "memtomem.db"
+        self._write_config(home, "onnx", "bge-m3", 1024)
+        (config_dir / "config.d").mkdir()
+        (config_dir / "config.d" / "10-cap.json").write_text(
+            json.dumps({"embedding": {"max_sequence_tokens": 2048}}), encoding="utf-8"
+        )
+        asyncio.run(
+            self._seed_db(
+                db_path,
+                "onnx",
+                "bge-m3",
+                1024,
+                policy_fingerprint="onnx:v1:max_sequence_tokens=1024",
+                max_sequence_tokens=1024,
+                content="legacy bge memo",
+            )
+        )
+
+        state = _make_init_state(tmp_path)
+        state.update(
+            {
+                "provider": "onnx",
+                "model": "bge-m3",
+                "dimension": 1024,
+                "db_path": str(db_path),
+            }
+        )
+        monkeypatch.setattr(click, "confirm", lambda *a, **kw: True)
+        _maybe_offer_embedding_reset(state, interactive=True)
+
+        cfg = self._effective_config()
+        assert cfg.embedding.max_sequence_tokens == 2048
+        rows = self._embedding_meta(db_path)
+        assert rows["embedding_policy_fingerprint"] == "onnx:v1:max_sequence_tokens=2048"
+        assert rows["embedding_max_sequence_tokens"] == "2048"
+        assert self._reopen(db_path, cfg)[0] is None
+
+    @pytest.mark.parametrize("interactive", [True, False])
+    def test_reset_that_is_not_confirmed_leaves_metadata_untouched(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        interactive: bool,
+    ) -> None:
+        """Declining, or running ``--non-interactive``, must write nothing.
+
+        Both paths only report the mismatch; the policy rows a later
+        ``apply-current`` will replace have to survive unchanged.
+        """
+        import asyncio
+
+        from memtomem.cli.init_cmd import _maybe_offer_embedding_reset
+
+        home = self._wizard_home(monkeypatch, tmp_path)
+        db_path = home / ".memtomem" / "memtomem.db"
+        self._write_config(home, "onnx", "multilingual-e5-small", 384)
+        asyncio.run(
+            self._seed_db(
+                db_path,
+                "none",
+                "",
+                0,
+                policy_fingerprint="none:v1",
+                max_sequence_tokens=1024,
+                content="legacy minimal memo",
+            )
+        )
+        before = self._embedding_meta(db_path)
+
+        state = _make_init_state(tmp_path)
+        state.update(
+            {
+                "provider": "onnx",
+                "model": "multilingual-e5-small",
+                "dimension": 384,
+                "db_path": str(db_path),
+            }
+        )
+        monkeypatch.setattr(click, "confirm", lambda *a, **kw: False)
+        _maybe_offer_embedding_reset(state, interactive=interactive)
+
+        assert self._embedding_meta(db_path) == before
+        assert self._chunk_contents(db_path) == ["legacy minimal memo"]
+
+    def test_env_storage_override_does_not_move_the_reset(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The reset targets the DB ``mm init`` configured, never an env override.
+
+        ``MEMTOMEM_STORAGE__SQLITE_PATH`` is a live override for the server, but
+        the wizard reconciles the store it just wrote into ``config.json``. The
+        policy still comes from the effective config, so the other store keeps
+        the rows it had.
+        """
+        import asyncio
+
+        from memtomem.cli.init_cmd import _maybe_offer_embedding_reset
+        from memtomem.config import embedding_policy_fingerprint
+
+        home = self._wizard_home(monkeypatch, tmp_path)
+        db_path = home / ".memtomem" / "memtomem.db"
+        self._write_config(home, "onnx", "multilingual-e5-small", 384)
+        other_db = tmp_path / "other-install" / "memtomem.db"
+        other_db.parent.mkdir()
+        asyncio.run(
+            self._seed_db(
+                db_path,
+                "none",
+                "",
+                0,
+                policy_fingerprint="none:v1",
+                max_sequence_tokens=1024,
+                content="legacy minimal memo",
+            )
+        )
+        asyncio.run(
+            self._seed_db(
+                other_db,
+                "none",
+                "",
+                0,
+                policy_fingerprint="none:v1",
+                max_sequence_tokens=1024,
+                content="other install memo",
+            )
+        )
+        other_before = self._embedding_meta(other_db)
+
+        monkeypatch.setenv("MEMTOMEM_STORAGE__SQLITE_PATH", str(other_db))
+        state = _make_init_state(tmp_path)
+        state.update(
+            {
+                "provider": "onnx",
+                "model": "multilingual-e5-small",
+                "dimension": 384,
+                "db_path": str(db_path),
+            }
+        )
+        monkeypatch.setattr(click, "confirm", lambda *a, **kw: True)
+        _maybe_offer_embedding_reset(state, interactive=True)
+
+        cfg = self._effective_config()
+        assert self._embedding_meta(db_path)["embedding_policy_fingerprint"] == (
+            embedding_policy_fingerprint(cfg.embedding)
+        )
+        assert self._embedding_meta(other_db) == other_before
+
+    def test_forced_index_passes_the_policy_check_after_reset(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The wizard's ``mm index --force`` advice must survive the policy gate.
+
+        Run through the real ``mm index`` entry (config from disk, real index
+        engine, real ``chunks_vec`` write fence) with an offline embedder: a
+        store still stamped with the pre-reset policy refuses vector writes, so
+        the command exits non-zero. After the reset stamps the configured
+        policy the same command indexes and leaves dense coverage behind.
+
+        BGE-M3 keeps this offline: the E5 profile's chunk tokenizer is a pinned
+        Hub download, which this path would otherwise need.
+        """
+        import asyncio
+        import json
+
+        from click.testing import CliRunner
+
+        from memtomem.cli import cli
+        from memtomem.cli.init_cmd import _maybe_offer_embedding_reset
+
+        class _OfflineEmbedder:
+            dimension = 1024
+            model_name = "bge-m3"
+
+            async def embed_texts(self, texts, **_kwargs):
+                return [[0.02] * 1024 for _ in texts]
+
+            async def embed_query(self, query: str):
+                return [0.02] * 1024
+
+            async def close(self) -> None:
+                pass
+
+        home = self._wizard_home(monkeypatch, tmp_path)
+        db_path = home / ".memtomem" / "memtomem.db"
+        memory_dir = home / "memories"
+        memory_dir.mkdir()
+        (memory_dir / "note.md").write_text("# note\n\nfresh bge memo body\n", encoding="utf-8")
+        # ``mm index`` needs the memory dir in the saved config, so this one is
+        # written whole rather than through ``_write_config``.
+        (home / ".memtomem" / "config.json").write_text(
+            json.dumps(
+                {
+                    "embedding": {"provider": "onnx", "model": "bge-m3", "dimension": 1024},
+                    "storage": {"backend": "sqlite", "sqlite_path": "~/.memtomem/memtomem.db"},
+                    "indexing": {"memory_dirs": [str(memory_dir)], "auto_discover": False},
+                }
+            ),
+            encoding="utf-8",
+        )
+        asyncio.run(
+            self._seed_db(
+                db_path,
+                "onnx",
+                "bge-m3",
+                1024,
+                policy_fingerprint="onnx:v1:max_sequence_tokens=256",
+                max_sequence_tokens=256,
+            )
+        )
+        monkeypatch.setattr(
+            "memtomem.runtime.components.create_embedder", lambda config: _OfflineEmbedder()
+        )
+
+        state = _make_init_state(tmp_path)
+        state.update(
+            {
+                "provider": "onnx",
+                "model": "bge-m3",
+                "dimension": 1024,
+                "db_path": str(db_path),
+            }
+        )
+        monkeypatch.setattr(click, "confirm", lambda *a, **kw: True)
+        _maybe_offer_embedding_reset(state, interactive=True)
+
+        cfg = self._effective_config()
+        result = CliRunner().invoke(cli, ["index", "--force", str(memory_dir)])
+
+        assert result.exit_code == 0, result.output
+        assert "stored embedding policy differs" not in result.output
+        assert "Indexed 1 file(s)" in result.output
+        mismatch, stored, coverage = self._reopen(db_path, cfg)
+        assert mismatch is None, mismatch
+        assert stored["policy_fingerprint"] == "onnx:v1:max_sequence_tokens=1024"
+        assert coverage == {"total": 1, "with_dense": 1}
+
+    def test_aliased_model_identity_keeps_the_effective_policy(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``BAAI/bge-m3`` and ``bge-m3`` are one identity, not a policy change.
+
+        The env config spells the alias and raises the cap to 2048; the wizard
+        saves the short name, whose model default is 1024. Comparing the two
+        spellings literally read the recorded 2048 policy as stale and offered a
+        reset — deleting the vectors the config still describes, then leaving a
+        1024 stamp the env config disagrees with.
+        """
+        import asyncio
+
+        home = self._wizard_home(monkeypatch, tmp_path)
+        db_path = home / ".memtomem" / "memtomem.db"
+        asyncio.run(
+            self._seed_db(
+                db_path,
+                "onnx",
+                "BAAI/bge-m3",
+                1024,
+                policy_fingerprint="onnx:v1:max_sequence_tokens=2048",
+                max_sequence_tokens=2048,
+                content="aliased model memo",
+                embedding=[0.01] * 1024,
+            )
+        )
+        before = self._meta_rows(db_path)
+        monkeypatch.setenv("MEMTOMEM_EMBEDDING__PROVIDER", "onnx")
+        monkeypatch.setenv("MEMTOMEM_EMBEDDING__MODEL", "BAAI/bge-m3")
+        monkeypatch.setenv("MEMTOMEM_EMBEDDING__DIMENSION", "1024")
+        monkeypatch.setenv("MEMTOMEM_EMBEDDING__MAX_SEQUENCE_TOKENS", "2048")
+
+        result = self._run_wizard(home, args=["--model", "bge-m3"])
+
+        assert result.exit_code == 0, result.output
+        # Neither a reset nor the conflict notice: the policy is simply right.
+        assert "Existing DB detected" not in result.output
+        assert "left untouched" not in result.output
+        assert "Vector index reset" not in result.output
+        assert self._meta_rows(db_path) == before
+
+        cfg = self._effective_config()
+        mismatch, stored, coverage = self._reopen(db_path, cfg)
+        assert mismatch is None, mismatch
+        assert stored["policy_fingerprint"] == "onnx:v1:max_sequence_tokens=2048"
+        assert coverage == {"total": 1, "with_dense": 1}
+
+    def test_declined_check_does_not_restamp_the_old_store(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A check that is declined, or non-interactive, must write nothing.
+
+        An old Minimal store records no policy rows at all. Opening it with the
+        configured fingerprint backfills them (#2619), which stamped the new E5
+        policy on a store whose identity still said none/0 — a policy for
+        vectors it does not hold. Both no-reset paths must leave the metadata
+        exactly as found.
+        """
+        import asyncio
+
+        from click.testing import CliRunner
+
+        from memtomem.cli import cli
+
+        home = self._wizard_home(monkeypatch, tmp_path)
+        db_path = home / ".memtomem" / "memtomem.db"
+        asyncio.run(self._seed_db(db_path, "none", "", 0, content="legacy minimal memo"))
+        before = self._meta_rows(db_path)
+        assert "embedding_policy_fingerprint" not in before
+        assert "embedding_max_sequence_tokens" not in before
+
+        declined = self._run_wizard(home, answer="n")
+        assert declined.exit_code == 0, declined.output
+        assert "Existing DB detected" in declined.output
+        assert self._meta_rows(db_path) == before
+
+        non_interactive = CliRunner().invoke(
+            cli,
+            [
+                "init",
+                "--non-interactive",
+                "--preset",
+                "english",
+                "--memory-dir",
+                str(home / "memories"),
+                "--mcp",
+                "skip",
+            ],
+        )
+        assert non_interactive.exit_code == 0, non_interactive.output
+        assert "mm embedding-reset --mode apply-current" in non_interactive.output
+        assert self._meta_rows(db_path) == before
+
+    def test_conflicting_env_identity_is_reported_not_stamped(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An env identity the wizard did not save is a conflict, not a reset.
+
+        The wizard saves E5/384 while ``MEMTOMEM_EMBEDDING__*`` keeps the server
+        on bge-m3/1024/2048. Stamping the wizard's policy would hand the store a
+        policy the next open disagrees with, and claiming success would hide it;
+        the DB stays as found and the mismatch stays reported.
+        """
+        import asyncio
+
+        from click.testing import CliRunner
+
+        from memtomem.cli import cli
+
+        home = self._wizard_home(monkeypatch, tmp_path)
+        db_path = home / ".memtomem" / "memtomem.db"
+        asyncio.run(
+            self._seed_db(
+                db_path,
+                "none",
+                "",
+                0,
+                policy_fingerprint="none:v1",
+                max_sequence_tokens=1024,
+                content="legacy minimal memo",
+            )
+        )
+        before = self._meta_rows(db_path)
+        monkeypatch.setenv("MEMTOMEM_EMBEDDING__PROVIDER", "onnx")
+        monkeypatch.setenv("MEMTOMEM_EMBEDDING__MODEL", "bge-m3")
+        monkeypatch.setenv("MEMTOMEM_EMBEDDING__DIMENSION", "1024")
+        monkeypatch.setenv("MEMTOMEM_EMBEDDING__MAX_SEQUENCE_TOKENS", "2048")
+
+        result = self._run_wizard(home)
+
+        assert result.exit_code == 0, result.output
+        assert "left untouched" in result.output
+        assert "onnx/bge-m3 (1024d, max_sequence_tokens=2048)" in result.output
+        assert "Vector index reset" not in result.output
+        assert self._meta_rows(db_path) == before
+
+        status = CliRunner().invoke(cli, ["embedding-reset", "--mode", "status"])
+        assert status.exit_code == 0, status.output
+        assert "Mismatch detected" in status.output
+
+    def test_rejected_embedding_section_is_reported_not_stamped(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A config whose embedding section is rejected cannot stamp anything.
+
+        Keeping ``max_sequence_tokens=2048`` from a previous install while
+        switching to E5 makes the section invalid, so the loader falls back and
+        what opens the DB is not what the wizard saved. The reset has to say so
+        and stop, not stamp the E5 identity it just guessed at.
+        """
+        import asyncio
+
+        home = self._wizard_home(monkeypatch, tmp_path)
+        db_path = home / ".memtomem" / "memtomem.db"
+        # A Minimal install that pinned a 2048-token cap: the wizard keeps that
+        # key when it merges the English preset over this file.
+        self._write_config(home, "none", "", 0, max_sequence_tokens=2048)
+        asyncio.run(
+            self._seed_db(
+                db_path,
+                "none",
+                "",
+                0,
+                policy_fingerprint="none:v1",
+                max_sequence_tokens=1024,
+                content="legacy minimal memo",
+            )
+        )
+        before = self._meta_rows(db_path)
+
+        result = self._run_wizard(home)
+
+        assert result.exit_code == 0, result.output
+        assert "left untouched" in result.output
+        assert "rejects its own embedding section" in result.output
+        assert "max_sequence_tokens" in result.output
+        assert "Vector index reset" not in result.output
+        assert self._meta_rows(db_path) == before
+
+    def test_uppercase_provider_env_matching_store_is_not_reset(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An upper-case effective provider diagnoses with its exact spelling.
+
+        With ``MEMTOMEM_EMBEDDING__PROVIDER=ONNX`` and a store already stamped
+        ``ONNX``, diagnosing with the wizard's lower-case ``onnx`` used to see a
+        provider mismatch and offer an unnecessary reset.
+        """
+        import asyncio
+
+        from memtomem.config import embedding_policy_fingerprint
+
+        home = self._wizard_home(monkeypatch, tmp_path)
+        db_path = home / ".memtomem" / "memtomem.db"
+        monkeypatch.setenv("MEMTOMEM_EMBEDDING__PROVIDER", "ONNX")
+        self._write_config(home, "onnx", "multilingual-e5-small", 384)
+        cfg = self._effective_config()
+        assert cfg.embedding.provider == "ONNX"
+        asyncio.run(
+            self._seed_db(
+                db_path,
+                "ONNX",
+                "multilingual-e5-small",
+                384,
+                policy_fingerprint=embedding_policy_fingerprint(cfg.embedding),
+                max_sequence_tokens=cfg.embedding.max_sequence_tokens,
+                content="uppercase provider memo",
+                embedding=[0.01] * 384,
+            )
+        )
+        before = self._meta_rows(db_path)
+
+        result = self._run_wizard(home)
+
+        assert result.exit_code == 0, result.output
+        assert "Existing DB detected" not in result.output
+        assert "left untouched" not in result.output
+        assert "Vector index reset" not in result.output
+        assert self._meta_rows(db_path) == before
+
+        mismatch, stored, coverage = self._reopen(db_path, cfg)
+        assert mismatch is None, mismatch
+        assert stored["provider"] == "ONNX"
+        assert coverage == {"total": 1, "with_dense": 1}
+
+    @pytest.mark.parametrize(
+        ("seed_provider", "seed_model", "seed_dim", "seed_policy", "seed_cap"),
+        [
+            ("none", "", 0, "none:v1", 1024),
+            ("onnx", "multilingual-e5-small", 384, "onnx:v1:max_sequence_tokens=512", 512),
+        ],
+    )
+    def test_uppercase_provider_env_mismatched_store_stamps_effective_provider(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        seed_provider: str,
+        seed_model: str,
+        seed_dim: int,
+        seed_policy: str,
+        seed_cap: int,
+    ) -> None:
+        """A confirmed reset stamps the effective provider spelling, not the wizard's.
+
+        With ``MEMTOMEM_EMBEDDING__PROVIDER=ONNX`` and a preset that writes
+        ``onnx``, stamping ``state["provider"]`` left the store on ``onnx`` so
+        the next open under effective ``ONNX`` still reported a provider mismatch.
+        """
+        import asyncio
+
+        from memtomem.config import embedding_policy_fingerprint
+
+        home = self._wizard_home(monkeypatch, tmp_path)
+        db_path = home / ".memtomem" / "memtomem.db"
+        asyncio.run(
+            self._seed_db(
+                db_path,
+                seed_provider,
+                seed_model,
+                seed_dim,
+                policy_fingerprint=seed_policy,
+                max_sequence_tokens=seed_cap,
+                content="uppercase reset memo",
+            )
+        )
+        monkeypatch.setenv("MEMTOMEM_EMBEDDING__PROVIDER", "ONNX")
+
+        result = self._run_wizard(home)
+
+        assert result.exit_code == 0, result.output
+        assert "Existing DB detected" in result.output
+        assert "Vector index reset to ONNX/multilingual-e5-small (384d)" in result.output
+
+        cfg = self._effective_config()
+        assert cfg.embedding.provider == "ONNX"
+        rows = self._embedding_meta(db_path)
+        assert rows["embedding_provider"] == "ONNX"
+        assert rows["embedding_model"] == cfg.embedding.model == "multilingual-e5-small"
+        assert rows["embedding_dimension"] == "384"
+        assert rows["embedding_policy_fingerprint"] == embedding_policy_fingerprint(cfg.embedding)
+        assert rows["embedding_max_sequence_tokens"] == str(cfg.embedding.max_sequence_tokens)
+        assert self._chunk_contents(db_path) == ["uppercase reset memo"]
+
+        mismatch, stored, _ = self._reopen(db_path, cfg)
+        assert mismatch is None, mismatch
+        assert stored["provider"] == "ONNX"
+
+    def test_rejected_early_config_d_fragment_does_not_block_reset(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A stale invalid ``config.d`` fragment must not block a valid ``config.json``.
+
+        ``ConfigLoadDiagnostic`` records the rejection event on the early
+        fragment; when ``config.json`` supplies a valid embedding section that
+        matches the wizard, the effective config is complete and the reset runs.
+        """
+        import asyncio
+        import json
+
+        from memtomem.config import embedding_policy_fingerprint
+        from memtomem.config_signature import build_fresh_config
+
+        home = self._wizard_home(monkeypatch, tmp_path)
+        config_dir = home / ".memtomem"
+        db_path = config_dir / "memtomem.db"
+        (config_dir / "config.d").mkdir()
+        # Exceeds E5's 512-token ceiling, so the fragment's embedding section
+        # is rejected and recorded in ``load_diagnostics`` under ``config.d``.
+        (config_dir / "config.d" / "05-stale.json").write_text(
+            json.dumps(
+                {
+                    "embedding": {
+                        "provider": "onnx",
+                        "model": "multilingual-e5-small",
+                        "dimension": 384,
+                        "max_sequence_tokens": 2048,
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        asyncio.run(
+            self._seed_db(
+                db_path,
+                "none",
+                "",
+                0,
+                policy_fingerprint="none:v1",
+                max_sequence_tokens=1024,
+                content="stale fragment memo",
+            )
+        )
+
+        result = self._run_wizard(home)
+
+        assert result.exit_code == 0, result.output
+        assert "left untouched" not in result.output
+        assert "Vector index reset" in result.output
+
+        cfg = build_fresh_config(migrate=False, strict_overrides=False, quiet=True)
+        assert any(d.section == "embedding" and d.layer == "config.d" for d in cfg.load_diagnostics)
+        assert not any(
+            d.section == "embedding" and d.layer == "config.json" for d in cfg.load_diagnostics
+        )
+        rows = self._embedding_meta(db_path)
+        assert rows["embedding_provider"] == cfg.embedding.provider == "onnx"
+        assert rows["embedding_model"] == cfg.embedding.model == "multilingual-e5-small"
+        assert rows["embedding_dimension"] == "384"
+        assert rows["embedding_policy_fingerprint"] == embedding_policy_fingerprint(cfg.embedding)
+        assert rows["embedding_max_sequence_tokens"] == str(cfg.embedding.max_sequence_tokens)
+        assert self._chunk_contents(db_path) == ["stale fragment memo"]
+        assert self._reopen(db_path, cfg)[0] is None
+
+    def test_padded_provider_env_leaves_existing_vectors_untouched(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A whitespace-padded provider override must not trigger or stamp a reset.
+
+        ``create_embedder`` only lowercases ``config.provider`` without stripping,
+        so ``MEMTOMEM_EMBEDDING__PROVIDER=" ONNX "`` fails when opening an
+        embedder. The reset guard must agree and leave existing vectors alone.
+        """
+        import asyncio
+
+        from memtomem.config import EmbeddingConfig, Mem2MemConfig, embedding_policy_fingerprint
+        from memtomem.embedding.factory import create_embedder
+        from memtomem.errors import ConfigError
+
+        home = self._wizard_home(monkeypatch, tmp_path)
+        db_path = home / ".memtomem" / "memtomem.db"
+        onnx_cfg = Mem2MemConfig(
+            embedding=EmbeddingConfig(provider="onnx", model="multilingual-e5-small", dimension=384)
+        )
+        asyncio.run(
+            self._seed_db(
+                db_path,
+                "onnx",
+                "multilingual-e5-small",
+                384,
+                policy_fingerprint=embedding_policy_fingerprint(onnx_cfg.embedding),
+                max_sequence_tokens=onnx_cfg.embedding.max_sequence_tokens,
+                content="padded provider memo",
+                embedding=[0.01] * 384,
+            )
+        )
+        before = self._meta_rows(db_path)
+        monkeypatch.setenv("MEMTOMEM_EMBEDDING__PROVIDER", " ONNX ")
+
+        result = self._run_wizard(home)
+
+        assert result.exit_code == 0, result.output
+        assert "left untouched" in result.output
+        assert "Vector index reset" not in result.output
+        assert self._meta_rows(db_path) == before
+
+        cfg = self._effective_config()
+        assert cfg.embedding.provider == " ONNX "
+        with pytest.raises(ConfigError):
+            create_embedder(cfg.embedding)
+
+        monkeypatch.delenv("MEMTOMEM_EMBEDDING__PROVIDER")
+        clean_cfg = self._effective_config()
+        mismatch, stored, coverage = self._reopen(db_path, clean_cfg)
+        assert mismatch is None, mismatch
+        assert stored["provider"] == "onnx"
+        assert coverage == {"total": 1, "with_dense": 1}
+
+    def test_empty_model_for_real_provider_leaves_existing_store_untouched(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An incomplete effective identity with no diagnostics must still block reset.
+
+        ``mm init --preset english --provider ollama --model ""`` records no
+        ``load_diagnostics`` entry yet leaves ``effective.model`` empty; the guard
+        must check completeness unconditionally instead of stamping an incomplete
+        or mismatched store.
+        """
+        import asyncio
+
+        from click.testing import CliRunner
+
+        from memtomem.cli.init_cmd import init
+        from memtomem.config import EmbeddingConfig, Mem2MemConfig, embedding_policy_fingerprint
+        from memtomem.config_signature import build_fresh_config
+
+        home = self._wizard_home(monkeypatch, tmp_path)
+        db_path = home / ".memtomem" / "memtomem.db"
+        onnx_cfg = Mem2MemConfig(
+            embedding=EmbeddingConfig(provider="onnx", model="multilingual-e5-small", dimension=384)
+        )
+        asyncio.run(
+            self._seed_db(
+                db_path,
+                "onnx",
+                "multilingual-e5-small",
+                384,
+                policy_fingerprint=embedding_policy_fingerprint(onnx_cfg.embedding),
+                max_sequence_tokens=onnx_cfg.embedding.max_sequence_tokens,
+                content="existing onnx memo",
+                embedding=[0.01] * 384,
+            )
+        )
+        before = self._meta_rows(db_path)
+        memory_dir = home / "memories"
+
+        result = CliRunner().invoke(
+            init,
+            ["--preset", "english", "--provider", "ollama", "--model", "", "--mcp", "skip"],
+            input=f"{memory_dir}\ny\ny\n",
+        )
+
+        assert result.exit_code == 0, result.output
+        assert "left untouched" in result.output
+        assert "incomplete" in result.output
+        assert "Vector index reset" not in result.output
+        assert self._meta_rows(db_path) == before
+
+        cfg = build_fresh_config(migrate=False, strict_overrides=False, quiet=True)
+        assert cfg.embedding.provider == "ollama"
+        assert cfg.embedding.model == ""
+        assert not [d for d in cfg.load_diagnostics if d.section == "embedding"]
+
+        mismatch, stored, coverage = self._reopen(db_path, onnx_cfg)
+        assert mismatch is None, mismatch
+        assert stored["provider"] == "onnx"
+        assert stored["model"] == "multilingual-e5-small"
+        assert coverage == {"total": 1, "with_dense": 1}
 
 
 class TestInitialSeedThreshold:

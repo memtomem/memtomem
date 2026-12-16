@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import math
 import os
+import pathlib
 import re
 import stat
 from collections.abc import Iterable, Iterator, Mapping
@@ -1697,6 +1698,9 @@ FIELD_CONSTRAINTS: dict[str, dict] = {
         "type": list,
         "item_type": str,
         "write_validator": _validate_supported_extensions_write,
+        # config.json saved this frozenset field as its repr before
+        # ``_json_default`` handled sets; only the file loader reads that shape.
+        "reads_saved_set_repr": True,
     },
     "indexing.auto_discover": {"type": bool},
     "indexing.auto_summarize": {"type": bool},
@@ -1743,6 +1747,34 @@ FIELD_CONSTRAINTS: dict[str, dict] = {
     "session_trace.payload_mode": {"type": str, "allowed": {"metadata", "redacted", "full"}},
     "session_trace.max_payload_chars": {"type": int, "min": 1},
 }
+
+
+_SAVED_SET_REPR = re.compile(r"(?:frozenset|set)\((\{.*\})?\)", re.DOTALL)
+
+
+def _parse_saved_set_repr(value: str) -> list[str] | None:
+    """Return the strings of a saved ``frozenset(...)`` repr, or ``None``.
+
+    Only a literal set of strings is accepted (``ast.literal_eval``, no code
+    runs); anything else is ``None`` and takes the normal list parsing.
+    """
+    match = _SAVED_SET_REPR.fullmatch(value)
+    if match is None:
+        return None
+    if match.group(1) is None:
+        return []
+    import ast
+
+    try:
+        parsed = ast.literal_eval(match.group(1))
+    except Exception:
+        # literal_eval fails in many ways on hostile text (ValueError,
+        # TypeError, OverflowError, RecursionError, ...); any failure means
+        # "not a saved repr" and the value takes the normal list parsing.
+        return None
+    if not isinstance(parsed, set) or not all(isinstance(item, str) for item in parsed):
+        return None
+    return sorted(parsed)
 
 
 def _split_scalar_list_string(value: str) -> list[object]:
@@ -1880,7 +1912,17 @@ def coerce_and_validate(
             if expected_len is not None and len(coerced) != expected_len:
                 raise ValueError(f"expected length {expected_len}, got {len(coerced)}")
         else:
-            if isinstance(value, str):
+            recovered = (
+                _parse_saved_set_repr(value.strip())
+                if isinstance(value, str)
+                and not for_write
+                and constraint.get("reads_saved_set_repr")
+                else None
+            )
+            parts: list[object]
+            if recovered is not None:
+                parts = list(recovered)
+            elif isinstance(value, str):
                 parts = _split_scalar_list_string(value)
             elif isinstance(value, (list, tuple)):
                 parts = list(value)
@@ -3449,6 +3491,42 @@ _PROJECT_SCOPE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("project_local", re.compile(r"/\.memtomem/memories\.local(?:/|$)")),
     ("project_shared", re.compile(r"/\.memtomem/memories(?:/|$)")),
 )
+# Lookahead keeps the trailing ``/`` available as the start of a deeper nested
+# marker (e.g. ``/.memtomem/memories/.memtomem/memories.local``).
+_PROJECT_SCOPE_INNERMOST_RE = re.compile(r"/\.memtomem/(memories\.local|memories)(?=/|$)")
+
+
+def _innermost_project_marker(path: str | Path) -> tuple[str, Path] | None:
+    """Return ``(scope, project_root)`` for the innermost canonical marker in ``path``."""
+    raw = str(path)
+    s = raw.replace("\\", "/").rstrip("/")
+    last: re.Match[str] | None = None
+    for m in _PROJECT_SCOPE_INNERMOST_RE.finditer(s):
+        if m.start() > 0:
+            last = m
+    if last is None:
+        return None
+    scope = "project_local" if last.group(1) == "memories.local" else "project_shared"
+    return (scope, Path(raw[: last.start()]))
+
+
+def _leftmost_project_marker(s: str, path: str | Path) -> tuple[str, Path] | None:
+    """Return ``(scope, project_root)`` using ``_PROJECT_SCOPE_PATTERNS`` order."""
+    for scope_name, pat in _PROJECT_SCOPE_PATTERNS:
+        m = pat.search(s)
+        if m is None:
+            continue
+        memtomem_idx = m.start()
+        if memtomem_idx <= 0:
+            continue
+        return (scope_name, Path(str(path)[:memtomem_idx]))
+    return None
+
+
+def registered_root_tier(root: Path) -> str | None:
+    """The tier ``root`` names by its innermost canonical marker, or ``None``."""
+    marker = _innermost_project_marker(root)
+    return None if marker is None else marker[0]
 
 
 def resolve_registered_project_dir(d: Path | str) -> Path:
@@ -3530,35 +3608,39 @@ def classify_scope(
     (#3191). The registered roots are still resolved here.
     """
     s = str(path).replace("\\", "/").rstrip("/")
-    for scope_name, pat in _PROJECT_SCOPE_PATTERNS:
-        m = pat.search(s)
-        if m is None:
-            continue
-        # Project root is everything before ``/.memtomem/...``.
-        memtomem_idx = m.start()
-        if memtomem_idx <= 0:
-            continue
-        project_root = Path(str(path)[:memtomem_idx])
-        registered_roots = resolved_roots
-        if registered_roots is None and project_memory_dirs is not None:
-            registered_roots = resolve_project_memory_dirs(project_memory_dirs)
-        if registered_roots is not None:
-            if resolved:
+    if not any(m.start() > 0 for m in _PROJECT_SCOPE_INNERMOST_RE.finditer(s)):
+        return ("user", None)
+    registered_roots = resolved_roots
+    if registered_roots is None and project_memory_dirs is not None:
+        registered_roots = resolve_project_memory_dirs(project_memory_dirs)
+    if registered_roots is not None:
+        if resolved:
+            resolved_path = Path(str(path))
+        else:
+            try:
+                resolved_path = Path(str(path)).expanduser().resolve()
+            except OSError:
                 resolved_path = Path(str(path))
-            else:
-                try:
-                    resolved_path = Path(str(path)).expanduser().resolve()
-                except OSError:
-                    resolved_path = Path(str(path))
-            # The path qualifies if any registered project_memory_dir is
-            # an ancestor (the registered dir is the ``memories[/.local]``
-            # subdir, so ``path`` must live at or under it).
-            if not any(
-                resolved_path == r or _is_strictly_under(resolved_path, r) for r in registered_roots
-            ):
-                return ("user", None)
-        return (scope_name, project_root)
-    return ("user", None)
+        # Pick the deepest matching registered root component-for-component
+        # (case/Unicode aliases stay ``user`` here so they cannot key one file
+        # twice; #3980). That root's own innermost tier marker decides the
+        # scope, so a ``project_shared`` tier registered inside a
+        # ``project_local`` tier classifies as ``project_shared``.
+        matching = [
+            r
+            for r in registered_roots
+            if resolved_path == r or _is_strictly_under(resolved_path, r)
+        ]
+        if not matching:
+            return ("user", None)
+        owner = max(matching, key=lambda r: len(r.parts))
+        owned = _innermost_project_marker(owner)
+        if owned is not None:
+            return owned
+        fallback = _leftmost_project_marker(s, path)
+        return fallback if fallback is not None else ("user", None)
+    innermost = _innermost_project_marker(path)
+    return innermost if innermost is not None else ("user", None)
 
 
 def _is_strictly_under(child: Path, parent: Path) -> bool:
@@ -3883,6 +3965,10 @@ def _json_default(obj: object) -> object:
         return obj.model_dump(mode="json")
     if isinstance(obj, Path):
         return _portable_path_str(obj)
+    if isinstance(obj, (set, frozenset)):
+        # A list the loader reads back; str() would save the repr
+        # (``indexing.supported_extensions`` is a frozenset).
+        return sorted(obj, key=str)
     return str(obj)
 
 
@@ -4198,8 +4284,16 @@ def _registration_list(existing: dict[str, Any], path: Path) -> list[object]:
     return list(loaded.indexing.project_memory_dirs)
 
 
-def _resolved_dirs(dirs: Iterable[object]) -> set[Path]:
-    return {Path(str(d)).expanduser().resolve() for d in dirs if isinstance(d, (str, Path))}
+def _resolved_dirs(dirs: Iterable[object]) -> set[str]:
+    """Resolve directory entries to case-preserving strings.
+
+    Keyed by ``str`` rather than ``Path`` because ``WindowsPath`` equality and
+    hashing fold case even on directories with per-directory case sensitivity
+    enabled (#4091).
+    """
+    return {
+        str(Path(str(d)).expanduser().resolve()) for d in dirs if isinstance(d, (str, pathlib.Path))
+    }
 
 
 def project_memory_dir_registered(target_dir: Path, config_path: Path | None = None) -> bool:
@@ -4213,7 +4307,7 @@ def project_memory_dir_registered(target_dir: Path, config_path: Path | None = N
     resolved = canonical_project_tier_dir(target_dir)
     path = config_path if config_path is not None else _override_path()
     existing = _read_registration_config(path)
-    return resolved in _resolved_dirs(_registration_list(existing, path))
+    return str(resolved) in _resolved_dirs(_registration_list(existing, path))
 
 
 def register_project_memory_dir(target_dir: Path, config_path: Path | None = None) -> bool:
@@ -4252,7 +4346,7 @@ def register_project_memory_dir(target_dir: Path, config_path: Path | None = Non
         indexing = existing["indexing"]
         effective = _registration_list(existing, path)
         registered = _resolved_dirs(effective)
-        if resolved in registered:
+        if str(resolved) in registered:
             return False
 
         effective.append(resolved)

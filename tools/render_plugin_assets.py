@@ -28,6 +28,15 @@ CURSOR_MARKETPLACE = ROOT / ".cursor-plugin" / "marketplace.json"
 # Not `packages/memtomem-openclaw-plugin/`, which .gitignore keeps for a native plugin.
 OPENCLAW_ROOT = ROOT / "packages" / "memtomem-openclaw-bundle"
 HERMES_MEMORY_ROOT = ROOT / "packages" / "memtomem-hermes-memory"
+PROJECT_WORKFLOWS_GUIDE = ROOT / "docs" / "guides" / "project-workflows.md"
+
+_GUIDE_VERSIONS_START = "<!-- plugin-versions:start -->"
+_GUIDE_VERSIONS_END = "<!-- plugin-versions:end -->"
+_GUIDE_VERSIONS_BLOCK = re.compile(
+    rf"(?m)^{re.escape(_GUIDE_VERSIONS_START)}\n(?:.*?\n)?{re.escape(_GUIDE_VERSIONS_END)}$",
+    re.DOTALL,
+)
+_GUIDE_PLUGINS = ("claude", "codex", "opencode", "kimi", "antigravity", "cursor")
 
 # Workflow sources may carry scope variants: a host that starts the server inside the
 # user's project renders the `project` blocks, one that starts it elsewhere (no project
@@ -508,6 +517,32 @@ def _hermes_memory_manifest(contract: dict) -> str:
     )
 
 
+def _render_project_workflows_guide(guide_text: str, contract: dict) -> str:
+    """Replace the contract-version block between marker comments in project-workflows.md."""
+    if guide_text.count(_GUIDE_VERSIONS_START) != 1 or guide_text.count(_GUIDE_VERSIONS_END) != 1:
+        raise ValueError(
+            f"{PROJECT_WORKFLOWS_GUIDE.name} must contain exactly one "
+            f"{_GUIDE_VERSIONS_START} / {_GUIDE_VERSIONS_END} block"
+        )
+    matches = list(_GUIDE_VERSIONS_BLOCK.finditer(guide_text))
+    if len(matches) != 1:
+        raise ValueError(
+            f"{PROJECT_WORKFLOWS_GUIDE.name} has malformed "
+            f"{_GUIDE_VERSIONS_START} / {_GUIDE_VERSIONS_END} markers"
+        )
+    core_version = contract["core"]["version"]
+    plugins = contract["plugins"]
+    pins = " · ".join(f"`{plugin}` {plugins[f'{plugin}_version']}" for plugin in _GUIDE_PLUGINS)
+    replacement = (
+        f"{_GUIDE_VERSIONS_START}\n"
+        f"memtomem `{core_version}` and these plugin versions:\n"
+        f"{pins}.\n"
+        f"{_GUIDE_VERSIONS_END}"
+    )
+    match = matches[0]
+    return guide_text[: match.start()] + replacement + guide_text[match.end() :]
+
+
 def expected_files() -> dict[Path, str]:
     contract = tomllib.loads(CONTRACT.read_text(encoding="utf-8"))
     files: dict[Path, str] = {
@@ -542,6 +577,9 @@ def expected_files() -> dict[Path, str]:
         OPENCLAW_ROOT / ".codex-plugin" / "plugin.json": _openclaw_bundle_manifest(contract),
         OPENCLAW_ROOT / ".mcp.json": _openclaw_mcp_config(contract),
         OPENCLAW_ROOT / "openclaw.plugin.json": _openclaw_catalog_manifest(),
+        PROJECT_WORKFLOWS_GUIDE: _render_project_workflows_guide(
+            PROJECT_WORKFLOWS_GUIDE.read_text(encoding="utf-8"), contract
+        ),
     }
     for workflow in contract["workflows"]:
         body = _workflow_body(workflow["id"], "project")

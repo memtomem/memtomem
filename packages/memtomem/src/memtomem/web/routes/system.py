@@ -297,7 +297,9 @@ async def get_bootstrap_state(request: Request) -> dict[str, Any]:
         read_only_memory_dirs = [
             str(Path(p).expanduser().resolve()) for p in config.indexing.read_only_memory_dirs
         ]
-        db_path = str(Path(config.storage.sqlite_path).expanduser().resolve())
+        from memtomem.storage.sqlite_helpers import open_storage_db_path
+
+        db_path = str(open_storage_db_path(storage, config.storage.sqlite_path))
         from memtomem.errors import ProjectDirUnavailable
         from memtomem.runtime.project_context import _resolve_project_context_from_dirs
 
@@ -313,6 +315,10 @@ async def get_bootstrap_state(request: Request) -> dict[str, Any]:
 
     if not configured:
         stage = "unconfigured"
+    elif getattr(request.app.state, "started_unconfigured", False):
+        # ``mm init`` ran after this server started: its storage and embedder
+        # were built without that config, and hot reload does not rebuild them.
+        stage = "restart_required"
     elif startup_state != "ready" or storage is None:
         stage = "startup_unavailable"
     elif mismatch:

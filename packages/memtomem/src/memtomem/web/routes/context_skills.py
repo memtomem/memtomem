@@ -420,7 +420,11 @@ async def create_skill(
                 with abandon_sync_on_exit():
                     await asyncio.to_thread(_create_locked)
     except TimeoutError:
-        raise _error(503, "busy", "Skill create timed out — another sync may be in progress")
+        raise _error(
+            503,
+            "busy",
+            "Skill create timed out — another gateway operation or edit to this item may be in progress",
+        )
     except SwapRecoveryError as exc:
         raise _swap_recovery_error(exc, project_root) from exc
     return {"name": body.name, "canonical_path": _safe_rel(skill_dir, project_root)}
@@ -539,7 +543,11 @@ async def update_skill(
                 with abandon_sync_on_exit():
                     status, mtime_ns = await asyncio.to_thread(_update_locked)
     except TimeoutError:
-        raise _error(503, "busy", "Skill update timed out — another sync may be in progress")
+        raise _error(
+            503,
+            "busy",
+            "Skill update timed out — another gateway operation or edit to this item may be in progress",
+        )
     except SwapRecoveryError as exc:
         raise _swap_recovery_error(exc, project_root) from exc
     if status == "gone":
@@ -714,7 +722,11 @@ async def delete_skill(
                 with abandon_sync_on_exit():
                     gate_envelope, removed, skipped = await asyncio.to_thread(_delete_locked)
     except TimeoutError:
-        raise _error(503, "busy", "Skill delete timed out — another sync may be in progress")
+        raise _error(
+            503,
+            "busy",
+            "Skill delete timed out — another gateway operation or edit to this item may be in progress",
+        )
     except SwapRecoveryError as exc:
         raise _swap_recovery_error(exc, project_root) from exc
 
@@ -930,7 +942,9 @@ async def sync_skills(
                     project_root, target_scope, force_unsafe=force_unsafe, generators=generators
                 )
     except TimeoutError:
-        raise _error(503, "busy", "Skills push timed out — another sync may be in progress")
+        raise _error(
+            503, "busy", "Skills push timed out — another gateway operation may be in progress"
+        )
 
 
 # ── Import (reverse sync) ───────────────────────────────────────────────
@@ -1061,7 +1075,9 @@ async def import_skills(
                 return gate
         result = await _run(dry=dry_run)
     except TimeoutError:
-        raise _error(503, "busy", "Skills pull timed out — another sync may be in progress")
+        raise _error(
+            503, "busy", "Skills pull timed out — another gateway operation may be in progress"
+        )
     except click.ClickException as exc:
         # The import engine's only ClickException is the project_shared Gate A
         # privacy hard-abort (ADR-0011 §5 — no force bypass; _gate_a.py). Render
@@ -1141,7 +1157,9 @@ async def import_skill(
                 return gate
         result = await _run(dry=False)
     except TimeoutError:
-        raise _error(503, "busy", "Skill pull timed out — another sync may be in progress")
+        raise _error(
+            503, "busy", "Skill pull timed out — another gateway operation may be in progress"
+        )
     except click.ClickException as exc:
         # project_shared Gate A privacy block → 422 (see import_skills).
         raise HTTPException(422, PRIVACY_BLOCK_IMPORT_DETAIL) from exc
@@ -1232,7 +1250,9 @@ async def import_skill_to_user(
                 return gate
         result = await _run(dry=False)
     except TimeoutError:
-        raise _error(503, "busy", "Skill pull timed out — another sync may be in progress")
+        raise _error(
+            503, "busy", "Skill pull timed out — another gateway operation may be in progress"
+        )
     except click.ClickException as exc:
         # Defensive: the user dest is force-bypassable, so Gate A raises a
         # ClickException only on a project_shared dest — which this route never

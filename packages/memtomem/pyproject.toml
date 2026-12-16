@@ -1,6 +1,6 @@
 [project]
 name = "memtomem"
-version = "0.7.17"
+version = "0.7.18"
 description = "Local-first long-term memory for AI coding agents, kept as Markdown you own. Hybrid keyword + semantic search via MCP."
 authors = [
     {name = "DAPADA Inc.", email = "contact@dapada.co.kr"},
@@ -170,7 +170,8 @@ memtomem-server = "memtomem._server_entry:main"
 memtomem-web = "memtomem.web.app:main"
 
 [project.urls]
-Homepage = "https://github.com/memtomem/memtomem"
+Homepage = "https://memtomem.com/ltm/"
+Documentation = "https://memtomem.com/ltm/overview/"
 Repository = "https://github.com/memtomem/memtomem"
 Issues = "https://github.com/memtomem/memtomem/issues"
 

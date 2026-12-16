@@ -161,6 +161,27 @@ class TestCliAddTagIsolation:
         assert not (await comp.index_engine.index_file(target, force=True)).errors
         assert await _part_tags(comp, target) == {"beta"}
 
+    @pytest.mark.asyncio
+    async def test_heading_led_entry_tags_survive_a_forced_reindex(self, cli_comp):
+        """An entry opening with ``## `` carries its header directly under that
+        heading (#2762), so its tags and sub-heading tags survive a rebuild
+        without leaking into the preceding entry."""
+        comp, _ = cli_comp
+        await _add(f"## Earlier\n\n{_ALPHA}", None, ["alpha"], "shared.md")
+        await _add(f"## Mine\n\n{_PARTED}", None, ["beta"], "shared.md")
+
+        target = await _only_source(comp)
+        assert not (await comp.index_engine.index_file(target, force=True)).errors
+
+        assert await _part_tags(comp, target) == {"beta"}
+        tags = await _tags_by_entry(comp, target, _ALPHA)
+        assert tags == {_ALPHA: {"alpha"}}
+        earlier = next(
+            c for c in await comp.storage.list_chunks_by_source(target) if _ALPHA in c.content
+        )
+        assert "> created:" not in earlier.content
+        assert "> tags:" not in earlier.content
+
 
 _PARTED = "\n\n".join(
     f"### Part {i}\n\n" + " ".join(f"part{i}-word{j}" for j in range(400)) for i in range(3)

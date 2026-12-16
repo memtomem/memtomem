@@ -780,12 +780,18 @@ async def _mutate_file_and_reindex(
         )
         if preflight.rejection is not None:
             rejection = await app.index_engine.refuse_mutation(source_file, preflight)
+            # Holding hides the file's older chunks from search, session entity
+            # derivation, and summary provenance, so a held source invalidates the
+            # captured session's completeness just like a completed rewrite (#3941).
+            if rejection.held:
+                await flag_untracked_write(app, provenance_session_id)
             app.search_pipeline.invalidate_cache()
             return None, rejection.mutation_detail(
                 f"mem_{op}", outcome="not_written", surface="mcp"
             )
         if preflight.relinked:
-            await app.index_engine.hold_relinked_mutation(source_file, preflight)
+            if await app.index_engine.hold_relinked_mutation(source_file, preflight):
+                await flag_untracked_write(app, provenance_session_id)
         blocker = preflight.blocker(f"mem_{op}", source_file.name, needs_valve=force_unsafe)
         if blocker is not None:
             return None, blocker
@@ -1519,6 +1525,7 @@ async def _mem_add_core(
     # both. ``lock_held=True`` skips index_file's nested sidecar acquire.
     from memtomem.context._atomic import (
         _CRUD_SIDECAR_LOCK_BUDGET_S,
+        AppendLockError,
         async_writable_memory_file_lock,
     )
 
@@ -1559,6 +1566,7 @@ async def _mem_add_core(
                         app.get_memory_file_lock(target),
                         async_writable_memory_file_lock(
                             target,
+                            resolved_append=True,
                             timeout=_CRUD_SIDECAR_LOCK_BUDGET_S,
                         ),
                     ):
@@ -1760,6 +1768,8 @@ async def _mem_add_core(
                                     "(retry blocks until TTL)",
                                     exc_info=True,
                                 )
+                except AppendLockError as exc:
+                    return await refused(f"Error: {exc}")
                 except TimeoutError as exc:
                     if appended_durable:
                         # Raised, not returned: callers read ``stats is None`` as
@@ -2937,6 +2947,7 @@ async def mem_batch_add(
     # these entries, same as the single-entry mem_add path above.
     from memtomem.context._atomic import (
         _CRUD_SIDECAR_LOCK_BUDGET_S,
+        AppendLockError,
         async_writable_memory_file_lock,
     )
 
@@ -2970,6 +2981,7 @@ async def mem_batch_add(
                         app.get_memory_file_lock(target),
                         async_writable_memory_file_lock(
                             target,
+                            resolved_append=True,
                             timeout=_CRUD_SIDECAR_LOCK_BUDGET_S,
                         ),
                     ):
@@ -3143,6 +3155,8 @@ async def mem_batch_add(
                                     "pending (retry blocks until TTL)",
                                     exc_info=True,
                                 )
+                except AppendLockError as exc:
+                    return await refused(f"Error: {exc}")
                 except TimeoutError:
                     # A reply, not a raise, so the handler around the loop never
                     # sees it: flag here, before the ticket is released.

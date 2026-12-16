@@ -193,7 +193,11 @@ async def install_asset(
             async with _gateway_lock:
                 result = await asyncio.to_thread(_run)
     except TimeoutError:
-        raise _error(503, "busy", "install timed out — another sync may be in progress")
+        raise _error(
+            503,
+            "busy",
+            "install timed out — another gateway operation or project write may be in progress",
+        )
     except WikiNotFoundError as exc:
         raise _wiki_absent(exc) from exc
     except WikiUnbornHeadError as exc:
@@ -305,7 +309,11 @@ async def update_asset(
             async with _gateway_lock:
                 result = await asyncio.to_thread(_run)
     except TimeoutError:
-        raise _error(503, "busy", "update timed out — another sync may be in progress")
+        raise _error(
+            503,
+            "busy",
+            "update timed out — another gateway operation or project write may be in progress",
+        )
     except WikiNotFoundError as exc:
         raise _wiki_absent(exc) from exc
     except WikiUnbornHeadError as exc:
