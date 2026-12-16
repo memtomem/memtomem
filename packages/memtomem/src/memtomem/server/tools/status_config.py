@@ -1892,11 +1892,18 @@ async def _revert_to_stored_locked(
     # explicit, so ``memory_dirs`` and the other lists keep their identity.
     prior_embedding = _ConfigSectionSnapshot(embedding)
     prior_indexing = _ConfigSectionSnapshot(indexing)
-    prior_policy = (storage._embedding_policy_fingerprint, storage._embedding_max_sequence_tokens)
+    prior_identity = (
+        storage._embedding_provider,
+        storage._embedding_model,
+        storage._embedding_policy_fingerprint,
+        storage._embedding_max_sequence_tokens,
+    )
     prior_budget = storage._chunk_budget_config
     _adopt_section(embedding, restamped)
     for name in PROFILE_INDEXING_FIELDS:
         object.__setattr__(indexing, name, getattr(restamped_indexing, name))
+    storage._embedding_provider = stored["provider"]
+    storage._embedding_model = stored["model"]
     storage._embedding_policy_fingerprint = stored_policy
     storage._embedding_max_sequence_tokens = stored_max_tokens
     # What ``configure_chunk_budget`` stores, set here so the rollback below
@@ -1953,7 +1960,12 @@ async def _revert_to_stored_locked(
     except BaseException:
         prior_embedding.restore()
         prior_indexing.restore()
-        storage._embedding_policy_fingerprint, storage._embedding_max_sequence_tokens = prior_policy
+        (
+            storage._embedding_provider,
+            storage._embedding_model,
+            storage._embedding_policy_fingerprint,
+            storage._embedding_max_sequence_tokens,
+        ) = prior_identity
         storage._chunk_budget_config = prior_budget
         # Only unpublished resources belong to this rollback. The pipeline
         # owns its reranker once built; closing both would double-close it.

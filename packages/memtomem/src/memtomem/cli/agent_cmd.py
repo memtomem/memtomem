@@ -492,6 +492,7 @@ async def _run_share(chunk_id: str, target: str, force_unsafe: bool = False) -> 
 
         from memtomem.context._atomic import (
             _CRUD_SIDECAR_LOCK_BUDGET_S,
+            AppendLockError,
             async_writable_memory_file_lock,
         )
 
@@ -507,7 +508,9 @@ async def _run_share(chunk_id: str, target: str, force_unsafe: bool = False) -> 
 
             raise click.ClickException(READ_ONLY_TARGET_DETAIL)
         try:
-            async with async_writable_memory_file_lock(path, timeout=_CRUD_SIDECAR_LOCK_BUDGET_S):
+            async with async_writable_memory_file_lock(
+                path, resolved_append=True, timeout=_CRUD_SIDECAR_LOCK_BUDGET_S
+            ):
                 # #2488: an excluded target would take the append and re-index to
                 # zeroed stats. Ahead of the overridable mix refusal.
                 if comp.index_engine.is_excluded(path):
@@ -587,6 +590,8 @@ async def _run_share(chunk_id: str, target: str, force_unsafe: bool = False) -> 
                             "mm agent share", outcome="appended", surface="cli"
                         ).removeprefix("Error: ")
                     ) from exc
+        except AppendLockError as exc:
+            raise click.ClickException(str(exc)) from exc
         except TimeoutError as exc:
             raise click.ClickException(
                 f"{path} is locked by another process (another server or migrate in flight); retry."

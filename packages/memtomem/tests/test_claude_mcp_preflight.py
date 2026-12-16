@@ -318,7 +318,9 @@ def test_disabled_and_other_project_plugins_do_not_supply_connection(
 
 def test_disabled_manual_preserved_and_not_replaced(sandbox):
     manual(sandbox, local_extra={"disabledMcpServers": ["memtomem"]})
-    assert checks.inspect_claude_mcp().exit_code == 0
+    report = checks.inspect_claude_mcp()
+    assert report.exit_code == 0
+    assert not any(f.get("coverage_warning") for f in report.findings)
     with pytest.raises(click.exceptions.Exit):
         checks.preflight()
     plugin(sandbox)
@@ -472,6 +474,7 @@ def test_init_preserves_existing_connection_and_initializes_store(
     )
     assert result.exit_code == 0, result.output
     assert "additional MCP registration skipped" in result.output
+    assert result.output.count("MEMTOMEM_EXTRA_TOOLS") == (1 if existing == "manual" else 0)
     assert (sandbox.home / ".memtomem/config.json").is_file()
     assert not (sandbox.project / ".mcp.json").exists()
     assert all(p.read_bytes() == value for p, value in original.items())
@@ -779,6 +782,7 @@ def test_init_with_skills_only_plugin(sandbox, mode):
     )
     assert result.exit_code == 0, result.output
     assert "additional MCP registration skipped" in result.output
+    assert result.output.count("MEMTOMEM_EXTRA_TOOLS") == 1
 
 
 @pytest.mark.parametrize("state", ["pending", "unknown"])
@@ -991,3 +995,81 @@ def test_disabled_local_directory_plugin_stays_disabled(sandbox):
     report = checks.inspect_claude_mcp()
     assert report.exit_code == 0
     assert "plugin_disabled" in codes(report)
+
+
+@pytest.mark.parametrize("scope", ["user", "local", "project"])
+def test_coverage_setting_is_independent_of_launch_match(sandbox, scope):
+    manual(
+        sandbox,
+        scope=scope,
+        entry={
+            "command": "uvx",
+            "args": ["--isolated", "--from", "memtomem[all]", "memtomem-server"],
+            "env": {"MEMTOMEM_EXTRA_TOOLS": "mem_update_coverage_old,private"},
+        },
+    )
+    result = CliRunner().invoke(cli, ["doctor", "--claude-mcp", "--json"])
+    assert result.exit_code == 1  # pre-existing prospective plugin risk
+    finding = next(
+        f for f in json.loads(result.output)["findings"] if f["code"] == "manual_registration"
+    )
+    assert "MEMTOMEM_EXTRA_TOOLS" in finding["coverage_warning"]
+    assert "private" not in result.output
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        None,
+        [],
+        {"MEMTOMEM_EXTRA_TOOLS": 42},
+        {"MEMTOMEM_EXTRA_TOOLS": "other, mem_update_coverage , more"},
+    ],
+)
+def test_no_hint_for_invalid_or_present_setting(sandbox, env):
+    manual(sandbox, entry={"command": "memtomem-server", "env": env})
+    assert not any(f.get("coverage_warning") for f in checks.inspect_claude_mcp().findings)
+
+
+def test_plain_doctor_checks_files_without_client_inventory(sandbox, monkeypatch):
+    monkeypatch.setenv("CODEX_HOME", str(sandbox.home))
+    monkeypatch.setenv("KIMI_CODE_HOME", str(sandbox.home))
+    monkeypatch.setenv("MEMTOMEM_EXTRA_TOOLS", "mem_update_coverage")
+    entry = {"command": "memtomem-server"}
+    write(sandbox.project / ".mcp.json", {"mcpServers": {"memtomem": entry}})
+    write(
+        sandbox.home / "mcp.json",
+        {"mcpServers": {"memtomem": entry, "other": {"command": "other"}}},
+    )
+    config = sandbox.home / "config.toml"
+    config.write_text(
+        '[mcp_servers.memtomem]\ncommand="memtomem-server"\n[mcp_servers.memtomem.tools.read]\napproval_mode="auto"\n',
+        encoding="utf-8",
+    )
+    original = config.read_bytes()
+    result = CliRunner().invoke(cli, ["doctor", "--json"])
+    assert result.exit_code == 0, result.output
+    check = next(
+        c for c in json.loads(result.output)["checks"] if c["name"] == "mcp-update-coverage"
+    )
+    assert check["status"] == "warn"
+    assert check["detail"].count("MEMTOMEM_EXTRA_TOOLS") == 3
+    assert ".mcp.json" in check["detail"] and "Kimi Code" in check["detail"]
+    assert "[mcp_servers.memtomem.env]" in check["detail"]
+    assert sandbox.calls == []
+    assert config.read_bytes() == original
+
+
+def test_init_already_exists_race_shows_hint_once(sandbox, monkeypatch, capsys):
+    from .test_init_cmd import _make_init_state
+
+    state = _make_init_state(sandbox.home)
+    state["mcp_choice"] = 1
+
+    def register(*args, **kwargs):
+        manual(sandbox)
+        return SimpleNamespace(returncode=1, stderr="already exists")
+
+    monkeypatch.setattr(init_cmd, "_run", register)
+    init_cmd._write_config_and_summary(state, sandbox.home)
+    assert capsys.readouterr().out.count("MEMTOMEM_EXTRA_TOOLS") == 1
