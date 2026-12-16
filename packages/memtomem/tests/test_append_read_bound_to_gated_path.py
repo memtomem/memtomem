@@ -716,6 +716,38 @@ async def test_mem_add_does_not_create_entries_through_a_link_before_lock(
     assert not target.exists()
 
 
+@pytest.mark.parametrize("relinked_to", ["other.md", "note.md"], ids=["other file", "loop"])
+@pytest.mark.parametrize("tool", ["mem_add", "mem_batch_add"])
+async def test_the_in_process_append_lock_is_the_gated_file_s(
+    bm25_only_components, monkeypatch, tool, relinked_to
+):
+    """A link swapped in after the gates does not move the L1 lock to its target (#4161)."""
+    comp, mem_dir = bm25_only_components
+    target = mem_dir.resolve() / "note.md"
+    app = AppContext.from_components(comp)
+    gated_lock = app.get_memory_file_lock(target)
+    real = AppContext.get_memory_file_lock
+    taken = []
+
+    def relink_then_lock(self, path):
+        if not taken:
+            _link_or_skip(target, mem_dir / relinked_to)
+        taken.append(real(self, path))
+        return taken[-1]
+
+    monkeypatch.setattr(AppContext, "get_memory_file_lock", relink_then_lock)
+    if tool == "mem_add":
+        result = await memory_crud.mem_add(content=_ENTRY, file=str(target), ctx=StubCtx(app))
+    else:
+        result = await memory_crud.mem_batch_add(
+            entries=[{"key": "k", "value": _ENTRY}], file=str(target), ctx=StubCtx(app)
+        )
+
+    assert taken == [gated_lock]
+    assert result.startswith("Error:"), result
+    assert not (mem_dir / "other.md").exists()
+
+
 @posix_walk
 async def test_append_locks_keep_the_gated_key_when_the_leaf_changes(tmp_path):
     target = (tmp_path / "note.md").resolve()

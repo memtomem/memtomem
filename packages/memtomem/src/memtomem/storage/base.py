@@ -337,6 +337,7 @@ class StorageBackend(Protocol):
         *,
         exhaustive: bool = False,
         escalate: bool = True,
+        path_visibility: bool = False,
         deadline: float | None = None,
     ) -> list[SearchResult]: ...
 

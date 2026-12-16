@@ -437,7 +437,16 @@ class AppContext:
         filesystems the fold merely makes two genuinely distinct files
         share a lock — needless serialization, never corruption.
         """
-        return str(path.expanduser().resolve()).casefold()
+        return AppContext.resolved_memory_file_lock_key(path.expanduser().resolve())
+
+    @staticmethod
+    def resolved_memory_file_lock_key(path: Path) -> str:
+        """:meth:`memory_file_lock_key` for a path that is already resolved.
+
+        An append passes the path its gates judged. Resolving it again would
+        follow a link swapped in since, and key the link's target (#4161).
+        """
+        return str(path).casefold()
 
     def get_memory_file_lock(self, path: Path | str) -> asyncio.Lock:
         """Return the per-file ``asyncio.Lock`` for ``path`` (issue #1570).
@@ -446,8 +455,9 @@ class AppContext:
         read → rewrite → re-index → rollback span so concurrent MCP CRUD
         tools cannot lose updates or splice over a stale line range.
         ``path`` may be a ``Path`` (canonicalized here) or a ``str`` that
-        MUST already come from :meth:`memory_file_lock_key` — passing a raw
-        string path would silently key a second lock for the same file.
+        MUST already come from :meth:`memory_file_lock_key` or
+        :meth:`resolved_memory_file_lock_key` — passing a raw string path
+        would silently key a second lock for the same file.
         Get-or-create is race-free: a single event loop never suspends
         between the ``dict`` read and write below.
 

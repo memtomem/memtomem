@@ -213,7 +213,15 @@ def config_set(key: str, value: str) -> None:
         _rebuild_fts(cfg, requested=coerced, effective=str(effective))
 
 
-def _rebuild_fts(cfg: Mem2MemConfig, *, requested: str, effective: str) -> None:
+def _rebuild_fts(
+    cfg: Mem2MemConfig,
+    *,
+    requested: str,
+    effective: str,
+    during_init: bool = False,
+    retry_command: str | None = None,
+    fallback_step: str | None = None,
+) -> None:
     """Rebuild the FTS index so stored terms match the tokenizer queries use.
 
     Two things this has to get right, both of which the previous version got
@@ -231,9 +239,10 @@ def _rebuild_fts(cfg: Mem2MemConfig, *, requested: str, effective: str) -> None:
       is what the index must match either way, and an unconditional rebuild is
       what makes re-running the command a working retry after a failure.
     """
+    from memtomem.errors import EmbeddingDimensionMismatchError
     from memtomem.storage.factory import create_storage
 
-    storage = create_storage(cfg)
+    storage = create_storage(cfg, preserve_embedding_policy=during_init)
     # ``cfg`` may carry the requested value while the environment outranks it
     # (see above); the index must be built for the effective one.
     storage.set_fts_tokenizer(effective)
@@ -252,6 +261,9 @@ def _rebuild_fts(cfg: Mem2MemConfig, *, requested: str, effective: str) -> None:
     try:
         count = asyncio.run(_run())
     except Exception as e:  # noqa: BLE001 — the value is saved; report, don't traceback
+        if during_init and isinstance(e, EmbeddingDimensionMismatchError):
+            raise
+        retry_cmd = retry_command or f"mm config set search.tokenizer {requested}"
         click.echo(
             click.style(
                 f"error: search.tokenizer was saved, but the FTS index rebuild failed: {e}",
@@ -261,8 +273,7 @@ def _rebuild_fts(cfg: Mem2MemConfig, *, requested: str, effective: str) -> None:
         click.echo(
             click.style(
                 f"Searches tokenize with {effective} against an index built the old way "
-                f"until a rebuild succeeds. Re-run 'mm config set search.tokenizer "
-                f"{requested}' to retry.",
+                f"until a rebuild succeeds. Re-run '{retry_cmd}' to retry.",
                 fg="red",
             )
         )
@@ -276,12 +287,20 @@ def _rebuild_fts(cfg: Mem2MemConfig, *, requested: str, effective: str) -> None:
     # class of false claim this whole fix is about.
     built = storage.fts_tokenizer_effective
     if built != effective:
+        if fallback_step is not None:
+            retry_step = fallback_step
+        elif during_init:
+            retry_step = (
+                f"Install it and run 'mm config set search.tokenizer {effective}' "
+                f"for a {effective} index."
+            )
+        else:
+            retry_step = f"Install it and re-run this command for a {effective} index."
         click.echo(
             click.style(
                 f"warning: FTS index rebuilt with {built} ({count} chunks) — {effective} "
                 f"is unavailable (not installed), so the rebuild and every query in this "
-                f"process fall back to {built}. Install it and re-run this command for a "
-                f"{effective} index.",
+                f"process fall back to {built}. {retry_step}",
                 fg="yellow",
             )
         )
