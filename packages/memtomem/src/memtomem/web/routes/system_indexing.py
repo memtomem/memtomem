@@ -963,6 +963,7 @@ async def add_memory(
 
     from memtomem.context._atomic import (
         _CRUD_SIDECAR_LOCK_BUDGET_S,
+        AppendLockError,
         async_writable_memory_file_lock,
     )
 
@@ -979,7 +980,9 @@ async def add_memory(
     # no AppContext L1 lock; L2's in-process guard serializes web handlers too.
     # ``lock_held=True`` skips the nested engine acquire.
     try:
-        async with async_writable_memory_file_lock(target, timeout=_CRUD_SIDECAR_LOCK_BUDGET_S):
+        async with async_writable_memory_file_lock(
+            target, resolved_append=True, timeout=_CRUD_SIDECAR_LOCK_BUDGET_S
+        ):
             # #2488: an excluded target would take the append and then re-index
             # to zeroed stats. Ahead of the overridable mix refusal.
             if index_engine.is_excluded(target):
@@ -1036,7 +1039,6 @@ async def add_memory(
                     raise HTTPException(
                         status_code=503, detail=NAMESPACE_LOOKUP_UNAVAILABLE_DETAIL
                     ) from exc
-            target.parent.mkdir(parents=True, exist_ok=True)
             try:
                 _revalidate_add_target(base, target)
             except (OSError, ValueError) as exc:
@@ -1187,6 +1189,8 @@ async def add_memory(
                     # flag of its own — and it rewrites exactly the tag column
                     # search filters on (#2141).
                     search_pipeline.invalidate_cache()
+    except AppendLockError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except TimeoutError as exc:
         raise HTTPException(
             status_code=503, detail="Memory file is locked by another writer; try again."
