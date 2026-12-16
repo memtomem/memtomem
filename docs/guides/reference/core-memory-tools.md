@@ -188,8 +188,10 @@ reindexes files when the filesystem emits modify / create / move events.
 Its queue holds 1,000 events. When a burst overflows it, the watcher rescans
 that root once the burst settles and replays the dropped deletes and move
 sources, so a changed or removed file is not left stale. That rescan walks
-only files that exist; it does not reconcile the whole root. Two cases the
-watcher does NOT cover:
+only files that exist; it does not reconcile the whole root. An edit it has
+deferred for a retry, for example because another process held the file's lock,
+is recorded in the store and tried again when a watcher that covers the file
+next starts on that store. Two cases the watcher does NOT cover:
 
 - **Pre-existing files on disk** when you first configure a `memory_dir`.
   Run `mm index <dir>` (or `mem_index(path="<dir>")`) once to seed them;
