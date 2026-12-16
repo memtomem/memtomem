@@ -343,21 +343,79 @@ async def test_patch_supported_extensions_reaches_the_watcher(
     assert watcher._queue.get_nowait() == home / new_file
 
 
-async def test_patch_supported_extensions_reports_a_watcher_failure(
+async def test_patch_keeps_the_watcher_on_a_config_reloaded_during_the_rebuild(
     home: Path, app, client: AsyncClient
+):
+    watcher = _watch_with(app, app.state.config.indexing)
+
+    async def external_edit_then_read(**_kwargs) -> int:
+        _write_config(
+            home,
+            {
+                "indexing": {"watcher_backend": "native", "supported_extensions": [".rs"]},
+                "search": {"tokenizer": "kiwipiepy"},
+            },
+        )
+        assert (await client.get("/api/config")).status_code == 200
+        return 0
+
+    app.state.storage.rebuild_fts = AsyncMock(side_effect=external_edit_then_read)
+    app.state.storage.fts_tokenizer_effective = "kiwipiepy"
+    app.state.storage.fts_tokenizer = "kiwipiepy"
+
+    resp = await client.patch(
+        "/api/config?persist=true",
+        json={
+            "indexing": {"supported_extensions": [".md", ".go"]},
+            "search": {"tokenizer": "kiwipiepy"},
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    app.state.storage.rebuild_fts.assert_awaited_once()
+    assert app.state.config.indexing.supported_extensions == {".rs"}
+
+    for name in ("main.go", "lib.rs"):
+        watcher._handler._enqueue(str(home / name))
+    await asyncio.sleep(0)
+    assert watcher._queue.get_nowait() == home / "lib.rs"
+    assert watcher._queue.empty()
+
+
+@pytest.mark.parametrize(
+    ("persist", "advice"),
+    [
+        ("true", "Retry or restart mm web."),
+        ("false", "Send the same change again. It was not saved, so restarting mm web drops it."),
+    ],
+)
+async def test_patch_supported_extensions_reports_a_watcher_failure_and_retries(
+    home: Path, app, client: AsyncClient, persist: str, advice: str
 ):
     watcher = MagicMock(reconfigure=AsyncMock(side_effect=OSError("observer failed")))
     app.state.file_watcher = watcher
 
-    resp = await client.patch(
-        "/api/config?persist=true", json={"indexing": {"supported_extensions": [".md", ".go"]}}
-    )
+    async def patch_extensions():
+        return await client.patch(
+            f"/api/config?persist={persist}",
+            json={"indexing": {"supported_extensions": [".md", ".go"]}},
+        )
 
+    resp = await patch_extensions()
     assert resp.status_code == 503
-    assert "restart mm web" in resp.json()["detail"]
-    saved = json.loads((home / ".memtomem" / "config.json").read_text(encoding="utf-8"))
-    assert sorted(saved["indexing"]["supported_extensions"]) == [".go", ".md"]
+    assert resp.json()["detail"] == (
+        "indexing.supported_extensions was applied, but the file watcher could not be updated. "
+        + advice
+    )
+    assert app.state.config.indexing.supported_extensions == {".md", ".go"}
+    if persist == "true":
+        saved = json.loads((home / ".memtomem" / "config.json").read_text(encoding="utf-8"))
+        assert sorted(saved["indexing"]["supported_extensions"]) == [".go", ".md"]
     app.state.search_pipeline.invalidate_cache.assert_called_once_with()
+
+    watcher.reconfigure.side_effect = None
+    resp = await patch_extensions()
+    assert resp.status_code == 200, resp.text
+    assert watcher.reconfigure.await_count == 2
 
 
 async def test_patch_leaves_the_watcher_alone_when_extensions_do_not_change(

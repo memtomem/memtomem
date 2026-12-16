@@ -470,20 +470,29 @@ async def _rebuild_fts_for_patch(app, storage, hr, receipt) -> ConfigFtsRebuildS
     return ConfigFtsRebuildSummary(tokenizer=built, rebuilt_rows=count, warning=fallback)
 
 
-async def _reconfigure_watcher_for_patch(app, indexing) -> None:
-    """Make the running file watcher admit the new ``supported_extensions``."""
+async def _reconfigure_watcher_for_patch(app, *, persisted: bool) -> None:
+    """Make the running file watcher admit the new ``supported_extensions``.
+
+    Reads the live config: a lock-free read can reload a newer one from disk
+    while the PATCH waits on the FTS rebuild.
+    """
     watcher = getattr(app.state, "file_watcher", None)
     if watcher is None:
         return
     try:
-        await watcher.reconfigure(indexing)
+        await watcher.reconfigure(app.state.config.indexing)
     except Exception as exc:
         logger.exception("Could not reconfigure the file watcher")
+        advice = (
+            "Retry or restart mm web."
+            if persisted
+            else "Send the same change again. It was not saved, so restarting mm web drops it."
+        )
         raise HTTPException(
             status_code=503,
             detail=(
                 "indexing.supported_extensions was applied, but the file watcher could not be "
-                "updated. Retry or restart mm web."
+                f"updated. {advice}"
             ),
         ) from exc
 
@@ -772,7 +781,7 @@ async def patch_config(
                     if applied or rerank_changed:
                         search_pipeline.invalidate_cache()
                     if extensions_changed:
-                        await _reconfigure_watcher_for_patch(request.app, config.indexing)
+                        await _reconfigure_watcher_for_patch(request.app, persisted=persist)
     except TimeoutError:
         raise HTTPException(503, "Config update timed out — another update may be in progress")
 
