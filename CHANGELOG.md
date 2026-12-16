@@ -40,6 +40,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **Changing `indexing.supported_extensions` in Settings now reaches the running file watcher
+  (#4109).** `PATCH /api/config` updated the index engine, but the watcher kept admitting the
+  old extensions until `mm web` restarted, so files of a newly added type were not indexed on
+  change. If the watcher can't be updated, the request answers 503 and says the setting itself
+  was applied.
+
 - **Web UI accessibility: axe-core reports no WCAG 2.2 AA violations on the prod tabs except
   one.** The main tab row is inside a navigation landmark again, controls whose visible
   text differed from their accessible name now start their name with that text (language

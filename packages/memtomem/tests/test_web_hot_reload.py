@@ -303,6 +303,75 @@ async def test_external_poll_interval_edit_waits_for_the_next_observer_build(
     assert watcher._observer is replacement
 
 
+def _watch_with(app, watcher_config) -> Any:
+    """Attach a running watcher to *app*, with a mock observer and a real handler."""
+    from memtomem.indexing.watcher import FileWatcher
+
+    watcher = FileWatcher(app.state.index_engine, watcher_config)
+    watcher._observer = MagicMock(name="observer")
+    watcher._observer_backend = "native"
+    watcher._handler = watcher._make_handler(asyncio.get_running_loop())
+    app.state.file_watcher = watcher
+    return watcher
+
+
+@pytest.mark.parametrize("persist", ["true", "false"])
+@pytest.mark.parametrize(
+    ("before", "after", "new_file"),
+    [([".md"], [".md", ".go"], "main.go"), ([], [".md"], "note.md")],
+    ids=["addition", "empty to non-empty"],
+)
+async def test_patch_supported_extensions_reaches_the_watcher(
+    home: Path, app, client: AsyncClient, before, after, new_file: str, persist: str
+):
+    _write_config(home, {"indexing": {"watcher_backend": "native", "supported_extensions": before}})
+    app.state.config = _hot_reload._build_fresh_config()
+    app.state.config_signature = _hot_reload.current_signature()
+    watcher = _watch_with(app, app.state.config.indexing)
+
+    watcher._handler._enqueue(str(home / new_file))
+    await asyncio.sleep(0)
+    assert watcher._queue.empty()
+
+    resp = await client.patch(
+        f"/api/config?persist={persist}", json={"indexing": {"supported_extensions": after}}
+    )
+    assert resp.status_code == 200, resp.text
+
+    watcher._handler._enqueue(str(home / new_file))
+    await asyncio.sleep(0)
+    assert watcher._queue.get_nowait() == home / new_file
+
+
+async def test_patch_supported_extensions_reports_a_watcher_failure(
+    home: Path, app, client: AsyncClient
+):
+    watcher = MagicMock(reconfigure=AsyncMock(side_effect=OSError("observer failed")))
+    app.state.file_watcher = watcher
+
+    resp = await client.patch(
+        "/api/config?persist=true", json={"indexing": {"supported_extensions": [".md", ".go"]}}
+    )
+
+    assert resp.status_code == 503
+    assert "restart mm web" in resp.json()["detail"]
+    saved = json.loads((home / ".memtomem" / "config.json").read_text(encoding="utf-8"))
+    assert sorted(saved["indexing"]["supported_extensions"]) == [".go", ".md"]
+    app.state.search_pipeline.invalidate_cache.assert_called_once_with()
+
+
+async def test_patch_leaves_the_watcher_alone_when_extensions_do_not_change(
+    home: Path, app, client: AsyncClient
+):
+    watcher = MagicMock(reconfigure=AsyncMock())
+    app.state.file_watcher = watcher
+
+    resp = await client.patch("/api/config", json={"indexing": {"max_chunk_tokens": 384}})
+
+    assert resp.status_code == 200
+    watcher.reconfigure.assert_not_awaited()
+
+
 async def test_mem_init_tier_reaches_running_web_on_config_read(
     home: Path, app, client: AsyncClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
