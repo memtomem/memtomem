@@ -7528,7 +7528,8 @@ function _renderDocumentView(chunks, container, path) {
   // Copy All button
   const copyBtn = document.createElement('button');
   copyBtn.className = 'btn-ghost btn-xs document-copy-btn';
-  copyBtn.textContent = 'Copy All';
+  copyBtn.textContent = t('chunks.doc_copy_all');
+  copyBtn.setAttribute('data-i18n', 'chunks.doc_copy_all');
   copyBtn.addEventListener('click', e => {
     e.stopPropagation();
     copyToClipboard(fullText);
@@ -7559,7 +7560,8 @@ function _renderDocumentView(chunks, container, path) {
 
     const editBtn = document.createElement('button');
     editBtn.className = 'btn-ghost btn-xs doc-chunk-edit-btn';
-    editBtn.textContent = 'Edit';
+    editBtn.textContent = t('chunks.card_edit');
+    editBtn.setAttribute('data-i18n', 'chunks.card_edit');
     editBtn.title = `lines ${c.start_line}–${c.end_line}`;
     editBtn.addEventListener('click', e => {
       e.stopPropagation();
@@ -7587,10 +7589,11 @@ function _startChunkEdit(card, chunk, sourcePath) {
   actionsDiv.className = 'chunk-card-edit-actions';
   const saveBtn = document.createElement('button');
   saveBtn.className = 'btn-primary btn-xs';
-  saveBtn.textContent = 'Save';
+  saveBtn.textContent = t('common.save');
   const cancelBtn = document.createElement('button');
   cancelBtn.className = 'btn-ghost btn-xs';
-  cancelBtn.textContent = 'Cancel';
+  cancelBtn.textContent = t('common.cancel');
+  cancelBtn.setAttribute('data-i18n', 'common.cancel');
   actionsDiv.appendChild(saveBtn);
   actionsDiv.appendChild(cancelBtn);
   editArea.appendChild(actionsDiv);
@@ -7629,7 +7632,7 @@ function _startChunkEdit(card, chunk, sourcePath) {
     const newContent = ta.value;
     if (newContent === base.text) { closeEditor(); return; }
     saveBtn.disabled = true;
-    saveBtn.textContent = 'Saving…';
+    saveBtn.textContent = t('chunks.edit_saving');
     ta.readOnly = true;  // what is typed now would not be in this save
     try {
       const resp = await saveChunkBody(chunk.id, {
@@ -7638,7 +7641,7 @@ function _startChunkEdit(card, chunk, sourcePath) {
       });
       if (resp === null) {
         saveBtn.disabled = false;
-        saveBtn.textContent = 'Save';
+        saveBtn.textContent = t('common.save');
         ta.readOnly = false;
         return;
       }
@@ -7659,7 +7662,7 @@ function _startChunkEdit(card, chunk, sourcePath) {
       _markChunkSaved(chunk.id);
       _requestBrowserRefresh(sourcePath);
     } catch (err) {
-      saveBtn.textContent = 'Save';
+      saveBtn.textContent = t('common.save');
       ta.readOnly = false;
       if (err.status === 409 && err.message === 'edit_base_mismatch') {
         // Keep the draft; the base it was written against is gone.
