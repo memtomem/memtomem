@@ -1461,8 +1461,8 @@ class IndexEngine:
             hold_key = norm_path(path) if written_key is None else written_key
             from memtomem.storage.sqlite_backend import SqliteBackend
 
-            legacy = (
-                await self._storage.legacy_source_snapshot(hold_key)
+            aliases = (
+                await self._storage.source_alias_snapshot(hold_key)
                 if isinstance(self._storage, SqliteBackend)
                 else {}
             )
@@ -1535,7 +1535,7 @@ class IndexEngine:
                     written_source=written_source,
                     opened=opened,
                     read_key=hold_key,
-                    legacy=legacy,
+                    aliases=aliases,
                     on_mutation=on_mutation,
                 )
             except PrivacyRejection as exc:
@@ -2285,7 +2285,7 @@ class IndexEngine:
         force: bool = False,
         reassign: bool = False,
         new_source_namespace: str | None = None,
-        legacy_namespaces: tuple[str, ...] = (),
+        alias_namespaces: tuple[str, ...] = (),
     ) -> NamespaceDecision:
         """Resolve ``file_path``'s namespace and record why (issue #2061).
 
@@ -2324,8 +2324,8 @@ class IndexEngine:
             return NamespaceDecision(target=explicit_ns, reason="explicit")
         try:
             stored = tuple(await self._storage.namespaces_for_source(file_path))
-            if legacy_namespaces:
-                stored = tuple(sorted(set(stored).union(legacy_namespaces)))
+            if alias_namespaces:
+                stored = tuple(sorted(set(stored).union(alias_namespaces)))
         except Exception as exc:
             raise NamespaceResolutionError(
                 f"could not read the stored namespace for {file_path}: {exc}"
@@ -2864,7 +2864,7 @@ class IndexEngine:
         written_source: WrittenSource | None = None,
         opened: IO[bytes] | None = None,
         read_key: str | None = None,
-        legacy: dict[str, StoredSpelling] | None = None,
+        aliases: dict[str, StoredSpelling] | None = None,
         on_mutation: Callable[[], None] | None = None,
     ) -> IndexFileResult:
         # ``read_key`` is the source's key as ``_index_file_locked`` took it,
@@ -3193,16 +3193,16 @@ class IndexEngine:
         # ``stats.retryable_errors``. It sits ahead of the receipt gate because
         # ``namespace_target`` is part of the receipt policy: a reuse decision
         # must not be made against a namespace answer it never saw.
-        from memtomem.storage.legacy_source_keys import reconcile_legacy_rows
+        from memtomem.storage.legacy_source_keys import reconcile_source_aliases
         from memtomem.storage.sqlite_backend import SqliteBackend
 
-        legacy_namespaces = tuple(
-            row[2] for spelling in (legacy or {}).values() for row in spelling.rows
+        alias_namespaces = tuple(
+            row[2] for spelling in (aliases or {}).values() for row in spelling.rows
         )
         ns_decision = await self._namespace_decision(
             decision_path,
             namespace,
-            legacy_namespaces=legacy_namespaces,
+            alias_namespaces=alias_namespaces,
             force=force,
             reassign=reassign_namespaces,
             new_source_namespace=new_source_namespace,
@@ -3240,9 +3240,9 @@ class IndexEngine:
         # A path relinked since the read is refused here, before the receipt
         # shortcut (#3173).
         _require_same_source(file_path, source_key)
-        if legacy and source_key != hold_key:
-            raise RetryableError("Legacy source changed during re-index. Retry the current file.")
-        stored_scopes = self._stored_scope_rows(legacy or key_spellings(source_key), db=scope_db)
+        if aliases and source_key != hold_key:
+            raise RetryableError("Source spelling changed during re-index. Retry the current file.")
+        stored_scopes = self._stored_scope_rows(aliases or key_spellings(source_key), db=scope_db)
         held_scope_lost = any(r[3] == SCOPE_LOST_HOLD for r in stored_scopes)
 
         receipt_policy = ""
@@ -3321,7 +3321,8 @@ class IndexEngine:
                 receipt_policy,
                 self._embedder.dimension,
             )
-            if reused is not None and not legacy:
+            if reused is not None and not aliases:
+                receipt_storage.check_source_aliases(source_key, {})
                 # Read with the receipt, under the scope read's wait: the
                 # checks below await, and nothing may suspend between them
                 # and the return, or the file could change after it was
@@ -3413,11 +3414,15 @@ class IndexEngine:
             # collapse, and refusing here would strand its rows as
             # permanently searchable content for a file with no content.
             async with self._storage.transaction(wait=WRITER_WAIT_S):
-                if legacy:
+                if aliases:
                     _require_same_source(file_path, source_key)
-                    assert scope_db is not None
-                    reconcile_legacy_rows(scope_db, source_key, legacy)
-                deleted = await self._storage.delete_by_source(Path(source_key), as_stored=True)
+                if isinstance(self._storage, SqliteBackend):
+                    self._storage.check_source_aliases(source_key, aliases or {})
+                deleted = 0
+                for key in aliases or (source_key,):
+                    deleted += await self._storage.delete_by_source(Path(key), as_stored=True)
+                if aliases and scope_db is not None:
+                    reconcile_source_aliases(scope_db, source_key, aliases)
             return {
                 "total": 0,
                 "indexed": 0,
@@ -3471,9 +3476,8 @@ class IndexEngine:
                 check_source=lambda: _require_same_source(file_path, source_key),
             )
         existing_state = await self._storage.get_chunk_index_state(file_path)
-        if legacy:
-            assert isinstance(self._storage, SqliteBackend)
-            for key in legacy:
+        if aliases and isinstance(self._storage, SqliteBackend):
+            for key in aliases:
                 if key != source_key:
                     existing_state.update(self._storage.chunk_index_state_for_key(key))
         diff_result = compute_diff(existing_state, new_chunks)
@@ -3539,9 +3543,9 @@ class IndexEngine:
             project_root,
             allow_nested_shared_escalation=True,
         )
-        if change is not None and (diff_result.to_upsert or held_scope_lost):
+        if change is not None and (aliases or diff_result.to_upsert or held_scope_lost):
             # Held under the key this pass writes and ``_index_file_locked``
-            # releases. A refused pass cannot reconcile legacy spellings.
+            # releases. A refused pass cannot reconcile other spellings.
             # Their rows retain their original scope and visibility (#2926).
             key = source_key
             held = await self._hold_waiting(file_path, SCOPE_LOST_HOLD, key=key)
@@ -3685,9 +3689,8 @@ class IndexEngine:
             # during the embedding or the writer wait as their own refusal.
             _require_same_source(file_path, source_key)
             await self._validate_source_commit(file_path)
-            if legacy:
-                assert scope_db is not None
-                reconcile_legacy_rows(scope_db, source_key, legacy)
+            if isinstance(self._storage, SqliteBackend):
+                self._storage.check_source_aliases(source_key, aliases or {})
             carried_sources = await self._summary_coverage_to_carry(
                 file_path, decision_path, existing_state, diff_result
             )
@@ -3726,6 +3729,9 @@ class IndexEngine:
                 metadata_changed = await self._storage.update_chunk_metadata(
                     diff_result.metadata_only
                 )
+
+            if aliases and scope_db is not None:
+                reconcile_source_aliases(scope_db, source_key, aliases)
 
             persisted_upserts: list[Chunk] = []
             if diff_result.to_upsert:
@@ -3801,7 +3807,7 @@ class IndexEngine:
         # Notify the bulk worker now that the transaction has committed, before
         # logging and the asynchronous summary refresh can lose the result.
         mutated = bool(
-            legacy
+            aliases
             or diff_result.to_delete
             or persisted_upserts
             or ranges_changed

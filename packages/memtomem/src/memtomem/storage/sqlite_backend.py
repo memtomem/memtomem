@@ -75,7 +75,7 @@ from memtomem.storage.orphan_gc import (
     sweep_orphan_project_root,
 )
 from memtomem.storage.legacy_source_keys import (
-    LegacyKeyLookup,
+    SourceKeyLookup,
     StoredSpelling,
     rekey_legacy_source_keys,
 )
@@ -566,7 +566,7 @@ class SqliteBackend(
             # from before folding, or on a platform that does not fold) are
             # moved the next time this one opens the store (#2926).
             rekey_legacy_source_keys(self._db)
-            self._legacy_lookup: LegacyKeyLookup | None = None
+            self._source_keys = SourceKeyLookup(self._db)
         except (EmbeddingDimensionMismatchError, SchemaDowngradeError):
             self._discard_partial_connections()
             raise
@@ -2162,8 +2162,8 @@ class SqliteBackend(
 
             # ``norm_path`` resolves on disk; a batch is usually one file's chunks.
             norm_sources = {
-                source: norm_path(source) if source_key is None else source_key
-                for source in {c.metadata.source_file for c in chunks}
+                source: norm_path(Path(source)) if source_key is None else source_key
+                for source in {str(c.metadata.source_file) for c in chunks}
             }
             to_update = [
                 (c, existing_rowid_map[str(c.id)])
@@ -2184,7 +2184,7 @@ class SqliteBackend(
                         (
                             c.content,
                             c.content_hash,
-                            norm_sources[c.metadata.source_file],
+                            norm_sources[str(c.metadata.source_file)],
                             json.dumps(list(c.metadata.heading_hierarchy)),
                             c.metadata.chunk_type.value,
                             c.metadata.start_line,
@@ -2214,7 +2214,7 @@ class SqliteBackend(
                     [
                         (
                             _fts.tokenize_for_fts(c.retrieval_content, tokenizer=tokenizer),
-                            fts_source_text(norm_sources[c.metadata.source_file]),
+                            fts_source_text(norm_sources[str(c.metadata.source_file)]),
                             rowid,
                         )
                         for c, rowid in to_update
@@ -2270,7 +2270,7 @@ class SqliteBackend(
                             str(c.id),
                             c.content,
                             c.content_hash,
-                            norm_sources[c.metadata.source_file],
+                            norm_sources[str(c.metadata.source_file)],
                             json.dumps(list(c.metadata.heading_hierarchy)),
                             c.metadata.chunk_type.value,
                             c.metadata.start_line,
@@ -2346,7 +2346,7 @@ class SqliteBackend(
                             (
                                 new_rowid_map[str(c.id)],
                                 _fts.tokenize_for_fts(c.retrieval_content, tokenizer=tokenizer),
-                                fts_source_text(norm_sources[c.metadata.source_file]),
+                                fts_source_text(norm_sources[str(c.metadata.source_file)]),
                             )
                             for c in to_insert
                             if str(c.id) in new_rowid_map
@@ -2358,6 +2358,14 @@ class SqliteBackend(
                             vec_inserts,
                         )
 
+            # Imports and metadata writers have no file snapshot. Check under
+            # the SQLite write lock, including twins introduced in one batch.
+            if source_key is None:
+                for key in set(norm_sources.values()):
+                    if self._source_keys.aliases(db, key):
+                        raise StorageError(
+                            "File indexed under another spelling. Re-index the file before importing."
+                        )
             if not self._in_transaction:
                 db.commit()
         except StorageError:
@@ -3407,19 +3415,21 @@ class SqliteBackend(
         ).fetchall()
         return {row[0]: row[1] for row in rows}
 
-    async def legacy_source_snapshot(self, source: str) -> dict[str, StoredSpelling]:
-        from memtomem.storage import sqlite_helpers
+    async def source_alias_snapshot(self, source: str) -> dict[str, StoredSpelling]:
+        # Do not move the writer wait ahead of stat, read and redaction.
+        # Another task's uncommitted rows must not enter the preflight.
+        try:
+            db = self._get_db()
+        except TransactionOwnedError:
+            async with self._lease_read_db() as reader:
+                return SourceKeyLookup().snapshot(reader, source)
+        return self._source_keys.snapshot(db, source)
 
-        if not sqlite_helpers.FOLDS_UNICODE_FORMS:
-            return {}
-        db = await self._get_db_when_idle(wait=WRITER_WAIT_S)
-        if db.in_transaction:
-            from memtomem.storage.legacy_source_keys import legacy_snapshot
+    def check_source_aliases(self, source: str, snapshot: dict[str, StoredSpelling]) -> None:
+        """Recheck even an empty snapshot under the writer lock (#3409)."""
+        from memtomem.storage.legacy_source_keys import validate_source_aliases
 
-            return legacy_snapshot(db, source)
-        if self._legacy_lookup is None:
-            self._legacy_lookup = LegacyKeyLookup(db)
-        return self._legacy_lookup.snapshot(db, source)
+        validate_source_aliases(self._source_keys, self._get_db(), source, snapshot)
 
     async def get_chunk_index_state(
         self, source_file: Path

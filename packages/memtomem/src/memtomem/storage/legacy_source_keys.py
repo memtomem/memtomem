@@ -292,58 +292,60 @@ class StoredSpelling:
     generation: int
     # Recheck identity and ownership at commit: an import can write without
     # taking the file lock or changing the visibility generation.
-    rows: tuple[tuple[str, str, str, str, str | None], ...]
+    rows: tuple[tuple[str, str, str, str, str | None, str, str, int | None, int | None, str], ...]
 
 
-class LegacyKeyLookup:
-    """Avoid a DISTINCT scan per file on folding platforms.
+class SourceKeyLookup:
+    """Avoid a DISTINCT scan per file when checking case and Unicode variants.
 
     Other connections invalidate the lookup through data_version. For local
     writes keep candidate spellings only. A rollback or delete can leave a
     false positive, so verify candidates against the source index on use.
     """
 
-    def __init__(self, db: sqlite3.Connection) -> None:
+    def __init__(self, db: sqlite3.Connection | None = None) -> None:
         self._version: int | None = None
         self._keys: defaultdict[str, set[str]] = defaultdict(set)
-        db.create_function("remember_legacy_key", 1, self._remember)
+        if db is None:  # One-shot lookup on a leased, query-only connection.
+            return
+        db.create_function("remember_source_key", 1, self._remember)
         db.execute(
             "CREATE TEMP TRIGGER remember_insert AFTER INSERT ON main.chunks "
-            "BEGIN SELECT remember_legacy_key(NEW.source_file); END"
+            "BEGIN SELECT remember_source_key(NEW.source_file); END"
         )
         db.execute(
             "CREATE TEMP TRIGGER remember_update AFTER UPDATE OF source_file ON main.chunks "
-            "BEGIN SELECT remember_legacy_key(NEW.source_file); END"
+            "BEGIN SELECT remember_source_key(NEW.source_file); END"
         )
 
     def _remember(self, key: str) -> None:
-        folded = sqlite_helpers.fold_path_form(key)
-        if key != folded:
-            self._keys[folded].add(key)
+        self._keys[sqlite_helpers._caseless(key)].add(key)
+        self._keys[sqlite_helpers._uppercased(key)].add(key)
 
-    def snapshot(self, db: sqlite3.Connection, source: str) -> dict[str, StoredSpelling]:
+    def aliases(self, db: sqlite3.Connection, source: str) -> list[str]:
         version = db.execute("PRAGMA data_version").fetchone()[0]
         if self._version != version:
             self._keys.clear()
-            for key in _legacy_chunk_keys(db):
+            for (key,) in db.execute("SELECT DISTINCT source_file FROM chunks"):
                 self._remember(key)
             self._version = version
-        aliases = [
+        candidates = self._keys.get(sqlite_helpers._caseless(source), set()) | self._keys.get(
+            sqlite_helpers._uppercased(source), set()
+        )
+        candidates.discard(source)
+        if not candidates:
+            return []
+        # Case alone never proves identity on a case-sensitive volume.
+        folded = {k for k in candidates if sqlite_helpers.fold_path_form(k) == source}
+        aliases = folded.union(sqlite_helpers.source_twins(source, candidates - folded))
+        return [
             key
-            for key in sorted(self._keys.get(source, ()))
+            for key in sorted(aliases)
             if db.execute("SELECT 1 FROM chunks WHERE source_file=? LIMIT 1", (key,)).fetchone()
         ]
-        return _snapshot(db, source, aliases)
 
-
-def legacy_snapshot(db: sqlite3.Connection, source: str) -> dict[str, StoredSpelling]:
-    """Exact spellings and visibility generations before the file read.
-
-    A path can mix forms even within one component. Generating only the
-    fully decomposed name would miss those keys.
-    """
-    aliases = [k for k in _legacy_chunk_keys(db) if sqlite_helpers.fold_path_form(k) == source]
-    return _snapshot(db, source, aliases)
+    def snapshot(self, db: sqlite3.Connection, source: str) -> dict[str, StoredSpelling]:
+        return _snapshot(db, source, self.aliases(db, source))
 
 
 def _snapshot(db: sqlite3.Connection, source: str, aliases: list[str]) -> dict[str, StoredSpelling]:
@@ -355,7 +357,8 @@ def _snapshot(db: sqlite3.Connection, source: str, aliases: list[str]) -> dict[s
             "SELECT generation FROM source_visibility_generations WHERE source_file=?", (key,)
         ).fetchone()
         rows = db.execute(
-            "SELECT id, content_hash, namespace, scope, project_root FROM chunks "
+            "SELECT id, content_hash, namespace, scope, project_root, heading_hierarchy, tags, "
+            "valid_from_unix, valid_to_unix, retrieval_context FROM chunks "
             "WHERE source_file=? ORDER BY id",
             (key,),
         )
@@ -363,14 +366,19 @@ def _snapshot(db: sqlite3.Connection, source: str, aliases: list[str]) -> dict[s
     return generations
 
 
-def reconcile_legacy_rows(
-    db: sqlite3.Connection, source: str, snapshot: dict[str, StoredSpelling]
+def validate_source_aliases(
+    lookup: SourceKeyLookup,
+    db: sqlite3.Connection,
+    source: str,
+    snapshot: dict[str, StoredSpelling],
 ) -> None:
     """Run only inside the transaction applying the diff over all spellings."""
-    if source not in snapshot or legacy_snapshot(db, source) != snapshot:
+    if lookup.snapshot(db, source) != snapshot:
         raise RetryableError(
             "Source rows or visibility changed during re-index. Retry the current file."
         )
+    if not snapshot:
+        return
     # Never detach a policy summary from the hold that hides it. The startup
     # migration can move whole families, but this pass validated only one file.
     keys = _keys_with_state(db)
@@ -380,6 +388,12 @@ def reconcile_legacy_rows(
         or not _cut_linked_keys(db, keys | {source}).isdisjoint(snapshot)
     ):
         raise ValueError("Cannot reconcile legacy source keys linked to a policy summary")
+
+
+def reconcile_source_aliases(
+    db: sqlite3.Connection, source: str, snapshot: dict[str, StoredSpelling]
+) -> None:
+    """Move survivors only after the diff has removed duplicate content (#691)."""
     for key in snapshot:
         db.execute("DELETE FROM source_index_receipts WHERE source_file=?", (key,))
         for prefix in _CACHE_PREFIXES:

@@ -991,6 +991,33 @@ def _same_spelling(spelled: PurePath, resolved: PurePath) -> bool:
     )
 
 
+def _stored_delete_path(key: Path, roots: list[Path]) -> Path | None:
+    """Validate an alternate spelling for an exact, index-only delete (#3409).
+
+    Windows resolves case variants to the on-disk name. macOS can retain
+    a different case even for the configured root. Require the root entry
+    and file to agree on disk and never accept a link or junction.
+    """
+    from memtomem.storage.sqlite_helpers import norm_path, source_twins
+
+    if not key.is_absolute() or ".." in key.parts:
+        return None
+    if any(entry_is_link(entry) for entry in (key, *key.parents[:-1])):
+        return None
+    for root in roots:
+        base = Path(root).expanduser().resolve()
+        if len(key.parts) <= len(base.parts):
+            continue
+        prefix = key.parents[len(key.parts) - len(base.parts) - 1]
+        if str(prefix) != str(base) and not source_twins(str(base), [str(prefix)]):
+            continue
+        candidate = base.joinpath(*key.parts[len(base.parts) :])
+        resolved = norm_path(candidate)
+        if source_twins(str(key), [resolved]):
+            return Path(resolved)
+    return None
+
+
 def _validate_path(
     path_str: str,
     memory_dirs: list,
@@ -2471,19 +2498,31 @@ async def mem_delete(
                 if stored_key is None:
                     base = await asyncio.to_thread(norm_path, configured)
                     stored_key = await app.storage.find_source_key(str(Path(base) / raw))
-            if stored_key is not None and await asyncio.to_thread(
+            moved = stored_key is not None and await asyncio.to_thread(
                 stored_key_moved, str(stored_key)
-            ):
-                return (
-                    f"Error: {source_file} now resolves to another file (it became a symlink "
-                    "after it was indexed), so its rows cannot be deleted by path here. "
-                    "Delete it from the Sources tab of the web UI (mm web)."
-                )
-            sf_path, sf_err = _validate_path(
-                str(stored_key) if stored_key is not None else source_file,
-                app.config.indexing.memory_dirs,
-                app.config.indexing.project_memory_dirs,
             )
+            if moved:
+                sf_path, sf_err = None, None
+            else:
+                sf_path, sf_err = _validate_path(
+                    str(stored_key) if stored_key is not None else source_file,
+                    app.config.indexing.memory_dirs,
+                    app.config.indexing.project_memory_dirs,
+                )
+            if stored_key is not None and (moved or sf_err):
+                alternate = await asyncio.to_thread(
+                    _stored_delete_path,
+                    stored_key,
+                    [*user_dirs, *app.config.indexing.project_memory_dirs],
+                )
+                if alternate is not None:
+                    sf_path, sf_err = alternate, None
+                elif moved:
+                    return (
+                        f"Error: {source_file} now resolves to another file (it became a symlink "
+                        "after it was indexed), so its rows cannot be deleted by path here. "
+                        "Delete it from the Sources tab of the web UI (mm web)."
+                    )
             if sf_err:
                 return sf_err
             assert sf_path is not None

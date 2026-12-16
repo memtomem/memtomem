@@ -992,7 +992,7 @@ async def test_live_lookup_sees_another_writer_without_rescanning_each_file(conf
         statements = []
         db.set_trace_callback(statements.append)
         try:
-            assert not await comp.storage.legacy_source_snapshot(key)
+            assert not await comp.storage.source_alias_snapshot(key)
             assert not any("SELECT DISTINCT source_file FROM chunks" in s for s in statements)
         finally:
             db.set_trace_callback(None)

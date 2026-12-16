@@ -65,11 +65,15 @@ async def _twinned(comp, target: Path, second: str) -> None:
     target.write_text(_NOTE, encoding="utf-8")
     stats = await comp.index_engine.index_file(target)
     assert not stats.errors, stats.errors
-    db = comp.storage._get_db()
-    db.execute("UPDATE chunks SET source_file=? WHERE source_file=?", (second, str(target)))
-    db.commit()
-    stats = await comp.index_engine.index_file(target, force=True)
+    # Seed pre-#3409 rows without asking the indexer to create a twin.
+    staged = target.with_name("staged.md")
+    staged.write_bytes(target.read_bytes())
+    stats = await comp.index_engine.index_file(staged)
     assert not stats.errors, stats.errors
+    staged.unlink()
+    db = comp.storage._get_db()
+    db.execute("UPDATE chunks SET source_file=? WHERE source_file=?", (second, str(staged)))
+    db.commit()
     assert _counts(comp) == {str(target): 2, second: 2}
 
 
@@ -343,7 +347,7 @@ async def test_a_project_local_twin_is_refused_and_told_the_way_out(
     local.mkdir(parents=True)
     comp.config.indexing.project_memory_dirs = [local]
     target = local / "a.md"
-    second = str(local / target.name.upper())
+    second = _respelled(target)
     await _twinned(comp, target, second)
     before = target.read_bytes()
     # A project_local row is visible by id only inside its project.
@@ -354,9 +358,14 @@ async def test_a_project_local_twin_is_refused_and_told_the_way_out(
 
     assert "under two spellings of its path" in result
     assert "If the Sources tab of the web UI (mm web) lists either spelling" in result
-    assert "if it lists neither, edit the file directly instead" in result
+    assert "if it lists neither, re-index the file to reconcile both spellings" in result
     assert target.read_bytes() == before
     assert _counts(comp) == {str(target): 2, second: 2}
+
+    deleted = await mem_delete(source_file=second, ctx=ctx)
+    assert "Removed 2 chunks" in deleted, deleted
+    assert target.read_bytes() == before
+    assert _counts(comp) == {str(target): 2}
 
 
 @pytest.mark.asyncio
@@ -443,3 +452,92 @@ async def test_the_key_list_is_read_before_the_gate_suspends(
     assert _counts(comp) == {str(target): 1, second: 1}
     detail = await comp.index_engine.rewrite_refusal(str(target), op="delete")
     assert detail is not None and "under two spellings of its path" in detail
+
+
+@pytest.mark.asyncio
+async def test_index_reconciles_case_alias_and_keeps_distinct_files(bm25_only_components):
+    comp, root = bm25_only_components
+    target = root / "note.md"
+    other = root / "NOTE.md"
+    target.write_text(_NOTE, encoding="utf-8")
+    insensitive = other.exists()
+    if not insensitive:
+        os.link(target, other)
+    assert not (await comp.index_engine.index_file(target)).errors
+    other.write_text("## New\n\nreplacement text\n", encoding="utf-8")
+    assert not (await comp.index_engine.index_file(other)).errors
+    assert _counts(comp) == {sqlite_helpers.norm_path(other): 1}
+    if not insensitive:
+        other.unlink()
+        other.write_text("## Different\n\nunrelated\n", encoding="utf-8")
+        assert not (await comp.index_engine.index_file(target)).errors
+        assert _counts(comp) == {str(other): 1, str(target): 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("empty", [False, True])
+async def test_reindex_collapses_existing_identical_twins(bm25_only_components, empty):
+    comp, root = bm25_only_components
+    target = root / "note.md"
+    other = root / "NOTE.md"
+    await _twinned(comp, target, str(other))
+    if not other.exists():
+        os.link(target, other)
+    if empty:
+        target.write_text("", encoding="utf-8")
+    stats = await comp.index_engine.index_file(target)
+    assert not stats.errors, stats.errors
+    assert _counts(comp) == ({} if empty else {str(target): 2})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("existing", [False, True])
+async def test_alias_change_while_diffing_retries(bm25_only_components, monkeypatch, existing):
+    from memtomem.errors import RetryableError
+
+    comp, root = bm25_only_components
+    target = root / "note.md"
+    other = root / "NOTE.md"
+    await _twinned(comp, target, str(other))
+    if not other.exists():
+        os.link(target, other)
+    db = comp.storage._get_db()
+    if not existing:
+        db.execute("UPDATE chunks SET source_file='staged' WHERE source_file=?", (str(other),))
+        db.commit()
+    original = comp.storage.get_chunk_index_state
+
+    async def concurrent_write(path):
+        state = await original(path)
+        if existing:
+            db.execute("UPDATE chunks SET tags=? WHERE source_file=?", ('["new"]', str(other)))
+        else:
+            db.execute("UPDATE chunks SET source_file=? WHERE source_file='staged'", (str(other),))
+        db.commit()
+        return state
+
+    monkeypatch.setattr(comp.storage, "get_chunk_index_state", concurrent_write)
+    with pytest.raises(RetryableError, match="visibility changed"):
+        await comp.index_engine.index_file(target, force=True)
+    assert _counts(comp) == {str(target): 2, str(other): 2}
+
+
+@pytest.mark.asyncio
+async def test_import_refuses_an_alternate_source_spelling(bm25_only_components, tmp_path):
+    from memtomem.tools.export_import import export_chunks, import_chunks
+
+    comp, root = bm25_only_components
+    target = root / "note.md"
+    other = root / "NOTE.md"
+    target.write_text(_NOTE, encoding="utf-8")
+    assert not (await comp.index_engine.index_file(target)).errors
+    bundle = tmp_path / "export.json"
+    await export_chunks(comp.storage, output_path=bundle)
+    if not other.exists():
+        os.link(target, other)
+    db = comp.storage._get_db()
+    db.execute("UPDATE chunks SET source_file=?", (str(other),))
+    db.commit()
+    stats = await import_chunks(comp.storage, comp.embedder, bundle, on_conflict="duplicate")
+    assert stats.failed_chunks == 2
+    assert _counts(comp) == {str(other): 2}
