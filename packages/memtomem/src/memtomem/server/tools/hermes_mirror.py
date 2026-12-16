@@ -264,8 +264,8 @@ async def _render(
 
     ``checked_dest`` is ``dest``'s resolution as the caller's last
     :func:`_destination_refusal` compared it, under these locks: the preflight
-    reads that path, and the re-index is bound to it as ``written_source``
-    (#2819, #4029).
+    reads that path. The re-index is bound to the file the write placed, named by
+    that path's parent and ``dest``'s own name, as ``written_source`` (#2819, #4029).
     """
     from memtomem.context._atomic import atomic_write_text
     from memtomem.indexing.engine import _MAX_INDEX_FILE_BYTES, PrivacyRejection
@@ -315,7 +315,11 @@ async def _render(
         try:
             dev, ino = await _write_draining(atomic_write_text, dest, text)
             identity = None if ino == 0 else (dev, ino)
-            written = WrittenSource(checked_dest, identity)
+            # The checked parent plus the name as written. The write placed the file under
+            # ``dest``'s name, while ``checked_dest`` was resolved before it: on Windows that
+            # carries the replaced file's own case, and the bound open compares case. The
+            # leaf is not resolved again, so a link put there since is refused.
+            written = WrittenSource(checked_dest.parent / dest.name, identity)
             stats = await app.index_engine.index_file(
                 dest,
                 ingress_guarded=True,
