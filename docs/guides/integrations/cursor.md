@@ -32,7 +32,7 @@ exact-pinned memtomem server and adds the memory skills, including the session l
 install and what the plugin can and cannot see: Cursor does not start the plugin's
 server in your workspace (on macOS it started in the home directory), so search, recall,
 remember and the three project workflows bind the server to your repository first. If you use the plugin, skip the
-manual registration below. Having both gives you two memtomem servers.
+manual registration below. Registering both starts two memtomem servers.
 
 ### Global Configuration (Applies to All Projects)
 
@@ -81,8 +81,8 @@ Or skip the editor and run the same check directly:
 mm status
 ```
 
-`mm status` is a CLI mirror of `mem_status` (same output) — handy when
-Cursor hasn't reconnected yet, or for scripted health checks.
+`mm status` prints the same output as `mem_status`. Use it before
+Cursor reconnects or in a script that checks server health.
 
 ---
 

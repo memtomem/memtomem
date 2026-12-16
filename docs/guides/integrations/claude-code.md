@@ -158,8 +158,8 @@ inventory: `/mcp` remains the authority for that session.
 
 #### Pick an installation scope
 
-Claude Code offers three MCP configuration scopes. Pick the one that
-matches how you want to share this server:
+Choose one of three Claude Code MCP scopes based on who needs access
+to the server.
 
 | Scope | Storage | Shared with | When to use |
 |-------|---------|-------------|-------------|
@@ -379,8 +379,7 @@ needs Python 3.12 or newer, which its install command asks uv for.
 > `<project>/.claude/settings.local.json` (gitignored). CLI
 > per-invocation override: `mm context sync --include=settings
 > --scope=project_local`. In the Web Context Gateway, the Hooks panel
-> follows the selected tier (`target_scope`) just like Skills and
-> Subagents.
+> uses the selected tier (`target_scope`), as do Skills and Subagents.
 
 </details>
 
@@ -533,7 +532,7 @@ defaulting to the resolved `hooks.target_scope`); Codex/Gemini/Kimi pick
 the entry up on the destination's next
 `mm context sync --include=settings` — the exact command is printed.
 Because the destination canonical is git-tracked, `--apply` requires
-`--confirm-project-shared` whenever something would actually be written,
+`--confirm-project-shared` whenever the command would write changes,
 and the privacy scan runs for every destination tier with no force valve.
 Re-runs are idempotent no-ops; a same-matcher rule with different content
 at the destination is skipped with the colliding entry named (never
@@ -681,7 +680,7 @@ three-client installation and verification flow.
 
 ## Cross-runtime agent context with `mm context`
 
-If you also use Gemini CLI (or its Antigravity CLI successor) or Codex CLI on the same repo, treat `.memtomem/` as the single source of truth and let memtomem fan it out. Claude Code is the richest target — it preserves the canonical sub-agent fields most authors set (`name`, `description`, `tools`, `model`, `skills`, `isolation`), dropping only the rarely-used `kind` and `temperature`, so Claude is the natural place to author canonical agents and skills.
+If you use Gemini CLI, its successor Antigravity CLI, or Codex CLI in the same repository, edit the shared files in `.memtomem/` and use memtomem to distribute them. Claude Code preserves the subagent fields `name`, `description`, `tools`, `model`, `skills`, and `isolation`. It drops only `kind` and `temperature`. If you use the supported fields, you can author your shared agents and skills in Claude Code.
 
 ```bash
 # Mirror .memtomem/skills/<name>/SKILL.md to .claude/skills/, .gemini/skills/, .agents/skills/

@@ -138,7 +138,7 @@ uvx --python 3.12 --from 'memtomem[onnx]==0.7.18' mm mem init --scope project_lo
 
 `/memtomem:setup project` shows the project root and tier that
 `mm mem init --dry-run` reports, then runs that same `mm mem init` command once
-you agree, or gives you the command when it cannot run it.
+you confirm. If it cannot run the command, it displays it for you to run.
 After that, `/memtomem:setup /path/to/notes` performs a one-shot index and
 verifies search. One-shot indexing does not add a watched source directory.
 Use `/memtomem:handoff save` to leave a compact, project-local checkpoint for

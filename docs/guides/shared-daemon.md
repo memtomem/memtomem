@@ -84,7 +84,7 @@ The reason in `mem_status` names what failed and never a configured value.
 
 | Reason shown | Cause | What to do |
 |---|---|---|
-| `daemon NAME differs from this session: <fields>` | A [compared field](#what-has-to-match) differs from the daemon's | Launch the clients the same way, or use another name. If the daemon is the one that is out of date, `mm daemon stop NAME` |
+| `daemon NAME differs from this session: <fields>` | A [compared field](#what-has-to-match) differs from the daemon's | Launch the clients the same way, or use another name. If the daemon is outdated, run `mm daemon stop NAME` |
 | `shared daemons are POSIX only` | Windows | Nothing; the session is standalone |
 | `a shared daemon cannot use a relative configured path: <fields>` | A configured path is relative, and a daemon has no working directory of its own | Make the named settings absolute |
 | `the configured store (storage.sqlite_path) cannot be named, so it cannot be shared` | The store is `:memory:` or a `file:` URI | Use a file path to share |
@@ -156,7 +156,7 @@ A daemon also ends in these cases:
   session that leaves normally exits 0 and does not disturb the others.
 - **It cannot continue.** The daemon builds its engine when the first session needs it,
   or right after it starts when warmup is enabled.
-  If the configuration it reads then selects another store than the one it started on,
+  If the new configuration selects a different store from the one used at startup,
   names a store that cannot be resolved, or holds a relative path, the daemon logs the
   reason and exits non-zero, and its sessions end.
 - **It crashes.** Every session ends.

@@ -1,6 +1,6 @@
 # MCP Client Configuration Guide
 
-**Audience**: Users who want to connect memtomem to a specific AI editor
+**Audience**: anyone connecting memtomem to an AI editor
 **Prerequisite**: [Getting Started](getting-started.md) complete (embedding path picked — BM25 default, or ONNX / Ollama / OpenAI via the wizard; optional cross-encoder reranker)
 **Estimated Time**: ~5 minutes
 
@@ -88,8 +88,8 @@ replace those instructions.
 
 ### Pick a scope
 
-Claude Code has three install scopes — pick one based on how you want to
-share the server:
+Choose one of three Claude Code installation scopes based on who needs
+access to the server.
 
 | Scope | Flag | Shared with | Storage |
 |-------|------|-------------|---------|
@@ -417,8 +417,8 @@ permission, platform, and development-install details.
 
 ## 9. Antigravity
 
-"Antigravity" ships as two distinct surfaces with **separate** MCP config
-files — register memtomem in whichever you actually use:
+The two Antigravity clients use **separate** MCP configuration files.
+Register memtomem in the client you use.
 
 - **Antigravity IDE** (the desktop app / VS Code fork) — configured through
   the Agent panel UI below.
@@ -583,16 +583,16 @@ every call, not just the first one in the session.
 
 ### From a terminal — `mm status`
 
-If the editor isn't reachable yet (or you want to verify the install
-without involving any client), run the same check from a terminal:
+To verify the installation before connecting an editor, run the same
+check in a terminal.
 
 ```bash
 mm status
 ```
 
-`mm status` is a thin CLI wrapper over the same code path `mem_status`
-uses, so the output is identical. Useful as a sanity check between
-`mm init` and the first editor-side call.
+`mm status` and `mem_status` run the same check and return identical
+output. Use the CLI after `mm init` to verify setup before the first
+request from your editor.
 
 <a id="available-mcp-tools-96"></a>
 
@@ -617,7 +617,7 @@ The groups below are task groups for reading, not the category names that
 | **Sessions** | `mem_session_start` (with optional `title`), `mem_session_end`, `mem_session_list`, `mem_project_bind` (pins a stdio server started outside the project to a registered project root) |
 | **Working Memory** | `mem_scratch_set`, `mem_scratch_get`, `mem_scratch_promote` |
 | **Procedures** | `mem_procedure_save`, `mem_procedure_list` |
-| **Decisions** | `mem_decision_record` (one decision point: the options an agent offered, the one it recommended, and the one the user chose; an individual tool only in `full` mode or when `MEMTOMEM_EXTRA_TOOLS` names it, otherwise `mem_do(action="decision_record", params={...})`) |
+| **Decisions** | `mem_decision_record` (one decision point: the available options, the agent’s recommendation, and the user’s choice; an individual tool only in `full` mode or when `MEMTOMEM_EXTRA_TOOLS` names it, otherwise `mem_do(action="decision_record", params={...})`) |
 | **Multi-Agent** ([experimental](../../README.md#stability)) | `mem_agent_register`, `mem_agent_search`, `mem_agent_share` |
 | **Consolidation** | `mem_consolidate`, `mem_consolidate_apply` |
 | **Reflection** | `mem_reflect`, `mem_reflect_save` |
@@ -941,9 +941,9 @@ rotatable credential rather than a shared one.
 > shared `Authorization: Bearer <token>` (via nginx `map` / `if`, or an
 > `auth_request` subrequest to your own authz service) is also fine, but a
 > shared static token has no per-client identity, revocation, or expiry — a
-> leak means full read + write access until you rotate it and restart. That
-> is exactly why memtomem does **not** bake one in (ADR-0029); the proxy is
-> the right place for whatever auth your deployment actually needs.
+> leak means full read + write access until you rotate it and restart. For this
+> reason, memtomem does **not** include a built-in token (ADR-0029).
+> Configure authentication at the proxy.
 
 > **Do not pair this with `--disable-dns-rebinding-protection` unless the
 > proxy validates `Origin` itself.** Disabling the built-in Host/Origin

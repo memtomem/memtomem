@@ -198,7 +198,7 @@ Every query therefore carries a creation date filter that matches all pages, whi
 keeps it on workspace search without changing the ordering. Notion does not define
 which filters count as exact, so results are also checked after Notion answers. The
 connection check refuses a connection that reports `ai_search` before any query of
-yours is sent. If the filter ever fails to hold on a connection that later gains AI
+yours is sent. If the filter fails on a connection that later gains AI
 search, that query reaches those sources before memtomem returns
 `unsupported_scope`; memtomem then
 blocks the connection, so later searches return `unsupported_scope` without
@@ -257,7 +257,7 @@ mem_do(action="import_obsidian", params={"vault_path": "~/obsidian-vault", "name
 How Obsidian files are processed:
 - **YAML frontmatter**: `tags` are automatically extracted and applied as memtomem chunk tags. Other frontmatter fields are included in the searchable content. The copied file keeps the note's frontmatter and records the import in it as `imported_from` and `original_file` keys; a note whose frontmatter is not a plain YAML mapping is copied with its frontmatter as is and without those keys.
 - **Wikilinks**: the import rewrites them as Markdown links in the copied file — `[[target|alias]]` becomes `[alias](target.md)`, `[[target]]` becomes `[target](target.md)`, and an embed `![[target]]` becomes the same kind of link — so search results show the link text and its `.md` target.
-- **Heading-based chunking**: Each `##` heading becomes a separate chunk, just like native memtomem files.
+- **Heading-based chunking**: Each `##` heading becomes a separate chunk, as in native memtomem files.
 - **Output**: Imported files are copied to `~/.memtomem/memories/_imported/obsidian/`.
 
 > For *continuous* sync of an Obsidian vault as your live `memory_dirs` (rather
@@ -294,9 +294,8 @@ How Claude memory files are processed:
 - **Excluded**: `MEMORY.md` and `README.md` are skipped — the first is a
   table of contents, the second is meta documentation. Indexing either
   would pollute search with a high-score duplicate on every query.
-- **Delta on re-run**: `mm ingest claude-memory` uses content-hash
-  comparison just like `mem_index`, so re-running on the same directory
-  only re-indexes files whose content actually changed.
+- **Repeat imports**: Like `mem_index`, `mm ingest claude-memory` compares
+  content hashes. It reindexes only files whose contents have changed.
 - **One-way**: there is no sync back. memtomem never writes to the source
   directory. If you edit a feedback note in memtomem's web UI, Claude's
   auto-memory on disk is unchanged — and vice versa, new Claude memories
@@ -450,7 +449,7 @@ such as threads, ONNX batch size and the chunk token budget, are derived again
 for the stored model. It refuses before changing anything when a setting you
 keep does not fit the stored model, such as a quantized `onnx_variant` under
 MiniLM or an explicit `chunk_model_tokens` above E5's 512, or when the kept
-ONNX variant differs from the one the store's vectors were built with. See
+ONNX variant differs from the variant used to build the stored vectors. See
 [the reset flow](../configuration.md#reset-flow).
 CLI `status` and `revert-to-stored` do not write or migrate `config.json`, but
 all modes initialize storage and may create or initialize the database.

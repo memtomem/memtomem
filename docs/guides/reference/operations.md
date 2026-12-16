@@ -31,7 +31,11 @@ mm web --dev                   # adds opt-in maintainer pages
 mm web --mode {prod,dev}       # explicit mode (mutually exclusive with --dev)
 ```
 
-`mm web` opens in **Simple** mode by default, showing the Home, Search, Sources, Gateway, Index, and Settings tabs. The **Gateway** tab is the Context Gateway surface (Overview, Projects, Skills, Commands, Subagents, MCP Servers, Hooks, Wiki); the **Settings** tab holds Config, Namespaces, and Reset Database. Flip the header's **Advanced** toggle to reveal the Tags and Timeline tabs, plus the Dedup, Age-out, and Export/Import sections inside Settings. `mm web --dev` — or setting `MEMTOMEM_WEB__MODE=dev` in your shell profile — extends the surface with maintainer pages (Sessions, Search Runs, Quality Lab, Working Memory, Procedures, Health Report, Redaction) and unlocks structural namespace verbs (rename, delete) that are dev-only by ADR-0007.
+`mm web` opens in **Simple** mode by default, showing the Home, Search, Sources, Gateway, Index, and Settings tabs. The **Gateway** tab opens Context Gateway (Overview, Projects, Skills, Commands, Subagents, MCP Servers, Hooks, Wiki). The **Settings** tab holds Config, Namespaces, and Reset Database.
+
+Turn on **Advanced** in the header to show the Tags and Timeline tabs, plus the Dedup, Age-out, and Export/Import sections inside Settings.
+
+Run `mm web --dev` or set `MEMTOMEM_WEB__MODE=dev` in your shell profile to show maintainer pages (Sessions, Search Runs, Quality Lab, Working Memory, Procedures, Health Report, Redaction). Only development mode allows you to rename or delete namespaces (ADR-0007).
 
 Tab classification changes over time — run `mm web --dev` against your installed version to see the complete surface. The API endpoints backing dev-only pages return 404 in `prod` mode; scripts that hit `/api/sessions`, `/api/scratch`, `/api/namespaces/{ns}/rename`, `DELETE /api/namespaces/{ns}`, etc. need `dev` mode. `GET /api/namespaces` (list) and `PATCH /api/namespaces/{ns}` (cosmetic edit — color, description) are prod-tier and respond in both modes.
 
@@ -50,7 +54,7 @@ group's first line says how many are hidden.
 |---|---|
 | *read-only* / *project* pill | The root comes from `read_only_memory_dirs` or `project_memory_dirs`. It has no **Remove** button, because Remove only edits `memory_dirs`. |
 | *Discovered* | The root has files on disk but nothing indexed yet, and offers **Index**. A root whose indexed sources are all unavailable is not *Discovered*; its group opens with the hidden-count line and offers **Reindex**. |
-| "Also delete this directory's indexed chunks" in the Remove dialog | The count is what the remove would delete. Files that a still-configured root contains, nested or enclosing, are kept and not counted. When nothing would be deleted, the checkbox is replaced by a note that another directory keeps the files indexed. |
+| "Also delete this directory's indexed chunks" in the Remove dialog | The count includes only chunks that would be deleted. Files covered by another configured root stay indexed and do not count, even when one root contains the other. When nothing would be deleted, the checkbox is replaced by a note that another directory keeps the files indexed. |
 | "N files · M chunks" header | The indexed files the tree shows for the selected vendor, "Other (unregistered)" included. It ignores the filter box. |
 
 Three notices mark a list that stopped at 10,000 entries. "Loaded N of M
@@ -121,7 +125,13 @@ mm web --host 0.0.0.0 --allow-remote-ui \
 
 Requests whose `Origin`/`Referer` or `Host` headers are not on the allow-list are rejected by the three-layer request guard — see [SECURITY.md](../../../SECURITY.md#csrf--origin--host-guard-rfc-787) for the full model and the `MEMTOMEM_WEB__CSRF_ENFORCE` rollback valve.
 
-A loopback origin is the UI's own when its scheme, host and port are the ones the request was addressed to: the connection's scheme and the `Host` header. A page served from another local port (a dev server, another local web app) is a different origin and is refused. Opening the UI through a forwarded port works unchanged (`ssh -L 9000:127.0.0.1:8080`, then `http://localhost:9000`), because the browser's origin and `Host` still agree. A proxy on the same machine has to keep them agreeing: pass `Host` through with its port (nginx: `proxy_set_header Host $http_host;`), and when it terminates TLS, send `X-Forwarded-Proto` over a `127.0.0.1` connection — the only peer the server accepts that header from unless `FORWARDED_ALLOW_IPS` names others. If the proxy cannot do that, `--trusted-origin localhost` accepts every origin on `localhost`, whatever its port; the server still sends no CORS headers, so other origins cannot read its responses.
+A loopback origin matches the Web UI when its scheme, host, and port match the connection scheme and the `Host` header. The UI rejects requests from pages on a different local port, including local development servers.
+
+Port forwarding works without changes. For example, run `ssh -L 9000:127.0.0.1:8080` and open `http://localhost:9000`. The browser’s origin still matches `Host`.
+
+For a local proxy, forward `Host` with its port (in nginx, use `proxy_set_header Host $http_host;`). If the proxy terminates TLS, send `X-Forwarded-Proto` over a connection from `127.0.0.1`. The server accepts this header from other peers only if you list them in `FORWARDED_ALLOW_IPS`.
+
+If the proxy cannot preserve the origin, `--trusted-origin localhost` accepts all origins on `localhost` regardless of port. The server still sends no CORS headers, so other origins cannot read its responses.
 
 **Anything beyond a trusted LAN needs an authenticating reverse proxy** — TLS plus auth in front, with memtomem still bound to loopback behind it. The [authenticated reverse proxy recipe](../mcp-clients.md#authenticated-reverse-proxy-required-for-public-exposure) (nginx, TLS + Basic auth) applies to the Web UI the same way it does to MCP network transports.
 

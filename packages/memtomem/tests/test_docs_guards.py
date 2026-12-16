@@ -1788,7 +1788,7 @@ _PRIOR_RELEASE_MENTIONS: tuple[tuple[str, str | None, str], ...] = (
     ),
     (
         "docs/guides/configuration.md",
-        "the `mm init` of memtomem 0.7.2 and earlier did not",
+        "entries created by `mm init` in memtomem 0.7.2 or earlier",
         "last release whose mm init wrote no MEMTOMEM_EXTRA_TOOLS (#2970)",
     ),
     (

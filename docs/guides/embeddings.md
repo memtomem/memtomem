@@ -1,6 +1,8 @@
 # Embedding Providers
 
-memtomem supports three embedding providers: **ONNX** (local, no server), **Ollama** (local server), and **OpenAI** (cloud). Embedding is optional — memtomem works with **BM25-only mode** (provider `none`, the default) for keyword search without any embedding setup. Embeddings add **dense** (semantic) search — finding notes by *meaning* rather than exact keywords — which memtomem fuses with BM25 keyword results into hybrid search. The provider, model, and vector dimension must be set together — dimension is **not auto-detected**, and a mismatch will cause indexing errors. The one exception is the ONNX default: `provider=onnx` with no model selects `multilingual-e5-small` and fills in its 384 dimensions.
+By default, memtomem uses **BM25-only mode** (provider `none`) for keyword search. To search by meaning as well, enable embeddings. Hybrid search combines **dense** semantic matches with BM25 results.
+
+Choose **ONNX** to run locally without a server, **Ollama** for a local server, or **OpenAI** for a cloud service. Set the provider, model, and vector dimension together. The dimension is **not auto-detected**, and a mismatch causes indexing errors. The ONNX default is the exception. Setting `provider=onnx` without a model selects `multilingual-e5-small` and sets the dimension to 384.
 
 ## Which provider should I choose?
 
@@ -205,7 +207,11 @@ because memtomem drops that one trailing `/v1` before adding its own path.
 
 ## Switching Models on an Existing Index
 
-If you switch the embedding model after indexing, run `mm embedding-reset` to detect and resolve the dimension mismatch. **Stop any running `mm web` / MCP server / `mm index` first** — running `embedding-reset` against a live DB can leave a mix of old- and new-model vectors silently coexisting (issue #707). See [`configuration.md#reset-flow`](configuration.md#reset-flow) for the reset and recovery instructions and the `mem_status` warning schema. CLI `revert-to-stored` only shows stored settings and recovery instructions; it does not repair the mismatch or change a running server. The MCP `mem_embedding_reset(mode="revert_to_stored")` call changes the runtime of the server handling it without persisting settings. CLI reporting modes do not write `config.json`, but still initialize storage and may create or initialize the database.
+If you change embedding models after indexing, **stop all running `mm web`, MCP server, and `mm index` processes** before resetting the index. Running `embedding-reset` against a live database can silently mix vectors from different models (issue #707). Once the processes have stopped, run `mm embedding-reset` to detect and resolve dimension mismatches. See [`configuration.md#reset-flow`](configuration.md#reset-flow) for recovery instructions and the `mem_status` warning schema.
+
+In the CLI, `revert-to-stored` displays stored settings and recovery instructions. It does not fix the mismatch or change a running server. CLI reporting modes leave `config.json` unchanged but still initialize storage and may create or initialize the database.
+
+The MCP call `mem_embedding_reset(mode="revert_to_stored")` changes settings only in the server handling the request. The changes do not persist after a restart.
 
 ## Troubleshooting
 

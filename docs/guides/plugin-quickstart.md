@@ -360,8 +360,9 @@ when they use the default user memory.
 2. Check the database path in Codex's `$memtomem-status`.
 3. If the paths match, search in one tool for the personal preference you saved in the other.
 
-Project memories also need the same project root and scope, not just the same
-database path. This is not cloud sync; to use another computer, set up
+For project memories, both tools must use the same database path, project
+root, and scope. memtomem does not provide automatic cloud sync. To use
+another computer, set up
 [Multi-device sync](multi-device-sync.md) separately.
 
 ## Three uses for your first week

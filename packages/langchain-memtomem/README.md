@@ -87,7 +87,7 @@ store = await MemtomemPipelineStore.open(
 )
 ```
 
-`config` takes the sections of memtomem's `Mem2MemConfig` you want to set
+Use `config` to specify sections of memtomem’s `Mem2MemConfig`
 (`embedding`, `search`, `rerank`, …). `storage` and `indexing` belong to the
 store and are refused, so this release has no chunking override. A top-level
 section `Mem2MemConfig` does not define is ignored, not refused; an unknown key
