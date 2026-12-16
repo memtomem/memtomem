@@ -139,9 +139,8 @@ _CJK_RANGES = (
 # with no space ("@alice에게", "2026-11-10에", "OpenSearch를"), so plain ``\w`` /
 # ``\b`` cut the entity wrong or lose it. Accented letters and non-ASCII digits
 # stay word characters ("OpenSearché" is not "OpenSearch"). The patterns below and
-# the query-side technology re-check in ``search/entity_boost.py`` both use this
-# class, so they end a word at the same places. ``_extract_technologies``'s
-# known-tech scan does not: it is a plain substring search.
+# the query-side technology re-check in ``search/entity_boost.py`` all use this
+# class, so they end a word at the same places.
 _NON_CJK_WORD_CHAR = rf"[^\W{_CJK_RANGES}]"
 _B = _NON_CJK_WORD_CHAR
 
@@ -170,6 +169,15 @@ _ACTION_RE = re.compile(
     r"(?:Action\s+item)[:\s]+(.+)"
     r")",
     re.MULTILINE | re.IGNORECASE,
+)
+
+# Known technology names as whole words. Longest first is not needed: both
+# boundaries are required, so "github" can only match as "github", never as
+# "git" plus a remainder. A substring search here recorded ``rag`` for
+# "storage" and ``rest`` for "restart" on every chunk that used those words.
+_KNOWN_TECH_RE = re.compile(
+    rf"(?<!{_B})({'|'.join(re.escape(t) for t in sorted(_KNOWN_TECH))})(?!{_B})",
+    re.IGNORECASE,
 )
 
 _PASCAL_CASE_RE = re.compile(rf"(?<!{_B})([A-Z][a-z]+(?:[A-Z][a-z]+)+)(?!{_B})")
@@ -274,15 +282,15 @@ def _extract_action_items(text: str) -> list[ExtractedEntity]:
 
 def _extract_technologies(text: str) -> list[ExtractedEntity]:
     results: list[ExtractedEntity] = []
-    text_lower = text.lower()
 
-    # Known tech terms
-    for tech in _KNOWN_TECH:
-        idx = text_lower.find(tech)
-        if idx >= 0:
-            # Find the original-case version
-            original = text[idx : idx + len(tech)]
-            results.append(ExtractedEntity("technology", original, 0.9, idx))
+    # Known tech terms, first whole-word mention of each, in the case written.
+    seen: set[str] = set()
+    for m in _KNOWN_TECH_RE.finditer(text):
+        tech = m.group(1).lower()
+        if tech in seen or tech not in _KNOWN_TECH:
+            continue
+        seen.add(tech)
+        results.append(ExtractedEntity("technology", m.group(1), 0.9, m.start(1)))
 
     # PascalCase words (potential tech names)
     for m in _PASCAL_CASE_RE.finditer(text):

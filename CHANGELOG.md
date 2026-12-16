@@ -40,6 +40,24 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **Entity extraction no longer records a technology for a word that only contains its
+  name.** The index-time scan for known technology names was a substring search, so
+  "storage" and "average" recorded `rag`, "restart" recorded `rest`, "trust" recorded `rust`
+  and "github" also recorded `git`, at the same confidence as a real mention. A name now has
+  to be a whole word, with the boundary the query side already used: a Hangul, kana or Han
+  neighbour still ends the word (`redis를` records `redis`), while a letter, digit or `_`
+  does not (`redis_url` and `python3` record nothing). Chunks written from now on get the
+  corrected rows; rows already stored stay until the chunk is re-indexed or you run
+  `mem_entity_scan(overwrite=True)`. (#4182)
+
+- Duplicate scans omit exact and near matches between two stored spellings of
+  the same file. `mem_dedup_scan` reports how many pairs it skipped (#3408).
+
+- **`mm init` describes an embedding mismatch correctly.** It said the MCP server would fail
+  to start. The server starts in degraded mode, so the warning now says what that limits:
+  search uses keywords only, and adding, editing, indexing or importing memories is refused.
+  It also shows how many stored vectors a reset deletes before asking to confirm it (#4152).
+
 - **Web UI accessibility: axe-core reports no WCAG 2.2 AA violations on the prod tabs except
   one.** The main tab row is inside a navigation landmark again, controls whose visible
   text differed from their accessible name now start their name with that text (language

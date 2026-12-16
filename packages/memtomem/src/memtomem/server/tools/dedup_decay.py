@@ -149,6 +149,10 @@ def _dedup_coverage_line(coverage: DedupCoverage, limit: int | None = None, offs
         line += f"; near-duplicate search probed {coverage.probed}"
         if coverage.without_vector:
             line += f", {coverage.without_vector} had no usable stored vector and were not probed"
+    if coverage.source_twins:
+        n = coverage.source_twins
+        noun = "pair" if n == 1 else "pairs"
+        line += f"; left out {n} {noun} indexed under two paths to the same file"
     if coverage.same_source_read_only:
         n = coverage.same_source_read_only
         noun = "pair" if n == 1 else "pairs"
