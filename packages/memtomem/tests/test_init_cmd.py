@@ -8113,6 +8113,30 @@ class TestReinstallEmbeddingReconciliation:
         )
         _maybe_offer_embedding_reset(state, interactive=True)
 
+    def test_mismatch_with_an_unset_provider_names_the_stored_embedding(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Switching to ``none`` shows what the DB records, not the new config (#4078)."""
+        import asyncio
+
+        from memtomem.cli.init_cmd import _maybe_offer_embedding_reset
+
+        self._isolate_home(monkeypatch, tmp_path / "home")
+        self._write_config(tmp_path / "home", "none", "", 0)
+        db_path = tmp_path / "memtomem.db"
+        asyncio.run(self._seed_db(db_path, "onnx", "multilingual-e5-small", 384))
+
+        state = _make_init_state(tmp_path)
+        state.update({"provider": "none", "model": "", "dimension": 0, "db_path": str(db_path)})
+        _maybe_offer_embedding_reset(state, interactive=False)
+
+        out = capsys.readouterr().out
+        assert "DB stored:  onnx/multilingual-e5-small (384d)" in out
+        assert "New config: none/ (0d)" in out
+
     def test_mismatch_non_interactive_warns_without_reset(
         self,
         tmp_path: Path,

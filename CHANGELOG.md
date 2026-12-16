@@ -57,7 +57,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 - **`mem_embedding_reset(mode="revert_to_stored")` works when the configured provider is
   `none`.** It was refused on every call with advice to restart the server, because the
   mismatch report named the configured provider as the stored one. The report, and the
-  messages built from it, now name the provider and model the store records (#4094).
+  messages built from it such as the one `mm init` prints, now name the provider and model
+  the store records (#4094, #4078).
 
 - **Entity extraction no longer records a technology for a word that only contains its
   name.** The index-time scan for known technology names was a substring search, so
