@@ -549,6 +549,74 @@ def _both_ways(a: str, b: str, score: float) -> dict[tuple[str, str], float]:
     return {(a, b): score, (b, a): score}
 
 
+@pytest.fixture
+def twins(tmp_path: Path) -> tuple[str, str]:
+    first, second = tmp_path / "Notes.md", tmp_path / "notes.md"
+    first.touch()
+    if not second.exists():
+        second.hardlink_to(first)
+    assert first.samefile(second)
+    return str(first), str(second)
+
+
+@pytest.mark.asyncio
+async def test_exact_twins_filtered_before_paging(twins):
+    from memtomem.server.tools.dedup_decay import _dedup_coverage_line
+
+    first, second = twins
+    chunks = [_rw("same", source) for source in [first, second, "third.md", "fourth.md"]]
+    scanner = DedupScanner(_FakeStorage(chunks, dense_enabled=False))
+    pairs, coverage = await scanner.scan_with_coverage(limit=1, offset=1)
+    assert [p.chunk_b.id for p in pairs] == [chunks[3].id]
+    assert coverage.pairs_found == 2
+    assert coverage.pool == 4
+    assert coverage.same_source_read_only == 0
+    assert "1 pair" in _dedup_coverage_line(coverage)
+    assert "same file" in _dedup_coverage_line(coverage)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pool", [1, 2])
+async def test_near_twins_even_for_out_of_pool_neighbour(twins, pool):
+    first, second = twins
+    scanner = DedupScanner(
+        _FakeStorage([_rw("one", first), _rw("two", second)], _both_ways("one", "two", 0.98))
+    )
+    pairs, coverage = await scanner.scan_with_coverage(max_scan=pool)
+    assert pairs == []
+    assert coverage.source_twins == 1
+    assert coverage.remaining == 2 - pool
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("make", [_ro, _rw])
+async def test_case_alone_does_not_hide_a_pair(tmp_path, make):
+    first, second = tmp_path / "Notes.md", tmp_path / "notes.md"
+    first.touch()
+    if second.exists():
+        pytest.skip("requires case-sensitive directory")
+    second.touch()
+    scanner = DedupScanner(_FakeStorage([make("same", str(p)) for p in [first, second]]))
+    assert len(await scanner.scan()) == 1
+
+
+@pytest.mark.asyncio
+async def test_twin_identity_checked_once_per_scan(twins, monkeypatch):
+    from memtomem.storage import sqlite_helpers
+
+    first, second = twins
+    chunks = [_ro("one", first), _ro("one", second), _rw("two", second), _rw("two", first)]
+    scanner = DedupScanner(_FakeStorage(chunks, dense_enabled=False))
+    check = MagicMock(wraps=sqlite_helpers.source_twins)
+    monkeypatch.setattr(sqlite_helpers, "source_twins", check)
+    pairs, coverage = await scanner.scan_with_coverage()
+    assert pairs == []
+    assert coverage.source_twins == 2
+    check.assert_called_once()
+    await scanner.scan()
+    assert check.call_count == 2
+
+
 class TestSameSourceReadOnlyPairs:
     """#3418: two read-only chunks of one source are not a candidate."""
 
@@ -1897,3 +1965,38 @@ async def test_merge_that_would_cascade_to_the_keeper_is_rolled_back(
 def test_scan_threshold_defaults_to_the_named_constant(method):
     default = inspect.signature(method).parameters["threshold"].default
     assert default == DEFAULT_NEAR_THRESHOLD
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pending", [False, True])
+async def test_near_scan_screens_the_whole_summary_path(storage, memory_dir, pending):
+    from memtomem.models import CONSOLIDATED_SUFFIX
+
+    parent = memory_dir / "parent.md"
+    shared = Path(str(parent) + CONSOLIDATED_SUFFIX)
+    vector = [0.1] * 1024
+
+    def row(path, body, origin=None):
+        return Chunk(
+            content=body,
+            metadata=ChunkMetadata(source_file=path, origin=origin),
+            embedding=vector,
+        )
+
+    probe = row(memory_dir / "probe.md", "probe")
+    ordinary = row(shared, "ordinary")
+    summary = row(shared, "summary", ORIGIN_CONSOLIDATION_POLICY)
+    await storage.upsert_chunks([probe, ordinary, summary, row(parent, "parent")])
+    scanner = DedupScanner(storage)
+    pairs = await scanner.scan()
+    assert any({p.chunk_a.id, p.chunk_b.id} == {probe.id, ordinary.id} for p in pairs)
+
+    if pending:
+        assert storage.queue_source_check_sync(parent)
+    else:
+        await storage.hold_source(parent, "scan_missing")
+    # Ranked search still judges each row independently.
+    assert {r.chunk.id for r in await storage.dense_search(vector)} == {probe.id, ordinary.id}
+    pairs, coverage = await scanner.scan_with_coverage()
+    assert coverage.eligible == coverage.probed == 1
+    assert pairs == []
