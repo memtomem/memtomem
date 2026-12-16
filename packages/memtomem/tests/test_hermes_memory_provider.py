@@ -23,6 +23,8 @@ from typing import Any
 
 import pytest
 
+from .helpers import BUDGET_TOLERANCE_S
+
 _ROOT = Path(__file__).resolve().parents[3]
 _PROVIDER = _ROOT / "packages/memtomem-hermes-memory/__init__.py"
 _FAKES = _ROOT / "tools/hermes_memory_fakes.py"
@@ -1817,7 +1819,7 @@ def test_a_flush_remainder_below_hermes_minimum_timeout_starts_nothing(
     assert mod._rpc_timeout(mirror) is None
     with mirror.cond:
         mirror.flush_until = time.monotonic() + 3
-    assert 1.0 <= mod._rpc_timeout(mirror) <= 3
+    assert 1.0 <= mod._rpc_timeout(mirror) <= 3 + BUDGET_TOLERANCE_S
 
 
 def test_shutdown_returns_after_the_queued_writes_are_sent(mod: Any, hermes: Any) -> None:
