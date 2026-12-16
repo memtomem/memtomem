@@ -50,6 +50,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   corrected rows; rows already stored stay until the chunk is re-indexed or you run
   `mem_entity_scan(overwrite=True)`. (#4182)
 
+- Duplicate scans omit exact and near matches between two stored spellings of
+  the same file. `mem_dedup_scan` reports how many pairs it skipped (#3408).
+
 - **`mm init` describes an embedding mismatch correctly.** It said the MCP server would fail
   to start. The server starts in degraded mode, so the warning now says what that limits:
   search uses keywords only, and adding, editing, indexing or importing memories is refused.
