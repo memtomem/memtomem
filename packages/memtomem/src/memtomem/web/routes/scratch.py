@@ -226,11 +226,14 @@ async def promote_scratch(
 
     from memtomem.context._atomic import (
         _CRUD_SIDECAR_LOCK_BUDGET_S,
+        AppendLockError,
         async_writable_memory_file_lock,
     )
 
     try:
-        async with async_writable_memory_file_lock(target, timeout=_CRUD_SIDECAR_LOCK_BUDGET_S):
+        async with async_writable_memory_file_lock(
+            target, resolved_append=True, timeout=_CRUD_SIDECAR_LOCK_BUDGET_S
+        ):
             # Resolve the namespace before appending, as web ``/api/add`` does
             # (#2005 follow-up): a lookup failure inside ``index_file`` would
             # land after the append is durable, and a retry of the 500 would
@@ -360,6 +363,8 @@ async def promote_scratch(
                 if warning is not None:
                     detail = f"{warning} {detail}"
                 raise HTTPException(status_code=503, detail=detail)
+    except AppendLockError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except TimeoutError as exc:
         raise HTTPException(
             status_code=503, detail="Memory file is locked by another writer; try again."

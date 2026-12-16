@@ -37,7 +37,7 @@ _GATE_A_DETAIL = (
 
 # Locale-pinned copy (en.json / ko.json are the source of truth).
 EN_HINT = "A secret was detected in this content"
-KO_HINT = "비밀값(secret)이 감지되어"
+KO_HINT = "비밀값이 감지되어 프로젝트 공유 저장소에 저장할 수 없습니다."
 
 
 _SKILL_DETAIL = {

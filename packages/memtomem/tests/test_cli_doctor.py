@@ -62,6 +62,9 @@ def _row(*, procid: str, digest: str = "a" * 16, age: float | None = 1.0, pid: i
 def seeded(monkeypatch):
     """Patch the three seams; ages default to a fixed, readable value."""
 
+    # Keep the runtime fixtures independent of the developer's MCP registrations.
+    monkeypatch.setattr("memtomem.cli._mcp_coexistence.registration_warnings", lambda: [])
+
     def _seed(snapshot, *, parent="alive", age=3600.0, runtime_ok=True):
         monkeypatch.setattr(doctor_cmd, "snapshot_all_instances", lambda: snapshot)
         monkeypatch.setattr(doctor_cmd, "probe_pid", lambda pid: parent)
