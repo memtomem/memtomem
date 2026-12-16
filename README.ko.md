@@ -6,7 +6,7 @@
 
 > memtomem은 AI 코딩 에이전트를 위한 장기 기억 도구입니다. 메모는 내 컴퓨터에 Markdown 파일로 저장됩니다. 키워드로 검색할 수 있고, 임베딩을 켜면 의미가 비슷한 메모도 찾을 수 있습니다. 기본 설정에서는 훅 없이 작동하며, 사용자나 에이전트가 memtomem을 호출할 때만 기억이 바뀝니다.
 
-**[브라우저에서 Web UI 체험하기](https://memtomem.github.io/memtomem/)**: 합성 노트로 동작하는 데모입니다. 설치할 것이 없고, 입력한 내용은 페이지 밖으로 나가지 않습니다.
+**[브라우저에서 웹 UI 체험하기](https://memtomem.github.io/memtomem/)** — 설치 없이 예시 메모를 검색해 보세요. 입력한 내용은 브라우저 안에만 남습니다.
 
 ## 시작하기
 
@@ -21,7 +21,7 @@ OpenCode, Kimi Code, Antigravity, Cursor는 각자의 설치 절차가 있습니
 
 ## 세션 루프
 
-플러그인 워크플로 세 가지가 프로젝트의 기억을 한 세션에서 다음 세션으로, 한 코딩 에이전트에서 다른 에이전트로 이어 줍니다.
+플러그인의 세 가지 기능을 사용하면 세션이나 코딩 에이전트를 바꿔도 프로젝트 작업을 이어 갈 수 있습니다.
 
 <p align="center">
   <img src="docs/assets/session-loop.svg" width="480" alt="Claude Code의 첫 세션이 /memtomem:handoff save로 프로젝트의 .memtomem/memories.local Markdown 파일에 체크포인트 기록 하나를 씁니다. Codex CLI의 두 번째 세션은 $memtomem-brief로 handoff ID와 업데이트를 확인하고 $memtomem-handoff resume으로 체크포인트를 불러옵니다. 작업과 커밋 뒤 Claude Code로 돌아와 /memtomem:harvest가 결정·수정·선호를 같은 파일에 다시 기록합니다.">
@@ -31,14 +31,14 @@ OpenCode, Kimi Code, Antigravity, Cursor는 각자의 설치 절차가 있습니
 - `brief`는 읽기만 합니다.
 - `harvest`는 결정, 버그 수정, 선호를 각각 별도 항목으로 저장합니다.
 
-셋 다 프로젝트 기억 저장소가 등록되어 있어야 하며, 없으면 멈춥니다. 등록 명령은 [빠른 시작의 해당 절](docs/guides/vibe-coding-getting-started-ko.md#프로젝트-전용-기억-저장소-만들기)에 있고, 프로젝트의 Git 루트에서 실행합니다.
+세 기능을 사용하려면 먼저 프로젝트 기억 저장소를 등록하세요. 프로젝트의 Git 루트에서 [빠른 시작에 나온 등록 명령](docs/guides/vibe-coding-getting-started-ko.md#프로젝트-전용-기억-저장소-만들기)을 실행하면 됩니다. 저장소를 등록하지 않으면 세 기능 모두 실행을 중단합니다.
 
-셋 다 직접 호출할 때만 실행되고, 백그라운드에서 도는 것은 없습니다. 모드와 확인 절차, 에이전트별 이름은 [Project workflows](docs/guides/project-workflows.md)에 있습니다. 여러 코딩 에이전트를 번갈아 쓴다면 [사용자 주도 멀티 코딩 에이전트 Handoff 운영 가이드](docs/guides/integrations/user-controlled-handoff-ko.md)를 보세요.
+세 기능은 직접 호출할 때만 실행됩니다. 작동 방식과 확인 절차, 에이전트별 명령 이름은 [Project workflows](docs/guides/project-workflows.md)에서 확인하세요. 여러 도구를 번갈아 쓴다면 [여러 코딩 에이전트 사이에서 직접 작업 인계하기](docs/guides/integrations/user-controlled-handoff-ko.md)를 참고하세요.
 
 ## memtomem의 특징
 
-- **파일은 내 것으로 남습니다.** 기억은 읽고, 고치고, 버전 관리할 수 있는 일반 `.md` 파일입니다. 검색 인덱스는 이 파일들로 다시 만들어지며 day-file 네임스페이스도 포함됩니다. 태그 편집과 작업 상태는 데이터베이스에만 있습니다([재구성으로 복원되는 것](docs/guides/reference.md#what-a-rebuild-restores)).
-- **기본은 명시적 호출입니다.** 기억 작업은 CLI나 MCP 호출(`mm add`, `mem_add`, `mem_index`) 같은 명시적인 동작으로 실행됩니다. 선택 사항인 클라이언트 hook은 따로 설치하고 제거할 수 있는 통합이며, 숨은 기본 동작이 아닙니다.
+- **메모는 일반 Markdown 파일입니다.** 직접 읽고 수정하거나 Git으로 변경 이력을 관리할 수 있습니다. 일별 파일(day-file)의 네임스페이스를 포함해 검색 인덱스는 이 `.md` 파일들로 다시 만들 수 있습니다. 태그 수정 내역과 작업 상태는 데이터베이스에만 저장됩니다([인덱스를 다시 만들 때 복원되는 정보](docs/guides/reference.md#what-a-rebuild-restores)).
+- **기본 설정에서는 직접 호출할 때만 작동합니다.** CLI에서 `mm add`를 실행하거나 MCP로 `mem_add`, `mem_index` 등을 호출하세요. 클라이언트 훅은 필요할 때 따로 설치하거나 제거할 수 있습니다.
 - **저장소 하나를 여러 도구가 씁니다.** Claude Code, Codex CLI, OpenCode, Kimi Code, Antigravity가 로컬 저장소 하나를 함께 쓰고, 어떤 MCP 클라이언트든 그 저장소를 검색할 수 있습니다.
 
 ## 데이터는 내 컴퓨터에
@@ -74,7 +74,7 @@ memtomem 서버는 내 컴퓨터에서 실행되고, 데이터베이스와 Markd
 | [Python SDK 빠른 시작](https://memtomem.com/ko/developers/memtomem/) | 메모 저장·검색, [저장소 선택](https://memtomem.com/ko/developers/memtomem/stores/), [API 레퍼런스](https://memtomem.com/ko/developers/memtomem/api/) |
 | [Claude Code·Codex CLI 바이브코딩 빠른 시작](docs/guides/vibe-coding-getting-started-ko.md) | 플러그인 설치, 첫 기억 저장·검색 |
 | [프로젝트 업무별 memtomem 체험](docs/guides/workflow-packages-ko.md) | 개발자, PM·기획자, 새 팀원, 에이전트 운영자를 위한 업무 패키지 |
-| [사용자 주도 멀티 코딩 에이전트 Handoff 운영 가이드](docs/guides/integrations/user-controlled-handoff-ko.md) | 여러 코딩 에이전트를 오가며 작업 이어 가기 |
+| [여러 코딩 에이전트 사이에서 직접 작업 인계하기](docs/guides/integrations/user-controlled-handoff-ko.md) | 작업 상태 확인과 다음 단계 승인 절차 |
 | [새 세션에서 프로젝트 결정 다시 찾기](examples/onboarding/retry-policy/README.md) | 작은 예제 프로젝트로 결정과 근거 찾기 실습 |
 | [예제 노트북](examples/notebooks/README.md) | 한국어 실습 노트북 포함, API 키 없이 실행 |
 
