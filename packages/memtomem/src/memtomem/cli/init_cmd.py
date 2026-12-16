@@ -154,7 +154,8 @@ def _load_pyproject(pyproject: Path) -> dict | None:
     """Parse *pyproject*, or ``None`` when it is missing, not a regular file
     (opening a FIFO would block), unreadable (including a ``PermissionError``
     on a symlink whose target the user cannot access, which ``Path.exists()``
-    and ``Path.is_file()`` raise on Python 3.13), not valid UTF-8
+    and ``Path.is_file()`` raise on Python 3.12 and 3.13 — measured on 3.12.12
+    and 3.13.9; 3.14.7 answers ``False``), not valid UTF-8
     (``tomllib`` raises ``UnicodeDecodeError`` for that, not
     ``TOMLDecodeError``) or not valid TOML. Callers pass the path without an
     ``exists()`` check of their own.
@@ -424,7 +425,7 @@ class RuntimeProfile:
 
     Built once at :func:`init` entry (via :func:`_runtime_profile`) and
     threaded through ``state["_profile"]`` so downstream call sites
-    (:func:`_collect_missing_extras`, :func:`_extra_install_hint`,
+    (:func:`_check_extras`, :func:`_extra_install_hint`,
     :func:`_emit_cwd_runtime_mismatch_banner`, ``Next steps`` ``run_prefix``)
     read from one consistent struct instead of independently re-deriving the
     cwd / runtime axes.
@@ -469,7 +470,13 @@ class RuntimeProfile:
       ``UV_PROJECT_ENVIRONMENT`` value the wizard's environment held, as given
       (``workspace_venv_path`` is derived from it); ``None`` otherwise. The
       ``uv run`` registration carries it so the MCP client's server runs in the
-      environment the extras were checked in (#3524)."""
+      environment the extras were checked in (#3524).
+    - ``selected_workspace_env_path`` — the environment path uv selects for
+      the workspace root (:func:`_uv_project_environment`), whether or not it
+      exists on disk yet; ``None`` for ``pypi`` or when uv could not name the
+      root. Used by :func:`_write_config_and_summary` so the sync line names
+      the selected environment (for example a custom ``UV_PROJECT_ENVIRONMENT``)
+      instead of assuming ``.venv`` (#3525)."""
 
     cwd_install_type: CwdInstallType
     cwd_install_dir: Path | None
@@ -480,6 +487,7 @@ class RuntimeProfile:
     workspace_env_error: str | None = None
     uv_project_environment: str | None = None
     workspace_env_unusable: bool = False
+    selected_workspace_env_path: Path | None = None
 
 
 # ``uv workspace dir`` reads manifests only: it runs no build backend, needs no
@@ -614,6 +622,7 @@ def _runtime_profile() -> RuntimeProfile:
 
     runtime_interpreter = Path(sys.executable)
     workspace_venv_path: Path | None = None
+    selected_workspace_env_path: Path | None = None
     workspace_env_error: str | None = None
     workspace_env_unusable = False
     uv_project_environment: str | None = None
@@ -623,6 +632,7 @@ def _runtime_profile() -> RuntimeProfile:
         root, workspace_env_error = _uv_workspace_root(cwd_install_dir)
         if root is not None:
             env = _uv_project_environment(root, uv_project_environment)
+            selected_workspace_env_path = env
             # Only a path that is not there is an environment not created yet, the
             # case the summary answers with a sync line and the scripted run accepts
             # (#3523). Anything else that is not a directory — a file there, a file
@@ -679,6 +689,7 @@ def _runtime_profile() -> RuntimeProfile:
         workspace_env_error=workspace_env_error,
         uv_project_environment=uv_project_environment,
         workspace_env_unusable=workspace_env_unusable,
+        selected_workspace_env_path=selected_workspace_env_path,
     )
 
 
@@ -812,7 +823,7 @@ def _step_embedding(state: dict) -> None:
             click.secho("  fastembed not installed.", fg="yellow")
             # Use the install-type-aware hint so the inline message matches
             # what the summary would otherwise print, then mark the warning
-            # as already surfaced so ``_collect_missing_extras`` skips it.
+            # as already surfaced so ``_check_extras`` skips it.
             # A checkout's hint is prose naming a directory, not a command to paste.
             checkout = _extra_hint_target(state) in ("workspace", "project")
             lead = "To enable it" if checkout else "Get it with"
@@ -2295,7 +2306,7 @@ _PROJECT_SYNC: str = "run the project's usual uv sync, with all its options,"
 
 
 # Probe snippet for extras presence in a foreign Python. ``find_spec`` is
-# cheaper than ``__import__`` and matches ``_collect_missing_extras``'s
+# cheaper than ``__import__`` and matches ``_check_extras``'s
 # historical semantic.
 _PROBE_EXTRAS_CODE: str = (
     "import json, importlib.util as u; "
@@ -2452,8 +2463,8 @@ def _inline_extra_installed(state: dict, module: str) -> bool | None:
 
 def _workspace_needs_sync(state: dict) -> bool:
     """True iff source/project install detected and the environment uv names is
-    not there — a fresh clone / fresh worktree. The summary shows a ``.venv not
-    found`` sync line in this case (after the extras the config and Next steps
+    not there — a fresh clone / fresh worktree. The summary shows an
+    environment-not-found sync line in this case (after the extras the config and Next steps
     need, for a project, and for a source checkout whose root does not show them
     requested) instead of a missing-extras warning that would have probed the
     wrong interpreter. False when uv could not name the environment: nothing
@@ -3009,13 +3020,6 @@ def _maybe_offer_startup_backfill(state: dict) -> None:
         state["startup_backfill"] = True
 
 
-def _collect_missing_extras(state: dict) -> list[str]:
-    """Return ordered list of missing extras the chosen config will need.
-
-    Empty when they could not be checked; :func:`_check_extras` says why."""
-    return _check_extras(state)[0]
-
-
 def _check_extras(state: dict, needed: list[str] | None = None) -> tuple[list[str], str | None]:
     """Return ``(missing, unchecked)``: the ordered missing extras the chosen
     config will need, and ``None`` — or, when they could not be checked, an
@@ -3030,8 +3034,8 @@ def _check_extras(state: dict, needed: list[str] | None = None) -> tuple[list[st
     run. When uv could not name that environment, its path is not usable, it has
     no interpreter yet, or its interpreter could not be probed, the extras are
     unchecked: no other interpreter stands in (#3523). Callers branch on
-    :func:`_workspace_needs_sync` first, which shows a ``.venv`` not found sync
-    line in place of this check.
+    :func:`_workspace_needs_sync` first, which shows an environment-not-found
+    sync line in place of this check.
 
     Everything else (PyPI / ``uv tool install``) uses in-process
     ``find_spec`` as before — it matches the ``mm`` binary the wizard is
@@ -3676,9 +3680,9 @@ def _write_config_and_summary(
     # paths (minimal/english/korean) skip that step entirely — check here so
     # every path surfaces the gap.
     #
-    # Source/project install + workspace .venv absent (fresh worktree) →
+    # Source/project install + workspace env absent (fresh worktree) →
     # the missing-extras probe has no authoritative interpreter to query;
-    # show a ``.venv not found`` sync line instead, which a project precedes
+    # show an environment-not-found sync line instead, which a project precedes
     # with the extras its config and Next steps need (#3511, #3820), and a
     # checkout too when its root does not show them requested (#3526). Otherwise probe the
     # workspace venv (if present) or in-process and emit the regular
@@ -3708,8 +3712,14 @@ def _write_config_and_summary(
     needed = _extras_needed(effective)
     if _workspace_needs_sync(state):
         click.echo()
+        env_path = profile.selected_workspace_env_path or (
+            _uv_project_environment(profile.cwd_install_dir, profile.uv_project_environment)
+            if profile.cwd_install_dir is not None
+            else Path(".venv")
+        )
+        env_shown = scrub_text(str(env_path))
         if source_install:
-            sync_line = f"Workspace .venv not found — {_extra_install_hint([], state)} first."
+            sync_line = f"Workspace {env_shown} not found — {_extra_install_hint([], state)} first."
             # memtomem's own root requests `memtomem[all]`; a root that does not show
             # the extras requested gets them named before the sync (#3526).
             root = profile.cwd_install_dir
@@ -3723,7 +3733,7 @@ def _write_config_and_summary(
                 )
         else:
             shown = scrub_text(str(profile.cwd_install_dir))
-            sync_line = f"Project .venv not found — {_PROJECT_SYNC} in {shown} first."
+            sync_line = f"Project {env_shown} not found — {_PROJECT_SYNC} in {shown} first."
             # A sync installs only what the requirement names (#3511). Nothing is
             # probed here and the requirement may already be `memtomem[all]`, so
             # the edit is conditional. `web` is always named: Next steps run
