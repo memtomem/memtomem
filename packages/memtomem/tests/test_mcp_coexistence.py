@@ -124,6 +124,8 @@ def test_inventory_rules_read_only_without_secrets(host):
     codes = {f["code"] for f in json.loads(result.output)["findings"]}
     assert ("native_dedup" if host.client == "codex" else "duplicate_risk") in codes
     assert "private-value" not in result.output and "TOKEN" not in result.output
+    if host.client == "codex":
+        assert "[mcp_servers.memtomem.env]" in result.output
     assert all(p.read_bytes() == raw for p, raw in before.items())
 
 
