@@ -24,7 +24,7 @@ import re
 
 import pytest
 
-from .conftest import install_default_stubs
+from .conftest import goto_after_i18n_init, install_default_stubs
 
 pytestmark = pytest.mark.browser
 
@@ -224,7 +224,7 @@ def test_q_pr4_langchange_rerenders_scope_badge_inline_text(page, mm_web_url: st
     install_default_stubs(page)
     _stub_projects(page, _CWD_PROJECTS_WITH_NON_CWD_MISSING)
     _stub_skills(page, _CWD_SKILLS_ITEMS)
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, probe_key="settings.ctx.scope_missing", lang="en")
     _open_skills_list(page)
     # The missing scope is non-active, so it's hidden until "Show all
     # projects" is enabled (rank 2c).
@@ -272,7 +272,7 @@ def test_artifact_list_defaults_to_active_scope_only(page, mm_web_url: str) -> N
     install_default_stubs(page)
     _stub_projects(page, _CWD_PROJECTS_WITH_SECOND_LIVE)
     _stub_skills(page, _CWD_SKILLS_ITEMS)
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, probe_key="settings.ctx.scope_missing", lang="en")
     _open_skills_list(page)
 
     groups = page.locator("#ctx-skills-list .ctx-scope-group")
@@ -304,7 +304,7 @@ def test_show_all_projects_toggle_reveals_all_scopes(page, mm_web_url: str) -> N
     install_default_stubs(page)
     _stub_projects(page, _CWD_PROJECTS_WITH_SECOND_LIVE)
     _stub_skills(page, _CWD_SKILLS_ITEMS)
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, probe_key="settings.ctx.scope_missing", lang="en")
     _open_skills_list(page)
     assert page.locator("#ctx-skills-list .ctx-scope-group").count() == 1
 
@@ -330,7 +330,7 @@ def test_single_scope_install_has_no_show_all_toggle(page, mm_web_url: str) -> N
     """
     install_default_stubs(page)
     _stub_skills(page, _CWD_SKILLS_ITEMS)
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, probe_key="settings.ctx.status_in_sync", lang="en")
     _open_skills_list(page)
 
     assert page.locator("#ctx-skills-list .ctx-scope-group").count() == 1
@@ -348,7 +348,7 @@ def test_q_pr4_langchange_rerenders_runtime_badge_label(page, mm_web_url: str) -
     install_default_stubs(page)
     _stub_projects(page, _CWD_PROJECTS_WITH_NON_CWD_MISSING)
     _stub_skills(page, _CWD_SKILLS_ITEMS)
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, probe_key="settings.ctx.status_in_sync", lang="en")
     _open_skills_list(page)
 
     # Wait for the cwd group's items to load (lazy fetch on the open group).
@@ -407,7 +407,7 @@ def test_context_list_card_renders_project_local_tier_badge_with_annotation(
             "scanned_dirs": [],
         },
     )
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, probe_key="settings.ctx.status_in_sync", lang="en")
     _open_skills_list(page)
 
     card_name = page.locator("#ctx-skills-list .ctx-card-name").first
@@ -476,7 +476,9 @@ def test_pr4_list_card_renders_label_chips_and_requests_include_versions(
         )
 
     page.route("**/api/context/agents**", _agents_handler)
-    page.goto(mm_web_url)
+    goto_after_i18n_init(
+        page, mm_web_url, probe_key="settings.ctx.versions.list_chip_aria", lang="en"
+    )
     _open_agents_list(page)
 
     page.wait_for_selector(
