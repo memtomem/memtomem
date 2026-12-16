@@ -1,8 +1,9 @@
 # memtomem for Kimi Code
 
-This portable skill bundle gives Kimi Code the same project workflows as
-Claude Code and Codex CLI. Kimi loads the skills from its Agent Skills
-directory. Register the MCP server separately.
+This is a portable Kimi Code skill bundle, not a plugin. Kimi loads the
+skills from its Agent Skills directory. Register the MCP server separately.
+
+The bundle provides the same project workflows as Claude Code and Codex CLI.
 
 - Use `memtomem-handoff` to save a checkpoint at the end of a session and
   `resume` to load it later.
