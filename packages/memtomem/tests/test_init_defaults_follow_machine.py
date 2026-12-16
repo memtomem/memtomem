@@ -144,7 +144,10 @@ def test_explicit_claude_choice_without_the_cli_still_runs_the_preflight(
     _run_step(init_cmd._step_mcp, state, "1\n")
     assert state["mcp_choice"] == 1
     calls: list[bool] = []
-    monkeypatch.setattr("memtomem.cli._claude_mcp.preflight", lambda: calls.append(True) or False)
+    monkeypatch.setattr(
+        "memtomem.cli._claude_mcp.preflight",
+        lambda *, registration: calls.append(not registration) or False,
+    )
     assert init_cmd._preflight_mcp_choice(state["mcp_choice"]) is False
     assert calls == [True]
 

@@ -8,7 +8,10 @@ import re
 import sqlite3
 from datetime import datetime, timezone
 
-from memtomem.embedding.identity import embedding_identity_complete, same_embedding_model
+from memtomem.embedding.identity import (
+    embedding_identity_complete,
+    model_mismatch_for_stamp,
+)
 from memtomem.errors import EmbeddingDimensionMismatchError, SchemaDowngradeError
 from memtomem.models import ORIGIN_CONSOLIDATION_POLICY
 from memtomem.storage.sqlite_helpers import fts_source_text, utc_stamp
@@ -431,38 +434,20 @@ def create_tables(
     stored_provider = meta.get_meta("embedding_provider")
     stored_model = meta.get_meta("embedding_model")
 
-    if stored_provider is not None or stored_model is not None:
-        # A partial stamp is unknown even when its recorded half matches
-        # config. Never bless existing vectors with an inferred identity.
-        incomplete = not embedding_identity_complete(stored_provider, stored_model)
-        stored_provider = stored_provider or ""
-        stored_model = stored_model or ""
-        if incomplete or (
-            embedding_provider
-            and embedding_model
-            and (
-                stored_provider != embedding_provider
-                or not same_embedding_model(
-                    stored_provider, stored_model, embedding_provider, embedding_model
-                )
-            )
-        ):
-            logger.warning(
-                "Stored embedding model %s/%s is incomplete or differs from configured %s/%s. "
-                "Search quality may be degraded. "
-                "Run 'mm embedding-reset' (CLI) or mem_embedding_reset (MCP) to resolve.",
-                stored_provider or "unknown",
-                stored_model or ("" if stored_provider.lower() == "none" else "unknown"),
-                embedding_provider,
-                embedding_model,
-            )
-            model_mismatch = (
-                stored_provider,
-                stored_model,
-                embedding_provider,
-                embedding_model,
-            )
-    else:
+    model_mismatch = model_mismatch_for_stamp(
+        stored_provider, stored_model, embedding_provider, embedding_model
+    )
+    if model_mismatch is not None:
+        logger.warning(
+            "Stored embedding model %s/%s is incomplete or differs from configured %s/%s. "
+            "Search quality may be degraded. "
+            "Run 'mm embedding-reset' (CLI) or mem_embedding_reset (MCP) to resolve.",
+            model_mismatch[0] or "unknown",
+            model_mismatch[1] or ("" if model_mismatch[0].lower() == "none" else "unknown"),
+            embedding_provider,
+            embedding_model,
+        )
+    elif stored_provider is None and stored_model is None:
         # Neither row exists: retain new/legacy DB initialization.
         if embedding_provider:
             meta.set_meta("embedding_provider", embedding_provider)

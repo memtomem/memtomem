@@ -89,10 +89,9 @@ the open-items query from step 5 as the query in step 2.
    something open may describe work finished since, so report these as candidates and check
    each against the live worktree.
 6. **Cross-project user preferences**: Call `mem_search` with `query=<task>`, `scope="user"`,
-   `namespace="*"`, `top_k=5`, and `output_format="structured"` without a `tag_filter` so untagged
-   personal preferences and rules are found in every namespace, even when an active session or
-   agent namespace is set. `namespace="*"` also returns archived (`archive:*`) and agent-runtime
-   memories: treat those as historical candidates and cite each result's namespace.
+   `namespace="!system"`, `top_k=5`, and `output_format="structured"` without a `tag_filter` so
+   untagged personal preferences and rules are included. This searches all non-system namespaces
+   even when a session or agent namespace is active. Cite each result's namespace.
 
 ## Verify against the live worktree
 
