@@ -39,7 +39,7 @@ uv pip install --python .venv/bin/python -e 'packages/memtomem[code]' jupyterlab
 `lab.py`는 CLI가 렌더링한 텍스트를 되파싱하지 않고 검색 결과의 `chunk_id`로 색인에서 본문을 직접
 읽으므로, 출력 형식이 바뀌어도 영향을 받지 않고 색인 스키마가 바뀌면 조용히 통과하는 대신 오류를 냅니다.
 
-## 어떤 경험을 하나요?
+## 지난 결정의 근거 찾기
 
 1. **legacy callback을 지워도 될까?** 채택 결정, Python 정책, production JSON을 함께 찾습니다.
 2. **재시도는 몇 번이지?** 알림 5회, 결제 webhook 3회, 작업 2회와 폐기된 설정을 구분합니다.

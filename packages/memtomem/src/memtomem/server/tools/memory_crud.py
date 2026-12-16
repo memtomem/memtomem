@@ -1534,6 +1534,7 @@ async def _mem_add_core(
     # both. ``lock_held=True`` skips index_file's nested sidecar acquire.
     from memtomem.context._atomic import (
         _CRUD_SIDECAR_LOCK_BUDGET_S,
+        AppendLockError,
         async_writable_memory_file_lock,
     )
 
@@ -1571,9 +1572,10 @@ async def _mem_add_core(
                     return await refused(f"Error: {READ_ONLY_TARGET_DETAIL}")
                 try:
                     async with (
-                        app.get_memory_file_lock(target),
+                        app.get_memory_file_lock(AppContext.resolved_memory_file_lock_key(target)),
                         async_writable_memory_file_lock(
                             target,
+                            resolved_append=True,
                             timeout=_CRUD_SIDECAR_LOCK_BUDGET_S,
                         ),
                     ):
@@ -1775,6 +1777,8 @@ async def _mem_add_core(
                                     "(retry blocks until TTL)",
                                     exc_info=True,
                                 )
+                except AppendLockError as exc:
+                    return await refused(f"Error: {exc}")
                 except TimeoutError as exc:
                     if appended_durable:
                         # Raised, not returned: callers read ``stats is None`` as
@@ -2958,6 +2962,7 @@ async def mem_batch_add(
     # these entries, same as the single-entry mem_add path above.
     from memtomem.context._atomic import (
         _CRUD_SIDECAR_LOCK_BUDGET_S,
+        AppendLockError,
         async_writable_memory_file_lock,
     )
 
@@ -2988,9 +2993,10 @@ async def mem_batch_add(
                     return await refused(f"Error: {READ_ONLY_TARGET_DETAIL}")
                 try:
                     async with (
-                        app.get_memory_file_lock(target),
+                        app.get_memory_file_lock(AppContext.resolved_memory_file_lock_key(target)),
                         async_writable_memory_file_lock(
                             target,
+                            resolved_append=True,
                             timeout=_CRUD_SIDECAR_LOCK_BUDGET_S,
                         ),
                     ):
@@ -3164,6 +3170,8 @@ async def mem_batch_add(
                                     "pending (retry blocks until TTL)",
                                     exc_info=True,
                                 )
+                except AppendLockError as exc:
+                    return await refused(f"Error: {exc}")
                 except TimeoutError:
                     # A reply, not a raise, so the handler around the loop never
                     # sees it: flag here, before the ticket is released.
