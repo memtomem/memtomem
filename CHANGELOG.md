@@ -63,9 +63,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   also when the directory is a symlink loop or cannot be accessed. This covers `mem_search`,
   `mem_recall`, `mem_ask`, `mem_timeline`, `mem_entity_search`, `mem_entity_graph`, `mm search`,
   `mm recall` and the Web UI search. On a shared daemon, a client whose directory inside a
-  project was deleted is refused too, where it used to read that project. A search without a
-  scope, or with `scope="user"`, answers as before, except that on Python 3.12 a client whose
-  directory became a symlink loop gets its user notes instead of an internal error.
+  project can no longer be resolved is refused too, where it used to read that project. A search
+  without a scope, or with `scope="user"`, answers as before, except that on Python 3.12 a
+  client whose directory became a symlink loop gets its user notes instead of an internal error.
 
 - **`mem_embedding_reset(mode="revert_to_stored")` works when the configured provider is
   `none`.** It was refused on every call with advice to restart the server, because the

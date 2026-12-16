@@ -52,7 +52,7 @@ from memtomem.server.tools.temporal import mem_timeline
 
 WORD = "zebracrossing"
 REFUSAL = f"Error: {PROJECT_CONTEXT_UNRESOLVED_MESSAGE}"
-PROJECT_SCOPES = ["project_shared", "project_*", "*", "user,project_shared"]
+PROJECT_SCOPES = ["project_shared", "project_local", "project_*", "*", "user,project_shared"]
 OWNERS = ("ownedbyuser", "ownedbya", "ownedbyb")
 
 POSIX = pytest.mark.skipif(
@@ -210,6 +210,13 @@ def _close_parent(path: Path) -> None:
     path.parent.chmod(0o000)
 
 
+SPOILERS = [
+    _delete,
+    pytest.param(_loop, marks=POSIX),
+    pytest.param(_close_parent, marks=POSIX),
+]
+
+
 def _spoiled_client(p, tmp_path: Path, request, where: str, spoil) -> None:
     """Connect from a healthy directory, inside A or outside, that then goes bad."""
     parent = (p.a if where == "inside A" else tmp_path) / "work"
@@ -220,9 +227,8 @@ def _spoiled_client(p, tmp_path: Path, request, where: str, spoil) -> None:
     spoil(client)
 
 
-@POSIX
 @pytest.mark.parametrize("where", ["inside A", "outside"])
-@pytest.mark.parametrize("spoil", [_delete, _loop, _close_parent])
+@pytest.mark.parametrize("spoil", SPOILERS)
 async def test_a_connection_whose_directory_went_bad_refuses(
     projects, tmp_path, request, where, spoil
 ):
@@ -250,7 +256,33 @@ async def test_the_312_loop_error_names_no_path(projects, tmp_path, monkeypatch,
 
     assert scoped == REFUSAL
     assert _owners(unscoped) == {"ownedbyuser"}, unscoped
+    assert "mem_search failed" in caplog.text
     assert "privateclient" not in caplog.text
+
+
+@pytest.mark.parametrize("argv", [["search", WORD], ["recall"]], ids=lambda a: a[0])
+def test_the_cli_commands_present_the_refusal(tmp_path, monkeypatch, gone, argv):
+    """Through Click, on every platform; the subprocess test below is POSIX only."""
+    from click.testing import CliRunner
+
+    from memtomem.cli import cli
+
+    @asynccontextmanager
+    async def components():
+        indexing = SimpleNamespace(project_memory_dirs=[_tier(tmp_path / "A")])
+        search = SimpleNamespace(system_namespace_prefixes=[])
+        yield SimpleNamespace(config=SimpleNamespace(indexing=indexing, search=search))
+
+    monkeypatch.setattr("memtomem.cli._bootstrap.cli_components", components)
+    scoped = [*argv, "--scope", "project_shared", "--format"]
+
+    as_text = CliRunner().invoke(cli, [*scoped, "plain"])
+    as_json = CliRunner().invoke(cli, [*scoped, "json"])
+
+    assert (as_text.exit_code, as_text.stdout) == (1, ""), as_text.output
+    assert as_text.stderr.strip() == REFUSAL
+    assert as_json.exit_code == 1, as_json.output
+    assert json.loads(as_json.stdout) == {"error": PROJECT_CONTEXT_UNRESOLVED_MESSAGE}
 
 
 def _mm(env: dict[str, str], cwd: Path, *args: str, delete_cwd: bool = False):
@@ -358,9 +390,8 @@ async def test_without_registered_projects_the_directory_does_not_matter(project
     assert _owners(out) == {"ownedbya", "ownedbyb"}, out
 
 
-@POSIX
 @pytest.mark.parametrize("where", ["inside A", "outside"])
-@pytest.mark.parametrize("spoil", [_delete, _loop, _close_parent])
+@pytest.mark.parametrize("spoil", SPOILERS)
 async def test_an_unscoped_read_still_judges_a_bad_client_directory_by_its_name(
     projects, tmp_path, request, where, spoil
 ):
@@ -372,6 +403,19 @@ async def test_an_unscoped_read_still_judges_a_bad_client_directory_by_its_name(
     # internal error naming the path; now no project is returned.
     unnamed = where == "outside" or (spoil is _loop and sys.version_info < (3, 13))
     assert _owners(out) == ({"ownedbyuser"} if unnamed else {"ownedbyuser", "ownedbya"}), out
+
+
+@POSIX
+async def test_a_looping_registration_is_reported_before_the_directory(projects, tmp_path, gone):
+    """Both are wrong; the registrations are judged first (#3987)."""
+    loop = _tier(tmp_path / "L")
+    loop.parent.mkdir(parents=True)
+    loop.symlink_to(loop, target_is_directory=True)
+    projects.comp.config.indexing.project_memory_dirs.append(loop)
+
+    out = await mem_search(query=WORD, scope="project_shared", ctx=projects.ctx)
+
+    assert out == f"Error: {PROJECT_DIR_UNAVAILABLE_MESSAGE}"
 
 
 async def test_a_server_whose_directory_is_gone_can_bind_a_project(projects, gone, monkeypatch):

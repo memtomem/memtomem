@@ -337,7 +337,9 @@ def test_scoped_reads_pass_their_scope_to_the_context_lookup(rel: str, fn_name: 
         "that does in SCOPED_CONTEXT_LOOKUPS, so its lookup is checked instead."
     )
     for call in lookups:
-        assert any(kw.arg == "scope" for kw in call.keywords), (
+        passed = [kw.value for kw in call.keywords if kw.arg == "scope"]
+        # A literal, ``scope=None`` above all, is not the caller's scope.
+        assert passed and not isinstance(passed[0], ast.Constant), (
             f"{rel}::{fn_name} line {call.lineno}: pass ``scope=`` to the project-context "
             "lookup, or a project-tier read from a directory that cannot be resolved reads "
             "every project's rows (#4050)."
