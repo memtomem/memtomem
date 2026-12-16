@@ -1236,6 +1236,38 @@ class TestCancelledWhileTheAppendRuns:
         assert _at_end(app.storage, session_id)["provenance_incomplete"] is True
 
     @pytest.mark.asyncio
+    async def test_a_redelivered_cancel_does_not_spin_the_wait(self, write_app, monkeypatch):
+        """The scope repeats its cancel on every loop cycle while the append is held.
+
+        A wait that each one wakes starts over each time, and keeps a core busy
+        for as long as the append takes.
+        """
+        app, mem_dir = write_app
+        append = _HeldAppend(monkeypatch, "mem_add")
+        coro, _written = _tool_call(app, mem_dir, "mem_add", monkeypatch)
+        call = _CancelledCall(coro, "anyio_scope")
+        waits: list[None] = []
+        real_shield = asyncio.shield
+
+        def counting_shield(*args, **kwargs):
+            waits.append(None)
+            return real_shield(*args, **kwargs)
+
+        try:
+            await append.reached()
+            monkeypatch.setattr(asyncio, "shield", counting_shield)
+            call.cancel()
+            await asyncio.wait({call.task}, timeout=0.2)
+            assert not call.task.done()
+            assert len(waits) == 1
+            append.release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await call.task
+        finally:
+            append.release.set()
+            await asyncio.gather(call.task, return_exceptions=True)
+
+    @pytest.mark.asyncio
     async def test_the_first_of_two_cancels_propagates(self, write_app, monkeypatch):
         app, mem_dir = write_app
         append = _HeldAppend(monkeypatch, "mem_add")
@@ -1259,7 +1291,7 @@ class TestCancelledWhileTheAppendRuns:
         assert caught.value.args == ("first",)
 
     @pytest.mark.asyncio
-    async def test_a_refused_append_flags_nothing(self, write_app, monkeypatch):
+    async def test_a_refused_append_flags_nothing(self, write_app, monkeypatch, caplog):
         from memtomem.tools.memory_writer import SourceChangedError
 
         app, mem_dir = write_app
@@ -1278,6 +1310,9 @@ class TestCancelledWhileTheAppendRuns:
             append.release.set()
             await asyncio.gather(task, return_exceptions=True)
 
+        # The cancel is what propagates, so the log is the only trace of the failure.
+        logged = [r for r in caplog.records if r.name == "memtomem._settlement"]
+        assert [r.exc_info[0] for r in logged if r.exc_info] == [SourceChangedError]
         assert not written.exists()
         await _end(app)
         assert not _at_end(app.storage, session_id).get("provenance_incomplete")

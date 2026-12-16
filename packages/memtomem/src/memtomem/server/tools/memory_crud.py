@@ -14,6 +14,8 @@ from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, ParamSpec, TypeVar, cast
 from uuid import UUID
 
+import anyio
+
 from memtomem._settlement import settle_shielded_result
 from memtomem.config import TargetScope
 from memtomem.constants import writable_namespace_arg
@@ -110,8 +112,12 @@ async def _append_settled(
         return cast(_T, await asyncio.shield(future)), None
     except asyncio.CancelledError as exc:
         abandoned.set()
-        # A repeated cancel is dropped: the first one is what propagates.
-        result, _repeat = await settle_shielded_result(future, what="memory append")
+        # The MCP runtime cancels through an anyio scope, which repeats the cancel
+        # on every loop cycle. The scope here holds those back; without it each one
+        # would wake the wait and start it over, keeping a core busy. A repeated
+        # ``task.cancel()`` still gets in and is dropped: the first cancel propagates.
+        with anyio.CancelScope(shield=True):
+            result, _repeat = await settle_shielded_result(future, what="memory append")
         if result is None:
             raise
         return cast(_T, result), exc
