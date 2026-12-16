@@ -16,6 +16,7 @@ import pytest
 from helpers import make_chunk
 
 from memtomem.models import NamespaceFilter, ScopeFilter
+from memtomem.storage.sqlite_helpers import norm_path
 from memtomem.tools.entity_graph import PATH_FANOUT, GraphBoundary, find_path, node_key
 
 pytestmark = pytest.mark.asyncio
@@ -303,7 +304,10 @@ async def _hold(storage, chunk):
 
 
 async def _queue_check(storage, chunk):
-    assert storage.queue_source_check_sync(chunk.metadata.source_file)
+    # By the key the chunk is stored under. ``hold_source`` resolves the path
+    # it is given; this one is the watcher's and does not, so ``/tmp/…`` spelled
+    # through macOS's ``/tmp`` symlink would name no indexed file.
+    assert storage.queue_source_check_sync(Path(norm_path(chunk.metadata.source_file)))
 
 
 def _hidden(case_id, *, shown_by=None, hidden_by=None, then=None, **note):
