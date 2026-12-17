@@ -568,18 +568,36 @@ def test_block_lands_on_the_connection_that_searched(monkeypatch, vault):
     second = {"access_token": "testtoken", "refresh_token": "s", "client_id": "b"}
     credentials.replace("notion", first)
     load = credentials.load
+    reads = []
 
-    def reconnect_after_first_read(name):
+    def reconnect_after_the_locked_read(name):
+        # The search reads once to refuse early and again under the search lock; the
+        # second read is the one it acts on, so the reconnect lands right after it.
         record = load(name)
-        monkeypatch.setattr(credentials, "load", load)
-        credentials.replace("notion", second)
+        reads.append(record)
+        if len(reads) == 2:
+            monkeypatch.setattr(credentials, "load", load)
+            credentials.replace("notion", second)
         return record
 
-    monkeypatch.setattr(credentials, "load", reconnect_after_first_read)
+    usable = notion_auth.usable_record
+    refreshed = []
+
+    def recording_usable_record(record):
+        result = usable(record)
+        refreshed.append((record, result))
+        return result
+
+    monkeypatch.setattr(credentials, "load", reconnect_after_the_locked_read)
+    monkeypatch.setattr(notion_auth, "usable_record", recording_usable_record)
     calls = notion_wire(monkeypatch, result_type="ai_search")
     assert mcp_search("notion")["code"] == "unsupported_scope"
+    assert reads == [first, first]
+    assert refreshed == [(first, second)]
     assert len(calls) == 1
     assert credentials.load("notion") == {**second, "blocked": True}
+    assert credentials._unconfirmed_path("notion", second).exists()
+    assert not credentials._unconfirmed_path("notion", first).exists()
 
 
 def _search_through(surface):
@@ -715,17 +733,19 @@ def test_a_record_that_cannot_be_closed_is_removed_and_not_sent(monkeypatch, vau
     calls = notion_wire(monkeypatch)
     credentials.replace("notion", {"access_token": "testtoken"})
     real_open, real_close = credentials.os.open, credentials.os.close
-    records = []
+    records: set[int] = set()
 
     def opening(path, *args):
         fd = real_open(path, *args)
         if str(path).endswith(".unconfirmed"):
-            records.append(fd)
+            records.add(fd)
         return fd
 
     def closing(fd):
         real_close(fd)
         if fd in records:
+            # Forget it first: the number can be handed out again once it is closed.
+            records.discard(fd)
             raise OSError(errno.EIO, "close")
 
     monkeypatch.setattr(credentials.os, "open", opening)
