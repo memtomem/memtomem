@@ -1906,10 +1906,12 @@ class FileWatcher:
 
     async def _reindex(self, file_path: Path, current: set[Path] | None = None) -> Path | None:
         """Reindex one changed file. Returns ``file_path`` when the reindex
-        timed out acquiring the file's cross-process sidecar, or was refused by
-        the redaction guard without its older chunks being held, or is now a
-        symlink whose own chunks could not be held, or became one while it was
-        being indexed (so the caller can retry it next window), else ``None``.
+        timed out acquiring the file's cross-process sidecar, or returned
+        ``stats.retryable_errors`` without leaving the file current, or was
+        refused by the redaction guard without its older chunks being held, or
+        is now a symlink whose own chunks could not be held, or became one while
+        it was being indexed (so the caller can retry it next window), else
+        ``None``.
 
         A path no longer contained in any configured root is dropped. Events are
         collected before a flush and ``reconfigure`` leaves them alone, so a file
@@ -1947,8 +1949,22 @@ class FileWatcher:
         try:
             stats = await self._engine.index_file(file_path)
             self._invalidate_if_mutated(stats)
-            if current is not None and getattr(stats, "current_files", False):
+            is_current = bool(getattr(stats, "current_files", False))
+            if current is not None and is_current:
                 current.add(file_path)
+            retryable_errors = getattr(stats, "retryable_errors", ())
+            if retryable_errors and not is_current:
+                # ``index_file`` catches pre-commit embedding failures and
+                # reports them in ``stats.retryable_errors`` rather than raising.
+                # Only retry when the pass did not leave the file current: a
+                # post-commit AI summary failure reports the same field after
+                # the chunks and receipt are already durable (#4218).
+                logger.warning(
+                    "Auto-reindex deferred for %s: %s; will retry",
+                    file_path.name,
+                    "; ".join(retryable_errors),
+                )
+                return file_path
             if (
                 stats.mutated
                 and not stats.deleted_chunks

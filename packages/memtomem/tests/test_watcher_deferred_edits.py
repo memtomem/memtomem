@@ -24,7 +24,7 @@ from unittest import mock
 import pytest
 from watchdog.events import FileModifiedEvent
 
-from memtomem.errors import NamespaceResolutionError, ProjectDirUnavailable
+from memtomem.errors import NamespaceResolutionError, ProjectDirUnavailable, RetryableError
 from memtomem.indexing import engine as engine_module
 from memtomem.indexing import watcher as watcher_module
 from memtomem.indexing.engine import SourceRelinkedError
@@ -809,3 +809,87 @@ async def test_a_name_sqlite_cannot_store_does_not_block_the_others(stack):
     assert await comp.storage.get_deferred_reindexes() == [(note, token)]
     await comp.storage.clear_deferred_reindexes([(undecodable, token), (note, token)])
     assert await comp.storage.get_deferred_reindexes() == []
+
+
+# ---------------------------------------------------------------- #4218
+
+
+def _retryable_embedder():
+    async def embed_texts(texts, **_):
+        raise RetryableError("embedding service unavailable")
+
+    return SimpleNamespace(dimension=1024, model_name="m", embed_texts=embed_texts)
+
+
+async def test_reindex_retries_when_retryable_errors_leave_file_unindexed(
+    stack, monkeypatch, caplog
+):
+    """Pre-commit ``stats.retryable_errors`` (e.g. embedding failure) returns
+    the path for retry and leaves ``current`` empty (#4218)."""
+    comp, mem_dir = stack
+    note = mem_dir / "note.md"
+    note.write_text("# Note\n\nnew-marker body\n", encoding="utf-8")
+    monkeypatch.setattr(comp.index_engine, "_embedder", _retryable_embedder())
+
+    watcher = _watcher(comp)
+    current: set[Path] = set()
+    with caplog.at_level(logging.INFO, logger="memtomem.indexing.watcher"):
+        result = await watcher._reindex(note, current)
+
+    assert result == note
+    assert current == set()
+    assert await comp.storage.list_chunks_by_source(note) == []
+    msgs = [r.message for r in caplog.records if r.name == "memtomem.indexing.watcher"]
+    assert any("Auto-reindex deferred for note.md" in m for m in msgs), msgs
+    assert not any("Auto-reindexed note.md" in m for m in msgs), msgs
+
+
+async def test_reindex_does_not_retry_post_commit_retryable_summary_failure(stack, monkeypatch):
+    """When chunks were already committed and ``current_files`` is set, a
+    post-commit ``RetryableError`` from AI summary refresh does not re-queue
+    the file (#4218)."""
+    from memtomem.indexing import summarizer as summarizer_module
+
+    called = False
+
+    async def failing_summary(*args, **kwargs):
+        nonlocal called
+        called = True
+        raise RetryableError("writer busy during summary refresh")
+
+    comp, mem_dir = stack
+    note = mem_dir / "note.md"
+    note.write_text("# Note\n\ncommitted-marker body\n", encoding="utf-8")
+    monkeypatch.setattr(summarizer_module, "maybe_update_ai_summary", failing_summary)
+
+    watcher = _watcher(comp)
+    current: set[Path] = set()
+    result = await watcher._reindex(note, current)
+
+    assert called
+    assert result is None
+    assert current == {note}
+    assert await _indexed(comp, note, "committed-marker", timeout=0.1)
+
+
+async def test_retryable_embedding_failure_survives_a_restart(stack, monkeypatch):
+    """An edit whose index pass reports a retryable embedding error in
+    ``stats.retryable_errors`` is deferred on disk and indexed after restart
+    (#4218)."""
+    comp, mem_dir = stack
+    note = mem_dir / "note.md"
+
+    watcher = _watcher(comp)
+    with monkeypatch.context() as broken:
+        broken.setattr(comp.index_engine, "_embedder", _retryable_embedder())
+        await watcher.start()
+        _edit(watcher, note, "new-marker")
+        await _deferred(watcher, note)
+        assert await _rows(comp) == [note]
+        await watcher.stop()
+
+    assert not await _indexed(comp, note, "new-marker", timeout=0.1)
+    assert await _rows(comp) == [note]
+
+    assert await _restarted_index_has(comp, note, "new-marker")
+    assert await _rows(comp) == []
