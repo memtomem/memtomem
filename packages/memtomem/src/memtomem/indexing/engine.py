@@ -2368,6 +2368,8 @@ class IndexEngine:
             stored = tuple(
                 await self._storage.namespaces_for_source(source, as_stored=source_key is not None)
             )
+            if alias_namespaces:
+                stored = tuple(sorted(set(stored).union(alias_namespaces)))
         except Exception as exc:
             raise NamespaceResolutionError(
                 f"could not read the stored namespace for {file_path}: {exc}"
@@ -2822,9 +2824,18 @@ class IndexEngine:
             self._storage, chunks, enabled=self._config.extract_entities
         )
 
+    async def _stored_chunk_state(
+        self, source_keys: tuple[str, ...]
+    ) -> dict[str, tuple[str, tuple[str, ...], tuple[str, ...], int | None, int | None, str]]:
+        """Read captured spellings verbatim, preferring destination IDs on equal content."""
+        state = {}
+        for key in source_keys:
+            state.update(await self._storage.get_chunk_index_state(Path(key), as_stored=True))
+        return state
+
     async def _summary_coverage_to_carry(
         self,
-        source_key: str,
+        source_keys: tuple[str, ...],
         decision_path: Path,
         existing_state: Mapping[str, object],
         diff_result: DiffResult,
@@ -2858,7 +2869,7 @@ class IndexEngine:
         (only,) = existing_state
         if UUID(only) not in deleted:
             return []
-        current = await self._storage.get_chunk_index_state(Path(source_key), as_stored=True)
+        current = await self._stored_chunk_state(source_keys)
         if set(current) != {only}:
             return []
         sources = await self._storage.get_consolidation_sources(list(deleted))
@@ -3262,6 +3273,7 @@ class IndexEngine:
         ns_decision = await self._namespace_decision(
             decision_path,
             namespace,
+            alias_namespaces=alias_namespaces,
             source_key=source_key,
             resolved_roots=resolved_roots,
             force=force,
@@ -3537,7 +3549,8 @@ class IndexEngine:
                 source_key=source_key,
                 check_source=lambda: _require_same_source(file_path, source_key),
             )
-        existing_state = await self._storage.get_chunk_index_state(Path(source_key), as_stored=True)
+        source_keys = tuple(aliases) if aliases else (source_key,)
+        existing_state = await self._stored_chunk_state(source_keys)
         diff_result = compute_diff(existing_state, new_chunks)
         chunk_positions = {id(chunk): index + 1 for index, chunk in enumerate(new_chunks)}
         # ``new_chunk_ids`` in the return shape is documented as "freshly
@@ -3747,7 +3760,7 @@ class IndexEngine:
             if isinstance(self._storage, SqliteBackend):
                 self._storage.check_source_aliases(source_key, aliases or {})
             carried_sources = await self._summary_coverage_to_carry(
-                source_key, decision_path, existing_state, diff_result
+                source_keys, decision_path, existing_state, diff_result
             )
             if diff_result.to_delete:
                 if isinstance(self._storage, SqliteBackend):

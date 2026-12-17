@@ -508,8 +508,8 @@ async def test_alias_change_while_diffing_retries(bm25_only_components, monkeypa
         db.commit()
     original = comp.storage.get_chunk_index_state
 
-    async def concurrent_write(path):
-        state = await original(path)
+    async def concurrent_write(path, *, as_stored):
+        state = await original(path, as_stored=as_stored)
         if existing:
             db.execute("UPDATE chunks SET tags=? WHERE source_file=?", ('["new"]', str(other)))
         else:

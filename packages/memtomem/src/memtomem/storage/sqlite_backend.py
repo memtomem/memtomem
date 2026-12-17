@@ -3451,12 +3451,6 @@ class SqliteBackend(
         blockquote that is then stripped (#2124), and the file-level validity
         window (#2140). Anything else with that property belongs here too.
         """
-        return self.chunk_index_state_for_key(norm_path(source_file))
-
-    def chunk_index_state_for_key(
-        self, key: str
-    ) -> dict[str, tuple[str, tuple[str, ...], tuple[str, ...], int | None, int | None, str]]:
-        """Read the differ's state for an exact stored spelling."""
         db = self._get_db()
         rows = db.execute(
             "SELECT id, content_hash, heading_hierarchy, tags, valid_from_unix, valid_to_unix, retrieval_context"

@@ -943,8 +943,8 @@ async def test_live_reindex_leaves_newer_legacy_hold_in_place(config, monkeypatc
         _hold(comp, legacy, SCAN_MISSING_HOLD)
         original = comp.storage.get_chunk_index_state
 
-        async def renew_hold(path):
-            state = await original(path)
+        async def renew_hold(path, *, as_stored):
+            state = await original(path, as_stored=as_stored)
             await comp.storage.hold_source(Path(legacy), RELINKED_HOLD, as_stored=True)
             return state
 
