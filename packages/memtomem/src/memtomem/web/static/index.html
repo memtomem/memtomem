@@ -19,7 +19,7 @@
       <span class="stat-pill indexing-pill" id="indexing-indicator" hidden data-i18n="index.indicator" aria-live="polite">⏳ Indexing…</span>
       <span class="stat-pill" id="stat-chunks" data-i18n="header.stat_chunks">— chunks</span>
       <span class="stat-pill" id="stat-sources" data-i18n="header.stat_sources">— sources</span>
-      <span class="help-tip" data-help-i18n="glossary.units" tabindex="0" role="img" aria-label="Sources are the files you add. Chunks are the searchable pieces. Memories are everything together.">i</span>
+      <span class="help-tip" data-help-i18n="glossary.units" tabindex="0" role="img" aria-label="Sources are the files you add. Each file is split into searchable chunks. Together, they form your memory collection.">i</span>
     </div>
     <div class="header-actions">
       <button id="cmd-palette-trigger" class="btn-ghost cmd-trigger-btn" type="button" data-i18n-title="header.cmd_trigger_title" title="Open Command Palette (⌘K)"><svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.8-3.8"/></svg><span class="cmd-trigger-label" data-i18n="header.cmd_trigger">Jump…</span><kbd class="cmd-trigger-kbd">⌘K</kbd></button>
@@ -214,7 +214,7 @@
   <!-- ===== SEARCH TAB ===== -->
   <div id="tab-search" class="tab-panel active" role="tabpanel" aria-labelledby="tabbtn-search">
     <div class="tab-help-bar" id="help-search" role="status" hidden>
-      <span class="tab-help-bar-text" data-i18n="search.help">Semantic search across your indexed memories. Filter by tag, namespace, type, or relevance.</span>
+      <span class="tab-help-bar-text" data-i18n="search.help">Narrow your search by tag, namespace, type, or relevance.</span>
       <button class="tab-help-bar-dismiss" data-help-tab="search" data-i18n-title="common.dismiss_help" data-i18n-aria-label="common.dismiss_help" title="Dismiss help" aria-label="Dismiss help">✕</button>
     </div>
     <div class="search-bar">
@@ -360,8 +360,8 @@
         <div id="search-welcome" class="search-welcome" hidden>
           <button id="search-welcome-dismiss" class="search-welcome-dismiss" data-i18n-title="welcome.dismiss" data-i18n-aria-label="welcome.dismiss" title="Dismiss" aria-label="Dismiss">✕</button>
           <h2 class="search-welcome-title" data-i18n="welcome.title">Welcome to memtomem</h2>
-          <p class="search-welcome-intro" data-i18n="welcome.intro">Search your indexed memories by meaning — not just exact keywords.</p>
-          <p class="search-welcome-units" data-i18n="glossary.units">Sources are the files you add. Chunks are the searchable pieces. Memories are everything together.</p>
+          <p class="search-welcome-intro" data-i18n="welcome.intro">Search indexed memories by keyword. Enable embeddings to search by meaning, too.</p>
+          <p class="search-welcome-units" data-i18n="glossary.units">Sources are the files you add. Each file is split into searchable chunks. Together, they form your memory collection.</p>
           <div class="search-welcome-actions">
             <button id="search-welcome-add" class="btn-primary" data-i18n="welcome.cta_add">+ Add a memory</button>
             <button id="search-welcome-search" class="btn-ghost" data-i18n="welcome.cta_search">Try a search</button>
@@ -645,7 +645,7 @@
           </span>
         </button>
         <div class="settings-nav-divider" data-group="integrations" aria-hidden="true"></div>
-        <button class="settings-nav-btn" data-ui-tier="prod" data-section="ctx-wiki" data-group="integrations" data-i18n-title="settings.nav.ctx_wiki_tip" title="Your personal git library of canonical skills, subagents, and commands — canonical = the one authoritative copy each project pulls a pinned snapshot from via `mm context install` (it never renders into a project on its own). It lives at ~/.memtomem-wiki; to move it to another machine, push and pull it yourself with ordinary git. The wiki is optional — your projects keep working without it.">
+        <button class="settings-nav-btn" data-ui-tier="prod" data-section="ctx-wiki" data-group="integrations" data-i18n-title="settings.nav.ctx_wiki_tip" title="The optional wiki (~/.memtomem-wiki) stores the canonical copy of each skill, subagent, and command. This is the source version that projects install from. Run `mm context install` to copy a specific version into a project. Wiki edits don’t change installed copies automatically. Use Git to push and pull the wiki between machines. Projects work without the wiki.">
           <span class="nav-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v16H6.5A2.5 2.5 0 0 0 4 21.5Z"/><path d="M4 5.5v16"/></svg></span>
           <span class="nav-labels">
             <span class="nav-label" data-i18n="settings.nav.ctx_wiki">Wiki</span>
@@ -687,7 +687,7 @@
         <div class="settings-section active" id="settings-ctx-overview">
           <p class="settings-section-desc" data-i18n="settings.ctx.overview_desc">Pick a section in the sidebar to pull what you already have, or create something new — then push it out to Claude Code, Codex, and your other detected runtimes.</p>
           <div class="tab-help-bar" id="help-ctx-overview" role="status" hidden>
-            <span class="tab-help-bar-text" data-i18n="settings.ctx.primer">memtomem keeps your master copies in one Store (.memtomem/) and Pushes them out to your Runtimes — Claude Code, Codex, Kimi, and other detected tools. Pull brings a runtime's copy back in. It's one-way: edit in the Store, then Push.</span>
+            <span class="tab-help-bar-text" data-i18n="settings.ctx.primer">Edit skills, commands, and subagents in the Store (.memtomem/). Use Push to copy them to Runtimes such as Claude Code, Codex, and Kimi. Use Pull to bring a runtime’s copy back into the Store. Each operation copies changes in one direction.</span>
             <button class="tab-help-bar-dismiss" data-help-tab="ctx-overview" data-i18n-title="common.dismiss_help" data-i18n-aria-label="common.dismiss_help" title="Dismiss help" aria-label="Dismiss help">✕</button>
           </div>
           <div class="ctx-header">
@@ -817,7 +817,7 @@
              GLOBAL ~/.memtomem-wiki repo. No ctx-toolbar / project-tier bar:
              this surface is host-global, not project-scoped. -->
         <div class="settings-section" id="settings-ctx-wiki">
-          <p class="settings-section-desc" data-i18n="settings.ctx.wiki_desc">Browse the global wiki (~/.memtomem-wiki) — a separate git library, not your ~/.memtomem user store or config — of canonical skills, subagents, and commands. Install snapshots an item into the current project's .memtomem/ store.</p>
+          <p class="settings-section-desc" data-i18n="settings.ctx.wiki_desc">Browse skills, subagents, and commands in the global wiki (~/.memtomem-wiki). The wiki is a separate Git repository from your ~/.memtomem store and configuration. Select Install to copy a snapshot into the current project's .memtomem/ store.</p>
           <div class="ctx-header">
             <div class="ctx-header-title">
               <h2 data-i18n="settings.ctx.wiki_title">Wiki</h2>

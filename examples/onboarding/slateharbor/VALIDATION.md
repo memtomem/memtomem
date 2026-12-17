@@ -183,8 +183,8 @@ result keeps its pre-filter rank.
 
 ### Corpus narrative
 
-The sample is meant to read like twelve weeks of one project, so a reader who
-wanders off the guided path should not find records that contradict themselves.
+The sample covers twelve weeks of one project. Records should remain
+consistent even when readers explore beyond the guided examples.
 Two shapes were corrected:
 
 - **Superseded configuration used to carry the current rationale.** The June
@@ -199,8 +199,8 @@ Two shapes were corrected:
   template now follows the convention real postmortems use (Google SRE ch. 15,
   PagerDuty, Atlassian): the threshold change is recorded as **immediate
   containment** — explicitly not a claim that the cause is gone — and the
-  follow-up task carries the durable fix. This is true for all 36 and asserts
-  no code defect where the scenario describes none.
+  follow-up task describes the long-term fix. This applies to all 36 cases.
+  Only scenarios that describe a code defect are labeled as such.
 - Four scenarios were still incoherent under that framing, because the knob
   moves *against* the symptom: `auth/recovery_codes` (revoked generations
   passing, "fixed" by issuing more codes), `auth/login_attempts` (over-blocking,
