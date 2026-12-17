@@ -18,7 +18,14 @@ _UNHIDDEN_BLOCKED_ERROR = "could not hide the indexed chunks of this blocked fil
 #: config (``MemtomemStore``) and for text persisted where another surface reads it.
 RemedySurface = Literal["cli", "shell", "mcp", "web", "neutral"]
 
-MutationOutcome = Literal["not_written", "rolled_back", "not_rolled_back", "superseded", "appended"]
+MutationOutcome = Literal[
+    "not_written",
+    "rolled_back",
+    "rolled_back_unverified",
+    "not_rolled_back",
+    "superseded",
+    "appended",
+]
 
 
 def privacy_remedy(surface: RemedySurface, *, path: Path, bypassable: bool) -> str:
@@ -137,13 +144,15 @@ class PrivacyRejection(Exception):
 
         ``outcome`` says what became of the write: ``not_written`` (refused by
         the preflight, the file is as it was), ``rolled_back`` (refused after
-        the write, the pre-image was put back), ``not_rolled_back`` (refused
-        after the write and the restore failed, so the file may still hold it),
-        ``superseded`` (another process removed or replaced the file while the
-        write ran; nothing was written back over it) or ``appended`` (refused
-        after a durable append, which stays on disk unindexed). Hit count only, never
-        the matched bytes. The remedy is :func:`privacy_remedy` in ``surface``'s
-        vocabulary.
+        the write, the pre-image was put back), ``rolled_back_unverified``
+        (refused after the write and the pre-image was written back, but file
+        identity was unavailable so which file was restored could not be
+        verified), ``not_rolled_back`` (refused after the write and the restore
+        failed, so the file may still hold it), ``superseded`` (another process
+        removed or replaced the file while the write ran; nothing was written
+        back over it) or ``appended`` (refused after a durable append, which
+        stays on disk unindexed). Hit count only, never the matched bytes. The
+        remedy is :func:`privacy_remedy` in ``surface``'s vocabulary.
         """
         if outcome == "not_written":
             subject = f"{self.path.name} holds content"
@@ -151,6 +160,12 @@ class PrivacyRejection(Exception):
         elif outcome == "rolled_back":
             subject = f"the result would hold content in {self.path.name}"
             result = "the change was rolled back"
+        elif outcome == "rolled_back_unverified":
+            subject = f"the result would hold content in {self.path.name}"
+            result = (
+                "the pre-image was restored, but file identity was unavailable so which file "
+                "was restored could not be verified"
+            )
         elif outcome == "not_rolled_back":
             subject = f"the result would hold content in {self.path.name}"
             result = "the rollback failed, so the file may still hold the change"
