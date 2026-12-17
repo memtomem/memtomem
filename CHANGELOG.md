@@ -54,6 +54,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **A `mem_add` or `mem_batch_add` cancelled while it writes its entry no longer leaves the
+  session's provenance reported as complete (#4066).** The cancel ended the call but not the
+  write, so the entry could reach the file with no event for it, after the file's locks had
+  already been released. The call now waits for a write that has started, marks the session
+  `provenance_incomplete`, and then ends. A write still waiting for a free thread when the call
+  handles the cancel is dropped, as before.
+
 - **A rollback without file identity no longer reports a verified restore after a move-and-replace (#4057).**
   When `PreImage.identity` is `None` (filesystems reporting `st_ino == 0`), `restore_pre_image_quietly`
   still writes the pre-image back to an existing regular file on existence alone so a half-applied
@@ -81,6 +88,20 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   mismatch report named the configured provider as the stored one. The report, and the
   messages built from it such as the one `mm init` prints, now name the provider and model
   the store records (#4094, #4078).
+
+- **The file watcher no longer loses an edit it had to defer when the server stops.** An edit
+  deferred for a retry, because another process held the file's lock, the store could not be
+  read or a registered project directory was a symlink loop, was kept only in memory. With
+  `indexing.startup_backfill` off, which is the default, it stayed out of the index after a
+  restart until the file changed again. Such edits are now recorded in the store and retried
+  at the next start, if the file is still in a watched directory and of a supported type.
+  (#4047)
+
+- **The Sources tab no longer brings back its old list after a refresh is refused because a
+  project directory is a symbolic link loop.** The refusal replaced the list, but the next
+  sort, filter or vendor click drew the previous files again, although which project they
+  belong to could no longer be judged. Those actions now show the refusal again, until a
+  refresh succeeds. After any other failed refresh the previous files are still kept. (#4048)
 
 - **The Web UI no longer offers uploads when no file extensions are allowed.** With an empty
   `indexing.supported_extensions`, the Upload panel and Search drag-and-drop kept offering the
@@ -127,6 +148,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   44px circle, and a source group's
   Open/Index/Remove buttons are visible on touch screens instead of invisible while still
   squeezing the folder name to an ellipsis.
+
+- **Cancelling `mem_session_end` no longer exposes a session summary in default search
+  (#3346).** Once the archive write starts, cancellation waits for archive indexing,
+  including embedding, so a later index keeps the summary in its session namespace.
 
 ## [0.7.18] — 2026-12-14
 

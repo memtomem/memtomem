@@ -710,3 +710,6 @@ class IndexingStats:
     # A bulk worker changed the index, then failed before returning its result.
     # The aggregate counters and chunk IDs omit that file, but mutated is still true.
     unreported_mutations: bool = False
+    # Context at indexing time, including reused ids from attributed appends.
+    # A storage read when recording the event could already see a later edit.
+    write_contexts: tuple[tuple[UUID, str], ...] = field(default=(), repr=False)

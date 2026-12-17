@@ -113,11 +113,11 @@ Python 3.12를 찾지 못하면 uv가 내려받지만, uv가 Python을 스스로
 
 상태 명령을 실행했다면 출력에서 다음을 확인합니다.
 
-- storage와 database path(기억 저장 위치)가 표시된다.
+- storage와 database path(기억 저장 위치), 사용자 계층 쓰기 경로(`User sources`의 첫 항목)가 표시된다.
 - source와 chunk(검색된 문서 조각) 수가 0이어도 정상이다.
 - `provider=none` 또는 BM25-only는 오류가 아니라 기본 키워드 검색 상태다.
 
-database path는 나중에 두 도구가 같은 저장소를 보는지 확인할 때 사용합니다.
+database path와 사용자 계층 쓰기 경로는 나중에 두 도구가 같은 저장소를 보는지 확인할 때 사용합니다.
 
 설정이 `config.d/` fragment나 `MEMTOMEM_*` 환경 변수에만 있다면 대신 다음으로
 미리 봅니다.
@@ -130,7 +130,8 @@ uvx --python 3.12 --from 'memtomem[onnx]==0.7.18' mm config show
 않았다는 뜻입니다. 이 미리 보기는 이 터미널이 보는 설정만 보여 주고 플러그인
 서버는 다른 환경 변수를 볼 수 있으므로 최종 확인이 아닙니다. 기억을 저장하기 전에
 [3단계](#실제-연결-확인하기)나 [4단계](#4-경로-b-codex-cli-플러그인-설치)의
-플러그인 status 확인으로 database path가 설정에 적은 값인지 확인하세요.
+플러그인 status 확인으로 database path와 사용자 계층 쓰기 경로(`User sources`)가
+설정에 적은 값인지 확인하세요.
 
 ## 3. 경로 A: Claude Code 플러그인 설치
 
@@ -204,7 +205,8 @@ Claude Code를 종료하고 **같은 프로젝트에서 새 세션**을 엽니�
 /memtomem:status
 ```
 
-실제 MCP 도구 호출이 보이고 앞서 본 storage와 database path가 일치하면 연결 확인을 마칩니다.
+실제 MCP 도구 호출이 보이고 앞서 본 storage, database path, 사용자 계층 쓰기
+경로(`User sources`)가 일치하면 연결 확인을 마칩니다.
 설치 메시지·도구 이름만 보이는 상태나 내부 오류를 성공으로 처리하지 않습니다.
 오류가 있으면 플러그인의 실제 실행 명령과 의존성을 확인하세요. 기본 서버 핀은
 `memtomem[onnx]==0.7.18`입니다. 활성화 확인과 데이터 조회 성공은 서로 다른 단계입니다.
@@ -218,17 +220,48 @@ Codex CLI를 쓴다면 이 절은 건너뛰고 경로 B만 진행하세요.
 ```bash
 codex plugin marketplace add memtomem/memtomem
 codex plugin add memtomem@memtomem
+```
+
+새 Codex 스레드를 열기 전에 같은 터미널에서 공존 진단을 실행하세요
+(Claude Code와 달리 Codex 진단은 수동 등록을 설치된 플러그인의 내장 서버와
+비교하므로, 플러그인 설치가 끝난 뒤에야 중복 여부를 감지할 수 있습니다):
+
+```bash
+uvx --python 3.12 --from 'memtomem==0.7.18' mm doctor --mcp-client codex
+```
+
+플러그인은 `mm`을 `PATH`에 설치하지 않으므로 위의 고정 버전 명령을 사용하세요
+(CLI를 별도로 설치했다면 `mm doctor --mcp-client codex`도 같은 진단입니다).
+종료 코드 `0`은 중복 위험 없음, `1`은 `~/.codex/config.toml`에 다른 이름(별칭)으로
+등록된 수동 서버가 플러그인 서버와 함께 뜰 수 있음을 뜻하고, `2`는 확인이
+불완전함을 뜻합니다. 중복 위험이나 불완전한 검사가 보고되면 Codex를 시작하기
+전에 [Keep manual MCP and plugin skills](mcp-clients.md#keep-manual-mcp-and-plugin-skills)를
+따라 미리 보고 정리하세요. 이름이 정확히 `memtomem`인 수동 `[mcp_servers.memtomem]`
+항목은 두 서버가 동시에 뜨지 않고 플러그인 내장 서버를 대신 가립니다.
+
+이제 Codex를 실행하고 새 스레드를 열어 플러그인 스킬과 MCP 서버를 불러옵니다.
+
+```bash
 codex
 ```
 
-설치 후 새 Codex 스레드를 열면 플러그인 스킬과 MCP 서버를 불러옵니다.
 새 스레드에서 다음과 같이 요청하세요.
 
 ```text
 $memtomem-status 스킬로 현재 기억 저장소 상태를 확인해줘.
 ```
 
-앞에서 본 것과 같은 storage와 database path가 표시되면 준비가 끝났습니다.
+결과를 믿기 전에 어느 서버가 호출에 응답했는지 함께 확인하세요.
+
+- 도구 호출과 `/mcp`(또는 터미널의 `codex mcp list`)에서 Codex는 서버 이름별로
+  도구를 구분합니다(`mcp__<server>__mem_status`). `memtomem`만 활성화돼 있고
+  별칭으로 등록된 수동 서버가 응답하지 않았는지 확인하세요.
+- 수동 `[mcp_servers.memtomem]` 항목은 같은 `memtomem` 이름으로 플러그인 서버를
+  가리므로, `codex mcp list`(또는 `codex mcp get memtomem` / `/mcp`)에서 활성
+  `memtomem` 서버의 실행 명령이 플러그인의 고정 명령(`uvx --python 3.12 --from memtomem[onnx]==0.7.18 memtomem-server`)인지
+  확인하세요.
+
+플러그인 서버가 응답했고 앞에서 본 것과 같은 storage, database path, 사용자 계층 쓰기 경로(`User sources`)가 표시되면 준비가 끝났습니다.
 
 Claude Code를 쓴다면 이 절은 건너뛰세요.
 
@@ -395,7 +428,7 @@ Git 저장소가 아닌 폴더에서는 먼저 올바른 프로젝트
 | `uvx`를 찾지 못함 | uv 공식 설치 안내를 따른 뒤 새 터미널에서 `uvx --version`을 확인합니다. |
 | 플러그인을 찾지 못함 | 마켓플레이스 목록을 확인하고 설치 명령을 다시 실행합니다. |
 | 워크플로나 스킬이 보이지 않음 | Claude에서는 플러그인을 다시 불러오거나 새 세션을 여세요. Codex에서는 새 스레드를 시작하세요. |
-| 저장소가 초기화되지 않았다고 나옴 | `config.d/` fragment나 `MEMTOMEM_*` 환경 변수가 저장소를 지정한다면 초기화하지 마세요. `mm status`는 `config.json`이 없으면 멈춥니다. [공통 준비](#2-공통-준비-사용자-기억-저장소를-한-번-초기화)의 `mm config show` 미리 보기를 실행하고 플러그인 status 확인으로 database path를 확인합니다. 새 저장소라면 공통 준비의 `mm init ... --mcp skip`과 `mm status`를 다시 실행합니다. |
+| 저장소가 초기화되지 않았다고 나옴 | `config.d/` fragment나 `MEMTOMEM_*` 환경 변수가 저장소를 지정한다면 초기화하지 마세요. `mm status`는 `config.json`이 없으면 멈춥니다. [공통 준비](#2-공통-준비-사용자-기억-저장소를-한-번-초기화)의 `mm config show` 미리 보기를 실행하고 플러그인 status 확인으로 database path와 사용자 계층 쓰기 경로(`User sources`)를 확인합니다. 새 저장소라면 공통 준비의 `mm init ... --mcp skip`과 `mm status`를 다시 실행합니다. |
 | 프로젝트 기억을 저장할 수 없음 | 실제 Git 루트에서 `mm mem init --scope project_local`을 실행하고 도구를 다시 엽니다. |
 | 검색 결과가 없음 | `status`에서 청크 수를 확인하고 저장한 문장에 있는 단어로 다시 검색하세요. |
 | Claude와 Codex의 결과가 다름 | database path를 비교하고, 프로젝트 기억이면 프로젝트 루트와 저장 범위도 확인합니다. |
@@ -406,8 +439,8 @@ Git 저장소가 아닌 폴더에서는 먼저 올바른 프로젝트
 ## 완료 체크
 
 - [ ] `uvx`와 Claude Code 또는 Codex CLI 하나가 실행된다.
-- [ ] Minimal 프리셋과 `--mcp skip`으로 사용자 기억 저장소를 초기화했거나, 기존 저장소의 database path를 확인했다.
-- [ ] 플러그인 status에서 storage와 database path를 확인했다.
+- [ ] Minimal 프리셋과 `--mcp skip`으로 사용자 기억 저장소를 초기화했거나, 기존 저장소의 database path와 사용자 계층 쓰기 경로를 확인했다.
+- [ ] 플러그인 status에서 storage, database path, 사용자 계층 쓰기 경로(`User sources`)를 확인했다.
 - [ ] 개인 선호 하나를 직접 저장했다.
 - [ ] 같은 단어로 검색해 문장과 source path를 찾았다.
 - [ ] 새 세션에서 같은 기억을 다시 찾았다.

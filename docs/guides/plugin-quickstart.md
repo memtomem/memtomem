@@ -120,10 +120,11 @@ starts on BM25 keyword search with no embedding model.
 If you ran the status command, check in its output that:
 
 - the storage and database path (where memories are kept) are shown;
+- the user-tier write destination (the first entry under `User sources`) is shown;
 - the source and chunk (indexed document piece) counts may be 0, which is normal;
 - `provider=none` or BM25-only is not an error; it is the default keyword search.
 
-You will use the database path later to confirm that two tools share one store.
+You will use the database path and user-tier write destination later to confirm that two tools share one store.
 
 If your settings live only in `config.d/` fragments or `MEMTOMEM_*` variables,
 preview them instead:
@@ -138,7 +139,8 @@ plugin's server can see other environment variables, so it is not the final
 check: before saving a memory, use the plugin's status check in
 [step 3](#confirm-the-real-connection) or
 [step 4](#4-path-b-install-the-codex-cli-plugin) and confirm that its database
-path is the one your settings name.
+path and user-tier write destination (`User sources`) match the ones your
+settings name.
 
 ## 3. Path A: install the Claude Code plugin
 
@@ -224,8 +226,9 @@ The plugin can be enabled while its server alone is turned off in `/mcp`.
 /memtomem:status
 ```
 
-You are connected when you see a real MCP tool call and the storage and
-database path match the ones you saw earlier. An install message, a list of
+You are connected when you see a real MCP tool call and the storage, database
+path, and user-tier write destination (`User sources`) match the ones you saw
+earlier. An install message, a list of
 tool names, or an internal error is not success. If there is an error, check
 the plugin's actual launch command and dependencies; the default server pin is
 `memtomem[onnx]==0.7.18`. Confirming the plugin is enabled and successfully
@@ -240,17 +243,52 @@ Run in a terminal:
 ```bash
 codex plugin marketplace add memtomem/memtomem
 codex plugin add memtomem@memtomem
+```
+
+Before starting a new Codex thread, run the coexistence check in the same
+terminal (unlike Claude Code, the Codex check compares manual entries with the
+installed plugin's bundled server, so it can detect a duplicate only after the
+plugin is installed):
+
+```bash
+uvx --python 3.12 --from 'memtomem==0.7.18' mm doctor --mcp-client codex
+```
+
+The plugin does not put `mm` on your `PATH`, so use the pinned command above
+(if you installed the CLI separately, `mm doctor --mcp-client codex` is the same
+diagnostic). Exit code `0` means no duplicate risk was detected, `1` means a
+manual entry under another name (an alias in `~/.codex/config.toml`) can start
+a second server alongside the plugin's, and `2` means the inspection was
+incomplete. If it reports a duplicate or incomplete inspection, preview and
+reconcile with [Keep manual MCP and plugin skills](mcp-clients.md#keep-manual-mcp-and-plugin-skills)
+before starting Codex. A manual `[mcp_servers.memtomem]` entry with that exact
+name suppresses the plugin's bundled server instead of running twice.
+
+Then start Codex and open a new thread so the plugin's skills and MCP server
+load:
+
+```bash
 codex
 ```
 
-After installing, start a new Codex thread so the plugin's skills and MCP
-server load. In the new thread, ask:
+In the new thread, ask:
 
 ```text
 Use the $memtomem-status skill to check the current memory store.
 ```
 
-You are ready when it shows the same storage and database path you saw earlier.
+Check which server answered the call before trusting the result:
+
+- In the tool call and in `/mcp` (or `codex mcp list` in a terminal), Codex
+  identifies each server by name (`mcp__<server>__mem_status`). Make sure only
+  `memtomem` is active and no aliased manual server answered the call.
+- Because a manual `[mcp_servers.memtomem]` section overrides the plugin under
+  the same `memtomem` name, check `codex mcp list` (or `codex mcp get memtomem`
+  / `/mcp`) to confirm the active `memtomem` server runs the plugin's pinned
+  command (`uvx --python 3.12 --from memtomem[onnx]==0.7.18 memtomem-server`).
+
+You are ready when the plugin's server answered and shows the same storage,
+database path, and user-tier write destination (`User sources`) you saw earlier.
 
 If you use Claude Code, skip this section.
 
@@ -424,7 +462,7 @@ guide](integrations/codex.md).
 | `uvx` is not found | Follow the official uv installation guide, then check `uvx --version` in a new terminal. |
 | The plugin is not found | Check the marketplace list and rerun the install command. |
 | Workflows or skills do not appear | In Claude Code, reload or start a new session; in Codex, start a new thread. |
-| The store is reported as not initialized | If `config.d/` fragments or `MEMTOMEM_*` variables configure your store, do not initialize: `mm status` stops when `config.json` does not exist. Run the [shared setup](#2-shared-setup-initialize-your-user-memory-store-once)'s `mm config show` preview and confirm the database path with the plugin's status check. On a new store, rerun `mm init ... --mcp skip` and `mm status` from the shared setup. |
+| The store is reported as not initialized | If `config.d/` fragments or `MEMTOMEM_*` variables configure your store, do not initialize: `mm status` stops when `config.json` does not exist. Run the [shared setup](#2-shared-setup-initialize-your-user-memory-store-once)'s `mm config show` preview and confirm the database path and user-tier write destination (`User sources`) with the plugin's status check. On a new store, rerun `mm init ... --mcp skip` and `mm status` from the shared setup. |
 | You cannot save a project memory | Run `mm mem init --scope project_local` at the real Git root and reopen the tool. |
 | Search returns 0 results | Check the chunk count in status and search again with words that appear in the saved sentence. |
 | Claude Code and Codex return different results | Compare the database paths; for project memories, also compare the project root and scope. |
@@ -435,8 +473,8 @@ for manual MCP registration see [MCP Client Setup](mcp-clients.md).
 ## Checklist
 
 - [ ] `uvx` and either Claude Code or Codex CLI run.
-- [ ] The user memory store was initialized with the minimal preset and `--mcp skip`, or an existing store's database path was confirmed.
-- [ ] The plugin's status showed the storage and database path.
+- [ ] The user memory store was initialized with the minimal preset and `--mcp skip`, or an existing store's database path and user-tier write destination were confirmed.
+- [ ] The plugin's status showed the storage, database path, and user-tier write destination (`User sources`).
 - [ ] One personal preference was saved explicitly.
 - [ ] Searching with the same words found the sentence and its source path.
 - [ ] A new session found the same memory again.
