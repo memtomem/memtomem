@@ -226,6 +226,7 @@ def _exclude_match_keys(
     With an :class:`IndexRoots`, each root's resolution comes from the walk's
     memo, still inside the ``try`` so a ``ValueError`` skips that root as before.
     """
+    target = str(resolved)
     keys: list[str] = [resolved.as_posix().lower()]
     roots: IndexRoots | None = None
     dirs: Iterable[str | Path]

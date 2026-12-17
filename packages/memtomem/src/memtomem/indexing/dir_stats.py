@@ -358,7 +358,7 @@ def resolve_owning_memory_dir(
     target = (
         fold_path_form(str(source_path)) if resolved else norm_path(Path(source_path).expanduser())
     )
-    best: tuple[int, Path] | None = None
+    by_prefix: dict[str, str | Path] = {}
     for d, prefix in zip(dirs, prefixes, strict=True):
         by_prefix.setdefault(prefix, d)
     owner = _longest_owning_prefix(target, by_prefix, memo=memo)
@@ -419,7 +419,7 @@ def _under_nested_worktree(
     """
     if owning is _OWNER_NOT_COMPUTED:
         owning = resolve_owning_memory_dir(
-            file_path, memory_dirs, root_prefixes=root_prefixes, resolved=resolved
+            file_path, memory_dirs, root_prefixes=root_prefixes, resolved=resolved, memo=memo
         )
     roots = memory_dirs if isinstance(memory_dirs, IndexRoots) else None
     try:
