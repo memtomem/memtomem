@@ -318,8 +318,16 @@ def require_user_base(
     Raises:
         ConfigError: When ``memory_dirs`` is empty, or — unless
             ``allow_project_tier`` — when its first entry is a
-            registered project tier, in any spelling, or one whose tier
-            cannot be established.
+            registered project tier, in any spelling, or a base spelled as a
+            tier only once folded whose tier cannot be established.
+        RuntimeError: Not translated, as before this check existed: a base
+            whose spelling carries the exact tier marker (the default
+            ``~/.memtomem/memories`` among them) makes :func:`classify_scope`
+            resolve every registered root first, and an entry that loops
+            (``ProjectDirUnavailable``) or names an unknown ``~user`` raises
+            from there.
+        OSError: The same path, for another failure to resolve a registered
+            root.
     """
     if not memory_dirs:
         raise ConfigError(EMPTY_MEMORY_DIRS_ERROR)
