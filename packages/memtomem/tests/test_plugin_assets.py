@@ -3742,3 +3742,39 @@ def test_session_loop_diagram_and_transcript_name_the_same_invocations() -> None
         assert told, f"{readme.name}: the transcript names no invocation"
         assert drawn == told, (readme.name, drawn, told)
         assert _invocations(images[0][1]) == told, f"{readme.name}: alt text tells another story"
+
+
+def test_status_skills_report_user_tier_write_destination() -> None:
+    """Every host's rendered status skill must ask to report the user-tier write destination (#3531)."""
+    rendered = _renderer().expected_files()  # type: ignore[attr-defined]
+    opencode_cmd = _opencode_commands(
+        rendered[_ROOT / "packages/opencode-memtomem/src/generated.ts"]
+    )["memtomem-status"]["template"]
+
+    skill_paths = (
+        _ROOT / "packages/memtomem-claude-plugin/skills/status/SKILL.md",
+        _ROOT / "plugins/memtomem/skills/memtomem-status/SKILL.md",
+        _ROOT / "packages/memtomem-kimi-skills/skills/memtomem-status/SKILL.md",
+        _ROOT / "packages/opencode-memtomem/skills/memtomem-status/SKILL.md",
+        _HERMES_SKILLS / "memtomem-status/SKILL.md",
+        _OPENCLAW_SKILLS / "memtomem-status/SKILL.md",
+        _ANTIGRAVITY_SKILLS / "memtomem-status/SKILL.md",
+        _CURSOR_SKILLS / "memtomem-status/SKILL.md",
+    )
+    surfaces: dict[str, str] = {
+        path.relative_to(_ROOT).as_posix(): path.read_text(encoding="utf-8") for path in skill_paths
+    }
+    for path in skill_paths:
+        assert rendered[path] == surfaces[path.relative_to(_ROOT).as_posix()], path
+    surfaces["OPENCODE_COMMANDS[memtomem-status]"] = opencode_cmd
+
+    required_clauses = (
+        "user-tier write destination",
+        "the first entry under `User sources`",
+        "all `User sources` entries when none are hidden or grouped",
+        "`0 (none)` if unset",
+    )
+    for label, text in surfaces.items():
+        flat = " ".join(text.split())
+        for clause in required_clauses:
+            assert clause in flat, (label, clause)

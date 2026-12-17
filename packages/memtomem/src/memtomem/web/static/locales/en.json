@@ -1642,6 +1642,7 @@
   "toast.refresh_complete": "Refresh complete",
   "toast.name_required": "Name is required",
   "confirm.emb_reset_title": "Reset Embedding Vectors",
+  "confirm.emb_reset_empty": "No chunks or vectors were found. Reset embedding settings to {provider}/{model} (dim {dimension})?",
   "confirm.emb_reset_msg": "WARNING: All indexed vectors will be deleted. New config: {provider}/{model} (dim {dimension}). Re-indexing required afterwards.",
   "confirm.emb_reset_btn": "Reset",
   "confirm.ns_delete_title": "Delete Namespace",

@@ -233,10 +233,10 @@ async def test_the_path_is_resolved_once_between_the_read_and_the_guard(
     real_read = engine_mod._read_source_bytes
     real_resolve, real_guard = Path.resolve, privacy.enforce_write_guard
 
-    def read(source):
+    def read(source, **kwargs):
         if source.name == leaf.name:
             counting.update(on=True, resolved=0)
-        return real_read(source)
+        return real_read(source, **kwargs)
 
     def resolve(self, *args, **kwargs):
         if counting["on"] and self.name == leaf.name:

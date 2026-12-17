@@ -2817,18 +2817,26 @@ async function checkEmbeddingMismatch() {
       }, { once: true });
     }
 
-    qs('emb-reset-btn').addEventListener('click', async () => {
-      const warned = await showConfirm({
-        title: t('confirm.emb_reset_title'),
-        message: t('confirm.emb_reset_msg', {
-          provider: data.configured.provider,
-          model: data.configured.model,
-          dimension: data.configured.dimension,
-        }),
-        confirmText: t('confirm.emb_reset_btn'),
-      });
-      if (!warned) return;
+    const resetBtn = qs('emb-reset-btn');
+    resetBtn.addEventListener('click', async () => {
+      resetBtn.disabled = true;
       try {
+        // Another writer may have changed the store since the banner appeared.
+        const current = await api('GET', '/api/embedding-status');
+        if (!current.has_mismatch) {
+          hide(banner);
+          return;
+        }
+        const empty = current.coverage?.total === 0 && current.vector_count === 0;
+        const { provider, model, dimension } = current.configured;
+        const warned = await showConfirm({
+          title: t('confirm.emb_reset_title'),
+          message: t(empty ? 'confirm.emb_reset_empty' : 'confirm.emb_reset_msg', {
+            provider, model, dimension,
+          }),
+          confirmText: t('confirm.emb_reset_btn'),
+        });
+        if (!warned) return;
         const res = await api('POST', '/api/embedding-reset', undefined, { timeout: 120_000 });
         hide(banner);
         sessionStorage.removeItem('m2m-emb-banner-dismissed');
@@ -2836,8 +2844,10 @@ async function checkEmbeddingMismatch() {
         showToast(res.message, 'success');
       } catch (err) {
         showToast(t('toast.reset_failed', { error: err.message }), 'error');
+      } finally {
+        resetBtn.disabled = false;
       }
-    }, { once: true });
+    });
   } catch (e) { console.warn('[emb-check]', e); }
 }
 
