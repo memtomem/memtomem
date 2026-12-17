@@ -54,6 +54,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **Settings → Reset can clear a `supported_extensions` override when a `config.d` fragment
+  sets the list to `[]`.** Saving after Reset was refused with "at least one extension is
+  required", so only `mm config unset` could remove the override. Saving now removes it from
+  `config.json`. An empty list that no lower layer provides is still refused. (#4110)
+
 - **A `mem_add` or `mem_batch_add` cancelled while it writes its entry no longer leaves the
   session's provenance reported as complete (#4066).** The cancel ended the call but not the
   write, so the entry could reach the file with no event for it, after the file's locks had
