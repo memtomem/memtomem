@@ -80,6 +80,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   messages built from it such as the one `mm init` prints, now name the provider and model
   the store records (#4094, #4078).
 
+- **The file watcher no longer loses an edit it had to defer when the server stops.** An edit
+  deferred for a retry, because another process held the file's lock, the store could not be
+  read or a registered project directory was a symlink loop, was kept only in memory. With
+  `indexing.startup_backfill` off, which is the default, it stayed out of the index after a
+  restart until the file changed again. Such edits are now recorded in the store and retried
+  at the next start, if the file is still in a watched directory and of a supported type.
+  (#4047)
+
 - **The Sources tab no longer brings back its old list after a refresh is refused because a
   project directory is a symbolic link loop.** The refusal replaced the list, but the next
   sort, filter or vendor click drew the previous files again, although which project they

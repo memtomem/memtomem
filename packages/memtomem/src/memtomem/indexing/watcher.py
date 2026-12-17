@@ -19,6 +19,7 @@ from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
 from watchdog.observers.polling import PollingObserver
 
+from memtomem._settlement import settle_shielded_result
 from memtomem.chunking.code_languages import NEVER_INDEX_EXTENSIONS
 from memtomem.config import IndexingConfig
 from memtomem.errors import NamespaceResolutionError, ProjectDirUnavailable, RetryableError
@@ -346,6 +347,12 @@ class FileWatcher:
         self._max_wait_s = config.watcher_max_wait_ms / 1000.0
         self._retry_attempts: dict[Path, int] = {}
         self._retry_after: dict[Path, float] = {}
+        # What the processor has taken off the queue and not settled. Replaced
+        # per run and only changed in place, so ``stop`` can read it (#4047).
+        self._pending: set[Path] = set()
+        # Token of the ``deferred_reindexes`` row this watcher last wrote or
+        # read per path. A row is deleted only by its token.
+        self._deferred_tokens: dict[Path, str] = {}
         self._observer: BaseObserver | None = None
         # Track what the live observer actually is instead of deriving it from
         # ``_config``: callers may replace or mutate the config before asking
@@ -365,6 +372,7 @@ class FileWatcher:
         self._task: asyncio.Task[None] | None = None
         self._backfill_task: asyncio.Task[None] | None = None
         self._pending_replay_task: asyncio.Task[None] | None = None
+        self._deferred_replay_task: asyncio.Task[None] | None = None
         self._held_recheck_task: asyncio.Task[None] | None = None
         self._watch_root_task: asyncio.Task[None] | None = None
         # A timed-out probe can outlive stop/start, like a held-source probe.
@@ -652,8 +660,8 @@ class FileWatcher:
             # processor a stale stop order: it would exit at once while the
             # caller recorded a started watcher, so an embedding reset would
             # report file watching back on with nothing draining events.
-            # Pending events from the stopped lifecycle go with it; a start
-            # runs a backfill over the watched roots anyway.
+            # Pending events from the stopped lifecycle go with it; ``stop``
+            # recorded them, and the deferred replay below queues them again.
             self._queue = asyncio.Queue(maxsize=_WATCHER_QUEUE_MAXSIZE)
             # Reset before the observer starts, never in ``_process_events``:
             # the observer can deliver, and overflow, before the processor
@@ -662,6 +670,8 @@ class FileWatcher:
             self._dropped_paths.clear()
             self._rescanning = None
             self._rescan_attempts.clear()
+            self._pending = set()
+            self._deferred_tokens.clear()
             self._wakeup_for_loop(loop)
             handler = self._make_handler(loop)
             self._handler = handler
@@ -681,6 +691,9 @@ class FileWatcher:
             if self._observer is not None:
                 self._watch_root_task = asyncio.create_task(self._recheck_watch_roots())
             self._pending_replay_task = asyncio.create_task(self._replay_pending_checks())
+            self._deferred_replay_task = asyncio.create_task(
+                self._replay_deferred_edits(self._present_root_prefixes())
+            )
             self._held_recheck_task = asyncio.create_task(self._recheck_held_loop())
             self._relink_scan_task = asyncio.create_task(self._journal_relinked_keys())
             if watched and self._config.startup_backfill:
@@ -817,6 +830,108 @@ class FileWatcher:
             raise
         except Exception:
             logger.exception("Could not replay pending watcher source checks")
+
+    def _present_root_prefixes(self) -> tuple[str, ...]:
+        """Text prefixes of the paths events carry under the roots present now.
+
+        These are the roots ``start`` just found and watches, by the keys it
+        watches them under. A root absent at an earlier start was watched by what
+        its path resolved to then; if it has since appeared as a symlink, that is
+        not its key now. So each root also counts with only its parent resolved,
+        and as configured, unless that contains ``..``: after a link, dropping it
+        as text names another directory. A root with several missing levels that
+        come back as links can still have another spelling; its rows wait until a
+        start finds one of these.
+        """
+        spellings: set[str] = set()
+        for configured, watched in zip(
+            self._config.all_index_roots(), self._configured_roots(), strict=True
+        ):
+            if self._watch_root_ids.get(str(watched)) is None:
+                continue
+            spelled = Path(configured).expanduser()
+            # The parent as written, not ``abspath``'s: ``link/..`` is the parent
+            # of the link's target.
+            parent_resolved = resolve_path(spelled.parent) / spelled.name
+            spellings |= {str(watched), str(parent_resolved)}
+            if ".." not in spelled.parts:
+                spellings.add(os.path.abspath(spelled))
+        return tuple(fold_path_form(s).casefold().rstrip(os.sep) + os.sep for s in spellings)
+
+    async def _replay_deferred_edits(self, roots: tuple[str, ...]) -> None:
+        """Queue the edits an earlier watcher on this store could not index (#4047).
+
+        Takes the paths a live event would deliver: an active extension, under
+        one of *roots* (``_present_root_prefixes``). Other rows stay for a
+        watcher that accepts them; the store may be shared with a server
+        configured differently.
+
+        The root is matched on the path's text alone: a row may name a path on a
+        detached mount, and resolving that could block the loop. Case is ignored,
+        which can only let a path through: ``_reindex`` makes the real check, and
+        a path it turns away keeps its row.
+        """
+        storage = getattr(self._engine, "_storage", None)
+        if not roots or storage is None or not hasattr(type(storage), "get_deferred_reindexes"):
+            return
+        extensions = self._active_extensions()
+        try:
+            for path, token in await storage.get_deferred_reindexes():
+                if path.suffix.lower() not in extensions:
+                    continue
+                if not fold_path_form(str(path)).casefold().startswith(roots):
+                    continue
+                # An edit deferred since the rows were read has a newer token.
+                self._deferred_tokens.setdefault(path, token)
+                await self._queue.put(path)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Could not replay the edits deferred before this start")
+
+    async def _write_deferred(self, record: Iterable[Path], settled: dict[Path, str]) -> None:
+        """Record edits for a retry after a restart, and drop the settled ones (#4047).
+
+        ``settled`` maps a path to the token its row had when the pass that
+        settled it began. A row recorded since, for a newer edit or by another
+        watcher, has another token and stays. Best effort: on a failure the
+        edits stay in memory as before, and their next deferral records them.
+        """
+        storage = getattr(self._engine, "_storage", None)
+        if storage is None or not hasattr(type(storage), "defer_reindexes"):
+            return
+        record = list(record)
+        if not record and not settled:
+            return
+        try:
+            async with storage.transaction(wait=WRITER_WAIT_S):
+                token = await storage.defer_reindexes(record)
+                await storage.clear_deferred_reindexes(settled.items())
+        except Exception as exc:
+            if record:
+                logger.warning(
+                    "Could not record %d deferred edit(s): %s; they are lost if the "
+                    "server stops before they are indexed",
+                    len(record),
+                    exc,
+                )
+            else:
+                # The rows stay, which costs the next start one more pass each.
+                logger.debug("Could not drop settled deferred edits", exc_info=True)
+            return
+        for path, old in settled.items():
+            if self._deferred_tokens.get(path) == old:
+                del self._deferred_tokens[path]
+        self._deferred_tokens.update(dict.fromkeys(record, token))
+
+    async def _record_unsettled(self) -> None:
+        """Record every edit this watcher has accepted and not settled (#4047)."""
+        queued: list[Path] = []
+        while not self._queue.empty():
+            queued.append(self._queue.get_nowait())
+        for path in queued:
+            self._queue.put_nowait(path)
+        await self._write_deferred({*self._pending, *queued} - {_STOP_SENTINEL}, {})
 
     async def _journal_relinked_keys(self) -> None:
         """Journal each stored key whose file became a symlink while no watcher ran (#2904).
@@ -1262,8 +1377,20 @@ class FileWatcher:
     async def stop(self) -> None:
         """Stop the observer and the processor task, clearing their handles."""
         async with self._lifecycle_lock_for_loop():
+            interrupted: asyncio.CancelledError | None = None
+            if self._task is not None:
+                # First, before anything that can be cancelled or cut off: the
+                # final flush may be cancelled while it waits on a file's lock,
+                # and the host may kill the process meanwhile. The flush drops
+                # what it settles. A cancellation that arrives during the record
+                # is raised once the rest of the shutdown has run.
+                _, interrupted = await settle_shielded_result(
+                    asyncio.create_task(self._record_unsettled()),
+                    what="recording deferred edits",
+                )
             background = [
                 self._pending_replay_task,
+                self._deferred_replay_task,
                 self._held_recheck_task,
                 self._watch_root_task,
                 self._relink_scan_task,
@@ -1276,6 +1403,7 @@ class FileWatcher:
                     *(task for task in background if task is not None), return_exceptions=True
                 )
             self._pending_replay_task = None
+            self._deferred_replay_task = None
             self._held_recheck_task = None
             self._watch_root_task = None
             self._relink_scan_task = None
@@ -1337,6 +1465,8 @@ class FileWatcher:
                 # stays, and ``start`` keeps refusing.
                 _stop_observer(self._failed_observer)
                 self._failed_observer = None
+            if interrupted is not None:
+                raise interrupted
 
     async def _backfill_existing(self, dirs: list[Path]) -> None:
         """Index pre-existing files the observer can't see.
@@ -1523,6 +1653,7 @@ class FileWatcher:
         its dropped paths join ``pending`` for the next window (#2532).
         """
         pending: set[Path] = set()
+        self._pending = pending
         loop = asyncio.get_running_loop()
         first: float | None = None
         last = loop.time()
@@ -1594,7 +1725,8 @@ class FileWatcher:
                         self._retry_after[path] = loop.time() + min(
                             30, 2**attempts
                         ) * random.uniform(0.8, 1.2)  # nosec B311 - scheduling jitter only
-                    pending = (pending - ready) | retry
+                    pending -= ready
+                    pending |= retry
                 if self._rescan_due:
                     await self._rescan_overflowed_roots(pending)
                 first = loop.time() if pending else None
@@ -1704,10 +1836,16 @@ class FileWatcher:
         watchdog queue, which drops under pressure and would silently lose the
         event (#1587). The next ``_debounce_s`` timeout is the natural retry
         backoff.
+
+        The paths to retry are also recorded in the store, so a restart does not
+        lose them (#4047). Only a pass that left the index current for the file
+        deletes its row; after any other outcome the next start tries it again.
         """
         batch = list(pending)
+        tokens = {p: self._deferred_tokens[p] for p in batch if p in self._deferred_tokens}
+        current: set[Path] = set()
         results = await asyncio.gather(
-            *(self._reindex(p) for p in batch),
+            *(self._reindex(p, current) for p in batch),
             return_exceptions=True,
         )
         retry: set[Path] = set()
@@ -1719,6 +1857,8 @@ class FileWatcher:
                 # ``return_exceptions=True`` captured them but they must not be
                 # swallowed as an ordinary reindex failure.
                 raise result
+        current -= retry
+        await self._write_deferred(retry, {p: t for p, t in tokens.items() if p in current})
         return retry
 
     async def _hold_relinked_leaf(self, file_path: Path) -> bool:
@@ -1764,7 +1904,7 @@ class FileWatcher:
             return False
         return True
 
-    async def _reindex(self, file_path: Path) -> Path | None:
+    async def _reindex(self, file_path: Path, current: set[Path] | None = None) -> Path | None:
         """Reindex one changed file. Returns ``file_path`` when the reindex
         timed out acquiring the file's cross-process sidecar, or was refused by
         the redaction guard without its older chunks being held, or is now a
@@ -1780,6 +1920,10 @@ class FileWatcher:
         only. Suffix, exclude and worktree filtering stay with the event handler
         and the engine. It is also a check, not a lock: a flush that passed it
         before the root was removed can still write afterwards.
+
+        ``current`` collects the path when the pass left the index current for
+        the file it read. ``None`` as the return value does not say that: it
+        also covers a failure that is logged and dropped.
         """
         from memtomem.indexing.engine import PrivacyRejection, SourceRelinkedError
 
@@ -1803,6 +1947,8 @@ class FileWatcher:
         try:
             stats = await self._engine.index_file(file_path)
             self._invalidate_if_mutated(stats)
+            if current is not None and getattr(stats, "current_files", False):
+                current.add(file_path)
             if (
                 stats.mutated
                 and not stats.deleted_chunks
