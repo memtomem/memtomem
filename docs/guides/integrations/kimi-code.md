@@ -19,12 +19,11 @@ extras let the server open a store configured for a local ONNX model, and
 server starts when uv picks a Python older than 3.12. An existing entry whose
 `command` is `uvx`, whose `args` name `memtomem[<extra>]` and ask for no
 Python, hand-written or written by `mm init`, can stop that way: add
-`"--python", "3.12"` at the front of its `args`. The flag in turn needs a
+`"--python", "3.12"` at the front of its `args`. The flag in turn needs a copy of
 Python 3.12 that uv can find or download, for this entry and for the one
-`mm init --mcp kimi` writes when run from `uvx`: where uv may not download
-Python on its own (`python-downloads = "never"` or `"manual"` in its
-configuration) and only a newer Python is installed, the server stops with `No interpreter found for
-Python 3.12`. Then install a Python 3.12 first, or install memtomem with the
+`mm init --mcp kimi` writes when run from `uvx`. If automatic downloads are disabled (`python-downloads = "never"` or `"manual"` in its
+configuration) and you have only a newer version, uv reports `No interpreter found for
+Python 3.12`. Then install Python 3.12 first, or install memtomem with the
 Python you have (`uv tool install --python 3.13 'memtomem[all]'`, with your
 version in place of `3.13`) and set
 `"command": "memtomem-server"` with no `args`. The `env` block exposes

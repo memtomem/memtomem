@@ -295,6 +295,7 @@ def _make_test_profile(
         workspace_venv_path=workspace_venv_path,
         mm_binary_origin=mm_binary_origin,
         runtime_matches_workspace=matches,
+        selected_workspace_env_path=venv,
     )
 
 
@@ -695,7 +696,7 @@ class TestMissingExtrasWarning:
         # unmocked here so fastembed presence on dev machines is the truth.
         state = {"provider": "none", "rerank_enabled": False}
         # onnx bucket only fires when provider=onnx OR rerank; none+none = []
-        assert init_cmd._collect_missing_extras(state) == []
+        assert init_cmd._check_extras(state) == ([], None)
 
     def test_collect_missing_extras_onnx_when_fastembed_absent(
         self, monkeypatch: pytest.MonkeyPatch
@@ -709,7 +710,7 @@ class TestMissingExtrasWarning:
         monkeypatch.setattr("importlib.util.find_spec", fake_find_spec)
         monkeypatch.setattr("memtomem.cli.web._missing_web_deps", lambda: None, raising=False)
         state = {"provider": "onnx", "rerank_enabled": False}
-        assert init_cmd._collect_missing_extras(state) == ["onnx"]
+        assert init_cmd._check_extras(state) == (["onnx"], None)
 
     def test_collect_missing_extras_onnx_when_rerank_needs_fastembed(
         self, monkeypatch: pytest.MonkeyPatch
@@ -728,7 +729,7 @@ class TestMissingExtrasWarning:
             "rerank_enabled": True,
             "rerank_model": "jinaai/jina-reranker-v2-base-multilingual",
         }
-        assert init_cmd._collect_missing_extras(state) == ["onnx"]
+        assert init_cmd._check_extras(state) == (["onnx"], None)
 
     def test_collect_missing_extras_web_only(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """provider=none + fastapi absent → ['web']."""
@@ -736,7 +737,7 @@ class TestMissingExtrasWarning:
 
         monkeypatch.setattr("memtomem.cli.web._missing_web_deps", lambda: "fastapi", raising=False)
         state = {"provider": "none", "rerank_enabled": False}
-        assert init_cmd._collect_missing_extras(state) == ["web"]
+        assert init_cmd._check_extras(state) == (["web"], None)
 
     def test_collect_missing_extras_both(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """onnx + web both missing → ['onnx', 'web'] (ordered by failure
@@ -749,7 +750,7 @@ class TestMissingExtrasWarning:
         )
         monkeypatch.setattr("memtomem.cli.web._missing_web_deps", lambda: "fastapi", raising=False)
         state = {"provider": "onnx", "rerank_enabled": False}
-        assert init_cmd._collect_missing_extras(state) == ["onnx", "web"]
+        assert init_cmd._check_extras(state) == (["onnx", "web"], None)
 
     @pytest.mark.parametrize("extras", [["onnx"], ["web"], ["korean"]])
     def test_extra_install_hint_single_tool_extra_names_all(self, extras: list[str]) -> None:
@@ -908,7 +909,7 @@ class TestInstallAxesReconcile:
 
         state = self._make_state_source_with_venv(tmp_path)
         state["provider"] = "onnx"
-        assert init_cmd._collect_missing_extras(state) == []
+        assert init_cmd._check_extras(state) == ([], None)
 
     def test_source_cwd_workspace_missing_all_suggests_uv_sync(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -921,7 +922,8 @@ class TestInstallAxesReconcile:
 
         state = self._make_state_source_with_venv(tmp_path)
         state["provider"] = "onnx"
-        missing = init_cmd._collect_missing_extras(state)
+        missing, unchecked = init_cmd._check_extras(state)
+        assert unchecked is None
         assert missing == ["onnx", "web"]
         assert init_cmd._extra_install_hint(missing, state) == f"run uv sync --dev in {tmp_path}"
 
@@ -940,7 +942,8 @@ class TestInstallAxesReconcile:
 
         state = self._make_state_source_with_venv(tmp_path)
         state["provider"] = "onnx"
-        missing = init_cmd._collect_missing_extras(state)
+        missing, unchecked = init_cmd._check_extras(state)
+        assert unchecked is None
         assert missing == ["onnx"]
         assert init_cmd._extra_install_hint(missing, state) == f"run uv sync --dev in {tmp_path}"
 
@@ -963,7 +966,8 @@ class TestInstallAxesReconcile:
             "rerank_enabled": False,
             "_profile": _make_test_profile(kind="pypi"),
         }
-        missing = init_cmd._collect_missing_extras(state)
+        missing, unchecked = init_cmd._check_extras(state)
+        assert unchecked is None
         assert missing == ["onnx"]
         hint = init_cmd._extra_install_hint(missing, state)
         assert hint.startswith(init_cmd._EXTRA_INSTALL_HINT_PREFIX)
@@ -988,7 +992,7 @@ class TestInstallAxesReconcile:
         state = _make_init_state(tmp_path)
         state["provider"] = "onnx"
         state["_profile"] = _make_test_profile(tmp_path, kind="project")
-        assert init_cmd._collect_missing_extras(state) == []
+        assert init_cmd._check_extras(state) == ([], None)
 
     def test_missing_venv_shows_sync_one_liner_not_warning(
         self,
@@ -1023,7 +1027,10 @@ class TestInstallAxesReconcile:
 
         init_cmd._write_config_and_summary(state, tmp_path)
         out = unstyle(capsys.readouterr().out)
-        assert f"Workspace .venv not found — run uv sync --dev in {tmp_path} first." in out
+        assert (
+            f"Workspace {tmp_path / '.venv'} not found — run uv sync --dev in {tmp_path} first."
+            in out
+        )
         assert "Missing extras:" not in out
 
     def test_failed_workspace_probe_leaves_extras_unchecked(
@@ -1054,7 +1061,7 @@ class TestInstallAxesReconcile:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Acceptance #4: when ``_step_embedding`` already printed the
-        fastembed warning inline, ``_collect_missing_extras`` filters
+        fastembed warning inline, ``_check_extras`` filters
         ``onnx`` out of the summary so the user doesn't see the same hint
         twice."""
         from memtomem.cli import init_cmd
@@ -1065,7 +1072,7 @@ class TestInstallAxesReconcile:
         state["provider"] = "onnx"
         state["_extras_warned_inline"] = {"onnx"}
         # Probe says fastembed AND web missing; only web should remain.
-        assert init_cmd._collect_missing_extras(state) == ["web"]
+        assert init_cmd._check_extras(state) == (["web"], None)
 
     def test_summary_source_install_workspace_has_all_silent(
         self,
@@ -1106,7 +1113,7 @@ class TestInstallAxesReconcile:
 
         out = unstyle(capsys.readouterr().out)
         assert "Missing extras:" not in out
-        assert "Workspace .venv not found" not in out
+        assert f"Workspace {tmp_path / '.venv'} not found" not in out
         assert "Next steps:" in out
         assert "uv run mm" in out
 
@@ -1605,7 +1612,7 @@ class TestMismatchBanner:
         capsys: pytest.CaptureFixture[str],
     ) -> None:
         """Source install + ``.venv/`` absent + external runtime → banner
-        (cyan) AND ``Workspace .venv not found`` (yellow) both show."""
+        (cyan) AND ``Workspace <env> not found`` (yellow) both show."""
         from click import unstyle
 
         from memtomem.cli import init_cmd
@@ -1623,7 +1630,7 @@ class TestMismatchBanner:
 
         out = unstyle(capsys.readouterr().out)
         assert "cwd: source / runtime: uv tool" in out
-        assert "Workspace .venv not found" in out
+        assert f"Workspace {tmp_path / '.venv'} not found" in out
 
     def test_banner_fires_beside_the_recovery_hint(
         self,
@@ -1716,6 +1723,7 @@ class TestRuntimeProfile:
         assert profile.cwd_install_type == "project"
         assert profile.cwd_install_dir == tmp_path
         assert profile.workspace_venv_path is None  # no .venv/ created
+        assert profile.selected_workspace_env_path == tmp_path / ".venv"
         assert profile.runtime_matches_workspace is False
         assert profile.mm_binary_origin == "system"
 
@@ -1751,6 +1759,7 @@ class TestRuntimeProfile:
         assert profile.cwd_install_type == "pypi"
         assert profile.cwd_install_dir is None
         assert profile.workspace_venv_path is None
+        assert profile.selected_workspace_env_path is None
         assert profile.workspace_env_unusable is False
 
     def test_project_install_via_optional_dependencies(
@@ -2177,8 +2186,9 @@ class TestSourceWorkspaceMarker:
     ) -> None:
         """A ``pyproject.toml`` symlink into a directory the user cannot
         enter makes ``Path.exists()`` raise ``PermissionError`` on Python
-        3.13; the source and project walks skip it (below and above the
-        dependent ancestor) and reach that ancestor."""
+        3.12 and 3.13 (measured on 3.12.12 and 3.13.9; 3.14.7 answers
+        ``False``); the source and project walks skip it (below and above
+        the dependent ancestor) and reach that ancestor."""
         from memtomem.cli import init_cmd
 
         outer = tmp_path / "outer"
@@ -2476,7 +2486,7 @@ class TestWorkspaceMemberProjectVenv:
         assert (tmp_path / "mem").is_dir()
         lines = unstyle(result.output).splitlines()
         sync = lines.index(
-            "  Project .venv not found — run the project's usual uv sync, with all its "
+            f"  Project {root / '.venv'} not found — run the project's usual uv sync, with all its "
             f"options, in {member} first."
         )
         assert lines[sync - 1] == (
@@ -2734,9 +2744,50 @@ class TestWorkspaceMemberProjectVenv:
 
         profile = init_cmd._runtime_profile()
         assert profile.workspace_venv_path == env
+        assert profile.selected_workspace_env_path == env
         # The value as the shell had it, which the registration carries (#3524):
         # the client's uv resolves a relative one against the root itself.
         assert profile.uv_project_environment == value
+
+    @pytest.mark.parametrize("relative", [True, False])
+    def test_missing_uv_project_environment_names_selected_path_in_sync_line(
+        self, relative: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """With ``UV_PROJECT_ENVIRONMENT`` pointing at an absent directory,
+        ``RuntimeProfile`` carries the selected path and the summary names it
+        instead of ``.venv`` (#3525)."""
+        from click import unstyle
+        from click.testing import CliRunner
+
+        from memtomem.cli import init_cmd
+
+        set_home(monkeypatch, tmp_path)
+        root = tmp_path / "mono"
+        member = self._member_layout(root)
+        env = root / "custom-env" if relative else tmp_path / "envs" / "app"
+        value = "custom-env" if relative else str(env)
+        monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", value)
+        monkeypatch.chdir(member)
+        _neutral_interpreter(monkeypatch, tmp_path)
+        self._uv_answers(monkeypatch, root, None)
+        self._wizard_must_not_answer(monkeypatch)
+
+        profile = init_cmd._runtime_profile()
+        assert profile.workspace_venv_path is None
+        assert profile.selected_workspace_env_path == env
+
+        result = CliRunner().invoke(
+            init_cmd.init,
+            ["--non-interactive", "--provider", "onnx", "--memory-dir", str(tmp_path / "mem")],
+        )
+        assert result.exit_code == 0, result.output
+        lines = unstyle(result.output).splitlines()
+        sync_line = (
+            f"  Project {env} not found — run the project's usual uv sync, with all its "
+            f"options, in {member} first."
+        )
+        assert sync_line in lines
+        assert ".venv" not in sync_line
 
     def test_tilde_in_uv_project_environment_is_not_expanded(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -3595,7 +3646,7 @@ class TestProjectInstallE2E:
     @staticmethod
     def _sync_line(root: Path) -> str:
         return (
-            "  Project .venv not found — run the project's usual uv sync, with all its options, "
+            f"  Project {root / '.venv'} not found — run the project's usual uv sync, with all its options, "
             f"in {root} first."
         )
 
@@ -8113,6 +8164,30 @@ class TestReinstallEmbeddingReconciliation:
         )
         _maybe_offer_embedding_reset(state, interactive=True)
 
+    def test_mismatch_with_an_unset_provider_names_the_stored_embedding(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Switching to ``none`` shows what the DB records, not the new config (#4078)."""
+        import asyncio
+
+        from memtomem.cli.init_cmd import _maybe_offer_embedding_reset
+
+        self._isolate_home(monkeypatch, tmp_path / "home")
+        self._write_config(tmp_path / "home", "none", "", 0)
+        db_path = tmp_path / "memtomem.db"
+        asyncio.run(self._seed_db(db_path, "onnx", "multilingual-e5-small", 384))
+
+        state = _make_init_state(tmp_path)
+        state.update({"provider": "none", "model": "", "dimension": 0, "db_path": str(db_path)})
+        _maybe_offer_embedding_reset(state, interactive=False)
+
+        out = capsys.readouterr().out
+        assert "DB stored:  onnx/multilingual-e5-small (384d)" in out
+        assert "New config: none/ (0d)" in out
+
     def test_mismatch_non_interactive_warns_without_reset(
         self,
         tmp_path: Path,
@@ -10361,7 +10436,7 @@ class TestNonInteractiveExtrasValidation:
         monkeypatch.setattr("memtomem.cli.web._missing_web_deps", lambda: None, raising=False)
         state = {"provider": "ollama", "rerank_enabled": False}
         # Ollama embedder uses httpx, not the ``ollama`` PyPI client.
-        assert init_cmd._collect_missing_extras(state) == []
+        assert init_cmd._check_extras(state) == ([], None)
 
     def test_collect_missing_extras_openai_needs_no_client_package(
         self, monkeypatch: pytest.MonkeyPatch
@@ -10375,7 +10450,7 @@ class TestNonInteractiveExtrasValidation:
         monkeypatch.setattr("memtomem.cli.web._missing_web_deps", lambda: None, raising=False)
         state = {"provider": "openai", "rerank_enabled": False}
         # OpenAI embedder uses httpx + an API key, not the ``openai`` PyPI client.
-        assert init_cmd._collect_missing_extras(state) == []
+        assert init_cmd._check_extras(state) == ([], None)
 
     def test_collect_missing_extras_kiwipiepy_when_tokenizer_chose(
         self, monkeypatch: pytest.MonkeyPatch
@@ -10388,7 +10463,7 @@ class TestNonInteractiveExtrasValidation:
         )
         monkeypatch.setattr("memtomem.cli.web._missing_web_deps", lambda: None, raising=False)
         state = {"provider": "none", "tokenizer": "kiwipiepy", "rerank_enabled": False}
-        assert init_cmd._collect_missing_extras(state) == ["korean"]
+        assert init_cmd._check_extras(state) == (["korean"], None)
 
     def test_scripted_provider_onnx_missing_fastembed_exits_non_zero(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -12502,8 +12577,8 @@ class TestWorkspaceExtraHintNamesMemtomemsRoot:
         out = unstyle(capsys.readouterr().out)
         lines = [ln for ln in out.splitlines() if ".venv not found" in ln]
         expected = {
-            "source": f"  Workspace .venv not found — run uv sync --dev in {root} first.",
-            "project": f"  Project .venv not found — {self._SYNC} in {root} first.",
+            "source": f"  Workspace {root / '.venv'} not found — run uv sync --dev in {root} first.",
+            "project": f"  Project {root / '.venv'} not found — {self._SYNC} in {root} first.",
         }[kind]
         assert lines == [expected]
 
@@ -12767,7 +12842,9 @@ class TestSourceHintNamesExtrasTheSyncMayLack:
         init_cmd._write_config_and_summary(state, home)
 
         lines = unstyle(capsys.readouterr().out).splitlines()
-        sync = lines.index(f"  Workspace .venv not found — run uv sync --dev in {root} first.")
+        sync = lines.index(
+            f"  Workspace {root / '.venv'} not found — run uv sync --dev in {root} first."
+        )
         if names is not None:
             assert lines[sync - 1] == self._extras_line(root, names)
         else:
@@ -12813,7 +12890,9 @@ class TestSourceHintNamesExtrasTheSyncMayLack:
         assert result.exit_code == 0, result.output
         assert (home / ".memtomem" / "config.json").is_file()
         lines = unstyle(result.output).splitlines()
-        sync = lines.index(f"  Workspace .venv not found — run uv sync --dev in {root} first.")
+        sync = lines.index(
+            f"  Workspace {root / '.venv'} not found — run uv sync --dev in {root} first."
+        )
         if names is not None:
             assert lines[sync - 1] == self._extras_line(root, names)
         else:
@@ -12871,10 +12950,42 @@ class TestSourceHintNamesExtrasTheSyncMayLack:
 
         lines = unstyle(capsys.readouterr().out).splitlines()
         sync = lines.index(
-            f"  Workspace .venv not found — run uv sync --dev in {root} "
+            f"  Workspace {root / '.venv'} not found — run uv sync --dev in {root} "
             'with "dev" removed from UV_NO_GROUP first.'
         )
         assert lines[sync - 1] == self._extras_line(root, '"onnx", "korean", "web"')
+
+    def test_missing_custom_env_names_selected_path_in_workspace_sync_line(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """A source checkout with ``UV_PROJECT_ENVIRONMENT`` unset on disk names
+        the selected path in the workspace sync line, not ``.venv`` (#3525)."""
+        from click import unstyle
+
+        from memtomem.cli import init_cmd
+
+        home = tmp_path / "home"
+        home.mkdir()
+        set_home(monkeypatch, home)
+        root = self._workspace(tmp_path, dev="['memtomem[all]', 'pytest']")
+        monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", "custom-env")
+        monkeypatch.chdir(root)
+        _neutral_interpreter(monkeypatch, tmp_path)
+        monkeypatch.setattr(init_cmd, "_uv_workspace_root", lambda directory: (root, None))
+
+        state = _make_init_state(home)
+        state["_profile"] = init_cmd._runtime_profile()
+        assert state["_profile"].workspace_venv_path is None
+        assert state["_profile"].selected_workspace_env_path == root / "custom-env"
+
+        init_cmd._write_config_and_summary(state, home)
+
+        out = unstyle(capsys.readouterr().out)
+        expected = (
+            f"  Workspace {root / 'custom-env'} not found — run uv sync --dev in {root} first."
+        )
+        assert expected in out.splitlines()
+        assert ".venv not found" not in out
 
 
 class TestCheckoutPathsPrintedEscaped:
@@ -12939,9 +13050,10 @@ class TestCheckoutPathsPrintedEscaped:
 
         out = unstyle(capsys.readouterr().out)
         shown = scrub_text(str(root))
+        env_shown = scrub_text(str(root / ".venv"))
         expected = {
-            "source": f"  Workspace .venv not found — run uv sync --dev in {shown} first.",
-            "project": f"  Project .venv not found — {self._SYNC} in {shown} first.",
+            "source": f"  Workspace {env_shown} not found — run uv sync --dev in {shown} first.",
+            "project": f"  Project {env_shown} not found — {self._SYNC} in {shown} first.",
         }[kind]
         assert [ln for ln in out.splitlines() if ".venv not found" in ln] == [expected]
         if kind == "project":
@@ -12951,6 +13063,34 @@ class TestCheckoutPathsPrintedEscaped:
                 f"Before syncing, add to the memtomem requirement in {pyproject} any it does "
                 'not already include ("all" covers them).'
             ) in out.splitlines()
+        assert "\x07" not in out
+
+    def test_custom_env_path_is_escaped_in_sync_line(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """A control character in ``selected_workspace_env_path`` goes through
+        ``scrub_text`` on the sync line (#3525, #3512)."""
+        from click import unstyle
+
+        from memtomem._runtime_paths import scrub_text
+        from memtomem.cli import init_cmd
+
+        set_home(monkeypatch, tmp_path)
+        state = _make_init_state(tmp_path)
+        custom_env = tmp_path / "bad\n\x07env"
+        state["_profile"] = dataclasses.replace(
+            self._profile(tmp_path, "source"),
+            selected_workspace_env_path=custom_env,
+        )
+        init_cmd._write_config_and_summary(state, tmp_path)
+
+        out = unstyle(capsys.readouterr().out)
+        root = state["_profile"].cwd_install_dir
+        expected = (
+            f"  Workspace {scrub_text(str(custom_env))} not found — "
+            f"run uv sync --dev in {scrub_text(str(root))} first."
+        )
+        assert expected in out.splitlines()
         assert "\x07" not in out
 
     @pytest.mark.parametrize("kind", ["source", "project"])

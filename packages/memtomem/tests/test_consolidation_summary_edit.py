@@ -169,8 +169,9 @@ class TestCarry:
         real_state = storage.get_chunk_index_state
         calls: list[int] = []
 
-        async def state_then_import(source_file):
-            state = await real_state(source_file)
+        async def state_then_import(source_file, *, as_stored=False):
+            assert as_stored
+            state = await real_state(source_file, as_stored=as_stored)
             if not calls:
                 await storage.upsert_chunks([intruder])
             calls.append(len(state))

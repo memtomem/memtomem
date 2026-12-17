@@ -111,10 +111,9 @@ Four words carry the whole feature:
 - **Pull** — brings a runtime's existing copy *back in* to the Store. Use it
   once, when an artifact only lives in a tool and you want memtomem to own it.
 
-Because Push is one-way, the Store is the source of truth: edit there, Push, and
-every runtime gets the same copy. A change you make directly in a runtime's
-config directory is overwritten the next time you Push that artifact — Pull it
-first if you want to keep it.
+Edit the copy in the Store, then use Push to send it to each
+selected runtime. If you edit a runtime’s copy directly, use Pull to keep
+the edit. The next Push overwrites that copy.
 
 When the same artifact name exists in more than one runtime with different
 content — the freshest copy in `.gemini/`, a stale one in `.claude/` —
@@ -156,7 +155,7 @@ Web UI). The display label is on the left; the literal token you pass to
 
 | Tier | Where it lives | Pushed to runtimes? | Shared with your team? |
 |---|---|---|---|
-| **User** (`user`) | `~/.memtomem/<artifact>/` | Yes | No — every project on this machine, just you |
+| **User** (`user`) | `~/.memtomem/<artifact>/` | Yes | No — only your account, across all projects on this machine |
 | **Project (shared)** (`project_shared`) | `<project>/.memtomem/<artifact>/` | Yes | Yes — committed to the project's git repo |
 | **Project (local)** (`project_local`) | `<project>/.memtomem/<artifact>.local/` | **Never** | No — gitignored draft |
 
@@ -446,23 +445,21 @@ The override flag has two spellings, one per direction: `mm context sync
 (existing runtime files being pulled into the Store). Both follow the tier
 rules above — a `project_shared` destination always hard-refuses.
 
-**Sharing one artifact off this machine** (`mm context export`) is stricter than
-any of the above: a detected secret refuses the export from **every** tier, and
-there is no override flag at all. What it does accept is a declaration in the
-artifact's manifest — `redaction: documents-patterns` in the frontmatter of
-`SKILL.md` / `agent.md` / `command.md` — for an artifact that *documents*
-credential shapes rather than carrying one, which is the common case for a skill
-about API code. It waives only the unquoted-label patterns and only when every
-hit in a file is one of them, so a real token still refuses, and it travels
-inside the bundle so the person receiving it reads the same declaration. The
-manifest's line endings do not matter — a CRLF-authored artifact declares
-exactly as an LF one does, and export packs its bytes unchanged either way. The reasoning is the same one that makes
-Project (shared) absolute — once a file has been handed to someone, no local
-edit takes it back — so a bundle is gated like a git-tracked write even when
-the artifact it came from was private to you. `mm context import` treats an
-incoming bundle as foreign and scans every entry: a Project (shared) landing
-hard-refuses, and User / Project (local) landings accept
-`--force-unsafe-import` after you have reviewed the file.
+**Artifact export** (`mm context export`) fails if memtomem detects a secret
+in **any** tier. No flag overrides this check. Once you share a bundle,
+editing the original cannot remove a secret from the recipient's copy.
+The same restrictions therefore apply to private artifacts and files tracked by Git.
+
+If the artifact documents credential formats, you can declare
+`redaction: documents-patterns` in the frontmatter of `SKILL.md`,
+`agent.md`, or `command.md`. The declaration exempts a file only if all
+matches are unquoted labels. A real token still blocks the export. The
+bundle includes the declaration and preserves the manifest's original
+bytes, including CRLF or LF line endings.
+
+`mm context import` scans every entry in the bundle. If it detects a
+secret, you cannot import the file into Project (shared). For User or
+Project (local), review the file before using `--force-unsafe-import`.
 
 See [`configuration.md#context-gateway`](configuration.md#context-gateway) for
 the related environment variables.

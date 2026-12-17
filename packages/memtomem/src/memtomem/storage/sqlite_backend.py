@@ -366,6 +366,11 @@ class SqliteBackend(
             None  # (stored_prov, stored_model, cfg_prov, cfg_model)
         )
         self._policy_mismatch: tuple[str, str, int | None, int | None] | None = None
+        # (provider, model) as recorded when this backend opened the store.
+        # ``_model_mismatch`` is not set when the configured provider or model is
+        # empty, as with ``provider="none"``, and the stored identity can still
+        # differ from the configured one then (#4094).
+        self._stored_identity: tuple[str, str] | None = None
         # Whether the store recorded a policy row when this backend opened it
         # (#2619). Read only while a mismatch is being reported, and never
         # updated: a successful reset or revert clears the report, so the
@@ -545,6 +550,10 @@ class SqliteBackend(
                 embedding_max_sequence_tokens=self._embedding_max_sequence_tokens,
                 strict_dim_check=self._strict_dim_check,
             )
+            stored_provider = self._meta.get_meta("embedding_provider")
+            stored_model = self._meta.get_meta("embedding_model")
+            if stored_provider is not None or stored_model is not None:
+                self._stored_identity = (stored_provider or "", stored_model or "")
             # Main and bounded-chunking installations appended different columns
             # at position 24. SELECT * readers must follow this DB's actual order.
             self._chunk_column_positions = {
@@ -1494,8 +1503,11 @@ class SqliteBackend(
             return None
         stored_dim = self._dim_mismatch[0] if self._dim_mismatch else self._dimension
         cfg_dim = self._dim_mismatch[1] if self._dim_mismatch else self._dimension
-        stored_prov = self._model_mismatch[0] if self._model_mismatch else self._embedding_provider
-        stored_model = self._model_mismatch[1] if self._model_mismatch else self._embedding_model
+        stored_prov, stored_model = (
+            self._model_mismatch[:2]
+            if self._model_mismatch
+            else self._stored_identity or (self._embedding_provider, self._embedding_model)
+        )
         cfg_prov = self._model_mismatch[2] if self._model_mismatch else self._embedding_provider
         cfg_model = self._model_mismatch[3] if self._model_mismatch else self._embedding_model
         # Without a policy mismatch the stored row equals the configured
@@ -1555,6 +1567,7 @@ class SqliteBackend(
         self._dim_mismatch = None
         self._model_mismatch = None
         self._policy_mismatch = None
+        self._stored_identity = None
 
     def _adopt_unpopulated_embedding_stamp_if_eligible(self) -> bool:
         """Stamp the configured embedding identity over an empty dim=0 store.
@@ -3428,7 +3441,7 @@ class SqliteBackend(
         validate_source_aliases(self._source_keys, self._get_db(), source, snapshot)
 
     async def get_chunk_index_state(
-        self, source_file: Path
+        self, source_file: Path, *, as_stored: bool = False
     ) -> dict[str, tuple[str, tuple[str, ...], tuple[str, ...], int | None, int | None, str]]:
         """Return hash, hierarchy and retrieval metadata for a source's chunks.
 
@@ -3448,7 +3461,7 @@ class SqliteBackend(
         rows = db.execute(
             "SELECT id, content_hash, heading_hierarchy, tags, valid_from_unix, valid_to_unix, retrieval_context"
             " FROM chunks WHERE source_file=?",
-            (key,),
+            (str(source_file) if as_stored else norm_path(source_file),),
         ).fetchall()
         state: dict[
             str, tuple[str, tuple[str, ...], tuple[str, ...], int | None, int | None, str]
@@ -3906,7 +3919,9 @@ class SqliteBackend(
             ).fetchall()
         return [self._row_to_chunk(row) for row in rows]
 
-    async def namespaces_for_source(self, source_file: Path) -> list[str]:
+    async def namespaces_for_source(
+        self, source_file: Path, *, as_stored: bool = False
+    ) -> list[str]:
         # Issue #2005: the add surfaces refuse a write whose namespace differs
         # from what the target file already holds. Only the distinct namespace
         # set is needed, so this does not go through ``list_chunks_by_source``
@@ -3915,7 +3930,7 @@ class SqliteBackend(
         async with self._lease_read_db() as db:
             rows = db.execute(
                 "SELECT DISTINCT namespace FROM chunks WHERE source_file=?",
-                (norm_path(source_file),),
+                (str(source_file) if as_stored else norm_path(source_file),),
             ).fetchall()
         return sorted(str(row[0]) for row in rows)
 
@@ -4149,29 +4164,36 @@ class SqliteBackend(
 
     # ---- AI summary cache (per-source LLM-generated preview) ----------------
 
-    async def get_chunk_descriptions(self, source: Path) -> dict[str, str]:
+    async def get_chunk_descriptions(
+        self, source: Path, *, as_stored: bool = False
+    ) -> dict[str, str]:
         assert self._meta is not None
-        raw = self._meta.get_meta("chunk_descriptions:" + _ai_summary_key(source))
+        raw = self._meta.get_meta(
+            "chunk_descriptions:" + _ai_summary_key(source, as_stored=as_stored)
+        )
         try:
             data = json.loads(raw) if raw else {}
             return {k: v for k, v in data.items() if isinstance(k, str) and isinstance(v, str)}
         except (ValueError, AttributeError):
             return {}
 
-    async def set_chunk_descriptions(self, source: Path, descriptions: dict[str, str]) -> None:
+    async def set_chunk_descriptions(
+        self, source: Path, descriptions: dict[str, str], *, as_stored: bool = False
+    ) -> None:
         assert self._meta is not None
+        key = str(source) if as_stored else norm_path(source)
         # Never leave a cache orphan when a first-time embedding fails. Existing
         # sources have a lifecycle owner; a new source can cache on its next pass.
         if (
             self._get_db()
-            .execute("SELECT 1 FROM chunks WHERE source_file=? LIMIT 1", (norm_path(source),))
+            .execute("SELECT 1 FROM chunks WHERE source_file=? LIMIT 1", (key,))
             .fetchone()
             is None
         ):
             return
         # One bounded record per source; replace the previous generation in full.
         self._meta.set_meta(
-            "chunk_descriptions:" + _ai_summary_key(source),
+            "chunk_descriptions:" + _ai_summary_key(key, as_stored=True),
             json.dumps(dict(list(descriptions.items())[:256])),
         )
 
