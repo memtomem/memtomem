@@ -3647,7 +3647,7 @@ class SqliteBackend(
         write lock before the revert publishes.
         """
         async with self._lease_read_db() as db:
-            return self._stamp_on_disk(db)
+            return await self._run_read_in_thread(db, self._stamp_on_disk)
 
     def confirm_embedding_stamp(
         self,
