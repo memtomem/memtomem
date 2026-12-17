@@ -398,6 +398,30 @@ class TestStatusSourceRendering:
 
         assert lines[-1].text == "  … (+3 more; use `mm status --json`)"
 
+    def test_first_user_source_stays_explicit_when_provider_dirs_repeat(self) -> None:
+        """``memory_dirs[0]`` is the write destination and must not fold into a group (#3531)."""
+        home = Path.home()
+        write_dest = str(home / ".claude" / "projects" / "primary" / "memory")
+        sources = [
+            write_dest,
+            str(home / ".claude" / "projects" / "other-a" / "memory"),
+            str(home / ".claude" / "projects" / "other-b" / "memory"),
+        ]
+
+        lines = _status_source_lines(
+            "User sources",
+            sources,
+            group_providers=True,
+            keep_first=True,
+        )
+
+        assert [line.text for line in lines] == [
+            "User sources:    3",
+            f"  - {Path('~') / '.claude' / 'projects' / 'primary' / 'memory'}",
+            "  - Claude project memories (2 dirs)",
+            "  … (use `mm status --json` for full paths)",
+        ]
+
     def test_current_project_source_is_prioritized_before_cap(self) -> None:
         current_root = "/work/current"
         current_source = f"{current_root}/.memtomem/memories.local"
