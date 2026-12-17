@@ -125,6 +125,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   Open/Index/Remove buttons are visible on touch screens instead of invisible while still
   squeezing the folder name to an ellipsis.
 
+- **Cancelling `mem_session_end` no longer exposes a session summary in default search
+  (#3346).** Once the archive write starts, cancellation waits for archive indexing,
+  including embedding, so a later index keeps the summary in its session namespace.
+
 ## [0.7.18] — 2026-12-14
 
 ### Upgrading
