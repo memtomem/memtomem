@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
+
+import anyio
 
 from memtomem.config import TargetScope
 from memtomem.server import mcp
@@ -585,6 +588,7 @@ async def mem_consolidate_apply(
             invalidate_cache=True,
         )
 
+    appended: list[str] = []
     try:
         if await app.storage.is_source_hidden(Path(group["source"])):
             # Held since the checks above, with the row already open: nothing
@@ -619,6 +623,7 @@ async def mem_consolidate_apply(
                     date_str=datetime.now(timezone.utc).strftime("%Y-%m-%d"),
                 ),
                 new_file_only=True,
+                on_appended=appended.append,
             )
             if stats is None:
                 # The core refused before writing anything (an excluded target
@@ -631,21 +636,23 @@ async def mem_consolidate_apply(
                 )
             else:
                 outcome = await link_published(add_result, stats)
-    except Exception as exc:
+    except (Exception, asyncio.CancelledError) as exc:
         # The mutation may have partly landed — ``_mem_add_core`` can have
         # appended and indexed the summary before the failure — so the row
-        # keeps the provenance known at this point.
-        try:
-            await app.storage.maintenance_run_finish(
-                run_id,
-                status="error",
-                namespaces=run_namespaces,
-                summary=run_summary,
-                error=f"{type(exc).__name__}: {exc}",
-            )
-        except Exception:
-            # Best-effort: the original failure is the one worth raising.
-            logger.warning("could not finalize maintenance run %s", run_id, exc_info=True)
+        # keeps the provenance known at this point. Shielded so MCP's repeating
+        # cancel scope cannot interrupt finalizing the run or dropping the preview.
+        with anyio.CancelScope(shield=True):
+            try:
+                await app.storage.maintenance_run_finish(
+                    run_id,
+                    status="error",
+                    namespaces=run_namespaces,
+                    summary=run_summary,
+                    error=f"{type(exc).__name__}: {exc}",
+                )
+            except Exception:
+                # Best-effort: the original failure is the one worth raising.
+                logger.warning("could not finalize maintenance run %s", run_id, exc_info=True)
         from memtomem.indexing.engine import PrivacyRejection
 
         if isinstance(exc, PrivacyRejection) and exc.mutation_outcome == "appended":
@@ -676,6 +683,14 @@ async def mem_consolidate_apply(
                 exc.mutation_detail("mem_consolidate_apply", outcome="appended", surface="mcp")
                 + after
             )
+        if appended:
+            # The summary file already landed on disk; drop the preview so a
+            # retry cannot write a second summary file.
+            with anyio.CancelScope(shield=True):
+                try:
+                    await _drop_preview(app, entry)
+                except Exception:
+                    logger.warning("could not drop the consolidation preview", exc_info=True)
         raise
 
     # The one place a returned outcome finishes the row, outside the handler
