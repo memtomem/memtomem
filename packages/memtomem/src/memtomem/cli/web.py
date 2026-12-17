@@ -64,7 +64,7 @@ def _missing_web_deps() -> str | None:
 
     Uses ``importlib.util.find_spec`` so the probe is cheap (no module init
     side-effects) and matches the semantic the wizard's
-    ``_collect_missing_extras`` uses — both sites now answer the
+    ``_check_extras`` uses — both sites now answer the
     "is the package installed" question the same way (#363 Phase 3,
     eliminates the historical ``__import__`` vs ``find_spec`` split)."""
     from importlib.util import find_spec

@@ -428,6 +428,17 @@ class ScopeFilter:
             return _like_glob_matches(self.pattern, scope)
         return True
 
+    def reaches_project_tier(self) -> bool:
+        """Whether this filter asks for rows of a project tier.
+
+        ``False`` for an empty filter, unlike :meth:`matches`: the emitter
+        falls back to the no-filter context rule for it, which is bounded by
+        the project context.
+        """
+        if not (self.scopes or self.pattern):
+            return False
+        return any(self.matches(tier) for tier in ("project_shared", "project_local"))
+
 
 @dataclass(slots=True)
 class Chunk:
@@ -699,3 +710,6 @@ class IndexingStats:
     # A bulk worker changed the index, then failed before returning its result.
     # The aggregate counters and chunk IDs omit that file, but mutated is still true.
     unreported_mutations: bool = False
+    # Context at indexing time, including reused ids from attributed appends.
+    # A storage read when recording the event could already see a later edit.
+    write_contexts: tuple[tuple[UUID, str], ...] = field(default=(), repr=False)

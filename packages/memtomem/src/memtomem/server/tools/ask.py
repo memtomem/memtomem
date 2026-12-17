@@ -85,7 +85,7 @@ async def mem_ask(
     # ADR-0011 PR-D round 9: same project-context threading mem_search
     # uses, so mem_ask in a registered project does not silently lose
     # project-tier rows on the always-on scope filter.
-    project_context_root = _resolve_project_context_root(app)
+    project_context_root = _resolve_project_context_root(app, scope=scope)
 
     # ``run_search`` owns the ``as_of`` parse and the
     # ``namespace or current_namespace`` fallback this tool used to hand-roll.

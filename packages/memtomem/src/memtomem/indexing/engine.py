@@ -55,6 +55,7 @@ from memtomem.indexing.redaction_exemption import declared_exemption, indexer_te
 from memtomem.indexing.source_receipt import chunker_versions, code_fingerprint, digest
 from memtomem.memory_scope import project_tier_dir, project_tier_is_relinked
 from memtomem.models import Chunk, ChunkMetadata, IndexingStats, stored_namespace
+from memtomem.session_provenance import chunk_context
 from memtomem.storage.base import WRITER_WAIT_S
 from memtomem.storage.source_holds import REDACTION_BLOCKED_HOLD, RELINKED_HOLD
 from memtomem.storage.sqlite_helpers import fold_path_form
@@ -531,6 +532,7 @@ class _IndexFileBase(TypedDict):
 
 class IndexFileResult(_IndexFileBase, total=False):
     new_chunk_ids: list[UUID]
+    write_contexts: tuple[tuple[UUID, str], ...]
     # The chunks an ``append_region`` caller's append became, and how cleanly
     # (#3292). Present only on the success return of such a call.
     appended_chunk_ids: list[UUID]
@@ -1084,6 +1086,9 @@ class IndexEngine:
             errors=tuple(dict.fromkeys(all_errors)),
             retryable_errors=tuple(dict.fromkeys(retryable_errors)),
             new_chunk_ids=tuple(all_new_chunk_ids),
+            write_contexts=tuple(
+                pair for r in file_results for pair in r.get("write_contexts", ())
+            ),
             resolved_namespaces=tuple(_distinct_sorted(echo_namespaces)),
             applied_namespaces=tuple(_distinct_sorted(applied_namespaces)),
             blocked_files=len(blocked_paths),
@@ -2140,6 +2145,7 @@ class IndexEngine:
             errors=tuple(result.get("errors", ())),
             retryable_errors=tuple(result.get("retryable_errors", ())),
             new_chunk_ids=tuple(result.get("new_chunk_ids", ())),
+            write_contexts=result.get("write_contexts", ()),
             resolved_namespaces=(
                 (result["resolved_namespace"],) if "resolved_namespace" in result else ()
             ),
@@ -3885,6 +3891,13 @@ class IndexEngine:
                 )
             result["appended_chunk_ids"] = list(appended_ids)
             result["appended_attribution"] = attribution
+        # Include an attributed append even if its id was reused unchanged.
+        written = set(result["new_chunk_ids"])
+        written.update(result.get("appended_chunk_ids", ()))
+        if written:
+            result["write_contexts"] = tuple(
+                (c.id, chunk_context(c)) for c in new_chunks if c.id in written
+            )
         if persisted_upserts:
             result["resolved_namespace"] = resolved_ns
         if exempted:
