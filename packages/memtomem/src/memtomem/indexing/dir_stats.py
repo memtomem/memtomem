@@ -315,6 +315,7 @@ def resolve_owning_memory_dir(
     source_path: str | Path,
     configured_dirs: Iterable[str | Path] | IndexRoots,
     *,
+    resolved: bool = False,
     root_prefixes: Sequence[str] | None = None,
 ) -> Path | None:
     """Return the configured ``memory_dir`` that contains ``source_path``.
@@ -335,7 +336,7 @@ def resolve_owning_memory_dir(
     Passing an :class:`IndexRoots` as ``configured_dirs`` does the same through
     that walk's memo (#2966).
     """
-    from memtomem.storage.sqlite_helpers import norm_path
+    from memtomem.storage.sqlite_helpers import fold_path_form, norm_path
 
     if isinstance(configured_dirs, IndexRoots):
         dirs = list(configured_dirs.dirs)
@@ -343,7 +344,9 @@ def resolve_owning_memory_dir(
     else:
         dirs = list(configured_dirs)
         prefixes = [norm_dir_prefix(d) for d in dirs] if root_prefixes is None else root_prefixes
-    target = norm_path(Path(source_path).expanduser())
+    target = (
+        fold_path_form(str(source_path)) if resolved else norm_path(Path(source_path).expanduser())
+    )
     best: tuple[int, Path] | None = None
     for d, prefix in zip(dirs, prefixes, strict=True):
         if target.startswith(prefix):
@@ -358,6 +361,7 @@ def _under_nested_worktree(
     memory_dirs: Iterable[str | Path] | IndexRoots,
     cache: WorktreeMemo | None = None,
     *,
+    resolved: bool = False,
     walk_root: Path | None = None,
     root_prefixes: Sequence[str] | None = None,
     owning: Path | None = _OWNER_NOT_COMPUTED,
@@ -404,10 +408,12 @@ def _under_nested_worktree(
     walk's memo; a failure is still caught here like any other.
     """
     if owning is _OWNER_NOT_COMPUTED:
-        owning = resolve_owning_memory_dir(file_path, memory_dirs, root_prefixes=root_prefixes)
+        owning = resolve_owning_memory_dir(
+            file_path, memory_dirs, root_prefixes=root_prefixes, resolved=resolved
+        )
     roots = memory_dirs if isinstance(memory_dirs, IndexRoots) else None
     try:
-        target = Path(file_path).expanduser().resolve()
+        target = file_path if resolved else Path(file_path).expanduser().resolve()
         if owning is not None:
             bound: Path | None = (
                 roots.resolve_dir(owning)
