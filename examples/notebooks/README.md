@@ -25,7 +25,7 @@ Download the **notebook and sample together** using the [bundle instructions](..
 It searches a realistic synthetic project with about 1,000 actual chunks, compares current and historical
 policies, reopens memory in separate CLI processes, and ends with copyable AI-client prompts.
 The lab needs memtomem 0.5.0 or newer and no model download.
-See the bundle README for install options and VALIDATION.md for the versions actually exercised.
+See the bundle README for install options and VALIDATION.md for the versions tested.
 Source data, setup, and validation travel with the bundle; this notebook is not standalone.
 
 Continue to 01–04 for lower-level Python APIs, or 05–07 for LangGraph application development.

@@ -1426,7 +1426,7 @@ class TestNoHardcodedStrings:
         missing: list[str] = []
 
         en_desc = en["settings.ctx.wiki_desc"]
-        if "~/.memtomem-wiki" not in en_desc or "separate git library" not in en_desc:
+        if "~/.memtomem-wiki" not in en_desc or "separate Git repository" not in en_desc:
             missing.append(f"  en wiki_desc must frame ~/.memtomem-wiki as separate: {en_desc!r}")
         if "current project's .memtomem/ store" not in en_desc:
             missing.append(
