@@ -956,6 +956,29 @@ async function _runChunkSaveConversation(chunkId, body, opts) {
   }
 }
 
+// Single-chunk DELETE wrapper with ADR-0011 §5 Gate B confirm-and-retry
+// (#3802). ``DELETE /api/chunks/{id}`` returns HTTP 403
+// ``blocked_project_shared`` (parsed by ``api()`` as
+// ``ProjectTierBlockedError``) when the chunk lives in ``project_shared`` and
+// ``confirm_project_shared=true`` was not supplied. Disclose the git-tracked
+// tier and retry with ``confirm_project_shared=true``; return ``null`` if the
+// user cancels the shared-tier confirmation.
+async function _deleteChunkWithSharedConfirm(chunkId) {
+  try {
+    return await api('DELETE', `/api/chunks/${chunkId}`);
+  } catch (err) {
+    if (!(err instanceof ProjectTierBlockedError)) throw err;
+    const agreed = await showConfirm({
+      title: t('confirm.chunk_delete_shared_title'),
+      message: t('confirm.chunk_delete_shared_msg'),
+      confirmText: t('common.delete'),
+      danger: true,
+    });
+    if (!agreed) return null;
+    return await api('DELETE', `/api/chunks/${chunkId}?confirm_project_shared=true`);
+  }
+}
+
 // Multipart upload variant of ``apiWithRedactionRetry``. ``/api/upload``
 // returns HTTP 200 with per-file ``error="redaction_blocked (hits=N)"``
 // strings (system.py:1161) instead of a structured 403, so the dialog is
@@ -4754,7 +4777,8 @@ qs('d-delete-btn').addEventListener('click', async () => {
   if (!ok) return;
   if (String(STATE.selectedChunkId) !== String(chunkId)) return;
   try {
-    const resp = await api('DELETE', `/api/chunks/${chunkId}`);
+    const resp = await _deleteChunkWithSharedConfirm(chunkId);
+    if (resp === null) return;
     // Set when the delete is on disk but its source was held instead of
     // re-indexed (#2923); it replaces the plain success toast.
     if (resp && resp.warning) showToast(resp.warning, 'warning');
@@ -5061,18 +5085,50 @@ qs('bulk-delete-btn').addEventListener('click', async () => {
   // was kept (#3794). Both are deduplicated by text.
   const warnings = new Set();
   const refusals = new Set();
-  for (const id of ids) {
-    try {
-      const resp = await api('DELETE', `/api/chunks/${id}`);
-      deleted++;
-      if (resp && resp.warning) warnings.add(resp.warning);
+  const sharedBlockedIds = [];
+  let sharedKeptCount = 0;
+  try {
+    for (const id of ids) {
+      try {
+        const resp = await api('DELETE', `/api/chunks/${id}`);
+        deleted++;
+        if (resp && resp.warning) warnings.add(resp.warning);
+      }
+      catch (err) {
+        if (err instanceof ProjectTierBlockedError) {
+          sharedBlockedIds.push(id);
+        } else {
+          failed++;
+          refusals.add(_bulkDeleteReason(err));
+        }
+      }
     }
-    catch (err) {
-      failed++;
-      refusals.add(_bulkDeleteReason(err));
+    if (sharedBlockedIds.length) {
+      const agreed = await showConfirm({
+        title: t('confirm.bulk_delete_shared_title'),
+        message: t('confirm.bulk_delete_shared_msg', { count: sharedBlockedIds.length }),
+        confirmText: t('common.delete'),
+        danger: true,
+      });
+      if (agreed) {
+        for (const id of sharedBlockedIds) {
+          try {
+            const resp = await api('DELETE', `/api/chunks/${id}?confirm_project_shared=true`);
+            deleted++;
+            if (resp && resp.warning) warnings.add(resp.warning);
+          } catch (err) {
+            failed++;
+            refusals.add(_bulkDeleteReason(err));
+          }
+        }
+      } else {
+        sharedKeptCount = sharedBlockedIds.length;
+      }
     }
+  } finally {
+    btnLoading(btn, false);
   }
-  btnLoading(btn, false);
+  if (deleted === 0 && failed === 0) return;
   const msg = failed
     ? t('toast.bulk_delete_partial', { deleted, failed })
     : t('toast.bulk_delete_ok', { count: deleted });
@@ -5090,6 +5146,9 @@ qs('bulk-delete-btn').addEventListener('click', async () => {
       t('toast.bulk_delete_more_reasons', { count: reasons.length - BULK_DELETE_REASON_LIMIT }),
       'info',
     );
+  }
+  if (sharedKeptCount > 0) {
+    showToast(t('toast.bulk_delete_shared_kept', { count: sharedKeptCount }), 'info');
   }
   STATE.selectedIds.clear();
   updateBulkToolbar(0);
@@ -7385,12 +7444,14 @@ async function browseSource(path, limit = 100, enterMobileDetail = false) {
           });
           if (!ok) return;
           try {
-            await api('DELETE', `/api/chunks/${c.id}`);
+            const resp = await _deleteChunkWithSharedConfirm(c.id);
+            if (resp === null) return;
             _invalidateSourceChunks(path);
             card.remove();
             // The card can take the last open editor with it.
             _flushBrowserRefresh();
-            showToast(t('toast.chunk_deleted'), 'success');
+            if (resp && resp.warning) showToast(resp.warning, 'warning');
+            else showToast(t('toast.chunk_deleted'), 'success');
             // Update count badge
             const countEl = content.querySelector('.badge-blue');
             const remaining = content.querySelectorAll('.chunk-card').length;
