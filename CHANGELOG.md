@@ -73,6 +73,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   messages built from it such as the one `mm init` prints, now name the provider and model
   the store records (#4094, #4078).
 
+- **The Sources tab no longer brings back its old list after a refresh is refused because a
+  project directory is a symbolic link loop.** The refusal replaced the list, but the next
+  sort, filter or vendor click drew the previous files again, although which project they
+  belong to could no longer be judged. Those actions now show the refusal again, until a
+  refresh succeeds. After any other failed refresh the previous files are still kept. (#4048)
+
 - **The Web UI no longer offers uploads when no file extensions are allowed.** With an empty
   `indexing.supported_extensions`, the Upload panel and Search drag-and-drop kept offering the
   previous types, and the server then rejected every file. Both now refuse the files and point
