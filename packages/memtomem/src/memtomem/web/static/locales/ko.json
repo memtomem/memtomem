@@ -1642,6 +1642,7 @@
   "toast.refresh_complete": "새로고침 완료",
   "toast.name_required": "이름을 입력하세요.",
   "confirm.emb_reset_title": "임베딩 벡터 초기화",
+  "confirm.emb_reset_empty": "현재 저장소에 청크와 벡터가 없습니다. 다음 설정으로 임베딩을 초기화하시겠습니까? {provider}/{model} (dim {dimension})",
   "confirm.emb_reset_msg": "경고: 모든 인덱싱된 벡터가 삭제됩니다. 새 설정: {provider}/{model} (dim {dimension}). 이후 재인덱싱이 필요합니다.",
   "confirm.emb_reset_btn": "초기화",
   "confirm.ns_delete_title": "네임스페이스 삭제",

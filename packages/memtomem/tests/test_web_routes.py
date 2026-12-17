@@ -5208,6 +5208,30 @@ class TestEmbeddingStatus:
         data = resp.json()
         assert data["has_mismatch"] is False
 
+    @pytest.mark.parametrize("vectors", [0, 2, None])
+    @pytest.mark.parametrize("mismatch", [True, False])
+    async def test_vector_count_includes_orphans(self, app, client, vectors, mismatch):
+        storage = app.state.storage
+        if mismatch:
+            storage.embedding_mismatch = {
+                "model_mismatch": True,
+                "dimension_mismatch": False,
+                "stored": {"provider": "onnx", "model": "old", "dimension": 384},
+                "configured": {"provider": "onnx", "model": "new", "dimension": 384},
+            }
+        storage.get_dense_coverage = AsyncMock(return_value={"total": 0, "with_dense": 0})
+        storage.get_vector_count = AsyncMock(return_value=0)
+        storage.read_embedding_stamp_fresh = AsyncMock(
+            return_value={"vectors": vectors}, side_effect=OSError() if vectors is None else None
+        )
+        data = (await client.get("/api/embedding-status")).json()
+        if mismatch:
+            storage.read_embedding_stamp_fresh.assert_awaited_once()
+            assert data["vector_count"] == vectors
+        else:
+            storage.read_embedding_stamp_fresh.assert_not_called()
+            assert data["vector_count"] is None
+
     async def test_coverage_reports_full(self, app, client: AsyncClient):
         app.state.storage.get_dense_coverage = AsyncMock(
             return_value={"total": 100, "with_dense": 100}

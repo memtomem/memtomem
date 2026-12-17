@@ -73,6 +73,10 @@ async def test_shared_reads_run_in_worker_thread_and_preserve_results(tmp_path: 
         assert cov["total"] == 1
         _assert_offloaded("get_dense_coverage")
 
+        stamp = await storage.read_embedding_stamp_fresh()
+        assert stamp["vectors"] == 0
+        _assert_offloaded("read_embedding_stamp_fresh")
+
         dist = await storage.get_chunk_size_distribution()
         assert sum(b["count"] for b in dist) == 1
         _assert_offloaded("get_chunk_size_distribution")

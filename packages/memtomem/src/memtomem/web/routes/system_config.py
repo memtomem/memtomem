@@ -26,6 +26,11 @@ from memtomem.config import (
     save_config_overrides,
     saved_embedding_identity,
 )
+from memtomem.embedding.identity import (
+    embedding_reset_counts,
+    embedding_vector_count,
+    store_has_nothing_to_reset,
+)
 from memtomem.embedding.runtime import publish_onnx_batch_size
 from memtomem.errors import RetryableError, TransactionOwnedError
 from memtomem.search.reranker.factory import create_reranker, load_reranker
@@ -1521,6 +1526,9 @@ async def get_embedding_status(storage=Depends(get_storage)) -> EmbeddingStatusR
     mismatch = getattr(storage, "embedding_mismatch", None)
     if mismatch is None:
         return EmbeddingStatusResponse(has_mismatch=False, stored=stored_out, coverage=coverage_out)
+
+    # Only the reset dialog needs the raw count, including orphan vectors.
+    vector_count = await embedding_vector_count(storage)
     return EmbeddingStatusResponse(
         has_mismatch=True,
         dimension_mismatch=mismatch["dimension_mismatch"],
@@ -1535,6 +1543,7 @@ async def get_embedding_status(storage=Depends(get_storage)) -> EmbeddingStatusR
         ),
         configured=EmbeddingConfigInfo(**mismatch["configured"]),
         coverage=coverage_out,
+        vector_count=vector_count,
     )
 
 
@@ -1665,6 +1674,8 @@ async def reset_embedding(
     """Reset embedding metadata to current config. Drops all vectors."""
     from memtomem.config import embedding_policy_fingerprint
 
+    # Recheck at POST time. Keep all reads before the final writer wait.
+    was_empty = store_has_nothing_to_reset(*await embedding_reset_counts(storage))
     # Wait out another task's transaction first (#3182); a timeout changed
     # nothing. ``reset_embedding_meta`` has no ``await`` before its idle check
     # (pinned by test_qa_audit_pins), so nothing takes the writer in between.
@@ -1676,7 +1687,11 @@ async def reset_embedding(
         policy_fingerprint=embedding_policy_fingerprint(config.embedding),
         max_sequence_tokens=config.embedding.max_sequence_tokens,
     )
-    message = "Embedding metadata reset. All indexed vectors deleted — run a forced re-index."
+    message = (
+        "Embedding metadata reset. No chunks or vectors were found before the reset."
+        if was_empty
+        else "Embedding metadata reset. All indexed vectors deleted — run a forced re-index."
+    )
     # A degraded startup leaves the watcher stopped, so auto-indexing is off
     # until something starts it. The MCP server does that in-process from its
     # own reset (#2181); this one does the same (#2188) rather than telling the
