@@ -103,6 +103,7 @@ from memtomem.storage.sqlite_visibility import (
 )
 from memtomem.storage.mixins import (
     AnalyticsMixin,
+    DeferredReindexMixin,
     EntityMixin,
     EvalCaseMixin,
     FormationMixin,
@@ -311,6 +312,7 @@ class SqliteBackend(
     MaintenanceRunMixin,
     UpdateCoverageMixin,
     HermesMirrorMixin,
+    DeferredReindexMixin,
 ):
     def __init__(
         self,

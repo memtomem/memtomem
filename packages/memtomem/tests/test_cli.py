@@ -229,6 +229,13 @@ class TestConfigCLI:
         assert result.exit_code == 0
         assert "--format" in result.output
 
+    def test_config_show_help_explains_format(self, runner: CliRunner) -> None:
+        result = runner.invoke(cli, ["config", "show", "--help"])
+        assert result.exit_code == 0
+        help_text = " ".join(result.output.split())
+        assert "table (key = value lines under each section)" in help_text
+        assert "json (one object keyed by section)" in help_text
+
     def test_config_set_help(self, runner: CliRunner) -> None:
         result = runner.invoke(cli, ["config", "set", "--help"])
         assert result.exit_code == 0
@@ -2282,6 +2289,37 @@ class TestHelpEpilog:
             "agent; list and compose with -a draw on that agent's blocks and the general "
             "ones, and on a shared id the agent's block wins."
         ) in flattened
+
+    def test_pinned_subcommand_help_explains_options(self, runner: CliRunner) -> None:
+        cases = [
+            (["pinned", "list", "--help"], ["as a JSON array"]),
+            (["pinned", "get", "--help"], ["Tier to read the block from"]),
+            (
+                ["pinned", "set", "--help"],
+                [
+                    "Read the block text from this file",
+                    "shown by mm pinned list",
+                    "higher comes first",
+                    "Tier to write the block to",
+                    "Required with --scope project_shared",
+                    "project_shared still refuses",
+                ],
+            ),
+            (
+                ["pinned", "delete", "--help"],
+                ["Tier to delete the block from", "Required with --scope project_shared"],
+            ),
+            (
+                ["pinned", "compose", "--help"],
+                ["Character budget for the whole bundle", "Maximum number of search results"],
+            ),
+        ]
+        for args, phrases in cases:
+            result = runner.invoke(cli, args)
+            assert result.exit_code == 0
+            help_text = " ".join(result.output.split())
+            for phrase in phrases:
+                assert phrase in help_text
 
     def test_tags_help_shows_examples(self, runner: CliRunner) -> None:
         result = runner.invoke(cli, ["tags", "--help"])

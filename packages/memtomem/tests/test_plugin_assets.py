@@ -1569,7 +1569,9 @@ def test_handoff_workflow_pins_sequential_project_local_contract() -> None:
         "A bare `#<number>`, a repository without its owner (`memtomem-stm#1282`)",
         'report "target not checked" with the reason. Never guess the repository',
         # Artifacts: always written, never cut, and the cap holds the suffix.
-        "artifacts: <none or comma-separated absolute paths outside the repository, at most 4>",
+        "artifacts: <none, comma-separated absolute paths outside the repository "
+        "(at most 4, with a +<n> omitted suffix when some are left out), or +<n> omitted>",
+        "When every path is left out, the whole value is `+<n> omitted`",
         "`artifacts` 160 and at most 4 paths",
         "Save always writes the field",
         "Never truncate or shorten an artifact path",
@@ -1578,6 +1580,8 @@ def test_handoff_workflow_pins_sequential_project_local_contract() -> None:
         "Every field of the Save template is required except `artifacts`",
         "zero lines is a legacy record, one is a current record, and two or more is torn",
         "a torn continuation that begins with `artifacts:` passes every count too",
+        "List artifact paths as pointers, keeping any `+<n> omitted` entry as a count rather "
+        "than a path",
         "do not open them unless asked",
         # Runtime labels: only supported labels are written.
         "normalize `claude` to `claude-code`, `codex` to `codex-cli`, `kimi` to `kimi-code`, "
