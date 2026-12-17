@@ -4610,3 +4610,44 @@ class TestKoreanKeywordSearchGuide:
     def test_getting_started_points_korean_preset_users_at_the_guide(self) -> None:
         targets = _markdown_link_targets(_read(_GUIDES / "getting-started.md"))
         assert "korean-keyword-search.md" in targets
+
+
+class TestCodexQuickstartCoexistenceAndServerIdentity:
+    """Step 4 in both quickstarts runs the Codex coexistence check after install
+    and before a new thread, and tells how to identify which server answered (#3529)."""
+
+    _LOCALES = (
+        (_PLUGIN_QUICKSTART, "## 4. Path B: install the Codex CLI plugin"),
+        (_VIBE_GUIDE, "## 4. 경로 B: Codex CLI 플러그인 설치"),
+    )
+
+    @pytest.mark.parametrize(("path", "heading"), _LOCALES, ids=[p.name for p, _ in _LOCALES])
+    def test_step_4_checks_coexistence_before_new_thread_and_identifies_server(
+        self, path: Path, heading: str
+    ) -> None:
+        version = _plugin_contract()["core"]["version"]
+        pinned_doctor = (
+            f"uvx --python 3.12 --from 'memtomem=={version}' mm doctor --mcp-client codex"
+        )
+        manifest = json.loads(_read(_REPO_ROOT / "plugins/memtomem/.mcp.json"))
+        server = manifest["mcpServers"]["memtomem"]
+        expected_launch = f"{server['command']} {' '.join(server['args'])}"
+
+        section = _heading_section(_read(path), heading)
+        commands = _fenced_commands(section)
+        assert pinned_doctor in commands
+        assert commands.index("codex plugin add memtomem@memtomem") < commands.index(pinned_doctor)
+        assert commands.index(pinned_doctor) < commands.index("codex")
+        assert "`mm doctor --mcp-client codex`" in section
+        assert "mcp-clients.md#keep-manual-mcp-and-plugin-skills" in section
+        assert section.index("mm doctor --mcp-client codex") < section.index("$memtomem-status")
+
+        flat = " ".join(section.split())
+        for marker in (
+            "`mcp__<server>__mem_status`",
+            "`/mcp`",
+            "`codex mcp list`",
+            "`[mcp_servers.memtomem]`",
+            f"`{expected_launch}`",
+        ):
+            assert marker in flat, f"{path.name} step 4 lost {marker!r}"
