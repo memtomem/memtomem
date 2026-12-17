@@ -100,8 +100,9 @@ they cannot, do not save: a fabricated checkpoint is worse than none — stop an
    the same reason `project_root` is never cut. The 160 characters cover the whole value —
    paths, the `, ` separators, and a `+<n> omitted` suffix. Add whole paths in order, at most
    4, while the value, including the suffix it would then need, still fits; leave out every
-   path that does not and count it in the suffix. When the record is over 1,200 characters,
-   shorten other fields, never a path.
+   path that does not and count it in the suffix. When every path is left out, the whole value
+   is `+<n> omitted`. When the record is over 1,200 characters, shorten other fields, never a
+   path.
    `project_root` is written in full — it is compared against the live Git root, so a
    truncated value would be worse than none. If the absolute root exceeds 240 characters,
    stop and report that instead of shortening it. Under the E5 profile's default budget, 240
@@ -158,7 +159,7 @@ they cannot, do not save: a fabricated checkpoint is worse than none — stop an
    objective: <one-line objective>
    completed: <compact summary>
    changed_files: <comma-separated paths, at most 8; include an omitted count if needed>
-   artifacts: <none or comma-separated absolute paths outside the repository, at most 4>
+   artifacts: <none, comma-separated absolute paths outside the repository (at most 4, with a +<n> omitted suffix when some are left out), or +<n> omitted>
    git_head: <full commit sha>
    worktree_state: <clean or compact porcelain summary>
    validation: <checks run and outcomes>
@@ -284,8 +285,9 @@ they cannot, do not save: a fabricated checkpoint is worse than none — stop an
    the repository.
 8. Return the selected `handoff_id`, objective, completed work, artifacts, validation, blockers,
    next action, the local divergence check, the remote comparison, and any target state. List
-   artifact paths as pointers: do not open them unless asked, and note that a path written by
-   another runtime or machine may not exist here. Do not delete, acknowledge, consume, edit, or
+   artifact paths as pointers, keeping any `+<n> omitted` entry as a count rather than a path:
+   do not open them unless asked, and note that a path written by another runtime or machine
+   may not exist here. Do not delete, acknowledge, consume, edit, or
    automatically create another handoff.
 9. End with one line telling the user that the brief workflow, run with this objective as its task,
    lists related project memories. Do not run it and do not search from this workflow: the record

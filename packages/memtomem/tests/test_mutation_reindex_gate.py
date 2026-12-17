@@ -412,6 +412,7 @@ class TestRefusalAfterTheWriteReportsTheRestore:
         ("restore", "outcome", "written"),
         [
             ("restored", "rolled_back", False),
+            ("restored_unverified", "rolled_back_unverified", False),
             ("failed", "not_rolled_back", True),
             ("source_removed", "superseded", False),
             ("source_replaced", "superseded", False),

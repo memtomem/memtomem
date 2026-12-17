@@ -1862,6 +1862,9 @@ providers receive them as written.
 | `MEMTOMEM_INDEXING__WATCHER_MAX_WAIT_MS` | `30000` | Maximum event collection window, 1–30000 ms, even under continuous edits |
 
 The watcher coalesces paths and retries transient failures with bounded jitter.
+An edit still waiting for a retry when the server stops is recorded in the store
+and tried again at the next start, also with `startup_backfill` off, if the file
+is then still in a watched directory and of a supported type.
 An unchanged completed source can reuse a transactionally recorded receipt
 under the existing per-source lock, after privacy checks. Forced indexing,
 namespace reassignment, enrichment and automatic summarization use the normal
