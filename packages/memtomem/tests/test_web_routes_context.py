@@ -894,7 +894,89 @@ class TestReadSkill:
         assert r.status_code == 200
         data = r.json()
         assert data["fields"]["description"] == "Windows-authored skill"
-        assert data["content"].startswith("﻿")  # editor payload untouched
+        assert data["content"].startswith("\ufeff")  # editor payload untouched
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize(
+        ("frontmatter_body", "expected"),
+        [
+            pytest.param(
+                "name: demo\ndescription: >\n  Reviews code\n  carefully",
+                "Reviews code carefully",
+                id="folded",
+            ),
+            pytest.param(
+                "name: demo\ndescription: |-\n  Reviews code\n  carefully",
+                "Reviews code\ncarefully",
+                id="literal-strip",
+            ),
+            pytest.param(
+                "name: demo\ndescription: |\n  Reviews code\n  carefully",
+                "Reviews code\ncarefully",
+                id="literal",
+            ),
+            pytest.param(
+                "name: demo\ndescription: >-\n  Reviews code\n  carefully",
+                "Reviews code carefully",
+                id="folded-strip",
+            ),
+            pytest.param(
+                "name: demo\ndescription: Use when: asked",
+                "Use when: asked",
+                id="unquoted-colon-fallback",
+            ),
+            pytest.param(
+                "name: demo\nDescription: Capitalised key",
+                "Capitalised key",
+                id="capitalised-key",
+            ),
+            pytest.param(
+                'name: demo\ndescription: "Say \\"hi\\""',
+                'Say "hi"',
+                id="escaped-double-quotes",
+            ),
+            pytest.param(
+                "name: demo\ndescription: 'it''s'",
+                "it's",
+                id="escaped-single-quote",
+            ),
+            pytest.param(
+                "name: demo\ndescription:\n  - first\n  - second",
+                "Body.",
+                id="non-string-yaml-falls-back-to-body",
+            ),
+        ],
+    )
+    async def test_multiline_and_yaml_skill_descriptions_parse(
+        self,
+        client: AsyncClient,
+        tmp_path: Path,
+        frontmatter_body: str,
+        expected: str,
+    ):
+        """Multi-line YAML descriptions and YAML escapes parse via flat_yaml,
+        while invalid-YAML colons keep working via the line fallback (#4201)."""
+        raw = f"---\n{frontmatter_body}\n---\n\nBody.\n"
+        _make_skill(tmp_path, "yaml-skill", raw)
+        r = await client.get("/api/context/skills/yaml-skill")
+        assert r.status_code == 200
+        data = r.json()
+        assert data["fields"]["description"] == expected
+        assert data["content"] == raw
+
+    @pytest.mark.anyio
+    async def test_crlf_multiline_skill_description_parses(
+        self, client: AsyncClient, tmp_path: Path
+    ):
+        """CRLF frontmatter parses multi-line YAML descriptions while keeping content byte-exact."""
+        raw_bytes = b"---\r\nname: demo\r\ndescription: >\r\n  Reviews code\r\n  carefully\r\n---\r\n\r\nBody.\r\n"
+        skill_dir = tmp_path / ".memtomem" / "skills" / "crlf-skill"
+        skill_dir.mkdir(parents=True)
+        (skill_dir / SKILL_MANIFEST).write_bytes(raw_bytes)
+        r = await client.get("/api/context/skills/crlf-skill")
+        assert r.status_code == 200
+        data = r.json()
+        assert data["fields"]["description"] == "Reviews code carefully"
 
     @pytest.mark.anyio
     async def test_auxiliary_files(self, client: AsyncClient, tmp_path: Path):
