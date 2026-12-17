@@ -321,7 +321,7 @@ def _fail_outside_the_handlers(comp, monkeypatch, attempts: list[str]) -> None:
 
 
 def _fail_to_read(comp, monkeypatch, attempts: list[str]) -> None:
-    def read(path):
+    def read(path, **_kwargs):
         attempts.append(str(path))
         raise OSError(errno.EIO, "read failed")
 
