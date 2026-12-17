@@ -70,6 +70,21 @@ def check_available(collection: str) -> None:
 
 
 def load(collection: str) -> dict | None:
+    record = load_held(collection)
+    if record is not None:
+        return record
+    # keyring's macOS backend replaces an item by deleting it and adding the new one, so a
+    # miss may be a replacement in progress. Writers hold the lock across that gap.
+    with change_lock(collection):
+        return load_held(collection)
+
+
+def load_held(collection: str) -> dict | None:
+    """Read the stored credential once, without taking ``change_lock``.
+
+    Only for code that already holds ``change_lock`` (the lock is not re-entrant) and
+    for ``load``'s first read, which takes the lock itself before trusting a miss.
+    """
     raw = _operation("get_password", collection)
     if raw is None:
         return None
@@ -161,7 +176,7 @@ def block(collection: str, searched: dict) -> bool:
     saved leaves the connection open.
     """
     with change_lock(collection):
-        record = load(collection)
+        record = load_held(collection)
         if record is None or _connection(record) != _connection(searched):
             return False
         if not record.get("blocked"):

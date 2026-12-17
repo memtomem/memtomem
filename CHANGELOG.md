@@ -54,6 +54,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **A live-collection search or `mm collection list` no longer mistakes a credential
+  replacement in progress for a disconnected collection (#3863).** On macOS, keyring replaces
+  a Keychain item by deleting it and then adding the new one, and a read between the two found
+  nothing. A read that finds nothing now waits for any reconnect, refresh or disconnect in
+  progress and reads again; a stored credential is still read without waiting. When that wait
+  cannot be taken, the collection reports `busy` or `runtime_unavailable` instead of
+  `not_connected`. A replacement whose add fails and whose restore of the previous value also
+  fails still leaves no credential, as before.
+
 - **Settings → Reset can clear a `supported_extensions` override when a `config.d` fragment
   sets the list to `[]`.** Saving after Reset was refused with "at least one extension is
   required", so only `mm config unset` could remove the override. Saving now removes it from
