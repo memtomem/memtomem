@@ -101,6 +101,9 @@ _EXEMPT = {
     ("services/namespace_management.py", "_coordinated_mutation"),
     # Deletes index rows; its own gates live in the tool body above the lock.
     ("server/tools/memory_crud.py", "mem_delete"),
+    # Serialises live-collection searches through a lock in the runtime directory;
+    # it touches no memory file.
+    ("collections/credentials.py", "search_lock"),
 }
 
 

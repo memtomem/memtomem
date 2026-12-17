@@ -54,6 +54,20 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **After a Notion search comes back from outside Notion, no further search is sent on that
+  connection, even while other searches overlap or the block cannot be saved (#3858).**
+  Searches that ran at the same time, from the CLI and MCP for example, could each reach the
+  workspace's connected sources, and a block the credential store failed to save let the next
+  search through. Notion searches now run one at a time across the CLI and MCP processes that
+  share memtomem's runtime directory, and each search is recorded there before its query is
+  sent; a search that cannot be recorded is not sent. The record refuses later searches on
+  that connection until you reconnect when the answer came from outside Notion or the process
+  ended before the answer was checked, or when the record could not be removed afterwards. A
+  search whose answer never arrived (a timeout, a cancellation) blocks nothing. A reboot that
+  clears the runtime directory removes the record, and processes started before the upgrade do
+  not take part, so restart running MCP servers. The creation date filter each query carries
+  remains unverified on AI search.
+
 - **Settings → Reset can clear a `supported_extensions` override when a `config.d` fragment
   sets the list to `[]`.** Saving after Reset was refused with "at least one extension is
   required", so only `mm config unset` could remove the override. Saving now removes it from
