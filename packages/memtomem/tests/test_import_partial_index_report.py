@@ -166,10 +166,10 @@ async def test_an_unreadable_target_with_no_error_is_still_reported_not_indexed(
         listed.append(source_file.name)
         return await original_list(source_file, *args, **kwargs)
 
-    def read(source):
+    def read(source, **kwargs):
         if source.name in unreadable:
             raise PermissionError(13, "Permission denied", str(source))
-        return original_read(source)
+        return original_read(source, **kwargs)
 
     async def index_file(path, *args, **kwargs):
         # Only the engine's read fails: the importer's own write already happened.
@@ -709,10 +709,10 @@ async def test_current_files_marks_only_the_returns_whose_rows_describe_the_file
 
     original_read = engine_mod._read_source_bytes
 
-    def unreadable(source):
+    def unreadable(source, **kwargs):
         if source == target:
             raise PermissionError(13, "Permission denied", str(source))
-        return original_read(source)
+        return original_read(source, **kwargs)
 
     with monkeypatch.context() as m:
         m.setattr(engine_mod, "_read_source_bytes", unreadable)

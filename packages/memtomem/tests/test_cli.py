@@ -2149,7 +2149,8 @@ class TestSubcommandHelp:
 
         monkeypatch.setattr("memtomem.cli._bootstrap.cli_components", lambda: fake_components())
         monkeypatch.setattr(
-            "memtomem.runtime.project_context._resolve_project_context_root", lambda _comp: None
+            "memtomem.runtime.project_context._resolve_project_context_root",
+            lambda _comp, *, scope=None: None,
         )
 
         result = runner.invoke(

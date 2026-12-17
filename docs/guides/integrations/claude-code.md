@@ -1,6 +1,6 @@
 # Claude Code x memtomem Integration Guide
 
-**Audience**: Developers using Claude Code who want to build memory automation with memtomem
+**Audience**: Claude Code users who need to automate memory tasks
 **Prerequisites**: memtomem installation complete ([Quick Start](../getting-started.md)), Claude Code installed
 **Estimated Time**: About 15 minutes
 
@@ -29,7 +29,7 @@ then return here for automation and advanced setup.
 
 Claude Code has its own memory system including CLAUDE.md, MEMORY.md, topic files, and hooks.
 memtomem **does not replace** these, but complements Claude Code with **semantic search** it lacks.
-The most powerful automation pipeline is achieved when combined with Claude Code's hooks system.
+Use Claude Code hooks to automate memory tasks.
 
 ### Role Separation Between the Two Systems
 
@@ -58,9 +58,9 @@ the diagnostic from the project you want to inspect:
 uvx --python 3.12 --from "memtomem[all]==0.7.18" mm doctor --claude-mcp
 ```
 
-Like the plugin's server launch below, this needs a Python 3.12 that uv can
-find or download; the paragraph after the install commands says what to do
-where uv may not download Python on its own.
+This command and the plugin server require a copy of Python 3.12 that uv can
+find or download. If downloads are disabled, follow the instructions after
+the installation commands.
 
 The pin is there because installing the plugin registers an MCP server; it does
 not put `mm` on your PATH. If you already have the CLI installed,
@@ -86,10 +86,10 @@ explains effective enablement and disabling a manual server only in that project
 
 The plugin launches the server via an exact reviewed
 `uvx --python 3.12 --from memtomem[onnx]==<version>` pin, so
-[uv](https://docs.astral.sh/uv/) must be on your PATH, and the server needs a
-Python 3.12 that uv can find or download. Where uv may not download Python on its own (`python-downloads =
+[uv](https://docs.astral.sh/uv/) must be on your PATH, and the server needs a copy of
+Python 3.12 that uv can find or download. If you disable automatic downloads (`python-downloads =
 "never"` or `"manual"` in its configuration), the server does not start on a
-machine with only a newer Python until you install a Python 3.12
+machine with only a newer Python until you install Python 3.12
 (`uv python install 3.12` downloads one under `"manual"`, not under `"never"`);
 [Option B](#option-b-register-the-mcp-server-manually) can use the Python you
 have. BM25 works with the default `embedding.provider=none`; embeddings are
@@ -158,8 +158,8 @@ inventory: `/mcp` remains the authority for that session.
 
 #### Pick an installation scope
 
-Claude Code offers three MCP configuration scopes. Pick the one that
-matches how you want to share this server:
+Choose one of three Claude Code MCP scopes based on who needs access
+to the server.
 
 | Scope | Storage | Shared with | When to use |
 |-------|---------|-------------|-------------|
@@ -199,9 +199,9 @@ that file by hand.
 
 The direct command preserves the extras in the persistent environment used by
 `mm`. For a no-install setup, use `uvx --python 3.12 --isolated --from
-"memtomem[all]==0.7.18" memtomem-server`, which needs a Python 3.12 that uv can
-find or download: where uv may not download Python on its own and only a newer
-Python is installed, it stops with `No interpreter found for Python 3.12`. Then install a
+"memtomem[all]==0.7.18" memtomem-server`, which needs a copy of Python 3.12 that uv can
+find or download. If automatic downloads are disabled and you have only a newer
+version, uv reports `No interpreter found for Python 3.12`. Install
 Python 3.12 first, or install memtomem with the Python you have
 (`uv tool install --python 3.13 'memtomem[all]'`, with your version in place of
 `3.13`) and use the direct command above. If an older user-scope registration
@@ -293,7 +293,7 @@ Or skip the editor and run the same check directly:
 mm status
 ```
 
-`mm status` is a CLI mirror of `mem_status` (same output) — handy when
+`mm status` prints the same output as `mem_status`. Use it when
 the editor hasn't reconnected yet, or for scripted health checks.
 
 > **MCP Reconnection**: After changing `.mcp.json`, restart Claude Code or use the `/mcp` command to reconnect.
@@ -341,15 +341,16 @@ That command installs no extras. If your store uses a local ONNX model (the
 or `'memtomem[all]==0.7.18'` instead; a base-only `mm` reports the missing
 ONNX dependencies rather than indexing.
 
-The command needs a Python 3.12 that uv can find or download. Where uv may not
-download Python on its own (`python-downloads = "never"` or `"manual"`), or is
-offline, and no Python 3.12 is installed, it stops with
-`No interpreter found for Python 3.12`. Then install a Python 3.12 first
-(`uv python install 3.12` downloads one under `"manual"`, not under
-`"never"`), or install with the Python you have, such as
-`uv tool install --python 3.13 memtomem==0.7.18` with your version in place
-of `3.13`. Keep the exact version the command above pins either way: the
-dispatcher checks the `mm` version at session start.
+The command requires a copy of Python 3.12 that uv can find or download.
+If Python 3.12 is missing and you are offline or have set
+`python-downloads = "never"` or `"manual"`, uv reports
+`No interpreter found for Python 3.12`.
+
+Install Python 3.12 first. The command `uv python install 3.12` can download
+it with `"manual"` but not with `"never"`. You can also use your installed
+Python version. Run `uv tool install --python 3.13 memtomem==0.7.18`
+with your version in place of `3.13`. Keep the exact memtomem version in
+either case. The dispatcher checks the `mm` version at session start.
 
 Already have memtomem installed as a uv tool? Run `mm upgrade --version 0.7.18`
 instead of reinstalling; the
@@ -378,8 +379,7 @@ needs Python 3.12 or newer, which its install command asks uv for.
 > `<project>/.claude/settings.local.json` (gitignored). CLI
 > per-invocation override: `mm context sync --include=settings
 > --scope=project_local`. In the Web Context Gateway, the Hooks panel
-> follows the selected tier (`target_scope`) just like Skills and
-> Subagents.
+> uses the selected tier (`target_scope`), as do Skills and Subagents.
 
 </details>
 
@@ -532,7 +532,7 @@ defaulting to the resolved `hooks.target_scope`); Codex/Gemini/Kimi pick
 the entry up on the destination's next
 `mm context sync --include=settings` — the exact command is printed.
 Because the destination canonical is git-tracked, `--apply` requires
-`--confirm-project-shared` whenever something would actually be written,
+`--confirm-project-shared` whenever the command would write changes,
 and the privacy scan runs for every destination tier with no force valve.
 Re-runs are idempotent no-ops; a same-matcher rule with different content
 at the destination is skipped with the colliding entry named (never
@@ -550,7 +550,7 @@ rules are never rewritten or removed by these operations.
 
 ## Tool Usage Guidelines (Add to CLAUDE.md)
 
-Adding the following to your project's `CLAUDE.md` helps Claude Code properly utilize memtomem tools:
+Add these instructions to your project's `CLAUDE.md` to tell Claude Code when to use memtomem tools.
 
 ```markdown
 ## Memory Tool Usage Guidelines
@@ -680,7 +680,7 @@ three-client installation and verification flow.
 
 ## Cross-runtime agent context with `mm context`
 
-If you also use Gemini CLI (or its Antigravity CLI successor) or Codex CLI on the same repo, treat `.memtomem/` as the single source of truth and let memtomem fan it out. Claude Code is the richest target — it preserves the canonical sub-agent fields most authors set (`name`, `description`, `tools`, `model`, `skills`, `isolation`), dropping only the rarely-used `kind` and `temperature`, so Claude is the natural place to author canonical agents and skills.
+If you use Gemini CLI, its successor Antigravity CLI, or Codex CLI in the same repository, edit the shared files in `.memtomem/` and use memtomem to distribute them. Claude Code preserves the subagent fields `name`, `description`, `tools`, `model`, `skills`, and `isolation`. It drops only `kind` and `temperature`. If you use the supported fields, you can author your shared agents and skills in Claude Code.
 
 ```bash
 # Mirror .memtomem/skills/<name>/SKILL.md to .claude/skills/, .gemini/skills/, .agents/skills/
