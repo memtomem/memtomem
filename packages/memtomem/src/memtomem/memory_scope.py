@@ -113,6 +113,23 @@ def _folded(path: Path) -> tuple[str, ...]:
     return tuple(_fold(part) for part in path.parts)
 
 
+def _has_folded_tier_marker(path: Path) -> bool:
+    """Whether ``path`` holds a ``<P>/.memtomem/<memories|memories.local>`` pair once folded.
+
+    The pair, with a non-empty ``<P>``, that :func:`_registered_root_tier`
+    looks for, found here with case and Unicode form folded and without I/O.
+    A path that :func:`project_tier_owning` can place in a tier holds it: the
+    owning root carries the pair and the path is that root, or under it, in
+    some spelling.
+    """
+    parts = _folded(path)
+    marker, leaves = _fold(".memtomem"), {_fold(leaf) for leaf in _TIER_LEAVES}
+    return any(
+        parts[i] in leaves and parts[i - 1] == marker and Path(*path.parts[: i - 1]).name
+        for i in range(2, len(parts))
+    )
+
+
 def _same_directory(a: Path, b: Path) -> bool | None:
     """Whether two differently spelled paths name one directory entry.
 
@@ -235,8 +252,8 @@ def project_tier_user_base_error(base: Path, scope: str) -> str:
     return (
         f"indexing.memory_dirs[0] resolves to a registered {scope} tier: {base}. "
         f"{why}\n"
-        "Put a user-tier directory first in indexing.memory_dirs, or remove "
-        f"{base} from indexing.project_memory_dirs. (To write to the project "
+        "Put a user-tier directory first in indexing.memory_dirs, or remove the "
+        "indexing.project_memory_dirs entry that registers it. (To write to the project "
         f"tier deliberately, use a surface that takes a scope, e.g. `mm add --scope={scope}`.)"
     )
 
@@ -278,10 +295,22 @@ def require_user_base(
     passing it is asserting it gates the destination itself, and the
     per-surface tests are what hold it to that.
 
+    The classifier compares spellings, so another case or Unicode form of a
+    registered tier — one directory on a filesystem that folds names and
+    keeps the spelling through ``resolve()`` — classifies as ``user`` (#3981).
+    A base that holds a tier marker once folded is therefore also asked which
+    registered tier owns it by directory (:func:`project_tier_owning`). A base
+    with no such marker is not, so this check adds no dependency on every
+    registered root resolving (the classifier's own registry read is unchanged);
+    a base spelled as a tier does depend on it, and when ownership cannot be
+    established — a registered root does not resolve, or the filesystem cannot
+    tell whether two spellings are one directory — it is refused.
+
     Raises:
         ConfigError: When ``memory_dirs`` is empty, or — unless
             ``allow_project_tier`` — when its first entry is a
-            registered project tier.
+            registered project tier, in any spelling, or one whose tier
+            cannot be established.
     """
     if not memory_dirs:
         raise ConfigError(EMPTY_MEMORY_DIRS_ERROR)
@@ -289,6 +318,16 @@ def require_user_base(
     if allow_project_tier:
         return base
     scope, _ = classify_scope(base, project_memory_dirs)
+    if scope == "user" and _has_folded_tier_marker(base):
+        try:
+            scope = project_tier_owning(base, project_memory_dirs) or "user"
+        except TargetTierUnknown as exc:
+            raise ConfigError(
+                f"indexing.memory_dirs[0] is spelled like a project memory tier: {base}. "
+                f"{exc} Derived writes are refused until it is known.\n"
+                "Put a user-tier directory first in indexing.memory_dirs, or repair the "
+                "indexing.project_memory_dirs entry."
+            ) from None
     if scope != "user":
         raise ConfigError(project_tier_user_base_error(base, scope))
     return base
