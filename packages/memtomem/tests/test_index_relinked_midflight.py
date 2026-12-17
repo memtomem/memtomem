@@ -8,25 +8,28 @@ the first source under the second one's key, and release or place holds on the
 second one. The pass now keeps the key it read and refuses, or rolls back,
 anything that would land elsewhere.
 
-Each test blocks one await, swaps ``a.md`` for a link to the indexed ``b.md``
+The mid-flight tests block one await, swaps ``a.md`` for a link to the indexed ``b.md``
 while it is blocked, then lets it continue.
 """
 
 from __future__ import annotations
 
 import asyncio
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from unittest import mock
 from unittest.mock import AsyncMock
 
 import pytest
 
+import memtomem.indexing.engine as engine_mod
 import memtomem.indexing.summarizer as summarizer_mod
 from memtomem.errors import RetryableError
 from memtomem.indexing.engine import PrivacyRejection, SourceRelinkedError
 from memtomem.indexing.watcher import FileWatcher
 from memtomem.storage.source_holds import REDACTION_BLOCKED_HOLD, RELINKED_HOLD
 from memtomem.storage.sqlite_helpers import norm_path
+from test_index_source_bounded_read import _as_the_stat_returns
 
 pytestmark = pytest.mark.requires_symlinks
 
@@ -254,6 +257,14 @@ def _byte_tokenizer(tmp_path: Path) -> str:
     return str(path)
 
 
+def _enable_enrichment(engine, tmp_path):
+    engine._config.chunk_tokenizer_path = _byte_tokenizer(tmp_path)
+    engine._config.hard_max_chunk_tokens = 64
+    engine._config.chunk_context_tokens = 256
+    engine._config.chunk_model_tokens = 384
+    engine._config.enrich_chunk_context = True
+
+
 async def test_relinked_during_enrichment_caches_nothing_under_the_target(
     components, engine, memory_dir, tmp_path
 ):
@@ -268,11 +279,7 @@ async def test_relinked_during_enrichment_caches_nothing_under_the_target(
             return "Describes the falcon plans."
 
     engine._llm = _LLM()
-    engine._config.chunk_tokenizer_path = _byte_tokenizer(tmp_path)
-    engine._config.hard_max_chunk_tokens = 64
-    engine._config.chunk_context_tokens = 256
-    engine._config.chunk_model_tokens = 384
-    engine._config.enrich_chunk_context = True
+    _enable_enrichment(engine, tmp_path)
     a.write_text(_A_EDITED, encoding="utf-8")
 
     with pytest.raises(SourceRelinkedError):
@@ -421,3 +428,183 @@ async def test_a_hold_snapshot_by_stored_key_does_not_follow_a_link(components, 
     a.symlink_to(b)
 
     assert await storage.source_hold_snapshot(Path(a_key), as_stored=True) == a_generation
+
+
+@contextmanager
+def _temporary_link(path: Path, target: Path):
+    aside = path.with_suffix(".aside")
+    path.rename(aside)
+    try:
+        path.symlink_to(target, target_is_directory=target.is_dir())
+        yield
+    finally:
+        if path.is_symlink():
+            path.unlink()
+        aside.rename(path)
+
+
+@pytest.mark.parametrize(
+    "lookup",
+    [
+        "get_chunk_index_state",
+        "namespaces_for_source",
+        "maybe_update_ai_summary",
+        "get_chunk_descriptions",
+        "set_chunk_descriptions",
+    ],
+)
+async def test_swap_restored_before_the_next_source_check(
+    components, engine, memory_dir, monkeypatch, lookup
+):
+    """A swap confined to a lookup escapes every later relink check (#3328)."""
+    storage = components.storage
+    a, b = memory_dir / "a.md", memory_dir / "b.md"
+    for path, text in ((a, _A), (b, _B)):
+        path.write_text(text, encoding="utf-8")
+        assert (await engine.index_file(path, namespace=path.stem)).indexed_chunks == 1
+    before = await storage.get_chunk_index_state(b)
+    a.write_text(_A_EDITED, encoding="utf-8")
+    owner = storage
+    if lookup == "maybe_update_ai_summary":
+        owner = summarizer_mod
+        engine._config.auto_summarize = True
+        engine._llm = AsyncMock()
+        engine._llm.generate.return_value = "Falcon plans."
+
+    if lookup.endswith("_descriptions"):
+        _enable_enrichment(engine, memory_dir.parent)
+
+        class LLM:
+            async def generate(self, *args, **kwargs):
+                return "Falcon plans."
+
+        engine._llm = LLM()
+        assert (await engine.index_file(a, force=True)).indexed_chunks == 1
+        cached = await storage.get_chunk_descriptions(a)
+        assert cached
+
+    real = getattr(owner, lookup)
+    calls = []
+
+    async def swapped(*args, **kwargs):
+        calls.append(lookup)
+        with _temporary_link(a, b):
+            result = await real(*args, **kwargs)
+            if lookup == "get_chunk_descriptions":
+                assert result == cached
+            return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(owner, lookup, swapped)
+        stats = await engine.index_file(a, force=True)
+
+    assert calls == [lookup]
+    assert stats.indexed_chunks == 1, stats
+    assert await storage.get_chunk_index_state(b) == before
+    assert await storage.namespaces_for_source(a) == ["a"]
+    assert len(await storage.get_chunk_index_state(a)) == 1
+    assert "edited" in _contents_under(storage, norm_path(a))[0]
+    if owner is summarizer_mod:
+        assert await storage.get_ai_summary(b) is None
+        assert (await storage.get_ai_summary(a))["summary"] == "Falcon plans."
+
+    if lookup.endswith("_descriptions"):
+        assert await storage.get_chunk_descriptions(a) == cached
+        assert await storage.get_chunk_descriptions(b) == {}
+
+
+async def test_temporary_link_to_excluded_target_does_not_purge(
+    components, engine, memory_dir, monkeypatch
+):
+    a, b = await _two_sources(engine, memory_dir)
+    engine._config.exclude_patterns = ["**/b.md"]
+    a.write_text(_A_EDITED, encoding="utf-8")
+    real = engine_mod._path_is_excluded
+    calls = []
+
+    def swapped(path, *args, **kwargs):
+        calls.append(path)
+        with _temporary_link(a, b):
+            return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(engine_mod, "_path_is_excluded", swapped)
+    stats = await engine.index_file(a, force=True, purge_if_excluded=True)
+    assert calls == [a]
+    assert stats.indexed_chunks == 1, stats
+    assert "edited" in _contents_under(components.storage, norm_path(a))[0]
+
+
+@pytest.mark.parametrize("configured_root", [False, True])
+async def test_auto_namespace_uses_the_parent_seen_at_read(
+    components, engine, memory_dir, monkeypatch, configured_root
+):
+    parent = memory_dir / "plans"
+    other = memory_dir / "other"
+    parent.mkdir()
+    other.mkdir()
+    a = parent / "a.md"
+    a.write_text(_A, encoding="utf-8")
+    if configured_root:
+        engine._config.memory_dirs = [parent]
+    engine._ns_config.enable_auto_ns = True
+    real = engine._resolve_namespace_directed
+
+    def swapped(*args, **kwargs):
+        with _temporary_link(parent, other):
+            return real(*args, **kwargs)
+
+    monkeypatch.setattr(engine, "_resolve_namespace_directed", swapped)
+    # Windows cannot rename the parent with a sidecar lock open in it.
+    stats = await engine.index_file(a, lock_held=True)
+    assert stats.indexed_chunks == 1, stats
+    expected = "default" if configured_root else "plans"
+    assert await components.storage.namespaces_for_source(a) == [expected]
+
+
+@pytest.mark.parametrize("target_text", [_B, ""], ids=["excluded-text", "empty"])
+async def test_link_only_during_read_refuses_the_wrong_file(
+    components, engine, memory_dir, monkeypatch, target_text
+):
+    a, b = memory_dir / "a.md", memory_dir / "b.md"
+    a.write_text(_A, encoding="utf-8")
+    assert (await engine.index_file(a)).indexed_chunks == 1
+    before = await components.storage.get_chunk_index_state(a)
+    b.write_text(target_text, encoding="utf-8")
+    engine._config.exclude_patterns = ["**/b.md"]
+    assert engine.is_excluded(b)
+    read = engine_mod._read_source_bytes
+    calls = []
+
+    def swapped(path, **kwargs):
+        calls.append(path)
+        with _temporary_link(a, b):
+            return read(path, **kwargs)
+
+    monkeypatch.setattr(engine_mod, "_read_source_bytes", swapped)
+    with pytest.raises(SourceRelinkedError):
+        await engine.index_file(a, force=True)
+    assert calls == [a]
+    assert not a.is_symlink()
+    assert await components.storage.get_chunk_index_state(a) == before
+    assert not await components.storage.get_chunk_index_state(b)
+
+
+async def test_nonregular_cleanup_does_not_follow_a_temporary_link(
+    components, engine, memory_dir, monkeypatch
+):
+    a, b = await _two_sources(engine, memory_dir)
+    before = await components.storage.get_chunk_index_state(b)
+    a.unlink()
+    a.mkdir()
+    # Put the link in place as the locked stat returns its directory result.
+    # This exercises the swap even when cleanup never resolves the path.
+    with ExitStack() as stack:
+        seen = _as_the_stat_returns(
+            monkeypatch, a, lambda: stack.enter_context(_temporary_link(a, b))
+        )
+        stats = await engine.index_file(a)
+        assert seen == [a]
+        assert a.is_symlink()
+    assert stats.deleted_chunks == 1
+    assert await components.storage.get_chunk_index_state(b) == before
+    assert not await components.storage.get_chunk_index_state(a)

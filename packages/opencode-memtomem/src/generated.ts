@@ -16,7 +16,7 @@ export const OPENCODE_COMMANDS = {
   },
   "memtomem-status": {
     "description": "Check memtomem configuration, storage, index counts, dense coverage, and warnings. Use when search is empty, degraded, or needs diagnosis.",
-    "template": "Use the memtomem status workflow.\n\nCall `memtomem_mem_status` once. Report the storage backend and database path, embedding state, source and chunk counts, dense-vector coverage, and warnings that the tool actually returns.\n\nTreat `provider=none` and BM25-only coverage as a supported default, not a failed setup. Do not claim namespace totals or other fields absent from the response."
+    "template": "Use the memtomem status workflow.\n\nCall `memtomem_mem_status` once. Report the storage backend, database path, user-tier write destination (the first entry under `User sources`, or all `User sources` entries when none are hidden or grouped; note `0 (none)` if unset), embedding state, source and chunk counts, dense-vector coverage, and warnings that the tool actually returns.\n\nTreat `provider=none` and BM25-only coverage as a supported default, not a failed setup. Do not claim namespace totals or other fields absent from the response."
   },
   "memtomem-remember": {
     "description": "Save an explicit user-requested memory with memtomem. Use only when the user clearly asks to remember, record, or persist information for later.",

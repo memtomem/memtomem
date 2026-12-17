@@ -637,10 +637,10 @@ async def test_an_os_error_on_a_relinked_path_holds_the_pass_key(
         _after_the_stat(monkeypatch, swap)
         real_read = engine_mod._read_source_bytes
 
-        def failing_read(source):
+        def failing_read(source, **kwargs):
             if source == path:
                 raise OSError(errno.EIO, "stale mount")
-            return real_read(source)
+            return real_read(source, **kwargs)
 
         monkeypatch.setattr(engine_mod, "_read_source_bytes", failing_read)
         expected_reason = f"read_error:{errno.EIO}"

@@ -516,7 +516,9 @@ class TestTool:
         where = SimpleNamespace(app=app, project_root=None)
         monkeypatch.setattr(entity_mod, "_get_app_initialized", AsyncMock(return_value=app))
         monkeypatch.setattr(
-            entity_mod, "_resolve_project_context_root", lambda _app: where.project_root
+            entity_mod,
+            "_resolve_project_context_root",
+            lambda _app, *, scope=None: where.project_root,
         )
 
         async def _call(**kwargs):

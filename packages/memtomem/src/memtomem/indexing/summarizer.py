@@ -142,6 +142,8 @@ async def maybe_update_ai_summary(
     source_path: Path,
     chunks: Sequence["Chunk"],
     config: "IndexingConfig",
+    *,
+    as_stored: bool = False,
 ) -> None:
     """Generate or refresh the AI summary for *source_path* if needed.
 
@@ -176,7 +178,7 @@ async def maybe_update_ai_summary(
     # from here on. Resolving ``source_path`` again after that wait would
     # follow a symlink placed there meanwhile and file this source's prose
     # under another source's key.
-    stored = Path(norm_path(source_path))
+    stored = source_path if as_stored else Path(norm_path(source_path))
 
     if not chunks:
         # Source emptied or became unchunkable. Engine's transactional

@@ -55,6 +55,7 @@ from memtomem.indexing.redaction_exemption import declared_exemption, indexer_te
 from memtomem.indexing.source_receipt import chunker_versions, code_fingerprint, digest
 from memtomem.memory_scope import project_tier_dir, project_tier_is_relinked
 from memtomem.models import Chunk, ChunkMetadata, IndexingStats, stored_namespace
+from memtomem.session_provenance import chunk_context
 from memtomem.storage.base import WRITER_WAIT_S
 from memtomem.storage.source_holds import REDACTION_BLOCKED_HOLD, RELINKED_HOLD
 from memtomem.storage.sqlite_helpers import fold_path_form
@@ -211,7 +212,7 @@ _BUILTIN_EXCLUDE_SPEC = _build_exclude_spec((*_BUILTIN_SECRET_PATTERNS, *_BUILTI
 
 
 def _exclude_match_keys(
-    file_path: Path, memory_dirs: Iterable[str | Path] | IndexRoots
+    resolved: Path, memory_dirs: Iterable[str | Path] | IndexRoots
 ) -> list[str]:
     """Build the lowercase path strings to feed an exclude spec.
 
@@ -225,7 +226,6 @@ def _exclude_match_keys(
     With an :class:`IndexRoots`, each root's resolution comes from the walk's
     memo, still inside the ``try`` so a ``ValueError`` skips that root as before.
     """
-    resolved = resolve_path(file_path)
     keys: list[str] = [resolved.as_posix().lower()]
     roots: IndexRoots | None = None
     dirs: Iterable[str | Path]
@@ -255,6 +255,13 @@ class SourceRelinkedError(RetryableError):
     """
 
 
+def _walk_leaf_key(path: Path, roots: IndexRoots | None) -> str:
+    """Like own_leaf_key, reusing a configured parent's walk resolution (#2966)."""
+    if roots is not None and path.parent in roots.dirs:
+        return fold_path_form(str(roots.resolve_dir(path.parent) / path.name))
+    return own_leaf_key(path)
+
+
 def _decision_path(file_path: Path) -> Path:
     """One resolution of ``file_path``: the path a pass judges a file under and takes its key from.
 
@@ -274,16 +281,9 @@ def _decision_path(file_path: Path) -> Path:
 def _require_same_source(file_path: Path, source_key: str) -> None:
     """Stop a pass whose path names another source than the one it read (#3173, #3180).
 
-    ``source_key`` is taken with the content read. Every ``await`` after it
-    (namespace resolution, the writer waits, enrichment, the embedding) leaves
-    time for the path to be replaced by a link to another indexed source, and
-    the writes that resolve the path again would use that source's rows. Called
-    after the last ``await`` before an access that resolves the path: a commit,
-    whose writes then either used this key or roll back with the raise, or a
-    read that has no transaction to roll back.
-
-    Not seen: a swap and swap back between the read and the check, and a swap
-    between the read and the resolution taken right after it.
+    Lookups use the stored key even if a link comes and goes during one
+    call (#3328). Check separately for a lasting relink after an await so
+    the pass can still refuse it or roll back before commit.
     """
     if norm_path(file_path) != source_key:
         raise SourceRelinkedError("Source path now names another file than the one read; retry")
@@ -315,7 +315,9 @@ class _SourceTooLarge(Exception):
         self.size = size
 
 
-def _read_regular_descriptor(descriptor: int) -> tuple[bytes, os.stat_result]:
+def _read_regular_descriptor(
+    descriptor: int, *, expected: os.stat_result | None = None
+) -> tuple[bytes, os.stat_result]:
     """The content of the regular file behind ``descriptor``, and its ``fstat``.
 
     The size is checked on the descriptor and again on what was read, since the
@@ -324,6 +326,10 @@ def _read_regular_descriptor(descriptor: int) -> tuple[bytes, os.stat_result]:
     info = os.fstat(descriptor)
     if not stat_module.S_ISREG(info.st_mode):
         raise _SourceNotRegular
+    # A link can come and go entirely inside the open. Compare with the
+    # pre-exclusion stat before consuming any bytes from this descriptor.
+    if expected is not None and not os.path.samestat(expected, info):
+        raise SourceRelinkedError("Source changed between stat and open; retry")
     if info.st_size > _MAX_INDEX_FILE_BYTES:
         raise _SourceTooLarge(info.st_size)
     chunks: list[bytes] = []
@@ -340,15 +346,16 @@ def _read_regular_descriptor(descriptor: int) -> tuple[bytes, os.stat_result]:
     return data, info
 
 
-def _read_source_bytes(path: str | Path) -> bytes:
+def _read_source_bytes(path: str | Path, *, expected: os.stat_result | None = None) -> bytes:
     """Read the source at ``path`` without waiting on a pipe, no further than the limit.
 
-    A symlink is followed. Raises ``OSError`` where the path does not open or
+    A symlink is followed. With ``expected``, a different file raises
+    :class:`SourceRelinkedError` before the read. Raises ``OSError`` where the path does not open or
     read, :class:`_SourceNotRegular` or :class:`_SourceTooLarge`.
     """
     descriptor = os.open(path, _SOURCE_READ_FLAGS)
     try:
-        return _read_regular_descriptor(descriptor)[0]
+        return _read_regular_descriptor(descriptor, expected=expected)[0]
     finally:
         os.close(descriptor)
 
@@ -454,10 +461,14 @@ def _path_is_excluded(
     memory_dirs: Iterable[str | Path] | IndexRoots,
     user_spec: pathspec.GitIgnoreSpec,
     *,
+    decision_path: Path | None = None,
     worktree_cache: WorktreeMemo | None = None,
     walk_root: Path | None = None,
 ) -> bool:
     """True if ``file_path`` matches any exclude rule.
+
+    A pass supplies its pre-read resolution as ``decision_path``. Keep the
+    original filename for provider conventions, including a walked alias.
 
     Four layers, any of which excludes: (1) the provider index-file
     convention for the ``memory_dir`` root that *owns* the file — e.g. a
@@ -491,16 +502,23 @@ def _path_is_excluded(
     # 3.13+, to a path no file is under, adds no key, and the file's own
     # absolute key still meets the denylist. Batch callers that must survive
     # one bad stored row — purge, budget audit — catch per source instead.
-    owning = resolve_owning_memory_dir(file_path, memory_dirs)
+    if decision_path is None:
+        decision_path = resolve_path(file_path)
+    owning = resolve_owning_memory_dir(decision_path, memory_dirs, resolved=True)
     if owning is not None and Path(file_path).name in index_excluded_filenames(
         categorize_memory_dir(owning)
     ):
         return True
-    for key in _exclude_match_keys(file_path, memory_dirs):
+    for key in _exclude_match_keys(decision_path, memory_dirs):
         if _BUILTIN_EXCLUDE_SPEC.match_file(key) or user_spec.match_file(key):
             return True
     return _under_nested_worktree(
-        file_path, memory_dirs, worktree_cache, walk_root=walk_root, owning=owning
+        decision_path,
+        memory_dirs,
+        worktree_cache,
+        walk_root=walk_root,
+        owning=owning,
+        resolved=True,
     )
 
 
@@ -514,6 +532,7 @@ class _IndexFileBase(TypedDict):
 
 class IndexFileResult(_IndexFileBase, total=False):
     new_chunk_ids: list[UUID]
+    write_contexts: tuple[tuple[UUID, str], ...]
     # The chunks an ``append_region`` caller's append became, and how cleanly
     # (#3292). Present only on the success return of such a call.
     appended_chunk_ids: list[UUID]
@@ -920,6 +939,7 @@ class IndexEngine:
             result, _ = await self._index_file_locked(
                 fp,
                 force,
+                leaf_key=_walk_leaf_key(fp, index_roots),
                 namespace=namespace,
                 force_unsafe=force_unsafe,
                 path_scope=path_scope,
@@ -1066,6 +1086,9 @@ class IndexEngine:
             errors=tuple(dict.fromkeys(all_errors)),
             retryable_errors=tuple(dict.fromkeys(retryable_errors)),
             new_chunk_ids=tuple(all_new_chunk_ids),
+            write_contexts=tuple(
+                pair for r in file_results for pair in r.get("write_contexts", ())
+            ),
             resolved_namespaces=tuple(_distinct_sorted(echo_namespaces)),
             applied_namespaces=tuple(_distinct_sorted(applied_namespaces)),
             blocked_files=len(blocked_paths),
@@ -1385,6 +1408,7 @@ class IndexEngine:
         path: Path,
         force: bool,
         *,
+        leaf_key: str,
         namespace: str | None = None,
         on_chunk_progress: Callable[[int, int], None] | None = None,
         force_unsafe: bool = False,
@@ -1521,6 +1545,7 @@ class IndexEngine:
                     new_source_namespace=new_source_namespace,
                     walk_root=walk_root,
                     index_roots=index_roots,
+                    leaf_key=leaf_key,
                     purge_key=purge_key,
                     relink_key=relink_key,
                     append_region=append_region,
@@ -2037,12 +2062,13 @@ class IndexEngine:
         # is spelled as it was stored (#2878). A caller that names the file it
         # wrote purges that file's key: resolving the parent now would follow
         # a directory replaced since the write (#3320).
-        purge_key: str | None = None
-        if purge_if_excluded:
-            purge_key = own_leaf_key(file_path) if written_source is None else written_source.key
+        # Capture the named leaf before resolving the work path or waiting
+        # for locks. Non-regular cleanup also needs this key without a purge.
+        leaf_key = own_leaf_key(file_path) if written_source is None else written_source.key
+        purge_key = leaf_key if purge_if_excluded else None
         # The relink check runs inside the locks too, so a hold-only call must
         # not stop at the early exclusion return below (#3164).
-        relink_key = own_leaf_key(file_path) if hold_if_relinked else None
+        relink_key = leaf_key if hold_if_relinked else None
         if (
             purge_key is None
             and relink_key is None
@@ -2087,6 +2113,7 @@ class IndexEngine:
             result, duration = await self._index_file_locked(
                 work_path,
                 force,
+                leaf_key=leaf_key,
                 namespace=namespace,
                 force_unsafe=force_unsafe,
                 ingress_guarded=ingress_guarded,
@@ -2118,6 +2145,7 @@ class IndexEngine:
             errors=tuple(result.get("errors", ())),
             retryable_errors=tuple(result.get("retryable_errors", ())),
             new_chunk_ids=tuple(result.get("new_chunk_ids", ())),
+            write_contexts=result.get("write_contexts", ()),
             resolved_namespaces=(
                 (result["resolved_namespace"],) if "resolved_namespace" in result else ()
             ),
@@ -2276,6 +2304,8 @@ class IndexEngine:
         file_path: Path,
         explicit_ns: str | None = None,
         *,
+        source_key: str | None = None,
+        resolved_roots: frozenset[Path] | None = None,
         force: bool = False,
         reassign: bool = False,
         new_source_namespace: str | None = None,
@@ -2316,12 +2346,17 @@ class IndexEngine:
         if explicit_ns is not None:
             return NamespaceDecision(target=explicit_ns, reason="explicit")
         try:
-            stored = tuple(await self._storage.namespaces_for_source(file_path))
+            source = file_path if source_key is None else Path(source_key)
+            stored = tuple(
+                await self._storage.namespaces_for_source(source, as_stored=source_key is not None)
+            )
         except Exception as exc:
             raise NamespaceResolutionError(
                 f"could not read the stored namespace for {file_path}: {exc}"
             ) from exc
-        ruled, rule_directed = self._resolve_namespace_directed(file_path, None)
+        ruled, rule_directed = self._resolve_namespace_directed(
+            file_path, None, resolved_roots=resolved_roots
+        )
 
         if reassign:
             moved = bool(stored) and any(
@@ -2479,7 +2514,11 @@ class IndexEngine:
         return self._resolve_namespace_directed(file_path, explicit_ns)[0]
 
     def _resolve_namespace_directed(
-        self, file_path: Path, explicit_ns: str | None
+        self,
+        file_path: Path,
+        explicit_ns: str | None,
+        *,
+        resolved_roots: frozenset[Path] | None = None,
     ) -> tuple[str | None, bool]:
         """:meth:`_resolve_namespace`, plus whether anything *chose* the answer.
 
@@ -2511,11 +2550,13 @@ class IndexEngine:
             # ADR-0011: include project_memory_dirs so a file at the root
             # of a registered project_shared dir does not pick up the
             # ``memories`` literal as its namespace.
-            parent = file_path.parent.resolve()
-            memory_roots = {
-                resolve_path(Path(d).expanduser()) for d in self._config.all_index_roots()
-            }
-            if parent not in memory_roots:
+            parent = file_path.parent
+            if resolved_roots is None:
+                parent = parent.resolve()
+                resolved_roots = frozenset(
+                    resolve_path(Path(d).expanduser()) for d in self._config.all_index_roots()
+                )
+            if parent not in resolved_roots:
                 name = parent.name
                 if name and name not in (".", "") and self._addressable(name, "enable_auto_ns"):
                     return name, True
@@ -2760,7 +2801,7 @@ class IndexEngine:
 
     async def _summary_coverage_to_carry(
         self,
-        file_path: Path,
+        source_key: str,
         decision_path: Path,
         existing_state: Mapping[str, object],
         diff_result: DiffResult,
@@ -2794,7 +2835,8 @@ class IndexEngine:
         (only,) = existing_state
         if UUID(only) not in deleted:
             return []
-        if set(await self._storage.get_chunk_index_state(file_path)) != {only}:
+        current = await self._storage.get_chunk_index_state(Path(source_key), as_stored=True)
+        if set(current) != {only}:
             return []
         sources = await self._storage.get_consolidation_sources(list(deleted))
         return [sid for sid in sources if sid not in deleted]
@@ -2849,6 +2891,7 @@ class IndexEngine:
         new_source_namespace: str | None = None,
         walk_root: Path | None = None,
         index_roots: IndexRoots | None = None,
+        leaf_key: str | None = None,
         purge_key: str | None = None,
         relink_key: str | None = None,
         append_region: AppendRegion | None = None,
@@ -2869,6 +2912,8 @@ class IndexEngine:
         # by ``written_key``: ``file_path`` is not resolved again for any of them.
         written_key = None if written_source is None else written_source.key
         hold_key = written_key if read_key is None else read_key
+        if leaf_key is None:  # Direct calls without the locking wrapper.
+            leaf_key = own_leaf_key(file_path) if written_key is None else written_key
 
         # Return shape: total/indexed/skipped/deleted (ints), errors (list[str]),
         # new_chunk_ids (list[UUID]), and resolved_namespace (str | None) when
@@ -2934,11 +2979,9 @@ class IndexEngine:
         # content read) and BEFORE the exclude guard, so an excluded file that
         # was swapped for a same-named directory is still cleaned up. (#1566)
         if not stat_module.S_ISREG(stat_result.st_mode):
-            # Keyed before the wait, next to the stat that judged it: a path
-            # relinked during the wait would delete the link target's rows.
-            gone_key = norm_path(file_path)
+            # Never follow a link put in place of the directory after stat.
             async with self._storage.transaction(wait=WRITER_WAIT_S):
-                deleted = await self._storage.delete_by_source(Path(gone_key), as_stored=True)
+                deleted = await self._storage.delete_by_source(Path(leaf_key), as_stored=True)
             return {
                 "total": 0,
                 "indexed": 0,
@@ -2964,29 +3007,21 @@ class IndexEngine:
         # or removed mid-walk is honoured here exactly as without the memo.
         user_spec = self._get_user_exclude_spec()
         current_roots = self._config.all_index_roots()
-        guard_roots: list[Path] | IndexRoots = (
+        guard_roots = (
             index_roots
             if index_roots is not None and tuple(current_roots) == index_roots.dirs
-            else current_roots
+            else IndexRoots(current_roots)
         )
-        if _path_is_excluded(file_path, guard_roots, user_spec, walk_root=walk_root):
+        # Exclusion must precede the read. Judge all layers on one path,
+        # then check it against the read below or before skipping/purging.
+        guard_path = (
+            resolve_path(file_path) if written_source is None else written_source.source_path
+        )
+        if _path_is_excluded(
+            file_path, guard_roots, user_spec, walk_root=walk_root, decision_path=guard_path
+        ):
+            _require_same_source(file_path, fold_path_form(str(guard_path)))
             logger.debug("Skipping excluded file %s", file_path)
-            if written_key is not None and norm_path(file_path) != written_key:
-                # The exclusion helpers resolve the path themselves, so this
-                # answer is about whatever the path names now. If that is no
-                # longer the written file — a link to an excluded file put at
-                # the leaf since the open — it is a relink, not an exclusion:
-                # held, where the branches below would skip or purge (#3320).
-                held = await self._hold_relinked_key(written_key)
-                return {
-                    "total": 0,
-                    "indexed": 0,
-                    "skipped": 0,
-                    "deleted": 0,
-                    "errors": [],
-                    "mutated": held,
-                    "relinked": True,
-                }
             if purge_key is None:
                 return {
                     "total": 0,
@@ -3033,7 +3068,9 @@ class IndexEngine:
         read_started = time.monotonic()
         try:
             if opened is None:
-                content = _decoded_source(_read_source_bytes(file_path), file_path.name)
+                content = _decoded_source(
+                    _read_source_bytes(file_path, expected=stat_result), file_path.name
+                )
             else:
                 content = _opened_text(opened, file_path.name)
         except _SourceTooLarge as exc:
@@ -3076,6 +3113,15 @@ class IndexEngine:
             _decision_path(file_path) if written_source is None else written_source.source_path
         )
         source_key = fold_path_form(str(decision_path))
+        if decision_path != guard_path:
+            raise SourceRelinkedError("Source path changed after exclusion check; retry")
+        # Reuse the roots resolved by exclusion. A root relinked while we
+        # await the namespace lookup must not turn its name into a namespace.
+        resolved_roots = (
+            frozenset(guard_roots.resolve_dir(d) for d in guard_roots.dirs)
+            if namespace is None and self._ns_config.enable_auto_ns
+            else None
+        )
         read_ms = (time.monotonic() - read_started) * 1000
         # Skip binary files (null bytes indicate non-text content)
         if "\x00" in content[:8192]:
@@ -3186,6 +3232,8 @@ class IndexEngine:
         ns_decision = await self._namespace_decision(
             decision_path,
             namespace,
+            source_key=source_key,
+            resolved_roots=resolved_roots,
             force=force,
             reassign=reassign_namespaces,
             new_source_namespace=new_source_namespace,
@@ -3446,9 +3494,10 @@ class IndexEngine:
                 self._config,
                 self._llm,
                 cast("SqliteBackend", self._storage),
+                source_key=source_key,
                 check_source=lambda: _require_same_source(file_path, source_key),
             )
-        existing_state = await self._storage.get_chunk_index_state(file_path)
+        existing_state = await self._storage.get_chunk_index_state(Path(source_key), as_stored=True)
         diff_result = compute_diff(existing_state, new_chunks)
         chunk_positions = {id(chunk): index + 1 for index, chunk in enumerate(new_chunks)}
         # ``new_chunk_ids`` in the return shape is documented as "freshly
@@ -3663,7 +3712,7 @@ class IndexEngine:
             _require_same_source(file_path, source_key)
             await self._validate_source_commit(file_path)
             carried_sources = await self._summary_coverage_to_carry(
-                file_path, decision_path, existing_state, diff_result
+                source_key, decision_path, existing_state, diff_result
             )
             if diff_result.to_delete:
                 if isinstance(self._storage, SqliteBackend):
@@ -3742,11 +3791,8 @@ class IndexEngine:
                     file_path, new_chunks, hash_matched, persisted_upserts, carried_sources
                 )
             await self._record_source_commit(file_path)
-            # After the transaction's last ``await``. The diff state resolves
-            # ``file_path``; if it now names another source, raising here
-            # refuses the relink and rolls the transaction back. Ahead of the
-            # content check below, so a relink reads as one whatever the
-            # target's bytes are (#3180).
+            # Refuse a lasting relink after the transaction's last await,
+            # before comparing content (#3180).
             _require_same_source(file_path, source_key)
             if receipt_policy and receipt_storage is not None:
                 from memtomem.indexing.source_receipt import record
@@ -3784,7 +3830,7 @@ class IndexEngine:
             "source_index completed pid=%d source=%s generation=%s chunk_ms=%.1f "
             "total_ms=%.1f embedded=%d reused=%d read_ms=%.1f embed_ms=%.1f db_ms=%.1f policy=%s",
             os.getpid(),
-            digest(str(file_path.resolve()))[:12],
+            digest(str(decision_path))[:12],
             source_hash[:12],
             chunk_ms,
             (time.monotonic() - index_started) * 1000,
@@ -3845,6 +3891,13 @@ class IndexEngine:
                 )
             result["appended_chunk_ids"] = list(appended_ids)
             result["appended_attribution"] = attribution
+        # Include an attributed append even if its id was reused unchanged.
+        written = set(result["new_chunk_ids"])
+        written.update(result.get("appended_chunk_ids", ()))
+        if written:
+            result["write_contexts"] = tuple(
+                (c.id, chunk_context(c)) for c in new_chunks if c.id in written
+            )
         if persisted_upserts:
             result["resolved_namespace"] = resolved_ns
         if exempted:
@@ -3866,7 +3919,12 @@ class IndexEngine:
 
         try:
             await maybe_update_ai_summary(
-                cast("SqliteBackend", self._storage), self._llm, file_path, new_chunks, self._config
+                cast("SqliteBackend", self._storage),
+                self._llm,
+                Path(source_key),
+                new_chunks,
+                self._config,
+                as_stored=True,
             )
         except Exception as exc:
             logger.error("AI summary refresh failed for %s: %s", file_path, exc)
@@ -4098,6 +4156,7 @@ class IndexEngine:
                         result, _ = await self._index_file_locked(
                             resolve_path(fp),
                             force,
+                            leaf_key=_walk_leaf_key(fp, stream_index_roots),
                             namespace=namespace,
                             on_chunk_progress=cb,
                             force_unsafe=force_unsafe,

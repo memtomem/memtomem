@@ -114,6 +114,25 @@ def mirror_render_excluded_detail(mirror_target: str) -> str:
     )
 
 
+def mirror_render_relinked_detail(mirror_target: str) -> str:
+    """The render error for a Hermes mirror file replaced before its re-index (#4029).
+
+    The write replaced the file under the locks and recorded its identity; when
+    the re-index opened the path, it no longer held that file (replaced by a
+    symlink or another file), so the engine held the mirror's rows instead of
+    indexing what sits at the path now. The operation stays stored and the
+    target stays pending.
+    """
+    return (
+        f"source_relinked: the {mirror_target} mirror file was replaced at its path (by a "
+        "symbolic link or another file) after it was written and before it was re-indexed, so "
+        "its existing search entries were held and what the path holds now was not indexed. "
+        "The mirror's entries are kept and the render stays pending. Restore or remove the "
+        f"link or replacement under the memory directory's hermes-mirror/ folder, then "
+        "reconcile or send the next accepted write."
+    )
+
+
 class UnsupportedSourceError(OSError):
     """A source read refused for what the path holds; the message is the caller-facing detail.
 

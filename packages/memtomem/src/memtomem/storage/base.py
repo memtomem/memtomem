@@ -350,7 +350,7 @@ class StorageBackend(Protocol):
     async def count_chunks_missing_vectors(self, chunk_ids: Sequence[str]) -> int: ...
 
     async def get_chunk_index_state(
-        self, source_file: Path
+        self, source_file: Path, *, as_stored: bool = False
     ) -> dict[str, tuple[str, tuple[str, ...], tuple[str, ...], int | None, int | None, str]]: ...
     async def get_chunk_rows_by_hashes(
         self, content_hashes: Sequence[str]
@@ -401,7 +401,9 @@ class StorageBackend(Protocol):
     ) -> dict[Path, int]: ...
     # Distinct namespaces stored for one source file — the input to the
     # issue #2005 mixed-namespace write guard.
-    async def namespaces_for_source(self, source_file: Path) -> list[str]: ...
+    async def namespaces_for_source(
+        self, source_file: Path, *, as_stored: bool = False
+    ) -> list[str]: ...
     async def count_chunk_links_for_source(self, source_file: Path) -> int: ...
     # Context-window expansion (#2237). Listing the file and slicing in Python
     # could not survive a file longer than the listing cap: past it the anchor

@@ -157,7 +157,7 @@ async def mem_search(
 
     app = await _get_app_initialized(ctx)
 
-    project_context_root = _resolve_project_context_root(app)
+    project_context_root = _resolve_project_context_root(app, scope=scope)
     results, stats, hints = await run_search(
         app.search_pipeline,
         query=query,

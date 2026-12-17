@@ -71,6 +71,9 @@ const STATE = {
   allSources: [],
   // Rows ``/api/sources`` left out of ``allSources`` (#2566).
   sourcesOmitted: 0,
+  // The message of the refusal that emptied ``allSources`` (#4048), until a
+  // load succeeds. While set, the tree draws it instead of rows.
+  sourcesRefusal: '',
   memoryStatusByPath: {},
   // Home's navigation snapshot. Kept apart from ``allSources`` /
   // ``memoryStatusByPath`` so a late dashboard load cannot redraw the
@@ -2814,18 +2817,26 @@ async function checkEmbeddingMismatch() {
       }, { once: true });
     }
 
-    qs('emb-reset-btn').addEventListener('click', async () => {
-      const warned = await showConfirm({
-        title: t('confirm.emb_reset_title'),
-        message: t('confirm.emb_reset_msg', {
-          provider: data.configured.provider,
-          model: data.configured.model,
-          dimension: data.configured.dimension,
-        }),
-        confirmText: t('confirm.emb_reset_btn'),
-      });
-      if (!warned) return;
+    const resetBtn = qs('emb-reset-btn');
+    resetBtn.addEventListener('click', async () => {
+      resetBtn.disabled = true;
       try {
+        // Another writer may have changed the store since the banner appeared.
+        const current = await api('GET', '/api/embedding-status');
+        if (!current.has_mismatch) {
+          hide(banner);
+          return;
+        }
+        const empty = current.coverage?.total === 0 && current.vector_count === 0;
+        const { provider, model, dimension } = current.configured;
+        const warned = await showConfirm({
+          title: t('confirm.emb_reset_title'),
+          message: t(empty ? 'confirm.emb_reset_empty' : 'confirm.emb_reset_msg', {
+            provider, model, dimension,
+          }),
+          confirmText: t('confirm.emb_reset_btn'),
+        });
+        if (!warned) return;
         const res = await api('POST', '/api/embedding-reset', undefined, { timeout: 120_000 });
         hide(banner);
         sessionStorage.removeItem('m2m-emb-banner-dismissed');
@@ -2833,8 +2844,10 @@ async function checkEmbeddingMismatch() {
         showToast(res.message, 'success');
       } catch (err) {
         showToast(t('toast.reset_failed', { error: err.message }), 'error');
+      } finally {
+        resetBtn.disabled = false;
       }
-    }, { once: true });
+    });
   } catch (e) { console.warn('[emb-check]', e); }
 }
 
@@ -5558,9 +5571,14 @@ function _setActiveSourcesVendor(vendor) {
 
 // A newer load or a successful source deletion supersedes an in-flight tree response.
 let _sourcesLoadGen = 0;
+// The generation of the last load whose rows were applied. Only such a load
+// supersedes an older load's refusal (#4048): a deletion, or a newer load
+// that failed or is still out, says nothing about the rows on hand.
+let _sourcesAppliedGen = 0;
 
 async function loadSources() {
   const gen = ++_sourcesLoadGen;
+  let refused = false;
   // Single-panel Sources: vendor grouping (사용자 / Claude / Codex) is the
   // only classification axis. We pull every memory_dir's status and every
   // indexed source file regardless of backend ``kind`` so user-added dirs
@@ -5575,9 +5593,21 @@ async function loadSources() {
   try {
     const [statusResp, sourcesResp] = await Promise.all([
       api('GET', '/api/memory-dirs/status'),
-      api('GET', '/api/sources?limit=10000'),
+      // A looping registered project directory (#3987) refuses the list with
+      // 409: no row's tier can be judged, the cached ones included. Handled
+      // here and not in the catch below, which sees only the first of the two
+      // requests to fail.
+      api('GET', '/api/sources?limit=10000').catch((err) => {
+        if (err && err.status === 409 && gen > _sourcesAppliedGen) {
+          refused = true;
+          _refuseSources(err.message);
+        }
+        throw err;
+      }),
     ]);
     if (gen !== _sourcesLoadGen) return;
+    _sourcesAppliedGen = gen;
+    STATE.sourcesRefusal = '';
     const statusByPath = {};
     for (const entry of (statusResp && statusResp.dirs) || []) {
       if (entry && typeof entry.path === 'string') statusByPath[entry.path] = entry;
@@ -5592,13 +5622,40 @@ async function loadSources() {
     _scheduleSourcesBodyFilter({ immediate: true });
     renderSourceTree(_getFilteredSorted());
   } catch (err) {
-    if (gen !== _sourcesLoadGen) return;
-    list.innerHTML = `<div class="empty-state"><p>Error: ${escapeHtml(err.message)}</p></div>`;
-    // Rows and ``STATE.sourcesOmitted`` stay from the last good load, so a
-    // later redraw of those rows brings the note back with them. The note
+    if (refused || gen !== _sourcesLoadGen) return;
+    _renderSourcesError(list, err.message);
+    // The state is left as it was, so a later redraw brings back the rows
+    // of the last good load with their note, or an earlier refusal. The note
     // stays hidden (from the loading step above) while the error replaces
     // the list it describes.
   }
+}
+
+function _renderSourcesError(list, message) {
+  list.innerHTML = `<div class="empty-state"><p>Error: ${escapeHtml(message)}</p></div>`;
+}
+
+function _refuseSources(message) {
+  STATE.sourcesRefusal = message;
+  STATE.allSources = [];
+  STATE.sourcesOmitted = 0;
+  STATE.sourcesLanguageDrift = null;
+  _renderLanguageDriftBanner(null);
+  _renderSourcesRefusal(qs('sources-list'));
+}
+
+// Draws the refusal and clears what still describes the dropped rows: the
+// stats line, both notes, and the vendor tabs' counts and empty style. The
+// next tree render sets them again.
+function _renderSourcesRefusal(list) {
+  _renderSourcesError(list, STATE.sourcesRefusal);
+  for (const id of ['sources-stats', 'sources-partial-note', 'sources-body-filter-note']) {
+    const el = qs(id);
+    if (el) el.hidden = true;
+  }
+  document.querySelectorAll('[data-vendor-count]').forEach(el => { el.hidden = true; });
+  document.querySelectorAll('.sources-vendor-tab-empty')
+    .forEach(el => el.classList.remove('sources-vendor-tab-empty'));
 }
 
 // Rows ``/api/sources`` counted in ``total`` but did not send: the route
@@ -5645,6 +5702,10 @@ function _retranslateSourcesBodyFilterNote() {
 
 function renderSourceTree(sources) {
   const list = qs('sources-list');
+  if (STATE.sourcesRefusal) {
+    _renderSourcesRefusal(list);
+    return;
+  }
 
   // Top summary counts the indexed files the tree renders for the active
   // vendor: every source row, including "Other (unregistered)" orphans

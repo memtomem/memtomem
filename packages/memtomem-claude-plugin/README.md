@@ -27,7 +27,7 @@ write-time indexing.
   uv configuration names) and caches them. If uv finds no Python 3.12, it also
   downloads a managed CPython 3.12 build from Astral's `python-build-standalone`
   releases; with Python downloads disabled in your uv configuration, the server
-  does not start until a Python 3.12 is installed. The plugin ships no hooks,
+  does not start until Python 3.12 is installed. The plugin ships no hooks,
   scripts, or binaries of its own.
 - **Local storage.** Memories stay in your Markdown files; the search index is a
   SQLite database at `~/.memtomem/memtomem.db` unless you configure another path.
@@ -138,7 +138,7 @@ uvx --python 3.12 --from 'memtomem[onnx]==0.7.18' mm mem init --scope project_lo
 
 `/memtomem:setup project` shows the project root and tier that
 `mm mem init --dry-run` reports, then runs that same `mm mem init` command once
-you agree, or gives you the command when it cannot run it.
+you confirm. If it cannot run the command, it displays it for you to run.
 After that, `/memtomem:setup /path/to/notes` performs a one-shot index and
 verifies search. One-shot indexing does not add a watched source directory.
 Use `/memtomem:handoff save` to leave a compact, project-local checkpoint for
