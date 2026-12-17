@@ -65,7 +65,15 @@ class TargetTierUnknown(Exception):
     directory. Refused rather than guessed: a guess of ``user`` is the bypass
     #3268 is about. The message names no path, since a configured one may be
     another project's.
+
+    ``cause`` is the message without the advice for a caller that names its own
+    target; a caller whose target is not the one the advice is about (the user
+    base, #3981) words its own remedy around it.
     """
+
+    def __init__(self, cause: str, remedy: str = "") -> None:
+        super().__init__(f"{cause} {remedy}" if remedy else cause)
+        self.cause = cause
 
 
 _TIER_LEAVES = {"memories": "project_shared", "memories.local": "project_local"}
@@ -202,7 +210,8 @@ def project_tier_owning(path: Path, project_memory_dirs: Iterable[Path | str]) -
                     raise TargetTierUnknown(
                         "The target is spelled like a registered memory tier in another "
                         "case or Unicode form, and whether they are one directory could "
-                        "not be told. Spell the target as the tier is registered."
+                        "not be told.",
+                        "Spell the target as the tier is registered.",
                     )
                 if same:
                     owners.append(root)
@@ -324,7 +333,7 @@ def require_user_base(
         except TargetTierUnknown as exc:
             raise ConfigError(
                 f"indexing.memory_dirs[0] is spelled like a project memory tier: {base}. "
-                f"{exc} Derived writes are refused until it is known.\n"
+                f"{exc.cause} Derived writes are refused until it is known.\n"
                 "Put a user-tier directory first in indexing.memory_dirs, or repair the "
                 "indexing.project_memory_dirs entry."
             ) from None

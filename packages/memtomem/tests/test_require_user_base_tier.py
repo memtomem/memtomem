@@ -227,6 +227,9 @@ def test_an_alias_of_an_absent_registered_tier_refuses(tmp_path):
     message = str(exc.value)
     assert "indexing.memory_dirs[0]" in message
     assert str(alias.resolve()) in message
+    # Respelling memory_dirs[0] as the tier is registered would only meet #2322's
+    # refusal, so the advice the ownership check gives a target is left out.
+    assert "Spell the target" not in message
     assert not alias.exists() and not registered.exists()
 
 

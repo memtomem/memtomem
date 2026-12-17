@@ -61,8 +61,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   Notion and Obsidian importers, the session-summary archive, scratch promote and the LangGraph
   `MemtomemBaseStore` without a `root` wrote into the git-tracked tier without its
   confirmation. A base spelled as a tier is now asked which registered tier owns its
-  directory, and refused when that tier, or whether it is one, cannot be established. A base
-  not spelled as a tier is unaffected. (#3981)
+  directory, and refused when a registered tier owns it or when that cannot be established.
+  A base not spelled as a tier is unaffected. (#3981)
 
 - **Settings → Reset can clear a `supported_extensions` override when a `config.d` fragment
   sets the list to `[]`.** Saving after Reset was refused with "at least one extension is
