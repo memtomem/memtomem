@@ -63,7 +63,10 @@ def scope_context_sql(
       project_shared rows from project X only (intersection of explicit
       filter and project context). If they picked ``project_shared``
       from outside any project context, they get project_shared rows
-      from EVERY project — a deliberate cross-project search. The
+      from EVERY project — a deliberate cross-project search. ``None``
+      therefore has to mean "outside every project", never "unknown": the
+      project-context lookup refuses a project-tier filter when the caller's
+      directory cannot be resolved (#4050). The
       ``user`` scope filter passed explicitly always returns user-tier
       rows regardless of project context.
     """
