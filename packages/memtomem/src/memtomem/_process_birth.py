@@ -188,11 +188,20 @@ def _clock_ticks() -> int:
 
 
 def _kernel_offsets_start_time() -> bool | None:
-    """Whether ``starttime`` carries the reader's boottime offset (Linux 5.11+)."""
+    """Whether ``starttime`` carries the reader's boottime offset (Linux 5.11+).
+
+    ``None`` for a release this reader cannot have: below 4.1, which ``NSpid`` (see
+    :func:`_procfs_is_own_namespace`) already requires. The ``UNAME26`` personality
+    (``setarch --uname-2.6``) reports a 6.12 kernel as ``2.6.72``; read as pre-5.11, it
+    would skip the subtraction and accept legacy tokens under an offset.
+    """
     version = re.match(r"(\d+)\.(\d+)", _kernel_release())
     if version is None:
         return None
-    return (int(version[1]), int(version[2])) >= (5, 11)
+    release = (int(version[1]), int(version[2]))
+    if release < (4, 1):
+        return None
+    return release >= (5, 11)
 
 
 _TIME_NAMESPACE_ENTRIES = ("timens_offsets", "ns/time", "ns/time_for_children")

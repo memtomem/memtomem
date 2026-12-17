@@ -64,12 +64,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   visible, unreadable or inconsistent, gives no token, and the stop refuses. Kernels before 5.11
   do not shift the field: there the token carries the field as read, as before (with the new
   prefix), and the time-namespace files are not read. A pre-5.11 vendor kernel that backported
-  the shift is not detected and keeps the old behaviour. Tokens recorded by 0.7.18 and earlier
-  (`linux:`) are still accepted by a stopping command with no offset, compared exactly as
-  before, so processes started before the upgrade can still be stopped. A stopping command
-  inside a time namespace with an offset refuses them: stop such a process with your operating
-  system's tools, or restart it once. `mm upgrade` also refuses a pid whose lock files record
-  one old and one new token, as for any two tokens that differ.
+  the shift is not detected and keeps the old behaviour. A reported release below 4.1 (as under
+  `setarch --uname-2.6`, which shows 6.12 as `2.6.72`) gives no token. Tokens recorded by
+  0.7.18 and earlier (`linux:`) are still accepted by a stopping command with no offset,
+  compared exactly as before, so processes started before the upgrade can still be stopped.
+  A stopping command inside a time namespace with an offset refuses them: stop such a process
+  with your operating system's tools, or restart it once. `mm upgrade` also refuses a pid whose
+  lock files record one old and one new token, as for any two tokens that differ.
 
 - **Settings → Reset can clear a `supported_extensions` override when a `config.d` fragment
   sets the list to `[]`.** Saving after Reset was refused with "at least one extension is

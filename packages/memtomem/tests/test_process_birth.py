@@ -449,11 +449,18 @@ def test_linux_offset_applies_from_5_11(
 
 
 @requires_symlinks
-def test_linux_unparseable_kernel_release_has_no_token(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("release", ["unknown", "2.6.72", "4.0.9"])
+def test_linux_impossible_kernel_release_has_no_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, release: str
 ) -> None:
-    monkeypatch.setattr(_process_birth, "_kernel_release", lambda: "unknown")
-    assert _process_birth._linux_birth(31337, _fake_proc(tmp_path, pid=31337)) is None
+    """Unparseable, or below the 4.1 that ``NSpid`` needs: under ``UNAME26``
+    (``setarch --uname-2.6``) a 6.12 kernel reports ``2.6.72``, which read as pre-5.11
+    would skip the offset and accept a legacy token."""
+    monkeypatch.setattr(_process_birth, "_kernel_release", lambda: release)
+    proc = _fake_proc(tmp_path, pid=31337, ticks=1087654, timens=(1000, 0))
+    assert _process_birth._linux_tokens(31337, proc) == (None, None)
+    _as_linux(monkeypatch, proc)
+    assert not _process_birth.is_recorded_process(31337, _LEGACY.replace(":987654", ":1087654"))
 
 
 @requires_symlinks
