@@ -818,8 +818,8 @@ async def test_watcher_flush_batch_requeues_only_timed_out(monkeypatch, tmp_path
             return _Stats()
 
     watcher = FileWatcher(_Engine(), IndexingConfig(memory_dirs=[tmp_path]))
-    retry = await watcher._flush_batch({ok, stuck})
-    assert retry == {stuck}
+    retry = await watcher._flush_batch({str(ok), str(stuck)})
+    assert retry == {str(stuck)}
 
 
 # ============================================================ E. sidecar hygiene

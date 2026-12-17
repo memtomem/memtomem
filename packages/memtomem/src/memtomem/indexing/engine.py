@@ -63,7 +63,7 @@ from memtomem.source_provenance import UPLOAD_DIR
 from memtomem.storage.sqlite_helpers import is_under_any_root as _is_under_any_root
 from memtomem.storage.sqlite_helpers import leaf_names_own_key, norm_path, own_leaf_key
 from memtomem.storage.sqlite_helpers import resolves_under_any_root as _resolves_under_any_root
-from memtomem.storage.sqlite_helpers import resolve_path
+from memtomem.storage.sqlite_helpers import resolve_path, root_relative_path
 from memtomem.storage.orphan_detect import RetainRule
 from memtomem.tools.entity_sync import sync_entities_for_chunks
 from memtomem.tools.memory_writer import (
@@ -226,6 +226,7 @@ def _exclude_match_keys(
     With an :class:`IndexRoots`, each root's resolution comes from the walk's
     memo, still inside the ``try`` so a ``ValueError`` skips that root as before.
     """
+    target = str(resolved)
     keys: list[str] = [resolved.as_posix().lower()]
     roots: IndexRoots | None = None
     dirs: Iterable[str | Path]
@@ -240,10 +241,11 @@ def _exclude_match_keys(
                 if roots is not None
                 else resolve_path(Path(mem_dir).expanduser())
             )
-            rel = resolved.relative_to(root)
+            rel = root_relative_path(target, str(root))
         except ValueError:
             continue
-        keys.append(rel.as_posix().lower())
+        if rel is not None:
+            keys.append(Path(rel).as_posix().lower())
     return keys
 
 
@@ -2651,17 +2653,12 @@ class IndexEngine:
         root.
         """
         best: Path | None = None
+        target = str(path)
         for d in self._config.all_index_roots():
             root = resolve_path(Path(d).expanduser())
-            try:
-                within = path.is_relative_to(root)
-            except TypeError:
-                try:
-                    path.relative_to(root)
-                    within = True
-                except ValueError:
-                    within = False
-            if within and (best is None or len(root.parts) > len(best.parts)):
+            if (best is None or len(root.parts) > len(best.parts)) and root_relative_path(
+                target, str(root)
+            ) is not None:
                 best = root
         return best
 
