@@ -4,6 +4,7 @@ import asyncio
 import logging
 import sqlite3
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 
@@ -366,6 +367,12 @@ _SWEPT_WRITERS = [
         ("txn-key",),
     ),
     (
+        "deferred_reindex",
+        lambda s: s.defer_reindexes([Path("txn-note.md")]),
+        "SELECT path FROM deferred_reindexes WHERE path=?",
+        ("txn-note.md",),
+    ),
+    (
         "share_links",
         _link_a_stored_chunk,
         "SELECT link_type FROM chunk_links WHERE link_type=?",
@@ -417,6 +424,45 @@ async def test_swept_writers_still_commit_standalone(storage, label, run_writer,
 
     assert _committed_rows(storage, sql, params) != []
     assert storage._get_db().in_transaction is False
+
+
+_DEFERRED_PATHS = "SELECT path FROM deferred_reindexes"
+
+
+async def test_clearing_a_deferred_edit_rolls_back_with_the_owner(storage):
+    """The DELETE of #4047, which ``_SWEPT_WRITERS`` cannot hold: it seeds a row."""
+    note = Path("txn-note.md")
+    token = await storage.defer_reindexes([note])
+
+    with pytest.raises(RuntimeError, match="roll back owner"):
+        async with storage.transaction():
+            await storage.clear_deferred_reindexes([(note, token)])
+            raise RuntimeError("roll back owner")
+    assert _committed_rows(storage, _DEFERRED_PATHS, ()) == [("txn-note.md",)]
+
+    await storage.clear_deferred_reindexes([(note, token)])
+    assert _committed_rows(storage, _DEFERRED_PATHS, ()) == []
+    assert storage._get_db().in_transaction is False
+
+
+async def test_a_failed_deferred_edit_write_leaves_no_open_transaction(storage):
+    note = Path("txn-note.md")
+    token = await storage.defer_reindexes([note])
+    db = storage._get_db()
+    db.executescript(
+        "CREATE TEMP TRIGGER no_clear BEFORE DELETE ON main.deferred_reindexes "
+        "BEGIN SELECT RAISE(FAIL, 'refused'); END;"
+        "CREATE TEMP TRIGGER no_defer BEFORE INSERT ON main.deferred_reindexes "
+        "BEGIN SELECT RAISE(FAIL, 'refused'); END;"
+    )
+
+    with pytest.raises(sqlite3.DatabaseError, match="refused"):
+        await storage.clear_deferred_reindexes([(note, token)])
+    assert db.in_transaction is False
+    with pytest.raises(sqlite3.DatabaseError, match="refused"):
+        await storage.defer_reindexes([Path("other.md")])
+    assert db.in_transaction is False
+    assert _committed_rows(storage, _DEFERRED_PATHS, ()) == [("txn-note.md",)]
 
 
 async def test_cleanup_old_sessions_closes_its_transaction_at_zero_rows(storage):

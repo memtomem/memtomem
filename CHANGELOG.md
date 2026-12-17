@@ -59,6 +59,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   required", so only `mm config unset` could remove the override. Saving now removes it from
   `config.json`. An empty list that no lower layer provides is still refused. (#4110)
 
+- **A `mem_add` or `mem_batch_add` cancelled while it writes its entry no longer leaves the
+  session's provenance reported as complete (#4066).** The cancel ended the call but not the
+  write, so the entry could reach the file with no event for it, after the file's locks had
+  already been released. The call now waits for a write that has started, marks the session
+  `provenance_incomplete`, and then ends. A write still waiting for a free thread when the call
+  handles the cancel is dropped, as before.
+
 - **A project-tier search from a deleted directory no longer reads every project (#4050).**
   When a server or an `mm` command ran in a directory that no longer exists, for example a
   removed worktree, a search or recall with `scope="project_shared"`, `"project_local"` or
@@ -77,6 +84,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   mismatch report named the configured provider as the stored one. The report, and the
   messages built from it such as the one `mm init` prints, now name the provider and model
   the store records (#4094, #4078).
+
+- **The file watcher no longer loses an edit it had to defer when the server stops.** An edit
+  deferred for a retry, because another process held the file's lock, the store could not be
+  read or a registered project directory was a symlink loop, was kept only in memory. With
+  `indexing.startup_backfill` off, which is the default, it stayed out of the index after a
+  restart until the file changed again. Such edits are now recorded in the store and retried
+  at the next start, if the file is still in a watched directory and of a supported type.
+  (#4047)
 
 - **The Sources tab no longer brings back its old list after a refresh is refused because a
   project directory is a symbolic link loop.** The refusal replaced the list, but the next
