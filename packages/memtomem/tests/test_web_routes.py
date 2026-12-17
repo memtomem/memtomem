@@ -3041,6 +3041,45 @@ class TestEditChunkNamespaceLookupFailure:
         assert "nothing was changed" in resp.json()["detail"]
         assert source.read_bytes() == before
 
+    async def test_a_restore_without_identity_after_move_and_replace_does_not_say_nothing_was_changed(
+        self, app, client: AsyncClient, tmp_path: Path, monkeypatch
+    ):
+        """#4057: when ``PreImage.identity`` is ``None`` (``st_ino == 0``), a
+        move-and-replace between the forward write and rollback leaves the edit
+        in the moved file and overwrites the replacement. The route must not
+        answer "nothing was changed"."""
+        from memtomem.tools import memory_mutation
+        from memtomem.tools.memory_writer import PreImage, RestoreOutcome, read_bound_pre_image
+
+        source = self._edit_target(app, tmp_path)
+        before = source.read_bytes()
+        moved = tmp_path / "moved.md"
+        replacement = tmp_path / "replacement.md"
+        replacement.write_bytes(b"## Someone else's file\n")
+
+        def blind_read(path):
+            pre, source_path = read_bound_pre_image(path)
+            return PreImage(data=pre.data, identity=None), source_path
+
+        monkeypatch.setattr(memory_mutation, "read_bound_pre_image", blind_read)
+
+        def move_and_replace() -> None:
+            os.replace(source, moved)
+            os.replace(replacement, source)
+
+        error = self._fail_first_index(app, source, move_and_replace)
+
+        resp = await client.patch(f"/api/chunks/{CHUNK_ID}", json={"new_content": "Replaced."})
+        assert str(source) not in resp.text  # path-free
+
+        assert error.restore_outcome is RestoreOutcome.restored_unverified
+        assert resp.status_code == 503, resp.text
+        detail = resp.json()["detail"]
+        assert "nothing was changed" not in detail
+        assert "could not be verified" in detail
+        assert source.read_bytes() == before
+        assert "Replaced." in moved.read_text(encoding="utf-8")
+
 
 class TestDeleteChunk:
     async def test_delete_chunk(self, app, client: AsyncClient, tmp_path: Path):

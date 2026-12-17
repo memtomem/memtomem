@@ -231,9 +231,10 @@ async def mutate_source_and_reindex(
     that would re-index the source's project rows as another scope or go
     through a key that now names another file (#2923). A refusal of the
     result after the write restores the pre-image and re-raises with
-    ``mutation_outcome="rolled_back"``, without the rollback re-index that would
-    lift the hold the refusal placed; a restore that could not run (a failure,
-    a file with more than one hard-linked name, #3985) re-raises with
+    ``mutation_outcome="rolled_back"`` (or ``"rolled_back_unverified"`` when
+    file identity was unavailable, #4057), without the rollback re-index that
+    would lift the hold the refusal placed; a restore that could not run (a
+    failure, a file with more than one hard-linked name, #3985) re-raises with
     ``"not_rolled_back"``, and one that found the file changed with
     ``"superseded"`` (:func:`outcome_after_restore`). A
     :class:`~memtomem.errors.NamespaceResolutionError` from past the write
@@ -359,6 +360,14 @@ async def mutate_source_and_reindex(
         if outcome is RestoreOutcome.failed:
             logger.error(
                 "%s: the rollback failed after %s; the file may still hold the partial edit",
+                source_file,
+                exc,
+            )
+        elif outcome is RestoreOutcome.restored_unverified:
+            logger.warning(
+                "%s: rolled back without file-identity verification after %s — the pre-image "
+                "was written back, but whether another process replaced the file first could not "
+                "be checked",
                 source_file,
                 exc,
             )
@@ -511,6 +520,8 @@ def outcome_after_restore(restore: RestoreOutcome) -> MutationOutcome:
     """What a refused write's caller is told, given what the restore did."""
     if restore is RestoreOutcome.restored:
         return "rolled_back"
+    if restore is RestoreOutcome.restored_unverified:
+        return "rolled_back_unverified"
     if restore is RestoreOutcome.failed:
         return "not_rolled_back"
     return "superseded"

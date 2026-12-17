@@ -169,6 +169,13 @@ def _rollback_error(
             f"Error: {op} failed and the rollback failed too; {source_file} may still hold "
             f"the partial {op} (see the server log): {exc}"
         )
+    if outcome is RestoreOutcome.restored_unverified:
+        return (
+            f"Error: {op} failed and wrote the pre-image back to {source_file}, but file "
+            "identity was unavailable so which file was restored could not be verified "
+            f"(if another process replaced it, the moved file may still hold the partial {op}): "
+            f"{exc}"
+        )
     return f"Error: {op} failed and rolled back: {exc}"
 
 
@@ -931,11 +938,12 @@ async def _mutate_file_and_reindex(
                 # store failure was a permanent one, and a retry is exactly the
                 # right response to it.
                 #
-                # Gated on the outcome (#2347): "retryable" is a claim that the
-                # pre-state is back. Where the source was removed, replaced, or the
-                # restore failed, a retry answers something unrelated — "not found",
-                # or #2346's degraded refusal — and the caller never learns what
-                # actually happened to its file. Those say so in the result string.
+                # Gated on the outcome (#2347, #4057): "retryable" is a claim that the
+                # pre-state is back. Where the source was removed, replaced, restored
+                # without identity verification, or the restore failed, a retry answers
+                # something unrelated — "not found", or #2346's degraded refusal — and
+                # the caller never learns what actually happened to its file. Those say
+                # so in the result string.
                 raise
             return None, _rollback_error(
                 op, source_file, exc, outcome, reconciled=reconciled, held=held
