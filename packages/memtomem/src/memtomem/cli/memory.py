@@ -662,7 +662,7 @@ async def _recall(
         scope_filter = ScopeFilter.parse(effective_scope)
         from memtomem.runtime.project_context import _resolve_project_context_root
 
-        project_context_root = _resolve_project_context_root(comp)
+        project_context_root = _resolve_project_context_root(comp, scope=effective_scope)
         chunks = await comp.storage.recall_chunks(
             since=since_dt,
             until=until_dt,

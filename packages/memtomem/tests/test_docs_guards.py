@@ -1788,7 +1788,7 @@ _PRIOR_RELEASE_MENTIONS: tuple[tuple[str, str | None, str], ...] = (
     ),
     (
         "docs/guides/configuration.md",
-        "the `mm init` of memtomem 0.7.2 and earlier did not",
+        "entries created by `mm init` in memtomem 0.7.2 or earlier",
         "last release whose mm init wrote no MEMTOMEM_EXTRA_TOOLS (#2970)",
     ),
     (
@@ -2428,14 +2428,14 @@ def _heading_section(text: str, heading: str) -> str:
     return "\n".join(lines[start + 1 : end])
 
 
-_PY312_NEEDS = "a Python 3.12 that uv can find or download"
+_PY312_NEEDS = "a copy of Python 3.12 that uv can find or download"
 _PY312_NEEDS_KO = "uv가 찾거나 내려받을 수 있는 Python 3.12"
-_PY312_INSTALL = "install a Python 3.12"
+_PY312_INSTALL = "install Python 3.12"
 _PY312_INSTALL_KO = "Python 3.12를 설치"
 _PY313_TOOL_INSTALL = "uv tool install --python 3.13"
 # 3.13 is an example: a machine that has only 3.14 needs its own version there.
 _PY313_REMEDY = (_PY313_TOOL_INSTALL, "with your version in place of `3.13`")
-_PY312_OFFLINE = "an offline uv cannot download"
+_PY312_OFFLINE = "when offline, uv cannot download"
 _PY312_OFFLINE_KO = "오프라인인 uv도 Python을 내려받을"
 
 
@@ -4538,6 +4538,30 @@ class TestKoreanKeywordSearchGuide:
                 f"{warning} is not checked before the rebuild"
             )
         assert -1 < repair.find("`search.tokenizer` set to `kiwipiepy`") < rebuild
+
+    def test_the_hermes_readme_counts_a_pending_switch_to_kiwi_as_affected(self) -> None:
+        from memtomem.server.tools.status_config import _tokenizer_warning
+
+        storage = types.SimpleNamespace(
+            fts_tokenizer="unicode61", fts_tokenizer_effective="unicode61"
+        )
+        warning = _tokenizer_warning("kiwipiepy", storage)
+        assert warning is not None and warning["kind"] == "tokenizer_switch_pending"
+        text = _read(_REPO_ROOT / "packages/memtomem-hermes-plugin/README.md")
+        section = text.split("## Korean keyword search\n", 1)[1].split("\n## ", 1)[0]
+        check = " ".join(
+            section.split("Ask Hermes for memtomem status", 1)[1].split("\n\n")[0].split()
+        )
+        assert (
+            "When it shows `search.tokenizer` as `kiwipiepy`, either of these warnings means "
+            "this server is affected: `tokenizer_fallback` or `tokenizer_switch_pending`."
+        ) in check
+        # The README may describe the warning only by what its detail says on such a store.
+        state = "backend is still set to"
+        assert state in warning["detail"] and state in check
+        for absent in ("fallen back", "cannot be found"):
+            assert absent not in warning["detail"]
+            assert absent not in check
 
     def test_the_reconcile_rows_name_real_doctor_choices(self) -> None:
         rows = self._host_rows()

@@ -121,10 +121,10 @@ server has no Kiwi morphological tokenizer. If your store is set to
 falls back to `unicode61` and keeps indexing. One keyword index then holds two token
 forms, and a Korean query with a particle or an ending, such as `예산을` or `결정했다`,
 misses the notes that were indexed the other way. A bare stem such as `예산` still finds
-both, so a quick test can look fine. Ask Hermes for memtomem status: a
-`tokenizer_fallback` warning means this server is affected, and so does a
-`tokenizer_switch_pending` warning whose detail says kiwipiepy has fallen back or its module
-cannot be found.
+both, so a quick test can look fine. Ask Hermes for memtomem status. When it shows
+`search.tokenizer` as `kiwipiepy`, either of these warnings means this server is affected:
+`tokenizer_fallback` or `tokenizer_switch_pending`. The latter means the server's backend is
+still set to another tokenizer.
 
 The steps below are for a store that is already set to `kiwipiepy`: memtomem status shows
 `search.tokenizer:    kiwipiepy`. They do not switch a `unicode61` store, and the rebuild

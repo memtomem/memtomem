@@ -58,7 +58,9 @@ async def _call(
     monkeypatch.setattr(
         search_mod, "_announce_dim_mismatch_once", AsyncMock(return_value=dim_notice)
     )
-    monkeypatch.setattr(search_mod, "_resolve_project_context_root", lambda _app: project_root)
+    monkeypatch.setattr(
+        search_mod, "_resolve_project_context_root", lambda _app, *, scope=None: project_root
+    )
     monkeypatch.setattr(
         search_mod,
         "run_search",

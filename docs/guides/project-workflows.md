@@ -74,13 +74,12 @@ the invocation, as in `s to codex-cli` or `r <handoff-id>`. The target runtime i
 `claude-code`, `codex-cli`, `kimi-code`, `opencode`, `antigravity-cli`,
 `cursor`, or `any` (the default).
 
-**Save** records work that actually happened, so it refuses to run when there
-is nothing observed to record and reports `insufficient_input: work context`
-instead of inventing a checkpoint. It reads the live `git rev-parse HEAD` and
+**Save** requires evidence of completed work. Without it, the workflow
+reports `insufficient_input: work context` and skips the checkpoint. It reads the live `git rev-parse HEAD` and
 `git status --porcelain=v1 --branch`, then writes one record with these fields,
 in this order. The whole record, fence lines included, aims for at most 850 characters,
 with each Korean, Japanese, or Chinese character counted as two, and never more than
-1,200 characters, counted plainly. The target is meant to keep the record in one chunk on a store
+1,200 characters, counted plainly. The target helps keep the record in one chunk on a store
 indexing with an exact token ceiling (384 tokens under `multilingual-e5-small`); it is
 not a guarantee. To fit, Save shortens only prose and moves whole paths out of
 `changed_files` into its omitted count. The ids, the root, the commit, the worktree
@@ -192,9 +191,9 @@ detected.
 **Backfill.** When more than ten commits land between two runs, `incremental`
 never sees the excess. `backfill` reaches back to the latest 100: it lists their
 SHAs, asks the coverage tool slice by slice (ten at a time) which ones no run has
-recorded, and reads a slice's unreviewed commits one commit at a time. The first
-slice in which at least one of those reads can be used is the one it reviews; a slice whose unreviewed commits
-all fail to read is reported and passed over. It reviews at most one slice per run,
+recorded, and reads a slice's unreviewed commits one commit at a time. It reviews the first
+slice with at least one readable unreviewed commit. If it cannot read any
+unreviewed commits in a slice, it reports that slice and skips it. It reviews at most one slice per run,
 records exactly the commits it read and reviewed, and reports
 the positions it checked, the ones it left unchecked, and any commit whose read it
 could not use. Run it again to reach the next slice. Commits deeper than 100 are out
@@ -220,7 +219,7 @@ character counted as two, so that a store indexing with an exact token ceiling (
 tokens under `multilingual-e5-small`) usually keeps it in one chunk. Only the prose is
 shortened to fit, never a required citation or a verbatim path, symbol, command
 or quote; an item that still does not fit is written anyway and, once `mem_add`
-confirms the write, reported as over the limit with its weighted count. Each item carries the tags `memory-update`, `memory-update-item`, the
+confirms the write, reported as over the limit with its weighted count. Each item has the tags `memory-update`, `memory-update-item`, the
 kind, `from-<runtime>`, and `git-head-<sha>`. Items land in the project tier;
 only a personal preference you explicitly asked to keep across projects goes to
 user scope.

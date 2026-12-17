@@ -767,10 +767,10 @@ async def test_held_source_releases_when_reindex_commits_despite_summary_failure
 
     original_read = engine_mod._read_source_bytes
 
-    def fail_read(source):
+    def fail_read(source, **kwargs):
         if source == path:
             raise PermissionError(13, "Permission denied", str(source))
-        return original_read(source)
+        return original_read(source, **kwargs)
 
     with monkeypatch.context() as m:
         m.setattr(engine_mod, "_read_source_bytes", fail_read)

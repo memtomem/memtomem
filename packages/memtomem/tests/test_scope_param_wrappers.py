@@ -100,7 +100,9 @@ def _recall_app(monkeypatch) -> MagicMock:
     app.storage.recall_chunks = AsyncMock(return_value=[])
     app.storage.count_chunks_by_ns_prefix_detail = AsyncMock(return_value=(0, {}))
     monkeypatch.setattr(recall_mod, "_get_app_initialized", AsyncMock(return_value=app))
-    monkeypatch.setattr(search_mod, "_resolve_project_context_root", lambda _app: Path("/proj"))
+    monkeypatch.setattr(
+        search_mod, "_resolve_project_context_root", lambda _app, *, scope=None: Path("/proj")
+    )
     return app
 
 
@@ -177,7 +179,9 @@ class TestScopeReachesTheActingLayer:
         monkeypatch.setattr(
             ask_mod, "_get_app_initialized", AsyncMock(return_value=_fake_app("ambient-ns"))
         )
-        monkeypatch.setattr(ask_mod, "_resolve_project_context_root", lambda _app: Path("/proj"))
+        monkeypatch.setattr(
+            ask_mod, "_resolve_project_context_root", lambda _app, *, scope=None: Path("/proj")
+        )
 
         await ask_mod.mem_ask(
             question="hello", scope=scope, as_of="2026-01-01", ctx=SimpleNamespace()
@@ -200,7 +204,7 @@ class TestScopeReachesTheActingLayer:
         app.search_pipeline.search = AsyncMock(return_value=([], RetrievalStats()))
         monkeypatch.setattr(temporal_mod, "_get_app_initialized", AsyncMock(return_value=app))
         monkeypatch.setattr(
-            temporal_mod, "_resolve_project_context_root", lambda _app: Path("/proj")
+            temporal_mod, "_resolve_project_context_root", lambda _app, *, scope=None: Path("/proj")
         )
 
         await temporal_mod.mem_timeline(topic="hello", scope=scope, ctx=SimpleNamespace())
@@ -224,7 +228,9 @@ class TestScopeReachesTheActingLayer:
         app = _fake_app()
         app.storage.search_entities = AsyncMock(return_value=[])
         monkeypatch.setattr(entity_mod, "_get_app_initialized", AsyncMock(return_value=app))
-        monkeypatch.setattr(entity_mod, "_resolve_project_context_root", lambda _app: Path("/proj"))
+        monkeypatch.setattr(
+            entity_mod, "_resolve_project_context_root", lambda _app, *, scope=None: Path("/proj")
+        )
 
         await entity_mod.mem_entity_search(value="hello", scope=scope, ctx=SimpleNamespace())
 
@@ -241,7 +247,9 @@ class TestScopeReachesTheActingLayer:
         app = _fake_app()
         app.storage.search_entities = AsyncMock(return_value=[])
         monkeypatch.setattr(entity_mod, "_get_app_initialized", AsyncMock(return_value=app))
-        monkeypatch.setattr(entity_mod, "_resolve_project_context_root", lambda _app: Path("/proj"))
+        monkeypatch.setattr(
+            entity_mod, "_resolve_project_context_root", lambda _app, *, scope=None: Path("/proj")
+        )
 
         await entity_mod.mem_entity_search(value="hello", ctx=SimpleNamespace())
 
@@ -260,7 +268,9 @@ class TestScopeReachesTheActingLayer:
         app = _fake_app()
         app.search_pipeline.search = AsyncMock(return_value=([], RetrievalStats()))
         monkeypatch.setattr(temporal_mod, "_get_app_initialized", AsyncMock(return_value=app))
-        monkeypatch.setattr(temporal_mod, "_resolve_project_context_root", lambda _app: None)
+        monkeypatch.setattr(
+            temporal_mod, "_resolve_project_context_root", lambda _app, *, scope=None: None
+        )
 
         await temporal_mod.mem_timeline(topic="hello", scope=typed, ctx=SimpleNamespace())
 
@@ -273,7 +283,9 @@ class TestScopeReachesTheActingLayer:
         core = AsyncMock(return_value=([], RetrievalStats(), []))
         monkeypatch.setattr(ask_mod, "run_search", core)
         monkeypatch.setattr(ask_mod, "_get_app_initialized", AsyncMock(return_value=_fake_app()))
-        monkeypatch.setattr(ask_mod, "_resolve_project_context_root", lambda _app: None)
+        monkeypatch.setattr(
+            ask_mod, "_resolve_project_context_root", lambda _app, *, scope=None: None
+        )
 
         await ask_mod.mem_ask(question="hello", scope=typed, ctx=SimpleNamespace())
 
@@ -286,7 +298,9 @@ class TestScopeReachesTheActingLayer:
         app = _fake_app()
         app.storage.search_entities = AsyncMock(return_value=[])
         monkeypatch.setattr(entity_mod, "_get_app_initialized", AsyncMock(return_value=app))
-        monkeypatch.setattr(entity_mod, "_resolve_project_context_root", lambda _app: None)
+        monkeypatch.setattr(
+            entity_mod, "_resolve_project_context_root", lambda _app, *, scope=None: None
+        )
 
         await entity_mod.mem_entity_search(value="hello", scope=typed, ctx=SimpleNamespace())
 
@@ -343,7 +357,7 @@ async def _run_ask(monkeypatch, results, *, stats=None, announcer=None):
         AsyncMock(return_value=(results, stats or RetrievalStats(), [_HINT])),
     )
     monkeypatch.setattr(ask_mod, "_get_app_initialized", AsyncMock(return_value=_fake_app()))
-    monkeypatch.setattr(ask_mod, "_resolve_project_context_root", lambda _app: None)
+    monkeypatch.setattr(ask_mod, "_resolve_project_context_root", lambda _app, *, scope=None: None)
     if announcer is not None:
         monkeypatch.setattr(ask_mod, "_announce_dim_mismatch_once", announcer)
 
