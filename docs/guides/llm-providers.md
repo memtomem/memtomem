@@ -1,6 +1,6 @@
 # LLM Providers
 
-memtomem can optionally use an LLM to enhance several features. LLM is **disabled by default** — all core functionality (search, indexing, tagging) works without it.
+Search, indexing, and tagging work without an LLM. You can enable one for the features below. LLM support is **disabled by default**.
 
 > **A hosted LLM receives your note text.** When the configured endpoint is a hosted service
 > (Anthropic, OpenAI, OpenRouter, or any server not on your machine), the features below send
@@ -106,7 +106,7 @@ export MEMTOMEM_LLM__API_KEY=sk-ant-...
 
 ## OpenAI-Compatible Endpoints
 
-The `openai` provider works with **any server** that implements `/v1/chat/completions` — not just OpenAI's cloud API. Set `MEMTOMEM_LLM__PROVIDER=openai` and point `MEMTOMEM_LLM__BASE_URL` at your server.
+The `openai` provider works with **any server** that implements `/v1/chat/completions`, including OpenAI’s cloud API. Set `MEMTOMEM_LLM__PROVIDER=openai` and point `MEMTOMEM_LLM__BASE_URL` at your server.
 memtomem adds the `/v1/chat/completions` path itself, so give the server's root; an address
 ending in `/v1`, as these servers print it, also works, because memtomem drops that one
 trailing `/v1` before adding its own path.

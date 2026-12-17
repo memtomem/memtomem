@@ -3590,7 +3590,8 @@ def test_project_workflows_guide_matches_the_workflow_contract() -> None:
         "최대 1,200자(가중 없이 셈)를 넘지 않습니다" in ko_guide
     ), (target, weight)
     assert "레코드는 펜스 줄을 포함한 전체를 기준으로," in ko_guide
-    assert "한 chunk에 들어가도록 하기 위한 목표이며 보장은 아닙니다" in ko_guide
+    assert "기록을 한 청크에 담기 위한 기준입니다" in ko_guide
+    assert "목표를 지켜도 기록이 여러 청크로 나뉠 수 있습니다" in ko_guide
     assert "필드 한도와 1,200자를 지키면 목표를 넘더라도 저장하고" in ko_guide
     assert "지킬 수 없으면 저장하지 않고 걸리는 값을 알립니다" in ko_guide
     assert "- `mem_add` 결과에 나온 `Entry chunks` 값" in ko_guide

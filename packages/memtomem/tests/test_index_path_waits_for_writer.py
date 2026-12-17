@@ -208,10 +208,10 @@ async def test_a_read_failure_is_held_once_the_owner_finishes(
     await _indexed(engine, path)
     real_read = engine_mod._read_source_bytes
 
-    def read(source):
+    def read(source, **kwargs):
         if source == path:
             raise OSError(errno.EIO, "stale mount")
-        return real_read(source)
+        return real_read(source, **kwargs)
 
     monkeypatch.setattr(engine_mod, "_read_source_bytes", read)
     owner = _Owner(components.storage)

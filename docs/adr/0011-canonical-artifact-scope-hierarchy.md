@@ -826,6 +826,10 @@ explicitly:
 - **Explicit `--scope=project_shared` from no-project-context:**
   unions every `project_root`'s shared rows — a deliberate
   cross-project search. Document this is intentional, not accidental.
+  It requires knowing that the caller is outside every project: when the
+  caller's directory cannot be resolved (deleted, a symlink loop, not
+  accessible) while projects are registered, a filter that reaches a
+  project tier is refused instead (#4050).
 
 A scope-context SQL fragment is **always** appended to
 `bm25_search` / `dense_search` / `recall_chunks`, even when

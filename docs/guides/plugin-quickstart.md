@@ -94,20 +94,23 @@ uvx --python 3.12 --from 'memtomem[onnx]==0.7.18' mm init --preset minimal --non
 uvx --python 3.12 --from 'memtomem[onnx]==0.7.18' mm status
 ```
 
-These commands and the plugin's own server launch pass `--python 3.12`, so
-they need a Python 3.12 that uv can find or download; by default uv downloads
-one when it finds none. Where uv may not download Python on its own
-(`python-downloads = "never"` or `"manual"` in its configuration), a machine
-with only a newer Python stops with `No interpreter found for Python 3.12`, and
-the plugin's server does not start either. An offline uv cannot download one
-either: with the packages already cached, the plugin's server still does not
-start unless a Python 3.12 was installed beforehand. Install a Python 3.12
-first (`uv python install 3.12` downloads one under `"manual"`, not under
-`"never"`), or skip the plugin: follow the
-[Getting Started Quickstart](getting-started.md#quickstart), which installs
-memtomem with the Python you have and sets up the store (if you already have
-saved memories or settings, run only its install command), then register
-`memtomem-server` as [MCP clients](mcp-clients.md) shows for your tool.
+These commands and the plugin server use `--python 3.12`. They require
+a copy of Python 3.12 that uv can find or download. By default, uv downloads
+it if needed.
+
+If you have only a newer version and set `python-downloads = "never"` or
+`"manual"`, uv reports `No interpreter found for Python 3.12` and the
+plugin server won’t start. When offline, uv cannot download Python even if
+the packages are already cached.
+
+Install Python 3.12 first. The command `uv python install 3.12` can download
+it with `"manual"` but not with `"never"`.
+
+To use your installed Python version without the plugin, follow the
+[Getting Started Quickstart](getting-started.md#quickstart). If you already
+have saved memories or settings, run only the install command. Then follow
+the [MCP clients](mcp-clients.md) instructions for your tool to register
+`memtomem-server`.
 
 `--mcp skip` leaves other clients' settings alone, because the plugin in the
 next step provides the MCP connection. The command installs the ONNX
@@ -357,8 +360,9 @@ when they use the default user memory.
 2. Check the database path in Codex's `$memtomem-status`.
 3. If the paths match, search in one tool for the personal preference you saved in the other.
 
-Project memories also need the same project root and scope, not just the same
-database path. This is not cloud sync; to use another computer, set up
+For project memories, both tools must use the same database path, project
+root, and scope. memtomem does not provide automatic cloud sync. To use
+another computer, set up
 [Multi-device sync](multi-device-sync.md) separately.
 
 ## Three uses for your first week

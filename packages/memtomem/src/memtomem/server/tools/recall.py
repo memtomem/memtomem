@@ -110,7 +110,7 @@ async def mem_recall(
         system_prefixes=tuple(app.config.search.system_namespace_prefixes),
     )
     scope_filter = ScopeFilter.parse(scope)
-    project_context_root = _resolve_project_context_root(app)
+    project_context_root = _resolve_project_context_root(app, scope=scope)
     chunks = await app.storage.recall_chunks(
         since=since_dt,
         until=until_dt,
