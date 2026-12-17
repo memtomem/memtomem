@@ -838,9 +838,10 @@ class FileWatcher:
         watches them under. A root absent at an earlier start was watched by what
         its path resolved to then; if it has since appeared as a symlink, that is
         not its key now. So each root also counts with only its parent resolved,
-        and as configured. A root with several missing levels that come back as
-        links can still have another spelling; its rows wait until a start finds
-        one of these.
+        and as configured, unless that contains ``..``: after a link, dropping it
+        as text names another directory. A root with several missing levels that
+        come back as links can still have another spelling; its rows wait until a
+        start finds one of these.
         """
         spellings: set[str] = set()
         for configured, watched in zip(
@@ -852,7 +853,9 @@ class FileWatcher:
             # The parent as written, not ``abspath``'s: ``link/..`` is the parent
             # of the link's target.
             parent_resolved = resolve_path(spelled.parent) / spelled.name
-            spellings |= {str(watched), str(parent_resolved), os.path.abspath(spelled)}
+            spellings |= {str(watched), str(parent_resolved)}
+            if ".." not in spelled.parts:
+                spellings.add(os.path.abspath(spelled))
         return tuple(fold_path_form(s).casefold().rstrip(os.sep) + os.sep for s in spellings)
 
     async def _replay_deferred_edits(self, roots: tuple[str, ...]) -> None:

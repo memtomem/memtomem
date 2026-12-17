@@ -756,6 +756,51 @@ async def test_an_absent_root_keeps_its_rows(stack, tmp_path):
     assert await _rows(comp) == [absent / "note.md"]
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="creating a symlink needs a privilege there")
+async def test_dotdot_after_a_link_does_not_admit_the_directory_it_reads_like(stack, tmp_path):
+    """``a/link/../vault`` is not ``a/vault``: a row there belongs to another watcher."""
+    comp, _ = stack
+    base = tmp_path.resolve()
+    (base / "a").mkdir()
+    (base / "b" / "c").mkdir(parents=True)
+    (base / "b" / "vault").mkdir()
+    (base / "a" / "link").symlink_to(base / "b" / "c", target_is_directory=True)
+    comp.config.indexing.memory_dirs = [base / "a" / "link" / ".." / "vault"]
+    other, own = base / "a" / "vault" / "note.md", base / "b" / "vault" / "note.md"
+    await comp.storage.defer_reindexes([other, own])
+
+    watcher = _watcher(comp)
+    watcher._watch_root_ids = watcher_module._watch_root_identities(watcher._configured_roots())
+    await watcher._replay_deferred_edits(watcher._present_root_prefixes())
+    assert watcher._queue.get_nowait() == own
+    assert watcher._queue.empty()
+
+
+async def test_replay_does_not_wait_for_a_busy_writer(stack):
+    """Nothing repeats a replay that gave up, so it must not depend on the writer."""
+    comp, mem_dir = stack
+    note = mem_dir / "note.md"
+    await comp.storage.defer_reindexes([note])
+    watcher = _watcher(comp)
+    watcher._watch_root_ids = watcher_module._watch_root_identities([mem_dir])
+    owned, release = asyncio.Event(), asyncio.Event()
+
+    async def own_the_writer() -> None:
+        async with comp.storage.transaction():
+            owned.set()
+            await release.wait()
+
+    owner = asyncio.create_task(own_the_writer())
+    await asyncio.wait_for(owned.wait(), _WAIT_S)
+    try:
+        replay = watcher._replay_deferred_edits(watcher._present_root_prefixes())
+        await asyncio.wait_for(replay, 2.0)
+        assert watcher._queue.get_nowait() == note
+    finally:
+        release.set()
+        await owner
+
+
 async def test_a_name_sqlite_cannot_store_does_not_block_the_others(stack):
     comp, mem_dir = stack
     note = mem_dir / "note.md"

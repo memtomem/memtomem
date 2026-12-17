@@ -7,11 +7,10 @@ from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path
 
-from memtomem.storage.base import WRITER_WAIT_S
-
 
 class DeferredReindexMixin:
-    """Mixin providing the watcher's deferred edits. Requires self._get_db().
+    """Mixin providing the watcher's deferred edits. Requires self._get_db()
+    and self._lease_read_db().
 
     ``path`` is the path the file event named, not a stored source key: a retry
     has to see the same leaf the event did, link or not. A row says nothing
@@ -40,14 +39,18 @@ class DeferredReindexMixin:
         return token
 
     async def get_deferred_reindexes(self) -> list[tuple[Path, str]]:
-        """The recorded paths with their tokens, oldest first."""
-        db = await self._get_db_after_wait(wait=WRITER_WAIT_S)
-        return [
-            (Path(path), token)
-            for path, token in db.execute(
-                "SELECT path, token FROM deferred_reindexes ORDER BY deferred_at, path"
-            )
-        ]
+        """The recorded paths with their tokens, oldest first.
+
+        Read from the pool, like the pending source checks: a watcher reads this
+        once per start, and must not lose its turn to a busy writer.
+        """
+        async with self._lease_read_db() as db:
+            return [
+                (Path(path), token)
+                for path, token in db.execute(
+                    "SELECT path, token FROM deferred_reindexes ORDER BY deferred_at, path"
+                )
+            ]
 
     async def clear_deferred_reindexes(self, settled: Iterable[tuple[Path, str]]) -> None:
         """Delete each path's row if it still carries the given token.
