@@ -98,9 +98,16 @@ varied headings and other candidates competing for the same search slots.
 Use the warning to point out likely re-posts and very close edits. Keep
 the shared dense cutoff at **0.85**. Also warn when an untagged entry in
 the visible neighbours has exactly the submitted body after removing the
-generated heading and timestamp. This check uses the candidates already
-returned for the write. It cannot find a copy outside the neighbour window.
-The reported score remains the actual SQLite score.
+generated heading and timestamp. A leading `## ` in the submission supplies
+the title just as it does when writing the entry.
+
+For a matching opening chunk below the cutoff, inspect the next indexed
+chunk in the same source. The fallback accepts the end of the file or a
+distinct level-one or level-two heading. It skips a continuation under
+the same heading or a subsection such as `### Exceptions`. This conservative
+rule can miss consecutive entries with the same title. Only candidates
+already returned for the write are eligible. The reported score remains
+the actual SQLite score.
 
 Run `uv run --frozen python tools/retrieval-eval/measure_mem_add.py` with
 both ONNX models cached or network access available. The runner uses the

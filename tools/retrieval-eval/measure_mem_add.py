@@ -91,7 +91,9 @@ async def measure(root: Path, model: str, dimension: int) -> None:
                 key = group["language"], label
                 scores[key].append(match.score)
                 body = block.split("\n\n", 2)[2].strip()
-                if match.score >= _DUPLICATE_DENSE_MIN or _is_repost(match.chunk.content, body):
+                if match.score >= _DUPLICATE_DENSE_MIN or await _is_repost(
+                    comp.storage, match.chunk, body
+                ):
                     warnings[key] += 1
     finally:
         await close_components(comp)

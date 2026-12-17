@@ -87,6 +87,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
 
     from memtomem.models import Chunk, ChunkMetadata, IndexingStats
+    from memtomem.storage.base import StorageBackend
     from memtomem.tools.memory_writer import Appended, JudgedSource, PreImage, Rewrite
 
 logger = logging.getLogger(__name__)
@@ -107,13 +108,45 @@ _DUPLICATE_DENSE_MIN = 0.85
 _DUPLICATE_PROBES = 8
 
 
-def _is_repost(stored: str, body: str) -> bool:
-    """Compare a complete untagged mem_add block, ignoring only its generated header."""
+def _matches_entry_body(stored: str, body: str) -> bool:
+    """Match one stored chunk after the generated untagged entry header."""
     # Bounded chunking can move the heading into retrieval_context.
     header = re.match(
         r"(?:## [^\n]+\n\n)?> created: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+00:00\n\n", stored
     )
     return header is not None and stored[header.end() :] == body
+
+
+async def _is_repost(storage: StorageBackend, chunk: Chunk, body: str) -> bool:
+    """Check the entry boundary only for a matching opening chunk."""
+    if not body or not _matches_entry_body(chunk.content, body):
+        return False
+
+    # A subsection or a split paragraph may continue the same entry. Inspect
+    # only the physical successor's heading, never expose it or use the
+    # visibility counts. An anchor lost to reindexing is inconclusive.
+    windows = await storage.get_context_windows(
+        chunk.metadata.source_file,
+        [chunk.id],
+        1,
+        ns_filter=None,
+        system_prefixes=(),
+        scope_filter=None,
+        project_context_root=None,
+        as_of_unix=None,
+        hide_unavailable=True,
+    )
+    window = windows.get(chunk.id)
+    if window is None:
+        return False
+    if not window.after:
+        return True
+    following = window.after[0].metadata.heading_hierarchy
+    return (
+        bool(following)
+        and following != chunk.metadata.heading_hierarchy
+        and following[-1].startswith(("# ", "## "))
+    )
 
 
 def _degraded_source_error(chunk_id: str) -> str:
@@ -1311,7 +1344,7 @@ async def _mem_add_core(
     from datetime import datetime, timezone
 
     from memtomem import privacy
-    from memtomem.tools.memory_writer import append_entry
+    from memtomem.tools.memory_writer import _split_leading_h2, append_entry
 
     app = await _get_app_initialized(ctx)
 
@@ -1841,14 +1874,17 @@ async def _mem_add_core(
             )
             # Compare only neighbours that passed the same visibility and self filters.
             body = content.strip()
-            dupes = [
-                n
-                for n in similar
-                if n.score >= _DUPLICATE_DENSE_MIN or _is_repost(n.chunk.content, body)
-            ]
+            if body.startswith("## "):
+                _, body = _split_leading_h2(body)
+            dupes = []
+            for n in similar:
+                if n.score >= _DUPLICATE_DENSE_MIN or await _is_repost(app.storage, n.chunk, body):
+                    dupes.append(n)
+                    if len(dupes) == 3:
+                        break
             if dupes:
                 result += "\n\n⚠ Similar memories found:"
-                for d in dupes[:3]:
+                for d in dupes:
                     preview = d.chunk.content[:80].replace("\n", " ")
                     result += f"\n  - (dense {d.score:.2f}) {preview}..."
     except Exception:

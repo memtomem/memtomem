@@ -38,11 +38,13 @@ def test_ingress_pairs_keep_heading_and_timestamp(calibration):
 
 @pytest.mark.parametrize("keep_heading", [True, False])
 def test_repost_checks_the_whole_body(calibration, keep_heading):
+    from memtomem.server.tools.memory_crud import _matches_entry_body
+
     body = "> A quoted paragraph.\n\nThe next paragraph stays in the comparison."
     stored = calibration.entry("Original title", body).strip()
     if not keep_heading:
         stored = stored.partition("\n\n")[2]
-    assert calibration._is_repost(stored, body)
-    assert not calibration._is_repost(stored, body.split("\n\n")[1])
-    assert not calibration._is_repost(stored + " More.", body)
-    assert not calibration._is_repost(stored.replace("created:", "comment:"), body)
+    assert _matches_entry_body(stored, body)
+    assert not _matches_entry_body(stored, body.split("\n\n")[1])
+    assert not _matches_entry_body(stored + " More.", body)
+    assert not _matches_entry_body(stored.replace("created:", "comment:"), body)
