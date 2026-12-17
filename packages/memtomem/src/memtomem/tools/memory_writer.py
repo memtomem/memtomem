@@ -55,6 +55,9 @@ class RestoreOutcome(StrEnum):
     restored = "restored"
     """The source was still the file that was read, and holds its pre-image again."""
 
+    restored_unverified = "restored_unverified"
+    """The pre-image was written back, but file identity was unavailable, so whether the path still held the same file could not be verified."""
+
     source_removed = "source_removed"
     """The source (or a parent component) was gone — nothing was recreated."""
 
@@ -2000,10 +2003,12 @@ def restore_pre_image_quietly(file_path: Path, pre_image: PreImage) -> RestoreOu
     refusing it.
 
     Where the filesystem cannot answer identity (``PreImage.identity is None``)
-    the restore proceeds on existence alone. Refusing there would leave the
+    the restore proceeds on existence alone and returns
+    :attr:`RestoreOutcome.restored_unverified`. Refusing there would leave the
     caller's own half-applied mutation on disk — a certain corruption traded for
     a hypothetical one — and resurrection, the defect this closes, is already
-    ruled out by the open.
+    ruled out by the open; returning ``restored_unverified`` stops callers from
+    claiming a verified rollback (#4057).
 
     Symlinks are deliberately followed on both reads (no ``O_NOFOLLOW``): a
     symlinked memory file works today, and the identity compared is the target's
@@ -2058,4 +2063,8 @@ def restore_pre_image_quietly(file_path: Path, pre_image: PreImage) -> RestoreOu
     except Exception:  # noqa: BLE001 - reported, never raised over the body's error
         logger.warning("restoring %s failed while unwinding an error", file_path, exc_info=True)
         return RestoreOutcome.failed
-    return RestoreOutcome.restored
+    return (
+        RestoreOutcome.restored_unverified
+        if pre_image.identity is None
+        else RestoreOutcome.restored
+    )

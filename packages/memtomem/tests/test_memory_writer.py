@@ -445,15 +445,32 @@ class TestRestorePreImage:
     def test_it_restores_on_existence_alone_when_identity_is_unanswerable(self, tmp_path):
         # st_ino == 0: the filesystem cannot answer identity. Restoring anyway
         # beats leaving the caller's half-applied mutation on disk; resurrection
-        # is already ruled out by the open.
+        # is already ruled out by the open, and the outcome tells callers
+        # file identity could not be verified (#4057).
         src = tmp_path / "n.md"
         src.write_bytes(b"before\n")
         pre = read_pre_image(src)
         blind = type(pre)(data=pre.data, identity=None)
         src.write_bytes(b"mutated\n")
 
-        assert restore_pre_image_quietly(src, blind) is RestoreOutcome.restored
+        assert restore_pre_image_quietly(src, blind) is RestoreOutcome.restored_unverified
         assert src.read_bytes() == b"before\n"
+
+    def test_it_reports_restored_unverified_after_move_and_replace_without_identity(self, tmp_path):
+        src = tmp_path / "n.md"
+        src.write_bytes(b"before\n")
+        pre = read_pre_image(src)
+        blind = type(pre)(data=pre.data, identity=None)
+        src.write_bytes(b"mutated\n")
+        moved = tmp_path / "moved.md"
+        os.replace(src, moved)
+        replacement = tmp_path / "replacement.md"
+        replacement.write_bytes(b"somebody else's file\n")
+        os.replace(replacement, src)
+
+        assert restore_pre_image_quietly(src, blind) is RestoreOutcome.restored_unverified
+        assert src.read_bytes() == b"before\n"
+        assert moved.read_bytes() == b"mutated\n"
 
     def test_it_does_not_restore_over_a_removed_source_without_identity(self, tmp_path):
         src = tmp_path / "n.md"
