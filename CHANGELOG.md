@@ -73,6 +73,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   also refuses a pid whose lock files record one old and one new token, as for any two tokens
   that differ.
 
+- **The file watcher retries an edit whose embedding failed with a retryable error.** The
+  index pass reports such a failure without raising, so the watcher logged the edit as
+  `Auto-reindexed`, did not retry it and did not record it for the next start: it stayed out
+  of the index until the file changed again. The watcher now retries it with its usual
+  backoff, and stops after three passes that each report a retryable error; an edit still
+  failing then is retried at the next start if the watcher could record it. A retryable
+  failure of the AI summary refresh is retried the same way. (#4218)
+
 - **Settings → Reset can clear a `supported_extensions` override when a `config.d` fragment
   sets the list to `[]`.** Saving after Reset was refused with "at least one extension is
   required", so only `mm config unset` could remove the override. Saving now removes it from
