@@ -1416,6 +1416,12 @@ def test_handoff_workflow_pins_sequential_project_local_contract() -> None:
         "Keep file paths, code symbols, command strings, GitHub issue and pull request "
         "references, and direct quotes of the user verbatim",
         "(a file path, code symbol, command string, GitHub reference, or direct quote of the user)",
+        # Save must write `next_action`'s GitHub reference bare so Resume step 7's
+        # whitespace-delimited parser can match it (#3572).
+        "In `next_action`, write any GitHub issue or pull request reference bare as "
+        "`<owner>/<repo>#<number>` or a full issue or pull request URL — unwrapped, "
+        "whitespace-delimited, and not inside backticks or a Markdown link — so Resume step 7 can "
+        "check it.",
         "write the rest in the language this project's existing memories use",
         "inside one fenced ```text block",
         "The fence is load-bearing",

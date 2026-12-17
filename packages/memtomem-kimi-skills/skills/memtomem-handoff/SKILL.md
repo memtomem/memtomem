@@ -126,6 +126,10 @@ they cannot, do not save: a fabricated checkpoint is worse than none — stop an
    neither joined nor left out, so it stops Save the same way. If the raw limits
    cannot be met this way, stop and report which value is in the way instead of calling
    `mem_add`. If they are met but the record is still over the target, save it anyway.
+   In `next_action`, write any GitHub issue or pull request reference bare as
+   `<owner>/<repo>#<number>` or a full issue or pull request URL — unwrapped,
+   whitespace-delimited, and not inside backticks or a Markdown link — so Resume step 7 can
+   check it.
 
    ```text
    handoff_id: <id>
