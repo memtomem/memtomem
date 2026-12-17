@@ -215,6 +215,7 @@ class EmbeddingStatusResponse(BaseModel):
     stored: EmbeddingConfigInfo | None = None
     configured: EmbeddingConfigInfo | None = None
     coverage: EmbeddingCoverage | None = None
+    vector_count: int | None = None
 
 
 class EmbeddingResetResponse(BaseModel):

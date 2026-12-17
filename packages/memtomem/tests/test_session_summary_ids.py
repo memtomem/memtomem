@@ -18,6 +18,7 @@ import contextlib
 import os
 import threading
 import uuid
+from unittest.mock import Mock
 
 import pytest
 
@@ -238,3 +239,54 @@ async def test_a_cancel_keeps_the_sidecar_until_the_write_thread_is_done(
         await task
     assert not lock.locked()
     assert prepared.target.read_text(encoding="utf-8") == prepared.content
+
+    # #3346: the next plain index must not file the summary under default.
+    await app.index_engine.index_file(prepared.target)
+    rows = await _rows(app, prepared)
+    assert {row.metadata.namespace for row in rows} == {prepared.namespace}
+    hidden, _ = await app.search_pipeline.search("zqshort", top_k=10)
+    assert all(r.chunk.metadata.source_file != prepared.target for r in hidden)
+
+
+@pytest.mark.parametrize("fail_unlock", [False, True])
+async def test_cancel_during_archive_index_waits_for_the_index(
+    bm25_only_components, monkeypatch, fail_unlock
+):
+    components, _ = bm25_only_components
+    app = AppContext.from_components(components)
+    prepared = _prepare(app, "zqshort summary body")
+    real_index = app.index_engine.index_file
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    unlock = Mock(side_effect=OSError("unlock failed"))
+
+    async def index_file(*args, **kwargs):
+        started.set()
+        await release.wait()
+        stats = await real_index(*args, **kwargs)
+        if fail_unlock:
+            # Fail only the archive lock release, after indexing has finished.
+            monkeypatch.setattr(_atomic.portalocker, "unlock", unlock)
+        return stats
+
+    monkeypatch.setattr(app.index_engine, "index_file", index_file)
+    task = asyncio.create_task(session._write_summary_archive(app, prepared))
+    await asyncio.wait_for(started.wait(), timeout=10)
+    lock = _atomic._intra_async_lock_for(_atomic.memory_lock_path(prepared.target))
+    try:
+        task.cancel("first")
+        await asyncio.sleep(0)
+        task.cancel("second")
+        await asyncio.sleep(0)
+        assert lock.locked()
+        assert not task.done()
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError) as exc:
+        await task
+    assert exc.value.args == ("first",)
+    if fail_unlock:
+        unlock.assert_called()
+    assert not lock.locked()
+    assert {row.metadata.namespace for row in await _rows(app, prepared)} == {prepared.namespace}

@@ -984,21 +984,33 @@ def _shorten_status_path(path: str, *, home: str | Path | None = None) -> str:
     return f"~{separator}{relative.replace('/', separator)}"
 
 
-def _status_source_entries(paths: list[str], *, group_providers: bool) -> list[tuple[str, int]]:
+def _status_source_entries(
+    paths: list[str],
+    *,
+    group_providers: bool,
+    keep_first: bool = False,
+) -> list[tuple[str, int]]:
     """Return stable display rows paired with the source count each represents."""
     if not group_providers:
         return [(_shorten_status_path(path), 1) for path in paths]
 
     from memtomem.config import categorize_memory_dir
 
-    categories = [categorize_memory_dir(path) for path in paths]
+    entries: list[tuple[str, int]] = []
+    tail = paths
+    if keep_first and paths:
+        # ``memory_dirs[0]`` is the user-tier write destination, so keep it
+        # explicit instead of collapsing it into a provider summary (#3531).
+        entries.append((_shorten_status_path(paths[0]), 1))
+        tail = paths[1:]
+
+    categories = [categorize_memory_dir(path) for path in tail]
     category_counts: dict[str, int] = {}
     for category in categories:
         category_counts[category] = category_counts.get(category, 0) + 1
 
-    entries: list[tuple[str, int]] = []
     emitted_categories: set[str] = set()
-    for path, category in zip(paths, categories, strict=True):
+    for path, category in zip(tail, categories, strict=True):
         count = category_counts[category]
         if category != "user" and count > 1:
             if category in emitted_categories:
@@ -1072,6 +1084,7 @@ def _status_source_lines(
     *,
     group_providers: bool,
     priority_root: str | None = None,
+    keep_first: bool = False,
 ) -> list[StatusLine]:
     """Render one source tier as a count plus a bounded, readable list."""
     header_key = f"{label}:".ljust(17)
@@ -1079,7 +1092,11 @@ def _status_source_lines(
         return [StatusLine("kv", key=header_key, value="0 (none)")]
 
     ordered_paths = _prioritize_status_paths(paths, priority_root)
-    entries = _status_source_entries(ordered_paths, group_providers=group_providers)
+    entries = _status_source_entries(
+        ordered_paths,
+        group_providers=group_providers,
+        keep_first=keep_first,
+    )
     shown = entries[:_MAX_STATUS_SOURCE_ROWS]
     lines = [StatusLine("kv", key=header_key, value=str(len(paths)))]
     lines.extend(StatusLine("source_item", value=f"  - {text}") for text, _ in shown)
@@ -1182,6 +1199,7 @@ def iter_status_lines(data: dict) -> list[StatusLine]:
             "User sources",
             [str(path) for path in cfg.get("memory_dirs", [])],
             group_providers=True,
+            keep_first=True,
         )
     )
     lines.extend(

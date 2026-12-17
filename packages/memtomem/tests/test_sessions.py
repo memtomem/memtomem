@@ -1469,6 +1469,75 @@ class TestSessionSummaryPhaseB:
         assert secret_shaped_bad_id not in caplog.text
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("reindex", ["append", "watcher", "unchanged"])
+    async def test_heading_change_under_recorded_id(self, bm25_only_components, reindex):
+        from memtomem.server.tools.memory_crud import mem_add
+
+        comp, directory = bm25_only_components
+        comp.llm = _FakeLLM()
+        comp.config.session_summary.min_chunks = 1
+        app = AppContext.from_components(comp)
+        ctx = _StubCtx(app)
+        await mem_session_start(ctx=ctx)  # type: ignore[arg-type]
+        sid = app.current_session_id
+        assert sid is not None
+        body = " ".join(f"word{i}" for i in range(260))
+        await mem_add(content="zqone " + body, title="Rejected", tags=["t"], file="a.md", ctx=ctx)  # type: ignore[arg-type]
+        path = directory / "a.md"
+        (original,) = await app.storage.list_chunks_by_source(path)
+        if reindex != "unchanged":
+            text = path.read_text(encoding="utf-8")
+            path.write_text(text.replace("## Rejected", "## Approved"), encoding="utf-8")
+        if reindex == "watcher":
+            await app.index_engine.index_file(path, ingress_guarded=True)
+        else:
+            await mem_add(content="zqtwo " + body, title="Other", tags=["t"], file="a.md", ctx=ctx)  # type: ignore[arg-type]
+
+        chunks = await app.storage.list_chunks_by_source(path)
+        current = next(c for c in chunks if c.id == original.id)
+        assert (current.metadata.heading_hierarchy == original.metadata.heading_hierarchy) == (
+            reindex == "unchanged"
+        )
+        await mem_session_end(ctx=ctx)  # type: ignore[arg-type]
+        row = await app.storage.get_session(sid)
+        if reindex == "unchanged":
+            assert comp.llm.calls
+            assert row["metadata"]["summary_provenance"] == SUMMARY_PROVENANCE_EXACT
+        else:
+            assert not comp.llm.calls
+            assert row["metadata"]["provenance_incomplete"]
+            assert "summary_provenance" not in row["metadata"]
+
+    @pytest.mark.asyncio
+    async def test_repeated_bulk_index_cannot_mask_earlier_heading(self, bm25_only_components):
+        comp, directory = bm25_only_components
+        comp.llm = _FakeLLM()
+        comp.config.session_summary.min_chunks = 1
+        app = AppContext.from_components(comp)
+        ctx = _StubCtx(app)
+        await mem_session_start(ctx=ctx)  # type: ignore[arg-type]
+        sid = app.current_session_id
+        assert sid is not None
+        self._seed_chunks(directory, count=2)
+        await self._index_dir(ctx, directory, namespace=None)
+        path = directory / "auto-00.md"
+        text = path.read_text(encoding="utf-8")
+        path.write_text(text.replace("# Note 0", "# Revised"), encoding="utf-8")
+        await self._index_dir(ctx, directory, namespace=None)
+
+        first, second = [
+            e
+            for e in await app.storage.get_session_events(sid)
+            if e["metadata"].get("provenance") == PROVENANCE_KIND
+        ]
+        assert len(first["chunk_ids"]) == 2
+        assert len(second["chunk_ids"]) == 1
+        assert second["chunk_ids"][0] in first["chunk_ids"]
+        await mem_session_end(ctx=ctx)  # type: ignore[arg-type]
+        assert not comp.llm.calls
+        assert (await app.storage.get_session(sid))["metadata"]["provenance_incomplete"]
+
+    @pytest.mark.asyncio
     async def test_deleted_provenance_id_shortfall_falls_back(self, components, caplog):
         components.llm = _FakeLLM(response="shortfall fallback")
         components.config.session_summary.min_chunks = 1

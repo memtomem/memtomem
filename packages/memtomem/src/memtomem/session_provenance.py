@@ -1,9 +1,42 @@
 """Shared read contract for a session's recorded chunk writes."""
 
+import hashlib
+import json
 from collections.abc import Iterable
 from uuid import UUID
 
+from memtomem.models import Chunk
+
 PROVENANCE_KIND = "write-v1"
+
+
+def chunk_context(chunk: Chunk) -> str:
+    """Bind the body hash to its full heading path, preserving component boundaries."""
+    payload = json.dumps([chunk.content_hash, chunk.metadata.heading_hierarchy])
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def context_digest(contexts: Iterable[str]) -> str:
+    """One fixed-size digest per event over ordered, fixed-width SHA-256 hashes."""
+    return hashlib.sha256("".join(contexts).encode()).hexdigest()
+
+
+def write_contexts_match(events: Iterable[dict], chunks: Iterable[Chunk]) -> bool:
+    """Compare validated writes to the actual summary inputs, in each event's order.
+
+    Older write-v1 events lack the optional digest. Check every newer event,
+    even when another write recorded the same id under a different heading.
+    """
+    current = {chunk.id: chunk_context(chunk) for chunk in chunks}
+    for event in events:
+        meta = event.get("metadata")
+        if not isinstance(meta, dict) or meta.get("provenance") != PROVENANCE_KIND:
+            continue
+        if "context_sha256" in meta:
+            actual = context_digest(current.get(UUID(cid), "") for cid in event["chunk_ids"])
+            if actual != meta["context_sha256"]:
+                return False
+    return True
 
 
 def collect_provenance_chunk_ids(events: Iterable[dict]) -> tuple[list[UUID], str | None]:

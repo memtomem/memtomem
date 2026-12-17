@@ -41,7 +41,11 @@ async def test_lookup_failure_refuses_before_append_and_retry_writes_once(
     comp, mem_dir = bm25_only_components
     await comp.storage.scratch_set("note", MARKER)
 
-    async def unavailable(_source):
+    reached = False
+
+    async def unavailable(_source, *, as_stored=False):
+        nonlocal reached
+        reached = True
         raise RuntimeError("transient read error")
 
     lookup = comp.storage.namespaces_for_source
@@ -49,6 +53,7 @@ async def test_lookup_failure_refuses_before_append_and_retry_writes_once(
     async with _web_client(comp) as client:
         refused = await client.post("/api/scratch/note/promote", json={})
         assert refused.status_code == 503, refused.text
+        assert reached
         assert refused.json()["detail"] == NAMESPACE_LOOKUP_UNAVAILABLE_DETAIL
         assert _markers_on_disk(mem_dir) == 0
         assert (await comp.storage.scratch_get("note"))["promoted"] is False
