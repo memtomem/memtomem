@@ -46,6 +46,7 @@ the rules above did not name, not the rule for the links they did.
 from __future__ import annotations
 
 import logging
+import os
 import sqlite3
 from collections import defaultdict
 from dataclasses import dataclass
@@ -125,6 +126,18 @@ def _keys_with_state(db: sqlite3.Connection) -> set[str]:
     return keys
 
 
+def _policy_links(db: sqlite3.Connection) -> sqlite3.Cursor:
+    """The exact child and parent spellings used by the visibility SQL."""
+    # The origin is a literal, as in ``idx_chunks_policy_source``'s predicate:
+    # SQLite uses a partial index for a literal that matches it, and whether it
+    # does for a bound parameter depends on its version. Both fragments are
+    # module constants; nothing from input.
+    return db.execute(
+        f"SELECT DISTINCT source_file, {policy_parent_sql('source_file')} "  # nosec B608
+        f"FROM chunks WHERE origin = '{ORIGIN_CONSOLIDATION_POLICY}'"
+    )
+
+
 def _cut_linked_keys(db: sqlite3.Connection, keys: set[str]) -> set[str]:
     """Both ends of every link the visibility SQL draws beyond a summary's suffix.
 
@@ -134,15 +147,7 @@ def _cut_linked_keys(db: sqlite3.Connection, keys: set[str]) -> set[str]:
     the one :func:`_root` already keeps inside one family.
     """
     linked: set[str] = set()
-    # The origin is a literal, as in ``idx_chunks_policy_source``'s predicate:
-    # SQLite uses a partial index for a literal that matches it, and whether it
-    # does for a bound parameter depends on its version. Both fragments are
-    # module constants; nothing from input.
-    rows = db.execute(
-        f"SELECT DISTINCT source_file, {policy_parent_sql('source_file')} "  # nosec B608
-        f"FROM chunks WHERE origin = '{ORIGIN_CONSOLIDATION_POLICY}'"
-    )
-    for key, parent in rows:
+    for key, parent in _policy_links(db):
         if parent in keys and key != parent + CONSOLIDATED_SUFFIX:
             linked.update((key, parent))
     return linked
@@ -322,7 +327,7 @@ class SourceKeyLookup:
         self._keys[sqlite_helpers._caseless(key)].add(key)
         self._keys[sqlite_helpers._uppercased(key)].add(key)
 
-    def _refresh(self, db: sqlite3.Connection) -> None:
+    def _refresh(self, db: sqlite3.Connection, *, committed: bool = False) -> None:
         version = db.execute("PRAGMA data_version").fetchone()[0]
         if self._version != version:
             self._keys.clear()
@@ -330,7 +335,7 @@ class SourceKeyLookup:
                 self._remember(key)
             # A scan inside a transaction may omit a key that rollback
             # restores. data_version does not change on a local rollback.
-            self._version = None if db.in_transaction else version
+            self._version = version if committed or not db.in_transaction else None
 
     def _aliases(self, db: sqlite3.Connection, source: str) -> list[str]:
         candidates = self._keys.get(sqlite_helpers._caseless(source), set()) | self._keys.get(
@@ -339,18 +344,35 @@ class SourceKeyLookup:
         candidates.discard(source)
         if not candidates:
             return []
-        # Case alone never proves identity on a case-sensitive volume.
-        folded = {k for k in candidates if sqlite_helpers.fold_path_form(k) == source}
-        aliases = folded.union(sqlite_helpers.source_twins(source, candidates - folded))
-        return [
-            key
-            for key in sorted(aliases)
-            if db.execute("SELECT 1 FROM chunks WHERE source_file=? LIMIT 1", (key,)).fetchone()
-        ]
+        # A legacy spelling may no longer exist. Only a definite absence
+        # permits a Unicode-only match. A link, a different inode or an
+        # inaccessible entry must never be merged on spelling alone.
+        aliases = []
+        identity = sqlite_helpers._source_identity(source)
+        for key in sorted(candidates):
+            if not db.execute(
+                "SELECT 1 FROM chunks WHERE source_file=? LIMIT 1", (key,)
+            ).fetchone():
+                continue
+            try:
+                info = os.lstat(key)
+            except FileNotFoundError:
+                if sqlite_helpers.fold_path_form(key) == source:
+                    aliases.append(key)
+            except (OSError, ValueError):
+                continue
+            else:
+                if identity == (info.st_dev, info.st_ino):
+                    aliases.append(key)
+        return aliases
 
     def snapshot(self, db: sqlite3.Connection, source: str) -> dict[str, StoredSpelling]:
-        self._refresh(db)
-        return _snapshot(db, source, self._aliases(db, source))
+        # Keep discovery, visibility generations and chunk metadata on one
+        # SQLite snapshot. A commit-time check borrows the write transaction.
+        committed = not db.in_transaction
+        with sqlite_helpers.read_snapshot(db):
+            self._refresh(db, committed=committed)
+            return _snapshot(db, source, self._aliases(db, source))
 
     def reject_twins(self, db: sqlite3.Connection, sources: set[str]) -> None:
         """Check a whole import against the same view, including its own inserts."""
@@ -395,11 +417,8 @@ def validate_source_aliases(
         return
     # Never detach a policy summary from the hold that hides it. The startup
     # migration can move whole families, but this pass validated only one file.
-    keys = _keys_with_state(db)
-    if (
-        source.endswith(CONSOLIDATED_SUFFIX)
-        or any(k + CONSOLIDATED_SUFFIX in keys for k in snapshot)
-        or not _cut_linked_keys(db, keys | {source}).isdisjoint(snapshot)
+    if any(k.casefold().endswith(CONSOLIDATED_SUFFIX) for k in snapshot) or any(
+        child in snapshot or parent in snapshot for child, parent in _policy_links(db)
     ):
         raise ValueError("Cannot reconcile legacy source keys linked to a policy summary")
 

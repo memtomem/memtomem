@@ -796,7 +796,7 @@ async def import_chunks(
 
                     privacy.emit_project_shared_confirmation(surface=surface, mechanism="param")
                 if to_upsert:
-                    await storage.upsert_chunks(to_upsert)
+                    await storage.upsert_chunks(to_upsert, importing=True)
                     await sync_entities_for_chunks(
                         storage, newly_imported, enabled=extract_entities
                     )

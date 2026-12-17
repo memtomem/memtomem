@@ -16,9 +16,9 @@ from __future__ import annotations
 
 import asyncio
 import os
-import sys
 import threading
 import unicodedata
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import UUID
@@ -387,16 +387,20 @@ async def test_a_key_whose_own_rows_just_went_is_still_refused(
     assert detail is not None and "under two spellings of its path" in detail
 
 
-@pytest.mark.skipif(sys.platform != "darwin", reason="NFC/NFD keys name one file on macOS only")
 @pytest.mark.asyncio
 async def test_a_legacy_nfd_key_is_a_twin_and_the_tab_removes_only_it(
-    bm25_only_components,
+    bm25_only_components, monkeypatch
 ) -> None:
+    monkeypatch.setattr(sqlite_helpers, "FOLDS_UNICODE_FORMS", True)
     comp, mem_dir = bm25_only_components
     target = mem_dir / unicodedata.normalize("NFC", "café.md")
     nfd = unicodedata.normalize("NFD", str(target))
     assert nfd != str(target)
     await _twinned(comp, target, nfd)
+    # On a volume that distinguishes the two spellings, give them one inode.
+    if not Path(nfd).exists():
+        Path(nfd).hardlink_to(target)
+    assert _chunk_id(comp, str(target)) != _chunk_id(comp, nfd)
     before = target.read_bytes()
     ctx = StubCtx(AppContext.from_components(comp))
 
@@ -566,22 +570,139 @@ async def test_redaction_block_hides_both_spellings_until_clean_reindex(bm25_onl
 
 
 @pytest.mark.asyncio
-async def test_batch_cannot_create_both_spellings_together(bm25_only_components):
-    from memtomem.errors import StorageError
+async def test_batch_cannot_create_both_spellings_together(bm25_only_components, tmp_path):
+    from memtomem.tools.export_import import import_chunks
+    from test_import_provenance_gate import _record, _write_bundle
 
     comp, root = bm25_only_components
-    target = root / "note.md"
-    other = root / "NOTE.md"
-    await _twinned(comp, target, str(other))
+    target, other = root / "note.md", root / "NOTE.md"
+    target.write_text(_NOTE, encoding="utf-8")
     if not other.exists():
         os.link(target, other)
     if sqlite_helpers.norm_path(target) == sqlite_helpers.norm_path(other):
         pytest.skip("both inputs normalize to one key")
-    chunks = await comp.storage.get_chunks_batch(
-        [UUID(_chunk_id(comp, str(target))), UUID(_chunk_id(comp, str(other), "second"))]
+    # Warm an empty lookup so only the insert triggers can teach it either key.
+    assert not await comp.storage.source_alias_snapshot(str(target))
+    bundle = _write_bundle(
+        tmp_path / "both.json",
+        [
+            _record("first heron", source=str(target)),
+            _record("second heron", source=str(other)),
+        ],
     )
-    for key in (target, other):
-        await comp.storage.delete_by_source(key, as_stored=True)
-    with pytest.raises(StorageError, match="another spelling"):
-        await comp.storage.upsert_chunks(list(chunks.values()))
+    result = await import_chunks(comp.storage, comp.embedder, bundle)
+    assert result.failed_chunks == 2
     assert not _counts(comp)
+
+
+@pytest.mark.asyncio
+async def test_metadata_write_on_existing_twins_is_not_an_import(bm25_only_components):
+    comp, root = bm25_only_components
+    target, other = root / "note.md", root / "NOTE.md"
+    await _twinned(comp, target, str(other))
+    if not other.exists():
+        os.link(target, other)
+    uid = UUID(_chunk_id(comp, str(target)))
+    chunk = await comp.storage.get_chunk(uid)
+    chunk = replace(chunk, metadata=replace(chunk.metadata, tags=("updated",)))
+    await comp.storage.upsert_chunks([chunk])
+    assert (await comp.storage.get_chunk(uid)).metadata.tags == ("updated",)
+    assert _counts(comp) == {str(target): 2, str(other): 2}
+
+
+@pytest.mark.asyncio
+async def test_empty_file_cannot_delete_a_project_alias(bm25_only_components):
+    comp, root = bm25_only_components
+    target, other = root / "note.md", root / "NOTE.md"
+    await _twinned(comp, target, str(other))
+    if not other.exists():
+        os.link(target, other)
+    db = comp.storage._get_db()
+    db.execute(
+        "UPDATE chunks SET scope='project_local', project_root=? WHERE source_file=?",
+        (str(root.parent), str(other)),
+    )
+    db.commit()
+    target.write_text("", encoding="utf-8")
+    stats = await comp.index_engine.index_file(target)
+    assert stats.errors and stats.scope_held
+    assert _counts(comp) == {str(target): 2, str(other): 2}
+
+
+@pytest.mark.asyncio
+async def test_reconciliation_rechecks_the_inode_read(bm25_only_components, monkeypatch):
+    from memtomem.errors import RetryableError
+
+    comp, root = bm25_only_components
+    target, other = root / "note.md", root / "NOTE.md"
+    await _twinned(comp, target, str(other))
+    if not other.exists():
+        os.link(target, other)
+    state_for_key = comp.storage.get_chunk_index_state
+
+    async def replace_after_read(key, *, as_stored):
+        state = await state_for_key(key, as_stored=as_stored)
+        if str(key) == str(other):
+            replacement = root / "replacement.md"
+            replacement.write_bytes(target.read_bytes())
+            replacement.replace(target)
+            if not target.samefile(other):
+                other.unlink()
+                os.link(target, other)
+        return state
+
+    monkeypatch.setattr(comp.storage, "get_chunk_index_state", replace_after_read)
+    with pytest.raises(RetryableError):
+        await comp.index_engine.index_file(target, force=True)
+    assert _counts(comp) == {str(target): 2, str(other): 2}
+
+
+@pytest.mark.asyncio
+async def test_refused_mutation_holds_rows_only_under_an_alias(bm25_only_components):
+    comp, root = bm25_only_components
+    target, other = root / "note.md", root / "NOTE.md"
+    await _twinned(comp, target, str(other))
+    if not other.exists():
+        os.link(target, other)
+    await comp.storage.delete_by_source(target, as_stored=True)
+    secret = "AKIA" + "IOSFODNN7EXAMPLE"
+    target.write_text(f"## Credentials\n\naws key {secret}\n", encoding="utf-8")
+    preflight = comp.index_engine.preflight_mutation(
+        target, target.read_bytes(), source_path=target
+    )
+    assert preflight.rejection is not None
+    await comp.index_engine.refuse_mutation(target, preflight)
+    assert not await comp.storage.bm25_search("heron")
+
+
+@pytest.mark.asyncio
+async def test_alternate_delete_rechecks_identity_under_the_writer_lock(
+    bm25_only_components, monkeypatch
+):
+    comp, root = bm25_only_components
+    target, alternate = root / "note.md", root / "NOTE.md"
+    await _twinned(comp, target, str(alternate))
+    if not alternate.exists():
+        os.link(target, alternate)
+    # Model a filesystem resolving both spellings to the same name.
+    original = sqlite_helpers.norm_path
+    monkeypatch.setattr(
+        sqlite_helpers,
+        "norm_path",
+        lambda p: str(target) if str(p) == str(alternate) else original(p),
+    )
+    scopes = comp.storage.list_scopes_by_source
+
+    async def replace_during_scope_check(*args, **kwargs):
+        result = await scopes(*args, **kwargs)
+        new = root / "new.md"
+        new.write_text(_NOTE, encoding="utf-8")
+        new.replace(alternate)
+        return result
+
+    monkeypatch.setattr(comp.storage, "list_scopes_by_source", replace_during_scope_check)
+    result = await mem_delete(
+        source_file=str(alternate), ctx=StubCtx(AppContext.from_components(comp))
+    )
+    assert result.startswith("Error:"), result
+    assert _counts(comp) == {str(target): 2, str(alternate): 2}

@@ -2058,7 +2058,9 @@ class SqliteBackend(
             TokenBudget(config)
         self._chunk_budget_config = config.model_copy(deep=True)
 
-    async def upsert_chunks(self, chunks: Sequence[Chunk], *, source_key: str | None = None) -> int:
+    async def upsert_chunks(
+        self, chunks: Sequence[Chunk], *, source_key: str | None = None, importing: bool = False
+    ) -> int:
         """Insert or update ``chunks``; return how many of their ids are stored afterwards.
 
         ``source_key`` is the stored key of the one file the chunks come from, as
@@ -2371,9 +2373,9 @@ class SqliteBackend(
                             vec_inserts,
                         )
 
-            # Imports and metadata writers have no file snapshot. Check under
-            # the SQLite write lock, including twins introduced in one batch.
-            if source_key is None:
+            # Only bundle restores must reject twins. Metadata writers can
+            # legitimately update a store that already has both spellings.
+            if importing:
                 self._source_keys.reject_twins(db, set(norm_sources.values()))
             if not self._in_transaction:
                 db.commit()
@@ -3425,14 +3427,14 @@ class SqliteBackend(
         return {row[0]: row[1] for row in rows}
 
     async def source_alias_snapshot(self, source: str) -> dict[str, StoredSpelling]:
-        # Do not move the writer wait ahead of stat, read and redaction.
-        # Another task's uncommitted rows must not enter the preflight.
-        try:
-            db = self._get_db()
-        except TransactionOwnedError:
+        """Read committed spellings before stat, without waiting for the writer."""
+        if self._transaction_owner is not None or (
+            self._db is not None and self._db.in_transaction
+        ):
             async with self._lease_read_db() as reader:
                 return SourceKeyLookup().snapshot(reader, source)
-        return self._source_keys.snapshot(db, source)
+        # No await between the ownership check and the cached lookup.
+        return self._source_keys.snapshot(self._get_db(), source)
 
     def check_source_aliases(self, source: str, snapshot: dict[str, StoredSpelling]) -> None:
         """Recheck even an empty snapshot under the writer lock (#3409)."""

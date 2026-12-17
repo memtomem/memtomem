@@ -279,7 +279,9 @@ def _decision_path(file_path: Path) -> Path:
         return file_path
 
 
-def _require_same_source(file_path: Path, source_key: str) -> None:
+def _require_same_source(
+    file_path: Path, source_key: str, *, expected: os.stat_result | None = None
+) -> None:
     """Stop a pass whose path names another source than the one it read (#3173, #3180).
 
     Lookups use the stored key even if a link comes and goes during one
@@ -288,6 +290,15 @@ def _require_same_source(file_path: Path, source_key: str) -> None:
     """
     if norm_path(file_path) != source_key:
         raise SourceRelinkedError("Source path now names another file than the one read; retry")
+    # Two spellings can still agree after both were replaced. Compare to
+    # the inode checked against the opened descriptor before reading.
+    if expected is not None:
+        try:
+            if os.path.samestat(expected, file_path.stat()):
+                return
+        except OSError as exc:
+            raise SourceRelinkedError("Source identity unavailable during re-index; retry") from exc
+        raise SourceRelinkedError("Source replaced during re-index; retry")
 
 
 def _sqlite_busy(exc: BaseException) -> bool:
@@ -2707,7 +2718,16 @@ class IndexEngine:
         A failed hold must not mask the refusal, so it is recorded on *exc*
         for the caller to retry rather than raised.
         """
+        from memtomem.storage.sqlite_backend import SqliteBackend
+
         try:
+            # A mutation preflight has no indexing pass to supply the keys.
+            if (
+                aliases is None
+                and exc.source_key is not None
+                and isinstance(self._storage, SqliteBackend)
+            ):
+                aliases = await self._storage.source_alias_snapshot(exc.source_key)
             if aliases and exc.source_key in aliases:
                 held = await self._hold_stored_keys(aliases, REDACTION_BLOCKED_HOLD)
             else:
@@ -3290,7 +3310,7 @@ class IndexEngine:
         # its scope must not take the receipt shortcut: an unchanged pass while
         # the tier was unregistered records a receipt under the new scope, and
         # reusing it would count as the clean pass that lifts the hold.
-        from memtomem.indexing.scope_guard import key_spellings, scope_change, scope_change_detail
+        from memtomem.indexing.scope_guard import ScopeChange, scope_change, scope_change_detail
         from memtomem.storage.source_holds import SCOPE_LOST_HOLD
 
         #
@@ -3315,7 +3335,7 @@ class IndexEngine:
         _require_same_source(file_path, source_key)
         if aliases and source_key != hold_key:
             raise RetryableError("Source spelling changed during re-index. Retry the current file.")
-        stored_scopes = self._stored_scope_rows(aliases or key_spellings(source_key), db=scope_db)
+        stored_scopes = self._stored_scope_rows(aliases or (source_key,), db=scope_db)
         held_scope_lost = any(r[3] == SCOPE_LOST_HOLD for r in stored_scopes)
 
         receipt_policy = ""
@@ -3480,6 +3500,39 @@ class IndexEngine:
         if scope_val != "user" or project_root is not None:
             new_chunks = self._apply_scope(new_chunks, scope_val, project_root)
 
+        change = scope_change(
+            ((r[1], r[2]) for r in stored_scopes),
+            scope_val,
+            project_root,
+            allow_nested_shared_escalation=True,
+        )
+
+        async def refuse_scope_change(change: ScopeChange) -> IndexFileResult:
+            hold_keys = aliases or (source_key,)
+            held = await self._hold_stored_keys(hold_keys, SCOPE_LOST_HOLD)
+            logger.warning(
+                "Refusing to re-index %s: its %s rows would become %s",
+                file_path.name,
+                change.stored_scope,
+                change.new_scope,
+            )
+            return {
+                "total": 0,
+                "indexed": 0,
+                "skipped": 0,
+                "deleted": 0,
+                "errors": [scope_change_detail(change, str(file_path))],
+                # True only when every stored row is under a held key, so the
+                # source's memory really is hidden: surfaces tell the caller so.
+                "scope_held": bool(stored_scopes) and all(r[0] in hold_keys for r in stored_scopes),
+                "mutated": held,
+            }
+
+        # Reconciliation can remove another spelling even without an
+        # upsert. Check its ownership before the empty-file delete too.
+        if aliases and change is not None:
+            return await refuse_scope_change(change)
+
         if not new_chunks:
             # File exists but is empty / unparseable — delete stale chunks.
             # Ahead of the mixed-namespace refusal below on purpose: an
@@ -3488,7 +3541,7 @@ class IndexEngine:
             # permanently searchable content for a file with no content.
             async with self._storage.transaction(wait=WRITER_WAIT_S):
                 if aliases:
-                    _require_same_source(file_path, source_key)
+                    _require_same_source(file_path, source_key, expected=stat_result)
                 if isinstance(self._storage, SqliteBackend):
                     self._storage.check_source_aliases(source_key, aliases or {})
                 deleted = 0
@@ -3599,41 +3652,9 @@ class IndexEngine:
                 unchanged=[],
             )
 
-        # Project rows keep their scope and root (#2923). ``scope_val`` was
-        # classified against the tiers registered now; once a tier is
-        # unregistered it says ``user``, and writing that would make the rows
-        # readable from every project. Judged only where rows would be
-        # written, so an unchanged file whose receipt the unregistration
-        # invalidated is left alone — and on every pass while the source is
-        # already held for this, because a clean pass would lift the hold.
-        # Same ``scope_val`` as ``_apply_scope`` above, under the same lock: a
-        # tier unregistered after this point was not seen by either.
-        change = scope_change(
-            ((r[1], r[2]) for r in stored_scopes),
-            scope_val,
-            project_root,
-            allow_nested_shared_escalation=True,
-        )
-        if change is not None and (aliases or diff_result.to_upsert or held_scope_lost):
-            hold_keys = aliases or (source_key,)
-            held = await self._hold_stored_keys(hold_keys, SCOPE_LOST_HOLD)
-            logger.warning(
-                "Refusing to re-index %s: its %s rows would become %s",
-                file_path.name,
-                change.stored_scope,
-                change.new_scope,
-            )
-            return {
-                "total": 0,
-                "indexed": 0,
-                "skipped": 0,
-                "deleted": 0,
-                "errors": [scope_change_detail(change, str(file_path))],
-                # True only when every stored row is under a held key, so the
-                # source's memory really is hidden: surfaces tell the caller so.
-                "scope_held": bool(stored_scopes) and all(r[0] in hold_keys for r in stored_scopes),
-                "mutated": held,
-            }
+        # A single spelling retains the existing unchanged-file exception (#2923).
+        if change is not None and (diff_result.to_upsert or held_scope_lost):
+            return await refuse_scope_change(change)
 
         # Embed BEFORE any deletion — if embedding fails, DB stays untouched.
         # Refuse to silently produce BM25-only chunks when the configured
@@ -3757,6 +3778,8 @@ class IndexEngine:
             # during the embedding or the writer wait as their own refusal.
             _require_same_source(file_path, source_key)
             await self._validate_source_commit(file_path)
+            if aliases:
+                _require_same_source(file_path, source_key, expected=stat_result)
             if isinstance(self._storage, SqliteBackend):
                 self._storage.check_source_aliases(source_key, aliases or {})
             carried_sources = await self._summary_coverage_to_carry(
@@ -3844,7 +3867,7 @@ class IndexEngine:
             await self._record_source_commit(file_path)
             # Refuse a lasting relink after the transaction's last await,
             # before comparing content (#3180).
-            _require_same_source(file_path, source_key)
+            _require_same_source(file_path, source_key, expected=stat_result if aliases else None)
             if receipt_policy and receipt_storage is not None:
                 from memtomem.indexing.source_receipt import record
 
