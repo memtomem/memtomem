@@ -220,17 +220,48 @@ Codex CLI를 쓴다면 이 절은 건너뛰고 경로 B만 진행하세요.
 ```bash
 codex plugin marketplace add memtomem/memtomem
 codex plugin add memtomem@memtomem
+```
+
+새 Codex 스레드를 열기 전에 같은 터미널에서 공존 진단을 실행하세요
+(Claude Code와 달리 Codex 진단은 수동 등록을 설치된 플러그인의 내장 서버와
+비교하므로, 플러그인 설치가 끝난 뒤에야 중복 여부를 감지할 수 있습니다):
+
+```bash
+uvx --python 3.12 --from 'memtomem==0.7.18' mm doctor --mcp-client codex
+```
+
+플러그인은 `mm`을 `PATH`에 설치하지 않으므로 위의 고정 버전 명령을 사용하세요
+(CLI를 별도로 설치했다면 `mm doctor --mcp-client codex`도 같은 진단입니다).
+종료 코드 `0`은 중복 위험 없음, `1`은 `~/.codex/config.toml`에 다른 이름(별칭)으로
+등록된 수동 서버가 플러그인 서버와 함께 뜰 수 있음을 뜻하고, `2`는 확인이
+불완전함을 뜻합니다. 중복 위험이나 불완전한 검사가 보고되면 Codex를 시작하기
+전에 [Keep manual MCP and plugin skills](mcp-clients.md#keep-manual-mcp-and-plugin-skills)를
+따라 미리 보고 정리하세요. 이름이 정확히 `memtomem`인 수동 `[mcp_servers.memtomem]`
+항목은 두 서버가 동시에 뜨지 않고 플러그인 내장 서버를 대신 가립니다.
+
+이제 Codex를 실행하고 새 스레드를 열어 플러그인 스킬과 MCP 서버를 불러옵니다.
+
+```bash
 codex
 ```
 
-설치 후 새 Codex 스레드를 열면 플러그인 스킬과 MCP 서버를 불러옵니다.
 새 스레드에서 다음과 같이 요청하세요.
 
 ```text
 $memtomem-status 스킬로 현재 기억 저장소 상태를 확인해줘.
 ```
 
-앞에서 본 것과 같은 storage, database path, 사용자 계층 쓰기 경로(`User sources`)가 표시되면 준비가 끝났습니다.
+결과를 믿기 전에 어느 서버가 호출에 응답했는지 함께 확인하세요.
+
+- 도구 호출과 `/mcp`(또는 터미널의 `codex mcp list`)에서 Codex는 서버 이름별로
+  도구를 구분합니다(`mcp__<server>__mem_status`). `memtomem`만 활성화돼 있고
+  별칭으로 등록된 수동 서버가 응답하지 않았는지 확인하세요.
+- 수동 `[mcp_servers.memtomem]` 항목은 같은 `memtomem` 이름으로 플러그인 서버를
+  가리므로, `codex mcp list`(또는 `codex mcp get memtomem` / `/mcp`)에서 활성
+  `memtomem` 서버의 실행 명령이 플러그인의 고정 명령(`uvx --python 3.12 --from memtomem[onnx]==0.7.18 memtomem-server`)인지
+  확인하세요.
+
+플러그인 서버가 응답했고 앞에서 본 것과 같은 storage, database path, 사용자 계층 쓰기 경로(`User sources`)가 표시되면 준비가 끝났습니다.
 
 Claude Code를 쓴다면 이 절은 건너뛰세요.
 

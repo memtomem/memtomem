@@ -12,9 +12,12 @@ from __future__ import annotations
 import ast
 import asyncio
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+import anyio
 import pytest
 
 from helpers import StubCtx
@@ -1130,6 +1133,263 @@ class TestAllEmptyBatchRewrite:
 
         await _end(app)
         assert _at_end(app.storage, session_id)["provenance_incomplete"] is True
+
+
+# ── a write tool cancelled while its append thread runs (#4066) ──────────
+
+
+class _HeldAppend:
+    """Holds the tool's append in its worker thread until ``release`` is set."""
+
+    def __init__(self, monkeypatch, tool: str, *, refusal: Exception | None = None) -> None:
+        from memtomem.tools import memory_writer
+
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        name = "append_entry" if tool == "mem_add" else "append_blocks"
+        real = getattr(memory_writer, name)
+
+        def held(*args, **kwargs):
+            self.entered.set()
+            assert self.release.wait(20), "the test never released the append"
+            if refusal is not None:
+                raise refusal
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(memory_writer, name, held)
+
+    async def reached(self) -> None:
+        assert await asyncio.to_thread(self.entered.wait, 10), "the append was never reached"
+
+
+def _spy_index(monkeypatch, app) -> list[None]:
+    """One item per ``index_file`` call."""
+    entered: list[None] = []
+    real = app.index_engine.index_file
+
+    async def spying(*args, **kwargs):
+        entered.append(None)
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(app.index_engine, "index_file", spying)
+    return entered
+
+
+class _CancelledCall:
+    """A tool call in a task, cancelled once or through an ``anyio`` scope.
+
+    The MCP runtime cancels a request through a scope, which delivers the
+    cancel again on every loop cycle until the task has ended.
+    """
+
+    def __init__(self, coro, via: str) -> None:
+        self._scope = anyio.CancelScope() if via == "anyio_scope" else None
+        self.task = asyncio.create_task(self._scoped(coro) if self._scope else coro)
+
+    async def _scoped(self, coro) -> None:
+        with self._scope:
+            await coro
+            return
+        raise asyncio.CancelledError
+
+    def cancel(self) -> None:
+        (self._scope or self.task).cancel()
+
+
+class TestCancelledWhileTheAppendRuns:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("via", ["task_cancel", "anyio_scope"])
+    @pytest.mark.parametrize("tool", ["mem_add", "mem_batch_add"])
+    async def test_the_cancel_waits_for_the_append_and_flags(
+        self, write_app, monkeypatch, tool, via
+    ):
+        app, mem_dir = write_app
+        session_id = await _start(app)
+        append = _HeldAppend(monkeypatch, tool)
+        tickets = _spy_flag(monkeypatch, app)
+        invalidated = _count_invalidations(monkeypatch, app)
+        indexed = _spy_index(monkeypatch, app)
+        coro, written = _tool_call(app, mem_dir, tool, monkeypatch)
+        call = _CancelledCall(coro, via)
+        try:
+            await append.reached()
+            call.cancel()
+            await asyncio.wait({call.task}, timeout=0.2)
+            # Another writer of this file must not get in before the append lands.
+            assert not call.task.done()
+            assert app.get_memory_file_lock(written).locked()
+            assert not written.exists()
+            append.release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await call.task
+        finally:
+            append.release.set()
+            await asyncio.gather(call.task, return_exceptions=True)
+
+        assert written.read_text(encoding="utf-8").count("entry.") == 1
+        assert indexed == []
+        assert tickets and tickets[0] >= 1
+        assert invalidated
+        assert app._open_write_tickets == set()
+        assert not app.get_memory_file_lock(written).locked()
+        await _end(app)
+        assert _at_end(app.storage, session_id)["provenance_incomplete"] is True
+
+    @pytest.mark.asyncio
+    async def test_a_redelivered_cancel_does_not_spin_the_wait(self, write_app, monkeypatch):
+        """The scope repeats its cancel on every loop cycle while the append is held.
+
+        A wait that each one wakes starts over each time, and keeps a core busy
+        for as long as the append takes.
+        """
+        app, mem_dir = write_app
+        append = _HeldAppend(monkeypatch, "mem_add")
+        coro, _written = _tool_call(app, mem_dir, "mem_add", monkeypatch)
+        call = _CancelledCall(coro, "anyio_scope")
+        waits: list[None] = []
+        real_shield = asyncio.shield
+
+        def counting_shield(*args, **kwargs):
+            waits.append(None)
+            return real_shield(*args, **kwargs)
+
+        try:
+            await append.reached()
+            monkeypatch.setattr(asyncio, "shield", counting_shield)
+            call.cancel()
+            await asyncio.wait({call.task}, timeout=0.2)
+            assert not call.task.done()
+            assert len(waits) == 1
+            append.release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await call.task
+        finally:
+            append.release.set()
+            await asyncio.gather(call.task, return_exceptions=True)
+
+    @pytest.mark.asyncio
+    async def test_the_first_of_two_cancels_propagates(self, write_app, monkeypatch):
+        app, mem_dir = write_app
+        append = _HeldAppend(monkeypatch, "mem_add")
+        coro, _written = _tool_call(app, mem_dir, "mem_add", monkeypatch)
+        task = asyncio.create_task(coro)
+        try:
+            await append.reached()
+            # ``cancel`` answers ``False`` for a task that has already ended.
+            assert task.cancel("first")
+            await asyncio.wait({task}, timeout=0.05)
+            assert task.cancel("second")
+            await asyncio.wait({task}, timeout=0.05)
+            assert not task.done()
+            append.release.set()
+            with pytest.raises(asyncio.CancelledError) as caught:
+                await task
+        finally:
+            append.release.set()
+            await asyncio.gather(task, return_exceptions=True)
+        # Through ``await task`` the args are the original exception's.
+        assert caught.value.args == ("first",)
+
+    @pytest.mark.asyncio
+    async def test_a_refused_append_flags_nothing(self, write_app, monkeypatch, caplog):
+        from memtomem.tools.memory_writer import SourceChangedError
+
+        app, mem_dir = write_app
+        session_id = await _start(app)
+        append = _HeldAppend(monkeypatch, "mem_add", refusal=SourceChangedError("changed"))
+        coro, written = _tool_call(app, mem_dir, "mem_add", monkeypatch)
+        task = asyncio.create_task(coro)
+        try:
+            await append.reached()
+            task.cancel()
+            await asyncio.wait({task}, timeout=0.05)
+            append.release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            append.release.set()
+            await asyncio.gather(task, return_exceptions=True)
+
+        # The cancel is what propagates, so the log is the only trace of the failure.
+        logged = [r for r in caplog.records if r.name == "memtomem._settlement"]
+        assert [r.exc_info[0] for r in logged if r.exc_info] == [SourceChangedError]
+        assert not written.exists()
+        await _end(app)
+        assert not _at_end(app.storage, session_id).get("provenance_incomplete")
+
+    @pytest.mark.asyncio
+    async def test_a_batch_of_only_empty_entries_flags_nothing(self, write_app, monkeypatch):
+        app, mem_dir = write_app
+        session_id = await _start(app)
+        seed = await TestAllEmptyBatchRewrite._seed_and_edit(app, mem_dir)
+        before = seed.read_bytes()
+        append = _HeldAppend(monkeypatch, "mem_batch_add")
+        indexed = _spy_index(monkeypatch, app)
+        task = asyncio.create_task(TestAllEmptyBatchRewrite._empty_batch(app))
+        try:
+            await append.reached()
+            task.cancel()
+            await asyncio.wait({task}, timeout=0.05)
+            append.release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            append.release.set()
+            await asyncio.gather(task, return_exceptions=True)
+
+        assert seed.read_bytes() == before
+        assert indexed == []
+        await _end(app)
+        assert not _at_end(app.storage, session_id).get("provenance_incomplete")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("tool", ["mem_add", "mem_batch_add"])
+    async def test_an_append_still_queued_is_dropped(self, write_app, monkeypatch, tool):
+        from memtomem.server.tools import memory_crud
+
+        app, mem_dir = write_app
+        session_id = await _start(app)
+        submitted: list[None] = []
+
+        class CountingExecutor(ThreadPoolExecutor):
+            def submit(self, *args, **kwargs):
+                submitted.append(None)
+                return super().submit(*args, **kwargs)
+
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(CountingExecutor(max_workers=1))
+        release = threading.Event()
+        occupied = asyncio.Event()
+        real_refusal = memory_crud.append_size_refusal
+
+        def occupy_the_worker(*args, **kwargs):
+            # After the preflight, which uses the same executor, and before the
+            # append is submitted: no await separates the two.
+            loop.run_in_executor(None, release.wait, 20)
+            submitted.clear()
+            occupied.set()
+            return real_refusal(*args, **kwargs)
+
+        monkeypatch.setattr(memory_crud, "append_size_refusal", occupy_the_worker)
+        coro, written = _tool_call(app, mem_dir, tool, monkeypatch)
+        task = asyncio.create_task(coro)
+        try:
+            await _entered(occupied)
+            assert submitted == [None], "the append was not queued behind the busy worker"
+            task.cancel()
+            # The call has seen the cancel before the worker is free to start.
+            await asyncio.wait({task}, timeout=0.05)
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            await loop.run_in_executor(None, lambda: None)  # the queue has drained
+        finally:
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+
+        assert not written.exists()
+        await _end(app)
+        assert not _at_end(app.storage, session_id).get("provenance_incomplete")
 
 
 class TestFetchRefusalAfterAHold:

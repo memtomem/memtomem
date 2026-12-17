@@ -687,8 +687,9 @@ _TRANSACTION_SITES = {
     # The summary delete and write after the LLM call (#3173), and the bulk
     # regenerate's write after its LLM call (#3179).
     "indexing/summarizer.py": [True, True, True],
-    # The relinked leaf's hold after the link check (#3181).
-    "indexing/watcher.py": [True],
+    # The record of deferred edits (#4047), and the relinked leaf's hold after
+    # the link check (#3181).
+    "indexing/watcher.py": [True, True],
     "search/decay.py": [True],
     "search/dedup.py": [True],
     # mem_dedup_remove's read of holds, receipts and rows on the writer (#3419).
