@@ -54,6 +54,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **A `mem_add` or `mem_batch_add` cancelled while it writes its entry no longer leaves the
+  session's provenance reported as complete (#4066).** The cancel ended the call but not the
+  write, so the entry could reach the file with no event for it, after the file's locks had
+  already been released. The call now waits for a write that has started, marks the session
+  `provenance_incomplete`, and then ends. A write still waiting for a free thread when the call
+  handles the cancel is dropped, as before.
+
 - **A project-tier search from a deleted directory no longer reads every project (#4050).**
   When a server or an `mm` command ran in a directory that no longer exists, for example a
   removed worktree, a search or recall with `scope="project_shared"`, `"project_local"` or
