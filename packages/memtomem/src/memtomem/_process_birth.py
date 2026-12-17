@@ -19,6 +19,30 @@ payload — not that it still holds the lock. It is a practical identity, not a 
   different reading namespace, so it never matches. Two processes collide only with the
   same pid, read in the same namespace, started in the same clock tick, a residual
   limitation.
+
+  From Linux 5.11 the kernel adds the *reader's* time-namespace boottime offset to
+  ``starttime`` (``timens_add_boottime_ns`` reads ``current``), so two readers of one
+  process would disagree (#3929). The token (``linux2:``) subtracts that offset, read from
+  ``/proc/self/timens_offsets``, and so counts host boot ticks for every reader. The kernel
+  floors ``start + offset`` to ticks, so this is exact only for an offset that is a whole
+  number of ticks: a non-zero offset with a sub-tick part, or under a clock rate that does
+  not divide 10⁹, gives no token. So does a time-namespace interface that is partly
+  visible, unreadable or inconsistent (``timens_offsets`` shows the namespace for children;
+  it is the reader's own only while ``ns/time`` and ``ns/time_for_children`` agree), even
+  at offset 0. Before 5.11 ``starttime`` is host time already and these files are not read;
+  a pre-5.11 vendor kernel that backported the offset is not detected. procfs is trusted
+  here as for every other field: one that hid all three time-namespace entries from a
+  reader with an offset would make it publish unadjusted ticks. The link re-reads detect a
+  namespace change seen between reads, not a switch away and back; the reader is assumed
+  not to switch namespaces while it reads (a time-namespace ``setns`` is refused to a
+  multithreaded process).
+
+  A ``linux:`` token, recorded by memtomem 0.7.18 and earlier from the unadjusted field, is
+  still accepted, but only by a reader that subtracts nothing (offset 0, or a kernel before
+  5.11), where it is compared exactly as before. A reader with an offset refuses it, since
+  it cannot tell whether the writer had one. Such a token keeps the collision it had: if
+  its writer read with an offset, a later process on the same pid that started that offset
+  after it (to the tick) matches, until the pid file is rewritten.
 - macOS: ``p_uniqueid`` is a 64-bit counter the kernel never reuses within a boot,
   qualified by the boot session's UUID (``kern.bootsessionuuid``, an identifier, not
   ``kern.boottime``, which is a clock reading).
@@ -52,6 +76,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import os
+import re
 import signal
 import sys
 from collections.abc import Iterator
@@ -101,8 +126,26 @@ def process_birth(pid: int) -> str | None:
 
 
 def is_recorded_process(pid: int | None, birth: str | None) -> bool:
-    """Whether *pid* is, in practice, the process that recorded *birth* (see the module)."""
-    return pid is not None and bool(birth) and process_birth(pid) == birth
+    """Whether *pid* is, in practice, the process that recorded *birth* (see the module).
+
+    A legacy ``linux:`` token is compared only where its reading means what it did when it
+    was recorded (see the module). Either kind of token is checked with one reading.
+    """
+    if pid is None or not birth:
+        return False
+    if birth.startswith("linux:"):
+        return _legacy_linux_birth(pid) == birth
+    return process_birth(pid) == birth
+
+
+def _legacy_linux_birth(pid: int) -> str | None:
+    """The ``linux:`` token of *pid*, or ``None`` where this reader subtracts an offset."""
+    if not _valid_pid(pid) or not sys.platform.startswith("linux"):
+        return None
+    try:
+        return _linux_tokens(pid, _PROC)[1]
+    except _QUERY_ERRORS:
+        return None
 
 
 # ── Linux ───────────────────────────────────────────────────────────────
@@ -136,12 +179,105 @@ def _linux_start_ticks(proc: Path, pid: int) -> int | None:
     return int(fields[19])
 
 
-def _linux_birth(pid: int, proc: Path) -> str | None:
-    if not _procfs_is_own_namespace(proc):
+def _kernel_release() -> str:
+    return os.uname().release
+
+
+def _clock_ticks() -> int:
+    return os.sysconf("SC_CLK_TCK")
+
+
+def _kernel_offsets_start_time() -> bool | None:
+    """Whether ``starttime`` carries the reader's boottime offset (Linux 5.11+)."""
+    version = re.match(r"(\d+)\.(\d+)", _kernel_release())
+    if version is None:
         return None
+    return (int(version[1]), int(version[2])) >= (5, 11)
+
+
+_TIME_NAMESPACE_ENTRIES = ("timens_offsets", "ns/time", "ns/time_for_children")
+
+
+def _present(path: Path) -> bool:
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _time_links_are(proc: Path, active: str) -> bool:
+    ns = proc / "self" / "ns"
+    return os.readlink(ns / "time") == active and os.readlink(ns / "time_for_children") == active
+
+
+def _boottime_offset(offsets: bytes) -> int | None:
+    """The ``boottime`` line of ``timens_offsets`` in nanoseconds, or ``None``."""
+    for line in offsets.split(b"\n"):
+        fields = line.split()
+        if fields[:1] == [b"boottime"]:
+            if len(fields) != 3:
+                return None
+            seconds, nanoseconds = int(fields[1]), int(fields[2])
+            if not 0 <= nanoseconds < 10**9:
+                return None
+            return seconds * 10**9 + nanoseconds
+    return None
+
+
+def _reader_time_namespace(proc: Path) -> tuple[str, int] | None:
+    """The reader's active time namespace and the boottime offset ``starttime`` carries.
+
+    ``("", 0)`` when ``starttime`` carries none: a kernel before 5.11, or one without time
+    namespaces (all three entries absent). ``None`` when the offset cannot be established.
+    Only ``FileNotFoundError`` reads as absent; any other error propagates.
+    """
+    shifted = _kernel_offsets_start_time()
+    if shifted is None:
+        return None
+    if not shifted:
+        return "", 0
+    present = [_present(proc / "self" / entry) for entry in _TIME_NAMESPACE_ENTRIES]
+    if not any(present):
+        return "", 0
+    if not all(present):
+        return None
+    active = os.readlink(proc / "self" / "ns" / "time")
+    if not _time_links_are(proc, active):
+        return None
+    # The caller reads both links again after its last read (``_linux_tokens``).
+    offset = _boottime_offset((proc / "self" / "timens_offsets").read_bytes())
+    return None if offset is None else (active, offset)
+
+
+def _host_ticks(ticks: int, offset: int) -> int | None:
+    """*ticks* as read under a boottime *offset* (ns), back on the host's clock."""
+    if offset == 0:
+        return ticks
+    rate = _clock_ticks()
+    if rate <= 0:
+        return None
+    tick_ns, remainder = divmod(10**9, rate)
+    if remainder or offset % tick_ns:
+        return None
+    # The kernel adds in u64: a start before ``-offset`` wraps to near 2**64 ns.
+    if ticks * tick_ns >= 2**63:
+        return None
+    host = ticks - offset // tick_ns
+    return host if host >= 0 else None
+
+
+def _linux_tokens(pid: int, proc: Path) -> tuple[str | None, str | None]:
+    """The ``linux2:`` token of *pid*, and its legacy ``linux:`` form when no offset applies."""
+    if not _procfs_is_own_namespace(proc):
+        return None, None
+    time_namespace = _reader_time_namespace(proc)
+    if time_namespace is None:
+        return None, None
+    active, offset = time_namespace
     ticks = _linux_start_ticks(proc, pid)
     if ticks is None:
-        return None
+        return None, None
     # The namespace the pid number is read in: the same number names another process
     # in another namespace, which may share the target's namespace and start tick.
     reading = os.readlink(proc / "self" / "ns" / "pid")
@@ -150,8 +286,21 @@ def _linux_birth(pid: int, proc: Path) -> str | None:
     # Read starttime again: the namespace link must belong to the process whose
     # start time the token carries, not to one that took the pid in between.
     if _linux_start_ticks(proc, pid) != ticks:
-        return None
-    return f"linux:{reading}:{namespace}:{boot_id.strip()}:{ticks}"
+        return None, None
+    # And the time namespace must still be the one whose offset is subtracted: an
+    # ``unshare`` or ``setns`` since the first read would show another link.
+    if active and not _time_links_are(proc, active):
+        return None, None
+    host = _host_ticks(ticks, offset)
+    if host is None:
+        return None, None
+    qualifiers = f"{reading}:{namespace}:{boot_id.strip()}"
+    legacy = f"linux:{qualifiers}:{ticks}" if offset == 0 else None
+    return f"linux2:{qualifiers}:{host}", legacy
+
+
+def _linux_birth(pid: int, proc: Path) -> str | None:
+    return _linux_tokens(pid, proc)[0]
 
 
 # ── macOS ───────────────────────────────────────────────────────────────
