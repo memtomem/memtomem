@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 
 from memtomem.models import InvalidFilterSyntaxError, NamespaceFilter, ScopeFilter
+from memtomem.runtime.project_context import _resolve_project_context_from_dirs
 from memtomem.services.search_service import validate_scope_vocabulary
-from memtomem.web.deps import get_project_context_root, get_search_pipeline, get_storage
+from memtomem.web.deps import get_config, get_search_pipeline, get_storage
 from memtomem.web.frontmatter import leading_frontmatter_flags
 from memtomem.web.namespace_param import NAMESPACE_EXACT_DESCRIPTION, namespace_argument
 from memtomem.web.middleware.csrf import request_carries_csrf_token
@@ -57,7 +59,7 @@ async def search(
     ),
     pipeline=Depends(get_search_pipeline),
     storage=Depends(get_storage),
-    project_context_root=Depends(get_project_context_root),
+    config=Depends(get_config),
 ) -> SearchResponse:
     # #750: ``q`` is optional so a tag/source-only search (no keyword)
     # is a first-class path. The pipeline handles the empty-query branch
@@ -111,6 +113,16 @@ async def search(
                 "chunk_type, created_from, or created_before."
             ),
         )
+
+    # Not the shared dependency, which runs before the scope is validated and
+    # cannot be told it: a scope that reaches a project tier is refused when the
+    # server's directory cannot be resolved (#4050). Outside the ``try`` below,
+    # which would turn that refusal into a 500. In a thread, where the shared
+    # dependency runs too: it stats every registered directory, and a stalled
+    # mount must not stall the event loop.
+    project_context_root = await asyncio.to_thread(
+        _resolve_project_context_from_dirs, config.indexing.project_memory_dirs, scope=scope
+    )
 
     # A search is recorded (access counts, search history, a run id for
     # feedback) only when the request carries the CSRF token. A GET needs no
