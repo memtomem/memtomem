@@ -24,7 +24,7 @@ from httpx import ASGITransport, AsyncClient
 from memtomem.web import hot_reload as _hot_reload
 from memtomem.web.app import create_app
 
-from .helpers import set_home
+from .helpers import set_home, write_new_revision
 
 STALE_E5: dict[str, Any] = {
     "embedding": {
@@ -35,17 +35,10 @@ STALE_E5: dict[str, Any] = {
 }
 
 
-def _bump_mtime(path: Path) -> None:
-    st = path.stat()
-    new_ns = st.st_mtime_ns + 1_000_000
-    os.utime(path, ns=(new_ns, new_ns))
-
-
 def _write_config(home: Path, data: dict[str, Any]) -> Path:
     cfg = home / ".memtomem" / "config.json"
     cfg.parent.mkdir(parents=True, exist_ok=True)
-    cfg.write_text(json.dumps(data), encoding="utf-8")
-    _bump_mtime(cfg)
+    write_new_revision(cfg, json.dumps(data))
     return cfg
 
 
@@ -351,8 +344,7 @@ class TestRollbackWhenDiskIsInvalid:
         app.state.config_signature = _hot_reload.current_signature()
 
         cfg_path = home / ".memtomem" / "config.json"
-        cfg_path.write_text(json.dumps(STALE_E5), encoding="utf-8")
-        _bump_mtime(cfg_path)
+        write_new_revision(cfg_path, json.dumps(STALE_E5))
 
         def _rebuild_then_someone_fixes_it(*, migrate):
             assert migrate is False
@@ -401,8 +393,7 @@ class TestRollbackWhenDiskIsInvalid:
             assert migrate is False
             built = real_build(migrate=migrate)
             # Another process saves a newer revision during this read.
-            cfg_path.write_text(json.dumps({"mmr": {"enabled": True}}), encoding="utf-8")
-            _bump_mtime(cfg_path)
+            write_new_revision(cfg_path, json.dumps({"mmr": {"enabled": True}}))
             return built
 
         monkeypatch.setattr(_hot_reload, "_build_fresh_config", _rebuild_while_someone_saves)

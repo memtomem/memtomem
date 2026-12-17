@@ -165,7 +165,7 @@ quality gate's contract (`tools/quality-gate/README.md`).
 
 `PROVENANCE.json` is what makes a lowered floor auditable after the fact: the
 source commit, the workflow run, the runner platform, the versions of the
-packages that actually decide these numbers, the exact command behind each
+packages that affect the measurements, the exact command behind each
 file, and a sha256 of each. CI re-checks those hashes on every run
 (`write_provenance.py --check`), so a baseline edited without regenerating its
 manifest fails rather than passing quietly.

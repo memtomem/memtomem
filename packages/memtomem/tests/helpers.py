@@ -145,6 +145,20 @@ def set_home(monkeypatch: pytest.MonkeyPatch, path: Path | str) -> None:
     monkeypatch.setenv("USERPROFILE", str(path))
 
 
+def write_new_revision(path: Path, text: str) -> None:
+    """Write ``text`` and leave ``path`` with a later mtime than it had before.
+
+    Config reloads compare mtimes, so two revisions with the same mtime look
+    like one. Raising the mtime after a write is not enough: two writes in one
+    clock tick start from the same value and end at the same value (#4190). The
+    mtime before the write is therefore part of the comparison.
+    """
+    previous_ns = path.stat().st_mtime_ns if path.exists() else 0
+    path.write_text(text, encoding="utf-8")
+    newer_ns = max(previous_ns, path.stat().st_mtime_ns) + 1_000_000
+    os.utime(path, ns=(newer_ns, newer_ns))
+
+
 def init_git_repo(monkeypatch: pytest.MonkeyPatch, root: Path) -> None:
     """``git init`` *root* with Git's ambient state out of the way.
 

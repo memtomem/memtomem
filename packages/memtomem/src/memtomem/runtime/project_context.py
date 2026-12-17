@@ -29,8 +29,16 @@ import os
 from pathlib import Path
 
 
+def _reaches_project_tier(scope: str | None) -> bool:
+    """Whether ``scope``, as its surface validated it, asks for a project tier's rows."""
+    from memtomem.models import ScopeFilter
+
+    parsed = ScopeFilter.parse(scope)
+    return parsed is not None and parsed.reaches_project_tier()
+
+
 def _resolve_project_context_from_dirs(
-    project_memory_dirs, anchor: Path | None = None
+    project_memory_dirs, anchor: Path | None = None, *, scope: str | None = None
 ) -> Path | None:
     """Same as :func:`_resolve_project_context_root` but takes the dirs
     list directly (no ``app`` / ``comp`` wrapper), and ignores any binding.
@@ -44,17 +52,31 @@ def _resolve_project_context_from_dirs(
     ``anchor`` replaces the cwd as the path a registered root must contain;
     ``mem_project_bind`` passes the path it was given.
 
+    ``scope`` is the filter the caller will read with, validated. Returning
+    ``None`` means "outside every registered project", and a filter that
+    reaches a project tier then reads every project's rows, so for such a
+    filter the cwd or ``anchor`` has to resolve strictly: one that was deleted,
+    loops or cannot be reached raises
+    :class:`~memtomem.errors.ProjectContextUnresolved` (#4050). With no
+    registered directory the answer is ``None`` wherever the caller is, and the
+    path is not looked at. Every read surface that takes a ``scope`` passes it.
+    When ``scope`` is omitted or reaches only the user tier, the read stays
+    within the user tier and the project returned here, so a cwd that cannot be
+    resolved returns ``None``, and an ``anchor`` that no longer exists is still
+    judged by its spelling.
+
     Raises :class:`~memtomem.errors.ProjectDirUnavailable` when any registered
     directory is a symlink loop, whichever project it is in (#3987). Its project
     cannot be told: a loop's resolution can leave the ``.memtomem`` spelling,
     and skipping the entry could return ``None``, which an explicit scope
     filter reads as every project. The registrations are judged before the cwd
-    or ``anchor`` is resolved, so neither a cwd that cannot be resolved (which
-    gives ``None``) nor an anchor that runs through a loop gets in first. A
+    or ``anchor`` is resolved, so neither a cwd that cannot be resolved nor an
+    anchor that runs through a loop gets in first. A
     directory that does not exist yet still counts by its spelling, and one
     that cannot be resolved for another ``OSError`` is still skipped.
     """
     from memtomem.config import resolve_registered_project_dir
+    from memtomem.errors import ProjectContextUnresolved
 
     project_dirs = list(project_memory_dirs)
     if not project_dirs:
@@ -65,9 +87,14 @@ def _resolve_project_context_from_dirs(
             registered.append(resolve_registered_project_dir(d))
         except OSError:
             continue
+    names_project_tier = _reaches_project_tier(scope)
     try:
-        cwd = (anchor if anchor is not None else Path(os.getcwd())).resolve()
-    except OSError:
+        start = anchor if anchor is not None else Path(os.getcwd())
+        cwd = start.resolve(strict=names_project_tier)
+    except (OSError, RuntimeError):
+        # ``RuntimeError``: Python 3.12 for a symlink loop, naming the path.
+        if names_project_tier:
+            raise ProjectContextUnresolved() from None
         return None
     best_root: Path | None = None
     best_depth = -1
@@ -89,7 +116,7 @@ def _resolve_project_context_from_dirs(
     return best_root
 
 
-def _resolve_project_context_root(app) -> Path | None:
+def _resolve_project_context_root(app, *, scope: str | None = None) -> Path | None:
     """Find the registered project root that contains the current cwd.
 
     Returns the project root for the current process, or ``None`` if no
@@ -105,8 +132,10 @@ def _resolve_project_context_root(app) -> Path | None:
     deepest match (most specific project context wins for nested
     project layouts).
 
-    Empty ``project_memory_dirs`` → ``None``. Permission errors during
-    resolve → ``None``.
+    Empty ``project_memory_dirs`` → ``None``. A cwd that cannot be resolved →
+    ``None``, or :class:`~memtomem.errors.ProjectContextUnresolved` when
+    ``scope``, the filter the caller will read with, reaches a project tier
+    (:func:`_resolve_project_context_from_dirs`).
 
     Accepts either ``app`` (MCP) or ``comp`` (CLI) — both expose
     ``.config.indexing.project_memory_dirs`` so the duck-typed access
@@ -125,5 +154,7 @@ def _resolve_project_context_root(app) -> Path | None:
     if bound is not None:
         return bound
     return _resolve_project_context_from_dirs(
-        app.config.indexing.project_memory_dirs, anchor=getattr(app, "client_cwd", None)
+        app.config.indexing.project_memory_dirs,
+        anchor=getattr(app, "client_cwd", None),
+        scope=scope,
     )

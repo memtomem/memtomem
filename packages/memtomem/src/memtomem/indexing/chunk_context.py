@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 from dataclasses import replace
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from memtomem.chunking.bounded import TokenBudget
@@ -35,14 +36,14 @@ async def enrich_context(
     llm: LLMProvider | None,
     storage: SqliteBackend,
     *,
+    source_key: str | None = None,
     check_source: Callable[[], None] | None = None,
 ) -> None:
     """Describe each chunk with the LLM and cache the descriptions under the chunks' source.
 
-    ``check_source`` runs inside the cache write's transaction, after its last
-    ``await``. The write resolves the source path; a caller whose path may have
-    been relinked during the LLM calls passes a check that raises then, and the
-    raise rolls the write back instead of caching under the link target (#3180).
+    An index pass supplies its stored key for both cache accesses (#3328).
+    Its check runs after the last await inside the transaction, so a lasting
+    relink still rolls the write back (#3180).
     """
     if not config.enrich_chunk_context or llm is None or not chunks:
         return
@@ -57,8 +58,8 @@ async def enrich_context(
     timeout = getattr(provider_config, "timeout", 30.0)
     from memtomem.indexing.privacy_projection import POLICY_VERSION, prepare_index_content
 
-    source = chunks[0].metadata.source_file
-    previous = await storage.get_chunk_descriptions(source)
+    source = Path(source_key) if source_key is not None else chunks[0].metadata.source_file
+    previous = await storage.get_chunk_descriptions(source, as_stored=source_key is not None)
     current: dict[str, str] = {}
     for chunk in chunks:
         structural = chunk.metadata.retrieval_context
@@ -98,6 +99,6 @@ async def enrich_context(
     # After the LLM calls, so another task may own the writer by now: wait it
     # out rather than fail the index at once (#3173).
     async with storage.transaction(wait=WRITER_WAIT_S):
-        await storage.set_chunk_descriptions(source, current)
+        await storage.set_chunk_descriptions(source, current, as_stored=source_key is not None)
         if check_source is not None:
             check_source()

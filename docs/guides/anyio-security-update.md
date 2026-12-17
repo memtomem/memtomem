@@ -82,7 +82,7 @@ for avoiding duplicate MCP servers.
 
 ## Installed in a virtual environment
 
-Activate the environment that actually runs memtomem, then run:
+Activate the environment where memtomem runs.
 
 ```bash
 uv pip install --upgrade 'anyio>=4.14.2,<5'
