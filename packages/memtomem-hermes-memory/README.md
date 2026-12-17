@@ -275,10 +275,10 @@ the current wait ends.
 
 ## Profiles
 
-The store a profile's recall reads is the one that profile's `memtomem` entry selects,
-through the entry's environment. Profiles whose `memtomem` entries are identical share one
-connection and one store. For a separate store per profile, give each profile's entry its
-own `env` (`HOME` or the `MEMTOMEM_*` paths).
+The environment in each profile’s `memtomem` entry determines which store
+Hermes searches. Profiles with identical entries share a connection and a
+store. To keep stores separate, give each profile its own `env` and set
+`HOME` or the `MEMTOMEM_*` paths there.
 
 On a shared connection, one profile's `/reload-mcp` interrupts the other's pending recall
 call. That call holds the recall slot for up to 15 s (Hermes's wait for the restarted server)

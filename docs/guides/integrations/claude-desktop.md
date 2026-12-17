@@ -1,6 +1,6 @@
 # Claude Desktop x memtomem Integration Guide
 
-**Audience**: Users of Claude Desktop who want to build a personal knowledge base with memtomem
+**Audience**: Claude Desktop users building a personal knowledge base
 **Prerequisites**: memtomem installation complete ([Quick Start](../getting-started.md)), Claude Desktop installed
 **Estimated Time**: About 10 minutes
 
@@ -10,7 +10,7 @@
 
 Claude Desktop is Anthropic's conversational AI assistant app
 that can connect external tools through MCP servers.
-Connecting memtomem lets you turn personal notes, research materials, and documents into a **semantically searchable knowledge base**.
+Connect memtomem to search your notes, research materials, and documents from Claude Desktop. Enable embeddings to **search by meaning**.
 
 ### Role Separation Between the Two Systems
 
@@ -58,7 +58,7 @@ Edit the `%APPDATA%\Claude\claude_desktop_config.json` file:
 
 Restart Claude Desktop after configuring.
 
-> **If you already have `mcpServers`**: Simply add the `"memtomem"` key to the existing object.
+> If your configuration already contains `mcpServers`, add the `"memtomem"` key to that object.
 >
 > The server reads `~/.memtomem/config.json`. Add an `env` block only when
 > this client should intentionally override saved settings.
@@ -87,7 +87,7 @@ Or skip the editor and run the same check directly:
 mm status
 ```
 
-`mm status` is a CLI mirror of `mem_status` (same output) — handy when
+`mm status` prints the same output as `mem_status`. Use it when
 Claude Desktop hasn't reconnected yet, or for scripted health checks.
 
 > **If tools are not visible**: Fully quit Claude Desktop (Cmd+Q / Alt+F4) and relaunch. Settings may not be reflected if background processes remain.
@@ -171,16 +171,20 @@ mem_search("Transformer attention mechanism")
 ## Frequently Asked Questions
 
 **Q: Does this reduce Claude Desktop's own features?**
-No. memtomem operates as separate MCP tools and does not affect Claude Desktop's existing functionality.
+No. Claude Desktop can use the memtomem MCP tools alongside its built-in features.
 
 **Q: Do I need to install Ollama locally?**
 No. The default is keyword-only search (BM25, `MEMTOMEM_EMBEDDING__PROVIDER=none`) — no embedding model or server required. Semantic search is opt-in via one of three providers: ONNX (`provider=onnx`, local, no server), Ollama (`provider=ollama`, local and free, must be installed locally), or OpenAI (`provider=openai`, cloud, needs an API key).
 
 **Q: Are indexed notes sent to Anthropic's servers?**
-Two separate things to know. First, what a memtomem tool returns to Claude Desktop (search results, excerpts, file contents) becomes part of the conversation, and Claude Desktop sends the conversation to Anthropic. Second, memtomem itself stores and indexes your notes locally and, with the default settings, sends no note text anywhere; it does so only for the providers you configure. OpenAI embeddings receive every indexed note, a cloud LLM receives the text of the features you use, and the Cohere reranker receives every search candidate, including notes that never appear in the results. ONNX or a local Ollama server keep indexing and search local. See [What leaves your machine](../configuration.md#what-leaves-your-machine).
+Claude Desktop sends the conversation to Anthropic. This includes any search results, excerpts, and file contents returned by memtomem tools.
+
+memtomem stores and indexes notes locally. By default, it sends no note text to external providers. ONNX and a local Ollama server keep indexing and search on your machine.
+
+If you enable OpenAI embeddings, OpenAI receives every note you index. A cloud LLM receives text for the features you use. The Cohere reranker receives every search candidate, including notes omitted from the results. See [What leaves your machine](../configuration.md#what-leaves-your-machine).
 
 **Q: Does it work on Windows?**
-Yes. It works on Windows as long as the `memtomem-server` command can be executed. Just change the configuration file path to `%APPDATA%\Claude\claude_desktop_config.json`.
+Yes. On Windows, make sure you can run `memtomem-server` and use `%APPDATA%\Claude\claude_desktop_config.json` as the configuration file.
 
 ---
 
