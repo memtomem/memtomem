@@ -675,3 +675,41 @@ def test_register_keeps_case_only_sibling_from_fragment(
     assert _cfg.register_project_memory_dir(lower) is True
     raw = json.loads(_cfg._override_path().read_text(encoding="utf-8"))
     assert raw["indexing"]["project_memory_dirs"] == [str(upper.resolve()), str(lower.resolve())]
+
+
+def test_register_case_only_home_sibling_is_not_saved_home_relative(
+    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A tier under a case-only sibling of HOME is saved absolute, not as ``~/...`` (#4145).
+
+    ``~/...`` expands to HOME's own directory on reload, so saving the sibling that way
+    registers the wrong project, and a later registration of the sibling misses its entry
+    and appends a duplicate.
+    """
+    root = tmp_path.resolve()
+    # ``home`` keeps config.json under ``<tmp>/home``; only HOME itself moves, so nothing
+    # is written under (or has to create) ``Alice`` or ``alice``.
+    set_home(monkeypatch, root / "Alice")
+    monkeypatch.setattr(_cfg, "Path", _FoldedPath)
+    mine = _FoldedPath(root / "Alice" / "repo" / ".memtomem" / "memories")
+    sibling = _FoldedPath(root / "alice" / "repo" / ".memtomem" / "memories")
+
+    assert _cfg.register_project_memory_dir(sibling) is True
+    raw = json.loads(_cfg._override_path().read_text(encoding="utf-8"))
+    assert raw["indexing"]["project_memory_dirs"] == [str(sibling.resolve())]
+
+    # Reload: the saved entry still names the sibling, not HOME's directory.
+    assert _cfg.project_memory_dir_registered(sibling) is True
+    assert _cfg.project_memory_dir_registered(mine) is False
+    # Re-register: found, no duplicate.
+    assert _cfg.register_project_memory_dir(sibling) is False
+
+    # HOME's own project still collapses to ``~/...`` beside it.
+    assert _cfg.register_project_memory_dir(mine) is True
+    raw = json.loads(_cfg._override_path().read_text(encoding="utf-8"))
+    assert raw["indexing"]["project_memory_dirs"] == [
+        str(sibling.resolve()),
+        "~/repo/.memtomem/memories",
+    ]
+    assert _cfg.register_project_memory_dir(mine) is False
+    assert _cfg.register_project_memory_dir(sibling) is False

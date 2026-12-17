@@ -14,7 +14,7 @@ because their meaning is genuinely machine-specific.
 from __future__ import annotations
 
 import json
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import pytest
 
@@ -69,6 +69,81 @@ def test_path_object_and_string_produce_same_result(
     set_home(monkeypatch, tmp_path)
     p = tmp_path / "memories"
     assert _portable_path_str(p) == _portable_path_str(str(p)) == "~/memories"
+
+
+# ---------------------------------------------------------------------------
+# Windows case folding (#4145)
+#
+# ``PureWindowsPath.relative_to`` folds case, so a case-only sibling of HOME
+# (a different directory when its parent has per-directory case sensitivity)
+# was saved as ``~/...`` and expanded to the wrong project on reload. The shim
+# runs the real Windows path rules on any OS; only ``home()`` is fixed.
+# ---------------------------------------------------------------------------
+
+
+def _windows_path_class(home: str) -> type[PureWindowsPath]:
+    class _WinPath(PureWindowsPath):
+        @classmethod
+        def home(cls) -> _WinPath:
+            return cls(home)
+
+    return _WinPath
+
+
+_ALICE = "C:/Users/Alice"
+
+
+@pytest.mark.parametrize(
+    ("home", "raw", "expected"),
+    [
+        # Home prefix matches in case: collapses, whatever the separator or tail case.
+        (_ALICE, r"C:\Users\Alice\repo", "~/repo"),
+        (_ALICE, "C:/Users/Alice/repo", "~/repo"),
+        (_ALICE, "C:\\Users\\Alice\\repo\\", "~/repo"),
+        (_ALICE, r"C:\Users\Alice\REPO", "~/REPO"),
+        (_ALICE, r"C:\Users\Alice", "~"),
+        # The drive letter is case-insensitive on every volume, so it still collapses.
+        (_ALICE, r"c:\Users\Alice\repo", "~/repo"),
+        # A case-only sibling of HOME is a different directory: stays as given.
+        (_ALICE, r"C:\Users\alice\repo", None),
+        (_ALICE, r"C:\Users\alice", None),
+        (_ALICE, "C:\\Users\\alice\\", None),
+        (_ALICE, r"C:\Users\ALICE\repo", None),
+        # Not under HOME at all (shared prefix, other drive, extended-length spelling).
+        (_ALICE, r"C:\Users\Alicia\repo", None),
+        (_ALICE, r"D:\Users\Alice\repo", None),
+        (_ALICE, r"\\?\C:\Users\Alice\repo", None),
+        # A mismatch in an intermediate HOME component counts too.
+        (r"C:\Users\Team\Alice", r"C:\Users\Team\Alice\repo", "~/repo"),
+        (r"C:\Users\Team\Alice", r"C:\Users\team\Alice\repo", None),
+        # Drive-root home: nothing after the anchor to compare.
+        ("C:/", r"C:\repo", "~/repo"),
+        ("C:/", r"c:\repo", "~/repo"),
+        # UNC home: server and share are case-insensitive, directories below are not.
+        (r"\\srv\share\Alice", r"\\srv\share\Alice\repo", "~/repo"),
+        (r"\\srv\share\Alice", r"\\SRV\SHARE\Alice\repo", "~/repo"),
+        (r"\\srv\share\Alice", r"\\srv\share\alice\repo", None),
+        (r"\\srv\share\Alice", r"\\?\UNC\srv\share\Alice\repo", None),
+    ],
+)
+def test_windows_home_prefix_is_matched_case_sensitively(
+    monkeypatch: pytest.MonkeyPatch, home: str, raw: str, expected: str | None
+) -> None:
+    monkeypatch.setattr(_cfg, "Path", _windows_path_class(home))
+    assert _portable_path_str(raw) == (raw if expected is None else expected)
+
+
+def test_relativize_in_place_keeps_case_only_home_sibling_absolute(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(_cfg, "Path", _windows_path_class(_ALICE))
+    data = {
+        "indexing": {
+            "memory_dirs": [r"C:\Users\Alice\a", r"C:\Users\alice\b", r"D:\elsewhere"],
+        }
+    }
+    _relativize_config_paths_in_place(data)
+    assert data["indexing"]["memory_dirs"] == ["~/a", r"C:\Users\alice\b", r"D:\elsewhere"]
 
 
 # ---------------------------------------------------------------------------
