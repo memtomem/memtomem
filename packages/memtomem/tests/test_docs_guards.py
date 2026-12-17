@@ -1788,7 +1788,7 @@ _PRIOR_RELEASE_MENTIONS: tuple[tuple[str, str | None, str], ...] = (
     ),
     (
         "docs/guides/configuration.md",
-        "the `mm init` of memtomem 0.7.2 and earlier did not",
+        "entries created by `mm init` in memtomem 0.7.2 or earlier",
         "last release whose mm init wrote no MEMTOMEM_EXTRA_TOOLS (#2970)",
     ),
     (
@@ -2428,14 +2428,14 @@ def _heading_section(text: str, heading: str) -> str:
     return "\n".join(lines[start + 1 : end])
 
 
-_PY312_NEEDS = "a Python 3.12 that uv can find or download"
+_PY312_NEEDS = "a copy of Python 3.12 that uv can find or download"
 _PY312_NEEDS_KO = "uv가 찾거나 내려받을 수 있는 Python 3.12"
-_PY312_INSTALL = "install a Python 3.12"
+_PY312_INSTALL = "install Python 3.12"
 _PY312_INSTALL_KO = "Python 3.12를 설치"
 _PY313_TOOL_INSTALL = "uv tool install --python 3.13"
 # 3.13 is an example: a machine that has only 3.14 needs its own version there.
 _PY313_REMEDY = (_PY313_TOOL_INSTALL, "with your version in place of `3.13`")
-_PY312_OFFLINE = "an offline uv cannot download"
+_PY312_OFFLINE = "when offline, uv cannot download"
 _PY312_OFFLINE_KO = "오프라인인 uv도 Python을 내려받을"
 
 
