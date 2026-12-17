@@ -357,6 +357,58 @@ async def test_patch_supported_extensions_reaches_the_watcher(
     assert watcher._queue.get_nowait() == home / new_file
 
 
+async def test_patch_to_an_empty_fragment_list_removes_the_extension_override(
+    home: Path, app, client: AsyncClient
+):
+    """Reset on a field whose fragment value is ``[]`` sends that ``[]`` (#4110)."""
+    _write_fragment(home, "extensions.json", {"indexing": {"supported_extensions": []}})
+    cfg = _write_config(
+        home, {"indexing": {"supported_extensions": [".md"], "max_chunk_tokens": 700}}
+    )
+    app.state.config = _hot_reload._build_fresh_config()
+    app.state.config_signature = _hot_reload.current_signature()
+    defaults = (await client.get("/api/config/defaults")).json()["indexing"]
+    assert defaults["supported_extensions"] == []
+
+    resp = await client.patch(
+        "/api/config?persist=true",
+        json={"indexing": {"supported_extensions": defaults["supported_extensions"]}},
+    )
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["rejected"] == []
+    saved = json.loads(cfg.read_text(encoding="utf-8"))["indexing"]
+    assert "supported_extensions" not in saved
+    assert saved["max_chunk_tokens"] == 700
+    assert app.state.config.indexing.supported_extensions == frozenset()
+
+
+@pytest.mark.parametrize(
+    ("fragment", "persist"),
+    [([".go"], "true"), (None, "true"), ([], "false")],
+    ids=["other fragment value", "no fragment", "not saved"],
+)
+async def test_patch_still_rejects_a_new_empty_extension_list(
+    home: Path, app, client: AsyncClient, fragment: list[str] | None, persist: str
+):
+    if fragment is not None:
+        _write_fragment(home, "extensions.json", {"indexing": {"supported_extensions": fragment}})
+    cfg = _write_config(home, {"indexing": {"supported_extensions": [".md"]}})
+    app.state.config = _hot_reload._build_fresh_config()
+    app.state.config_signature = _hot_reload.current_signature()
+
+    resp = await client.patch(
+        f"/api/config?persist={persist}", json={"indexing": {"supported_extensions": []}}
+    )
+
+    assert resp.json()["rejected"] == [
+        "indexing.supported_extensions: at least one extension is required"
+    ]
+    saved = json.loads(cfg.read_text(encoding="utf-8"))["indexing"]
+    assert saved["supported_extensions"] == [".md"]
+    assert app.state.config.indexing.supported_extensions == {".md"}
+
+
 async def test_patch_keeps_the_watcher_on_a_config_reloaded_during_the_rebuild(
     home: Path, app, client: AsyncClient
 ):

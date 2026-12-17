@@ -54,6 +54,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **Settings → Reset can clear a `supported_extensions` override when a `config.d` fragment
+  sets the list to `[]`.** Saving after Reset was refused with "at least one extension is
+  required", so only `mm config unset` could remove the override. Saving now removes it from
+  `config.json`. An empty list that no lower layer provides is still refused. (#4110)
+
 - **A project-tier search from a deleted directory no longer reads every project (#4050).**
   When a server or an `mm` command ran in a directory that no longer exists, for example a
   removed worktree, a search or recall with `scope="project_shared"`, `"project_local"` or
