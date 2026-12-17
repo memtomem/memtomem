@@ -9,9 +9,9 @@ memtomem stores its source-of-truth as plain markdown under
 rebuilds it from those files, and a day file written outside the default namespace gets
 its namespace back from its name. Namespace moves and tag edits made after writing, other
 files' namespaces and working state are not derived: they live only in the database
-([what a rebuild restores](reference.md#what-a-rebuild-restores)). That gives you a
-transport-agnostic sync path: keep the markdown in a private git repo, leave the database
-local, and let `git pull` carry edits between machines.
+([what a rebuild restores](reference.md#what-a-rebuild-restores)). Keep the
+Markdown files in a private Git repository and the database on each machine.
+Run `git pull` to bring in edits from other machines.
 
 This guide describes the layout, what to commit (and what never to commit),
 the workflow around restarting the runtime after a pull, and `mm sync-doctor`
@@ -127,7 +127,7 @@ git pull --rebase
 mm index ~/.memtomem/memories
 ```
 
-If `git commit` says there is nothing to commit, that is fine — just continue.
+If `git commit` reports no changes, continue to the next step.
 
 ### Project context is separate
 
@@ -155,7 +155,7 @@ project. Keep these local:
 ~/.memtomem/known_projects.json
 ```
 
-`known_projects.json` is just the Web UI's per-machine "Add Project" list and
+`known_projects.json` is the Web UI's per-machine "Add Project" list and
 contains local absolute paths. Re-add projects in the Web UI on each machine
 instead of syncing that file.
 
@@ -427,11 +427,9 @@ machine.
 
 ## Obsidian as editor on top of git transport
 
-Obsidian fits cleanly on top of this layout because the source of truth is
-already plain markdown — Obsidian opens any folder as a *vault* and edits the
-files in place. There is **no separate sync layer** to configure on the
-Obsidian side: the private git repo described above is still the transport,
-and Obsidian is purely the editor. This guide does not cover Obsidian Sync
+Open the folder as a *vault* in Obsidian to edit the Markdown files in place.
+The private Git repository handles synchronization. You need **no additional
+sync configuration** in Obsidian. This guide does not cover Obsidian Sync
 (the paid SaaS), iCloud, Dropbox, or other transports as alternatives —
 their reliability characteristics (especially fs-watcher behavior) differ
 from git's and would invalidate the layout / anti-patterns above.
@@ -519,9 +517,8 @@ Day-to-day flow once the layout is in place:
 
 ### Different from one-shot import
 
-If you have an existing Obsidian vault you want to ingest *without*
-reorganising it into the synced layout — a one-time copy into
-`~/.memtomem/memories/_imported/obsidian/` — use the existing
+To import a vault *without* reorganizing it for sync, make a one-time
+copy in `~/.memtomem/memories/_imported/obsidian/`. Use the
 [Importing from Obsidian](reference/data-config-cli.md#importing-from-obsidian) action
 (`mem_do(action="import_obsidian", …)`) instead. That's a different use
 case: one-shot ingest of a non-synced vault, rather than continuous live
@@ -608,6 +605,5 @@ End-to-end smoke when you set up sync for the first time:
 4. **`config.json` portability.** Copy `~/.memtomem/config.json` from
    machine A to machine B (different `$HOME`). On a memtomem ≥ 0.2.0
    build the file already contains `~/...` paths and resolves correctly
-   under HOME-B. (You typically don't want to do this — keep
-   `config.json` machine-local — but the round-trip is symmetric if you
-   choose to.)
+   under HOME-B. The same process works in reverse. For normal use,
+   keep `config.json` local to each machine.

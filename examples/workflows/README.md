@@ -12,7 +12,7 @@ Markdown 양식을 사용합니다. 모든 예제 조직·결정·관찰은 **�
 | [장애 해결 기록](incidents/README.md) | 지난번에 무엇이 실패했고 무엇으로 고쳤지? | 발생 기록·수정·확인 여부가 있는 해결 기록 |
 
 결정 자료를 앞의 세 패키지에서 재사용하고, 장애 해결 기록은 자체 자료를 씁니다. 리서치·강의 준비·
-고객 미팅·실험 기록·사용자 인터뷰·성과 기록·학습 노트는 후속 후보이며 이번 패키지에는 구현하지 않습니다.
+고객 미팅, 실험 기록, 사용자 인터뷰, 성과 기록, 학습 노트는 이후에 검토할 후보입니다. 이번 패키지에는 포함되지 않습니다.
 장기 연재 집필은 별도 예제 [연재 소설 기억 키트](../serial-novel/README.md)로 제공합니다.
 
 검색 과제와 별개인 절차 예제: [에이전트의 제안을 검토한 뒤 기억하기](review/README.md)
@@ -31,7 +31,7 @@ uv pip install --python .venv-workflows/bin/python -e 'packages/memtomem[code]'
 ```
 
 Windows에서는 Python 경로를 `.venv-workflows/Scripts/python.exe`로 바꾸세요.
-기존 memtomem 개발 환경이 있다면 해당 Python으로 실행해도 됩니다.
+기존 memtomem 개발 환경이 있다면 그 환경의 Python으로 실행해도 됩니다.
 이 경우에도 Core는 설치된 다른 버전이 아니라 이 체크아웃의 소스를 사용합니다.
 기본 체험은 `handoff`, `decisions`, `onboarding`, `incidents`별 실제 검색 결과와 출처를 출력합니다.
 
@@ -53,7 +53,7 @@ BM25 검색이므로 먼저 예제의 영문 식별어로 검색합니다. 한�
 
 1. [기본 설정](../../docs/guides/getting-started.md)을 마칩니다. 기존 사용자는 저장소를 초기화하지 않습니다.
 2. 원하는 패키지의 양식을 **본인이 선택한 문서 폴더**에 복사해 실제 내용으로 채웁니다.
-3. 작성한 문서 폴더만 명시적으로 색인하고 검색합니다.
+3. 작성한 문서 폴더만 색인하고 검색합니다.
 
 ```bash
 mm index /path/to/your/project-notes
@@ -90,7 +90,7 @@ mm search "your exact topic" --format context
 
 현재 결정의 올바른 해석, 원문 충돌의 인지, 실제 AI 도구의 새 세션 동작은 사람이 별도로
 확인합니다. [파일럿 운영 안내](pilot/README.md)와 [사용 일지](pilot/participant-log.md)를 사용하세요.
-이번 배포에는 사용자 모집·실사용 결과가 포함되어 있지 않습니다.
+이번 배포에는 참가자 모집 결과나 실제 사용 결과가 없습니다.
 실행 환경과 확인한 범위는 [로컬 검증 기록](VALIDATION.md)에 남깁니다.
 
 ## 유지보수: 합성 자료 변경

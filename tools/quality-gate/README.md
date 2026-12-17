@@ -70,8 +70,8 @@ fingerprint folds timestamps) the case would otherwise slip through as
 `unchanged`. `policy.json` closes this with `max_incomplete_precision_cases: 0`:
 any compared case with incomplete precision is a `precision_cohort_coverage`
 violation rather than a silent exclusion (#1837). A corpus edit that legitimately
-changes retrieval therefore still requires refreshing the baseline in the same PR
-— now enforced, not just advised.
+changes retrieval must also refresh the baseline in the same PR.
+CI enforces this requirement.
 
 ## Run it locally
 
