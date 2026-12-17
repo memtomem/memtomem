@@ -66,3 +66,53 @@ describe('embedding-mismatch banner i18n (#976)', () => {
     expect(ko).not.toContain('banner.emb_mismatch');
   });
 });
+
+describe('embedding reset confirmation (#3295)', () => {
+  it.each([
+    ['en', 0, 0, 'No chunks or vectors'],
+    ['ko', 0, 0, '청크와 벡터가 없습니다'],
+    ['en', 0, 1, 'All indexed vectors will be deleted'],
+    ['ko', 1, 0, '모든 인덱싱된 벡터가 삭제됩니다'],
+    ['en', null, 0, 'All indexed vectors will be deleted'],
+    ['en', 0, null, 'All indexed vectors will be deleted'],
+  ])('%s with %s chunks and %s vectors', async (lang, total, vector_count, expected) => {
+    const coverage = total === null ? null : { total, with_dense: 0 };
+    const status = { ...MISMATCH, coverage: { total: 0 }, vector_count: 0 };
+    const { window } = await bootApp({ apiResponses: { '/api/embedding-status': status } });
+    await flush(window);
+    await window.I18N.setLang(lang);
+    // The page loaded empty. The dialog must reflect the click-time snapshot.
+    Object.assign(status, { coverage, vector_count });
+    window.document.getElementById('emb-reset-btn').click();
+    await flush(window);
+    const message = window.document.getElementById('confirm-message').textContent;
+    expect(message).toContain(expected);
+    expect(message).toContain('onnx/bge-m3 (dim 1024)');
+    window.close();
+  });
+
+  it('allows retry after a failed refresh and stops if the mismatch cleared', async () => {
+    const apiResponses = { '/api/embedding-status': MISMATCH };
+    const { window } = await bootApp({ apiResponses });
+    await flush(window);
+    const { document } = window;
+    const button = document.getElementById('emb-reset-btn');
+    const modal = document.getElementById('confirm-modal');
+    const banner = document.getElementById('embedding-mismatch-banner');
+    const fetch = window.fetch;
+    window.fetch = async () => { throw new Error('offline'); };
+    button.click();
+    await flush(window);
+    expect(modal.hidden).toBe(true);
+    expect(banner.hidden).toBe(false);
+    expect(button.disabled).toBe(false);
+
+    window.fetch = fetch;
+    apiResponses['/api/embedding-status'] = { has_mismatch: false };
+    button.click();
+    await flush(window);
+    expect(modal.hidden).toBe(true);
+    expect(banner.hidden).toBe(true);
+    window.close();
+  });
+});

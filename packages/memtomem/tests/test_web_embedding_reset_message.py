@@ -264,3 +264,22 @@ async def test_a_cancelled_cleanup_bars_the_retry() -> None:
 
     assert state.file_watcher_started is False
     assert state.file_watcher_resume_blocked is True
+
+
+@pytest.mark.parametrize(("chunks", "vectors"), [(0, 0), (1, 0), (0, 1), (0, None), (None, 0)])
+def test_reset_reports_pre_reset_counts(chunks, vectors):
+    app, storage = _make_app(mismatch=None)
+    storage.get_stats = AsyncMock(return_value={"total_chunks": chunks})
+    storage.read_embedding_stamp_fresh = AsyncMock(return_value={"vectors": vectors})
+
+    def reset(**kwargs):
+        storage.get_stats.assert_awaited_once()
+        storage.read_embedding_stamp_fresh.assert_awaited_once()
+
+    storage.reset_embedding_meta.side_effect = reset
+    (message,) = _post(app)
+    if chunks == vectors == 0:
+        assert "No chunks or vectors were found before the reset." in message
+        assert "re-index" not in message
+    else:
+        assert "All indexed vectors deleted — run a forced re-index." in message
