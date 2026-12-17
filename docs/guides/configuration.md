@@ -92,8 +92,8 @@ of increasing priority:
    `config.json` are skipped for that field — the rest of the section still
    comes from the file layers. Both binding shapes count: a
    `MEMTOMEM_<SECTION>__<FIELD>` variable, and a `MEMTOMEM_<SECTION>`
-   variable whose JSON object carries the field. Export both for one field
-   and the `__` spelling normally wins it, while the JSON object still
+   variable whose JSON object contains the field. If you set both,
+   the `__` variable normally takes precedence for that field, while the JSON object still
    supplies the other fields it names. The `__` value is merged into the JSON
    object under the field's lower-case name — replacing that key where the
    object already uses it, appended after the object's keys where it does not
@@ -211,18 +211,15 @@ rather than leaving you to discover the divergence later (issue #2108):
   search.default_top_k`, shows what it held, and names the env var when
   one is responsible. Use `mm config unset` when removal is the goal.
 
-The MCP `mem_config(persist=true)` path reports the same distinction:
-its trailing note reads `(persisted to config.json)` only when the key
-is actually in the file, and otherwise names why it was pruned — and
-when an env var owns the key it says so even then, because `persist`
-promises the value survives a restart and the variable is what the
-next start reads. It draws the same line between the two shapes that
-`mm config set` does. What the file holds comes from the save's own
-before/after receipt, captured inside the write lock, so a concurrent
-write cannot be mistaken for this one. (The *effective* value quoted
-by `mm config set` is a fresh read taken after the lock is released,
-so on a busy machine it reflects whatever the stack says at that
-instant.)
+The MCP tool `mem_config(persist=true)` reports `(persisted to config.json)`
+only if the key is in the file. Otherwise it explains why the key was removed.
+In either case, it identifies any environment variable that overrides the key.
+Even with `persist`, that variable determines the value on restart.
+
+Like `mm config set`, the tool compares the file contents before and after
+the write while holding the lock. This keeps concurrent writes out of the
+comparison. The *effective* value that `mm config set` reports comes from
+a separate read after the lock is released, so it can reflect a later change.
 
 Relatedly, every mutation surface now re-checks the whole section's
 cross-field invariants before writing. A combination the section
@@ -291,10 +288,10 @@ so scripts can re-run safely. Unknown keys exit 1 with a typo
 suggestion when one is nearby. When every override is removed the
 config file itself is deleted.
 
-For a key the file does not pin, the note is measured rather than
-assumed, and measured through the same load path the server uses:
-`(already at default)` only when that load actually resolves to the
-default, otherwise the value that is in effect, masked for
+If the file does not pin the key, the command loads the configuration
+the same way the server does. It reports `(already at default)` only
+if the effective value matches the default. Otherwise it shows the
+effective value, masking it for
 credentials. A `MEMTOMEM_*` variable is named when one owns the
 field, because that is resolvable exactly and it outranks the file
 either way. No other layer is named — a non-default value does not
@@ -342,16 +339,15 @@ you configure it:
 |---------|-----------|------|
 | `embedding.provider=openai` | Each chunk's text with its heading path, when it is indexed; search queries that use dense retrieval; the text checked by `mem_conflict_check`; a pending candidate's text when `mem_candidate_evidence` gathers evidence; LangGraph store queries and record text | Indexing (`mem_add`, `mm index`, the file watcher, Web UI uploads, imports), dense searches, and those tool calls. Sent to `api.openai.com`, or to `embedding.base_url` when set |
 | `embedding.provider=ollama` with a non-local `base_url` | The same text as the OpenAI row | The same events as the OpenAI row. Sent to `embedding.base_url` |
-| `llm.enabled=true` with `openai`, `anthropic`, or a non-local `base_url` | The original search query (`strategy="llm"` expansion or `mm search --translate en`); chunk text (`mem_auto_tag`, `mem_entity_scan`, consolidation including scheduled policy runs, source summaries, chunk context); a session's written chunks (session summaries; when a session's write provenance is missing or cannot be used completely, the summary falls back to the chunks of its namespace and time window, which can include another session's writes) | Per feature, see [LLM Providers](llm-providers.md#what-llm-powers). Session summaries are on by default once an LLM is enabled |
+| `llm.enabled=true` with `openai`, `anthropic`, or a non-local `base_url` | The original search query (`strategy="llm"` expansion or `mm search --translate en`); chunk text (`mem_auto_tag`, `mem_entity_scan`, consolidation including scheduled policy runs, source summaries, chunk context); chunks written during a session (session summaries). If memtomem cannot identify all of a session’s writes, it summarizes chunks from the same namespace and time window. These can include writes from other sessions. | Per feature, see [LLM Providers](llm-providers.md#what-llm-powers). Session summaries are on by default once an LLM is enabled |
 | `rerank.enabled=true` with `rerank.provider=cohere` | The query and the full text of every candidate chunk in the rerank pool (sized as described in [Rerank](#rerank-cross-encoder)) | Every reranked search |
-| `session_trace.langfuse_enabled=true` | Session command traces. In every `payload_mode`, the trace metadata carries the command line of `mm session wrap` and the summary text given to `mm session end`; full inputs and outputs are added in `redacted` and `full` mode. `redacted` masks secret-looking fields, not ordinary prose | Each traced `mm session` command. With no host configured, the Langfuse SDK sends to its default, `https://cloud.langfuse.com` |
-| Personal live search collections | The search text goes to the single selected app. Notion also receives a fixed search during connection verification. Notion searches carry a filter meant to keep them on workspace search; if it does not hold on a workspace-owned connection that gains AI search after connecting, a search can also reach that workspace's connected sources before the connection is blocked, more than one when searches overlap ([details](reference/data-config-cli.md#live-search-collections)). Results return directly to the CLI or MCP caller. | Explicit [collection search or connection](reference/data-config-cli.md#live-search-collections) |
+| `session_trace.langfuse_enabled=true` | Session command traces. In every `payload_mode`, the trace metadata includes the command line of `mm session wrap` and the summary text given to `mm session end`. The `redacted` and `full` modes also include inputs and outputs. `redacted` masks secret-looking fields, not ordinary prose | Each traced `mm session` command. With no host configured, the Langfuse SDK sends to its default, `https://cloud.langfuse.com` |
+| Personal live search collections | The search text goes to the single selected app. Notion also receives a fixed search during connection verification. A filter limits Notion searches to the workspace. If a workspace-owned connection later gains AI search and the filter fails, a query may reach connected sources before memtomem blocks the connection. Overlapping searches can send more than one query ([details](reference/data-config-cli.md#live-search-collections)). Results return directly to the CLI or MCP caller. | Explicit [collection search or connection](reference/data-config-cli.md#live-search-collections) |
 | `webhook` URLs | The query for search events, the question for ask events, the file path for add events | Each matching event |
 
-What decides the destination is the endpoint each provider actually calls,
-not the provider's name: an `openai` provider pointed at a local vLLM or LM
-Studio server stays local, and an `ollama` provider pointed at another host
-does not. A `base_url` on `localhost`, `127.0.0.1`, or `::1` keeps the request
+Check each provider’s endpoint to see where it sends requests. An `openai`
+provider can use a local vLLM or LM Studio server. An `ollama` provider can
+send requests to another host. A `base_url` on `localhost`, `127.0.0.1`, or `::1` keeps the request
 on your machine, unless your environment routes HTTP through a proxy
 (memtomem's HTTP clients honor the standard proxy environment variables) or
 the local server itself forwards requests to a hosted model. The `openai` LLM provider with no `base_url` set uses the LLM
@@ -366,7 +362,7 @@ lists them after writing the config. That list covers these inference
 endpoints only, not Langfuse, webhooks, or what the MCP client does with the
 results it receives.
 
-Separately from all of the above, the MCP tools return note text to the AI
+MCP tools also return note text to the AI
 client that called them, such as Claude Code, Codex, or Claude Desktop. That
 client sends it to its own model provider as part of the conversation, under
 that client's terms; memtomem does not control that step.
@@ -581,7 +577,9 @@ Fusion). The variables below tune each retriever and the fusion.
 
 Chunks in system namespaces (e.g. `archive:*` and the per-agent `agent-runtime:*` buckets) are hidden from `namespace=None` searches but remain retrievable with an explicit namespace argument. `namespace="!system"` applies the same exclusion explicitly, so it also overrides an active session or agent namespace on `mem_search` and `mem_recall`. Set to `[]` to make all namespaces searchable by default.
 
-A prefix containing a NUL character is rejected, because SQLite reads a `LIKE` pattern only up to its first NUL. When `config.json` or a `config.d` fragment supplies such a prefix, a tolerant load ignores that file's whole `[search]` section, so the values from the layers below it apply (a strict load fails, and so does `MEMTOMEM_SEARCH__SYSTEM_NAMESPACE_PREFIXES` holding one; when that variable is set, the files' prefix lists are skipped instead); see [External edits while the Web UI is running](#external-edits-while-the-web-ui-is-running) for how each surface reports the rejected section.
+SQLite stops reading a `LIKE` pattern at the first NUL character, so memtomem rejects prefixes that contain one. If `config.json` or a `config.d` fragment supplies such a prefix, a tolerant load ignores that file’s entire `[search]` section and uses the values from lower layers. A strict load fails.
+
+If you set `MEMTOMEM_SEARCH__SYSTEM_NAMESPACE_PREFIXES`, memtomem skips the prefix lists in the files. A NUL in the variable makes the load fail. See [External edits while the Web UI is running](#external-edits-while-the-web-ui-is-running) for how each interface reports the rejected section.
 
 ## Query Expansion
 
@@ -660,7 +658,7 @@ An **empty list** (`"memory_dirs": []`, set by editing `config.json` or
 via the env override) is a valid "index nothing" state — useful for
 keeping a throwaway server's file watcher off your live memory
 directories. Search and project-tier operations keep working, and read
-surfaces like `mem_context_compose` simply return no user-tier pinned
+tools such as `mem_context_compose` return no user-tier pinned
 blocks. Writes that need the user-tier base directory (`mem_add`
 without a project scope, `mem_pinned_set`, approving a review
 candidate) refuse with a configuration error naming
@@ -685,7 +683,7 @@ files another tool owns. They are discovered, watched, indexed and
 searched exactly like `memory_dirs` — read-only constrains who may
 *rewrite* the files, not whether they are findable. `mm status` lists
 them under *Read-only roots* (omitted when none are set), and
-`mm status --json` carries the resolved paths as
+`mm status --json` includes the resolved paths as
 `config.read_only_memory_dirs`.
 
 What refuses, and what does not:
@@ -721,8 +719,8 @@ What refuses, and what does not:
   `read_only_memory_dirs` will not stop `mm context` or `mm wiki` from
   writing it.
 
-The remedy is the one the error names — edit the file in whatever tool
-owns it, then reindex.
+Edit the file in the tool that manages it, then reindex it as the error
+message suggests.
 
 ```json
 {
@@ -905,7 +903,7 @@ web/infra/language code extensions such as `.php`, `.scala`, `.dart`, `.lua`,
 while directory scans and Web UI uploads require adding them to
 `indexing.supported_extensions`. Any other UTF-8 text/code extension you
 explicitly add to `indexing.supported_extensions` (for example `.txt` or `.org`)
-is routed through the generic block/line chunker automatically — note that
+automatically uses the generic block/line chunker.
 `IndexEngine` rejects files with NUL bytes in the first 8,192 bytes and decodes
 non-UTF-8 text with replacement characters, so only opt in UTF-8 text/code
 extensions. Existing installations that saved an explicit
@@ -1104,8 +1102,8 @@ its own memory dir, to write there.
 
 memtomem can index AI tool memory folders alongside `~/.memtomem/memories`,
 but only when you explicitly opt in during `mm init`. The wizard's
-"Provider memory folders" step shows whichever of these are detected on
-your machine and lets you accept them per category:
+"Provider memory folders" step lists the folders found on your machine.
+Choose which categories to include.
 
 | Category | Source | Scope |
 |----------|--------|-------|
@@ -1213,17 +1211,27 @@ any leftover source the exclude rules don't cover, remove it directly with
 | `MEMTOMEM_RERANK__API_KEY` | _(empty)_ | API key (required for Cohere) |
 | `MEMTOMEM_RERANK__TIMEOUT_S` | `30.0` | Wall-clock bound on one rerank call; on timeout the search falls back to the fused order (read at load time — restart to change) |
 
-Reranking runs as Stage 3b in the search pipeline — after BM25 + dense fusion, before the source filter. (The tag filter is not a post-fusion stage: it is applied at retrieval, so the pool the reranker sees already carries the tag.) The candidate pool passed to the cross-encoder is
+Stage 3b reranks results after BM25 and dense vector fusion and before the source filter. Retrieval already applies the tag filter, so the cross-encoder receives only candidates that match the requested tag. The following formula determines the candidate pool size.
 
 ```
 pool = max(response_top_k, min_pool, min(max_pool, int(oversample * response_top_k)))
 ```
 
-so the pool scales with the caller's requested `top_k` while the floor rescues small queries and the cap limits how far large ones are oversampled. The pool is never smaller than the request: neither a `top_k` above `max_pool` nor an `oversample` below 1 can size it below `top_k` (`min_pool` can still raise it), so the reranker always has `top_k` candidates to choose from when that many are retrieved, and reranking cost grows with `top_k` past `max_pool`. The reranker then returns up to the caller's `top_k` — pool sizing only controls how many items it gets to choose from. If reranking fails with a runtime error the pipeline falls back to the original fused order, trimmed to the caller's `top_k`, with a warning; configuration errors (unsupported model name, missing fastembed install) surface directly so the misconfiguration is visible.
+The pool grows with the requested `top_k`. The minimum gives small requests more candidates, and the maximum limits oversampling for large requests. The pool size never falls below `top_k`, even when `top_k` exceeds `max_pool` or `oversample` is below 1. The `min_pool` setting can increase it further.
 
-`rerank.enabled`, `rerank.oversample`, `rerank.min_pool`, and `rerank.max_pool` take effect without a restart when you change them in the running process: through the MCP `mem_config` tool, or the Web UI Settings panel. Turning `rerank.enabled` off applies to searches that start afterwards; a search already running finishes with the reranker it started with. `mm config set` only writes `config.json`: `mm web` applies the change the next time its Settings panel loads or saves the configuration, while a running MCP server reads it at its next start. `rerank.provider` / `rerank.model` / `rerank.api_key` cannot be changed through `mem_config` or the Settings panel; edit `config.json` instead, which `mm web` applies the same way and a running MCP server at its next start.
+If retrieval finds enough matches, the reranker has at least `top_k` candidates to choose from. Its cost therefore continues to grow when `top_k` exceeds `max_pool`. The reranker returns at most `top_k` results regardless of pool size.
 
-Latency-bounded callers can also skip reranking **per call** without touching server config: pass `rerank=false` to `mem_search` or `mem_context_compose` (MCP), or `--no-rerank` to `mm search` / `mm pinned compose` (CLI). The call then skips the cross-encoder stage and collapses the candidate pool to `top_k` — trading rerank precision for an un-reranked search that typically finishes in well under a second. Omitting the parameter (or passing `true`) follows the server config; `true` cannot enable reranking on a server that has it disabled.
+If reranking fails at runtime, the pipeline logs a warning and returns up to `top_k` results in the original fused order. Configuration errors, such as an unsupported model or missing fastembed installation, are reported directly.
+
+Changes to `rerank.enabled`, `rerank.oversample`, `rerank.min_pool`, and `rerank.max_pool` take effect immediately when you use the MCP `mem_config` tool or the Web UI Settings panel in the running process. Turning off `rerank.enabled` affects new searches. Searches already in progress finish with the original reranker.
+
+The `mm config set` command writes only to `config.json`. To change `rerank.provider`, `rerank.model`, or `rerank.api_key`, edit the file directly. Neither `mem_config` nor the Settings panel can change these three fields.
+
+For either kind of file change, `mm web` reads the new settings the next time the Settings panel loads or saves the configuration. Restart a running MCP server to apply the changes there.
+
+To reduce latency, skip reranking **for a single call**. In MCP, pass `rerank=false` to `mem_search` or `mem_context_compose`. In the CLI, pass `--no-rerank` to `mm search` or `mm pinned compose`.
+
+This limits the candidate pool to `top_k` and skips the cross-encoder. The search typically finishes in well under a second, though results may be less precise. Omitting the parameter or passing `true` uses the server setting. Passing `true` has no effect if the server has disabled reranking.
 
 > **Deprecated:** earlier releases exposed `MEMTOMEM_RERANK__TOP_K` / `rerank.top_k` as an absolute candidate-pool size. The field still loads (legacy configs are migrated to `rerank.min_pool` with a `DeprecationWarning`) but is slated for removal in a future release. Use `rerank.oversample` + `rerank.min_pool` + `rerank.max_pool` instead.
 
@@ -1713,14 +1721,16 @@ independently of automatic summaries and the LLM provider.
 
 When `MEMTOMEM_SESSION_TRACE__LANGFUSE_ENABLED=true` is set, both public and secret keys must be supplied, and the `langfuse` Python package must be installed (e.g., via `pip install 'memtomem[langfuse]'` or `uv tool install 'memtomem[all]'` which includes it).
 
-The keys may come either from the config surface above or from the Langfuse SDK's own standard variables — `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, and optionally `LANGFUSE_HOST`. Like the other unprefixed variables listed at the top of this page, these configure another tool rather than memtomem, and they are credentials-only: the values are read by the Langfuse SDK itself, never copied into memtomem config, and `LANGFUSE_ENABLED` alone never turns tracing on — enabling always requires the explicit `MEMTOMEM_SESSION_TRACE__LANGFUSE_ENABLED=true` (or `config.json`) opt-in.
+Supply the keys in the settings above or use the Langfuse SDK’s environment variables, `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, and optionally `LANGFUSE_HOST`. The SDK reads these values directly. memtomem never copies them into its configuration.
+
+To enable tracing, set `MEMTOMEM_SESSION_TRACE__LANGFUSE_ENABLED=true` or enable it in `config.json`. Setting `LANGFUSE_ENABLED` alone has no effect.
 
 ## Tool Mode
 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `MEMTOMEM_TOOL_MODE` | `core` | Which MCP names are exposed: `core` (9), `standard` (39 incl. `mem_do`), `full` (96 tools) |
-| `MEMTOMEM_EXTRA_TOOLS` | *(unset)* | Comma-separated registered tool names exposed individually on top of the mode (no effect in `full`). A deployment that launches the server lists the tool its skill needs, so the skill's own allowlist can name it instead of being granted `mem_do`; the plugins' bundled server configurations set `mem_update_coverage`, which their `harvest` workflow needs outside `topic` mode, and so does every registration `mm init --mcp` writes (the `mm init` of memtomem 0.7.2 and earlier did not); a hand-written entry, or one an older `mm init` wrote, has to add it. If you also set it in the environment your MCP client inherits, use the same combined list (your names plus `mem_update_coverage`) in both places, or unset the inherited one and keep the combined list in the entry. Deployment configuration, not an authorization boundary: an unknown name is logged and ignored, and the surface only ever gains registered names. |
+| `MEMTOMEM_EXTRA_TOOLS` | *(unset)* | Comma-separated registered tool names exposed individually on top of the mode (no effect in `full`). List the tools a skill needs so its allowlist can name them individually without granting `mem_do`. Bundled plugins and registrations created by `mm init --mcp` include `mem_update_coverage` for `harvest` outside `topic` mode. Add it to manual registrations and to entries created by `mm init` in memtomem 0.7.2 or earlier. If you also set it in the environment your MCP client inherits, use the same combined list (your names plus `mem_update_coverage`) in both places, or unset the inherited one and keep the combined list in the entry. This setting controls which registered tools appear. It does not grant access. The server logs and ignores unknown names. |
 
 In `core` mode, use `mem_do(action="...", params={...})` to access any non-core action; `mem_do(action="help")` lists them. Fewer tools means less context usage for AI agents.
 
@@ -1728,7 +1738,7 @@ In `core` mode, use `mem_do(action="...", params={...})` to access any non-core 
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `MEMTOMEM_WEB__MODE` | `prod` | Web UI surface: `prod` shows the polished page set; `dev` adds opt-in maintainer pages |
+| `MEMTOMEM_WEB__MODE` | `prod` | `prod` shows the standard dashboard. Use `dev` to include maintainer pages |
 | `MEMTOMEM_WEB__HOST` | `127.0.0.1` | Bind address for the `memtomem-web` entry point (overridden by its `--host`). `mm web` does not read it; pass `mm web --host` |
 | `MEMTOMEM_WEB__PORT` | `8080` | Bind port for the `memtomem-web` entry point (overridden by its `--port`). `mm web` does not read it; pass `mm web --port` |
 | `MEMTOMEM_WEB__CSRF_ENFORCE` | `true` | CSRF protection for the Web UI's mutating endpoints; set `0`/`false`/`no` only for emergency rollback |
@@ -1790,7 +1800,7 @@ registry and stores local absolute paths.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `MEMTOMEM_MAINTENANCE__EXPERIMENTAL_DUPLICATE_BRIEF` | `false` | [Experimental](../../README.md#stability). When `true`, `mem_dedup_scan` prints, under each member of a candidate pair, what the store holds about it: heading, namespace, scope, tags, validity window, the stored read-only flag, where it sits in its source, and its relations and links. One more line names the fields the two members differ on. These are facts for whoever judges the pair, not a recommendation: the scan still selects and orders pairs the same way and still changes nothing. Each member is shown as the store holds it when the brief is written, which is a second read after the scan: a heading or line number that changed in between shows its new value, and a near pair keeps the score the scan computed. A pair is left out, and counted in a closing line, when that second read does not return one of its members (it was deleted, or it sits on a path the scan's listing hides: a held source, a pending source check, or the path of a policy summary whose parent is either) or when the two bodies of an exact pair do not match. Stored values (headings, tags, namespaces, scopes, paths, the preview) are printed in double quotes with quotes, backslashes and non-printable characters escaped; in the preview a line feed is shown as a space, as the plain scan shows it. A validity bound is printed to the second in UTC, or as `unix <seconds>` when it lies outside the years 1 to 9999. Output is about three times as long per pair. Set it in `config.json` (`{"maintenance": {"experimental_duplicate_brief": true}}`) or with this variable; `mm config set` and `mem_config` do not change it |
+| `MEMTOMEM_MAINTENANCE__EXPERIMENTAL_DUPLICATE_BRIEF` | `false` | [Experimental](../../README.md#stability). When `true`, `mem_dedup_scan` shows the following details for each member of a candidate pair — heading, namespace, scope, tags, validity window, the stored read-only flag, where it sits in its source, and its relations and links. One more line names the fields the two members differ on. Use these details to assess the pair. The scan makes no recommendation, changes no data, and selects and orders pairs as before. Each member is shown as the store holds it when the brief is written, which is a second read after the scan: a heading or line number that changed in between shows its new value, and a near pair keeps the score the scan computed. The final line counts omitted pairs. A pair is omitted if either member is missing on the second read or if the bodies of an exact pair no longer match. A member may have been deleted or hidden because its source is on hold or awaiting a check. The same rule applies to policy summaries whose parent source is in either state. Stored values (headings, tags, namespaces, scopes, paths, the preview) are printed in double quotes with quotes, backslashes and non-printable characters escaped; in the preview a line feed is shown as a space, as the plain scan shows it. A validity bound is printed to the second in UTC, or as `unix <seconds>` when it lies outside the years 1 to 9999. Output is about three times as long per pair. Set it in `config.json` (`{"maintenance": {"experimental_duplicate_brief": true}}`) or with this variable; `mm config set` and `mem_config` do not change it |
 
 ## Advanced / operator environment variables
 

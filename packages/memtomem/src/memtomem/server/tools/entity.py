@@ -245,7 +245,7 @@ async def mem_entity_search(
         namespace_filter=ns_filter,
         limit=limit,
         scope_filter=scope_filter,
-        project_context_root=_resolve_project_context_root(app),
+        project_context_root=_resolve_project_context_root(app, scope=scope),
     )
 
     if not results:
@@ -374,7 +374,7 @@ async def mem_entity_graph(
             system_prefixes=tuple(app.config.search.system_namespace_prefixes),
         ),
         scope_filter=scope_filter,
-        project_context_root=_resolve_project_context_root(app),
+        project_context_root=_resolve_project_context_root(app, scope=scope),
         as_of_unix=as_of_unix if as_of_unix is not None else int(time.time()),
     )
 

@@ -54,6 +54,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **A project-tier search from a deleted directory no longer reads every project (#4050).**
+  When a server or an `mm` command ran in a directory that no longer exists, for example a
+  removed worktree, a search or recall with `scope="project_shared"`, `"project_local"` or
+  `"project_*"` returned the matching notes of every registered project, as it does on purpose
+  from a directory outside them all. While any project is registered, and unless the server is
+  bound to one with `mem_project_bind`, it is now refused with a message that says what to do,
+  also when the directory is a symlink loop or cannot be accessed. This covers `mem_search`,
+  `mem_recall`, `mem_ask`, `mem_timeline`, `mem_entity_search`, `mem_entity_graph`, `mm search`,
+  `mm recall` and the Web UI search. On a shared daemon, a client whose directory inside a
+  project can no longer be resolved is refused too, where it used to read that project. A search
+  without a scope, or with `scope="user"`, answers as before, except that on Python 3.12 a
+  client whose directory became a symlink loop gets its user notes instead of an internal error.
+
 - **`mem_embedding_reset(mode="revert_to_stored")` works when the configured provider is
   `none`.** It was refused on every call with advice to restart the server, because the
   mismatch report named the configured provider as the stored one. The report, and the
@@ -67,6 +80,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   restart until the file changed again. Such edits are now recorded in the store and retried
   at the next start, if the file is still in a watched directory and of a supported type.
   (#4047)
+
+- **The Sources tab no longer brings back its old list after a refresh is refused because a
+  project directory is a symbolic link loop.** The refusal replaced the list, but the next
+  sort, filter or vendor click drew the previous files again, although which project they
+  belong to could no longer be judged. Those actions now show the refusal again, until a
+  refresh succeeds. After any other failed refresh the previous files are still kept. (#4048)
 
 - **The Web UI no longer offers uploads when no file extensions are allowed.** With an empty
   `indexing.supported_extensions`, the Upload panel and Search drag-and-drop kept offering the

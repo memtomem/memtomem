@@ -116,9 +116,9 @@ scope regardless of caller.
 
 ### Documenting the patterns in a note
 
-The gate's two broad label rules match on the keyword plus `=` or `:`,
-independent of what follows — so a note that *documents* them (writing
-`api_key=` in prose) trips its own guard. The note then drops out of
+Two rules match a credential label followed by `=` or `:` regardless
+of the value. Even a note that *documents* these patterns can trigger
+the check by including `api_key=` in the text. The note then drops out of
 `mem_search`: its earlier chunks are held, as above, until an index pass
 accepts the file again.
 
@@ -256,7 +256,7 @@ queued entry yourself (it's a plain path key in
 mem_search(query="deployment checklist")
 ```
 
-Combines keyword matching (exact words) with meaning-based search (similar concepts), then merges the results for the best of both worlds.
+Hybrid search combines exact keyword matches with results that match the meaning of your query.
 
 **Parameters**:
 
@@ -291,7 +291,7 @@ mem_search(query="deploy pipeline", as_of="2025-Q3")    # historical query
 
 > **source_filter tip**: Use substrings like `"docs/adr"` or `".py"` for filtering. Glob patterns (`*`, `?`) are matched against the **full absolute path** via `fnmatch`, so `"*.py"` won't work as expected — use `".py"` instead.
 
-> **Trust-UX hints**: when you don't pin a namespace (or pass `"!system"`), results are followed by a parenthesized hint if chunks were hidden in system namespaces (e.g. `archive:*`) or if the configured embedding dimension disagrees with what's in the database. A third hint — independent of namespace selection — appears when you pass `rerank=true` but the server has reranking disabled (`rerank.enabled=false`), since the parameter cannot force-enable it. A fourth, `semantic search failed for this query — results may be incomplete`, appears when the primary dense leg raised (embedder unreachable, for example) and the search still returned results; the cause stays in the server log and the `output_format="verbose"` pipeline line. In `output_format="structured"` those hints are emitted as a `hints` array instead.
+> **Search hints**: When you don’t specify a namespace (or pass `"!system"`), results are followed by a parenthesized hint if chunks were hidden in system namespaces (e.g. `archive:*`) or if the configured embedding dimension disagrees with what's in the database. A third hint — independent of namespace selection — appears when you pass `rerank=true` but the server has reranking disabled (`rerank.enabled=false`), since the parameter cannot force-enable it. A fourth, `semantic search failed for this query — results may be incomplete`, appears when the primary vector search fails (for example, if the embedding service is unreachable) and the search still returns results. Check the cause in the server log and the `output_format="verbose"` pipeline line. In `output_format="structured"` those hints are emitted as a `hints` array instead.
 
 > **Structured result fields**: each result in `output_format="structured"`
 > (from `mem_search` and `mem_recall`) carries where it came from:
@@ -310,7 +310,7 @@ mem_search(query="deploy pipeline", as_of="2025-Q3")    # historical query
 > multiply on top of the base scale when enabled. Pick score thresholds per
 > scale — or skip score gating for a scale you don't recognize — instead of
 > inferring the scale from the value range. Both keys are omitted when there
-> are no results. `mm search --format json` carries the same values as
+> are no results. `mm search --format json` returns the same values as
 > per-item `score_scale` / `reranker` keys. The `mm search` table prints a
 > `Score:` caption under the leg footer naming the base scale and noting
 > that modifiers can rescale it; results on the `none` scale get no caption.
@@ -430,7 +430,11 @@ See [Reset Flow](../configuration.md#reset-flow) for the MCP equivalent and reco
   ```
   mm config set search.tokenizer kiwipiepy
   ```
-  This requires the `korean` extra (`memtomem[korean]`, also in `[all]`) in every process that opens the store, plugin-launched servers included, and provides morphological analysis for Korean text. The default `unicode61` tokenizer splits Korean text at spaces, punctuation and symbols but never inside a word, so a particle or an ending stays attached to its word. A process without the extra falls back to `unicode61` and keeps indexing; `mem_status` then shows a `tokenizer_fallback` warning with the recovery steps. A server whose `search.tokenizer` differs from the tokenizer its backend is set to (a switch that has not taken effect there) shows `tokenizer_switch_pending` instead, which names both values and, when that backend is a `kiwipiepy` one that has fallen back or cannot find its module, says so.
+  Install the `korean` extra (`memtomem[korean]`, also in `[all]`) in every process that opens the store, including servers started by plugins. It provides Korean morphological analysis. The default `unicode61` tokenizer splits text at spaces, punctuation, and symbols. It leaves particles and endings attached to the word.
+
+  Without the extra, indexing continues with `unicode61`. Check `mem_status` for a `tokenizer_fallback` warning and recovery steps.
+
+  If `search.tokenizer` differs from the tokenizer configured in the running backend, the server reports `tokenizer_switch_pending` instead. The warning lists both values. For a `kiwipiepy` backend, it also reports whether the module is missing or the backend has fallen back to another tokenizer.
 
 ### `mem_recall` — Date-range retrieval
 
@@ -456,7 +460,9 @@ mem_recall(namespace="project:*", limit=5)
 | `output_format` | `"compact"` (default) or `"structured"` (JSON with `hints` field) | `"structured"` |
 | `scope` | Memory tier filter: one value, comma list, or glob | `"project_shared"` |
 
-`tag_filter` is applied in SQL *before* `limit`, so no tagged row can be crowded out. `mem_search` also selects on the tag before its ranking cap, with one caveat: its keyword leg filters in SQL, but its semantic (dense) leg can only apply the tag within the bounded neighbour set it retrieves, so a tagged chunk that is neither a keyword match nor a near-neighbour of the query may still be missed there. Use `mem_recall` when a tagged record must be reachable regardless of the query, and for newest-first ordering; `mem_search` ranks by relevance.
+SQL applies `tag_filter` *before* `limit`, so untagged rows cannot displace matches. Use `mem_recall` to retrieve tagged records regardless of the query and to see the newest first.
+
+`mem_search` ranks by relevance and filters by tag before applying its ranking limit. Keyword search filters in SQL. Dense search can filter only the nearest neighbors it retrieves. A tagged chunk can therefore be missed if it matches no keywords and falls outside that set.
 
 Like `mem_search`, `mem_recall` hides system namespaces (`archive:*` by default) when no namespace is pinned (or `"!system"` is passed) and appends a trust-UX hint if any chunks were filtered or if an embedding dimension mismatch is detected. `output_format="structured"` exposes those as a `hints` array for programmatic consumers.
 
@@ -555,8 +561,8 @@ You can also pass plain text as `content` — it will be placed in the template 
   on it again; re-forcing it takes an explicit opt-in on a human-facing
   surface, either `mm index --force-unsafe` or the Web UI's "Index without
   privacy gate" checkbox. If it was a real secret, rotate it and edit the
-  file. If it was a false positive in a Markdown note that *documents* the
-  patterns, the standing answer is a `redaction: documents-patterns`
+  file. For recurring false positives in Markdown notes that *document*
+  these patterns, use a `redaction: documents-patterns`
   frontmatter declaration (see "Documenting the patterns in a note" above),
   which the automated paths do honour — for label-shaped hits only.
 

@@ -239,6 +239,32 @@ class ProjectDirUnavailable(RuntimeError):
         super().__init__(PROJECT_DIR_UNAVAILABLE_MESSAGE)
 
 
+PROJECT_CONTEXT_UNRESOLVED_MESSAGE = (
+    "The working directory cannot be resolved, so the project this call belongs to is "
+    "unknown and a project-tier scope cannot be limited to it. Leave the project tiers out "
+    'of scope (omit it, or pass "user"), or restart memtomem, or the client connected to '
+    'it, from a directory that exists. On a stdio MCP server, mem_do(action="project_bind", '
+    'params={"project_root": "<absolute path>"}) names the project instead.'
+)
+
+
+class ProjectContextUnresolved(RuntimeError):
+    """A read names a project tier, and the caller's directory cannot be resolved (#4050).
+
+    Raised by the project-context lookup, only for a ``scope`` that reaches a
+    project tier. Its other answer for an unknown directory, ``None``, means
+    "outside every registered project", and such a scope then reads every
+    project's rows. The message names no path.
+
+    A :class:`RuntimeError` for the reason :class:`ProjectDirUnavailable` is
+    one, and a separate class because the remedy differs: the registrations
+    are sound, the directory the caller runs in is not.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(PROJECT_CONTEXT_UNRESOLVED_MESSAGE)
+
+
 class FeedbackConflictError(ValueError):
     """Raised when relevance feedback would silently overwrite a different judgment.
 

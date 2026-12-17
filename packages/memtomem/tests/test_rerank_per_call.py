@@ -178,7 +178,8 @@ class TestCliNoRerankFlag:
         with pytest.MonkeyPatch.context() as m:
             m.setattr("memtomem.cli._bootstrap.cli_components", fake_components)
             m.setattr(
-                "memtomem.cli.search._resolve_project_context_root_from_cwd", lambda comp: None
+                "memtomem.cli.search._resolve_project_context_root_from_cwd",
+                lambda comp, *, scope=None: None,
             )
             result = CliRunner().invoke(cli, ["search", "hello", "--no-rerank"])
 
@@ -203,7 +204,8 @@ class TestCliNoRerankFlag:
         with pytest.MonkeyPatch.context() as m:
             m.setattr("memtomem.cli._bootstrap.cli_components", fake_components)
             m.setattr(
-                "memtomem.cli.search._resolve_project_context_root_from_cwd", lambda comp: None
+                "memtomem.cli.search._resolve_project_context_root_from_cwd",
+                lambda comp, *, scope=None: None,
             )
             result = CliRunner().invoke(cli, ["search", "hello"])
 

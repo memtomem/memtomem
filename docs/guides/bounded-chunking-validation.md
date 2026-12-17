@@ -67,7 +67,7 @@ password: required         -> password: [REDACTED]
 OPENAI_API_KEY=             -> unchanged empty assignment
 ```
 
-The actual chunk containing the masked examples has a 1,373-token body and a
+The chunk containing the masked examples has a 1,373-token body and a
 28-token description:
 
 ```text
