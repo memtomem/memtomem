@@ -836,12 +836,12 @@ async def test_a_read_that_finds_a_directory_is_held_not_archived(env, monkeypat
     real_read = engine_mod._read_source_bytes
     swapped: list[Path] = []
 
-    def read(source):
+    def read(source, **kwargs):
         if source == path:
             path.unlink()
             path.mkdir()
             swapped.append(source)
-        return real_read(source)
+        return real_read(source, **kwargs)
 
     monkeypatch.setattr(engine_mod, "_read_source_bytes", read)
     path.write_text(BODY + "changed\n", encoding="utf-8")  # defeat the receipt hit

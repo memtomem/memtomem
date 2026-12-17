@@ -94,20 +94,23 @@ uvx --python 3.12 --from 'memtomem[onnx]==0.7.18' mm init --preset minimal --non
 uvx --python 3.12 --from 'memtomem[onnx]==0.7.18' mm status
 ```
 
-These commands and the plugin's own server launch pass `--python 3.12`, so
-they need a Python 3.12 that uv can find or download; by default uv downloads
-one when it finds none. Where uv may not download Python on its own
-(`python-downloads = "never"` or `"manual"` in its configuration), a machine
-with only a newer Python stops with `No interpreter found for Python 3.12`, and
-the plugin's server does not start either. An offline uv cannot download one
-either: with the packages already cached, the plugin's server still does not
-start unless a Python 3.12 was installed beforehand. Install a Python 3.12
-first (`uv python install 3.12` downloads one under `"manual"`, not under
-`"never"`), or skip the plugin: follow the
-[Getting Started Quickstart](getting-started.md#quickstart), which installs
-memtomem with the Python you have and sets up the store (if you already have
-saved memories or settings, run only its install command), then register
-`memtomem-server` as [MCP clients](mcp-clients.md) shows for your tool.
+These commands and the plugin server use `--python 3.12`. They require
+a copy of Python 3.12 that uv can find or download. By default, uv downloads
+it if needed.
+
+If you have only a newer version and set `python-downloads = "never"` or
+`"manual"`, uv reports `No interpreter found for Python 3.12` and the
+plugin server won’t start. When offline, uv cannot download Python even if
+the packages are already cached.
+
+Install Python 3.12 first. The command `uv python install 3.12` can download
+it with `"manual"` but not with `"never"`.
+
+To use your installed Python version without the plugin, follow the
+[Getting Started Quickstart](getting-started.md#quickstart). If you already
+have saved memories or settings, run only the install command. Then follow
+the [MCP clients](mcp-clients.md) instructions for your tool to register
+`memtomem-server`.
 
 `--mcp skip` leaves other clients' settings alone, because the plugin in the
 next step provides the MCP connection. The command installs the ONNX
@@ -117,10 +120,11 @@ starts on BM25 keyword search with no embedding model.
 If you ran the status command, check in its output that:
 
 - the storage and database path (where memories are kept) are shown;
+- the user-tier write destination (the first entry under `User sources`) is shown;
 - the source and chunk (indexed document piece) counts may be 0, which is normal;
 - `provider=none` or BM25-only is not an error; it is the default keyword search.
 
-You will use the database path later to confirm that two tools share one store.
+You will use the database path and user-tier write destination later to confirm that two tools share one store.
 
 If your settings live only in `config.d/` fragments or `MEMTOMEM_*` variables,
 preview them instead:
@@ -135,7 +139,8 @@ plugin's server can see other environment variables, so it is not the final
 check: before saving a memory, use the plugin's status check in
 [step 3](#confirm-the-real-connection) or
 [step 4](#4-path-b-install-the-codex-cli-plugin) and confirm that its database
-path is the one your settings name.
+path and user-tier write destination (`User sources`) match the ones your
+settings name.
 
 ## 3. Path A: install the Claude Code plugin
 
@@ -221,8 +226,9 @@ The plugin can be enabled while its server alone is turned off in `/mcp`.
 /memtomem:status
 ```
 
-You are connected when you see a real MCP tool call and the storage and
-database path match the ones you saw earlier. An install message, a list of
+You are connected when you see a real MCP tool call and the storage, database
+path, and user-tier write destination (`User sources`) match the ones you saw
+earlier. An install message, a list of
 tool names, or an internal error is not success. If there is an error, check
 the plugin's actual launch command and dependencies; the default server pin is
 `memtomem[onnx]==0.7.18`. Confirming the plugin is enabled and successfully
@@ -247,7 +253,7 @@ server load. In the new thread, ask:
 Use the $memtomem-status skill to check the current memory store.
 ```
 
-You are ready when it shows the same storage and database path you saw earlier.
+You are ready when it shows the same storage, database path, and user-tier write destination (`User sources`) you saw earlier.
 
 If you use Claude Code, skip this section.
 
@@ -357,8 +363,9 @@ when they use the default user memory.
 2. Check the database path in Codex's `$memtomem-status`.
 3. If the paths match, search in one tool for the personal preference you saved in the other.
 
-Project memories also need the same project root and scope, not just the same
-database path. This is not cloud sync; to use another computer, set up
+For project memories, both tools must use the same database path, project
+root, and scope. memtomem does not provide automatic cloud sync. To use
+another computer, set up
 [Multi-device sync](multi-device-sync.md) separately.
 
 ## Three uses for your first week
@@ -420,7 +427,7 @@ guide](integrations/codex.md).
 | `uvx` is not found | Follow the official uv installation guide, then check `uvx --version` in a new terminal. |
 | The plugin is not found | Check the marketplace list and rerun the install command. |
 | Workflows or skills do not appear | In Claude Code, reload or start a new session; in Codex, start a new thread. |
-| The store is reported as not initialized | If `config.d/` fragments or `MEMTOMEM_*` variables configure your store, do not initialize: `mm status` stops when `config.json` does not exist. Run the [shared setup](#2-shared-setup-initialize-your-user-memory-store-once)'s `mm config show` preview and confirm the database path with the plugin's status check. On a new store, rerun `mm init ... --mcp skip` and `mm status` from the shared setup. |
+| The store is reported as not initialized | If `config.d/` fragments or `MEMTOMEM_*` variables configure your store, do not initialize: `mm status` stops when `config.json` does not exist. Run the [shared setup](#2-shared-setup-initialize-your-user-memory-store-once)'s `mm config show` preview and confirm the database path and user-tier write destination (`User sources`) with the plugin's status check. On a new store, rerun `mm init ... --mcp skip` and `mm status` from the shared setup. |
 | You cannot save a project memory | Run `mm mem init --scope project_local` at the real Git root and reopen the tool. |
 | Search returns 0 results | Check the chunk count in status and search again with words that appear in the saved sentence. |
 | Claude Code and Codex return different results | Compare the database paths; for project memories, also compare the project root and scope. |
@@ -431,8 +438,8 @@ for manual MCP registration see [MCP Client Setup](mcp-clients.md).
 ## Checklist
 
 - [ ] `uvx` and either Claude Code or Codex CLI run.
-- [ ] The user memory store was initialized with the minimal preset and `--mcp skip`, or an existing store's database path was confirmed.
-- [ ] The plugin's status showed the storage and database path.
+- [ ] The user memory store was initialized with the minimal preset and `--mcp skip`, or an existing store's database path and user-tier write destination were confirmed.
+- [ ] The plugin's status showed the storage, database path, and user-tier write destination (`User sources`).
 - [ ] One personal preference was saved explicitly.
 - [ ] Searching with the same words found the sentence and its source path.
 - [ ] A new session found the same memory again.

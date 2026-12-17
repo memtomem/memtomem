@@ -27,9 +27,9 @@ mm add "Deployment checklist uses blue-green rollout" --tags ops
 mm search "blue-green"
 ```
 
-`--python 3.12` needs a Python 3.12 that uv can find or download (see
-[Prerequisites](#prerequisites)). Where uv may not download Python, install a
-Python 3.12 first, or run the install with the Python you have, such as
+`--python 3.12` needs a copy of Python 3.12 that uv can find or download (see
+[Prerequisites](#prerequisites)). If uv cannot download Python, install
+Python 3.12 first, or specify your installed version. For example, run
 `uv tool install --python 3.13 'memtomem[all]'` with your version in place of
 `3.13`.
 
@@ -68,16 +68,17 @@ installed or removed separately.
 | `uv` or `pipx` | [uv installation](https://docs.astral.sh/uv/getting-started/installation/) | `uv --version` |
 | An AI editor | Optional for the terminal first success | — |
 
-The `uv tool install` and `uvx` commands in this guide that pass
-`--python 3.12` need a Python 3.12 that uv can find or download; by default uv
-downloads one when none is installed. Where uv may not download Python on its
-own (`python-downloads = "never"` or `"manual"` in its configuration), they
-stop with `No interpreter found for Python 3.12` on a machine with only a newer
-Python. An offline uv cannot download one either: with the packages already
-cached, a launch still stops that way unless a Python 3.12 was installed
-beforehand. Install a Python 3.12 first (`uv python install 3.12` downloads one
-under `"manual"`, not under `"never"`), or change `3.12` in the install command
-to the Python you have (for example:
+The `uv tool install` and `uvx` commands that specify `--python 3.12`
+require a copy of Python 3.12 that uv can find or download. By default, uv
+downloads it if needed.
+
+If you have only a newer version and set `python-downloads = "never"` or
+`"manual"`, uv reports `No interpreter found for Python 3.12`. When offline,
+uv cannot download Python even if the packages are already cached.
+
+Install Python 3.12 first (`uv python install 3.12` can download it with
+`"manual"` but not with `"never"`), or change `3.12` in the install command
+to the Python you have. For example, run
 `uv tool install --python 3.13 'memtomem[all]==0.7.18'`).
 
 The Quickstart installs the `all` extra so every documented path is available.
@@ -97,9 +98,8 @@ uv tool install --python 3.12 'memtomem[all]'   # or: pipx install 'memtomem[all
 mm --version
 ```
 
-Both `--python 3.12` installs in this section need a Python 3.12 that uv can
-find or download; [Prerequisites](#prerequisites) says what to do where uv
-cannot download one.
+Both `--python 3.12` installs in this section need a copy of Python 3.12 that uv can
+find or download. If downloads are disabled, see [Prerequisites](#prerequisites).
 
 `[all]` includes every bundle below. For an install without optional downloads
 (keyword search until you configure Ollama or OpenAI):
@@ -193,8 +193,8 @@ noticeable time to it. To add one later, run
 `mm config set rerank.enabled true`, or choose a model in the **Advanced**
 wizard's reranker step.
 
-For the most deterministic first proof, choose **Minimal**. It needs no model
-download or external service; you can rerun `mm init` after the round trip to
+To try keyword search, choose **Minimal**. It needs no model
+download or external service. Run `mm init` again later to
 switch to English, Korean-optimized, or Advanced settings.
 
 Preset paths ask for the memory directory and optional MCP registration. The
@@ -309,7 +309,7 @@ which the plugins' `harvest` workflow needs outside `topic` mode (see
 
 This reuses the persistent `memtomem[all]` environment installed above. For a
 one-off setup without a persistent install, use `uvx --python 3.12 --isolated
---from "memtomem[all]==0.7.18" memtomem-server`; like the install, it needs a
+--from "memtomem[all]==0.7.18" memtomem-server`; like the install, it needs a copy of
 Python 3.12 that uv can find or download ([Prerequisites](#prerequisites)).
 Claude Code users can instead
 install the [memtomem plugin](integrations/claude-code.md#mcp-server-setup),

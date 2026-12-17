@@ -321,7 +321,7 @@ async def _search_with_components(
     """
     from memtomem.cli._empty_results import explain_empty_result
 
-    project_context_root = _resolve_project_context_root_from_cwd(comp)
+    project_context_root = _resolve_project_context_root_from_cwd(comp, scope=scope)
     results, stats, hints = await run_search(
         comp.search_pipeline,
         query=query,

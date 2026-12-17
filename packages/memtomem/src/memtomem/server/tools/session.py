@@ -28,10 +28,11 @@ from memtomem.server.tools._provenance import (
     SUMMARY_PROVENANCE_EXACT,
     SUMMARY_PROVENANCE_FALLBACK,
     SUMMARY_PROVENANCE_MANUAL,
+    mark_provenance_incomplete,
     provenance_gap_at_end,
     drop_pending_flag,
 )
-from memtomem.session_provenance import collect_provenance_chunk_ids
+from memtomem.session_provenance import collect_provenance_chunk_ids, write_contexts_match
 from memtomem.summarization import SessionTooLargeError, summarize_session
 
 logger = logging.getLogger(__name__)
@@ -648,7 +649,7 @@ async def _maybe_auto_summarize(
     skipped, ``summary_text`` is ``None``, ``skip_reason`` carries a short
     label suitable for the tool response (``"disabled"``, ``"no llm"``,
     ``"no session row"``, ``"no started_at"``, ``"below min_chunks"``,
-    ``"too large"``, ``"empty output"``, or ``"llm error"``),
+    ``"write context changed"``, ``"too large"``, ``"empty output"``, or ``"llm error"``),
     ``source_chunks`` is an empty list, and ``summary_provenance`` is
     ``None``.
 
@@ -732,6 +733,11 @@ async def _maybe_auto_summarize(
                         len(chunks),
                     )
                     use_provenance = False
+                elif not write_contexts_match(events, chunks):
+                    # A namespace fallback could select the same renamed chunk.
+                    # Never feed known changed context to the summary model.
+                    await mark_provenance_incomplete(app, session_id)
+                    return None, "write context changed", [], None
 
     if not use_provenance:
         started_at_str = session_row.get("started_at")
@@ -956,7 +962,7 @@ async def _write_summary_archive(
     reads only the file the write placed (``written_source``), so a path
     replaced in between is held, not indexed through under this lock.
     """
-    from memtomem._settlement import settle_shielded_value
+    from memtomem._settlement import settle_shielded_result, settle_shielded_value
     from memtomem.context._atomic import (
         _CRUD_SIDECAR_LOCK_BUDGET_S,
         async_writable_memory_file_lock,
@@ -993,21 +999,33 @@ async def _write_summary_archive(
         written, cancelled = await settle_shielded_value(
             future, what="session summary archive write"
         )
-        if cancelled is not None:
-            raise cancelled
         if not isinstance(written, WrittenSource):
             # The settlement helper erases the result type to ``object``.
             raise RuntimeError(f"unexpected archive write result: {written!r}")
-        stats = await app.index_engine.index_file(
-            prepared.target,
-            namespace=prepared.namespace,
-            ingress_guarded=True,
-            force_unsafe=force_unsafe,
-            valve_text=prepared.content,
-            lock_held=True,
-            written_source=written,
+        # #3346: a plain index after unlock would file an unindexed summary
+        # under the rules' namespace. Finish indexing (including embedding)
+        # before propagating cancellation, even if it arrived during the write.
+        index = asyncio.create_task(
+            app.index_engine.index_file(
+                prepared.target,
+                namespace=prepared.namespace,
+                ingress_guarded=True,
+                force_unsafe=force_unsafe,
+                valve_text=prepared.content,
+                lock_held=True,
+                written_source=written,
+            )
         )
-    app.search_pipeline.invalidate_cache()
+        if cancelled is not None:
+            # The first cancellation wins over a later index failure or cancel.
+            await settle_shielded_result(index, what="session summary archive index")
+        else:
+            _, cancelled = await settle_shielded_value(index, what="session summary archive index")
+        app.search_pipeline.invalidate_cache()
+        if cancelled is not None:
+            # Raise inside the lock so an unlock failure cannot mask cancellation (#2229).
+            raise cancelled
+    stats = index.result()
 
     if not stats.indexed_chunks:
         # File written but indexer produced no chunks (empty body, dedup
