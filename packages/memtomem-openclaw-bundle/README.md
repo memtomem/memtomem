@@ -11,7 +11,8 @@ beside it. OpenClaw reads it as a Codex-format bundle (`.codex-plugin/plugin.jso
 
 ## Requirements
 
-- OpenClaw. Tested with OpenClaw 2026.11.3.
+- OpenClaw. Tested with OpenClaw 2026.11.3. The server environment and the server
+  replacement described below were observed on OpenClaw 2026.12.14.
 - [uv](https://docs.astral.sh/uv/): the bundle starts the server with `uvx`, which
   downloads Python 3.12 and the pinned memtomem release on first use. `uvx` must be
   on the **Gateway's** `PATH`; a Gateway run as a service (systemd, launchd) often
@@ -42,11 +43,15 @@ openclaw skills list                # memtomem-search, memtomem-recall, …
 
 - **MCP server `memtomem`**, started by OpenClaw in the plugin's directory with
   `PYTHON_DOTENV_DISABLED=1`, so the server does not read a `.env` file (the one
-  it would find is normally `~/.env`). OpenClaw's
-  [bundle documentation](https://github.com/openclaw/openclaw/blob/847611d/docs/plugins/bundles.md)
-  says a stdio MCP server gets only `HOME`, `LOGNAME`, `PATH`, `TERM` and `USER`
-  from the Gateway, plus the bundle's own `env`; memtomem has not measured this, but
-  if it holds, `MEMTOMEM_*` variables set for the Gateway do not reach the server.
+  it would find is normally `~/.env`). On macOS with OpenClaw 2026.12.14 and a Gateway
+  run in the foreground and restarted after each configuration change, the server got
+  `HOME`, `LOGNAME`, `PATH`, `SHELL`, `TERM` and `USER` from the Gateway, the bundle's
+  own `env`, and `__CF_USER_TEXT_ENCODING`, which also appeared in a test process
+  started with an empty environment. `PATH` was the Gateway's with Node's directory,
+  `/usr/bin` and `/bin` put in front. Three variables set for the Gateway, one of them a
+  `MEMTOMEM_*` variable, did not reach it, so do not rely on `MEMTOMEM_*` variables set
+  for the Gateway. A server you add to OpenClaw's own `mcp.servers` got the same
+  variables, with its entry's `env`.
   With no memtomem configuration the server uses its defaults: BM25 search and the
   store under `~/.memtomem`.
 - **Tools**, registered as `memtomem__<tool>`: `mem_search`, `mem_recall`,
@@ -55,9 +60,12 @@ openclaw skills list                # memtomem-search, memtomem-recall, …
   the store; `mem_do` reaches every other memtomem action.
 - **Skills** `memtomem-search`, `memtomem-recall`, `memtomem-remember`,
   `memtomem-index`, `memtomem-status` and `memtomem-setup`. They are the skills of
-  memtomem's user-scope render: the server runs outside your project, so they
-  never initialize or register project memory tiers, and `memtomem-setup` asks
-  for an absolute notes directory.
+  memtomem's user-scope render: the bundle's server runs in the plugin's directory,
+  outside your project, so they never initialize or register project memory tiers,
+  and `memtomem-setup` asks for an absolute notes directory. A server you add to
+  OpenClaw's `mcp.servers` instead (see Korean keyword search) started in the
+  Gateway's working directory, on the same macOS foreground Gateway; a Gateway run as
+  a service was not tested.
 
 ## Messaging and group agents
 
@@ -91,8 +99,23 @@ talk to.
 This bundle starts memtomem without the `korean` extra. If your store uses the
 Korean-optimized preset (`search.tokenizer: kiwipiepy`), the server it starts falls
 back to another tokenizer and Korean keyword search can miss notes. Running your own
-Korean-capable server next to it does not fix that. See
-[Korean keyword search with agent plugins](https://github.com/memtomem/memtomem/blob/main/docs/guides/korean-keyword-search.md) for the repair.
+Korean-capable server next to it does not fix that.
+
+Add your own server to OpenClaw's `mcp.servers` under this bundle's server name,
+`memtomem`, launched with `memtomem[onnx,korean]`. On macOS with OpenClaw 2026.12.14,
+a Gateway run in the foreground and restarted after the change then started that server
+in place of this bundle's, and the bundle's skills stayed enabled. A Gateway run as a
+service was not tested. Its tools keep the names `memtomem__*`, so they still match a
+deny rule from [Messaging and group agents](#messaging-and-group-agents). The same entry
+named `memtomem-ko` started both servers under the default tool policy. See
+[Korean keyword search with agent plugins](https://github.com/memtomem/memtomem/blob/main/docs/guides/korean-keyword-search.md)
+for the command and the repair.
+
+On the same setup, a top-level `tools.deny: ["memtomem__*"]` beside a server under
+another name kept this bundle's server from starting while its skills stayed enabled. It
+is not the recommended way: a top-level deny applies to every agent, and the tools of your
+server are then named after its own name (`memtomem-ko__*`), which a messaging-agent deny
+rule must also name. The same rule set per agent was not tested.
 
 ## Uninstall
 

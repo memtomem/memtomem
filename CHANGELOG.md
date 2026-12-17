@@ -158,6 +158,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   (#3346).** Once the archive write starts, cancellation waits for archive indexing,
   including embedding, so a later index keeps the summary in its session namespace.
 
+### Documentation
+
+- **The Korean keyword search guide now says how OpenClaw users keep one Korean-capable
+  memtomem server with the bundle's skills (#4085).** On macOS with OpenClaw 2026.12.14, a
+  Gateway run in the foreground and restarted after each change started a server added to
+  OpenClaw's `mcp.servers` under the name `memtomem` in place of the bundle's server, and the
+  bundle's skills stayed enabled; the same entry named `memtomem-ko` started both under the
+  default tool policy. The guide's OpenClaw row, which said this was not verified, now gives
+  the `openclaw mcp set` command.
+  The bundle README now gives the measured server environment instead of quoting OpenClaw's
+  documentation, and notes that a server added this way starts in the Gateway's working
+  directory rather than the plugin's.
+
 ## [0.7.18] — 2026-12-14
 
 ### Upgrading
