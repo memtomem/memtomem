@@ -4,7 +4,7 @@
 
 [Official website](https://memtomem.com/ltm/) · [한국어](https://memtomem.com/ko/ltm/) · [Try a handoff](https://memtomem.com/ltm/#handoff) · [Documentation](https://memtomem.com/ltm/overview/) · [Python SDK docs](https://memtomem.com/developers/memtomem/)
 
-> Local-first long-term memory for AI coding agents: Markdown files you own, found again with hybrid keyword + semantic search. Core usage is hook-free by default: memory changes happen only when you or your agent call memtomem.
+> memtomem saves project notes and decisions as local Markdown files. Your coding agent can find them in a new session using keyword search or, with embeddings enabled, a combination of keyword and semantic search. memtomem is hook-free by default. You and your agent choose what to save.
 
 [![PyPI](https://img.shields.io/pypi/v/memtomem)](https://pypi.org/project/memtomem/)
 [![Downloads](https://img.shields.io/pypi/dm/memtomem)](https://pypi.org/project/memtomem/)
@@ -14,51 +14,57 @@
 [![Status: beta](https://img.shields.io/badge/status-beta-orange)](#stability)
 [![memtomem/memtomem MCP server](https://glama.ai/mcp/servers/memtomem/memtomem/badges/score.svg)](https://glama.ai/mcp/servers/memtomem/memtomem)
 
-**[Try the Web UI in your browser](https://memtomem.github.io/memtomem/)**: an interactive demo over synthetic notes. There is nothing to install, and what you type stays in the page.
+**[Try the Web UI in your browser](https://memtomem.github.io/memtomem/)** with sample notes. You don’t need to install anything. What you type stays in your browser.
 
 ## Install
 
-You need [uv](https://docs.astral.sh/uv/getting-started/installation/), which also provides the `uvx` the plugins start their server with, and the agent you add the plugin to, installed and signed in ([Claude Code](https://code.claude.com/docs/en/quickstart), [Codex CLI](https://learn.chatgpt.com/docs/codex/cli)). Install the `mm` CLI:
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/) first. It includes `uvx`, which the plugins use to start the memtomem server. Install and sign in to your coding agent ([Claude Code](https://code.claude.com/docs/en/quickstart), [Codex CLI](https://learn.chatgpt.com/docs/codex/cli)). Then install the `mm` CLI.
 
 ```bash
 uv tool install --python 3.12 'memtomem[all]'
 ```
 
-This and the plugin's server need a Python 3.12 that uv can find or download. If `mm` is not found afterwards, run `uv tool update-shell` and open a new shell. Then create your memory store once, as [step 2 of the plugin quickstart](docs/guides/plugin-quickstart.md#2-shared-setup-initialize-your-user-memory-store-once) shows; that step also says to skip it if you already have saved memories or memtomem settings, and what to do when uv cannot get Python 3.12.
+Both the CLI and the plugin server require a copy of Python 3.12 that uv can find or download. If your shell cannot find `mm`, run `uv tool update-shell` and open a new shell.
 
-If you registered memtomem as an MCP server by hand before, read [Keep manual MCP and plugin skills](docs/guides/mcp-clients.md#keep-manual-mcp-and-plugin-skills) before you start a session with the plugin: a manual entry and the plugin's server can both run, or the manual one can serve in its place; that section gives the read-only check for each host.
+If you already have saved memories or memtomem settings, skip initialization. Otherwise, create your memory store once by following [step 2 of the plugin quickstart](docs/guides/plugin-quickstart.md#2-shared-setup-initialize-your-user-memory-store-once). That step also explains what to do if uv cannot download Python 3.12.
 
-Then add the plugin for the agent you use. Claude Code (user scope; for one project only, see the [plugin quickstart](docs/guides/plugin-quickstart.md#install-with-an-explicit-project-scope)):
+If you already have a manual MCP registration for memtomem, read [Keep manual MCP and plugin skills](docs/guides/mcp-clients.md#keep-manual-mcp-and-plugin-skills) before starting a session with the plugin. Depending on the client, both servers might run, or the client might use only the manual entry. The guide includes a read-only check for each client.
+
+Follow the instructions for your agent.
+
+**Claude Code** installs the plugin for your user account by default. For a single project, see the [plugin quickstart](docs/guides/plugin-quickstart.md#install-with-an-explicit-project-scope).
 
 ```bash
 claude plugin marketplace add memtomem/memtomem
 claude plugin install memtomem@memtomem
 ```
 
-Codex CLI:
+**Codex CLI**
 
 ```bash
 codex plugin marketplace add memtomem/memtomem
 codex plugin add memtomem@memtomem
 ```
 
-In each project, register the memory tier the session loop writes to. Run this in the project's Git root:
+Run this command at the root of each Git repository where you want to save project memories.
 
 ```bash
 mm mem init --scope project_local
 ```
 
-Start a new Claude Code or Codex CLI session from that same Git root and run `/memtomem:brief` in Claude Code or `$memtomem-brief` in Codex CLI. The [plugin quickstart](docs/guides/plugin-quickstart.md) also covers a memtomem server you registered by hand before, and checking the connection. OpenCode, Kimi Code, Antigravity, and Cursor each have their own steps under [Coding agents](#coding-agents); for any other MCP client, follow the [Quick Start](#quick-start), or [let your coding agent set it up](#set-it-up-from-your-coding-agent).
+Start a new session from the same Git root. Run `/memtomem:brief` in Claude Code or `$memtomem-brief` in Codex CLI. The [plugin quickstart](docs/guides/plugin-quickstart.md) explains how to check the connection and handle an existing manual registration.
+
+For OpenCode, Kimi Code, Antigravity, and Cursor, see [Coding agents](#coding-agents). For other MCP clients, follow the [Quick Start](#quick-start) or [let your coding agent set it up](#set-it-up-from-your-coding-agent).
 
 ## The session loop
 
-Three plugin workflows carry a project's memory from one session to the next, and from one coding agent to another.
+Save a checkpoint before you close a session. You can resume from that checkpoint in the same coding agent or switch to another one.
 
 <p align="center">
   <img src="docs/assets/session-loop.svg" width="480" alt="Session 1 in Claude Code runs /memtomem:handoff save, writing one checkpoint record into the project's .memtomem/memories.local Markdown files. Session 2 in Codex CLI runs $memtomem-brief to list handoff IDs and updates, then $memtomem-handoff resume to load the checkpoint. After work and commits, back in Claude Code, /memtomem:harvest writes decisions, fixes, and preferences back into the same files.">
 </p>
 
-Illustrative output — agent wording and results vary.
+The example below shows a handoff from Claude Code to Codex CLI. Your agent’s output may vary.
 
 ```text
 # End of a session, in Claude Code
@@ -80,21 +86,29 @@ mode: incremental · 4 of the latest 10 commits not yet reviewed
 saved 2 items · commit-derived: 1 · session-derived: 1
 ```
 
-`handoff save` writes one Markdown record into the project's own `.memtomem/memories.local`; `brief` only reads; `harvest` saves decisions, bug fixes, and preferences as separate items. All three run only when you invoke them, and nothing runs in the background. The [Project workflows](docs/guides/project-workflows.md) guide has each one's modes, checks, and host-specific names.
+- `handoff save` writes a Markdown checkpoint to the project’s `.memtomem/memories.local` directory.
+- `brief` lists recent changes and handoff IDs without writing to the store.
+- `harvest` saves decisions, bug fixes, and preferences as separate items.
+
+All three run only when you invoke them. They never run in the background. The [Project workflows](docs/guides/project-workflows.md) guide lists the commands, modes, and checks for each agent.
 
 ## Why memtomem?
 
-- **Your files stay yours.** Memories are plain `.md` files you can read, edit, and version. The search index is rebuilt from them, day-file namespaces included; tag edits and working state live only in the database ([what a rebuild restores](docs/guides/reference.md#what-a-rebuild-restores)).
-- **Explicit by default.** Memory operations run on your CLI or MCP calls (`mm add`, `mem_add`, `mem_index`). Optional client hooks are separate, removable integrations, not a hidden runtime default.
-- **One store, many tools.** Claude Code, Codex CLI, OpenCode, Kimi Code, and Antigravity share one local store, and any MCP client can search it. Hermes Agent joins the same store through its [plugin and memory provider](#agent-frameworks), and LangGraph apps get the same search pipeline over a store of their own with [`langchain-memtomem`](packages/langchain-memtomem/). [memtomem-stm](https://github.com/memtomem/memtomem-stm) is a separate, optional proxy that surfaces memories proactively.
+- **Edit your notes directly.** You can read, edit, and version the `.md` files with your usual tools. Rebuilding the search index restores day-file namespaces. Tag edits and working state live only in the database ([what a rebuild restores](docs/guides/reference.md#what-a-rebuild-restores)).
+- **Choose what to save.** Use CLI commands or MCP tools such as `mm add`, `mem_add`, and `mem_index`. You can install or remove client hooks separately.
+- **Share a store across tools.** Claude Code, Codex CLI, OpenCode, Kimi Code, and Antigravity share one local store, and any MCP client can search it. Hermes Agent can use the same store through its [plugin and memory provider](#agent-frameworks). LangGraph apps can search their own stores with [`langchain-memtomem`](packages/langchain-memtomem/). [memtomem-stm](https://github.com/memtomem/memtomem-stm) is an optional proxy that adds relevant memories to tool responses.
 
 ## Private by design
 
-The memtomem server runs on your machine, and its database and Markdown files stay there. With the defaults (BM25-only search, no LLM, no reranker) the server sends none of your note text anywhere. Some optional providers send text to an outside service, and each one is off until you configure it; a request to a loopback address can still leave your machine if your environment routes HTTP through a proxy or the local server forwards the request to a hosted model. Separately, the MCP tools return note text to the AI client that called them, and memtomem does not control what that client sends to its own model provider. [What leaves your machine](docs/guides/configuration.md#what-leaves-your-machine) lists what each setting sends, when, and where.
+The memtomem server stores your Markdown files and search index on your machine. By default, it uses BM25 keyword search with no LLM or reranker and sends no note text to external services.
+
+If you configure an external provider, memtomem may send it text from your notes. Even a request to a loopback address can leave your machine if an HTTP proxy redirects it or a local server forwards it to a hosted model.
+
+MCP tools return note text to the AI client that called them. The client controls what it sends to its model provider. [What leaves your machine](docs/guides/configuration.md#what-leaves-your-machine) lists what each setting sends, when, and where.
 
 ## Set it up from your coding agent
 
-Paste a prompt into Claude Code, Codex CLI, or another coding agent. The agent runs the [Quick Start](#quick-start) commands for you, asks before the choices that are yours, and shows you the result.
+Paste a prompt into Claude Code, Codex CLI, or another coding agent. The agent runs the [Quick Start](#quick-start) commands, asks you to choose a preset and storage folder, and shows you the results.
 
 **Install and verify:**
 
@@ -120,7 +134,7 @@ Check my memtomem setup with read-only commands: run `mm doctor` and `mm memory 
 then list each finding with the command that would fix it. Ask me before you run any fix.
 ```
 
-Prefer to run the commands yourself? The Quick Start below is the same path, step by step.
+To run the commands yourself, follow the Quick Start below.
 
 ## Quick Start
 
@@ -131,7 +145,13 @@ uv tool install --python 3.12 'memtomem[all]'   # or: pipx install 'memtomem[all
 mm --version                                    # verify install
 ```
 
-`--python 3.12` has uv download Python 3.12 when none is installed (by default); without it, uv can pick an older system Python and stop with `No solution found`. The flag needs a Python 3.12 that uv can find or download: where uv may not download Python on its own (`python-downloads = "never"` or `"manual"` in its configuration), a machine with only a newer Python stops with `No interpreter found for Python 3.12`. An offline uv cannot download one either: with the packages already cached, the launch still stops that way unless a Python 3.12 was installed beforehand. Then install a Python 3.12 first (`uv python install 3.12` downloads one under `"manual"`, not under `"never"`), or install with the Python you have, such as `uv tool install --python 3.13 'memtomem[all]'` with your version in place of `3.13`. `[all]` bundles ONNX dense embeddings, the Korean tokenizer, the code chunker, and the Web UI (about 340 MB installed, before any model download). The Ollama and OpenAI embedding providers need no extra. A smaller install is under [Other install options](#minimal-install) below.
+The `--python 3.12` flag requires a copy of Python 3.12 that uv can find or download. By default, uv downloads it if needed. Without the flag, uv may select an older system Python and report `No solution found`.
+
+If you have only a newer Python version and `python-downloads = "never"` or `"manual"`, uv reports `No interpreter found for Python 3.12`. When offline, uv cannot download Python even if the packages are already cached.
+
+To fix this, install Python 3.12 first. The command `uv python install 3.12` works with `"manual"` but cannot download Python with `"never"`. You can also use a newer interpreter you already have. Run `uv tool install --python 3.13 'memtomem[all]'` with your version in place of `3.13`.
+
+`[all]` includes ONNX dense embeddings, the Korean tokenizer, the code chunker, and the Web UI (about 340 MB before model downloads). Ollama and OpenAI embeddings require no extra packages. For a smaller installation, see [Other install options](#minimal-install).
 
 ### 2. Setup
 
@@ -139,9 +159,17 @@ mm --version                                    # verify install
 mm init                               # preset picker, then memory_dir + MCP
 ```
 
-The interactive picker starts with three presets — **Minimal** (BM25, no downloads), **English (Recommended)** (ONNX `multilingual-e5-small` + auto-discover providers), **Korean-optimized** (ONNX `multilingual-e5-small` + `kiwipiepy` tokenizer); no preset turns on a reranker — plus an **Advanced** entry that opens the full 10-step wizard. Preset paths only ask about the memory directory and MCP registration; everything else is set from the preset.
+Choose a preset. You’ll only need to specify the memory directory and configure MCP registration.
 
-Choose **Minimal** for the fastest no-download first proof and rerun `mm init` later to add semantic search. For automation, `mm init --non-interactive` picks the minimal preset without prompts. See [Embeddings](docs/guides/embeddings.md) for the model and provider matrix. The presets keep embedding on your machine; choosing OpenAI embeddings, a cloud LLM, or the Cohere reranker sends note text to that service ([What leaves your machine](docs/guides/configuration.md#what-leaves-your-machine)).
+- **Minimal** (BM25 keyword search, no model download)
+- **English (Recommended)** (ONNX `multilingual-e5-small` with automatic provider detection)
+- **Korean-optimized** (ONNX `multilingual-e5-small` with the `kiwipiepy` tokenizer)
+
+All three presets leave reranking off. Choose **Advanced** for the full 10-step wizard.
+
+If you start with **Minimal**, run `mm init` later to add semantic search. For automation, `mm init --non-interactive` picks the minimal preset without prompts. See [Embeddings](docs/guides/embeddings.md) to compare models and providers.
+
+The presets keep embeddings on your machine. Choosing OpenAI embeddings, a cloud LLM, or the Cohere reranker sends note text to that service ([What leaves your machine](docs/guides/configuration.md#what-leaves-your-machine)).
 
 <a id="3-use"></a>
 ### 3. Verify a complete memory round trip
@@ -152,17 +180,19 @@ mm add "Deployment checklist uses blue-green rollout" --tags ops
 mm search "blue-green"
 ```
 
-The last command should return the sentence you just added. `mm add` writes to your user memory directory and indexes the entry immediately, so this works without an existing notes directory or a connected editor. To bring existing notes into the same index, run `mm index /path/to/your/notes`.
+The last command should return the sentence you added. `mm add` writes it to your user memory directory and indexes it immediately. You don’t need an existing notes folder or a connected editor. To include existing notes in the same index, run `mm index /path/to/your/notes`.
 
 ### 4. Connect your coding agent
 
-Install the plugin for your tool: the commands for Claude Code and Codex CLI are under [Install](#install), and [OpenCode](packages/opencode-memtomem/), [Kimi Code](packages/memtomem-kimi-skills/), [Antigravity](packages/memtomem-antigravity-plugin/), and [Cursor](packages/memtomem-cursor-plugin/) each have their own steps. Then, in the project you work on, register the memory tier the session loop writes to:
+For Claude Code and Codex CLI, follow the instructions under [Install](#install). [OpenCode](packages/opencode-memtomem/), [Kimi Code](packages/memtomem-kimi-skills/), [Antigravity](packages/memtomem-antigravity-plugin/), and [Cursor](packages/memtomem-cursor-plugin/) have separate installation guides.
+
+Run the following command in your project to register the memory tier for session checkpoints.
 
 ```bash
 cd <your-project> && mm mem init --scope project_local
 ```
 
-Start a new session and run the brief workflow: `/memtomem:brief` in Claude Code, and the name each other host uses is in the [Project workflows](docs/guides/project-workflows.md) guide. The [Claude Code & Codex CLI plugin quickstart](docs/guides/plugin-quickstart.md) ([한국어](docs/guides/vibe-coding-getting-started-ko.md)) walks through plugin installation and a first memory save-and-search round trip in 10–15 minutes. For Windsurf, Claude Desktop, Gemini CLI, other MCP clients, and registering Cursor by hand instead of through the plugin, see [MCP Client Setup](docs/guides/mcp-clients.md); from any client, asking it to call the `mem_status` tool confirms the connection.
+In a new Claude Code session, run `/memtomem:brief`. For the equivalent command in other agents, see the [Project workflows](docs/guides/project-workflows.md) guide. The [Claude Code & Codex CLI plugin quickstart](docs/guides/plugin-quickstart.md) ([한국어](docs/guides/vibe-coding-getting-started-ko.md)) shows how to install the plugin, save a memory, and find it again in 10–15 minutes. For Windsurf, Claude Desktop, Gemini CLI, other MCP clients, and registering Cursor by hand instead of through the plugin, see [MCP Client Setup](docs/guides/mcp-clients.md). To verify the connection, ask your client to call `mem_status`.
 
 <a id="4-web-ui-optional"></a>
 ### 5. Open the Web UI (optional)
@@ -173,9 +203,9 @@ mm web -b             # run in the background; logs go to ~/.memtomem/logs/web.l
 mm web stop           # stop the tracked Web UI process
 ```
 
-`mm web` shows the polished page set. `mm web --dev` (or `MEMTOMEM_WEB__MODE=dev`) adds maintainer pages such as Sessions, Working Memory, and Health Report.
+`mm web` opens the standard dashboard. `mm web --dev` (or `MEMTOMEM_WEB__MODE=dev`) adds maintainer pages such as Sessions, Working Memory, and Health Report.
 
-To look around before installing, open the [browser demo](https://memtomem.github.io/memtomem/): the same Web UI over synthetic notes, where search, adding a memory and editing tags work, other changes are refused, and a reload starts over.
+You can also try the [browser demo](https://memtomem.github.io/memtomem/) with sample notes. You can search, add a memory, and edit tags. The demo blocks other changes and resets when you reload the page.
 
 <details>
 <summary><b>Other install options</b></summary>
@@ -185,9 +215,9 @@ To look around before installing, open the [browser demo](https://memtomem.githu
 ```bash
 uv tool install --python 3.12 memtomem   # no extras — no local ONNX model, Web UI or Korean tokenizer until you add them; Ollama/OpenAI embeddings still work
 ```
-Like the main install, this needs a Python 3.12 that uv can find or download ([1. Install](#1-install) says what to do where it cannot).
+This command requires a copy of Python 3.12 that uv can find or download. For troubleshooting, see [1. Install](#1-install).
 
-Opt in later per feature: `uv tool install --reinstall 'memtomem[onnx,web]'` (see the [extras table](docs/guides/getting-started.md#optional-extras)). List every extra you want to keep, because `--reinstall` replaces the whole set. A plain `mm upgrade` keeps the extras it detects from the current install, but an explicit `mm upgrade --extras` list must name the complete set too.
+To add features later, run a command such as `uv tool install --reinstall 'memtomem[onnx,web]'`. See the [extras table](docs/guides/getting-started.md#optional-extras). Both `--reinstall` and `mm upgrade --extras` replace the full set of extras, so list every one you want to keep. A plain `mm upgrade` keeps the extras it detects.
 
 **Project-scoped** (per-project isolation):
 ```bash
@@ -199,7 +229,7 @@ uv add 'memtomem[all]' && uv run mm init    # all commands need `uv run` prefix
 claude mcp add memtomem -s user -e MEMTOMEM_EXTRA_TOOLS=mem_update_coverage -- uvx --python 3.12 --isolated --from "memtomem[all]==0.7.18" memtomem-server
 ```
 
-Like the install, this launch needs a Python 3.12 that uv can find or download ([1. Install](#1-install) says what to do where it cannot). With only a newer Python, install memtomem with that Python and register `-- memtomem-server` instead, as the [MCP clients guide](docs/guides/mcp-clients.md#1-claude-code) shows.
+This command requires a copy of Python 3.12 that uv can find or download. For troubleshooting, see [1. Install](#1-install). If you only have a newer version of Python, use it to install memtomem and register `-- memtomem-server` as shown in the [MCP clients guide](docs/guides/mcp-clients.md#1-claude-code).
 
 </details>
 
@@ -215,7 +245,7 @@ Like the install, this launch needs a Python 3.12 that uv can find or download (
 
 ## Works with
 
-Everything here runs on the [**memtomem**](https://pypi.org/project/memtomem/) core package: the MCP server, CLI, Web UI, hybrid search, and storage. [**memtomem-stm**](https://github.com/memtomem/memtomem-stm) is a separate, optional STM proxy that surfaces memories proactively by intercepting tool calls.
+The [**memtomem**](https://pypi.org/project/memtomem/) core package includes the MCP server, CLI, Web UI, hybrid search, and storage. [**memtomem-stm**](https://github.com/memtomem/memtomem-stm) is an optional proxy that can add relevant memories to MCP tool responses.
 
 | Use it from | For | Start here |
 |---|---|---|
@@ -249,7 +279,7 @@ Everything here runs on the [**memtomem**](https://pypi.org/project/memtomem/) c
 
 | Your memory, your files | Operate it | Plug it in |
 |---|---|---|
-| Markdown is the source of truth; the search index is rebuilt from it (database-only state such as tag edits is not) | [Web UI](docs/guides/reference/operations.md) for search, sources, tags, timeline, and dedup (`mm web`) | Nine core MCP tools, with `mem_do` routing every other action so agents load a small tool surface |
+| You can rebuild the search index from Markdown files. Tag edits and other database-only changes won’t be restored. | [Web UI](docs/guides/reference/operations.md) for search, sources, tags, timeline, and dedup (`mm web`) | Agents load nine core MCP tools and use `mem_do` for other actions |
 | Hybrid search: BM25 keyword + dense vector + RRF fusion in one query | [Namespaces](docs/guides/reference/organization-maintenance.md), auto-derived from folder names and labelled from the Web UI | [Context Gateway](docs/guides/context-gateway.md): keep Skills, Commands, and Subagents in one Store and push them to your AI runtimes |
 | Semantic chunking: heading-aware Markdown, AST-based Python, tree-sitter JS/TS, structure-aware JSON/YAML/TOML | [Maintenance](docs/guides/reference/organization-maintenance.md): near-duplicate detection, time-based decay, TTL expiration, auto-tagging | [Pinned Context](docs/guides/pinned-context.md): small user/project/agent Markdown blocks composed ahead of retrieved results |
 | Incremental indexing: chunk-level SHA-256 diff, so only changed chunks are re-embedded | [Scheduled jobs](docs/guides/reference/automation.md) for compaction, decay, dead-link cleanup, and dedup scans | LangGraph `MemtomemBaseStore`, plus the [Hybrid Store](docs/guides/langgraph-hybrid-store.md) with SQLite persistence and BM25/dense/RRF retrieval; [`langchain-memtomem`](packages/langchain-memtomem/) runs memtomem's search pipeline as a LangGraph store |

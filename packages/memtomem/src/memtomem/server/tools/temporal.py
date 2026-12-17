@@ -91,7 +91,7 @@ async def mem_timeline(
     # storage scope filter sees the same boundary the primary mem_search
     # uses. Without this, mem_temporal_search inside a registered
     # project would silently drop project_shared / project_local rows.
-    project_context_root = _resolve_project_context_root(app)
+    project_context_root = _resolve_project_context_root(app, scope=scope)
 
     # The window selects inside the retrievers, before the ``top_k`` cut:
     # filtering afterwards let out-of-window matches fill the slots and drop

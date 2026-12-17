@@ -8,13 +8,15 @@ index is never reported as a definite "no".
 from __future__ import annotations
 
 import dataclasses
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from helpers import make_chunk
 
-from memtomem.models import NamespaceFilter
+from memtomem.models import NamespaceFilter, ScopeFilter
+from memtomem.storage.sqlite_helpers import norm_path
 from memtomem.tools.entity_graph import PATH_FANOUT, GraphBoundary, find_path, node_key
 
 pytestmark = pytest.mark.asyncio
@@ -292,6 +294,216 @@ class TestPath:
         assert result.truncated is True
 
 
+_PROJECT_A = Path("/proj/a")
+_PROJECT_B = Path("/proj/b")
+_ARCHIVE_HIDDEN = NamespaceFilter.parse(None, system_prefixes=("archive:",))
+
+
+async def _hold(storage, chunk):
+    assert await storage.hold_source(chunk.metadata.source_file, "scan_missing")
+
+
+async def _queue_check(storage, chunk):
+    # By the key the chunk is stored under. ``hold_source`` resolves the path
+    # it is given; this one is the watcher's and does not, so ``/tmp/…`` spelled
+    # through macOS's ``/tmp`` symlink would name no indexed file.
+    assert storage.queue_source_check_sync(Path(norm_path(chunk.metadata.source_file)))
+
+
+def _hidden(case_id, *, shown_by=None, hidden_by=None, then=None, **note):
+    """One way of hiding a note.
+
+    ``note`` is how the note is written, ``shown_by`` a boundary that shows it
+    and ``hidden_by`` one that does not. ``then`` runs between the two checks,
+    for a hide that is an event (a hold) instead of a place to read from.
+    """
+    return pytest.param(note, shown_by or {}, hidden_by or {}, then, id=case_id)
+
+
+_HIDING = [
+    _hidden(
+        "another_namespace",
+        namespace="other",
+        hidden_by={"namespace_filter": NamespaceFilter.parse("default")},
+    ),
+    _hidden(
+        "a_system_namespace",
+        namespace="archive:2025",
+        hidden_by={"namespace_filter": _ARCHIVE_HIDDEN},
+    ),
+    _hidden(
+        "another_project",
+        scope="project_shared",
+        project_root=_PROJECT_B,
+        shown_by={"project_context_root": _PROJECT_B},
+        hidden_by={"project_context_root": _PROJECT_A},
+    ),
+    _hidden(
+        "another_projects_local_tier",
+        scope="project_local",
+        project_root=_PROJECT_B,
+        shown_by={"project_context_root": _PROJECT_B},
+        hidden_by={"project_context_root": _PROJECT_A},
+    ),
+    _hidden(
+        "a_project_seen_from_outside",
+        scope="project_shared",
+        project_root=_PROJECT_B,
+        shown_by={"project_context_root": _PROJECT_B},
+    ),
+    _hidden(
+        "this_project_under_an_explicit_user_scope",
+        scope="project_shared",
+        project_root=_PROJECT_A,
+        shown_by={"project_context_root": _PROJECT_A},
+        hidden_by={"project_context_root": _PROJECT_A, "scope_filter": ScopeFilter.parse("user")},
+    ),
+    _hidden("a_source_hold", then=_hold),
+    _hidden("a_pending_source_check", then=_queue_check),
+    # Both ends of the window are inclusive: shown on the bound, hidden one
+    # second past it.
+    _hidden(
+        "past_its_validity_window",
+        valid_to_unix=1_000,
+        shown_by={"as_of_unix": 1_000},
+        hidden_by={"as_of_unix": 1_001},
+    ),
+    _hidden(
+        "before_its_validity_window",
+        valid_from_unix=2_000,
+        shown_by={"as_of_unix": 2_000},
+        hidden_by={"as_of_unix": 1_999},
+    ),
+]
+
+
+class TestBoundary:
+    """ADR-0048 D3: what a search from the same place cannot return is not in the graph.
+
+    Each case hides one note a different way. Every graph read has to leave
+    it out, because one read that forgets the boundary is enough to name an
+    entity, or quote a chunk, the caller was not shown.
+    """
+
+    @pytest.mark.parametrize(("note", "shown_by", "hidden_by", "then"), _HIDING)
+    async def test_every_read_leaves_a_hidden_note_out(
+        self, storage, note, shown_by, hidden_by, then
+    ):
+        # Two notes anyone can read, with nothing connecting Alice to Bob...
+        shown = await _note(storage, "shown", [("technology", "Redis"), ("person", "Alice")])
+        await _note(storage, "apart", [("person", "Bob"), ("concept", "island")], source="b.md")
+        # ...and the note under test. It is the only one to mention Mallory,
+        # the only link from Redis or Alice to Bob, and a second mention of
+        # the Redis–Alice pair the first note already links.
+        hidden = await _note(
+            storage,
+            "hidden",
+            [
+                ("technology", "Redis"),
+                ("person", "Alice"),
+                ("person", "Mallory"),
+                ("person", "Bob"),
+            ],
+            source="hidden.md",
+            **note,
+        )
+        redis, alice, bob, mallory = (
+            ("technology", "redis"),
+            ("person", "alice"),
+            ("person", "bob"),
+            ("person", "mallory"),
+        )
+
+        async def read(boundary):
+            neighbours = await storage.get_entity_neighbors(*redis, **boundary)
+            evidence = await storage.get_entity_edge_evidence(redis, alice, **boundary)
+            path = await find_path(storage, alice, bob, GraphBoundary(**boundary))
+            to_mallory = await find_path(storage, alice, mallory, GraphBoundary(**boundary))
+            return {
+                "mallory": await storage.resolve_entity_nodes("Mallory", **boundary),
+                "suggested": await storage.suggest_entity_nodes("Mall", **boundary),
+                "neighbours": {r["entity_value"]: r["chunks"] for r in neighbours},
+                "count": await storage.count_entity_neighbors(*redis, **boundary),
+                "redis_alice_evidence": {r["chunk_id"] for r in evidence},
+                "redis_bob_evidence": await storage.get_entity_edge_evidence(
+                    redis, bob, **boundary
+                ),
+                "redis_chunks": (await storage.resolve_entity_nodes("Redis", **boundary))[0][
+                    "chunks"
+                ],
+                "alice_to_bob": ([h["entity_value"] for h in path.hops], path.truncated),
+                "alice_to_mallory": (to_mallory.hops, to_mallory.truncated),
+            }
+
+        # Where the note can be read it is all there, so the absences below
+        # are the boundary at work and not a note that was never linked.
+        before = await read(shown_by)
+        assert [n["entity_value"] for n in before["mallory"]] == ["Mallory"]
+        assert before["neighbours"] == {"Alice": 2, "Bob": 1, "Mallory": 1}
+        assert before["redis_alice_evidence"] == {str(shown.id), str(hidden.id)}
+        assert before["alice_to_bob"] == (["Bob"], False)
+
+        if then is not None:
+            await then(storage, hidden)
+
+        after = await read(hidden_by)
+        assert after == {
+            "mallory": [],
+            "suggested": [],
+            # Alice stays a neighbour, on the strength of the shown note alone.
+            "neighbours": {"Alice": 1},
+            "count": 1,
+            "redis_alice_evidence": {str(shown.id)},
+            "redis_bob_evidence": [],
+            "redis_chunks": 1,
+            # Both ends are visible and the only link between them is not: no
+            # path, and a definite no, since nothing was cut short.
+            "alice_to_bob": ([], False),
+            "alice_to_mallory": ([], False),
+        }
+
+    async def test_a_project_sees_its_own_notes_and_the_user_tier(self, storage):
+        await _note(storage, "user", [("technology", "Redis"), ("person", "Alice")])
+        await _note(
+            storage,
+            "ours",
+            [("technology", "Redis"), ("person", "Bob")],
+            source="ours.md",
+            scope="project_shared",
+            project_root=_PROJECT_A,
+        )
+        await _note(
+            storage,
+            "theirs",
+            [("technology", "Redis"), ("person", "Mallory")],
+            source="theirs.md",
+            scope="project_shared",
+            project_root=_PROJECT_B,
+        )
+
+        async def names(**boundary):
+            rows = await storage.get_entity_neighbors("technology", "redis", **boundary)
+            return sorted(r["entity_value"] for r in rows)
+
+        assert await names() == ["Alice"]
+        assert await names(project_context_root=_PROJECT_A) == ["Alice", "Bob"]
+        # ``scope`` narrows inside the project...
+        user_only = ScopeFilter.parse("user")
+        assert await names(project_context_root=_PROJECT_A, scope_filter=user_only) == ["Alice"]
+        # ...and from outside one, naming ``project_shared`` is the deliberate
+        # cross-project read ``mem_entity_search`` documents.
+        assert await names(scope_filter=ScopeFilter.parse("project_shared")) == ["Bob", "Mallory"]
+
+    async def test_releasing_a_hold_returns_the_note_to_the_graph(self, storage):
+        chunk = await _note(storage, "x", [("technology", "Redis"), ("person", "Alice")])
+        source = chunk.metadata.source_file
+
+        assert await storage.hold_source(source, "scan_missing")
+        assert await storage.resolve_entity_nodes("Redis") == []
+        assert await storage.release_source_hold(source)
+        assert [n["entity_value"] for n in await storage.resolve_entity_nodes("Redis")] == ["Redis"]
+
+
 class TestTool:
     @pytest.fixture
     def call(self, storage, monkeypatch):
@@ -301,12 +513,20 @@ class TestTool:
         app.current_namespace = None
         app.config.search.system_namespace_prefixes = ["archive:"]
         app.storage = storage
+        where = SimpleNamespace(app=app, project_root=None)
         monkeypatch.setattr(entity_mod, "_get_app_initialized", AsyncMock(return_value=app))
-        monkeypatch.setattr(entity_mod, "_resolve_project_context_root", lambda _app: None)
+        monkeypatch.setattr(
+            entity_mod,
+            "_resolve_project_context_root",
+            lambda _app, *, scope=None: where.project_root,
+        )
 
         async def _call(**kwargs):
             return await entity_mod.mem_entity_graph(ctx=SimpleNamespace(), **kwargs)
 
+        # Tests move the caller by setting ``call.where.project_root`` or
+        # ``call.where.app.current_namespace``.
+        _call.where = where
         return _call
 
     async def test_neighbours_cite_their_source(self, storage, call):
@@ -364,6 +584,156 @@ class TestTool:
         limited = await call(entity="Alice", connect_to="Carol", max_hops=2)
         assert limited.startswith("No connection found within 2 hop(s)")
         assert "one may still exist" in limited
+
+    async def test_system_namespaces_are_hidden_until_named(self, storage, call):
+        await _note(storage, "live", [("technology", "Redis"), ("person", "Alice")])
+        await _note(
+            storage, "also live", [("technology", "Redis"), ("person", "Dave")], source="d.md"
+        )
+        await _note(
+            storage,
+            "archived",
+            [("technology", "Redis"), ("person", "Carol")],
+            source="old.md",
+            namespace="archive:2025",
+        )
+
+        default = await call(entity="redis")
+        named = await call(entity="redis", namespace="archive:2025")
+        cut = await call(entity="redis", limit=1)
+
+        assert "Alice" in default and "Carol" not in default
+        assert "Carol" in named and "Alice" not in named
+        # The total a cut list reports counts what the caller may see, no more.
+        assert "Connected entities (1 of 2," in cut
+        # An entity only the archive mentions does not resolve, as an endpoint either.
+        assert (await call(entity="Alice", connect_to="Carol")).startswith(
+            "No entity 'Carol' found."
+        )
+
+    async def test_a_path_does_not_cross_a_note_the_caller_cannot_see(self, storage, call):
+        # Both people are visible. The only note linking Redis to Bob is archived.
+        await _note(storage, "live", [("person", "Alice"), ("technology", "Redis")])
+        await _note(storage, "apart", [("person", "Bob"), ("concept", "island")], source="b.md")
+        await _note(
+            storage,
+            "archived bridge",
+            [("technology", "Redis"), ("person", "Bob")],
+            source="old.md",
+            namespace="archive:2025",
+        )
+
+        default = await call(entity="Alice", connect_to="Bob", max_hops=4)
+        widened = await call(
+            entity="Alice", connect_to="Bob", max_hops=4, namespace="default,archive:2025"
+        )
+
+        assert default.startswith("No connection exists between person: Alice and person: Bob.")
+        assert "old.md" not in default and "archived bridge" not in default
+        # Naming the archive is what opens the path, and its hop cites the archived note.
+        assert "connected in 2 hop(s)" in widened
+        assert "old.md" in widened and "archived bridge" in widened
+
+    async def test_the_session_namespace_stands_in_for_an_omitted_one(self, storage, call):
+        await _note(storage, "w", [("technology", "Redis"), ("person", "Alice")], namespace="work")
+        await _note(
+            storage,
+            "p",
+            [("technology", "Redis"), ("person", "Bob")],
+            source="p.md",
+            namespace="personal",
+        )
+        call.where.app.current_namespace = "work"
+
+        session = await call(entity="redis")
+        explicit = await call(entity="redis", namespace="personal")
+
+        assert "Alice" in session and "Bob" not in session
+        assert "Bob" in explicit and "Alice" not in explicit
+
+    async def test_scope_follows_the_project_the_caller_is_in(self, storage, call):
+        await _note(storage, "user", [("technology", "Redis"), ("person", "Alice")])
+        await _note(
+            storage,
+            "ours",
+            [("technology", "Redis"), ("person", "Bob")],
+            source="ours.md",
+            scope="project_shared",
+            project_root=_PROJECT_A,
+        )
+
+        await _note(
+            storage,
+            "theirs",
+            [("technology", "Redis"), ("person", "Mallory")],
+            source="theirs.md",
+            scope="project_shared",
+            project_root=_PROJECT_B,
+        )
+
+        outside = await call(entity="redis")
+        call.where.project_root = _PROJECT_A
+        inside = await call(entity="redis")
+        narrowed = await call(entity="redis", scope="user")
+
+        assert "Alice" in outside and "Bob" not in outside
+        assert "Alice" in inside and "Bob" in inside
+        assert "Alice" in narrowed and "Bob" not in narrowed
+        # Being inside one project does not open the others.
+        assert not any("Mallory" in out for out in (outside, inside, narrowed))
+
+    async def test_a_held_source_is_neither_a_link_nor_evidence(self, storage, call):
+        await _note(storage, "shown", [("technology", "Redis"), ("person", "Alice")])
+        held = await _note(
+            storage,
+            "held text",
+            [("technology", "Redis"), ("person", "Alice"), ("person", "Bob")],
+            source="held.md",
+        )
+        assert await storage.hold_source(held.metadata.source_file, "scan_missing")
+
+        out = await call(entity="redis", evidence=5)
+
+        assert "**person**: Alice — 1 chunk(s), 1 file(s)" in out
+        assert "Bob" not in out
+        assert "held.md" not in out and "held text" not in out
+
+    async def test_the_expansion_budget_is_a_limit_not_an_answer(self, storage, call, monkeypatch):
+        from memtomem.tools import entity_graph
+
+        await _note(storage, "1", [("person", "Alice"), ("technology", "Redis")])
+        await _note(storage, "2", [("person", "Bob"), ("concept", "island")])
+        # Enough budget, the graph is exhausted and the answer is definite.
+        assert (await call(entity="Alice", connect_to="Bob")).startswith("No connection exists")
+
+        monkeypatch.setattr(entity_graph, "_MAX_EXPANSIONS", 1)
+
+        out = await call(entity="Alice", connect_to="Bob")
+        assert out.startswith("No connection found within 3 hop(s)")
+        assert "one may still exist" in out
+
+    async def test_reachable_through_mem_do(self, storage, call):
+        """``core`` mode exposes no ``mem_entity_graph``; this is its route there."""
+        from memtomem.server.tools.meta import mem_do
+
+        await _note(storage, "1", [("person", "Alice"), ("technology", "Redis")])
+        await _note(storage, "2", [("technology", "Redis"), ("person", "Bob")])
+
+        neighbours = await mem_do(
+            action="entity_graph", params={"entity": "Redis"}, ctx=SimpleNamespace()
+        )
+        path = await mem_do(
+            action="entity_graph",
+            params={"entity": "Alice", "connect_to": "Bob", "max_hops": 2},
+            ctx=SimpleNamespace(),
+        )
+        refused = await mem_do(
+            action="entity_graph", params={"entity": "Redis", "max_hops": 9}, ctx=SimpleNamespace()
+        )
+
+        assert neighbours == await call(entity="Redis")
+        assert "person: Alice → person: Bob: connected in 2 hop(s)" in path
+        assert refused == "Error: max_hops must be between 1 and 4, got 9."
 
     async def test_incomplete_coverage_is_disclosed(self, storage, call):
         await _note(storage, "x", [("technology", "Redis"), ("person", "Alice")])

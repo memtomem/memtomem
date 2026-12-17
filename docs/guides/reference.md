@@ -61,7 +61,7 @@ flowchart LR
 
 **Index once, search forever.** memtomem reads your files, breaks them into meaningful chunks, and builds a searchable index. When your AI agent needs context, it searches by both keywords and meaning to find the most relevant pieces.
 
-Your `.md` files are the source of truth for what you wrote. The search index is built from them, so deleting it and re-indexing brings back what the files hold. It does not bring back what only the database records — see below.
+memtomem rebuilds the search index from your `.md` files. Reindexing restores the content of those files. Changes stored only in the database are lost if you delete the database.
 
 ### What a rebuild restores
 
@@ -86,7 +86,7 @@ The rest of what the database recorded is in no file, and a rebuild starts it ov
   file), a file you named with `file` (unless you gave it a day file's name), and a day file whose
   name cannot be read back — the slug is truncated after 60 bytes, and characters other than `:`
   outside `A-Z a-z 0-9 . _ -` are lost — are indexed into the namespace your configuration gives their path: a namespace rule, a
-  folder-based auto namespace, or else `default_namespace` (`default` out of the box). `mem_index`
+  folder-based auto namespace, or else `default_namespace` (`default` by default). `mem_index`
   run in an MCP session with an agent or a current namespace (`mem_ns_set`) puts them into that
   namespace instead, so rebuild with `mm index` when you want the path rules. The index result
   counts the day-file names it could not read (`day_file_names_undecoded`); the other files are
@@ -176,7 +176,11 @@ In **core** tool mode (default), most features are accessed through `mem_do(acti
 - **Maintenance** uses descriptive names: `dedup_scan`, `decay_expire`, `cleanup_orphans`
 - **Analytics** uses short names: `eval`, `activity`, `timeline`, `reflect`
 
-Use `mem_do(action="help")` to see all available actions, `mem_do(action="help", params={"action": "dedup_scan"})` for one action's parameters, or `mem_do(action="help", params={"category": "sessions"})` for a whole category with its usage notes. Common aliases are supported (e.g. `health_report` → `eval`, `namespace_set` → `ns_set`). Names match regardless of case, surrounding spaces or `-` for `_`, and a registered action name may carry an optional `mem_` prefix (`mem_tag_list` → `tag_list`). An unknown name says whether it is a core tool to call directly (`recall` → `mem_recall`) or a category to pass to help (`tags`), and otherwise suggests close action names when there are any. Names longer than 64 characters, counting any surrounding spaces and a `mem_` prefix, are refused without matching.
+To list available actions, call `mem_do(action="help")`. For the parameters of a specific action, use `mem_do(action="help", params={"action": "dedup_scan"})`. For a category and its usage notes, use `mem_do(action="help", params={"category": "sessions"})`.
+
+Common aliases are supported (e.g. `health_report` → `eval`, `namespace_set` → `ns_set`). Names match regardless of case, surrounding spaces or `-` for `_`, and a registered action name may carry an optional `mem_` prefix (`mem_tag_list` → `tag_list`).
+
+For an unknown name, the tool tells you whether you entered a core tool to call directly (`recall` → `mem_recall`) or a category to pass to help (`tags`), or suggests similar action names if available. Names longer than 64 characters, counting any surrounding spaces and a `mem_` prefix, are refused without matching.
 
 `mem_do(action="version")` returns the server version, a capability map, and a secret-free `runtime_profile` (`schema_version: 1`) describing the configured retrieval runtime and locally detectable dependency availability. Collection reads configuration without initializing models or storage or running searches; it is not evidence that each retriever has returned results successfully.
 
@@ -240,7 +244,7 @@ Two context-gateway tools are on MCP, and both only read: `mem_context_detect` r
 - **`detect`** takes `include="skills,agents,commands,settings"` to also list runtime skill, sub-agent and command files and each runtime's settings file, and `include_runtimes=True` to report provider-client registration.
 - **`diff`** takes the same `include` (plus `settings`) and `scope="project_shared|user|project_local"` — the canonical **tier** to compare (ADR-0016 §2).
 
-> **Context writes have no MCP tool.** `mm context init`, `generate`, `sync`, `pull`, `migrate`, `memory-migrate`, `move`, `copy`, `version` and `install`/`update`, and the projects registry (`mm context projects …`), run from the CLI, and some also from the web UI. They write agents' hook settings, skills and instruction files, in projects and in the agents' own configuration, and a consent flag an agent passes as a tool argument is not the person's consent; at the CLI the command goes through the client's own command approval instead. For the transfer verbs see [Moving artifacts between tiers and projects](reference/data-config-cli.md#moving-artifacts-between-tiers-and-projects).
+> **Context writes have no MCP tool.** `mm context init`, `generate`, `sync`, `pull`, `migrate`, `memory-migrate`, `move`, `copy`, `version` and `install`/`update`, and the projects registry (`mm context projects …`), run from the CLI, and some also from the web UI. They write agents' hook settings, skills and instruction files, in projects and in the agents' own configuration, so they require the user’s consent. A tool argument supplied by an agent cannot establish consent. The CLI uses the client’s own command approval process. For the transfer verbs see [Moving artifacts between tiers and projects](reference/data-config-cli.md#moving-artifacts-between-tiers-and-projects).
 
 ---
 

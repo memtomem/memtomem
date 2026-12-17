@@ -362,6 +362,11 @@ class SqliteBackend(
             None  # (stored_prov, stored_model, cfg_prov, cfg_model)
         )
         self._policy_mismatch: tuple[str, str, int | None, int | None] | None = None
+        # (provider, model) as recorded when this backend opened the store.
+        # ``_model_mismatch`` is not set when the configured provider or model is
+        # empty, as with ``provider="none"``, and the stored identity can still
+        # differ from the configured one then (#4094).
+        self._stored_identity: tuple[str, str] | None = None
         # Whether the store recorded a policy row when this backend opened it
         # (#2619). Read only while a mismatch is being reported, and never
         # updated: a successful reset or revert clears the report, so the
@@ -541,6 +546,10 @@ class SqliteBackend(
                 embedding_max_sequence_tokens=self._embedding_max_sequence_tokens,
                 strict_dim_check=self._strict_dim_check,
             )
+            stored_provider = self._meta.get_meta("embedding_provider")
+            stored_model = self._meta.get_meta("embedding_model")
+            if stored_provider is not None or stored_model is not None:
+                self._stored_identity = (stored_provider or "", stored_model or "")
             # Main and bounded-chunking installations appended different columns
             # at position 24. SELECT * readers must follow this DB's actual order.
             self._chunk_column_positions = {
@@ -1489,8 +1498,11 @@ class SqliteBackend(
             return None
         stored_dim = self._dim_mismatch[0] if self._dim_mismatch else self._dimension
         cfg_dim = self._dim_mismatch[1] if self._dim_mismatch else self._dimension
-        stored_prov = self._model_mismatch[0] if self._model_mismatch else self._embedding_provider
-        stored_model = self._model_mismatch[1] if self._model_mismatch else self._embedding_model
+        stored_prov, stored_model = (
+            self._model_mismatch[:2]
+            if self._model_mismatch
+            else self._stored_identity or (self._embedding_provider, self._embedding_model)
+        )
         cfg_prov = self._model_mismatch[2] if self._model_mismatch else self._embedding_provider
         cfg_model = self._model_mismatch[3] if self._model_mismatch else self._embedding_model
         # Without a policy mismatch the stored row equals the configured
@@ -1550,6 +1562,7 @@ class SqliteBackend(
         self._dim_mismatch = None
         self._model_mismatch = None
         self._policy_mismatch = None
+        self._stored_identity = None
 
     def _adopt_unpopulated_embedding_stamp_if_eligible(self) -> bool:
         """Stamp the configured embedding identity over an empty dim=0 store.

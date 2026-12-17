@@ -1154,7 +1154,9 @@ async def _real_mem_search(
     stats = RetrievalStats(final_total=len(results), score_scale="rrf")
     monkeypatch.setattr(search_mod, "_get_app_initialized", AsyncMock(return_value=app))
     monkeypatch.setattr(search_mod, "_announce_dim_mismatch_once", AsyncMock(return_value=None))
-    monkeypatch.setattr(search_mod, "_resolve_project_context_root", lambda _app: None)
+    monkeypatch.setattr(
+        search_mod, "_resolve_project_context_root", lambda _app, *, scope=None: None
+    )
     monkeypatch.setattr(search_mod, "run_search", AsyncMock(return_value=(results, stats, [])))
     return await search_mod.mem_search(ctx=SimpleNamespace(), **{**arguments, **overrides})
 

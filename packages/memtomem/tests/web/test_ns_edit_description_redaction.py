@@ -73,7 +73,7 @@ def test_refused_description_shows_the_localized_error_once(page, label_only) ->
         page.wait_for_timeout(300)
         confirm_visible = page.locator("#confirm-modal").is_visible()
 
-    assert "matches 2 secret-like pattern(s)" in text
+    assert "Possible secrets detected: 2" in text
     assert "redaction_blocked" not in text
     assert not confirm_visible
     assert patches == [{"description": "token value"}]
@@ -81,9 +81,9 @@ def test_refused_description_shows_the_localized_error_once(page, label_only) ->
 
 _LABEL_TOAST = {
     "en": (
-        "Description not saved: it has a credential label before ':' or '=' (such as "
-        "'password:' or 'api_key='). Reword it, for example 'password rotation', and save "
-        "again. A real credential does not belong in a description."
+        "Description not saved. A credential label appears before ':' or '=' (for example, "
+        "'password:' or 'api_key='). Try wording such as 'password rotation' and save again. "
+        "Never include real credentials."
     ),
     "ko": (
         "설명이 저장되지 않았습니다: ':' 또는 '=' 앞에 자격 증명 라벨('password:', "

@@ -553,6 +553,18 @@ class TestStorageExtended:
         assert storage._model_mismatch is None
         assert storage.embedding_mismatch is None
 
+    async def test_mismatch_after_a_reset_names_the_reset_embedding(self, components):
+        """A mismatch raised after a reset must not report the identity read at open."""
+        storage = components.storage
+        await storage.reset_embedding_meta(
+            dimension=768, provider="openai", model="text-embedding-3-small"
+        )
+
+        storage._policy_mismatch = ("stored-policy", "configured-policy", None, None)
+
+        stored = storage.embedding_mismatch["stored"]
+        assert (stored["provider"], stored["model"]) == ("openai", "text-embedding-3-small")
+
     async def test_reset_embedding_meta_clears_mismatch_flags(self, components):
         """reset_embedding_meta() must clear any pending mismatch flags."""
         storage = components.storage
