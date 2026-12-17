@@ -54,12 +54,26 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **Settings → Reset can clear a `supported_extensions` override when a `config.d` fragment
+  sets the list to `[]`.** Saving after Reset was refused with "at least one extension is
+  required", so only `mm config unset` could remove the override. Saving now removes it from
+  `config.json`. An empty list that no lower layer provides is still refused. (#4110)
+
 - **A `mem_add` or `mem_batch_add` cancelled while it writes its entry no longer leaves the
   session's provenance reported as complete (#4066).** The cancel ended the call but not the
   write, so the entry could reach the file with no event for it, after the file's locks had
   already been released. The call now waits for a write that has started, marks the session
   `provenance_incomplete`, and then ends. A write still waiting for a free thread when the call
   handles the cancel is dropped, as before.
+
+- **A rollback without file identity no longer reports a verified restore after a move-and-replace (#4057).**
+  When `PreImage.identity` is `None` (filesystems reporting `st_ino == 0`), `restore_pre_image_quietly`
+  still writes the pre-image back to an existing regular file on existence alone so a half-applied
+  mutation is not left behind, and now returns `RestoreOutcome.restored_unverified` instead of
+  `RestoreOutcome.restored`. Web `PATCH /api/chunks/{id}` no longer answers 503 with "nothing was
+  changed", MCP `mem_edit` / `mem_delete` no longer re-raise `RetryableError` as `Error (retryable):`,
+  and post-write `PrivacyRejection` outcomes report `"rolled_back_unverified"`, each stating that the
+  pre-image was written back without file-identity verification.
 
 - **A project-tier search from a deleted directory no longer reads every project (#4050).**
   When a server or an `mm` command ran in a directory that no longer exists, for example a

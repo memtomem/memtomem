@@ -74,6 +74,7 @@ from memtomem.web.routes._writer_wait import (
 from memtomem.web.routes._errors import (
     DEGRADED_SOURCE_EDIT_DETAIL,
     EDIT_ROLLBACK_FAILED_DETAIL,
+    EDIT_ROLLBACK_UNVERIFIED_DETAIL,
     EDIT_SOURCE_REMOVED_AFTER_WRITE_DETAIL,
     EDIT_SOURCE_REPLACED_AFTER_WRITE_DETAIL,
     NAMESPACE_LOOKUP_UNAVAILABLE_DETAIL,
@@ -621,6 +622,11 @@ async def edit_chunk(
                 # Not recreated (#2347), and possibly moved with the edit in it.
                 raise HTTPException(
                     status_code=503, detail=EDIT_SOURCE_REMOVED_AFTER_WRITE_DETAIL
+                ) from exc
+            if outcome is RestoreOutcome.restored_unverified:
+                # Restored on existence alone without file identity (#4057).
+                raise HTTPException(
+                    status_code=503, detail=EDIT_ROLLBACK_UNVERIFIED_DETAIL
                 ) from exc
             raise HTTPException(
                 status_code=503, detail=NAMESPACE_LOOKUP_UNAVAILABLE_DETAIL

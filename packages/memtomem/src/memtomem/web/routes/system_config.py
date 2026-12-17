@@ -441,6 +441,15 @@ _RERANK_PATCH_FIELDS = (
 )
 
 
+def _resets_to_empty_extensions(value: object) -> bool:
+    """True when *value* is the empty ``supported_extensions`` the lower layers already give.
+
+    Saving it removes the ``config.json`` override instead of writing an empty
+    list, so the "at least one extension" rule for new values does not apply (#4110).
+    """
+    return value == [] and not build_comparand(quiet=True).indexing.supported_extensions
+
+
 async def _rebuild_fts_for_patch(app, storage, hr, receipt) -> ConfigFtsRebuildSummary:
     """Rebuild the FTS index for a saved ``search.tokenizer`` and summarise it.
 
@@ -671,8 +680,14 @@ async def patch_config(
                         try:
                             coerced = coerce_and_validate(value, constraint)
                         except ValueError as e:
-                            rejected.append(f"{full_key}: {e}")
-                            continue
+                            if not (
+                                persist
+                                and full_key == "indexing.supported_extensions"
+                                and _resets_to_empty_extensions(value)
+                            ):
+                                rejected.append(f"{full_key}: {e}")
+                                continue
+                            coerced = value
 
                         section_updates[key] = coerced
 
