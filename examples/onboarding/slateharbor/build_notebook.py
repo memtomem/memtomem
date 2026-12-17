@@ -99,7 +99,7 @@ cell(
 
 실제 홈이나 프로젝트 대신 **임시 복사본**에서 실행합니다. 원본 150개 파일은 보존합니다.
 도우미 `lab.py`는 명령마다 새 CLI 프로세스를 열며, 정답 파일은 읽지 않습니다.
-설정이 궁금하면 [lab.py](../onboarding/slateharbor/lab.py)를 열어볼 수 있습니다.
+설정은 [lab.py](../onboarding/slateharbor/lab.py)를 열어 확인하세요.
 """,
 )
 cell(

@@ -817,3 +817,69 @@ def test_the_mirror_exclusion_detail_names_its_code_and_the_target():
     assert text.startswith("source_excluded: indexing started skipping the user mirror file")
     assert "othing was" not in text
     assert "purge" not in text
+
+
+def test_the_mirror_relinked_detail_names_its_code_and_the_target():
+    from memtomem.source_provenance import mirror_render_relinked_detail
+
+    text = mirror_render_relinked_detail("user")
+    assert text.startswith("source_relinked: the user mirror file was replaced at its path")
+    assert "othing was" not in text
+    assert "purge" not in text
+
+
+@pytest.mark.parametrize("zero_inode", [False, True])
+async def test_a_symlink_placed_after_the_write_is_not_indexed_and_keeps_the_target_pending(
+    mirror, monkeypatch, zero_inode
+):
+    """A link placed at the mirror path between atomic_write_text and index_file (#4029)."""
+    from memtomem.storage.sqlite_helpers import norm_path
+
+    await mirror(op="add", content="Old fact.", ts=1)
+    file = _file(mirror)
+    stored_key = Path(norm_path(file))
+    decoy = mirror.mem_dir / "decoy.md"
+    decoy.write_text("# Decoy\n\nDecoy secret.\n", encoding="utf-8")
+
+    if zero_inode:
+        import memtomem.context._atomic as atomic
+
+        real_write = atomic.atomic_write_text
+
+        def write_without_inode(*args, **kwargs):
+            dev, _ = real_write(*args, **kwargs)
+            return (dev, 0)
+
+        monkeypatch.setattr(atomic, "atomic_write_text", write_without_inode)
+
+    engine = mirror.app.index_engine
+    real_index_file = engine.index_file
+
+    async def swap_before_index(*args, **kwargs):
+        file.unlink()
+        file.symlink_to(decoy)
+        return await real_index_file(*args, **kwargs)
+
+    monkeypatch.setattr(engine, "index_file", swap_before_index)
+    reply = json.loads(
+        await mirror(op="replace", previous_content="Old fact.", content="New fact.", ts=2)
+    )
+
+    assert reply["applied"] is True and reply["accepted_revision"] == 2
+    assert reply["rendered"] is False and reply["rendered_revision"] == 1
+    assert reply["render_error"].startswith("source_relinked: ")
+    assert "othing was" not in reply["render_error"]
+    assert await _pending(mirror)
+    assert await mirror.comp.storage.is_source_held(stored_key)
+    assert "Decoy secret." not in await _indexed_text(mirror)
+    assert await mirror.comp.storage.list_chunks_by_source(decoy) == []
+
+    # Removing the link and reconciling renders the pending revision and clears the hold.
+    file.unlink()
+    monkeypatch.setattr(engine, "index_file", real_index_file)
+    fixed = json.loads(await mirror(op="reconcile"))
+    assert fixed["rendered"] is True and fixed["rendered_revision"] == 2
+    assert not await _pending(mirror)
+    assert not await mirror.comp.storage.is_source_held(stored_key)
+    indexed = await _indexed_text(mirror)
+    assert "New fact." in indexed and "Old fact." not in indexed

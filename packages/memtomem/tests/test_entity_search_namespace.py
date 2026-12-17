@@ -34,7 +34,9 @@ async def _forwarded_filter(monkeypatch, *, namespace, current_namespace=None):
 
     app = _fake_app(current_namespace)
     monkeypatch.setattr(entity_mod, "_get_app_initialized", AsyncMock(return_value=app))
-    monkeypatch.setattr(entity_mod, "_resolve_project_context_root", lambda _app: None)
+    monkeypatch.setattr(
+        entity_mod, "_resolve_project_context_root", lambda _app, *, scope=None: None
+    )
 
     await entity_mod.mem_entity_search(namespace=namespace, ctx=SimpleNamespace())
 

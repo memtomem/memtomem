@@ -58,8 +58,8 @@ uvx --python 3.12 --from 'memtomem[onnx]==0.7.18' mm mem init --scope project_lo
 
 The plugin does not self-authorize these trust steps. `$memtomem-setup project`
 shows the project root and tier that `mm mem init --dry-run` reports, then runs
-that same `mm mem init` command once you agree, or gives you the command when it
-cannot run it. After initialization,
+the same `mm mem init` command once you confirm. If it cannot run the command,
+it displays it for you to run. After initialization,
 use `$memtomem-setup` with an explicit path; it performs a one-shot index
 without silently registering a watched source.
 
