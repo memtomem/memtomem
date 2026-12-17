@@ -127,6 +127,16 @@ It asks for confirmation (`--force` skips the question, which a non-interactive 
 needs). Uninstalling removes the bundle's settings, install record and directory, not
 your memories: the store under `~/.memtomem` and your notes directories stay.
 
+A server you added to OpenClaw's `mcp.servers` (see Korean keyword search) is not part of
+the bundle. On macOS with OpenClaw 2026.12.14 and a foreground Gateway, `openclaw mcp list`
+still listed `memtomem` after the uninstall, and after a Gateway restart the next agent turn
+still launched that server. To remove your own entry as well, run the command below, then
+restart the Gateway:
+
+```bash
+openclaw mcp unset memtomem
+```
+
 ## License and security
 
 Apache-2.0 ([LICENSE](LICENSE)). Report vulnerabilities as described in
