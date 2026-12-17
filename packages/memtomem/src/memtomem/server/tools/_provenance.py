@@ -70,6 +70,7 @@ from memtomem.constants import (
 )
 from memtomem.server.tools.multi_agent import _resolve_agent_namespace
 from memtomem.session_provenance import PROVENANCE_KIND as PROVENANCE_KIND
+from memtomem.session_provenance import context_digest
 
 if TYPE_CHECKING:
     from memtomem.models import IndexingStats
@@ -280,6 +281,9 @@ async def record_write_provenance(
         metadata["truncated"] = True
 
     try:
+        if not truncated and (contexts := getattr(stats, "write_contexts", ())):
+            by_id = dict(contexts)
+            metadata["context_sha256"] = context_digest(by_id[cid] for cid in ids)
         await app.storage.add_session_event(
             session_id,
             event_type,
