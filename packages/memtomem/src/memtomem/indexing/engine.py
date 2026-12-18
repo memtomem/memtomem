@@ -410,6 +410,10 @@ def _source_still_holds(path: Path, content: str) -> bool:
 
     A path that opens as something other than a regular file, or as a file past
     the limit, does not. Blocking, but not on a pipe; ``OSError`` propagates.
+
+    A comparison, not the read that produces what a pass stores: it opens by
+    ``path`` with no ``expected``, unbound on every filesystem, and is called
+    inside the write transaction right before a receipt is recorded.
     """
     try:
         data = _read_source_bytes(path)

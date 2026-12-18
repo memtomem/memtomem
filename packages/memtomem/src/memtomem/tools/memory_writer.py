@@ -1969,10 +1969,13 @@ def open_bound_descriptor(key: Path) -> int:
     except OSError as exc:
         _refuse_changed_path(key, exc)
         raise
-    held = _descriptor_path(fd)
-    if held is not None and _path_form(held) != _path_form(str(key)):
+    try:
+        held = _descriptor_path(fd)
+        if held is not None and _path_form(held) != _path_form(str(key)):
+            raise SourcePathChangedError(f"{key} opened {held}; nothing was read")
+    except BaseException:
         os.close(fd)
-        raise SourcePathChangedError(f"{key} opened {held}; nothing was read")
+        raise
     return fd
 
 
