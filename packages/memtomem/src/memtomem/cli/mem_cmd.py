@@ -127,6 +127,24 @@ def _gitignore_link_message() -> str:
     )
 
 
+def _gitignore_not_regular_message(root: Path) -> str:
+    return (
+        f"{root / '.gitignore'} is not a regular file. Aborting before registration so "
+        "the project_local tier is never registered without git protection."
+    )
+
+
+def _gitignore_unreadable_message(root: Path) -> str:
+    return (
+        f"{root / '.gitignore'} cannot be read as UTF-8 text. Aborting before registration so "
+        "the project_local tier is never registered without git protection."
+    )
+
+
+def _tier_not_directory_message(root: Path, blocker: str) -> str:
+    return f"{root / blocker} is not a directory."
+
+
 # The variables that name a repository for Git. A caller inside a Git hook has the hook's
 # repository in them; the question is about the project at the root, so they are dropped.
 _GIT_REPOSITORY_VARIABLES = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE")
@@ -285,19 +303,15 @@ def _inspect_init(scope: TargetScope, *, needs_confirmation: bool) -> _InitRepor
         if report.gitignore == "is_link":
             return report.refuse("gitignore_link", _gitignore_link_message())
         if report.gitignore == "not_regular":
-            return report.refuse(
-                "gitignore_not_regular", f"{root / '.gitignore'} is not a regular file."
-            )
+            return report.refuse("gitignore_not_regular", _gitignore_not_regular_message(root))
         if report.gitignore == "unreadable":
-            return report.refuse(
-                "gitignore_unreadable", f"{root / '.gitignore'} cannot be read as UTF-8 text."
-            )
+            return report.refuse("gitignore_unreadable", _gitignore_unreadable_message(root))
     else:
         report.gitignore = "not_applicable"
 
     blocker = _non_directory_entry(root, project_tier_dir(scope, root))
     if blocker is not None:
-        return report.refuse("tier_not_directory", f"{root / blocker} is not a directory.")
+        return report.refuse("tier_not_directory", _tier_not_directory_message(root, blocker))
     report.tier_dir_exists = tier_dir.is_dir()
 
     try:
@@ -479,9 +493,22 @@ def init_cmd(scope: str, confirm_project_shared: bool, dry_run: bool, as_json: b
     if scope == "project_local":
         if not (root / ".git").exists():
             raise click.ClickException(_no_git_repo_message(root))
+        gitignore_state = gitignore_marker_state(root)
+        if gitignore_state == "is_link":
+            raise click.ClickException(_gitignore_link_message())
+        if gitignore_state == "not_regular":
+            raise click.ClickException(_gitignore_not_regular_message(root))
+        if gitignore_state == "unreadable":
+            raise click.ClickException(_gitignore_unreadable_message(root))
+
+    blocker = _non_directory_entry(root, project_tier_dir(cast(TargetScope, scope), root))
+    if blocker is not None:
+        raise click.ClickException(_tier_not_directory_message(root, blocker))
+
+    if scope == "project_local":
         try:
             wrote, msg = _append_gitignore_marker(root)
-        except OSError as exc:
+        except (OSError, UnicodeDecodeError) as exc:
             raise click.ClickException(
                 f"could not append the .gitignore guard block at {root}/.gitignore: "
                 f"{exc}. Aborting before registration so the project_local tier "
@@ -489,6 +516,10 @@ def init_cmd(scope: str, confirm_project_shared: bool, dry_run: bool, as_json: b
             ) from exc
         if msg == GITIGNORE_IS_LINK:
             raise click.ClickException(_gitignore_link_message())
+        if msg == "no_git_repo_pyproject_only":
+            raise click.ClickException(_no_git_repo_message(root))
+        if msg == "no_project_signal":
+            raise click.ClickException(_no_project_root_message(root))
         if wrote:
             click.secho(
                 "  Appended .gitignore marker (.memtomem/*.local/, .memtomem/.staging/)",
@@ -496,7 +527,12 @@ def init_cmd(scope: str, confirm_project_shared: bool, dry_run: bool, as_json: b
             )
 
     created = not tier_dir.exists()
-    tier_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        tier_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise click.ClickException(
+            f"could not create {tier_dir}: {exc}. Aborting before registration."
+        ) from exc
     if created:
         click.secho(f"  Created {tier_dir}", fg="green")
 
