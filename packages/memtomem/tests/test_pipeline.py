@@ -1568,8 +1568,11 @@ class TestRetiredRerankerCloseWaitBound:
                 self.close_calls += 1
                 await gate.wait()
 
+        from memtomem.config import RerankConfig
+
         old = WedgedClose()
-        pipeline = self._make_pipeline([], reranker=old, rerank_config=None)
+        pipeline = self._make_pipeline([], reranker=old, rerank_config=RerankConfig(enabled=True))
+        assert pipeline.rerank_active is True
         drain = None
         try:
             with caplog.at_level(logging.WARNING, logger="memtomem.search.pipeline"):
@@ -1656,7 +1659,9 @@ class TestRetiredRerankerCloseWaitBound:
             reranker._infer_executor.submit(lambda: None)
 
     @pytest.mark.asyncio
-    async def test_cancelled_swap_caller_does_not_cancel_the_close(self, short_bound):
+    async def test_cancelled_swap_caller_does_not_cancel_the_close(self):
+        # The default bound, not short_bound: the swap must still be waiting
+        # when it is cancelled.
         gate = asyncio.Event()
 
         class SlowClose:

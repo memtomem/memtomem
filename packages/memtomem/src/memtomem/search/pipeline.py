@@ -964,7 +964,8 @@ class SearchPipeline:
     async def swap_reranker(self, reranker: object | None, config: RerankConfig | None) -> None:
         """Atomically install a new (reranker, config) generation (#1777).
 
-        The single hot-swap API for the web hot-reload and PATCH paths.
+        The single hot-swap API for the web hot-reload and PATCH paths and
+        ``mem_config``'s rerank toggle.
         Publishes the new pair before any await — a hanging close still
         leaves the pipeline on the new reranker. Closes the old instance
         immediately when no in-flight search leases it, waiting for that
