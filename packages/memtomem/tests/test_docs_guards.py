@@ -1803,7 +1803,7 @@ _PRIOR_RELEASE_MENTIONS: tuple[tuple[str, str | None, str], ...] = (
     ),
     (
         "packages/langchain-memtomem/README.md",
-        "`memtomem>=0.7.9,<0.8`",
+        "`memtomem>=0.7.9,<0.9`",
         "langchain-memtomem's floor: first release whose create_components takes its options",
     ),
     # The langchain package's own release log, on the same floor.
@@ -1870,6 +1870,17 @@ _PRIOR_RELEASE_MENTIONS: tuple[tuple[str, str | None, str], ...] = (
         "packages/memtomem-hermes-memory/README.md",
         "0.7.8 through 0.7.17",
         "releases without the mirror size and exclusion fixes",
+    ),
+    # langchain-memtomem's runtime-lock protocol, first taken with core 0.7.18 (#4007).
+    *(
+        (path, fragment, "first release that takes the per-user runtime lock (#4007)")
+        for path, fragment in (
+            ("packages/langchain-memtomem/README.md", "With memtomem 0.7.18"),
+            ("packages/langchain-memtomem/README.md", "0.7.18 or later on both sides"),
+            ("packages/langchain-memtomem/docs/protocol.md", "exclude a memtomem 0.7.18"),
+            ("packages/langchain-memtomem/docs/protocol.md", "with memtomem 0.7.18 or later"),
+            ("packages/langchain-memtomem/docs/protocol.md", "(memtomem 0.7.18 or later)"),
+        )
     ),
 )
 _VERSION_IN_FRAGMENT = re.compile(r"\d+\.\d+\.\d+")
