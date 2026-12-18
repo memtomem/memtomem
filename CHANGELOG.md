@@ -54,6 +54,17 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **An append whose directory was replaced while it waited for its lock is refused instead of
+  written (#4162).** The append's adjacent lock (`.<name>.lock`) is opened before the wait for
+  it. A parent directory renamed away and replaced during that wait left the lock in the moved
+  directory while the entry landed in the replacement, where a peer that locked the
+  replacement's own sidecar was not excluded. Once the lock is held, the append now confirms
+  it is still the file at the path (same device and inode); if not, the lock is released,
+  nothing is written and the append fails with the lock error, so a retry takes the lock where
+  the directory is now. A directory replaced after that check, before the entry is read and
+  written, is not covered, and neither is a filesystem that reports no inode number (`st_ino`
+  0). Needs someone who can rename directories inside the memory root; writers that share the
+  same runtime lock already excluded each other.
 - **On Linux 5.11 and later, the process start token no longer depends on the reader's time
   namespace (#3929).** The kernel reports a process's start time (`/proc/<pid>/stat` field 22)
   shifted by the *reading* process's boottime offset. So `mm web stop`, `mm daemon stop` and

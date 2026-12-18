@@ -1006,6 +1006,13 @@ INTERCEPT_SITES: dict[tuple[str, str, tuple[str, ...], int], _Row] = {
         "AppendLockError before yielding to the writer. No directory swap or "
         "recovery runs in this open.",
     ),
+    ("context/_atomic.py", "_require_sidecar_still_named", ("OSError",), 0): (
+        _I,
+        "",
+        "The identity lookups of the held append lock: any failure is the same "
+        "AppendLockError refusal, chained. It runs before the body is entered, so "
+        "no recovery exception can exist to demote.",
+    ),
     ("context/_atomic.py", "_open_existing_sidecar", ("OSError",), 0): (
         _I,
         "",
