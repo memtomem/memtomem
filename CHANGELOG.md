@@ -88,6 +88,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   - A cancelled `mem_candidate_review`, `mem_scratch_promote` or `mem_consolidate_apply`
     whose entry was written leaves the candidate `write_uncertain`, the scratch entry
     promoted, or the consolidation closed, instead of ready to run again (#4198).
+  - A server or watcher whose store another process moved to a different embedding model
+    refuses its vector writes and enters degraded mode, where it kept writing (#3294).
+  - `mem_embedding_reset(mode="revert_to_stored")` succeeds when the configured provider is
+    `none`, where it was always refused (#4094).
+  - On Windows, `mm web stop` refuses, or withholds `taskkill`, when `web.json` no longer
+    names the pid it pinned (#3927).
+  - Entries that replace a traceback, a hang or a raw error with a message, such as
+    `mm mem init`'s new refusals (#3836), are not repeated here.
 
 ### Added
 
@@ -547,9 +555,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 - **`mm web status` and `mm web stop` no longer exit with a traceback on a deeply nested
   `web.json` (#4234).** A record nested deeply enough, even within the 4 KB the commands
-  read, raised `RecursionError`. Such a file now reads as an unreadable record: `mm web
-  status` shows `pid=?`, and `mm web stop` reports the record as unreadable and sends no
-  signal.
+  read, raised `RecursionError`, also in the rechecks `mm web stop` makes before signalling.
+  Such a file now reads like any other `web.json` that cannot be parsed.
 
 - **`mm web -b` escapes control characters in the log path it prints on success (#4064).**
   The `started pid=… port=… log=…` line printed the log path as given, so a control

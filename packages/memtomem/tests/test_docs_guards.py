@@ -1810,7 +1810,7 @@ _PRIOR_RELEASE_MENTIONS: tuple[tuple[str, str | None, str], ...] = (
     *(
         ("packages/langchain-memtomem/CHANGELOG.md", fragment, reason)
         for fragment, reason in (
-            ("`memtomem>=0.7.9,<0.8`", "the floor its next release declares"),
+            ("`memtomem>=0.7.9,<0.8`", "the requirement 0.2.1 declared"),
             ("memtomem 0.7.9 adds; against", "first release with the create_components options"),
             (
                 "would be. memtomem 0.7.9",
