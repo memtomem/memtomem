@@ -165,7 +165,14 @@ class TestEachSurfaceNamesItsOwnRemedy:
         path = _tampered_path(tmp_path)
         exc = PrivacyRejection(path=path, hit_count=1, scope=scope, decision="blocked")
 
-        for outcome in ("not_written", "rolled_back", "not_rolled_back", "superseded", "appended"):
+        for outcome in (
+            "not_written",
+            "rolled_back",
+            "rolled_back_unverified",
+            "not_rolled_back",
+            "superseded",
+            "appended",
+        ):
             detail = exc.mutation_detail("op", outcome=outcome, surface=surface)
             assert detail.endswith(" " + privacy_remedy(surface, path=path, bypassable=bypassable))
 
@@ -499,6 +506,7 @@ class TestEndToEnd:
         ("restore", "phrase"),
         [
             ("failed", "the rollback failed"),
+            ("restored_unverified", "could not be verified"),
             ("source_removed", "another process removed or replaced the file"),
             ("source_replaced", "another process removed or replaced the file"),
         ],

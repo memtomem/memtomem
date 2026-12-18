@@ -37,6 +37,7 @@ from memtomem.context.skills import (
     list_canonical_skills,
     run_swap_prelude,
 )
+from memtomem._frontmatter import flat_yaml
 from memtomem.config import TargetScope
 from memtomem.web.routes._artifact_common import (
     ArtifactCreateRequest,
@@ -219,26 +220,43 @@ def _parse_skill_description(content: str) -> str:
 
     Skills don't have a structured parser (unlike agents/commands) — they
     are intentionally opaque to the canonical layer. For the detail
-    panel header (#962) we just need the description string for display,
-    so a flat-YAML scrape mirrors the same shape ``context/agents.py``
-    uses. Falls back to the first non-blank body line so the UI never
-    renders a blank meta header for a description-less skill.
+    panel header (#962) we just need the description string for display.
+    The frontmatter block is read with :func:`flat_yaml` first (matching
+    ``context/agents.py``) so multi-line YAML scalars (``>``, ``>-``,
+    ``|``, ``|-``; ``|`` keeps its internal line breaks) and YAML quoting
+    are resolved to their text instead of returning the bare block marker
+    (#4201). Keys are matched case-insensitively so ``Description:`` stays
+    accepted. When ``flat_yaml`` returns ``None`` (invalid YAML such as
+    unquoted ``description: Use when: asked``), it falls back to the
+    lenient line-by-line regex reader. Falls back to the first non-blank,
+    non-heading body line so the UI never renders a blank meta header for
+    a description-less skill.
 
-    Display-only normalization: one leading UTF-8 BOM is stripped so a
-    Windows-authored SKILL.md doesn't fall past the anchored regex and show
-    the literal frontmatter fence as its description (#1229). The skill
-    *content* served to the editor stays byte-faithful — skills fan out and
-    diff byte-exact by design.
+    Display-only normalization: one leading UTF-8 BOM and CRLF line
+    endings are stripped so a Windows-authored SKILL.md doesn't fall past
+    the anchored regex and show the literal frontmatter fence as its
+    description (#1229). The skill *content* served to the editor stays
+    byte-faithful — skills fan out and diff byte-exact by design.
     """
-    content = content.removeprefix("﻿")
+    content = content.removeprefix("\ufeff").replace("\r\n", "\n")
     m = _SKILL_FRONT_MATTER_RE.match(content)
     if m:
-        for line in m.group(1).splitlines():
-            kv = _SKILL_KEY_VALUE_RE.match(line)
-            if kv and kv.group(1).lower() == "description":
-                value = kv.group(2).strip().strip("\"'")
-                if value:
-                    return value
+        frontmatter = m.group(1)
+        parsed = flat_yaml(frontmatter)
+        if parsed is not None:
+            matched: str | None = None
+            for key, raw in parsed.items():
+                if key.lower() == "description":
+                    matched = raw.strip() if isinstance(raw, str) else ""
+            if matched:
+                return matched
+        else:
+            for line in frontmatter.splitlines():
+                kv = _SKILL_KEY_VALUE_RE.match(line)
+                if kv and kv.group(1).lower() == "description":
+                    value = kv.group(2).strip().strip("\"'")
+                    if value:
+                        return value
         body = content[m.end() :]
     else:
         body = content

@@ -54,6 +54,87 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **On Linux 5.11 and later, the process start token no longer depends on the reader's time
+  namespace (#3929).** The kernel reports a process's start time (`/proc/<pid>/stat` field 22)
+  shifted by the *reading* process's boottime offset. So `mm web stop`, `mm daemon stop` and
+  `mm upgrade`, run in a time namespace other than the writer's, refused a process that was
+  running, and two different processes could read as the same one. The token (now `linux2:`)
+  subtracts the reader's offset, so every reader computes the same value. An offset that is not
+  a whole clock tick, or a time-namespace interface in `/proc/self` that is only partly
+  visible, unreadable or inconsistent, gives no token, and the stop refuses. Kernels before 5.11
+  do not shift the field: there the token carries the field as read, as before (with the new
+  prefix), and the time-namespace files are not read. A pre-5.11 vendor kernel that backported
+  the shift is not detected and keeps the old behaviour. A reported release below 4.1 (as under
+  `setarch --uname-2.6`, which shows 6.12 as `2.6.72`) gives no token. Tokens recorded by
+  0.7.18 and earlier (`linux:`) are still accepted by a stopping command with no offset,
+  compared exactly as before, so processes started before the upgrade can still be stopped.
+  On Linux 5.11 and later, a stopping command inside a time namespace with an offset refuses
+  them: stop such a process with your operating system's tools, or restart it once. `mm upgrade`
+  also refuses a pid whose lock files record one old and one new token, as for any two tokens
+  that differ.
+
+- **The file watcher retries an edit whose embedding failed with a retryable error.** The
+  index pass reports such a failure without raising, so the watcher logged the edit as
+  `Auto-reindexed`, did not retry it and did not record it for the next start: it stayed out
+  of the index until the file changed again. The watcher now retries it with its usual
+  backoff, and stops after three passes that each report a retryable error; an edit still
+  failing then is retried at the next start if the watcher could record it. A retryable
+  failure of the AI summary refresh is retried the same way. (#4218)
+
+- **A user memory directory spelled as another case or Unicode form of a registered project
+  tier is no longer written to as `user`.** On a filesystem that treats the two spellings as
+  one directory (macOS), an `indexing.memory_dirs[0]` such as `proj/.MEMTOMEM/MEMORIES` passed
+  the check that keeps derived writes out of project tiers, so the day file, `mem_fetch`, the
+  Notion and Obsidian importers, the session-summary archive, scratch promote and the LangGraph
+  `MemtomemBaseStore` without a `root` wrote into the git-tracked tier without its
+  confirmation. A base spelled as a tier is now asked which registered tier owns its
+  directory, and refused when a registered tier owns it or when that cannot be established.
+  A base not spelled as a tier is unaffected. (#3981)
+
+- **A live-collection search or `mm collection list` no longer mistakes a credential
+  replacement in progress for a disconnected collection (#3863).** On macOS, keyring replaces
+  a Keychain item by deleting it and then adding the new one, and a read between the two found
+  nothing. A read that finds nothing now waits for any reconnect, refresh or disconnect in
+  progress and reads again; a stored credential is still read without waiting. When that wait
+  cannot be taken, the collection reports `busy` or `runtime_unavailable` instead of
+  `not_connected`. A replacement whose add fails and whose restore of the previous value also
+  fails still leaves no credential, as before.
+
+- **After a Notion search comes back from outside Notion, no further search is sent on that
+  connection, even while other searches overlap or the block cannot be saved (#3858).**
+  Searches that ran at the same time, from the CLI and MCP for example, could each reach the
+  workspace's connected sources, and a block the credential store failed to save let the next
+  search through. Notion searches now run one at a time across the CLI and MCP processes that
+  share memtomem's runtime directory, and each search is recorded there before its query is
+  sent; a search that cannot be recorded is not sent. The record refuses later searches on
+  that connection until you reconnect when the answer came from outside Notion or the process
+  ended before the answer was checked, or when the record could not be removed afterwards. A
+  search whose answer never arrived (a timeout, a cancellation) blocks nothing. A reboot that
+  clears the runtime directory removes the record, and processes started before the upgrade do
+  not take part, so restart running MCP servers. The creation date filter each query carries
+  remains unverified on AI search.
+
+- **Settings → Reset can clear a `supported_extensions` override when a `config.d` fragment
+  sets the list to `[]`.** Saving after Reset was refused with "at least one extension is
+  required", so only `mm config unset` could remove the override. Saving now removes it from
+  `config.json`. An empty list that no lower layer provides is still refused. (#4110)
+
+- **A `mem_add` or `mem_batch_add` cancelled while it writes its entry no longer leaves the
+  session's provenance reported as complete (#4066).** The cancel ended the call but not the
+  write, so the entry could reach the file with no event for it, after the file's locks had
+  already been released. The call now waits for a write that has started, marks the session
+  `provenance_incomplete`, and then ends. A write still waiting for a free thread when the call
+  handles the cancel is dropped, as before.
+
+- **A rollback without file identity no longer reports a verified restore after a move-and-replace (#4057).**
+  When `PreImage.identity` is `None` (filesystems reporting `st_ino == 0`), `restore_pre_image_quietly`
+  still writes the pre-image back to an existing regular file on existence alone so a half-applied
+  mutation is not left behind, and now returns `RestoreOutcome.restored_unverified` instead of
+  `RestoreOutcome.restored`. Web `PATCH /api/chunks/{id}` no longer answers 503 with "nothing was
+  changed", MCP `mem_edit` / `mem_delete` no longer re-raise `RetryableError` as `Error (retryable):`,
+  and post-write `PrivacyRejection` outcomes report `"rolled_back_unverified"`, each stating that the
+  pre-image was written back without file-identity verification.
+
 - **A project-tier search from a deleted directory no longer reads every project (#4050).**
   When a server or an `mm` command ran in a directory that no longer exists, for example a
   removed worktree, a search or recall with `scope="project_shared"`, `"project_local"` or
@@ -72,6 +153,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   mismatch report named the configured provider as the stored one. The report, and the
   messages built from it such as the one `mm init` prints, now name the provider and model
   the store records (#4094, #4078).
+
+- **The file watcher no longer loses an edit it had to defer when the server stops.** An edit
+  deferred for a retry, because another process held the file's lock, the store could not be
+  read or a registered project directory was a symlink loop, was kept only in memory. With
+  `indexing.startup_backfill` off, which is the default, it stayed out of the index after a
+  restart until the file changed again. Such edits are now recorded in the store and retried
+  at the next start, if the file is still in a watched directory and of a supported type.
+  (#4047)
 
 - **The Sources tab no longer brings back its old list after a refresh is refused because a
   project directory is a symbolic link loop.** The refusal replaced the list, but the next
@@ -128,6 +217,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 - **Cancelling `mem_session_end` no longer exposes a session summary in default search
   (#3346).** Once the archive write starts, cancellation waits for archive indexing,
   including embedding, so a later index keeps the summary in its session namespace.
+
+### Documentation
+
+- **The Korean keyword search guide now says how OpenClaw users keep one Korean-capable
+  memtomem server with the bundle's skills (#4085).** On macOS with OpenClaw 2026.12.14, a
+  Gateway run in the foreground and restarted after each change started a server added to
+  OpenClaw's `mcp.servers` under the name `memtomem` in place of the bundle's server, and the
+  bundle's skills stayed enabled; the same entry named `memtomem-ko` started both under the
+  default tool policy. The guide's OpenClaw row, which said this was not verified, now gives
+  the `openclaw mcp set` command.
+  The bundle README now gives the measured server environment instead of quoting OpenClaw's
+  documentation, and notes that a server added this way starts in the Gateway's working
+  directory rather than the plugin's.
 
 ## [0.7.18] — 2026-12-14
 

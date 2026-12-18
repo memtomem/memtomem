@@ -3041,6 +3041,45 @@ class TestEditChunkNamespaceLookupFailure:
         assert "nothing was changed" in resp.json()["detail"]
         assert source.read_bytes() == before
 
+    async def test_a_restore_without_identity_after_move_and_replace_does_not_say_nothing_was_changed(
+        self, app, client: AsyncClient, tmp_path: Path, monkeypatch
+    ):
+        """#4057: when ``PreImage.identity`` is ``None`` (``st_ino == 0``), a
+        move-and-replace between the forward write and rollback leaves the edit
+        in the moved file and overwrites the replacement. The route must not
+        answer "nothing was changed"."""
+        from memtomem.tools import memory_mutation
+        from memtomem.tools.memory_writer import PreImage, RestoreOutcome, read_bound_pre_image
+
+        source = self._edit_target(app, tmp_path)
+        before = source.read_bytes()
+        moved = tmp_path / "moved.md"
+        replacement = tmp_path / "replacement.md"
+        replacement.write_bytes(b"## Someone else's file\n")
+
+        def blind_read(path):
+            pre, source_path = read_bound_pre_image(path)
+            return PreImage(data=pre.data, identity=None), source_path
+
+        monkeypatch.setattr(memory_mutation, "read_bound_pre_image", blind_read)
+
+        def move_and_replace() -> None:
+            os.replace(source, moved)
+            os.replace(replacement, source)
+
+        error = self._fail_first_index(app, source, move_and_replace)
+
+        resp = await client.patch(f"/api/chunks/{CHUNK_ID}", json={"new_content": "Replaced."})
+        assert str(source) not in resp.text  # path-free
+
+        assert error.restore_outcome is RestoreOutcome.restored_unverified
+        assert resp.status_code == 503, resp.text
+        detail = resp.json()["detail"]
+        assert "nothing was changed" not in detail
+        assert "could not be verified" in detail
+        assert source.read_bytes() == before
+        assert "Replaced." in moved.read_text(encoding="utf-8")
+
 
 class TestDeleteChunk:
     async def test_delete_chunk(self, app, client: AsyncClient, tmp_path: Path):
@@ -5207,6 +5246,30 @@ class TestEmbeddingStatus:
         assert resp.status_code == 200
         data = resp.json()
         assert data["has_mismatch"] is False
+
+    @pytest.mark.parametrize("vectors", [0, 2, None])
+    @pytest.mark.parametrize("mismatch", [True, False])
+    async def test_vector_count_includes_orphans(self, app, client, vectors, mismatch):
+        storage = app.state.storage
+        if mismatch:
+            storage.embedding_mismatch = {
+                "model_mismatch": True,
+                "dimension_mismatch": False,
+                "stored": {"provider": "onnx", "model": "old", "dimension": 384},
+                "configured": {"provider": "onnx", "model": "new", "dimension": 384},
+            }
+        storage.get_dense_coverage = AsyncMock(return_value={"total": 0, "with_dense": 0})
+        storage.get_vector_count = AsyncMock(return_value=0)
+        storage.read_embedding_stamp_fresh = AsyncMock(
+            return_value={"vectors": vectors}, side_effect=OSError() if vectors is None else None
+        )
+        data = (await client.get("/api/embedding-status")).json()
+        if mismatch:
+            storage.read_embedding_stamp_fresh.assert_awaited_once()
+            assert data["vector_count"] == vectors
+        else:
+            storage.read_embedding_stamp_fresh.assert_not_called()
+            assert data["vector_count"] is None
 
     async def test_coverage_reports_full(self, app, client: AsyncClient):
         app.state.storage.get_dense_coverage = AsyncMock(

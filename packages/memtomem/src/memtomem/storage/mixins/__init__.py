@@ -15,6 +15,7 @@ from memtomem.storage.mixins.formation import FormationMixin
 from memtomem.storage.mixins.maintenance_runs import MaintenanceRunMixin
 from memtomem.storage.mixins.update_coverage import UpdateCoverageMixin
 from memtomem.storage.mixins.hermes_mirror import HermesMirrorMixin
+from memtomem.storage.mixins.deferred_reindex import DeferredReindexMixin
 
 __all__ = [
     "SessionMixin",
@@ -32,4 +33,5 @@ __all__ = [
     "MaintenanceRunMixin",
     "UpdateCoverageMixin",
     "HermesMirrorMixin",
+    "DeferredReindexMixin",
 ]

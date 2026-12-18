@@ -9,6 +9,7 @@ directly plus the CLI add timeout surface.
 from __future__ import annotations
 
 import logging
+import os
 import shutil
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, MagicMock
@@ -402,6 +403,60 @@ async def test_mutate_source_and_reindex_still_raises_the_body_error_when_the_re
         with pytest.raises(RuntimeError, match="boom"):
             await mutate_source_and_reindex(engine, src, mutate)
     assert any(str(src) in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_mutate_source_and_reindex_reports_restored_unverified_without_identity(
+    tmp_path, monkeypatch, caplog
+):
+    """#4057: with ``identity=None``, a move-and-replace rollback returns
+    ``restored_unverified`` on the ``NamespaceResolutionError`` and logs a
+    verified-identity warning rather than claiming "not rolled back"."""
+    from memtomem.errors import NamespaceResolutionError
+    from memtomem.tools.memory_writer import PreImage, read_bound_pre_image
+
+    src = tmp_path / "n.md"
+    src.write_text("orig\n", encoding="utf-8")
+    moved = tmp_path / "moved.md"
+    replacement = tmp_path / "replacement.md"
+    replacement.write_text("somebody else's file\n", encoding="utf-8")
+
+    def blind_read(path):
+        pre, source_path = read_bound_pre_image(path)
+        return PreImage(data=pre.data, identity=None), source_path
+
+    monkeypatch.setattr(memory_mutation, "read_bound_pre_image", blind_read)
+
+    calls = 0
+
+    async def index_file(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            os.replace(src, moved)
+            os.replace(replacement, src)
+            raise NamespaceResolutionError("store down")
+        return _stats()
+
+    engine = AsyncMock()
+    engine.is_excluded = MagicMock(return_value=False)
+    engine.is_read_only_source = MagicMock(return_value=False)
+    engine.is_managed_source = MagicMock(return_value=True)
+    engine.preflight_mutation = MagicMock(side_effect=clean_preflight)
+    engine.rewrite_refusal = AsyncMock(return_value=None)
+    engine.index_file = AsyncMock(side_effect=index_file)
+
+    with caplog.at_level(logging.WARNING, logger="memtomem.tools.memory_mutation"):
+        with pytest.raises(NamespaceResolutionError) as ei:
+            await mutate_source_and_reindex(
+                engine, src, lambda _pre: src.write_text("mutated\n", encoding="utf-8")
+            )
+
+    assert ei.value.restore_outcome is RestoreOutcome.restored_unverified
+    assert moved.read_text(encoding="utf-8") == "mutated\n"
+    assert src.read_text(encoding="utf-8") == "orig\n"
+    assert any("without file-identity verification" in r.getMessage() for r in caplog.records)
+    assert not any("not rolled back" in r.getMessage() for r in caplog.records)
 
 
 # ------------------------------------------------------------- CLI mm mem add

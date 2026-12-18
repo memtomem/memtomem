@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections.abc import Callable
 from contextvars import ContextVar
 
 import httpx2
@@ -97,7 +98,9 @@ def _hits(result) -> list[Hit]:
     return hits
 
 
-async def _workspace_search(client, query: str) -> list[Hit]:
+async def _workspace_search(
+    client, query: str, on_scope_leak: Callable[[], None] | None = None
+) -> list[Hit]:
     # Selected/managed tool lists can expose the legacy mixed-source search even
     # under the name notion-search. Inspect the entire list before sending text.
     cursor = None
@@ -115,13 +118,21 @@ async def _workspace_search(client, query: str) -> list[Hit]:
     if "notion-search" not in names or "notion-ai-search" in names:
         raise _scope_error()
     response = await client.call_tool("notion-search", search_arguments(query))
-    return _hits(response)
+    try:
+        return _hits(response)
+    except ScopeLeak:
+        # Tell the caller now: closing the client can still fail or be cancelled, and the
+        # error that then escapes would hide that the query already left Notion.
+        if on_scope_leak is not None:
+            on_scope_leak()
+        raise
 
 
 # Notion's tools reference: a call that passes an exact filter "stays on Notion workspace
-# search", where AI search would also reach connected sources. A catch-all creation
-# date range is such a filter on every plan and keeps relevance ordering; the result
-# type check stays as the backstop, since "exact filter" is not defined further.
+# search", where AI search would also reach connected sources. A catch-all creation date
+# range is sent as a precaution, matching every page so the ordering is kept. Notion does
+# not say which filters count as exact, and its effect on AI search is unverified, so the
+# result type check is what this module relies on.
 _WORKSPACE_ONLY_FILTER = {"created_date_range": {"start_date": "1970-01-01"}}
 
 
@@ -129,7 +140,15 @@ def search_arguments(query: str) -> dict:
     return {"query": query, "query_type": "internal", "filters": _WORKSPACE_ONLY_FILTER}
 
 
-async def search(token: str, query: str) -> list[Hit]:
+async def search(
+    token: str, query: str, on_scope_leak: Callable[[], None] | None = None
+) -> list[Hit]:
+    """Search Notion workspace content.
+
+    *on_scope_leak* is called, synchronously and before the connection is closed, when
+    Notion answered with a search outside the workspace; :class:`ScopeLeak` is raised
+    unless closing replaces it with another error.
+    """
     # SDK transport failures may be wrapped in an exception group or converted to
     # an MCP error. Keep only the safe HTTP status from the actual request.
     failure: CollectionError | None = None
@@ -175,7 +194,7 @@ async def search(token: str, query: str) -> list[Hit]:
                 mode="legacy",
                 input_required_max_rounds=0,
             ) as client:
-                return await _workspace_search(client, query)
+                return await _workspace_search(client, query, on_scope_leak)
     except Exception as exc:
 
         def leak(error: BaseException) -> ScopeLeak | None:

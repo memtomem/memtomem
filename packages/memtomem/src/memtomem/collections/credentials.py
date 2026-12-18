@@ -2,21 +2,29 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import os
 import sys
-from contextlib import ExitStack, contextmanager
+from collections.abc import AsyncIterator
+from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, contextmanager
+from pathlib import Path
 
 from memtomem._lock_errors import LOCK_CALL_ERRORS_WIDE
 from memtomem._runtime_paths import ensure_runtime_dir
 from memtomem.collections.common import CollectionError, is_bearer_token
 from memtomem.collections.native_store import ForeignCredentialError
-from memtomem.context._atomic import _file_lock
+from memtomem.context._atomic import _file_lock, async_file_lock
 
 logger = logging.getLogger(__name__)
 
 _SERVICE = "memtomem.live-collections"
 _LOCK_TIMEOUT_S = 15.0
+# How long a search waits for another search on the same collection to finish. The holder
+# can take longer than the provider timeout (refresh, client teardown), so this is a
+# deadline for contention, not a bound on the holder.
+_SEARCH_LOCK_TIMEOUT_S = 30.0
 
 
 def _backend():
@@ -70,6 +78,21 @@ def check_available(collection: str) -> None:
 
 
 def load(collection: str) -> dict | None:
+    record = load_held(collection)
+    if record is not None:
+        return record
+    # keyring's macOS backend replaces an item by deleting it and adding the new one, so a
+    # miss may be a replacement in progress. Writers hold the lock across that gap.
+    with change_lock(collection):
+        return load_held(collection)
+
+
+def load_held(collection: str) -> dict | None:
+    """Read the stored credential once, without taking ``change_lock``.
+
+    Only for code that already holds ``change_lock`` (the lock is not re-entrant) and
+    for ``load``'s first read, which takes the lock itself before trusting a miss.
+    """
     raw = _operation("get_password", collection)
     if raw is None:
         return None
@@ -111,6 +134,18 @@ def save(collection: str, record: dict) -> None:
         raise
 
 
+def _lock_error(exc: OSError, busy: str) -> CollectionError:
+    # A filesystem ETIMEDOUT is a TimeoutError too, but only the lock's own deadline
+    # carries no errno.
+    if isinstance(exc, TimeoutError) and exc.errno is None:
+        return CollectionError("busy", busy)
+    return CollectionError(
+        "runtime_unavailable",
+        "Cannot lock a file in the memtomem runtime directory; check its "
+        "permissions and that its filesystem supports file locks.",
+    )
+
+
 @contextmanager
 def change_lock(collection: str):
     # Coordinate rotating refresh tokens, reconnect and disconnect across the CLI and MCP.
@@ -122,16 +157,8 @@ def change_lock(collection: str):
                 path = ensure_runtime_dir() / f"collection-{collection}.lock"
                 held.enter_context(_file_lock(path, timeout=_LOCK_TIMEOUT_S))
             except OSError as exc:
-                # A filesystem ETIMEDOUT is a TimeoutError too, but only the lock's own
-                # deadline carries no errno.
-                if isinstance(exc, TimeoutError) and exc.errno is None:
-                    raise CollectionError(
-                        "busy", "Another collection credential update is in progress."
-                    ) from None
-                raise CollectionError(
-                    "runtime_unavailable",
-                    "Cannot lock a file in the memtomem runtime directory; check its "
-                    "permissions and that its filesystem supports file locks.",
+                raise _lock_error(
+                    exc, "Another collection credential update is in progress."
                 ) from None
             yield
             finished = True
@@ -140,6 +167,35 @@ def change_lock(collection: str):
             raise
         # The change is already stored, so a failed release must not report it as failed.
         logger.warning("Could not release the collection credential lock: %s", exc)
+
+
+@asynccontextmanager
+async def search_lock(collection: str) -> AsyncIterator[None]:
+    """Run one search on *collection* at a time, across the CLI and MCP processes.
+
+    A search that waits here reads the stored connection only after the one before it has
+    recorded its outcome, so a result outside the provider's scope stops the next search
+    before it is sent. Only acquiring the lock is mapped; errors from the body pass through.
+    """
+    finished = False
+    try:
+        async with AsyncExitStack() as held:
+            try:
+                path = ensure_runtime_dir() / f"collection-{collection}-search.lock"
+                await held.enter_async_context(
+                    async_file_lock(path, timeout=_SEARCH_LOCK_TIMEOUT_S)
+                )
+            except OSError as exc:
+                raise _lock_error(
+                    exc, "Another search on this collection is in progress."
+                ) from None
+            yield
+            finished = True
+    except LOCK_CALL_ERRORS_WIDE as exc:
+        if not finished:
+            raise
+        # The search is over, so a failed release must not report it as failed.
+        logger.warning("Could not release the collection search lock: %s", exc)
 
 
 def replace(collection: str, record: dict) -> None:
@@ -157,11 +213,12 @@ def block(collection: str, searched: dict) -> bool:
     """Refuse further searches on the connection *searched* used, until a reconnect.
 
     Returns False when that connection is no longer the stored one (replaced or removed
-    while the search ran), which is left alone. Best effort: a block that cannot be
-    saved leaves the connection open.
+    while the search ran), which is left alone. The search's unconfirmed record
+    (:func:`begin_search`) refuses the next search even when this cannot be saved; this flag
+    is what ``mm collection list`` reports.
     """
     with change_lock(collection):
-        record = load(collection)
+        record = load_held(collection)
         if record is None or _connection(record) != _connection(searched):
             return False
         if not record.get("blocked"):
@@ -175,6 +232,93 @@ def blocked_error() -> CollectionError:
         "This connection searched outside Notion and is blocked. "
         "Reconnect a personal Notion workspace with mm collection connect notion.",
     )
+
+
+def unconfirmed_error() -> CollectionError:
+    return CollectionError(
+        "unsupported_scope",
+        "memtomem cannot confirm that another search on this Notion connection would stay "
+        "inside Notion (an earlier search left it unconfirmed), so it was not sent. "
+        "Reconnect a personal Notion workspace with mm collection connect notion.",
+    )
+
+
+def _unrecordable() -> CollectionError:
+    return CollectionError(
+        "runtime_unavailable",
+        "Cannot record the search in the memtomem runtime directory, so it was not sent; "
+        "check the directory's permissions and free space.",
+    )
+
+
+def _unconfirmed_path(collection: str, record: dict) -> Path:
+    # One name per connection, so a reconnect starts clean and a leftover of another
+    # connection is never read. The name carries a digest, never the token.
+    digest = hashlib.sha256(str(_connection(record)).encode()).hexdigest()
+    try:
+        return ensure_runtime_dir() / f"collection-{collection}-{digest}.unconfirmed"
+    except OSError:
+        raise _unrecordable() from None
+
+
+def check_unconfirmed(collection: str, record: dict) -> None:
+    """Refuse when a search on *record*'s connection left its outcome unconfirmed.
+
+    Anything at the path refuses, whatever it is or holds; only a missing entry lets the
+    search go on, and a path that cannot be inspected refuses too.
+    """
+    path = _unconfirmed_path(collection, record)
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return
+    except OSError:
+        raise _unrecordable() from None
+    raise unconfirmed_error()
+
+
+def begin_search(collection: str, record: dict) -> None:
+    """Record, before a query is sent on *record*'s connection, that its scope is unconfirmed.
+
+    The record refuses every later search on that connection until :func:`end_search`
+    removes it, which the caller does only once the provider confirmed the scope or no
+    result was seen. A record that cannot be made refuses this search instead: the query is
+    then not sent. Call it under :func:`search_lock`, and not from a worker thread, so that a
+    cancelled caller cannot leave the change behind after the lock is released.
+    """
+    # Look first: an exclusive create over an existing directory fails with
+    # FileExistsError on POSIX but with another error on Windows, which would report a
+    # leftover record as an unusable runtime directory.
+    check_unconfirmed(collection, record)
+    path = _unconfirmed_path(collection, record)
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        raise unconfirmed_error() from None
+    except OSError:
+        raise _unrecordable() from None
+    try:
+        os.close(fd)
+    except OSError:
+        # Nothing was sent, so the record must not outlive this refusal.
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise _unrecordable() from None
+
+
+def end_search(collection: str, record: dict) -> None:
+    """Remove the record :func:`begin_search` made. A failure leaves later searches refused."""
+    try:
+        _unconfirmed_path(collection, record).unlink(missing_ok=True)
+    except (OSError, CollectionError) as exc:
+        logger.warning(
+            "Could not clear the record of a finished %s search, so the next search on "
+            "this connection will be refused: %s",
+            collection,
+            exc,
+        )
 
 
 def disconnect(collection: str) -> None:
