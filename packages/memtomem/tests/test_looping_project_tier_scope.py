@@ -43,7 +43,7 @@ from memtomem.errors import PROJECT_DIR_UNAVAILABLE_MESSAGE, ProjectDirUnavailab
 from memtomem.runtime.project_context import _resolve_project_context_from_dirs
 from memtomem.server.context import AppContext
 from memtomem.server.tools import memory_crud
-from memtomem.server.tools.pinned import mem_pinned_list
+from memtomem.server.tools.pinned import mem_pinned_delete, mem_pinned_list, mem_pinned_set
 from memtomem.server.tools.search import mem_search
 from memtomem.server.tools.status_config import collect_status_report, mem_status
 from memtomem.storage import sqlite_helpers
@@ -262,21 +262,31 @@ async def test_a_bound_server_reads_on_and_refuses_project_writes(
 
 @POSIX_SYMLINKS
 @pytest.mark.asyncio
-async def test_a_pinned_read_with_a_project_shaped_user_base_refuses(
+async def test_a_pinned_read_with_a_project_shaped_user_base_reads_on_and_writes_refuse(
     bm25_only_components, tmp_path, monkeypatch, resolution
 ):
     """``PinnedContextStore`` remembers a ``ConfigError`` from its user-base check and reads on.
 
-    The refusal is not a ``ConfigError``, so it is not remembered: a bound server
-    whose ``memory_dirs[0]`` is a project tier reaches that check, and refuses.
+    ``require_user_base`` translates the unresolvable registration into
+    ``ConfigError`` (#4228), so on a bound server whose ``memory_dirs[0]`` is a
+    project-shaped tier, reads stay total while mutations refuse without naming
+    the looping registration.
     """
     comp, _ = bm25_only_components
     p = await _projects(comp, tmp_path, "self", "other")
     comp.config.indexing.memory_dirs = [_tier(p.a)]
     app = AppContext.from_components(comp)
     app.bound_project_root = p.a
+    ctx = StubCtx(app)
 
-    assert await mem_pinned_list(ctx=StubCtx(app)) == REFUSAL
+    assert await mem_pinned_list(ctx=ctx) == "[]"
+    set_reply = await mem_pinned_set(block_id="note", content="hello", ctx=ctx)
+    del_reply = await mem_pinned_delete(block_id="note", ctx=ctx)
+    for reply in (set_reply, del_reply):
+        assert reply.startswith("Error: "), reply
+        assert "indexing.memory_dirs[0]" in reply
+        assert "indexing.project_memory_dirs" in reply
+        assert str(p.b) not in reply
 
 
 @POSIX_SYMLINKS

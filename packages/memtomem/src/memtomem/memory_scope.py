@@ -165,19 +165,27 @@ def _same_directory(a: Path, b: Path) -> bool | None:
     return (first.st_dev, first.st_ino) == (second.st_dev, second.st_ino)
 
 
+_UNRESOLVABLE_REGISTRY_CAUSE = (
+    "An indexing.project_memory_dirs entry could not be resolved, so which "
+    "memory tier the target is in is unknown."
+)
+
+
 def _resolved_roots(project_memory_dirs: Iterable[Path | str]) -> list[Path]:
     # A looping entry raises ``ProjectDirUnavailable``, a ``RuntimeError``, on
     # every Python (#3987); before, 3.13 kept its unopenable resolution here.
     try:
         return [resolve_registered_project_dir(d) for d in project_memory_dirs]
     except (OSError, RuntimeError, ValueError):
-        raise TargetTierUnknown(
-            "An indexing.project_memory_dirs entry could not be resolved, so which "
-            "memory tier the target is in is unknown."
-        ) from None
+        raise TargetTierUnknown(_UNRESOLVABLE_REGISTRY_CAUSE) from None
 
 
-def project_tier_owning(path: Path, project_memory_dirs: Iterable[Path | str]) -> str | None:
+def project_tier_owning(
+    path: Path,
+    project_memory_dirs: Iterable[Path | str],
+    *,
+    resolved_roots: Sequence[Path] | None = None,
+) -> str | None:
     """The registered project tier that owns resolved ``path``, by directory, or ``None``.
 
     ``path`` and its ancestors are asked deepest first, so the most specific
@@ -189,13 +197,18 @@ def project_tier_owning(path: Path, project_memory_dirs: Iterable[Path | str]) -
     tier of a proven ancestor. The registered root's own tier marker names the
     tier, not a pattern over the target's spelling.
 
+    ``resolved_roots`` reuses a root list already returned by
+    :func:`_resolved_roots` so callers that also invoke :func:`classify_scope`
+    do not resolve every registration twice (#4228).
+
     Raises:
         TargetTierUnknown: A registered root cannot be resolved; an alike-spelled
             root cannot be proven the same directory or a different one; two
             tiers are proven at one directory; or the root that owns ``path``
             is itself spelled as a tier only once folded, so its tier is unclear.
     """
-    roots = [(root, _folded(root)) for root in _resolved_roots(project_memory_dirs)]
+    raw_roots = _resolved_roots(project_memory_dirs) if resolved_roots is None else resolved_roots
+    roots = [(root, _folded(root)) for root in raw_roots]
     for ancestor in (path, *path.parents):
         folded = _folded(ancestor)
         # A list, not a set: Windows ``Path`` equality folds case, and two
@@ -267,6 +280,15 @@ def project_tier_user_base_error(base: Path, scope: str) -> str:
     )
 
 
+def _user_base_tier_unknown_error(base: Path, cause: str) -> ConfigError:
+    return ConfigError(
+        f"indexing.memory_dirs[0] is spelled like a project memory tier: {base}. "
+        f"{cause} Derived writes are refused until it is known.\n"
+        "Put a user-tier directory first in indexing.memory_dirs, or repair the "
+        "indexing.project_memory_dirs entry."
+    )
+
+
 def require_user_base(
     memory_dirs: Sequence[Path | str],
     project_memory_dirs: Sequence[Path | str],
@@ -308,43 +330,43 @@ def require_user_base(
     registered tier — one directory on a filesystem that folds names and
     keeps the spelling through ``resolve()`` — classifies as ``user`` (#3981).
     A base that holds a tier marker once folded is therefore also asked which
-    registered tier owns it by directory (:func:`project_tier_owning`). A base
-    with no such marker is not, so this check adds no dependency on every
-    registered root resolving (the classifier's own registry read is unchanged);
-    a base spelled as a tier does depend on it, and when ownership cannot be
-    established — a registered root does not resolve, or the filesystem cannot
-    tell whether two spellings are one directory — it is refused.
+    registered tier owns it by directory (:func:`project_tier_owning`). The
+    registered roots are resolved once and shared between
+    :func:`~memtomem.config.classify_scope` and :func:`project_tier_owning`
+    (#4228). A base with no tier marker does not inspect the registry; a base
+    spelled as a tier (in exact or folded form) does depend on it, and when
+    ownership cannot be established — a registered root does not resolve, or
+    the filesystem cannot tell whether two spellings are one directory — it
+    is refused with :class:`~memtomem.errors.ConfigError` naming no registered
+    path.
 
     Raises:
         ConfigError: When ``memory_dirs`` is empty, or — unless
             ``allow_project_tier`` — when its first entry is a
             registered project tier, in any spelling, or a base spelled as a
-            tier only once folded whose tier cannot be established.
-        RuntimeError: Not translated, as before this check existed: a base
-            whose spelling carries the exact tier marker (the default
-            ``~/.memtomem/memories`` among them) makes :func:`classify_scope`
-            resolve every registered root first, and an entry that loops
-            (``ProjectDirUnavailable``) or names an unknown ``~user`` raises
-            from there.
-        OSError: The same path, for another failure to resolve a registered
-            root.
+            tier whose tier cannot be established (including an unresolvable
+            ``project_memory_dirs`` entry).
     """
     if not memory_dirs:
         raise ConfigError(EMPTY_MEMORY_DIRS_ERROR)
     base = Path(memory_dirs[0]).expanduser().resolve()
     if allow_project_tier:
         return base
-    scope, _ = classify_scope(base, project_memory_dirs)
-    if scope == "user" and _has_folded_tier_marker(base):
+    if _has_folded_tier_marker(base):
         try:
-            scope = project_tier_owning(base, project_memory_dirs) or "user"
+            roots = _resolved_roots(project_memory_dirs)
+            scope, _ = classify_scope(base, resolved_roots=frozenset(roots))
+            if scope == "user":
+                scope = (
+                    project_tier_owning(base, project_memory_dirs, resolved_roots=roots) or "user"
+                )
         except TargetTierUnknown as exc:
-            raise ConfigError(
-                f"indexing.memory_dirs[0] is spelled like a project memory tier: {base}. "
-                f"{exc.cause} Derived writes are refused until it is known.\n"
-                "Put a user-tier directory first in indexing.memory_dirs, or repair the "
-                "indexing.project_memory_dirs entry."
-            ) from None
+            raise _user_base_tier_unknown_error(base, exc.cause) from None
+    else:
+        try:
+            scope, _ = classify_scope(base, project_memory_dirs)
+        except (OSError, RuntimeError, ValueError):
+            raise _user_base_tier_unknown_error(base, _UNRESOLVABLE_REGISTRY_CAUSE) from None
     if scope != "user":
         raise ConfigError(project_tier_user_base_error(base, scope))
     return base
