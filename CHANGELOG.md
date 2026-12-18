@@ -229,6 +229,18 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   (#3346).** Once the archive write starts, cancellation waits for archive indexing,
   including embedding, so a later index keeps the summary in its session namespace.
 
+### Security
+
+- Nine recorded OSV exceptions, due to expire on 2026-12-20 and 2026-12-25, were
+  re-judged and renewed to 2027-01-20; none of their blockers has cleared yet.
+  `@opencode-ai/plugin` 1.19.6, its latest release, still pins `zod` 4.1.8 and `effect`
+  4.0.0-beta.83 exactly, and that `effect` requires `toml` ^4.1.1, which excludes the fixed
+  5.x; those account for six of them. orjson 3.13.0, released since the other three were
+  recorded, is affected by the same advisories as the locked 3.11.9.
+  The `picomatch` exception is removed: its advisory
+  ([GHSA-fc5q-39xc-vjpf](https://osv.dev/vulnerability/GHSA-fc5q-39xc-vjpf)) was withdrawn
+  on 2026-11-18, and the scanner no longer reports `picomatch` 4.0.7.
+
 ### Documentation
 
 - **The Korean keyword search guide now says how OpenClaw users keep one Korean-capable
