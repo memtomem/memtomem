@@ -97,6 +97,25 @@ class TestWebMetadataIdentity:
         (tmp_path / "web.json").write_text(json.dumps({"pid": 7, "procid": bad}), encoding="utf-8")
         assert web_cli._read_web_metadata(tmp_path / "web.pid").procid is None
 
+    def test_deeply_nested_sidecar_and_recursion_error_read_as_empty_metadata(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Deeply nested ``web.json`` within the 4096-byte cap reads as ``_WebMetadata()``."""
+        pid_file = tmp_path / "web.pid"
+        info_file = tmp_path / "web.json"
+        # 3000 bytes (< 4096 limit): triggers RecursionError in Python 3.12/3.13 json.loads.
+        info_file.write_text("[" * 1500 + "]" * 1500, encoding="utf-8")
+        assert web_cli._read_web_metadata(pid_file) == web_cli._WebMetadata()
+
+        # Also exercise the RecursionError handler on interpreters with deeper/iterative parsers.
+        info_file.write_text(json.dumps({"pid": 7, "port": 8080}), encoding="utf-8")
+
+        def raise_recursion(*_args, **_kwargs):
+            raise RecursionError("maximum recursion depth exceeded")
+
+        monkeypatch.setattr(web_cli.json, "loads", raise_recursion)
+        assert web_cli._read_web_metadata(pid_file) == web_cli._WebMetadata()
+
     def test_identity_when_the_locked_pid_agrees(self, tmp_path) -> None:
         state = _web_state(tmp_path, pid=77, sidecar={"pid": 77, "procid": _PROCID})
         assert web_cli.verified_web_identity(state) == (77, _PROCID)
