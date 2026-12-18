@@ -162,7 +162,7 @@ def usable_record(record: dict) -> dict:
     if not expired(record):
         return record
     with credentials.change_lock("notion"):
-        current = credentials.load("notion")
+        current = credentials.load_held("notion")
         if current is None:
             raise CollectionError(
                 "not_connected", "Connect Notion with mm collection connect notion."
