@@ -73,6 +73,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   also refuses a pid whose lock files record one old and one new token, as for any two tokens
   that differ.
 
+- **The file watcher retries an edit whose embedding failed with a retryable error.** The
+  index pass reports such a failure without raising, so the watcher logged the edit as
+  `Auto-reindexed`, did not retry it and did not record it for the next start: it stayed out
+  of the index until the file changed again. The watcher now retries it with its usual
+  backoff, and stops after three passes that each report a retryable error; an edit still
+  failing then is retried at the next start if the watcher could record it. A retryable
+  failure of the AI summary refresh is retried the same way. (#4218)
+
 - **After a Notion search comes back from outside Notion, no further search is sent on that
   connection, even while other searches overlap or the block cannot be saved (#3858).**
   Searches that ran at the same time, from the CLI and MCP for example, could each reach the
