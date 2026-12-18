@@ -2,10 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
+
+import anyio
+
 from memtomem.server import mcp
 from memtomem.server.context import CtxType, _get_app_initialized
 from memtomem.server.error_handler import tool_handler
 from memtomem.server.tool_registry import register
+
+logger = logging.getLogger(__name__)
 
 
 @mcp.tool()
@@ -128,6 +135,7 @@ async def mem_scratch_promote(
     # from a save: nothing was written, so the entry must not be marked promoted.
     from memtomem.indexing.engine import PrivacyRejection
 
+    appended: list[str] = []
     try:
         result, stats = await _mem_add_core(
             content=entry["value"],
@@ -138,6 +146,7 @@ async def mem_scratch_promote(
             template=None,
             ctx=ctx,
             event_type="scratch_promote",
+            on_appended=appended.append,
         )
     except PrivacyRejection as exc:
         if exc.mutation_outcome != "appended":
@@ -145,6 +154,16 @@ async def mem_scratch_promote(
         # In the file, unindexed: marked promoted so a retry cannot append it twice.
         await app.storage.scratch_promote(key, expected_value=entry["value"])
         return exc.mutation_detail("mem_scratch_promote", outcome="appended", surface="mcp")
+    except (Exception, asyncio.CancelledError):
+        if appended:
+            # The entry already landed on disk; mark it promoted even under
+            # MCP's repeating cancel scope so a retry cannot append it twice.
+            with anyio.CancelScope(shield=True):
+                try:
+                    await app.storage.scratch_promote(key, expected_value=entry["value"])
+                except Exception:
+                    logger.warning("could not mark scratch key %r promoted", key, exc_info=True)
+        raise
     if stats is None:
         return result
 
