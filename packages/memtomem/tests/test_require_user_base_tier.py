@@ -307,3 +307,110 @@ def test_a_folded_tier_base_with_an_unresolvable_registration_refuses(tmp_path):
     message = str(exc.value)
     assert "indexing.memory_dirs[0]" in message
     assert "no_such_user" not in message
+
+
+# ---------------------------------------------------------------------------
+# #4228 — exact-tier base translates resolution failures and resolves once
+# ---------------------------------------------------------------------------
+
+
+def _unresolvable_registration(tmp_path: Path, monkeypatch, kind: str) -> tuple[Path, str]:
+    """Return ``(registered_root, leaked_token)`` that fails with ``kind`` on resolve."""
+    import errno
+
+    if kind == "runtime":
+        return UNKNOWN_USER_ROOT, "no_such_user"
+    reg = tmp_path / "secret_proj" / ".memtomem" / "memories"
+    if kind == "loop":
+        reg.parent.mkdir(parents=True)
+        reg.symlink_to(reg, target_is_directory=True)
+        return reg, "secret_proj"
+    if kind == "oserror":
+        reg.mkdir(parents=True)
+        real_resolve = Path.resolve
+
+        def _resolve(self, *args, **kwargs):
+            if self == reg:
+                raise OSError(errno.ENAMETOOLONG, "File name too long", str(self))
+            return real_resolve(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "resolve", _resolve)
+        return reg, "secret_proj"
+    raise AssertionError(f"unknown kind: {kind}")
+
+
+@POSIX_ONLY
+@pytest.mark.parametrize("kind", ["runtime", "loop", "oserror"])
+def test_exact_tier_base_translates_unresolvable_registration_to_config_error(
+    tmp_path, monkeypatch, kind
+):
+    """An exact-tier base refuses with ``ConfigError`` and leaks no registered path (#4228)."""
+    base = tmp_path / "home" / ".memtomem" / "memories"
+    registered, leaked_token = _unresolvable_registration(tmp_path, monkeypatch, kind)
+
+    with pytest.raises(ConfigError) as exc:
+        require_user_base([base], [registered])
+
+    message = str(exc.value)
+    assert "indexing.memory_dirs[0]" in message
+    assert "indexing.project_memory_dirs" in message
+    assert leaked_token not in message
+    assert exc.value.__suppress_context__ or exc.value.__context__ is None
+
+
+def test_exact_tier_base_resolves_registered_roots_once(tmp_path, monkeypatch):
+    """Exact-tier bases share one resolved root list between classify and ownership (#4228)."""
+    from memtomem import memory_scope
+
+    base = tmp_path / "home" / ".memtomem" / "memories"
+    regs = [
+        tmp_path / "proj_a" / ".memtomem" / "memories",
+        tmp_path / "proj_b" / ".memtomem" / "memories.local",
+    ]
+    for d in (base, *regs):
+        d.mkdir(parents=True)
+
+    calls: list[Path | str] = []
+    real_resolve = memory_scope.resolve_registered_project_dir
+
+    def _recording_resolve(d: Path | str) -> Path:
+        calls.append(d)
+        return real_resolve(d)
+
+    monkeypatch.setattr(memory_scope, "resolve_registered_project_dir", _recording_resolve)
+
+    assert require_user_base([base], regs) == base.resolve()
+    assert calls == regs
+
+
+@POSIX_ONLY
+@pytest.mark.parametrize("kind", ["runtime", "loop", "oserror"])
+def test_pinned_store_reads_stay_total_when_exact_tier_base_hits_unresolvable_registration(
+    tmp_path, monkeypatch, kind
+):
+    """``PinnedContextStore`` remembers the ``ConfigError`` so reads work and writes refuse."""
+    from memtomem.config import Mem2MemConfig
+    from memtomem.pinned import PinnedContextStore
+
+    base = tmp_path / "home" / ".memtomem" / "memories"
+    base.mkdir(parents=True)
+    registered, leaked_token = _unresolvable_registration(tmp_path, monkeypatch, kind)
+
+    config = Mem2MemConfig()
+    config.indexing.memory_dirs = [base]
+    config.indexing.project_memory_dirs = [registered]
+
+    store = PinnedContextStore(config)
+    assert store.list() == []
+    assert store.get("missing") is None
+    assert store.search_exclusion_roots() == (base.resolve() / "pinned",)
+
+    with pytest.raises(ConfigError) as set_exc:
+        store.set("note", "hello", scope="user")
+    assert "indexing.memory_dirs[0]" in str(set_exc.value)
+    assert leaked_token not in str(set_exc.value)
+
+    with pytest.raises(ConfigError) as del_exc:
+        store.delete("note", scope="user")
+    assert "indexing.memory_dirs[0]" in str(del_exc.value)
+    assert leaked_token not in str(del_exc.value)
