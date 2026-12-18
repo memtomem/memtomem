@@ -841,7 +841,14 @@ def _append_gitignore_marker(project_root: Path) -> tuple[bool, str]:
     if relinked_project_entry(project_root, Path(".gitignore"), judge_leaf=True) is not None:
         return False, GITIGNORE_IS_LINK
     gi = project_root / ".gitignore"
-    existing = gi.read_text(encoding="utf-8") if gi.exists() else ""
+    try:
+        raw = _read_regular_file_nofollow(gi)
+    except FileNotFoundError:
+        existing = ""
+    else:
+        if raw is None:
+            raise OSError(f"{gi} is not a regular file.")
+        existing = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
     if _GITIGNORE_MARKER in existing:
         return False, "already_present"
     block = "\n" if existing and not existing.endswith("\n") else ""
