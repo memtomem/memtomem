@@ -87,6 +87,7 @@ def manager(monkeypatch, tmp_path):
     monkeypatch.setitem(sys.modules, "win32cred", win32cred)
     monkeypatch.setitem(sys.modules, "pywintypes", pywintypes)
     monkeypatch.setattr(credentials, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(credentials, "runtime_dir", lambda: tmp_path)
     monkeypatch.setattr(credentials, "ensure_runtime_dir", lambda: tmp_path)
     return fake
 
@@ -362,6 +363,7 @@ def test_failed_write_that_kept_the_value_is_not_written_again(monkeypatch, tmp_
             raise RuntimeError("write refused")
 
     monkeypatch.setattr(credentials, "_backend", KeepsValueOnFailure)
+    monkeypatch.setattr(credentials, "runtime_dir", lambda: tmp_path)
     monkeypatch.setattr(credentials, "ensure_runtime_dir", lambda: tmp_path)
     with pytest.raises(CollectionError):
         credentials.replace("notion", {"access_token": "replacement"})

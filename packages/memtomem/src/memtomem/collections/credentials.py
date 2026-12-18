@@ -12,7 +12,7 @@ from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, contextma
 from pathlib import Path
 
 from memtomem._lock_errors import LOCK_CALL_ERRORS_WIDE
-from memtomem._runtime_paths import ensure_runtime_dir
+from memtomem._runtime_paths import ensure_runtime_dir, runtime_dir
 from memtomem.collections.common import CollectionError, is_bearer_token
 from memtomem.collections.native_store import ForeignCredentialError
 from memtomem.context._atomic import _file_lock, async_file_lock
@@ -146,6 +146,12 @@ def _lock_error(exc: OSError, busy: str) -> CollectionError:
     )
 
 
+def _prepare_runtime_dir() -> None:
+    # Run inside the lock primitive (and after async_file_lock's in-process guard) so a
+    # runtime directory removed while waiting is recreated with 0o700, never default umask.
+    ensure_runtime_dir()
+
+
 @contextmanager
 def change_lock(collection: str):
     # Coordinate rotating refresh tokens, reconnect and disconnect across the CLI and MCP.
@@ -154,8 +160,15 @@ def change_lock(collection: str):
     try:
         with ExitStack() as held:
             try:
-                path = ensure_runtime_dir() / f"collection-{collection}.lock"
-                held.enter_context(_file_lock(path, timeout=_LOCK_TIMEOUT_S))
+                path = runtime_dir() / f"collection-{collection}.lock"
+                held.enter_context(
+                    _file_lock(
+                        path,
+                        timeout=_LOCK_TIMEOUT_S,
+                        create_parent=False,
+                        prepare=_prepare_runtime_dir,
+                    )
+                )
             except OSError as exc:
                 raise _lock_error(
                     exc, "Another collection credential update is in progress."
@@ -181,9 +194,14 @@ async def search_lock(collection: str) -> AsyncIterator[None]:
     try:
         async with AsyncExitStack() as held:
             try:
-                path = ensure_runtime_dir() / f"collection-{collection}-search.lock"
+                path = runtime_dir() / f"collection-{collection}-search.lock"
                 await held.enter_async_context(
-                    async_file_lock(path, timeout=_SEARCH_LOCK_TIMEOUT_S)
+                    async_file_lock(
+                        path,
+                        timeout=_SEARCH_LOCK_TIMEOUT_S,
+                        create_parent=False,
+                        prepare=_prepare_runtime_dir,
+                    )
                 )
             except OSError as exc:
                 raise _lock_error(

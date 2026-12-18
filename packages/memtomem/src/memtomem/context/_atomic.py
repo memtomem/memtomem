@@ -151,7 +151,11 @@ def _close_quietly(fp: IO[bytes], lock_path: Path) -> None:
 
 @contextmanager
 def _file_lock(
-    lock_path: Path, *, timeout: float | None = None, create_parent: bool = True
+    lock_path: Path,
+    *,
+    timeout: float | None = None,
+    create_parent: bool = True,
+    prepare: Callable[[], None] | None = None,
 ) -> Iterator[None]:
     """Cross-process exclusive lock on a sidecar lockfile.
 
@@ -202,7 +206,12 @@ def _file_lock(
       unlock or to close on the way out. Both are still attempted and their
       failures logged; releasing the descriptor is what drops the lock, and
       the OS reclaims it even when ``close`` itself reports an error.
+
+    ``prepare`` runs before ``os.open`` when provided so callers can validate
+    or create the parent with stricter checks than ``mkdir(parents=True)``.
     """
+    if prepare is not None:
+        prepare()
     try:
         if create_parent:
             lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -453,7 +462,13 @@ def _intra_async_lock_for(lock_path: Path) -> asyncio.Lock:
 
 
 @asynccontextmanager
-async def async_file_lock(lock_path: Path, *, timeout: float) -> AsyncIterator[None]:
+async def async_file_lock(
+    lock_path: Path,
+    *,
+    timeout: float,
+    create_parent: bool = True,
+    prepare: Callable[[], None] | None = None,
+) -> AsyncIterator[None]:
     """Async, bounded, two-layer sidecar lock — the L2 primitive of the
     memory-file lock order above.
 
@@ -489,10 +504,17 @@ async def async_file_lock(lock_path: Path, *, timeout: float) -> AsyncIterator[N
 
     Memory-file callers whose span can run on a source whose parent directory
     is gone must take :func:`async_memory_file_lock` instead — this entry point
-    creates the parent, which is correct for a span that is about to write the
-    file and wrong for one that is only removing its index rows (#2346).
+    creates the parent by default, which is correct for a span that is about to
+    write the file and wrong for one that is only removing its index rows
+    (#2346). Pass ``create_parent=False`` with ``prepare`` when the parent must
+    be validated/created after acquiring the in-process guard (#4236).
     """
-    async with _sidecar_lock(lock_path, timeout=timeout, create_parent=True):
+    async with _sidecar_lock(
+        lock_path,
+        timeout=timeout,
+        create_parent=create_parent,
+        prepare=prepare,
+    ):
         yield
 
 
