@@ -1316,3 +1316,141 @@ def test_disconnect_during_a_refresh_is_kept(monkeypatch, vault, pause):
     count, first, _ = _overlap_refresh(monkeypatch, pause, lambda: credentials.disconnect("notion"))
     assert count == 1 and first["access_token"] == "new"
     assert credentials.load("notion") is None
+
+
+def test_a_read_during_a_replacement_waits_for_it(monkeypatch, vault):
+    # keyring's macOS backend deletes the Keychain item and then adds the new one; a read
+    # in between must wait for the replacement instead of reporting no connection.
+    old, new = {"access_token": "old"}, {"access_token": "new"}
+    credentials.replace("notion", old)
+    emptied, resume, contended = threading.Event(), threading.Event(), threading.Event()
+
+    class DeleteThenAdd:
+        def get_password(self, service, name):
+            return vault.get(name)
+
+        def set_password(self, service, name, data):
+            vault.pop(name, None)
+            if threading.current_thread().name == "writer":
+                emptied.set()
+                if not resume.wait(_WAIT_S):
+                    raise AssertionError("the replacement was never released")
+            vault[name] = data
+
+    monkeypatch.setattr(credentials, "_backend", DeleteThenAdd)
+    real_lock = portalocker.lock
+
+    def lock(*args):
+        try:
+            return real_lock(*args)
+        except portalocker.AlreadyLocked:
+            if threading.current_thread().name == "reader":
+                contended.set()
+            raise
+
+    monkeypatch.setattr(portalocker, "lock", lock)
+    results, errors = {}, []
+    read = threading.Event()
+
+    def run(name, fn):
+        try:
+            results[name] = fn()
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            if name == "reader":
+                read.set()
+
+    writer = threading.Thread(
+        target=run,
+        args=("writer", lambda: credentials.replace("notion", new)),
+        name="writer",
+        daemon=True,
+    )
+    reader = threading.Thread(
+        target=run, args=("reader", lambda: credentials.load("notion")), name="reader", daemon=True
+    )
+    started = []
+    try:
+        writer.start()
+        started.append(writer)
+        assert emptied.wait(_WAIT_S), "the replacement never removed the old item"
+        reader.start()
+        started.append(reader)
+        deadline = time.monotonic() + _WAIT_S
+        while not (contended.is_set() or read.is_set()):
+            assert time.monotonic() < deadline, "the read neither waited nor finished"
+            read.wait(0.01)
+    finally:
+        resume.set()
+        for thread in started:
+            thread.join(credentials._LOCK_TIMEOUT_S + _WAIT_S)
+        assert not any(thread.is_alive() for thread in started)
+    if errors:
+        raise errors[0]
+    assert results["reader"] == new
+    assert contended.is_set(), "the read was never held by the replacement's lock"
+
+
+@pytest.mark.parametrize(
+    ("lock_state", "code"), [("held", "busy"), ("refused", "runtime_unavailable")]
+)
+def test_an_absent_credential_reports_why_it_could_not_be_confirmed(
+    monkeypatch, vault, tmp_path, lock_state, code
+):
+    # Reporting not_connected here would be the false negative a replacement in progress
+    # causes, so a miss that cannot be confirmed under the lock says why.
+    monkeypatch.setattr(credentials, "_LOCK_TIMEOUT_S", 0.2)
+    if lock_state == "refused":
+
+        def refused(*args):
+            cause = OSError(errno.ENOLCK, "No locks available")
+            raise portalocker.LockException(cause, str(cause)) from cause
+
+        monkeypatch.setattr(portalocker, "lock", refused)
+        expected = {"slack": code, "notion": code}
+        rows = json.loads(run_cli("list", "--json").stdout)["collections"]
+        assert {row["collection"]: row["status"] for row in rows} == expected
+        assert mcp_search("slack")["code"] == code
+        return
+    held, release = threading.Event(), threading.Event()
+
+    def hold():
+        with portalocker.Lock(tmp_path / "collection-slack.lock", mode="a", timeout=1):
+            held.set()
+            release.wait(_WAIT_S)
+
+    holder = threading.Thread(target=hold, daemon=True)
+    holder.start()
+    try:
+        assert held.wait(_WAIT_S)
+        rows = json.loads(run_cli("list", "--json").stdout)["collections"]
+        search = mcp_search("slack")
+    finally:
+        release.set()
+        holder.join(_WAIT_S)
+    assert {row["collection"]: row["status"] for row in rows} == {
+        "slack": code,
+        "notion": "not_connected",
+    }
+    assert search["code"] == code
+
+
+def test_reads_under_the_lock_do_not_take_it_again(monkeypatch, vault):
+    # The file lock is not re-entrant in one process: a second acquire would report busy.
+    monkeypatch.setattr(credentials, "_LOCK_TIMEOUT_S", 0.2)
+    assert credentials.block("notion", {"access_token": "gone"}) is False
+    expired = {"access_token": "old", "expires_at": 1, "refresh_token": "r", "client_id": "c"}
+    with pytest.raises(CollectionError) as refused:
+        notion_auth.usable_record(expired)
+    assert refused.value.code == "not_connected"
+
+
+def test_a_present_credential_is_read_without_the_lock(monkeypatch, vault):
+    credentials.replace("slack", {"access_token": "xoxp-test"})
+
+    def unusable():
+        raise PermissionError("runtime dir")
+
+    monkeypatch.setattr(credentials, "ensure_runtime_dir", unusable)
+    assert credentials.load("slack") == {"access_token": "xoxp-test"}

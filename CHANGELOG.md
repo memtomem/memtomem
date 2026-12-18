@@ -91,6 +91,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   directory, and refused when a registered tier owns it or when that cannot be established.
   A base not spelled as a tier is unaffected. (#3981)
 
+- **A live-collection search or `mm collection list` no longer mistakes a credential
+  replacement in progress for a disconnected collection (#3863).** On macOS, keyring replaces
+  a Keychain item by deleting it and then adding the new one, and a read between the two found
+  nothing. A read that finds nothing now waits for any reconnect, refresh or disconnect in
+  progress and reads again; a stored credential is still read without waiting. When that wait
+  cannot be taken, the collection reports `busy` or `runtime_unavailable` instead of
+  `not_connected`. A replacement whose add fails and whose restore of the previous value also
+  fails still leaves no credential, as before.
+
 - **After a Notion search comes back from outside Notion, no further search is sent on that
   connection, even while other searches overlap or the block cannot be saved (#3858).**
   Searches that ran at the same time, from the CLI and MCP for example, could each reach the
