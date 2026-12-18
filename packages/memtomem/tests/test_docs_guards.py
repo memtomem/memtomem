@@ -4529,6 +4529,28 @@ class TestKoreanKeywordSearchGuide:
         ]
         assert launch == expected
 
+    def test_the_openclaw_entry_is_the_bundle_launch_with_korean(self) -> None:
+        # Measured on OpenClaw 2026.12.14 (#4085): an ``mcp.servers`` entry replaces the
+        # bundle's server only under the bundle's server name, so the guide's entry must be
+        # the bundle launch with ``korean`` added and nothing else changed.
+        bundle = json.loads(_read(_REPO_ROOT / "packages/memtomem-openclaw-bundle/.mcp.json"))
+        assert list(bundle["mcpServers"]) == ["memtomem"]
+        server = bundle["mcpServers"]["memtomem"]
+        commands = [s for s in self._guide_spans() if s.startswith("openclaw mcp set")]
+        assert len(commands) == 1, commands
+        argv = shlex.split(commands[0])
+        assert len(argv) == 5, argv
+        assert argv[:4] == ["openclaw", "mcp", "set", "memtomem"]
+        extras = self._contract_extras()
+        plain = re.compile(rf"memtomem\[{re.escape(','.join(extras))}\]==[^\s]+")
+        assert sum(1 for a in server["args"] if plain.fullmatch(a)) == 1, server["args"]
+        korean = f"memtomem[{','.join([*extras, 'korean'])}]==<version>"
+        expected = {
+            **server,
+            "args": [korean if plain.fullmatch(a) else a for a in server["args"]],
+        }
+        assert json.loads(argv[4]) == expected
+
     def test_the_repair_checks_both_warnings_before_the_rebuild(self) -> None:
         text = _read(_KOREAN_GUIDE)
         repair = text.split("## Repair the index", 1)[1]

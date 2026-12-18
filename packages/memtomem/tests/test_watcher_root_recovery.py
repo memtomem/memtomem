@@ -16,10 +16,15 @@ from memtomem.indexing.watcher import FileWatcher
 
 
 async def _wait_for_index(
-    components, path: Path, text: str, *, touch_until_indexed: bool = False
+    components,
+    path: Path,
+    text: str,
+    *,
+    touch_until_indexed: bool = False,
+    timeout: float = 4.0,
 ) -> bool:
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + 4.0
+    deadline = loop.time() + timeout
     next_touch = loop.time() + 0.25
     while loop.time() < deadline:
         chunks = await components.storage.list_chunks_by_source(path)
@@ -98,6 +103,8 @@ async def test_recovers_a_deleted_root_when_its_identity_is_reused(
     if backend == "native" and Observer is PollingObserver:
         pytest.skip("watchdog has no native observer on this platform")
 
+    native = backend == "native"
+    native_wait = 20.0 if native else 4.0
     comp, root = bm25_only_components
     root = root.resolve()
     assert root.parent == tmp_path.resolve()
@@ -137,9 +144,14 @@ async def test_recovers_a_deleted_root_when_its_identity_is_reused(
         control = root / "control.md"
         control.write_text("# Control\n\nIndexed before deletion.\n", encoding="utf-8")
         # A native reader can report that its thread started before its OS
-        # subscription is armed. Retry real changes within the same deadline.
+        # subscription is armed, and may never deliver changes made in the first
+        # seconds after it starts (#3979). Retry real changes, for longer when native.
         assert await _wait_for_index(
-            comp, control, "Indexed before deletion.", touch_until_indexed=backend == "native"
+            comp,
+            control,
+            "Indexed before deletion.",
+            touch_until_indexed=native,
+            timeout=native_wait,
         )
 
         shutil.rmtree(root)
@@ -161,7 +173,11 @@ async def test_recovers_a_deleted_root_when_its_identity_is_reused(
         live = root / "live.md"
         live.write_text("# Live\n\nCreated after watch recovery.\n", encoding="utf-8")
         assert await _wait_for_index(
-            comp, live, "Created after watch recovery.", touch_until_indexed=backend == "native"
+            comp,
+            live,
+            "Created after watch recovery.",
+            touch_until_indexed=native,
+            timeout=native_wait,
         )
     finally:
         await watcher.stop()
