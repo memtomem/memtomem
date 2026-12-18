@@ -16,7 +16,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   starts the server and is not updated keeps launching 0.7.18.** This release delivers Claude
   `0.5.57`, Codex `0.3.56`, `memtomem-automation` `0.3.33`, OpenCode `0.3.49`, Hermes
   `0.1.36`, Antigravity `0.2.33`, Cursor `0.1.10`, OpenClaw `0.1.12` and Kimi `0.2.44`, a
-  skills bundle that starts no server. The Hermes memory provider stays `0.2.3`. The Hermes
+  skills bundle that starts no server, and the Hermes memory provider `0.2.4`, whose README
+  changed. The Hermes
   catalog entries install a pinned commit, so `hermes plugins install` keeps installing what
   that commit carries until the catalog moves its pin. npm serves OpenCode `0.3.49` only
   after its own tagged release. No Claude plugin directory release is made with 0.8.0, so
@@ -30,6 +31,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 - **Manual MCP registrations and any other entry that launches an exact release keep serving
   that release: move its pin to 0.8.0.** See 0.7.16's Upgrading notes for which entries this
   covers.
+- **langchain-memtomem users: upgrade it together with memtomem, after its 0.2.3 release.**
+  langchain-memtomem 0.2.2 and earlier require `memtomem<0.8`, so they do not install beside
+  0.8.0; an environment with both keeps memtomem at 0.7.18 or fails to resolve. 0.2.3, which
+  accepts `memtomem<0.9` and changes nothing else, is released after 0.8.0 is on PyPI. Until
+  then, leave such an environment on memtomem 0.7.18 and langchain-memtomem 0.2.2. The example
+  notebook 07 installs `langchain-memtomem==0.2.3` and fails until that release is published.
 - **`mem_fetch` no longer goes through `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY` (#2769).**
   On a machine that reaches the internet only through such a proxy, `mem_fetch` now fails to
   connect. It has no proxy setting of its own, and the webhook's `webhook.proxy` does not
@@ -38,6 +45,17 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   (#3980).** They were stored as `project_local`. Until the file is re-indexed, `mem_edit`,
   `mem_delete` and the Web UI edit and delete refuse them and name the fix,
   `mm index --force <file>`; after that they ask for the `project_shared` confirmation.
+- **What 0.8.0 stores differently.** None of these changes the store's schema version, so
+  0.7.18 still opens a store 0.8.0 has used.
+  - Process start tokens in lock and pid files are written as `linux2:` on Linux (#3929).
+    0.8.0 still accepts the `linux:` tokens of processes started by 0.7.18, with the
+    exceptions its Fixed entry lists; restart such a process once if a stop refuses it.
+  - An entry whose text opens with its own `## ` heading gets its `> created:` / `> tags:`
+    lines under that heading (#2762). Entries already written are not moved.
+  - Session write records carry a digest of the chunks they wrote (#3333). Records written
+    by 0.7.18 carry none and are not checked.
+  - The store gains a `deferred_reindexes` table for watcher edits waiting for a retry
+    (#4047).
 - The entries below change what a 0.7.18 caller sees. Each names its entry; read it before
   relying on the old behavior.
   - `mm doctor --mcp-client claude` exits `2` and refuses `--reconcile`, and
@@ -55,7 +73,21 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
     first `User sources` row (#3531).
   - `mem_session_end` can skip its auto-summary with `write context changed` and mark the
     session's provenance incomplete (#3333); a refused edit or delete that holds a file's
-    chunks also marks it incomplete (#3941).
+    chunks also marks it incomplete (#3941), and so does a `mem_add` or `mem_batch_add`
+    cancelled mid-write (#4066).
+  - A project-tier search, recall or timeline from a directory that no longer resolves is
+    refused while any project is registered, where it read every project (#4050).
+  - A user memory directory spelled as another case or Unicode form of a registered project
+    tier is refused for derived writes (#3981); an unresolvable project registration now
+    refuses them with a configuration error instead of an internal one (#4228).
+  - Live collections can report `busy` or `runtime_unavailable` where they reported
+    `not_connected` (#3863), and a Notion connection that answered from outside Notion
+    refuses later searches until you reconnect (#3858).
+  - A rollback without file identity reports `restored_unverified` /
+    `"rolled_back_unverified"` instead of a verified restore or a retryable error (#4057).
+  - A cancelled `mem_candidate_review`, `mem_scratch_promote` or `mem_consolidate_apply`
+    whose entry was written leaves the candidate `write_uncertain`, the scratch entry
+    promoted, or the consolidation closed, instead of ready to run again (#4198).
 
 ### Added
 
@@ -110,8 +142,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   blocked every other request, a second reachable address was never tried, and a hostname
   certificate failed behind an `HTTPS_PROXY`. It now uses the connection layer webhooks use:
   the lookup runs without blocking, the whole answer is refused if any address is private or
-  reserved, allowed addresses are tried in turn, and every redirect is checked at the socket
-  that opens it. `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` are no longer used;
+  reserved, the allowed addresses are raced with a short stagger and the first connection
+  wins, and every redirect is checked at the socket that opens it. `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` are no longer used;
   `SSL_CERT_FILE` and `SSL_CERT_DIR` still are. Hosts under `.localhost` and a URL with an
   invalid port are refused before connecting.
 
@@ -602,8 +634,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 - **The README links an install-free browser demo of the Web UI (#4133).** The demo at
   memtomem.github.io/memtomem runs the same Web UI over synthetic notes: search, adding a
-  memory and editing tags work in the page, other changes are refused, and a reload starts
-  over.
+  memory, editing tags and deleting work in the page, other changes are refused, and a reload
+  starts over.
 
 ## [0.7.18] — 2026-12-14
 

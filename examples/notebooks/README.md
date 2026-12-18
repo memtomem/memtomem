@@ -60,7 +60,7 @@ the notebooks' saved outputs. It does not test an actual AI client or paid API.
 
 ```bash
 uv venv .venv
-uv pip install --python .venv/bin/python "memtomem[langgraph]==0.8.0" "langchain-memtomem==0.2.1" jupyterlab ipykernel
+uv pip install --python .venv/bin/python "memtomem[langgraph]==0.8.0" "langchain-memtomem==0.2.3" jupyterlab ipykernel
 uv run --python .venv/bin/python --no-project jupyter lab
 ```
 
