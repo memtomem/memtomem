@@ -68,13 +68,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
     pairs were left out (#3408, #3394).
   - `mm init` asks about an embedding reset right after saving the config, before MCP
     registration, and rebuilds the keyword index when the tokenizer changes; a script that
-    answers its prompts in order should check the new order (#4089).
+    answers its prompts in order should check the new order (#4089). After a reset it
+    confirmed, `mm index --force` runs instead of refusing until
+    `mm embedding-reset --mode apply-current` (#4077).
   - `mem_status` and `mm status` list the directory new memories are written to as its own
     first `User sources` row (#3531).
   - `mem_session_end` can skip its auto-summary with `write context changed` and mark the
     session's provenance incomplete (#3333); a refused edit or delete that holds a file's
     chunks also marks it incomplete (#3941), and so does a `mem_add` or `mem_batch_add`
-    cancelled mid-write (#4066).
+    cancelled mid-write (#4066). Cancelling `mem_session_end` waits for its archive to be
+    indexed, so the summary stays out of default search (#3346).
   - A project-tier search, recall or timeline from a directory that no longer resolves is
     refused while any project is registered, where it read every project (#4050).
   - A user memory directory spelled as another case or Unicode form of a registered project
@@ -89,13 +92,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
     whose entry was written leaves the candidate `write_uncertain`, the scratch entry
     promoted, or the consolidation closed, instead of ready to run again (#4198).
   - A server or watcher whose store another process moved to a different embedding model
-    refuses its vector writes and enters degraded mode, where it kept writing (#3294).
+    refuses its vector writes and enters degraded mode (#3294). It used to keep writing
+    when the policy and dimension were unchanged, and to fail with a raw error otherwise.
   - `mem_embedding_reset(mode="revert_to_stored")` succeeds when the configured provider is
     `none`, where it was always refused (#4094).
   - On Windows, `mm web stop` refuses, or withholds `taskkill`, when `web.json` no longer
     names the pid it pinned (#3927).
+  - `mm mem init --scope project_local` refuses to register the tier when `.git` disappears
+    while it runs, where it registered it without its `.gitignore` guard (#3836).
   - Entries that replace a traceback, a hang or a raw error with a message, such as
-    `mm mem init`'s new refusals (#3836), are not repeated here.
+    `mm mem init` on a non-UTF-8 or FIFO `.gitignore` (#3836), are not repeated here.
 
 ### Added
 
