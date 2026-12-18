@@ -800,6 +800,27 @@ def test_a_leftover_record_refuses_until_reconnect(monkeypatch, vault, tmp_path,
     assert len(calls) == 1
 
 
+def test_a_leftover_directory_refuses_like_windows_reports_it(monkeypatch, vault, tmp_path):
+    # Windows answers an exclusive create over a directory with an access error, not
+    # FileExistsError; the leftover must still read as unconfirmed, not as a broken dir.
+    calls = notion_wire(monkeypatch)
+    record = {"access_token": "testtoken", "client_id": "first"}
+    credentials.replace("notion", record)
+    credentials._unconfirmed_path("notion", record).mkdir()
+    real_open = credentials.os.open
+
+    def windows_open(path, flags, *args):
+        if str(path).endswith(".unconfirmed") and credentials.os.path.isdir(path):
+            raise PermissionError(errno.EACCES, "Access is denied")
+        return real_open(path, flags, *args)
+
+    monkeypatch.setattr(credentials.os, "open", windows_open)
+    result = mcp_search("notion")
+    assert result["code"] == "unsupported_scope"
+    assert result["error"].startswith("memtomem cannot confirm")
+    assert calls == []
+
+
 def _no_refresh(monkeypatch):
     client = httpx.Client
     monkeypatch.setattr(

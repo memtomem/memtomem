@@ -271,6 +271,10 @@ def begin_search(collection: str, record: dict) -> None:
     then not sent. Call it under :func:`search_lock`, and not from a worker thread, so that a
     cancelled caller cannot leave the change behind after the lock is released.
     """
+    # Look first: an exclusive create over an existing directory fails with
+    # FileExistsError on POSIX but with another error on Windows, which would report a
+    # leftover record as an unusable runtime directory.
+    check_unconfirmed(collection, record)
     path = _unconfirmed_path(collection, record)
     try:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
