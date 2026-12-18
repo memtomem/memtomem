@@ -1833,6 +1833,14 @@ _PRIOR_RELEASE_MENTIONS: tuple[tuple[str, str | None, str], ...] = (
         "0.7.8 and earlier also offered them",
         "last release with the context write tools on MCP",
     ),
+    *(
+        (path, fragment, "last release whose onnx extra permits huggingface-hub below 1.20")
+        for path, fragment in (
+            ("packages/memtomem-hermes-plugin/README.md", "memtomem 0.7.18 and older declare"),
+            ("packages/memtomem-hermes-plugin/README.md", "pins memtomem 0.7.18 or older"),
+            ("docs/guides/configuration.md", "(memtomem 0.7.18 and older declare"),
+        )
+    ),
     # The harvest workflow's tool-absent stop, in its source and every rendered skill.
     *(
         (path, "memtomem 0.7.2 or later", "floor for mem_update_coverage")

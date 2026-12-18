@@ -5,6 +5,17 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Upgrading
+
+- **`memtomem[onnx]` now needs `huggingface-hub` 1.20 or later (#3369).** The `onnx` extra
+  declares `huggingface-hub>=1.20,<2` instead of `>=0.20,<2`, so an environment that cannot
+  resolve `huggingface-hub` 1.20 or later can no longer install `memtomem[onnx]`. 1.20.0 is the
+  first release that honours `HF_HUB_DISABLE_IMPLICIT_TOKEN` before it opens a saved Hugging
+  Face login. With the floor in the extra, the Hermes plugin's launch line goes back to the
+  shared one and drops `--with "huggingface-hub>=1.20"`. A manual Hermes `mcp_servers` entry
+  that pins memtomem 0.7.18 or older keeps that `--with` (or adds it): those releases declare
+  the lower floor.
+
 ### Added
 
 - **`mem_entity_graph` shows what an entity is connected to, and how two entities are

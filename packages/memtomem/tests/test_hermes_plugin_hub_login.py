@@ -10,9 +10,9 @@ holding a saved login, and nothing of the parent's Hugging Face or XDG settings,
 login or ``HF_TOKEN`` on the machine running the tests cannot decide a case.
 
 This pins header construction with the huggingface-hub installed here. Two things it does
-not show are measured against a launched server instead: that the launch line's ``--with``
-floor makes uv resolve a huggingface-hub new enough to skip the read (releases before
-1.20.0 open the saved login even with the flag set), and what the HTTP transport adds.
+not show are measured against a launched server instead: that the ``onnx`` extra's floor
+makes uv resolve a huggingface-hub new enough to skip the read (releases before 1.20.0
+open the saved login even with the flag set), and what the HTTP transport adds.
 """
 
 from __future__ import annotations

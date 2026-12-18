@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 import yaml
 from packaging.requirements import Requirement
+from packaging.specifiers import SpecifierSet
 from packaging.utils import canonicalize_name
 
 
@@ -315,19 +316,22 @@ def test_hermes_plugin_matches_contract() -> None:
     # Also pinned here: huggingface-hub 1.20.0 is the first release that checks
     # HF_HUB_DISABLE_IMPLICIT_TOKEN before it opens a saved login (with the flag set and
     # an unreadable token file, 1.19.0 raised PermissionError and 1.20.0 did not). A
-    # lower floor brings back the read the flag is there to prevent.
-    hub_floor = "huggingface-hub>=1.20"
-    assert contract["hermes"]["hub_floor"] == hub_floor
-    requirement = f"memtomem[{','.join(core['mcp_extras'])}]=={core['version']}"
-    launch_args = [
-        "--python",
-        "3.12",
-        "--from",
-        requirement,
-        "--with",
-        hub_floor,
-        "memtomem-server",
+    # lower floor brings back the read the flag is there to prevent. The floor is the
+    # onnx extra's own requirement, which the launch line's `--from` installs, so it is
+    # compared whole: one requirement, on every platform, with exactly this range.
+    assert core["mcp_extras"] == ["onnx"]
+    with (_ROOT / "packages/memtomem/pyproject.toml").open("rb") as handle:
+        onnx = tomllib.load(handle)["project"]["optional-dependencies"]["onnx"]
+    hub = [
+        parsed
+        for parsed in map(Requirement, onnx)
+        if canonicalize_name(parsed.name) == "huggingface-hub"
     ]
+    assert len(hub) == 1, onnx
+    assert hub[0].marker is None and hub[0].url is None and not hub[0].extras, hub[0]
+    assert hub[0].specifier == SpecifierSet(">=1.20,<2"), hub[0]
+    requirement = f"memtomem[{','.join(core['mcp_extras'])}]=={core['version']}"
+    launch_args = ["--python", "3.12", "--from", requirement, "memtomem-server"]
 
     manifest = _json("packages/memtomem-hermes-plugin/plugin.json")
     assert manifest["$schema"] == "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json"
@@ -357,8 +361,7 @@ def test_hermes_plugin_matches_contract() -> None:
     # one elsewhere passes a whole-file `in`. Each line is compared whole with the line
     # the argument list spells, so the order, the shell quoting and anything else on the
     # line are part of the comparison: uvx passes an option written after
-    # `memtomem-server` to the server, and a POSIX shell reads an unquoted `>=1.20` as a
-    # redirection. Either way the huggingface-hub floor would not apply.
+    # `memtomem-server` to the server, and an unquoted requirement is the shell's to read.
     # The Korean entry is the same launch with the korean extra added.
     korean_requirement = f"memtomem[{','.join([*core['mcp_extras'], 'korean'])}]=={core['version']}"
     korean_args = [korean_requirement if arg == requirement else arg for arg in launch_args]
@@ -531,9 +534,9 @@ def test_openclaw_bundle_matches_contract() -> None:
         "categories": ["memory"],
     }
     # Both hosts start the server in the plugin directory, where it would otherwise read
-    # ~/.env, so the bundle shares the Hermes launch env except for the one key that
-    # answers a Hermes catalog rule (no saved Hugging Face login), and its launch line
-    # carries no huggingface-hub floor. No Agent Plugins `type` key either.
+    # ~/.env, so the bundle shares the Hermes launch, args and env, except for the one env
+    # key that answers a Hermes catalog rule (no saved Hugging Face login). No Agent
+    # Plugins `type` key either.
     hermes_server = _json("packages/memtomem-hermes-plugin/mcp.json")["mcpServers"]["memtomem"]
     hermes_only = {"HF_HUB_DISABLE_IMPLICIT_TOKEN"}
     assert hermes_only <= set(hermes_server["env"])
@@ -542,6 +545,7 @@ def test_openclaw_bundle_matches_contract() -> None:
         "args": ["--python", "3.12", "--from", requirement, "memtomem-server"],
         "env": {k: v for k, v in hermes_server["env"].items() if k not in hermes_only},
     }
+    assert expected_server["args"] == hermes_server["args"]
     assert _json("packages/memtomem-openclaw-bundle/.mcp.json") == {
         "mcpServers": {"memtomem": expected_server}
     }
