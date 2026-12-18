@@ -54,6 +54,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **Turning off or replacing a local or fastembed reranker waits at most 5 s for the old
+  reranker to close (#3102).** A rerank that hits `rerank.timeout_s` keeps running in native code, and
+  closing that reranker waits for it to end, with no upper bound when the inference is stuck.
+  `mem_config(key="rerank.enabled", ...)` and a config hot reload waited for that close —
+  `mem_config` holding the rerank toggle lock, so later toggles queued behind it — and saving
+  rerank settings in the Web UI waited for it until the request's 60 s timeout, holding the Web
+  config lock. They now wait at most 5 s for the close of the reranker being retired; past
+  that, a warning is logged and the close goes on in the background. Searches used the new
+  setting either way. Shutdown still waits for the close.
+
 - **On Linux 5.11 and later, the process start token no longer depends on the reader's time
   namespace (#3929).** The kernel reports a process's start time (`/proc/<pid>/stat` field 22)
   shifted by the *reading* process's boottime offset. So `mm web stop`, `mm daemon stop` and
