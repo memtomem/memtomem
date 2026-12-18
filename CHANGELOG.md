@@ -54,6 +54,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **Turning off or replacing a local or fastembed reranker waits at most 5 s for the old
+  reranker to close (#3102).** A rerank that hits `rerank.timeout_s` keeps running in native
+  code, and closing that reranker waits for it to end, with no upper bound when the inference
+  is stuck. `mem_config(key="rerank.enabled", ...)` and a config hot reload waited for that
+  close — `mem_config` holding the rerank toggle lock, so later toggles queued behind it — and
+  saving rerank settings in the Web UI waited for it until the request's 60 s timeout, holding
+  the Web config lock. They now wait at most 5 s for the close of the reranker being retired; past
+  that, a warning is logged and the close goes on in the background. Searches used the new
+  setting either way. Shutdown still waits for the close.
+
 - **An append whose directory was replaced while it waited for its lock is refused instead of
   written (#4162).** The append's adjacent lock (`.<name>.lock`) is opened before the wait for
   it. A parent directory renamed away and replaced during that wait left the lock in the moved
