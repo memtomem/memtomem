@@ -3889,6 +3889,13 @@ def _portable_path_str(p: Path | str | os.PathLike[str]) -> str:
     inputs are also passed through unchanged. ``$HOME`` lookup
     failures (rare; bare-bones containers without ``HOME``) fall
     through to the absolute form.
+
+    The ``$HOME`` prefix must match case-sensitively. ``relative_to`` folds
+    case on Windows, but a directory whose parent has per-directory case
+    sensitivity can have a case-only sibling of ``$HOME`` that is a different
+    directory, and ``~/...`` would expand to ``$HOME``'s own on reload (#4145).
+    The drive (``C:`` or ``\\\\server\\share``) is still compared without
+    case, since drive letters and share names are case-insensitive.
     """
     p_str = os.fspath(p)
     if p_str.startswith("~"):
@@ -3903,6 +3910,11 @@ def _portable_path_str(p: Path | str | os.PathLike[str]) -> str:
     try:
         rel = p_path.relative_to(home)
     except ValueError:
+        return p_str
+    if (
+        p_path.drive.casefold() != home.drive.casefold()
+        or p_path.parts[1 : len(home.parts)] != home.parts[1:]
+    ):
         return p_str
     rel_str = rel.as_posix()
     if rel_str in ("", "."):
