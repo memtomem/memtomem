@@ -21,6 +21,7 @@ every ``upsert_chunks`` caller state which of the two it is.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
 
 from memtomem.tools.entity_extraction import extract_entities
@@ -131,26 +132,37 @@ async def sync_entities_for_chunks(
     # would trip the foreign key and roll back the chunk write that did succeed.
     # The winning process writes that content's entities under the surviving id.
     persisted = await storage.filter_persisted_chunk_ids([str(c.id) for c in chunks])
+    if not persisted:
+        return 0
 
-    written = 0
+    extracted_by_id: dict[str, list[dict]] = {}
     for chunk in chunks:
         chunk_id = str(chunk.id)
         if chunk_id not in persisted:
             continue
-        entities = extract_entities(chunk.content)
-        if not entities:
-            await storage.delete_entities_for_chunk(chunk_id)
-            continue
-        written += await storage.upsert_entities(
-            chunk_id,
-            [
-                {
-                    "entity_type": e.entity_type,
-                    "entity_value": e.entity_value,
-                    "confidence": e.confidence,
-                    "position": e.position,
-                }
-                for e in entities
-            ],
-        )
+        extracted_by_id[chunk_id] = [
+            {
+                "entity_type": e.entity_type,
+                "entity_value": e.entity_value,
+                "confidence": e.confidence,
+                "position": e.position,
+            }
+            for e in extract_entities(chunk.content)
+        ]
+
+    if not extracted_by_id:
+        return 0
+
+    if hasattr(storage, "replace_entities_batch"):
+        return await storage.replace_entities_batch(list(extracted_by_id.items()))
+
+    use_txn = hasattr(storage, "transaction") and not getattr(storage, "_in_transaction", False)
+    txn = storage.transaction() if use_txn else nullcontext()
+    written = 0
+    async with txn:
+        for chunk_id, entity_rows in extracted_by_id.items():
+            if not entity_rows:
+                await storage.delete_entities_for_chunk(chunk_id)
+                continue
+            written += await storage.upsert_entities(chunk_id, entity_rows)
     return written

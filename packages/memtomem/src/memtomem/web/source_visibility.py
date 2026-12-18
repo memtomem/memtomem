@@ -18,6 +18,7 @@ reason and the union is still counted once.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -83,3 +84,14 @@ async def load_source_visibility(
         project_memory_dirs=project_memory_dirs,
         resolved_project_roots=resolved_roots,
     )
+
+
+def stat_file_sizes(paths: Sequence[Path | str]) -> list[int | None]:
+    """Return ``st_size`` for each path (or ``None`` on ``OSError``), for thread offload."""
+    sizes: list[int | None] = []
+    for p in paths:
+        try:
+            sizes.append(Path(p).stat().st_size)
+        except OSError:
+            sizes.append(None)
+    return sizes

@@ -703,11 +703,15 @@ _TRANSACTION_SITES = {
     "server/tools/consolidation.py": [True],
     # Tag rename, delete and merge, writer before the tag lock (#3182).
     "services/tag_management.py": [True, True, True],
+    # Batch hold/release writes in hold_orphans (#3112).
+    "storage/orphan_detect.py": [False],
     "storage/sqlite_backend.py": [False],
     # Each chunk's tag write after the extraction (#3181).
     "tools/auto_tag.py": [True],
     "tools/consolidation_engine.py": [True],
     "tools/entity_backfill.py": [False],
+    # Fallback standalone batch transaction when replace_entities_batch is absent (#3112).
+    "tools/entity_sync.py": [False],
     "tools/export_import.py": [True],
     # auto_archive, auto_expire, auto_promote (#3110).
     "tools/policy_engine.py": [True, True, True],
