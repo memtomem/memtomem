@@ -67,9 +67,11 @@ from memtomem.storage.sqlite_helpers import resolve_path
 from memtomem.storage.orphan_detect import RetainRule
 from memtomem.tools.entity_sync import sync_entities_for_chunks
 from memtomem.tools.memory_writer import (
+    SourcePathChangedError,
     SourceRemovedError,
     SourceReplacedError,
     WrittenSource,
+    open_bound_descriptor,
     open_written,
 )
 from memtomem.indexing.dir_stats import (  # noqa: F401
@@ -346,18 +348,61 @@ def _read_regular_descriptor(
     return data, info
 
 
-def _read_source_bytes(path: str | Path, *, expected: os.stat_result | None = None) -> bytes:
+def _read_source_bytes(
+    path: str | Path,
+    *,
+    expected: os.stat_result | None = None,
+    bound_to: Path | None = None,
+) -> bytes:
     """Read the source at ``path`` without waiting on a pipe, no further than the limit.
 
     A symlink is followed. With ``expected``, a different file raises
     :class:`SourceRelinkedError` before the read. Raises ``OSError`` where the path does not open or
     read, :class:`_SourceNotRegular` or :class:`_SourceTooLarge`.
+
+    ``expected`` is compared by ``os.path.samestat``, which says nothing where a
+    filesystem reports no inode (``st_ino == 0``): any two files on the device
+    are the same file to it (#4206). There, when ``bound_to`` is given, the file
+    is opened by :func:`open_bound_descriptor` under that path, the resolution
+    the pass judged, so that a link standing on the path only while it is opened
+    is refused (:class:`SourceRelinkedError`) instead of read. Where the platform
+    can neither walk nor name a descriptor that open is the one by path, and
+    that exposure remains. ``samestat`` still runs on the descriptor.
     """
-    descriptor = os.open(path, _SOURCE_READ_FLAGS)
+    if expected is None or expected.st_ino != 0 or bound_to is None:
+        descriptor = os.open(path, _SOURCE_READ_FLAGS)
+        try:
+            return _read_regular_descriptor(descriptor, expected=expected)[0]
+        finally:
+            os.close(descriptor)
+    return _read_bound_source_bytes(path, expected, bound_to)
+
+
+def _read_bound_source_bytes(path: str | Path, expected: os.stat_result, bound_to: Path) -> bytes:
+    """:func:`_read_source_bytes` for a source with no inode: the open is bound to ``bound_to``.
+
+    Whatever else goes wrong with the open or the read is read in the light of
+    the path: when ``path`` no longer resolves to ``bound_to``, the failure (a
+    missing file, a directory, a refused read) belongs to the path the pass
+    judged, which the source no longer names. That is a relink, not a property
+    of the source, so no absence or read-error hold is put on a source that is
+    there. When it still resolves to ``bound_to`` the failure is raised as it is.
+    """
     try:
-        return _read_regular_descriptor(descriptor, expected=expected)[0]
-    finally:
-        os.close(descriptor)
+        try:
+            descriptor = open_bound_descriptor(bound_to)
+        except SourcePathChangedError as exc:
+            raise SourceRelinkedError("Source path changed while it was opened; retry") from exc
+        try:
+            return _read_regular_descriptor(descriptor, expected=expected)[0]
+        finally:
+            os.close(descriptor)
+    except SourceRelinkedError:
+        raise
+    except (OSError, _SourceNotRegular, _SourceTooLarge) as exc:
+        if _decision_path(Path(path)) != bound_to:
+            raise SourceRelinkedError("Source path changed while it was read; retry") from exc
+        raise
 
 
 def _source_still_holds(path: Path, content: str) -> bool:
@@ -3069,7 +3114,8 @@ class IndexEngine:
         try:
             if opened is None:
                 content = _decoded_source(
-                    _read_source_bytes(file_path, expected=stat_result), file_path.name
+                    _read_source_bytes(file_path, expected=stat_result, bound_to=guard_path),
+                    file_path.name,
                 )
             else:
                 content = _opened_text(opened, file_path.name)

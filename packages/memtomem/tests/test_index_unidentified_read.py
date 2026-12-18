@@ -1,0 +1,491 @@
+"""An index read stays on the file it judged where the filesystem reports no inode (#4206).
+
+``_read_regular_descriptor`` compares the opened descriptor with the ``stat`` taken
+before the exclusion check by ``os.path.samestat``. A filesystem that answers
+``st_ino == 0`` (some FUSE and SMB mounts) makes that ``st_dev == st_dev``: two
+different files on one device compare equal, so a link that is in place only while
+the file is opened was read as the file itself. The pass then stored the other
+file's text under this source, or removed this source's rows when the other file
+was empty.
+
+Inode 0 is injected: ``Path.stat`` as ``_index_file`` calls it and ``os.fstat`` as
+``_read_regular_descriptor`` calls it answer ``st_ino == 0``. The swaps are made
+*inside* the ``os.open`` call, so a check that resolves the path before and after
+the open (``memory_writer._open_same_file``) does not see them; holding the link
+across the whole read would let that check pass these tests.
+"""
+
+from __future__ import annotations
+
+import os
+import stat as stat_module
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+import memtomem.indexing.engine as engine_mod
+import memtomem.tools.memory_writer as writer_mod
+from memtomem.indexing.engine import SourceRelinkedError
+from memtomem.storage.sqlite_helpers import norm_path
+from test_index_relinked_midflight import _A, _B, _contents_under, _reason_under, _temporary_link
+
+_SOURCE_MISSING = "source_missing"
+
+
+def _vectors(texts, **_):
+    return [[0.1] * 1024 for _ in texts]
+
+
+@pytest.fixture
+def engine(components):
+    """A real store with a stub embedder of positive dimension (receipts need vectors)."""
+    embedder = AsyncMock()
+    embedder.embed_texts = AsyncMock(side_effect=_vectors)
+    embedder.dimension = 1024
+    components.index_engine._embedder = embedder
+    return components.index_engine
+
+
+class _NoInode:
+    """A ``stat`` result of a filesystem that does not report inodes."""
+
+    st_ino = 0
+
+    def __init__(self, info: os.stat_result) -> None:
+        self._info = info
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._info, name)
+
+
+def _inodeless(monkeypatch, path: Path, *, zero: bool = True, before=None, after=None):
+    """Make the pass's read of ``path`` run on a filesystem with no inode numbers.
+
+    ``before`` runs once ahead of the pass's locked ``stat`` of ``path``, ``after``
+    once as it returns. ``path`` is compared by its resolution, which is what
+    ``index_file`` hands ``_index_file``. ``zero=False`` keeps the real inodes and
+    only runs the hooks. Returns a function that switches all of it off.
+    """
+    judged = Path(os.path.realpath(path))
+    real_stat = Path.stat
+    real_fstat = os.fstat
+    fired: list[bool] = []
+    on = [True]
+
+    def stat(self, *args, **kwargs):
+        if not on[0] or self != judged or sys._getframe(1).f_code.co_name != "_index_file":
+            return real_stat(self, *args, **kwargs)
+        first = not fired
+        fired.append(True)
+        if first and before is not None:
+            before()
+        info = real_stat(self, *args, **kwargs)
+        if first and after is not None:
+            after()
+        return _NoInode(info) if zero else info
+
+    def fstat(fd):
+        info = real_fstat(fd)
+        if on[0] and sys._getframe(1).f_code.co_name == "_read_regular_descriptor":
+            return _NoInode(info)
+        return info
+
+    monkeypatch.setattr(Path, "stat", stat)
+    if zero:
+        monkeypatch.setattr(os, "fstat", fstat)
+
+    def stop() -> None:
+        on[0] = False
+
+    return stop
+
+
+def _link_inside_open(
+    monkeypatch, swap: Path, target: Path, *, opened: Path, component: str
+) -> list[str]:
+    """Put a link at ``swap`` for the duration of one ``os.open``, and only that.
+
+    ``opened`` is the path an open by path is given; ``component`` is the name a
+    walk by descriptor opens under a directory descriptor. Every argument is
+    forwarded, ``dir_fd`` included. Returns the opens it injected into.
+    """
+    calls: list[str] = []
+    real_open = os.open
+    opened_str = str(Path(os.path.realpath(opened)))
+
+    def opener(path, *args, **kwargs):
+        name = os.fsdecode(path)
+        hit = name == component if kwargs.get("dir_fd") is not None else name == opened_str
+        if not hit or calls:
+            return real_open(path, *args, **kwargs)
+        calls.append(name)
+        with _temporary_link(swap, target):
+            return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", opener)
+    return calls
+
+
+async def _indexed(engine, path: Path, text: str) -> None:
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    stats = await engine.index_file(path)
+    assert not stats.errors, stats.errors
+    assert stats.indexed_chunks > 0
+
+
+def _can_name_descriptors(tmp_path: Path) -> bool:
+    probe = tmp_path / "probe"
+    probe.write_bytes(b"x")
+    descriptor = os.open(probe, os.O_RDONLY)
+    try:
+        return writer_mod._descriptor_path(descriptor) is not None
+    finally:
+        os.close(descriptor)
+
+
+@pytest.fixture(params=["walk", "descriptor-path"])
+def binding(request, monkeypatch, tmp_path):
+    """The two ways an open is bound to a path: by walk, or by the descriptor's own name."""
+    if request.param == "descriptor-path":
+        if not _can_name_descriptors(tmp_path):
+            pytest.skip("this platform cannot name an open descriptor")
+        monkeypatch.setattr(writer_mod, "_WALKS", False)
+    elif not writer_mod._WALKS:
+        pytest.skip("this platform does not walk by descriptor")
+    return request.param
+
+
+# ---- the swap inside the open ----------------------------------------------------
+
+
+@pytest.mark.requires_symlinks
+@pytest.mark.parametrize("target_text", [_B, ""], ids=["other-text", "empty-target"])
+@pytest.mark.parametrize("where", ["leaf", "parent"])
+async def test_link_only_inside_the_open_is_refused(
+    components, engine, memory_dir, monkeypatch, binding, where, target_text
+):
+    storage = components.storage
+    if where == "leaf":
+        a, b = memory_dir / "a.md", memory_dir / "b.md"
+        b.write_text(target_text, encoding="utf-8")
+        swap, target, component = a, b, "a.md"
+    else:
+        a = memory_dir / "sub" / "a.md"
+        other = memory_dir / "other"
+        other.mkdir()
+        (other / "a.md").write_text(target_text, encoding="utf-8")
+        b = other / "a.md"
+        swap, target, component = a.parent, other, "sub"
+    await _indexed(engine, a, _A)
+    engine._config.exclude_patterns = [f"**/{b.parent.name}/{b.name}"]
+    assert engine.is_excluded(b)
+    key, b_key = norm_path(a), norm_path(b)
+    before = _contents_under(storage, key)
+    assert before
+    _inodeless(monkeypatch, a)
+    injected = _link_inside_open(monkeypatch, swap, target, opened=a, component=component)
+
+    # ``lock_held``: Windows cannot rename a parent with the sidecar lock open in it.
+    with pytest.raises(SourceRelinkedError):
+        await engine.index_file(a, force=True, lock_held=True)
+
+    assert len(injected) == 1
+    assert not swap.is_symlink()
+    assert _contents_under(storage, key) == before
+    assert _contents_under(storage, b_key) == []
+    assert _reason_under(storage, key) is None
+
+
+async def test_a_descriptor_that_names_another_file_is_refused(
+    components, engine, memory_dir, monkeypatch
+):
+    """The descriptor-path binding without a link: what the descriptor says it holds decides."""
+    a, b = memory_dir / "a.md", memory_dir / "b.md"
+    b.write_text("", encoding="utf-8")
+    await _indexed(engine, a, _A)
+    before = _contents_under(components.storage, norm_path(a))
+    _inodeless(monkeypatch, a)
+    monkeypatch.setattr(writer_mod, "_WALKS", False)
+    monkeypatch.setattr(writer_mod, "_descriptor_path", lambda fd: str(b))
+
+    with pytest.raises(SourceRelinkedError):
+        await engine.index_file(a, force=True)
+
+    assert _contents_under(components.storage, norm_path(a)) == before
+
+
+async def test_a_descriptor_that_cannot_be_named_reads_unbound(
+    components, engine, memory_dir, monkeypatch
+):
+    """The stated limit: with neither a walk nor a name, the read is the one by path (as before)."""
+    a = memory_dir / "a.md"
+    await _indexed(engine, a, _A)
+    a.write_text(_A.replace("falcon", "kestrel"), encoding="utf-8")
+    _inodeless(monkeypatch, a)
+    monkeypatch.setattr(writer_mod, "_WALKS", False)
+    monkeypatch.setattr(writer_mod, "_descriptor_path", lambda fd: None)
+
+    stats = await engine.index_file(a, force=True)
+
+    assert not stats.errors
+    assert any("kestrel" in text for text in _contents_under(components.storage, norm_path(a)))
+
+
+# ---- what the binding must not change ----------------------------------------------
+
+
+async def test_a_plain_source_is_indexed_without_inodes(
+    components, engine, memory_dir, monkeypatch
+):
+    a = memory_dir / "a.md"
+    await _indexed(engine, a, _A)
+    a.write_text(_A.replace("falcon", "kestrel"), encoding="utf-8")
+    _inodeless(monkeypatch, a)
+
+    stats = await engine.index_file(a, force=True)
+
+    assert not stats.errors
+    assert any("kestrel" in text for text in _contents_under(components.storage, norm_path(a)))
+
+
+@pytest.mark.requires_symlinks
+@pytest.mark.parametrize("where", ["leaf", "parent"])
+async def test_a_link_in_place_when_judged_is_indexed_through(
+    components, engine, memory_dir, monkeypatch, where
+):
+    """A link that is there from the pass's first ``stat`` is the file it points at, as without the fix.
+
+    It appears after ``index_file`` resolved the path and before the locked
+    ``stat``, so the pass judges and reads the target under the resolution it
+    took: walking the link's own spelling would refuse it.
+    """
+    storage = components.storage
+    if where == "leaf":
+        a, b = memory_dir / "a.md", memory_dir / "b.md"
+        b.write_text(_B, encoding="utf-8")
+        a.write_text(_A, encoding="utf-8")
+        relink = lambda: (a.unlink(), a.symlink_to(b))  # noqa: E731
+    else:
+        a = memory_dir / "sub" / "a.md"
+        a.parent.mkdir()
+        a.write_text(_A, encoding="utf-8")
+        other = memory_dir / "other"
+        other.mkdir()
+        b = other / "a.md"
+        b.write_text(_B, encoding="utf-8")
+        aside = memory_dir / "sub.aside"
+
+        def relink():
+            a.parent.rename(aside)
+            a.parent.symlink_to(other, target_is_directory=True)
+
+    a_key = norm_path(a)  # taken before the link is in place: the source's own name
+    _inodeless(monkeypatch, a, before=relink)
+
+    stats = await engine.index_file(a, force=True, lock_held=True)
+
+    assert not stats.errors
+    assert any("heron" in text for text in _contents_under(storage, norm_path(b)))
+    assert _contents_under(storage, a_key) == []
+
+
+@pytest.mark.requires_symlinks
+async def test_a_path_that_names_a_missing_file_only_while_judged_is_not_held(
+    components, engine, memory_dir, monkeypatch
+):
+    """The guard's resolution lands on a missing file and the path is restored before the open.
+
+    Opening the judged path would find nothing there, and an absence hold on the
+    live source is what that must not become: the path moved, which is a relink.
+    """
+    storage = components.storage
+    a = memory_dir / "a.md"
+    await _indexed(engine, a, _A)
+    key = norm_path(a)
+    before = _contents_under(storage, key)
+    _inodeless(monkeypatch, a)
+    real_resolve = engine_mod.resolve_path
+    fired: list[bool] = []
+
+    def resolve(path, *args, **kwargs):
+        if Path(path) == a and not fired and sys._getframe(1).f_code.co_name == "_index_file":
+            fired.append(True)
+            with _temporary_link(a, memory_dir / "gone.md"):
+                return real_resolve(path, *args, **kwargs)
+        return real_resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(engine_mod, "resolve_path", resolve)
+
+    with pytest.raises(SourceRelinkedError):
+        await engine.index_file(a, force=True)
+
+    assert fired
+    assert _contents_under(storage, key) == before
+    assert _reason_under(storage, key) is None
+
+
+@pytest.mark.requires_symlinks
+@pytest.mark.parametrize("target", ["directory", "unreadable"])
+async def test_a_path_that_names_something_unreadable_only_while_judged_is_not_held(
+    components, engine, memory_dir, monkeypatch, target
+):
+    storage = components.storage
+    a, other = memory_dir / "a.md", memory_dir / "other.md"
+    await _indexed(engine, a, _A)
+    if target == "directory":
+        other.mkdir()
+    else:
+        if sys.platform == "win32" or (hasattr(os, "geteuid") and os.geteuid() == 0):
+            pytest.skip("a mode of 0 does not stop this user")
+        other.write_text(_B, encoding="utf-8")
+        other.chmod(0)
+    key = norm_path(a)
+    before = _contents_under(storage, key)
+    _inodeless(monkeypatch, a)
+    real_resolve = engine_mod.resolve_path
+    fired: list[bool] = []
+
+    def resolve(path, *args, **kwargs):
+        if Path(path) == a and not fired and sys._getframe(1).f_code.co_name == "_index_file":
+            fired.append(True)
+            with _temporary_link(a, other):
+                return real_resolve(path, *args, **kwargs)
+        return real_resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(engine_mod, "resolve_path", resolve)
+    try:
+        with pytest.raises(SourceRelinkedError):
+            await engine.index_file(a, force=True)
+    finally:
+        if target == "unreadable":
+            other.chmod(0o644)
+
+    assert fired
+    assert _contents_under(storage, key) == before
+    assert _reason_under(storage, key) is None
+
+
+async def _replace_parent_by_a_file(engine, memory_dir: Path, monkeypatch, *, zero: bool):
+    """Index ``sub/a.md``; then ``sub`` becomes a regular file as the pass's ``stat`` returns."""
+    a = memory_dir / "sub" / "a.md"
+    await _indexed(engine, a, _A)
+
+    def swap() -> None:
+        a.parent.rename(memory_dir / "sub.aside")
+        a.parent.write_text("not a directory", encoding="utf-8")
+
+    return a, _inodeless(monkeypatch, a, zero=zero, after=swap)
+
+
+async def test_a_parent_replaced_by_a_file_is_held_by_the_next_pass_as_with_inodes(
+    components, engine, memory_dir, monkeypatch
+):
+    """Without inodes the swap is refused as a relink (POSIX), and the pass after it holds the source."""
+    storage = components.storage
+    a, stop = await _replace_parent_by_a_file(engine, memory_dir, monkeypatch, zero=True)
+    key = norm_path(a)
+    before = _contents_under(storage, key)
+
+    if sys.platform == "win32":
+        # Windows answers ENOENT for a file where a directory should be, and the bound
+        # path still matches: the absence is taken at once, as with inodes.
+        await engine.index_file(a, force=True, lock_held=True)
+    else:
+        with pytest.raises(SourceRelinkedError):
+            await engine.index_file(a, force=True, lock_held=True)
+        assert _contents_under(storage, key) == before
+        assert _reason_under(storage, key) is None
+        stop()
+        await engine.index_file(a, force=True, lock_held=True)
+
+    assert (_reason_under(storage, key), _contents_under(storage, key)) == (
+        _SOURCE_MISSING,
+        before,
+    )
+
+
+async def test_the_same_swap_with_inodes_gives_the_same_hold(
+    components, engine, memory_dir, monkeypatch
+):
+    storage = components.storage
+    a, _ = await _replace_parent_by_a_file(engine, memory_dir, monkeypatch, zero=False)
+    key = norm_path(a)
+    before = _contents_under(storage, key)
+
+    await engine.index_file(a, force=True, lock_held=True)
+
+    assert (_reason_under(storage, key), _contents_under(storage, key)) == (
+        _SOURCE_MISSING,
+        before,
+    )
+
+
+# ---- the comparison that stays ------------------------------------------------------
+
+
+def _fstat_answering(monkeypatch, descriptor: int, **fields) -> None:
+    """Answer ``os.fstat`` of ``descriptor`` (only) with a regular file carrying ``fields``."""
+    info = SimpleNamespace(st_mode=stat_module.S_IFREG | 0o644, st_size=1, **fields)
+    real_fstat = os.fstat
+    monkeypatch.setattr(os, "fstat", lambda fd: info if fd == descriptor else real_fstat(fd))
+
+
+@pytest.mark.parametrize(
+    ("expected", "opened", "refused"),
+    [
+        pytest.param((7, 0), (7, 0), False, id="same-device-no-inode"),
+        pytest.param((7, 0), (8, 0), True, id="other-device-no-inode"),
+        pytest.param((7, 5), (7, 0), True, id="inode-then-none"),
+        pytest.param((7, 0), (7, 5), True, id="none-then-inode"),
+    ],
+)
+def test_the_device_and_a_mixed_answer_are_still_compared(
+    tmp_path, monkeypatch, expected, opened, refused
+):
+    path = tmp_path / "f"
+    path.write_bytes(b"x")
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        _fstat_answering(monkeypatch, descriptor, st_dev=opened[0], st_ino=opened[1])
+        want = SimpleNamespace(st_dev=expected[0], st_ino=expected[1])
+        if refused:
+            with pytest.raises(SourceRelinkedError):
+                engine_mod._read_regular_descriptor(descriptor, expected=want)
+        else:
+            assert engine_mod._read_regular_descriptor(descriptor, expected=want)[0] == b"x"
+    finally:
+        os.close(descriptor)
+
+
+# ---- the primitive --------------------------------------------------------------------
+
+
+@pytest.mark.requires_symlinks
+def test_open_bound_descriptor_refuses_a_link_on_the_path(tmp_path, binding):
+    real, other = tmp_path / "real", tmp_path / "other"
+    real.mkdir()
+    other.mkdir()
+    (real / "f.md").write_text("one", encoding="utf-8")
+    (other / "f.md").write_text("two", encoding="utf-8")
+    key = Path(os.path.realpath(real)) / "f.md"
+
+    descriptor = writer_mod.open_bound_descriptor(key)
+    try:
+        assert os.read(descriptor, 10) == b"one"
+    finally:
+        os.close(descriptor)
+
+    aside = tmp_path / "real.aside"
+    real.rename(aside)
+    real.symlink_to(other, target_is_directory=True)
+    with pytest.raises(writer_mod.SourcePathChangedError):
+        os.close(writer_mod.open_bound_descriptor(key))
+
+
+def test_open_bound_descriptor_leaves_a_missing_file_missing(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        writer_mod.open_bound_descriptor(Path(os.path.realpath(tmp_path)) / "absent.md")

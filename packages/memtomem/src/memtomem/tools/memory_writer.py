@@ -1897,11 +1897,18 @@ def _windows_handle_path(fd: int) -> str | None:
     return buf.value
 
 
-def _read_by_walk(key: Path, *, bounded: bool) -> PreImage:
-    """Read ``key`` by descriptor from the root, following no link.
+def _open_walked_leaf(key: Path) -> int:
+    """A read-only descriptor for ``key``'s leaf, reached by a walk that follows no link.
 
-    For :func:`read_bound_pre_image` (``bounded``, a rewrite's size limit) and
-    :func:`read_for_append` (unbounded: the preflight judges the whole file).
+    The walk starts at the root and opens one component at a time by descriptor,
+    each ``O_NOFOLLOW``, then the leaf ``O_NOFOLLOW`` under the last one. The
+    kernel resolves each name and refuses a link in the same operation, so a
+    link in place only while this runs is refused too. A link or a
+    non-directory on the path raises :class:`SourcePathChangedError`
+    (:func:`_refuse_changed_path`); a missing component raises
+    ``FileNotFoundError``. The leaf is opened ``O_NONBLOCK``, so a pipe there
+    does not wait for a writer, and what it is — a directory included — is for
+    the caller to judge. The caller closes the descriptor.
     """
     try:
         dir_fd = os.open(key.anchor, _O_WALK | _O_DIRECTORY)
@@ -1922,12 +1929,60 @@ def _read_by_walk(key: Path, *, bounded: bool) -> PreImage:
             dir_fd = child
         flags = os.O_RDONLY | _O_NONBLOCK | _O_NOFOLLOW | _O_BINARY
         try:
-            fd = os.open(key.name, flags, dir_fd=dir_fd)
+            return os.open(key.name, flags, dir_fd=dir_fd)
         except OSError as exc:
             _refuse_changed_path(key, exc)
             raise
     finally:
         os.close(dir_fd)
+
+
+def open_bound_descriptor(key: Path) -> int:
+    """A read-only descriptor for the file ``key`` names, or :class:`SourcePathChangedError`.
+
+    For a read that has no inode to compare (#4206): the index pass judged the
+    file at ``key``, a resolution with no link in it, and must read that file or
+    nothing, however briefly a link stands on the path while it is opened.
+
+    - Where :data:`_WALKS`, the descriptor comes from the walk
+      (:func:`_open_walked_leaf`), which refuses a link in the same operation
+      that would have followed it.
+    - Otherwise (no ``dir_fd``, as on Windows) the path is opened, and the path
+      of the file the descriptor holds, asked of the descriptor itself
+      (:func:`_descriptor_path`), must be ``key`` in :func:`_path_form`.
+      **Where the platform cannot name the descriptor the open is not bound**: it
+      is the open by path this stands in for, and a link in place only while it
+      runs, a parent directory included, is not seen. A refusal there would make
+      every file on such a filesystem unreadable; the append read makes the same
+      choice (:func:`_read_append_by_handle`).
+
+    A missing component or leaf raises ``FileNotFoundError`` as an open does; the
+    descriptor's type and size are the caller's to judge. ``key`` must be
+    absolute. The caller closes the descriptor.
+    """
+    if not key.is_absolute():
+        raise SourcePathChangedError(f"{key} is not an absolute path; nothing was read")
+    if _WALKS:
+        return _open_walked_leaf(key)
+    try:
+        fd = _open_read_only(os.fspath(key), 0)
+    except OSError as exc:
+        _refuse_changed_path(key, exc)
+        raise
+    held = _descriptor_path(fd)
+    if held is not None and _path_form(held) != _path_form(str(key)):
+        os.close(fd)
+        raise SourcePathChangedError(f"{key} opened {held}; nothing was read")
+    return fd
+
+
+def _read_by_walk(key: Path, *, bounded: bool) -> PreImage:
+    """Read ``key`` by descriptor from the root, following no link.
+
+    For :func:`read_bound_pre_image` (``bounded``, a rewrite's size limit) and
+    :func:`read_for_append` (unbounded: the preflight judges the whole file).
+    """
+    fd = _open_walked_leaf(key)
     try:
         raw = io.FileIO(fd, "rb", closefd=True)
     except BaseException as exc:
