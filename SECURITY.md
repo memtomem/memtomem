@@ -10,8 +10,8 @@ memtomem is beta (`0.x`); only the latest published minor receives security fixe
 
 | Version | Supported |
 |---------|-----------|
-| 0.7.x   | Yes       |
-| < 0.7   | No        |
+| 0.8.x   | Yes       |
+| < 0.8   | No        |
 
 ## Security Measures
 

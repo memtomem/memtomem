@@ -6,7 +6,7 @@
         "--python",
         "3.12",
         "--from",
-        "memtomem[onnx]==0.7.18",
+        "memtomem[onnx]==0.8.0",
         "memtomem-server"
       ],
       "env": {
