@@ -694,6 +694,73 @@ def test_windows_branch_reports_an_unreadable_record_and_an_unchecked_lock(
     assert "\\x1b" in result.output
 
 
+def test_web_stop_treats_deeply_nested_sidecar_as_unreadable_on_initial_read(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Deeply nested ``web.json`` on the initial stop read reports unreadable pid and sends no signal."""
+    runtime = _isolate_runtime(monkeypatch, tmp_path)
+    pid_file = runtime / "web.pid"
+    pid_file.write_text("", encoding="utf-8")
+    (runtime / "web.json").write_text("[" * 1500 + "]" * 1500, encoding="utf-8")
+    monkeypatch.setattr(web_cmd, "_stop_reads_pid_from_sidecar", lambda: True)
+    sent, runs = _record_signals(monkeypatch)
+
+    with _held(pid_file):
+        result = CliRunner().invoke(web, ["stop"])
+
+    assert sent == []
+    assert runs == []
+    assert result.exit_code == 1, result.output
+    assert "the pid is unreadable" in result.output
+
+
+def test_web_stop_treats_recursion_error_in_sidecar_as_unreadable_after_pin(
+    live_helper: subprocess.Popen[bytes], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A post-pin ``web.json`` recheck hitting ``RecursionError`` sends no signal."""
+    runtime, pid_file, _birth = _sidecar_web_ui(monkeypatch, tmp_path, live_helper)
+    sent, runs = _record_signals(monkeypatch)
+
+    def raise_recursion(*_args, **_kwargs):
+        raise RecursionError("maximum recursion depth exceeded")
+
+    _before_the_pin(
+        monkeypatch, lambda: monkeypatch.setattr(web_cmd.json, "loads", raise_recursion)
+    )
+
+    with _held(pid_file):
+        result = CliRunner().invoke(web, ["stop"])
+
+    assert sent == []
+    assert runs == []
+    assert result.exit_code == 1, result.output
+    assert "could not be read" in result.output
+    assert "No signal was sent" in result.output
+
+
+def test_windows_branch_withholds_taskkill_when_sidecar_becomes_deeply_nested(
+    live_helper: subprocess.Popen[bytes], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A deeply nested ``web.json`` during the wait fails the pre-escalation recheck without ``taskkill``."""
+    runtime, pid_file, _birth = _sidecar_web_ui(monkeypatch, tmp_path, live_helper)
+    monkeypatch.setattr(web_cmd, "os", _NtOs())
+    monkeypatch.setattr(signal, "CTRL_BREAK_EVENT", 1, raising=False)
+    sent, runs = _record_signals(monkeypatch)
+    _during_the_wait(
+        monkeypatch,
+        lambda: (runtime / "web.json").write_text("[" * 1500 + "]" * 1500, encoding="utf-8"),
+    )
+
+    with _held(pid_file):
+        result = CliRunner().invoke(web, ["stop"])
+
+    assert sent == [(live_helper.pid, signal.CTRL_BREAK_EVENT)]  # type: ignore[attr-defined]
+    assert runs == []
+    assert result.exit_code == 1, result.output
+    assert "could not be read" in result.output
+    assert "so it was not forced to stop" in result.output
+
+
 # ── Linux: a process that exits after the check is not signalled by number (#3926) ──
 
 

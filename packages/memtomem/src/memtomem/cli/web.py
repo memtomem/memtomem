@@ -134,13 +134,14 @@ def _read_web_metadata(pid_file: Path | None = None) -> _WebMetadata:
     """
     from memtomem.cli._liveness import _read_bounded_regular_file
 
+    info_file = (pid_file or _web_pid_file()).with_name(_WEB_INFO_NAME)
+    raw = _read_bounded_regular_file(info_file)
+    if raw is None:
+        return _WebMetadata()
     try:
-        info_file = (pid_file or _web_pid_file()).with_name(_WEB_INFO_NAME)
-        raw = _read_bounded_regular_file(info_file)
-        if raw is None:
-            return _WebMetadata()
         data = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        # ``json.JSONDecodeError`` is a ``ValueError``; deep nesting raises ``RecursionError``.
         return _WebMetadata()
     if not isinstance(data, dict):
         return _WebMetadata()
