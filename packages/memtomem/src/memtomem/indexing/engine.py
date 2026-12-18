@@ -412,8 +412,10 @@ def _source_still_holds(path: Path, content: str) -> bool:
     the limit, does not. Blocking, but not on a pipe; ``OSError`` propagates.
 
     A comparison, not the read that produces what a pass stores: it opens by
-    ``path`` with no ``expected``, unbound on every filesystem, and is called
-    inside the write transaction right before a receipt is recorded.
+    ``path`` with no ``expected``, unbound on every filesystem. Two callers:
+    the receipt-hit validation (through ``IndexEngine._source_unchanged``, off
+    the event loop) and the check inside the write transaction right before a
+    receipt is recorded.
     """
     try:
         data = _read_source_bytes(path)
@@ -2333,6 +2335,10 @@ class IndexEngine:
         ``storage.transaction()`` — that span is owned by a single task and
         yielding inside it lets another task find the connection taken. The
         in-transaction supersede check therefore reads synchronously on purpose.
+
+        The reread is by path with no ``expected`` stat, unbound on every
+        filesystem (:func:`_source_still_holds`): a content comparison, not the
+        read that produced ``content``.
         """
         return await asyncio.to_thread(_source_still_holds, file_path, content)
 
