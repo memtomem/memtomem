@@ -761,6 +761,164 @@ def test_windows_branch_withholds_taskkill_when_sidecar_becomes_deeply_nested(
     assert "so it was not forced to stop" in result.output
 
 
+# ── POSIX: web.pid is re-probed right before each signal (#4235) ───────
+#
+# On POSIX the stop takes its target from ``web.pid``. While it pins the pid, the
+# Web UI can exit (emptying and unlinking ``web.pid``) and a replacement can lock a new
+# ``web.pid``, so re-probing ``web.pid`` right before each signal confirms the pinned
+# process still holds it.
+
+
+def _posix_web_ui(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, helper: subprocess.Popen[bytes]
+) -> tuple[Path, Path, str]:
+    """A held ``web.pid`` carrying *helper*'s real start token: ``(runtime, pid_file, birth)``."""
+    from memtomem._process_birth import process_birth
+
+    runtime = _isolate_runtime(monkeypatch, tmp_path)
+    pid_file = runtime / "web.pid"
+    birth = process_birth(helper.pid)
+    assert birth
+    pid_file.write_text(_payload_for(helper.pid, birth), encoding="utf-8")
+    return runtime, pid_file, birth
+
+
+def _replace_locked_pid_file(stack: contextlib.ExitStack, pid_file: Path, payload: str) -> None:
+    """Simulate an exiting holder unlinking ``web.pid`` and a replacement locking a new one."""
+    pid_file.unlink(missing_ok=True)
+    pid_file.write_text(payload, encoding="utf-8")
+    stack.enter_context(_held(pid_file))
+
+
+@posix_only
+@pytest.mark.parametrize(
+    "handoff",
+    ["gone", "unlocked", "emptied", "replaced-pid", "replaced-birth"],
+)
+def test_web_stop_does_not_signal_a_posix_web_ui_whose_pid_file_is_no_longer_its_own(
+    live_helper: subprocess.Popen[bytes],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    handoff: str,
+) -> None:
+    """The #4235 interleaving: ``P1`` exits (emptying/unlinking ``web.pid``) and optionally
+    a replacement ``P2`` creates and locks a new ``web.pid`` before the stop pins ``P1``."""
+    import portalocker
+
+    _runtime, pid_file, birth = _posix_web_ui(monkeypatch, tmp_path, live_helper)
+    sent, runs = _record_signals(monkeypatch)
+
+    with contextlib.ExitStack() as stack:
+        holder = stack.enter_context(open(pid_file, "rb+"))
+        portalocker.lock(holder, portalocker.LOCK_EX | portalocker.LOCK_NB)
+
+        def _unlock() -> None:
+            with contextlib.suppress(Exception):
+                portalocker.unlock(holder)
+
+        stack.callback(_unlock)
+
+        def mutate() -> None:
+            if handoff == "gone":
+                pid_file.unlink()
+            elif handoff == "unlocked":
+                portalocker.unlock(holder)
+            elif handoff == "emptied":
+                pid_file.write_text("", encoding="utf-8")
+            elif handoff == "replaced-pid":
+                _replace_locked_pid_file(stack, pid_file, _payload_for(live_helper.pid + 1, birth))
+            else:
+                _replace_locked_pid_file(
+                    stack, pid_file, _payload_for(live_helper.pid, _OTHER_GENERATION)
+                )
+
+        _before_the_pin(monkeypatch, mutate)
+        result = CliRunner().invoke(web, ["stop"])
+
+    assert sent == []
+    assert runs == []
+    assert result.exit_code == 1, result.output
+    assert "No signal was sent" in result.output
+    assert f"Could not confirm pid {live_helper.pid} against" in result.output
+    assert "web.pid" in result.output
+
+
+@posix_only
+@pytest.mark.parametrize(
+    "handoff",
+    ["none", "replaced-empty", "replaced-pid", "replaced-birth"],
+)
+def test_posix_branch_sends_sigkill_only_while_web_pid_stands(
+    live_helper: subprocess.Popen[bytes],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    handoff: str,
+) -> None:
+    """``P1`` exits during the wait and a replacement ``P2`` locks a new ``web.pid``:
+    ``SIGKILL`` is withheld even when ``P1`` is still alive as it finishes exiting."""
+    _runtime, pid_file, birth = _posix_web_ui(monkeypatch, tmp_path, live_helper)
+    sent, runs = _record_signals(monkeypatch)
+
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(_held(pid_file))
+        replacements = {
+            "replaced-empty": "",
+            "replaced-pid": _payload_for(live_helper.pid + 1, birth),
+            "replaced-birth": _payload_for(live_helper.pid, _OTHER_GENERATION),
+        }
+        if handoff != "none":
+            _during_the_wait(
+                monkeypatch,
+                lambda: _replace_locked_pid_file(stack, pid_file, replacements[handoff]),
+            )
+
+        result = CliRunner().invoke(web, ["stop"])
+
+    assert runs == []
+    assert result.exit_code == 1, result.output
+    if handoff != "none":
+        assert sent == [(live_helper.pid, signal.SIGTERM)]
+        assert f"Could not confirm that pid {live_helper.pid} stopped" in result.output
+        assert "so it was not forced to stop" in result.output
+        assert "was locked when checked again" in result.output
+    else:
+        assert sent == [(live_helper.pid, signal.SIGTERM), (live_helper.pid, signal.SIGKILL)]
+        assert f"failed to stop pid {live_helper.pid}" in result.output
+
+
+@posix_only
+def test_posix_branch_withholds_signal_when_web_pid_reprobe_reports_mid_probe_change(
+    live_helper: subprocess.Popen[bytes],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A post-pin re-probe of ``web.pid`` whose payload changed mid-probe sends no signal."""
+    _runtime, pid_file, _birth = _posix_web_ui(monkeypatch, tmp_path, live_helper)
+    sent, runs = _record_signals(monkeypatch)
+    real_probe = _liveness.probe_pid_file
+
+    def install_changed_reprobe() -> None:
+        monkeypatch.setattr(
+            _liveness,
+            "probe_pid_file",
+            lambda path: _liveness.ServerState(
+                alive=True, pid=None, pid_file=path, payload_changed=True
+            ),
+        )
+
+    with _held(pid_file):
+        # Sanity check: the initial probe uses the real probe before _before_the_pin swaps it.
+        assert real_probe(pid_file).pid == live_helper.pid
+        _before_the_pin(monkeypatch, install_changed_reprobe)
+        result = CliRunner().invoke(web, ["stop"])
+
+    assert sent == []
+    assert runs == []
+    assert result.exit_code == 1, result.output
+    assert "No signal was sent" in result.output
+    assert f"Could not confirm pid {live_helper.pid} against" in result.output
+
+
 # ── Linux: a process that exits after the check is not signalled by number (#3926) ──
 
 
