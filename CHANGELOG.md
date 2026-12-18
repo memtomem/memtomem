@@ -98,6 +98,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
     `none`, where it was always refused (#4094).
   - On Windows, `mm web stop` refuses, or withholds `taskkill`, when `web.json` no longer
     names the pid it pinned (#3927).
+  - An append whose directory was replaced while it waited for its lock fails with the lock
+    error instead of writing into the replacement (#4162).
   - `mm mem init --scope project_local` refuses to register the tier when `.git` disappears
     while it runs, where it registered it without its `.gitignore` guard (#3836).
   - Entries that replace a traceback, a hang or a raw error with a message, such as
