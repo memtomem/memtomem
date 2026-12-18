@@ -568,33 +568,438 @@ def test_block_lands_on_the_connection_that_searched(monkeypatch, vault):
     second = {"access_token": "testtoken", "refresh_token": "s", "client_id": "b"}
     credentials.replace("notion", first)
     load = credentials.load
+    reads = []
 
-    def reconnect_after_first_read(name):
+    def reconnect_after_the_locked_read(name):
+        # The search reads once to refuse early and again under the search lock; the
+        # second read is the one it acts on, so the reconnect lands right after it.
         record = load(name)
-        monkeypatch.setattr(credentials, "load", load)
-        credentials.replace("notion", second)
+        reads.append(record)
+        if len(reads) == 2:
+            monkeypatch.setattr(credentials, "load", load)
+            credentials.replace("notion", second)
         return record
 
-    monkeypatch.setattr(credentials, "load", reconnect_after_first_read)
+    usable = notion_auth.usable_record
+    refreshed = []
+
+    def recording_usable_record(record):
+        result = usable(record)
+        refreshed.append((record, result))
+        return result
+
+    monkeypatch.setattr(credentials, "load", reconnect_after_the_locked_read)
+    monkeypatch.setattr(notion_auth, "usable_record", recording_usable_record)
     calls = notion_wire(monkeypatch, result_type="ai_search")
     assert mcp_search("notion")["code"] == "unsupported_scope"
+    assert reads == [first, first]
+    assert refreshed == [(first, second)]
     assert len(calls) == 1
     assert credentials.load("notion") == {**second, "blocked": True}
+    assert credentials._unconfirmed_path("notion", second).exists()
+    assert not credentials._unconfirmed_path("notion", first).exists()
 
 
-def test_failed_block_still_reports_the_scope(monkeypatch, vault):
+def _search_through(surface):
+    if surface == "mcp":
+        return mcp_search("notion")
+    return json.loads(run_cli("search", "notion", QUERY, "--json").stdout)
+
+
+@pytest.mark.parametrize("surface", ["mcp", "cli"])
+def test_failed_block_still_reports_the_scope(monkeypatch, vault, surface):
     def locked(*args):
         raise CollectionError("busy", "Another collection credential update is in progress.")
 
-    notion_wire(monkeypatch, result_type="ai_search")
+    calls = notion_wire(monkeypatch, result_type="ai_search")
     credentials.replace("notion", {"access_token": "testtoken"})
     monkeypatch.setattr(credentials, "block", locked)
-    for result in (
-        mcp_search("notion"),
-        json.loads(run_cli("search", "notion", QUERY, "--json").stdout),
-    ):
-        assert result["code"] == "unsupported_scope"
-        assert "mm collection disconnect notion" in result["error"]
+    result = _search_through(surface)
+    assert result["code"] == "unsupported_scope"
+    assert "could not be saved" in result["error"] and "may still show" in result["error"]
+    assert "mm collection connect notion" in result["error"]
+    # The unconfirmed record refuses the next search, without asserting what happened.
+    result = _search_through(surface)
+    assert result["code"] == "unsupported_scope"
+    assert result["error"].startswith("memtomem cannot confirm")
+    assert len(calls) == 1
+
+
+def _refuse_saving_a_block(monkeypatch):
+    save = credentials.save
+
+    def refuse(collection, record):
+        if record.get("blocked"):
+            raise CollectionError(
+                "keyring_unavailable", "The OS credential store is unavailable or locked."
+            )
+        save(collection, record)
+
+    monkeypatch.setattr(credentials, "save", refuse)
+
+
+def test_a_block_the_credential_store_refused_still_stops_the_next_search(monkeypatch, vault):
+    calls = notion_wire(monkeypatch, result_type="ai_search")
+    credentials.replace("notion", {"access_token": "testtoken", "client_id": "c"})
+    _refuse_saving_a_block(monkeypatch)
+    assert mcp_search("notion")["code"] == "unsupported_scope"
+    assert "blocked" not in credentials.load("notion")
+    assert mcp_search("notion")["code"] == "unsupported_scope"
+    assert len(calls) == 1
+
+
+def _first_waits_for_a_second(entered, second_entered):
+    """Let the first caller wait briefly for a second one, so overlapping callers overlap."""
+
+    async def wait():
+        if len(entered) == 1:
+            try:
+                await asyncio.wait_for(second_entered.wait(), 0.5)
+            except TimeoutError:
+                pass
+        else:
+            second_entered.set()
+
+    return wait
+
+
+async def test_concurrent_searches_send_nothing_after_an_observed_leak(monkeypatch, vault):
+    credentials.replace("notion", {"access_token": "testtoken", "client_id": "c"})
+    entered: list[str] = []
+    wait = _first_waits_for_a_second(entered, asyncio.Event())
+
+    async def leak(token, query, on_scope_leak=None):
+        entered.append(query)
+        await wait()
+        if on_scope_leak is not None:
+            on_scope_leak()
+        raise notion.ScopeLeak()
+
+    monkeypatch.setattr(notion, "search", leak)
+    results = await asyncio.gather(
+        service.search("notion", "first"),
+        service.search("notion", "second"),
+        return_exceptions=True,
+    )
+    # Either caller may reach the lock first; only one may send.
+    assert len(entered) == 1
+    assert [getattr(r, "code", r) for r in results] == ["unsupported_scope"] * 2
+
+
+async def test_concurrent_searches_run_one_at_a_time(monkeypatch, vault):
+    credentials.replace("notion", {"access_token": "testtoken", "client_id": "c"})
+    entered: list[str] = []
+    running, most = 0, 0
+    wait = _first_waits_for_a_second(entered, asyncio.Event())
+
+    async def found(token, query, on_scope_leak=None):
+        nonlocal running, most
+        entered.append(query)
+        running += 1
+        most = max(most, running)
+        await wait()
+        running -= 1
+        return []
+
+    monkeypatch.setattr(notion, "search", found)
+    results = await asyncio.gather(
+        service.search("notion", "first"), service.search("notion", "second")
+    )
+    assert sorted(entered) == ["first", "second"] and most == 1
+    assert results == [{"collection": "notion", "results": []}] * 2
+
+
+def _unconfirmed(tmp_path):
+    return sorted(tmp_path.glob("collection-notion-*.unconfirmed"))
+
+
+def test_a_search_that_cannot_be_recorded_is_not_sent(monkeypatch, vault, tmp_path):
+    calls = notion_wire(monkeypatch)
+    credentials.replace("notion", {"access_token": "testtoken"})
+    real_open = credentials.os.open
+
+    def refuse_record(path, *args):
+        if str(path).endswith(".unconfirmed"):
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_open(path, *args)
+
+    monkeypatch.setattr(credentials.os, "open", refuse_record)
+    result = mcp_search("notion")
+    assert result["code"] == "runtime_unavailable" and "not sent" in result["error"]
+    assert calls == [] and _unconfirmed(tmp_path) == []
+
+
+def test_a_record_that_cannot_be_closed_is_removed_and_not_sent(monkeypatch, vault, tmp_path):
+    calls = notion_wire(monkeypatch)
+    credentials.replace("notion", {"access_token": "testtoken"})
+    real_open, real_close = credentials.os.open, credentials.os.close
+    records: set[int] = set()
+
+    def opening(path, *args):
+        fd = real_open(path, *args)
+        if str(path).endswith(".unconfirmed"):
+            records.add(fd)
+        return fd
+
+    def closing(fd):
+        real_close(fd)
+        if fd in records:
+            # Forget it first: the number can be handed out again once it is closed.
+            records.discard(fd)
+            raise OSError(errno.EIO, "close")
+
+    monkeypatch.setattr(credentials.os, "open", opening)
+    monkeypatch.setattr(credentials.os, "close", closing)
+    result = mcp_search("notion")
+    assert result["code"] == "runtime_unavailable" and "not sent" in result["error"]
+    assert calls == [] and _unconfirmed(tmp_path) == []
+    monkeypatch.setattr(credentials.os, "open", real_open)
+    monkeypatch.setattr(credentials.os, "close", real_close)
+    assert mcp_search("notion")["results"] and len(calls) == 1
+
+
+def test_an_unusable_runtime_dir_sends_no_search(monkeypatch, vault):
+    calls = notion_wire(monkeypatch)
+    credentials.replace("notion", {"access_token": "testtoken"})
+
+    def unusable():
+        raise PermissionError("runtime dir")
+
+    monkeypatch.setattr(credentials, "ensure_runtime_dir", unusable)
+    assert mcp_search("notion")["code"] == "runtime_unavailable"
+    assert calls == []
+
+
+def test_a_confirmed_search_clears_its_record(monkeypatch, vault, tmp_path):
+    calls = notion_wire(monkeypatch)
+    credentials.replace("notion", {"access_token": "testtoken"})
+    assert mcp_search("notion")["results"]
+    assert _unconfirmed(tmp_path) == []
+    assert mcp_search("notion")["results"]
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("leftover", ["file", "directory"])
+@pytest.mark.parametrize("surface", ["mcp", "cli"])
+def test_a_leftover_record_refuses_until_reconnect(monkeypatch, vault, tmp_path, leftover, surface):
+    # What a search leaves when its process dies before its result is recorded.
+    calls = notion_wire(monkeypatch)
+    record = {"access_token": "testtoken", "client_id": "first"}
+    credentials.replace("notion", record)
+    path = credentials._unconfirmed_path("notion", record)
+    if leftover == "directory":
+        path.mkdir()
+    else:
+        path.write_bytes(b"\x00garbage")
+    result = _search_through(surface)
+    assert result["code"] == "unsupported_scope"
+    assert result["error"].startswith("memtomem cannot confirm")
+    assert calls == []
+    credentials.replace("notion", {"access_token": "testtoken", "client_id": "second"})
+    assert _search_through(surface)["results"]
+    assert len(calls) == 1
+
+
+def test_a_leftover_directory_refuses_like_windows_reports_it(monkeypatch, vault, tmp_path):
+    # Windows answers an exclusive create over a directory with an access error, not
+    # FileExistsError; the leftover must still read as unconfirmed, not as a broken dir.
+    calls = notion_wire(monkeypatch)
+    record = {"access_token": "testtoken", "client_id": "first"}
+    credentials.replace("notion", record)
+    credentials._unconfirmed_path("notion", record).mkdir()
+    real_open = credentials.os.open
+
+    def windows_open(path, flags, *args):
+        if str(path).endswith(".unconfirmed") and credentials.os.path.isdir(path):
+            raise PermissionError(errno.EACCES, "Access is denied")
+        return real_open(path, flags, *args)
+
+    monkeypatch.setattr(credentials.os, "open", windows_open)
+    result = mcp_search("notion")
+    assert result["code"] == "unsupported_scope"
+    assert result["error"].startswith("memtomem cannot confirm")
+    assert calls == []
+
+
+def _no_refresh(monkeypatch):
+    client = httpx.Client
+    monkeypatch.setattr(
+        httpx,
+        "Client",
+        lambda **kwargs: client(
+            transport=httpx.MockTransport(lambda _: pytest.fail("refreshed")), **kwargs
+        ),
+    )
+
+
+def test_an_unconfirmed_expired_connection_is_not_refreshed(monkeypatch, vault):
+    calls = notion_wire(monkeypatch)
+    expired = {"access_token": "testtoken", "expires_at": 1, "refresh_token": "r", "client_id": "c"}
+    credentials.replace("notion", expired)
+    credentials._unconfirmed_path("notion", expired).touch()
+    _no_refresh(monkeypatch)
+    assert mcp_search("notion")["code"] == "unsupported_scope"
+    assert calls == [] and credentials.load("notion") == expired
+
+
+def test_refresh_checks_the_connection_it_would_refresh(monkeypatch, vault):
+    # A was read; B, expired and unconfirmed, is stored by the time the refresh runs.
+    first = {"access_token": "a", "expires_at": 1, "refresh_token": "r", "client_id": "a"}
+    second = {"access_token": "b", "expires_at": 1, "refresh_token": "s", "client_id": "b"}
+    credentials.replace("notion", second)
+    credentials._unconfirmed_path("notion", second).touch()
+    cleared = []
+    monkeypatch.setattr(credentials, "clear_legacy", cleared.append)
+    _no_refresh(monkeypatch)
+    with pytest.raises(CollectionError) as refused:
+        notion_auth.usable_record(first)
+    assert refused.value.code == "unsupported_scope"
+    assert cleared == [] and credentials.load("notion") == second
+
+
+async def _drain(*tasks):
+    """Cancel what a failed test left running and wait for it, so no lock outlives it."""
+    pending = [task for task in tasks if task is not None and not task.done()]
+    for task in pending:
+        task.cancel()
+    await asyncio.gather(*pending, return_exceptions=True)
+
+
+async def test_a_cancelled_search_blocks_nothing(monkeypatch, vault, tmp_path):
+    credentials.replace("notion", {"access_token": "testtoken", "client_id": "c"})
+    sending, release, contending = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    taken = []
+    lock = credentials.async_file_lock
+
+    def counted(path, *, timeout):
+        # Called right before the caller awaits the lock: the second call is the waiter.
+        taken.append(path)
+        if len(taken) == 2:
+            contending.set()
+        return lock(path, timeout=timeout)
+
+    async def hang(token, query, on_scope_leak=None):
+        sending.set()
+        await release.wait()
+        return []
+
+    monkeypatch.setattr(credentials, "async_file_lock", counted)
+    monkeypatch.setattr(notion, "search", hang)
+    holder = asyncio.create_task(service.search("notion", "held"))
+    waiter = None
+    try:
+        await asyncio.wait_for(sending.wait(), _WAIT_S)
+        # One caller cancelled while it waits for the lock, the other while its query is out.
+        waiter = asyncio.create_task(service.search("notion", "waiting"))
+        await asyncio.wait_for(contending.wait(), _WAIT_S)
+        for task in (waiter, holder):
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+    finally:
+        await _drain(waiter, holder)
+    assert _unconfirmed(tmp_path) == []
+    release.set()
+    assert await service.search("notion", "after") == {"collection": "notion", "results": []}
+
+
+async def test_a_cancellation_after_a_leak_keeps_the_record(monkeypatch, vault, tmp_path):
+    credentials.replace("notion", {"access_token": "testtoken", "client_id": "c"})
+    entered = []
+    observed = asyncio.Event()
+
+    async def leak_then_hang(token, query, on_scope_leak=None):
+        entered.append(query)
+        on_scope_leak()
+        observed.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(notion, "search", leak_then_hang)
+    task = asyncio.create_task(service.search("notion", "first"))
+    try:
+        await asyncio.wait_for(observed.wait(), _WAIT_S)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        await _drain(task)
+    assert len(_unconfirmed(tmp_path)) == 1
+    with pytest.raises(CollectionError) as refused:
+        await service.search("notion", "second")
+    assert refused.value.code == "unsupported_scope" and entered == ["first"]
+
+
+def test_a_leak_hidden_by_a_failing_teardown_is_still_blocked(monkeypatch, vault, tmp_path):
+    # The real notion.search and _hits see the mixed-source reply; closing the client then
+    # fails, and the error that escapes is a timeout, not the leak.
+    class Client:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            raise httpx2.ReadTimeout("closing")
+
+        async def list_tools(self, cursor=None):
+            return SimpleNamespace(tools=[SimpleNamespace(name="notion-search")], next_cursor=None)
+
+        async def call_tool(self, name, arguments):
+            reply = {"type": "ai_search", "results": []}
+            return SimpleNamespace(structured_content=reply, content=[], is_error=False)
+
+    monkeypatch.setattr(notion, "Client", Client)
+    monkeypatch.setattr(notion, "streamable_http_client", lambda *args, **kwargs: None)
+    credentials.replace("notion", {"access_token": "testtoken", "client_id": "c"})
+    result = mcp_search("notion")
+    assert result["code"] == "unsupported_scope"
+    assert credentials.load("notion")["blocked"] is True
+    assert len(_unconfirmed(tmp_path)) == 1
+
+
+def test_a_record_that_cannot_be_cleared_refuses_the_next_search(
+    monkeypatch, vault, tmp_path, caplog
+):
+    calls = notion_wire(monkeypatch)
+    credentials.replace("notion", {"access_token": "testtoken"})
+    real_unlink = credentials.Path.unlink
+
+    def refuse(self, *args, **kwargs):
+        if self.suffix == ".unconfirmed":
+            raise PermissionError("unlink")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(credentials.Path, "unlink", refuse)
+    assert mcp_search("notion")["results"]
+    assert "next search on this connection will be refused" in caplog.text
+    assert mcp_search("notion")["error"].startswith("memtomem cannot confirm")
+    assert len(calls) == 1
+
+
+def test_a_search_in_progress_elsewhere_is_reported_busy(monkeypatch, vault, tmp_path):
+    # File-lock contention through a second handle in another thread; not a second process.
+    assert credentials._SEARCH_LOCK_TIMEOUT_S == 30.0  # the guide's "more than 30 seconds"
+    monkeypatch.setattr(credentials, "_SEARCH_LOCK_TIMEOUT_S", 0.2)
+    calls = notion_wire(monkeypatch)
+    credentials.replace("notion", {"access_token": "testtoken"})
+    held, release = threading.Event(), threading.Event()
+
+    def hold():
+        with portalocker.Lock(tmp_path / "collection-notion-search.lock", mode="a", timeout=1):
+            held.set()
+            release.wait(_WAIT_S)
+
+    holder = threading.Thread(target=hold, daemon=True)
+    holder.start()
+    try:
+        assert held.wait(_WAIT_S)
+        result = mcp_search("notion")
+    finally:
+        release.set()
+        holder.join(_WAIT_S)
+    assert result["code"] == "busy" and "search" in result["error"]
+    assert calls == []
 
 
 @pytest.mark.parametrize(
@@ -619,18 +1024,18 @@ def test_slack_empty_reply_shapes(monkeypatch, vault, body, code):
     assert cli_result.exit_code == (1 if code else 0)
 
 
-def test_late_block_on_a_replaced_connection_says_nothing_was_blocked(monkeypatch, vault):
+def test_late_block_on_a_replaced_connection_leaves_the_new_one_alone(monkeypatch, vault):
     credentials.replace("notion", {"access_token": "testtoken", "client_id": "a"})
     newer = {"access_token": "newer", "client_id": "b"}
 
-    async def leak_after_reconnect(token, query):
+    async def leak_after_reconnect(token, query, on_scope_leak=None):
         credentials.replace("notion", newer)
         raise notion.ScopeLeak()
 
     monkeypatch.setattr(notion, "search", leak_after_reconnect)
     result = mcp_search("notion")
     assert result["code"] == "unsupported_scope"
-    assert "nothing was blocked" in result["error"]
+    assert "left unchanged" in result["error"]
     assert credentials.load("notion") == newer
 
 

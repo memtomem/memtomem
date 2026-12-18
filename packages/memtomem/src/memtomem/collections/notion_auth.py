@@ -170,6 +170,9 @@ def usable_record(record: dict) -> dict:
         # Blocked by another process since the caller read it; a refresh must not unblock it.
         if current.get("blocked"):
             raise credentials.blocked_error()
+        # A connection an earlier search left unconfirmed is not refreshed either: the
+        # token request would spend its refresh token for a search that will be refused.
+        credentials.check_unconfirmed("notion", current)
         if not expired(current):
             return current
         if not current.get("refresh_token"):
