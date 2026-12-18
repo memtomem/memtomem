@@ -81,6 +81,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   failing then is retried at the next start if the watcher could record it. A retryable
   failure of the AI summary refresh is retried the same way. (#4218)
 
+- **A user memory directory spelled as another case or Unicode form of a registered project
+  tier is no longer written to as `user`.** On a filesystem that treats the two spellings as
+  one directory (macOS), an `indexing.memory_dirs[0]` such as `proj/.MEMTOMEM/MEMORIES` passed
+  the check that keeps derived writes out of project tiers, so the day file, `mem_fetch`, the
+  Notion and Obsidian importers, the session-summary archive, scratch promote and the LangGraph
+  `MemtomemBaseStore` without a `root` wrote into the git-tracked tier without its
+  confirmation. A base spelled as a tier is now asked which registered tier owns its
+  directory, and refused when a registered tier owns it or when that cannot be established.
+  A base not spelled as a tier is unaffected. (#3981)
+
 - **Settings → Reset can clear a `supported_extensions` override when a `config.d` fragment
   sets the list to `[]`.** Saving after Reset was refused with "at least one extension is
   required", so only `mm config unset` could remove the override. Saving now removes it from

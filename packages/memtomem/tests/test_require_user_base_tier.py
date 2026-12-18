@@ -20,6 +20,10 @@ would refuse every default install. That is the
 
 from __future__ import annotations
 
+import sys
+import unicodedata
+from pathlib import Path
+
 import pytest
 
 from memtomem.errors import ConfigError
@@ -171,3 +175,135 @@ def test_project_memory_dirs_is_required():
     than silently opting out of the guard."""
     with pytest.raises(TypeError):
         require_user_base(["/tmp/memories"])  # type: ignore[call-arg]
+
+
+# ---------------------------------------------------------------------------
+# #3981 — another case or Unicode form of a registered tier
+# ---------------------------------------------------------------------------
+#
+# ``classify_scope`` compares spellings, and where ``resolve()`` keeps the
+# spelling it is given (APFS), an alias of a registered tier classifies as
+# ``user``. The identity tests leave both spellings absent: on Windows
+# ``resolve()`` reads an existing path back in its on-disk spelling, so the
+# classifier, not the ownership check, would answer.
+
+POSIX_ONLY = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="ntpath.expanduser guesses ~user as a sibling of the current profile",
+)
+UNKNOWN_USER_ROOT = Path("~no_such_user_3981/.memtomem/memories")
+NFC_NAME = unicodedata.normalize("NFC", "café")
+NFD_NAME = unicodedata.normalize("NFD", "café")
+
+
+def _absent_alias(tmp_path, leaf: str = "memories") -> tuple[Path, Path]:
+    """A registered tier and an alias of it, neither created; only the project exists."""
+    (tmp_path / "proj").mkdir()
+    registered = tmp_path / "proj" / ".memtomem" / leaf
+    alias = tmp_path / "proj" / ".MEMTOMEM" / leaf.upper()
+    return registered, alias
+
+
+def _record_identity(monkeypatch, answer: bool | None) -> list[tuple[Path, Path]]:
+    from memtomem import memory_scope
+
+    calls: list[tuple[Path, Path]] = []
+
+    def recorder(a: Path, b: Path) -> bool | None:
+        calls.append((a, b))
+        return answer
+
+    monkeypatch.setattr(memory_scope, "_same_directory", recorder)
+    return calls
+
+
+def test_an_alias_of_an_absent_registered_tier_refuses(tmp_path):
+    """Neither spelling exists, so no filesystem can prove them two directories."""
+    registered, alias = _absent_alias(tmp_path)
+
+    with pytest.raises(ConfigError) as exc:
+        require_user_base([alias], [registered])
+
+    message = str(exc.value)
+    assert "indexing.memory_dirs[0]" in message
+    assert str(alias.resolve()) in message
+    # Respelling memory_dirs[0] as the tier is registered would only meet #2322's
+    # refusal, so the advice the ownership check gives a target is left out.
+    assert "Spell the target" not in message
+    assert not alias.exists() and not registered.exists()
+
+
+@pytest.mark.parametrize(
+    "alias_parts",
+    [("proj", ".MEMTOMEM", "MEMORIES"), ("PROJ", ".memtomem", "memories")],
+    ids=["marker-alias", "project-alias"],
+)
+def test_a_case_alias_of_a_registered_tier_refuses(tmp_path, alias_parts):
+    shared = _tier(tmp_path)
+    if not (tmp_path / "PROJ" / ".MEMTOMEM").exists():
+        pytest.skip("this filesystem distinguishes case, so there is no case alias")
+
+    with pytest.raises(ConfigError) as exc:
+        require_user_base([tmp_path.joinpath(*alias_parts)], [shared])
+    assert "project_shared" in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    ("leaf", "tier"), [("memories", "project_shared"), ("memories.local", "project_local")]
+)
+def test_an_alias_proven_the_registered_tier_refuses_as_that_tier(
+    tmp_path, monkeypatch, leaf, tier
+):
+    registered, alias = _absent_alias(tmp_path, leaf)
+    calls = _record_identity(monkeypatch, True)
+
+    with pytest.raises(ConfigError) as exc:
+        require_user_base([alias], [registered])
+
+    assert calls, "the identity of the two spellings was not asked"
+    message = str(exc.value)
+    assert f"registered {tier} tier" in message
+    assert ("git-tracked" in message) is (tier == "project_shared")
+
+
+def test_an_alias_proven_another_directory_passes(tmp_path, monkeypatch):
+    """What a case-sensitive filesystem answers: two names, two directories."""
+    registered, alias = _absent_alias(tmp_path)
+    calls = _record_identity(monkeypatch, False)
+
+    assert require_user_base([alias], [registered]) == alias.resolve()
+    assert calls, "the identity of the two spellings was not asked"
+
+
+def test_a_unicode_alias_of_a_registered_tier_refuses(tmp_path):
+    shared = tmp_path / NFC_NAME / ".memtomem" / "memories"
+    shared.mkdir(parents=True)
+    alias = tmp_path / NFD_NAME / ".memtomem" / "memories"
+    if not alias.exists():
+        pytest.skip("this filesystem distinguishes Unicode normal forms")
+
+    with pytest.raises(ConfigError) as exc:
+        require_user_base([alias], [shared])
+    assert "project_shared" in str(exc.value)
+
+
+@POSIX_ONLY
+def test_a_base_with_no_tier_marker_does_not_read_the_registry(tmp_path):
+    """An unresolvable registration elsewhere must not refuse an ordinary user base."""
+    base = tmp_path / "notes"
+    base.mkdir()
+
+    assert require_user_base([base], [UNKNOWN_USER_ROOT]) == base.resolve()
+
+
+@POSIX_ONLY
+def test_a_folded_tier_base_with_an_unresolvable_registration_refuses(tmp_path):
+    """Which tier the base is cannot be told, so it is refused, without naming the entry."""
+    base = tmp_path / "proj" / ".MEMTOMEM" / "MEMORIES"
+
+    with pytest.raises(ConfigError) as exc:
+        require_user_base([base], [UNKNOWN_USER_ROOT])
+
+    message = str(exc.value)
+    assert "indexing.memory_dirs[0]" in message
+    assert "no_such_user" not in message
