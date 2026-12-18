@@ -975,3 +975,51 @@ def test_a_project_day_file_with_an_unexpandable_sibling_registration_is_refused
         _scope_target(local, "day.md", "project_local", [local, UNKNOWN_USER_ROOT])
 
     assert "no_such_user" not in str(exc_info.value)
+
+
+# ---------------------------------------------------------------------------
+# #3981: memory_dirs[0] itself spelled as an alias of a registered tier
+# ---------------------------------------------------------------------------
+
+
+def _alias_base_of_an_absent_tier(mem: Path) -> tuple[Path, Path]:
+    """A registered shared tier and an alias of it as the user base; neither exists."""
+    (mem / "proj").mkdir(parents=True, exist_ok=True)
+    return mem / "proj" / ".memtomem" / "memories", mem / "proj" / ".MEMTOMEM" / "MEMORIES"
+
+
+@pytest.mark.asyncio
+async def test_mcp_day_file_refuses_a_user_base_that_aliases_a_tier(bm25_only_components):
+    from memtomem.server.tools import memory_crud
+
+    comp, mem = bm25_only_components
+    registered, alias = _alias_base_of_an_absent_tier(mem)
+    _register(comp, registered, create=False)
+    comp.config.indexing.memory_dirs = [alias]
+
+    result = await memory_crud.mem_add("NEW ENTRY", idempotency_key="k3981", ctx=_mcp_ctx(comp))
+
+    assert result.startswith("Error:"), result
+    assert "indexing.memory_dirs[0]" in result
+    assert not registered.exists() and not alias.exists()
+
+
+def test_basestore_without_a_root_refuses_a_user_base_that_aliases_a_tier(tmp_path, monkeypatch):
+    pytest.importorskip("langgraph")
+    import json
+
+    import memtomem.config as cfg
+    from helpers import isolate_memtomem_env
+    from memtomem.errors import ConfigError
+    from memtomem.integrations.langgraph_store import MemtomemBaseStore
+
+    isolate_memtomem_env(monkeypatch)
+    monkeypatch.setattr(cfg, "load_config_overrides", lambda *a, **k: None)
+    registered, alias = _alias_base_of_an_absent_tier(tmp_path)
+    monkeypatch.setenv("MEMTOMEM_INDEXING__MEMORY_DIRS", json.dumps([alias.as_posix()]))
+    _register_env(monkeypatch, registered)
+
+    with pytest.raises(ConfigError, match=r"indexing\.memory_dirs\[0\]"):
+        MemtomemBaseStore(scope="user")
+
+    assert not registered.exists() and not alias.exists()
