@@ -54,6 +54,25 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **On Linux 5.11 and later, the process start token no longer depends on the reader's time
+  namespace (#3929).** The kernel reports a process's start time (`/proc/<pid>/stat` field 22)
+  shifted by the *reading* process's boottime offset. So `mm web stop`, `mm daemon stop` and
+  `mm upgrade`, run in a time namespace other than the writer's, refused a process that was
+  running, and two different processes could read as the same one. The token (now `linux2:`)
+  subtracts the reader's offset, so every reader computes the same value. An offset that is not
+  a whole clock tick, or a time-namespace interface in `/proc/self` that is only partly
+  visible, unreadable or inconsistent, gives no token, and the stop refuses. Kernels before 5.11
+  do not shift the field: there the token carries the field as read, as before (with the new
+  prefix), and the time-namespace files are not read. A pre-5.11 vendor kernel that backported
+  the shift is not detected and keeps the old behaviour. A reported release below 4.1 (as under
+  `setarch --uname-2.6`, which shows 6.12 as `2.6.72`) gives no token. Tokens recorded by
+  0.7.18 and earlier (`linux:`) are still accepted by a stopping command with no offset,
+  compared exactly as before, so processes started before the upgrade can still be stopped.
+  On Linux 5.11 and later, a stopping command inside a time namespace with an offset refuses
+  them: stop such a process with your operating system's tools, or restart it once. `mm upgrade`
+  also refuses a pid whose lock files record one old and one new token, as for any two tokens
+  that differ.
+
 - **A user memory directory spelled as another case or Unicode form of a registered project
   tier is no longer written to as `user`.** On a filesystem that treats the two spellings as
   one directory (macOS), an `indexing.memory_dirs[0]` such as `proj/.MEMTOMEM/MEMORIES` passed
@@ -167,6 +186,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 - **Cancelling `mem_session_end` no longer exposes a session summary in default search
   (#3346).** Once the archive write starts, cancellation waits for archive indexing,
   including embedding, so a later index keeps the summary in its session namespace.
+
+### Documentation
+
+- **The Korean keyword search guide now says how OpenClaw users keep one Korean-capable
+  memtomem server with the bundle's skills (#4085).** On macOS with OpenClaw 2026.12.14, a
+  Gateway run in the foreground and restarted after each change started a server added to
+  OpenClaw's `mcp.servers` under the name `memtomem` in place of the bundle's server, and the
+  bundle's skills stayed enabled; the same entry named `memtomem-ko` started both under the
+  default tool policy. The guide's OpenClaw row, which said this was not verified, now gives
+  the `openclaw mcp set` command.
+  The bundle README now gives the measured server environment instead of quoting OpenClaw's
+  documentation, and notes that a server added this way starts in the Gateway's working
+  directory rather than the plugin's.
 
 ## [0.7.18] — 2026-12-14
 

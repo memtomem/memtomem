@@ -190,6 +190,120 @@ def test_init_project_local_pyproject_only_refused(home: Path, tmp_path, monkeyp
     assert _loaded_config().indexing.project_memory_dirs == []
 
 
+@pytest.mark.parametrize("has_pyproject", [True, False])
+def test_init_project_local_vanished_git_refused_before_registration(
+    home: Path, project: Path, monkeypatch: pytest.MonkeyPatch, has_pyproject: bool
+) -> None:
+    """If ``.git`` disappears between the initial gate and ``_append_gitignore_marker``,
+    neither ``.memtomem`` nor registration is created (#3836)."""
+    from memtomem.cli import mem_cmd
+
+    if has_pyproject:
+        (project / "pyproject.toml").write_text("[project]\nname='x'\n", encoding="utf-8")
+
+    real_append = mem_cmd._append_gitignore_marker
+
+    def vanish_git_then_append(root: Path) -> tuple[bool, str]:
+        shutil.rmtree(root / ".git")
+        return real_append(root)
+
+    monkeypatch.setattr(mem_cmd, "_append_gitignore_marker", vanish_git_then_append)
+    result = _invoke(["init"])
+    assert result.exit_code != 0
+    assert "git init" in result.output
+    assert not (project / ".memtomem").exists()
+    assert not (project / ".gitignore").exists()
+    assert _loaded_config().indexing.project_memory_dirs == []
+
+
+@pytest.mark.parametrize(
+    ("args", "entry"),
+    [
+        ([], ".memtomem"),
+        ([], ".memtomem/memories.local"),
+        (["--scope", "project_shared", "--confirm-project-shared"], ".memtomem"),
+        (["--scope", "project_shared", "--confirm-project-shared"], ".memtomem/memories"),
+    ],
+)
+def test_init_file_at_tier_path_refuses_before_gitignore_or_registration(
+    home: Path, project: Path, args: list[str], entry: str
+) -> None:
+    """A non-directory entry at ``.memtomem`` or the tier dir refuses with no
+    ``.gitignore`` write and no registration (#3836)."""
+    blocker = project / entry
+    blocker.parent.mkdir(parents=True, exist_ok=True)
+    blocker.write_text("keep\n", encoding="utf-8")
+
+    result = _invoke(["init", *args])
+    assert result.exit_code != 0
+    assert "is not a directory" in result.output
+    assert blocker.read_text(encoding="utf-8") == "keep\n"
+    assert not (project / ".gitignore").exists()
+    assert _loaded_config().indexing.project_memory_dirs == []
+
+
+def test_init_non_utf8_gitignore_refuses_before_registration(
+    home: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A non-UTF-8 ``.gitignore`` is refused cleanly both upfront and on a race (#3836)."""
+    from memtomem.cli import mem_cmd
+
+    gitignore = project / ".gitignore"
+    raw = b"\xff\xfe bad\n"
+    gitignore.write_bytes(raw)
+
+    result = _invoke(["init"])
+    assert result.exit_code != 0
+    assert "Aborting before registration" in result.output
+    assert gitignore.read_bytes() == raw
+    assert not (project / ".memtomem").exists()
+    assert _loaded_config().indexing.project_memory_dirs == []
+
+    # Race after gitignore_marker_state returns "absent": _append_gitignore_marker's
+    # UnicodeDecodeError must also abort cleanly.
+    monkeypatch.setattr(mem_cmd, "gitignore_marker_state", lambda _root: "absent")
+    race_result = _invoke(["init"])
+    assert race_result.exit_code != 0
+    assert "Aborting before registration" in race_result.output
+    assert gitignore.read_bytes() == raw
+    assert not (project / ".memtomem").exists()
+    assert _loaded_config().indexing.project_memory_dirs == []
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs FIFOs")
+def test_init_fifo_gitignore_refuses_without_blocking(
+    home: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A FIFO at ``.gitignore`` refuses immediately in a bounded run (#3836)."""
+    from memtomem.cli import mem_cmd
+
+    fifo = project / ".gitignore"
+    os.mkfifo(fifo)
+
+    done = subprocess.run(
+        [sys.executable, "-c", "from memtomem.cli import cli; cli()", "mem", "init"],
+        cwd=project,
+        env={**os.environ, "HOME": str(home), "USERPROFILE": str(home)},
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=20,
+    )
+    assert done.returncode != 0
+    assert "Aborting before registration" in done.stderr
+    assert not (project / ".memtomem").exists()
+    assert _loaded_config().indexing.project_memory_dirs == []
+
+    # Race after gitignore_marker_state returns "absent": _append_gitignore_marker
+    # must also refuse without blocking.
+    monkeypatch.setattr(mem_cmd, "gitignore_marker_state", lambda _root: "absent")
+    race_result = _invoke(["init"])
+    assert race_result.exit_code != 0
+    assert "Aborting before registration" in race_result.output
+    assert not (project / ".memtomem").exists()
+    assert _loaded_config().indexing.project_memory_dirs == []
+
+
 def test_init_project_shared_pyproject_only_allowed(home: Path, tmp_path, monkeypatch) -> None:
     """project_shared has no gitignore dependency (its tier is meant to be
     tracked), so a pyproject-only project may still initialize it."""
@@ -675,3 +789,41 @@ def test_register_keeps_case_only_sibling_from_fragment(
     assert _cfg.register_project_memory_dir(lower) is True
     raw = json.loads(_cfg._override_path().read_text(encoding="utf-8"))
     assert raw["indexing"]["project_memory_dirs"] == [str(upper.resolve()), str(lower.resolve())]
+
+
+def test_register_case_only_home_sibling_is_not_saved_home_relative(
+    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A tier under a case-only sibling of HOME is saved absolute, not as ``~/...`` (#4145).
+
+    ``~/...`` expands to HOME's own directory on reload, so saving the sibling that way
+    registers the wrong project, and a later registration of the sibling misses its entry
+    and appends a duplicate.
+    """
+    root = tmp_path.resolve()
+    # ``home`` keeps config.json under ``<tmp>/home``; only HOME itself moves, so nothing
+    # is written under (or has to create) ``Alice`` or ``alice``.
+    set_home(monkeypatch, root / "Alice")
+    monkeypatch.setattr(_cfg, "Path", _FoldedPath)
+    mine = _FoldedPath(root / "Alice" / "repo" / ".memtomem" / "memories")
+    sibling = _FoldedPath(root / "alice" / "repo" / ".memtomem" / "memories")
+
+    assert _cfg.register_project_memory_dir(sibling) is True
+    raw = json.loads(_cfg._override_path().read_text(encoding="utf-8"))
+    assert raw["indexing"]["project_memory_dirs"] == [str(sibling.resolve())]
+
+    # Reload: the saved entry still names the sibling, not HOME's directory.
+    assert _cfg.project_memory_dir_registered(sibling) is True
+    assert _cfg.project_memory_dir_registered(mine) is False
+    # Re-register: found, no duplicate.
+    assert _cfg.register_project_memory_dir(sibling) is False
+
+    # HOME's own project still collapses to ``~/...`` beside it.
+    assert _cfg.register_project_memory_dir(mine) is True
+    raw = json.loads(_cfg._override_path().read_text(encoding="utf-8"))
+    assert raw["indexing"]["project_memory_dirs"] == [
+        str(sibling.resolve()),
+        "~/repo/.memtomem/memories",
+    ]
+    assert _cfg.register_project_memory_dir(mine) is False
+    assert _cfg.register_project_memory_dir(sibling) is False

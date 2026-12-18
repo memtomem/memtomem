@@ -7,6 +7,8 @@ import json
 import logging
 from datetime import datetime, timedelta, timezone
 
+import anyio
+
 from memtomem.formation import (
     DEFAULT_STALE_CLAIM_MINUTES,
     candidate_neighbour_evidence,
@@ -296,6 +298,7 @@ async def mem_candidate_review(
     from memtomem.server.tools.memory_crud import TimedOutAfterAppendError
 
     claimed = False
+    appended: list[str] = []
 
     async def claim_before_write() -> None:
         nonlocal claimed
@@ -306,6 +309,20 @@ async def mem_candidate_review(
     async def release_if_claimed() -> None:
         if claimed:
             await app.storage.release_memory_candidate(candidate_id)
+
+    async def quarantine_write_uncertain(*, reason: str) -> bool | None:
+        # Stale-claim recovery may already have moved the claim back to
+        # ``pending`` while the append ran; quarantine it from there too, or a
+        # re-approval would append it a second time.
+        try:
+            return await app.storage.mark_claimed_candidate_write_uncertain(
+                candidate_id, actor="mcp-approve", reason=reason
+            ) or await app.storage.mark_memory_candidate_write_uncertain(
+                candidate_id, actor="mcp-approve", reason=reason
+            )
+        except Exception:
+            logger.warning("could not quarantine candidate %s", candidate_id, exc_info=True)
+            return None
 
     try:
         if candidate["destination"] == "pinned":
@@ -332,6 +349,7 @@ async def mem_candidate_review(
                 ctx=ctx,
                 event_type="candidate_review",
                 before_append=claim_before_write,
+                on_appended=appended.append,
             )
             if stats is None:
                 await release_if_claimed()
@@ -357,20 +375,9 @@ async def mem_candidate_review(
             # A timeout after the append (#3621): in the file just the same, so
             # the same quarantine. Its text names no command either.
             detail = reason = exc.detail("approve")
-        # Stale-claim recovery may already have moved the claim back to
-        # ``pending`` while the append ran; quarantine it from there too, or a
-        # re-approval would append it a second time.
         # A quarantine that cannot be recorded must not fall through to the
         # release below: the append is durable either way.
-        try:
-            quarantined: bool | None = await app.storage.mark_claimed_candidate_write_uncertain(
-                candidate_id, actor="mcp-approve", reason=reason
-            ) or await app.storage.mark_memory_candidate_write_uncertain(
-                candidate_id, actor="mcp-approve", reason=reason
-            )
-        except Exception:
-            logger.warning("could not quarantine candidate %s", candidate_id, exc_info=True)
-            quarantined = None
+        quarantined = await quarantine_write_uncertain(reason=reason)
         if quarantined is None:
             status = "quarantine_failed"
             detail += " The candidate could not be quarantined; do not re-approve it."
@@ -385,8 +392,22 @@ async def mem_candidate_review(
             },
             ensure_ascii=False,
         )
-    except (Exception, asyncio.CancelledError):
-        await release_if_claimed()
+    except (Exception, asyncio.CancelledError) as exc:
+        if appended:
+            quarantine_reason = (
+                "Durable write landed before approval was cancelled; "
+                "inspect the memory file and do not re-approve this candidate."
+                if isinstance(exc, asyncio.CancelledError)
+                else (
+                    f"Durable write landed before approval failed ({type(exc).__name__}); "
+                    "inspect the memory file and do not re-approve this candidate."
+                )
+            )
+            with anyio.CancelScope(shield=True):
+                await quarantine_write_uncertain(reason=quarantine_reason)
+        else:
+            with anyio.CancelScope(shield=True):
+                await release_if_claimed()
         raise
     changed = await app.storage.finalize_memory_candidate(candidate_id)
     if not changed:
