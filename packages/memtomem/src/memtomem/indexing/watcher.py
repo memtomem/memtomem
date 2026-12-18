@@ -19,6 +19,7 @@ from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
 from watchdog.observers.polling import PollingObserver
 
+from memtomem._runtime_paths import _hint_quote
 from memtomem._settlement import settle_shielded_result
 from memtomem.chunking.code_languages import NEVER_INDEX_EXTENSIONS
 from memtomem.config import IndexingConfig
@@ -347,6 +348,10 @@ class FileWatcher:
         self._max_wait_s = config.watcher_max_wait_ms / 1000.0
         self._retry_attempts: dict[Path, int] = {}
         self._retry_after: dict[Path, float] = {}
+        # Passes per path that returned ``stats.retryable_errors`` (#4218),
+        # bounded by ``_BACKFILL_MAX_ATTEMPTS``: such a pass may have called an
+        # embedding provider, so an outage is not retried forever.
+        self._stats_retry_attempts: dict[Path, int] = {}
         # What the processor has taken off the queue and not settled. Replaced
         # per run and only changed in place, so ``stop`` can read it (#4047).
         self._pending: set[Path] = set()
@@ -1663,6 +1668,7 @@ class FileWatcher:
         # first flush for a file nobody has failed to index yet.
         self._retry_after.clear()
         self._retry_attempts.clear()
+        self._stats_retry_attempts.clear()
         while True:
             now = loop.time()
             timeout = self._debounce_s
@@ -1701,6 +1707,7 @@ class FileWatcher:
                 # A new edit must not inherit an old generation's backoff.
                 self._retry_after.pop(file_path, None)
                 self._retry_attempts.pop(file_path, None)
+                self._stats_retry_attempts.pop(file_path, None)
             except TimeoutError:
                 now = loop.time()
                 ready = {p for p in pending if self._retry_after.get(p, 0) <= now}
@@ -1719,6 +1726,7 @@ class FileWatcher:
                     for path in ready - retry:
                         self._retry_attempts.pop(path, None)
                         self._retry_after.pop(path, None)
+                        self._stats_retry_attempts.pop(path, None)
                     for path in retry:
                         attempts = min(self._retry_attempts.get(path, 0) + 1, 5)
                         self._retry_attempts[path] = attempts
@@ -1763,6 +1771,7 @@ class FileWatcher:
                 # A replayed event is a new event: no inherited backoff.
                 self._retry_after.pop(path, None)
                 self._retry_attempts.pop(path, None)
+                self._stats_retry_attempts.pop(path, None)
             pending |= dropped
             attempt = self._rescan_attempts.get(root, 0) + 1
             self._rescanning = root
@@ -1830,12 +1839,13 @@ class FileWatcher:
         """Reindex every file in *pending*; return the set to retry next window.
 
         ``_reindex`` returns a path when its sidecar acquire timed out (a CRUD
-        span or ``memory-migrate`` held the file past the budget) and ``None``
-        otherwise. Timed-out paths are re-queued by merging them back into the
-        in-memory ``pending`` set — NOT by ``put_nowait`` onto the bounded
-        watchdog queue, which drops under pressure and would silently lose the
-        event (#1587). The next ``_debounce_s`` timeout is the natural retry
-        backoff.
+        span or ``memory-migrate`` held the file past the budget), when the pass
+        reported ``stats.retryable_errors`` (#4218), or for the other transient
+        reasons it lists, and ``None`` otherwise. Timed-out paths are re-queued
+        by merging them back into the in-memory ``pending`` set — NOT by
+        ``put_nowait`` onto the bounded watchdog queue, which drops under
+        pressure and would silently lose the event (#1587). The next
+        ``_debounce_s`` timeout is the natural retry backoff.
 
         The paths to retry are also recorded in the store, so a restart does not
         lose them (#4047). Only a pass that left the index current for the file
@@ -1909,7 +1919,19 @@ class FileWatcher:
         timed out acquiring the file's cross-process sidecar, or was refused by
         the redaction guard without its older chunks being held, or is now a
         symlink whose own chunks could not be held, or became one while it was
-        being indexed (so the caller can retry it next window), else ``None``.
+        being indexed, or when the pass returned with ``stats.retryable_errors``
+        set (so the caller can retry it next window), else ``None``.
+
+        ``stats.retryable_errors`` is how ``index_file`` reports a retryable
+        embedding failure (nothing written) or a retryable failure of the AI
+        summary refresh after the chunks were committed (#4218). Both are
+        retried, up to ``_BACKFILL_MAX_ATTEMPTS`` passes per path, the bound
+        the startup backfill and the overflow rescan apply to the same field;
+        a new event for the path starts the count again. The pass that reaches
+        the bound returns ``None`` and is taken out of ``current``, so its
+        ``deferred_reindexes`` row, written on an earlier attempt, is left for
+        the next start to replay. If that pass's relink hold failed too, the
+        path is still returned, and later passes retry only the hold.
 
         A path no longer contained in any configured root is dropped. Events are
         collected before a flush and ``reconfigure`` leaves them alone, so a file
@@ -1945,10 +1967,47 @@ class FileWatcher:
 
         relink_settled = await self._hold_relinked_leaf(file_path)
         try:
+            if self._stats_retry_attempts.get(file_path, 0) >= _BACKFILL_MAX_ATTEMPTS:
+                # The bound was reached on a pass whose relink hold had also
+                # failed, so only the hold is retried: indexing again would
+                # call the embedding provider past the bound.
+                if not relink_settled:
+                    return file_path
+                self._stats_retry_attempts.pop(file_path, None)
+                return None
             stats = await self._engine.index_file(file_path)
             self._invalidate_if_mutated(stats)
             if current is not None and getattr(stats, "current_files", False):
                 current.add(file_path)
+            retryable = tuple(getattr(stats, "retryable_errors", ()))
+            if retryable:
+                attempt = self._stats_retry_attempts.get(file_path, 0) + 1
+                if attempt < _BACKFILL_MAX_ATTEMPTS:
+                    self._stats_retry_attempts[file_path] = attempt
+                    logger.warning(
+                        "Auto-reindex deferred for %s: %s; will retry (attempt %d/%d)",
+                        file_path.name,
+                        "; ".join(retryable),
+                        attempt,
+                        _BACKFILL_MAX_ATTEMPTS,
+                    )
+                    return file_path
+                if current is not None:
+                    current.discard(file_path)
+                logger.error(
+                    "Auto-reindex of %s still failing retryably after %d attempt(s): %s; "
+                    "it is retried at the next start if it was recorded, or run `mm index -- %s`",
+                    file_path.name,
+                    attempt,
+                    "; ".join(retryable),
+                    _hint_quote(file_path),
+                )
+                if not relink_settled:
+                    self._stats_retry_attempts[file_path] = attempt
+                    return file_path
+                self._stats_retry_attempts.pop(file_path, None)
+                return None
+            self._stats_retry_attempts.pop(file_path, None)
             if (
                 stats.mutated
                 and not stats.deleted_chunks

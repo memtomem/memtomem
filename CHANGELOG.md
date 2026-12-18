@@ -73,6 +73,24 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   also refuses a pid whose lock files record one old and one new token, as for any two tokens
   that differ.
 
+- **The file watcher retries an edit whose embedding failed with a retryable error.** The
+  index pass reports such a failure without raising, so the watcher logged the edit as
+  `Auto-reindexed`, did not retry it and did not record it for the next start: it stayed out
+  of the index until the file changed again. The watcher now retries it with its usual
+  backoff, and stops after three passes that each report a retryable error; an edit still
+  failing then is retried at the next start if the watcher could record it. A retryable
+  failure of the AI summary refresh is retried the same way. (#4218)
+
+- **A user memory directory spelled as another case or Unicode form of a registered project
+  tier is no longer written to as `user`.** On a filesystem that treats the two spellings as
+  one directory (macOS), an `indexing.memory_dirs[0]` such as `proj/.MEMTOMEM/MEMORIES` passed
+  the check that keeps derived writes out of project tiers, so the day file, `mem_fetch`, the
+  Notion and Obsidian importers, the session-summary archive, scratch promote and the LangGraph
+  `MemtomemBaseStore` without a `root` wrote into the git-tracked tier without its
+  confirmation. A base spelled as a tier is now asked which registered tier owns its
+  directory, and refused when a registered tier owns it or when that cannot be established.
+  A base not spelled as a tier is unaffected. (#3981)
+
 - **A live-collection search or `mm collection list` no longer mistakes a credential
   replacement in progress for a disconnected collection (#3863).** On macOS, keyring replaces
   a Keychain item by deleting it and then adding the new one, and a read between the two found
