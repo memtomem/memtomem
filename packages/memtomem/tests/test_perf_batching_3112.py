@@ -457,3 +457,16 @@ async def test_hold_orphans_composes_with_a_caller_transaction_it_cannot_see(tmp
     assert backend.entries == 1
     assert outcome.changed
     assert backend.calls == [("scan_missing", str(gone)), ("scan_unavailable", str(unreachable))]
+
+
+@pytest.mark.asyncio
+async def test_hold_orphans_writes_each_hold_on_a_backend_that_cannot_say(tmp_path: Path):
+    backend = _NonReentrantBackend()
+    gone = tmp_path / "gone.md"
+    result = OrphanScanResult(total_sources=1, first_pass_orphans=1, confirmed_orphans=[gone])
+
+    outcome = await hold_orphans(backend, result, SimpleNamespace(retain_missing_dirs=False))
+
+    assert backend.entries == 0
+    assert outcome.changed
+    assert backend.calls == [("scan_missing", str(gone))]
