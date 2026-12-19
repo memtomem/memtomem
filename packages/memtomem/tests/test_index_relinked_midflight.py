@@ -608,3 +608,118 @@ async def test_nonregular_cleanup_does_not_follow_a_temporary_link(
     assert stats.deleted_chunks == 1
     assert await components.storage.get_chunk_index_state(b) == before
     assert not await components.storage.get_chunk_index_state(a)
+
+
+@pytest.mark.parametrize("hold_if_relinked", [False, True], ids=["retry", "hold"])
+async def test_exclusion_purge_does_not_delete_rows_when_leaf_relinked_during_entry_resolution(
+    components, engine, memory_dir, monkeypatch, hold_if_relinked
+):
+    """A leaf swapped only during ``work_path`` resolution is not excluded (#4181).
+
+    ``retry`` fails without the purge-key check. ``hold`` passed before it too, since
+    the relink check ahead of the locks already sees the swap; it is kept as coverage.
+    """
+    a, b = await _two_sources(engine, memory_dir)
+    a_key, b_key = norm_path(a), norm_path(b)
+    a_before = await components.storage.get_chunk_index_state(a)
+    b_before = await components.storage.get_chunk_index_state(b)
+    engine._config.exclude_patterns = ["**/b.md"]
+    real_resolve = engine_mod.resolve_path
+    swapped_once = False
+    calls = []
+
+    def resolve_with_swap(path: Path) -> Path:
+        nonlocal swapped_once
+        if path == a and not swapped_once:
+            swapped_once = True
+            calls.append(path)
+            with _temporary_link(a, b):
+                return real_resolve(path)
+        return real_resolve(path)
+
+    monkeypatch.setattr(engine_mod, "resolve_path", resolve_with_swap)
+
+    if hold_if_relinked:
+        stats = await engine.index_file(
+            a, force=True, purge_if_excluded=True, hold_if_relinked=True
+        )
+        assert stats.relinked_files == 1
+        assert stats.excluded_files == 0
+        assert stats.deleted_chunks == 0
+        assert _reason_under(components.storage, a_key) == RELINKED_HOLD
+    else:
+        with pytest.raises(SourceRelinkedError):
+            await engine.index_file(a, force=True, purge_if_excluded=True)
+        assert _reason_under(components.storage, a_key) is None
+
+    assert calls == [a]
+    assert not a.is_symlink()
+    assert await components.storage.get_chunk_index_state(a) == a_before
+    assert await components.storage.get_chunk_index_state(b) == b_before
+    assert _reason_under(components.storage, b_key) is None
+
+
+async def test_exclusion_purge_rechecks_the_leaf_once_the_writer_is_free(
+    components, engine, memory_dir, monkeypatch
+):
+    """A leaf linked to an excluded file is restored while the purge waits (#4181).
+
+    The link stands through the exclusion verdict and the work-path check ahead
+    of the transaction, so the purge is only refused if the purge key is checked
+    once another task's write transaction lets go.
+    """
+    storage = components.storage
+    a, b = await _two_sources(engine, memory_dir)
+    a_before = await storage.get_chunk_index_state(a)
+    b_before = await storage.get_chunk_index_state(b)
+    engine._config.exclude_patterns = ["**/b.md"]
+    real_resolve = engine_mod.resolve_path
+    links = ExitStack()
+
+    def resolve_with_link(path: Path) -> Path:
+        if path == a and not a.is_symlink():
+            links.enter_context(_temporary_link(a, b))
+        return real_resolve(path)
+
+    # Set when the purge asks for the writer, before it waits for it.
+    real_transaction = storage.transaction
+    purge_waits = asyncio.Event()
+
+    def transaction(*, wait: float = 0.0):
+        if wait > 0:
+            purge_waits.set()
+        return real_transaction(wait=wait)
+
+    monkeypatch.setattr(engine_mod, "resolve_path", resolve_with_link)
+    monkeypatch.setattr(storage, "transaction", transaction)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def writer() -> None:
+        async with real_transaction():
+            entered.set()
+            await release.wait()
+
+    owner = asyncio.create_task(writer())
+    call = None
+    try:
+        with links:
+            await asyncio.wait_for(entered.wait(), 10)
+            call = asyncio.create_task(engine.index_file(a, force=True, purge_if_excluded=True))
+            await asyncio.wait_for(purge_waits.wait(), 10)
+            assert not call.done()
+            assert a.is_symlink()
+        monkeypatch.setattr(engine_mod, "resolve_path", real_resolve)
+    except BaseException:
+        if call is not None:
+            call.cancel()
+            await asyncio.gather(call, return_exceptions=True)
+        raise
+    finally:
+        release.set()
+        await asyncio.wait_for(owner, 10)
+
+    with pytest.raises(SourceRelinkedError):
+        await asyncio.wait_for(call, timeout=10)
+    assert not a.is_symlink()
+    assert await storage.get_chunk_index_state(a) == a_before
+    assert await storage.get_chunk_index_state(b) == b_before
