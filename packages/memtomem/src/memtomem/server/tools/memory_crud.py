@@ -1052,6 +1052,43 @@ def _same_spelling(spelled: PurePath, resolved: PurePath) -> bool:
     )
 
 
+def _stored_delete_path(key: Path, roots: list[Path]) -> tuple[Path, tuple[int, int]] | None:
+    """Validate an alternate spelling for an exact, index-only delete (#3409).
+
+    Windows resolves case variants to the on-disk name. macOS can retain
+    a different case even for the configured root. Require the root entry
+    and file to agree on disk and never accept a link or junction.
+    """
+    from memtomem.storage.sqlite_helpers import (
+        _source_identity,
+        norm_path,
+        source_twins,
+        twin_candidates,
+    )
+
+    if not key.is_absolute() or ".." in key.parts:
+        return None
+    if any(entry_is_link(entry) for entry in (key, *key.parents[:-1])):
+        return None
+    for root in roots:
+        base = Path(root).expanduser().resolve()
+        if len(key.parts) <= len(base.parts):
+            continue
+        prefix = key.parents[len(key.parts) - len(base.parts) - 1]
+        if str(prefix) != str(base) and not source_twins(str(base), [str(prefix)]):
+            continue
+        candidate = base.joinpath(*key.parts[len(base.parts) :])
+        resolved = norm_path(candidate)
+        identity = _source_identity(str(key))
+        if (
+            twin_candidates(str(key), [resolved])
+            and identity is not None
+            and identity == _source_identity(resolved)
+        ):
+            return Path(resolved), identity
+    return None
+
+
 def _validate_path(
     path_str: str,
     memory_dirs: list,
@@ -2534,19 +2571,32 @@ async def mem_delete(
                 if stored_key is None:
                     base = await asyncio.to_thread(norm_path, configured)
                     stored_key = await app.storage.find_source_key(str(Path(base) / raw))
-            if stored_key is not None and await asyncio.to_thread(
+            moved = stored_key is not None and await asyncio.to_thread(
                 stored_key_moved, str(stored_key)
-            ):
-                return (
-                    f"Error: {source_file} now resolves to another file (it became a symlink "
-                    "after it was indexed), so its rows cannot be deleted by path here. "
-                    "Delete it from the Sources tab of the web UI (mm web)."
-                )
-            sf_path, sf_err = _validate_path(
-                str(stored_key) if stored_key is not None else source_file,
-                app.config.indexing.memory_dirs,
-                app.config.indexing.project_memory_dirs,
             )
+            if moved:
+                sf_path, sf_err = None, None
+            else:
+                sf_path, sf_err = _validate_path(
+                    str(stored_key) if stored_key is not None else source_file,
+                    app.config.indexing.memory_dirs,
+                    app.config.indexing.project_memory_dirs,
+                )
+            alternate = None
+            if stored_key is not None and (moved or sf_err):
+                alternate = await asyncio.to_thread(
+                    _stored_delete_path,
+                    stored_key,
+                    [*user_dirs, *app.config.indexing.project_memory_dirs],
+                )
+                if alternate is not None:
+                    sf_path, sf_err = alternate[0], None
+                elif moved:
+                    return (
+                        f"Error: {source_file} now resolves to another file (it became a symlink "
+                        "after it was indexed), so its rows cannot be deleted by path here. "
+                        "Delete it from the Sources tab of the web UI (mm web)."
+                    )
             if sf_err:
                 return sf_err
             assert sf_path is not None
@@ -2598,6 +2648,20 @@ async def mem_delete(
                                 "pass confirm_project_shared=True to proceed. Bulk source deletes are "
                                 "all-or-nothing; use chunk_id for per-chunk control."
                             )
+                        # Repeat the root, link and inode checks under both file locks
+                        # and the writer lock. No suspension before the exact-key delete.
+                        if (
+                            alternate is not None
+                            and _stored_delete_path(
+                                stored_key,
+                                [
+                                    *app.config.indexing.memory_dirs,
+                                    *app.config.indexing.project_memory_dirs,
+                                ],
+                            )
+                            != alternate
+                        ):
+                            return "Error: source identity changed while waiting to delete; retry."
                         # Same predicate as the gate — a source holding no
                         # project_shared chunks needed no consent.
                         if "project_shared" in scopes:

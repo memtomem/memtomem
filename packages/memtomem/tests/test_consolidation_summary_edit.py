@@ -80,9 +80,18 @@ class TestCarry:
         assert await _targets(components, originals) == {c.id: [edited.id] for c in originals}
         assert "No consolidation candidates found." in await _listed(components)
 
-    async def test_a_hand_edit_and_reindex_keeps_coverage(self, components, memory_dir):
+    @pytest.mark.parametrize("alternate", [False, True])
+    async def test_a_hand_edit_and_reindex_keeps_coverage(self, components, memory_dir, alternate):
         originals, summary = await _apply(components, memory_dir)
         path = Path(summary.metadata.source_file)
+        if alternate:
+            # The one summary row can live under a different stored spelling.
+            alias = path.with_name(path.name.upper())
+            if not alias.exists():
+                alias.hardlink_to(path)
+            db = components.storage._get_db()
+            db.execute("UPDATE chunks SET source_file=? WHERE id=?", (str(alias), str(summary.id)))
+            db.commit()
         path.write_text(
             path.read_text(encoding="utf-8").replace("the first summary", "rewritten by hand"),
             encoding="utf-8",

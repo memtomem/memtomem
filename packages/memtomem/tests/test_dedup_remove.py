@@ -507,10 +507,15 @@ async def test_one_file_under_two_stored_spellings_gets_the_twin_remedy(bm25_onl
     if not Path(twin).exists():
         pytest.skip("a case-sensitive filesystem: the two spellings are two files")
     await _index(comp, source)
+    # Seed pre-#3409 rows without asking the indexer to create a twin.
+    staged = source.with_name("staged.md")
+    staged.write_bytes(source.read_bytes())
+    stats = await comp.index_engine.index_file(staged)
+    assert not stats.errors, stats.errors
+    staged.unlink()
     db = comp.storage._get_db()
-    db.execute("UPDATE chunks SET source_file=? WHERE source_file=?", (twin, str(source)))
+    db.execute("UPDATE chunks SET source_file=? WHERE source_file=?", (twin, str(staged)))
     db.commit()
-    await _index(comp, source, force=True)
 
     def alarm_id(key: str) -> str:
         # By the exact stored key: a lookup by path folds the two spellings on Windows.
