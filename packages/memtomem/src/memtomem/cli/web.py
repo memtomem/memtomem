@@ -990,15 +990,17 @@ def _web_stop() -> None:
                 else:
                     handed_off = True
         else:
-            # On Linux the signals go through the pidfd ``pinned_process`` opened before
-            # its check (#3926); elsewhere to the number. The re-probe above takes time,
-            # so the generation is checked again after it, right before each send:
-            # signalled by number, a pid that died and was reused during the re-probe
-            # would otherwise be another process.
+            # On Linux, when a pidfd is available, the signals go through the one
+            # ``pinned_process`` opened before its check (#3926); otherwise to the
+            # number. The re-probe above takes time, so the generation is checked
+            # again after it, right before each send: signalled by number, a pid that
+            # died and was reused during the re-probe would otherwise be another
+            # process.
             if not target.still_recorded():
                 raise click.ClickException(
-                    f"pid {pid} exited or is no longer the process that recorded "
-                    f"{_shown(state.pid_file or _web_pid_file())} after it was checked. "
+                    f"pid {pid} could no longer be verified as the process that recorded "
+                    f"{_shown(state.pid_file or _web_pid_file())} after it was checked (it "
+                    "may have exited, or its start token could not be read). "
                     "No signal was sent; run `mm web status`, then `mm web stop` again."
                 )
             try:

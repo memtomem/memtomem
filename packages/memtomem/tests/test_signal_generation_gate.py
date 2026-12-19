@@ -921,6 +921,43 @@ def test_posix_branch_withholds_signal_when_web_pid_reprobe_reports_mid_probe_ch
 
 
 @posix_only
+@pytest.mark.parametrize(
+    "flag",
+    [{"probe_error": "lock check failed"}, {"payload_changed": True}],
+    ids=["probe-error", "payload-changed"],
+)
+def test_posix_reprobe_naming_the_same_holder_is_still_refused_on_a_flag(
+    live_helper: subprocess.Popen[bytes],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    flag: dict,
+) -> None:
+    """The re-probe reports the pinned pid and start token, but with a probe error or a
+    mid-probe change: each flag alone withholds the signal."""
+    _runtime, pid_file, birth = _posix_web_ui(monkeypatch, tmp_path, live_helper)
+    sent, runs = _record_signals(monkeypatch)
+
+    def install_flagged_reprobe() -> None:
+        monkeypatch.setattr(
+            _liveness,
+            "probe_pid_file",
+            lambda path: _liveness.ServerState(
+                alive=True, pid=live_helper.pid, pid_file=path, birth=birth, **flag
+            ),
+        )
+
+    with _held(pid_file):
+        _before_the_pin(monkeypatch, install_flagged_reprobe)
+        result = CliRunner().invoke(web, ["stop"], catch_exceptions=False)
+
+    assert sent == []
+    assert runs == []
+    assert result.exit_code == 1, result.output
+    assert "No signal was sent" in result.output
+    assert f"Could not confirm pid {live_helper.pid} against" in result.output
+
+
+@posix_only
 @pytest.mark.parametrize("reprobe", [1, 2], ids=["before-sigterm", "before-sigkill"])
 def test_posix_branch_rechecks_the_generation_after_each_web_pid_reprobe(
     live_helper: subprocess.Popen[bytes],
@@ -954,16 +991,19 @@ def test_posix_branch_rechecks_the_generation_after_each_web_pid_reprobe(
     monkeypatch.setattr(_process_birth, "is_recorded_process", recorded)
     with _held(pid_file):
         _before_the_pin(monkeypatch, install_counting_probe)
-        result = CliRunner().invoke(web, ["stop"])
+        result = CliRunner().invoke(web, ["stop"], catch_exceptions=False)
 
     assert runs == []
     assert result.exit_code == 1, result.output
     assert len(calls) >= reprobe
     if reprobe == 1:
         assert sent == []
+        assert f"pid {live_helper.pid} could no longer be verified" in result.output
         assert "No signal was sent" in result.output
     else:
         assert sent == [(live_helper.pid, signal.SIGTERM)]
+        # SIGKILL was withheld and the lock is still held: the stop reports the failure.
+        assert f"failed to stop pid {live_helper.pid}" in result.output
 
 
 # ── Linux: a process that exits after the check is not signalled by number (#3926) ──
@@ -1098,7 +1138,10 @@ def test_terminate_does_not_escalate_by_number_to_a_pid_that_exits_after_the_rec
 
 
 @linux_pidfd
-@pytest.mark.parametrize("nth", [1, 2], ids=["before-sigterm", "before-sigkill"])
+# The stop checks the generation at the pin (1), after the web.pid re-probe right
+# before SIGTERM (2), in the SIGKILL gate (3) and after the re-probe right before
+# SIGKILL (4); the helper exits after the check that last precedes each send.
+@pytest.mark.parametrize("nth", [2, 4], ids=["before-sigterm", "before-sigkill"])
 def test_web_stop_does_not_signal_by_number_a_pid_that_exits_after_a_check(
     term_ignoring_helper: subprocess.Popen[bytes],
     monkeypatch: pytest.MonkeyPatch,
@@ -1124,7 +1167,7 @@ def test_web_stop_does_not_signal_by_number_a_pid_that_exits_after_a_check(
     assert race.numeric == []
     assert len(race.opened) == 1
     expected = [(race.opened[0], signal.SIGTERM, "ESRCH")]
-    if nth == 2:
+    if nth == 4:
         expected = [
             (race.opened[0], signal.SIGTERM, "delivered"),
             (race.opened[0], signal.SIGKILL, "ESRCH"),
