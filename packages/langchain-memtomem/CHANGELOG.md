@@ -5,6 +5,8 @@ All notable changes to `langchain-memtomem` are recorded here. The format follow
 
 ## [Unreleased]
 
+## [0.2.3] — 2026-12-19
+
 ### Changed
 
 - **memtomem 0.8 is accepted.** The requirement is now `memtomem>=0.7.9,<0.9`; it was
