@@ -181,6 +181,49 @@ class TestRealNeighboursAreReported:
         assert warned[0].startswith("- (dense 1.00) ")
 
     @pytest.mark.asyncio
+    async def test_retitled_repost_below_cutoff(self, stack):
+        comp, _ = stack
+        body = "Deploys bake five minutes before the next rollout."
+        # Only the headings carry markers, so changing title lowers the score.
+        await _add(comp, body, title="vecmarkALPHA", file="first.md")
+        await _add(comp, body.replace("five", "ten"), title="vecmarkALPHA", file="other.md")
+        result = await _add(comp, body, title="vecmarkFAR", file="second.md")
+        (warning,) = _warned(result)
+        assert "five minutes" in warning
+        assert "(dense 0.80)" in warning
+
+    @pytest.mark.asyncio
+    async def test_inline_heading_repost_below_cutoff(self, stack):
+        comp, _ = stack
+        body = "Deploys bake five minutes before the next rollout."
+        await _add(comp, f"## vecmarkALPHA\n\n{body}", file="first.md")
+        result = await _add(comp, f"## vecmarkFAR\n\n{body}", file="second.md")
+        (warning,) = _warned(result)
+        assert "(dense 0.80)" in warning
+
+    @pytest.mark.asyncio
+    async def test_opening_section_alone_is_not_a_repost(self, stack):
+        comp, mem_dir = stack
+        # Keep the subheading in its own chunk even for this short fixture.
+        comp.config.indexing.min_chunk_tokens = 0
+        body = "Deploys bake five minutes before the next rollout."
+        longer = body + "\n\n### Exceptions\n\nEmergency fixes can go out immediately."
+        await _add(comp, longer, title="vecmarkALPHA", file="first.md")
+        assert await comp.storage.count_chunks_by_source(mem_dir / "first.md") == 2
+        result = await _add(comp, body, title="vecmarkFAR", file="second.md")
+        assert not _warned(result), result
+
+    @pytest.mark.asyncio
+    async def test_next_entry_in_same_file_does_not_hide_a_repost(self, stack):
+        comp, _ = stack
+        body = "Deploys bake five minutes before the next rollout."
+        await _add(comp, body, title="vecmarkALPHA", file="day.md")
+        await _add(comp, "Inventory is checked every Monday.", title="Stock", file="day.md")
+        result = await _add(comp, body, title="vecmarkFAR", file="second.md")
+        (warning,) = _warned(result)
+        assert "(dense 0.80)" in warning
+
+    @pytest.mark.asyncio
     async def test_threshold_is_on_the_dense_score(self, stack):
         from memtomem.server.tools.memory_crud import _DUPLICATE_DENSE_MIN
 

@@ -92,3 +92,40 @@ This fixture holds the heading shape constant and isolates each pair from
 other neighbours. Estimating precision or recall in use would require
 independently labelled notes sampled at their natural frequency, with
 varied headings and other candidates competing for the same search slots.
+
+## The mem_add warning
+
+Use the warning to point out likely re-posts and very close edits. Keep
+the shared dense cutoff at **0.85**. Also warn when an untagged entry in
+the visible neighbours has exactly the submitted body after removing the
+generated heading and timestamp. A leading `## ` in the submission supplies
+the title just as it does when writing the entry.
+
+For a matching opening chunk below the cutoff, inspect the next indexed
+chunk in the same source. The fallback accepts the end of the file or a
+distinct level-one or level-two heading. It skips a continuation under
+the same heading or a subsection such as `### Exceptions`. This conservative
+rule can miss consecutive entries with the same title. Only candidates
+already returned for the write are eligible. The reported score remains
+the actual SQLite score.
+
+Run `uv run --frozen python tools/retrieval-eval/measure_mem_add.py` with
+both ONNX models cached or network access available. The runner uses the
+same ten English and Korean references as above. For each it renders an
+untagged entry in `archive.md` and nine variants in `inbox.md`. The identical
+copy keeps the original timestamp. All other variants use a later timestamp.
+The one-word edit replaces the restatement category. Each file goes through
+the profile's indexer and must yield one chunk. The runner probes the
+stored passage vector using the same neighbour lookup as the warning.
+
+On the 90 pairs per profile, 0.85 caught all ten later copies with the
+same title on each model. It caught just one retitled copy on E5 and
+none on BGE-M3. Even 0.75 missed five retitled copies on BGE-M3 and
+flagged five paraphrases on E5. The body check recovered all ten retitled
+copies on each profile without adding warnings in other categories.
+
+At 0.85, six one-word edits on E5 and five on BGE-M3 triggered warnings.
+So did six contradictions on E5 and one on BGE-M3. Treat the warning as
+a prompt to compare the notes. It cannot establish that two claims agree.
+These small, related examples do not justify model-specific cutoffs or
+a claim about recall in a crowded store.
