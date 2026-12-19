@@ -8,7 +8,7 @@ import logging
 import anyio
 
 from memtomem.server import mcp
-from memtomem.server.context import CtxType, _get_app_initialized
+from memtomem.server.context import AppContext, CtxType, _get_app_initialized
 from memtomem.server.error_handler import tool_handler
 from memtomem.server.tool_registry import register
 
@@ -115,11 +115,38 @@ async def mem_scratch_promote(
         tags: Optional tags
         file: Target file for the entry
     """
-    from memtomem.server.tools.memory_crud import _mem_add_core
-
     app = await _get_app_initialized(ctx)
     entry = await app.storage.scratch_get(key)
+    refusal = _unpromotable(key, entry)
+    if refusal is not None:
+        return refusal
+    assert entry is not None  # _unpromotable refuses a missing key
 
+    # Held from the read under it to the last mark (#4259): a second promote of
+    # this key waits here, then reads what this one left, rather than appending
+    # the same body while this append is still running. The lock is referenced
+    # here for as long as it is held (the registry keeps weak references). Keyed
+    # by the row's own key, as stored: ``mem_do`` can pass ``1`` where another
+    # caller passes ``"1"``, and SQLite reads both as the same row.
+    lock = app.get_scratch_key_lock(entry["key"])
+    async with lock:
+        current = await app.storage.scratch_get(key)
+        refusal = _unpromotable(key, current)
+        if refusal is not None:
+            return refusal
+        assert current is not None
+        if current["value"] != entry["value"]:
+            # Replaced while this call waited: the caller asked to promote the
+            # value it saw, under its title, tags and file, not the new one.
+            return (
+                f"Error: '{key}' changed while this call waited; nothing was written. "
+                "Promote it again."
+            )
+        return await _promote_held(app, key, entry, title=title, tags=tags, file=file, ctx=ctx)
+
+
+def _unpromotable(key: str, entry: dict | None) -> str | None:
+    """The reply for an entry that cannot be promoted, or ``None``."""
     if entry is None:
         return f"Key '{key}' not found in working memory."
     if entry.get("promoted"):
@@ -129,6 +156,21 @@ async def mem_scratch_promote(
             f"Error: '{key}' was already promoted to long-term memory; nothing was "
             "written. Its entry is in the memory file it was promoted to."
         )
+    return None
+
+
+async def _promote_held(
+    app: AppContext,
+    key: str,
+    entry: dict,
+    *,
+    title: str | None,
+    tags: list[str] | None,
+    file: str | None,
+    ctx: CtxType,
+) -> str:
+    """Append ``entry`` and mark it promoted; the caller holds the key's lock."""
+    from memtomem.server.tools.memory_crud import _mem_add_core
 
     # Save to long-term through the core ``mem_add`` wraps, so a refusal (an
     # excluded target #2488, a namespace mix, the redaction guard) is told apart
