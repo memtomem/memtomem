@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import anyio
 from fastapi import APIRouter, Depends, HTTPException
+
+from memtomem._settlement import settle_thread_write
 
 from memtomem.errors import NamespaceResolutionError, TransactionOwnedError
 from memtomem.models import stored_namespace
@@ -40,6 +44,7 @@ from memtomem.web.schemas.scratch import (
 )
 
 router = APIRouter(prefix="/scratch", tags=["scratch"])
+logger = logging.getLogger(__name__)
 
 _NOT_MARKED_PROMOTED = (
     "The entry was appended to {file} but could not be marked promoted: another write "
@@ -307,7 +312,8 @@ async def promote_scratch(
             if blocker is not None:
                 raise index_blocked_http(blocker)
             try:
-                appended = await _asyncio.to_thread(
+                appended, cancelled = await settle_thread_write(
+                    "scratch promotion append",
                     append_entry,
                     target,
                     entry["value"],
@@ -315,6 +321,20 @@ async def promote_scratch(
                     tags=body.tags,
                     judged=judged,
                 )
+                if cancelled is not None:
+                    # The entry already landed on disk; mark it promoted so a
+                    # second promote cannot append it again (#4038).
+                    search_pipeline.invalidate_cache()
+                    with anyio.CancelScope(shield=True):
+                        try:
+                            await _mark_promoted(storage, key, entry["value"])
+                        except Exception:
+                            logger.warning(
+                                "Failed to mark scratch key %r promoted after cancelled append",
+                                key,
+                                exc_info=True,
+                            )
+                    raise cancelled
             except SourceChangedError as exc:
                 # Nothing was written; the entry stays in scratch, unpromoted.
                 refusal = await refuse_changed_append(index_engine, target, judged, op="promote")
