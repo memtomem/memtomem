@@ -709,6 +709,11 @@ async def test_exclusion_purge_rechecks_the_leaf_once_the_writer_is_free(
             assert not call.done()
             assert a.is_symlink()
         monkeypatch.setattr(engine_mod, "resolve_path", real_resolve)
+    except BaseException:
+        if call is not None:
+            call.cancel()
+            await asyncio.gather(call, return_exceptions=True)
+        raise
     finally:
         release.set()
         await asyncio.wait_for(owner, 10)
