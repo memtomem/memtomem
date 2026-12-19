@@ -17,12 +17,14 @@ from memtomem.errors import ConfigError
 from memtomem.source_provenance import READ_ONLY_TARGET_DETAIL
 from memtomem.memory_scope import (
     EMPTY_MEMORY_DIRS_ERROR,
+    MemoryScopeError,
     entry_is_link,
     project_tier_dir,
     project_tier_is_relinked,
     require_user_base,
     resolve_memory_scope_dir,
 )
+from memtomem.storage.sqlite_helpers import is_link_loop
 
 # Runtime import (not TYPE_CHECKING): the alias must resolve for
 # typing.get_type_hints(ContextBundle) — this is a public payload dataclass
@@ -157,7 +159,10 @@ class PinnedContextStore:
         mdirs = config.indexing.memory_dirs
         # ``memory_dirs[0]`` kept verbatim on purpose — see below. Guard
         # registry: tests/test_user_base_derivation_guard.py.
-        self.user_base: Path | None = Path(mdirs[0]).expanduser().resolve() if mdirs else None
+        self._configured_user_base: Path | None = Path(mdirs[0]).expanduser() if mdirs else None
+        self.user_base: Path | None = (
+            self._configured_user_base.resolve() if self._configured_user_base is not None else None
+        )
         # #2322: that base can be a *registered project tier* when
         # ``memory_dirs`` and ``project_memory_dirs`` overlap, and both of
         # ``set``'s gates key on the caller's declared ``scope`` — so a
@@ -226,18 +231,20 @@ class PinnedContextStore:
             return None
 
     def _exclusion_root(self, scope: TargetScope) -> Path:
-        try:
-            return self._base(scope).resolve(strict=False)
-        except (OSError, RuntimeError):
-            if scope == "user" or self.project_root is None:
-                raise
-            # The root the search pipeline compares with: ``os.path.realpath``
-            # of the spelled one on Python 3.12's loop error, which keeps the
-            # links resolved before the loop, or the spelled path itself on an
-            # ``OSError``. It is kept rather than dropped: a block indexed
-            # before its tier became a loop can still come back as a hit, and
-            # compose must drop it.
-            return _comparison_path(project_tier_dir(scope, self.project_root) / "pinned")
+        if scope == "user":
+            if self._configured_user_base is not None and is_link_loop(self._configured_user_base):
+                return _comparison_path(self._configured_user_base / "pinned")
+            return _comparison_path(self._base("user"))
+        if self.project_root is None:
+            raise MemoryScopeError(
+                f"scope='{scope}' requires a registered project context "
+                "(no project_memory_dirs entry covers the current cwd)."
+            )
+        # Resolve the spelled pinned root once via ``_comparison_path`` rather
+        # than calling ``self._base(scope).resolve(...)`` (which would resolve
+        # the tier twice and append an extra component on a loop like
+        # ``memories.local -> memories.local/extra``, #3686).
+        return _comparison_path(project_tier_dir(scope, self.project_root) / "pinned")
 
     def search_exclusion_roots(self) -> tuple[Path, ...]:
         """Return every in-scope pinned root, independent of parsing or shadowing.
