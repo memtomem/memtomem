@@ -360,7 +360,9 @@ def test_loop_adding_component_keeps_single_expansion_and_excludes_hit(tmp_path)
     tier = _tier(root, "project_local")
     _symlink_or_skip(tier, "memories.local/extra")
 
-    expected_root = tier / "extra" / "pinned"
+    # The key the indexer stores for this root, not a spelled-out expansion: POSIX
+    # ``realpath`` expands the loop once (``.../extra/pinned``), Windows leaves it spelled.
+    expected_root = Path(norm_path(tier / "pinned"))
     store_roots = store.search_exclusion_roots()
     assert expected_root in store_roots
     normalized = _normalize_source_roots(store_roots)
@@ -386,7 +388,7 @@ def test_two_step_loop_adding_component_under_linked_dot_memtomem_excludes_hit(t
     _symlink_or_skip(actual / "other", "memories.local")
 
     normalized = _normalize_source_roots(store.search_exclusion_roots())
-    expected_root = actual / "memories.local" / "extra" / "pinned"
+    expected_root = Path(norm_path(actual / "memories.local" / "pinned"))
     assert expected_root in normalized
 
     stored_once = Path(norm_path(actual / "memories.local" / "pinned" / "general" / "old.md"))
@@ -409,7 +411,7 @@ def test_user_pinned_loop_adding_component_excludes_hit(tmp_path):
     store = PinnedContextStore(config)
 
     normalized = _normalize_source_roots(store.search_exclusion_roots())
-    expected_root = user_dir.resolve() / "pinned" / "extra"
+    expected_root = Path(norm_path(user_dir / "pinned"))
     assert normalized == (expected_root,)
     assert _source_is_excluded(
         Path(norm_path(user_dir / "pinned" / "general" / "old.md")), normalized
@@ -431,7 +433,7 @@ def test_user_base_loop_adding_component_excludes_hit(tmp_path):
     store = PinnedContextStore(config)
 
     normalized = _normalize_source_roots(store.search_exclusion_roots())
-    expected_root = user_dir.parent.resolve() / "user-memory" / "extra" / "pinned"
+    expected_root = Path(norm_path(user_dir / "pinned"))
     assert normalized == (expected_root,)
     assert _source_is_excluded(
         Path(norm_path(user_dir / "pinned" / "general" / "old.md")), normalized
