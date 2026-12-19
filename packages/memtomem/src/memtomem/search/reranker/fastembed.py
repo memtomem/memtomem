@@ -17,6 +17,7 @@ from memtomem.embedding.gte_reranker import (
 )
 from memtomem.embedding.hub_locks import prepare_hub_locks
 from memtomem.embedding.hub_telemetry import hub_telemetry_off
+from memtomem.embedding.ort_telemetry import disable_ort_telemetry
 
 if TYPE_CHECKING:
     from memtomem.config import RerankConfig
@@ -174,6 +175,7 @@ class FastEmbedReranker:
             pinned = self._config.model.lower() == GTE_MULTILINGUAL_RERANKER
             try:
                 ensure_custom_reranker_registered(self._config.model)
+                disable_ort_telemetry()
                 with hub_telemetry_off():
                     if pinned:
                         model = TextCrossEncoder(
