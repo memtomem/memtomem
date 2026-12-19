@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import time
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -115,6 +116,7 @@ def mock_app():
     app.storage._lease_read_db.return_value.__aenter__.return_value = db
     app.storage.get_held_sources = AsyncMock(return_value=[])
     app.storage.get_pending_source_checks = AsyncMock(return_value=[])
+    app.storage.transaction = MagicMock(side_effect=lambda **_: contextlib.nullcontext())
     app.search_pipeline._search_cache = {}
     return app, db
 

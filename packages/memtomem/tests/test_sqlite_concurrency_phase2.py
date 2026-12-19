@@ -703,6 +703,8 @@ _TRANSACTION_SITES = {
     "server/tools/consolidation.py": [True],
     # Tag rename, delete and merge, writer before the tag lock (#3182).
     "services/tag_management.py": [True, True, True],
+    # Batch hold/release writes in hold_orphans (#3112).
+    "storage/orphan_detect.py": [False],
     "storage/sqlite_backend.py": [False],
     # Each chunk's tag write after the extraction (#3181).
     "tools/auto_tag.py": [True],
