@@ -710,8 +710,6 @@ _TRANSACTION_SITES = {
     "tools/auto_tag.py": [True],
     "tools/consolidation_engine.py": [True],
     "tools/entity_backfill.py": [False],
-    # Fallback standalone batch transaction when replace_entities_batch is absent (#3112).
-    "tools/entity_sync.py": [False],
     "tools/export_import.py": [True],
     # auto_archive, auto_expire, auto_promote (#3110).
     "tools/policy_engine.py": [True, True, True],

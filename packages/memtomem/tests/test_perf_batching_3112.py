@@ -51,7 +51,9 @@ def _trace_commits(storage) -> tuple[list[str], object]:
     """Attach a SQLite trace callback that records COMMIT statements."""
     commits: list[str] = []
     db = storage._get_db()
-    db.set_trace_callback(lambda sql: commits.append(sql) if "COMMIT" in sql.upper() else None)
+    db.set_trace_callback(
+        lambda sql: commits.append(sql) if sql.strip().upper() == "COMMIT" else None
+    )
     return commits, db
 
 
@@ -89,9 +91,11 @@ async def test_get_source_summaries_paths_filter_and_batching(bm25_only_componen
         storage._run_read_in_thread = orig_run  # type: ignore[method-assign]
 
     # Over SQLite's 500-item batch size still works cleanly.
-    many = [str(files[1])] + [f"/nonexistent/{i}.md" for i in range(600)]
+    # One existing source in the first batch and one past index 500, so a
+    # second batch that is dropped fails this.
+    many = [str(files[1])] + [f"/nonexistent/{i}.md" for i in range(600)] + [str(files[3])]
     got_many = await storage.get_source_summaries(paths=many)
-    assert set(got_many) == {str(files[1])}
+    assert set(got_many) == {str(files[1]), str(files[3])}
 
 
 @pytest.mark.asyncio

@@ -21,7 +21,6 @@ every ``upsert_chunks`` caller state which of the two it is.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
 
 from memtomem.tools.entity_extraction import extract_entities
@@ -156,13 +155,13 @@ async def sync_entities_for_chunks(
     if hasattr(storage, "replace_entities_batch"):
         return await storage.replace_entities_batch(list(extracted_by_id.items()))
 
-    use_txn = hasattr(storage, "transaction") and not getattr(storage, "_in_transaction", False)
-    txn = storage.transaction() if use_txn else nullcontext()
+    # A backend without the batch method gets the per-chunk calls, outside any
+    # transaction of this function's own: the caller may already hold one, and
+    # whether a backend's ``transaction()`` nests is not part of its contract.
     written = 0
-    async with txn:
-        for chunk_id, entity_rows in extracted_by_id.items():
-            if not entity_rows:
-                await storage.delete_entities_for_chunk(chunk_id)
-                continue
-            written += await storage.upsert_entities(chunk_id, entity_rows)
+    for chunk_id, entity_rows in extracted_by_id.items():
+        if not entity_rows:
+            await storage.delete_entities_for_chunk(chunk_id)
+            continue
+        written += await storage.upsert_entities(chunk_id, entity_rows)
     return written

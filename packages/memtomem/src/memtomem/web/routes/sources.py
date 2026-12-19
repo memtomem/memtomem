@@ -219,9 +219,10 @@ async def list_sources(
         file_sizes = []
 
     # Cached LLM summaries (path → record dict). Empty dict when the
-    # ``auto_summarize`` flag has never produced a row. Drops hidden
-    # sources itself: a hold committed after ``visibility`` was read
-    # leaves that row without an excerpt rather than quoting it.
+    # ``auto_summarize`` flag has never produced a row. Like the heuristic
+    # preview above, it drops sources hidden when it reads: each read sees the
+    # holds committed before it, so a hold committed between the two (during
+    # the stat) drops the cached summary but not the preview already read.
     ai_summaries = await storage.get_all_ai_summaries(exclude_hidden=True)
 
     page: list[SourceOut] = []
