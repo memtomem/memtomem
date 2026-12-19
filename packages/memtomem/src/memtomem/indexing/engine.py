@@ -3021,8 +3021,8 @@ class IndexEngine:
             file_path, guard_roots, user_spec, walk_root=walk_root, decision_path=guard_path
         ):
             _require_same_source(file_path, fold_path_form(str(guard_path)))
-            logger.debug("Skipping excluded file %s", file_path)
             if purge_key is None:
+                logger.debug("Skipping excluded file %s", file_path)
                 return {
                     "total": 0,
                     "indexed": 0,
@@ -3031,6 +3031,13 @@ class IndexEngine:
                     "errors": [],
                     "excluded": True,
                 }
+            if written_source is None:
+                # ``purge_key`` was captured before ``work_path`` resolved
+                # ``file_path``. If the leaf was briefly linked to an excluded
+                # target during that resolution and then restored, the verdict
+                # above judged that target rather than ``purge_key`` (#4181).
+                _require_same_source(Path(purge_key), fold_path_form(str(guard_path)))
+            logger.debug("Skipping excluded file %s", file_path)
             # The caller replaced this file, so its stored chunks describe bytes
             # that are gone (#3158). Delete by the key captured before the locks:
             # ``file_path`` may have become a link since, and a delete without

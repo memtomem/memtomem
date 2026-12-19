@@ -608,3 +608,48 @@ async def test_nonregular_cleanup_does_not_follow_a_temporary_link(
     assert stats.deleted_chunks == 1
     assert await components.storage.get_chunk_index_state(b) == before
     assert not await components.storage.get_chunk_index_state(a)
+
+
+@pytest.mark.parametrize("hold_if_relinked", [False, True], ids=["retry", "hold"])
+async def test_exclusion_purge_does_not_delete_rows_when_leaf_relinked_during_entry_resolution(
+    components, engine, memory_dir, monkeypatch, hold_if_relinked
+):
+    """A leaf swapped only during ``work_path`` resolution is not excluded (#4181)."""
+    a, b = await _two_sources(engine, memory_dir)
+    a_key, b_key = norm_path(a), norm_path(b)
+    a_before = await components.storage.get_chunk_index_state(a)
+    b_before = await components.storage.get_chunk_index_state(b)
+    engine._config.exclude_patterns = ["**/b.md"]
+    real_resolve = engine_mod.resolve_path
+    swapped_once = False
+    calls = []
+
+    def resolve_with_swap(path: Path) -> Path:
+        nonlocal swapped_once
+        if path == a and not swapped_once:
+            swapped_once = True
+            calls.append(path)
+            with _temporary_link(a, b):
+                return real_resolve(path)
+        return real_resolve(path)
+
+    monkeypatch.setattr(engine_mod, "resolve_path", resolve_with_swap)
+
+    if hold_if_relinked:
+        stats = await engine.index_file(
+            a, force=True, purge_if_excluded=True, hold_if_relinked=True
+        )
+        assert stats.relinked_files == 1
+        assert stats.excluded_files == 0
+        assert stats.deleted_chunks == 0
+        assert _reason_under(components.storage, a_key) == RELINKED_HOLD
+    else:
+        with pytest.raises(SourceRelinkedError):
+            await engine.index_file(a, force=True, purge_if_excluded=True)
+        assert _reason_under(components.storage, a_key) is None
+
+    assert calls == [a]
+    assert not a.is_symlink()
+    assert await components.storage.get_chunk_index_state(a) == a_before
+    assert await components.storage.get_chunk_index_state(b) == b_before
+    assert _reason_under(components.storage, b_key) is None
