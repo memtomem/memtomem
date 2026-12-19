@@ -1,0 +1,2033 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>memtomem · Web UI demo</title>
+  <link rel="icon" type="image/svg+xml" href="favicon.svg" />
+  <link rel="apple-touch-icon" href="favicon.svg" />
+  <link rel="stylesheet" href="style.css?v=166" />
+  <link rel="stylesheet" href="vendor/prism-tomorrow.min.css?v=1" />
+  <meta name="description" content="Interactive demo of the memtomem Web UI with synthetic data." />
+  <link rel="stylesheet" href="demo/demo.css" />
+  <script src="demo/mock-api.js"></script>
+</head>
+<body>
+  <div class="mm-demo-banner" role="note">
+    <span data-demo-lang="en"><strong>Demo</strong> · synthetic data in your browser only;
+      changes reset on reload. <a href="https://github.com/memtomem/memtomem#install">Install memtomem</a>
+      to use it with your own notes.</span>
+    <span data-demo-lang="ko" hidden><strong>데모</strong> · 예시 데이터로 브라우저 안에서만 실행됩니다.
+      새로고침하면 초기화됩니다. 내 노트로 쓰려면
+      <a href="https://github.com/memtomem/memtomem/blob/main/README.ko.md">memtomem을 설치</a>하세요.</span>
+  </div>
+  <a class="skip-link" href="#main" data-i18n="nav.skip_to_main">Skip to main content</a>
+  <header>
+    <h1>memtomem</h1>
+    <div class="header-info-bar">
+      <span class="header-sys-info clickable" id="header-sys-info" role="button" tabindex="0"></span>
+      <span class="header-sep" id="header-sep" hidden></span>
+      <span class="stat-pill indexing-pill" id="indexing-indicator" hidden data-i18n="index.indicator" aria-live="polite">⏳ Indexing…</span>
+      <span class="stat-pill" id="stat-chunks" data-i18n="header.stat_chunks">— chunks</span>
+      <span class="stat-pill" id="stat-sources" data-i18n="header.stat_sources">— sources</span>
+      <span class="help-tip" data-help-i18n="glossary.units" tabindex="0" role="img" aria-label="Sources are the files you add. Each file is split into searchable chunks. Together, they form your memory collection.">i</span>
+    </div>
+    <div class="header-actions">
+      <button id="cmd-palette-trigger" class="btn-ghost cmd-trigger-btn" type="button" data-i18n-title="header.cmd_trigger_title" title="Open Command Palette (⌘K)"><svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.8-3.8"/></svg><span class="cmd-trigger-label" data-i18n="header.cmd_trigger">Jump…</span><kbd class="cmd-trigger-kbd">⌘K</kbd></button>
+      <button id="app-mode-toggle" class="btn-ghost app-mode-toggle" type="button" aria-pressed="false" data-i18n-title="nav.app_mode_tip" data-i18n-aria-label="nav.app_mode_aria" title="Switch Simple / Advanced view" aria-label="Toggle Simple / Advanced view"><span class="app-mode-label" data-i18n="nav.mode_simple">Simple</span></button>
+      <button id="settings-btn" class="btn-ghost btn-icon" data-i18n-title="header.settings_title" data-i18n-aria-label="header.settings_title" title="Settings" aria-label="Settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 8.6a3.4 3.4 0 1 0 0 6.8 3.4 3.4 0 0 0 0-6.8Zm8.2 4.8v-2.8l-2.1-.7a7 7 0 0 0-.7-1.6l1-2-2-2-2 1a7 7 0 0 0-1.6-.7L12 1.5H9.2l-.7 2.1a7 7 0 0 0-1.6.7l-2-1-2 2 1 2a7 7 0 0 0-.7 1.6l-2.1.7v2.8l2.1.7a7 7 0 0 0 .7 1.6l-1 2 2 2 2-1a7 7 0 0 0 1.6.7l.7 2.1H12l.7-2.1a7 7 0 0 0 1.6-.7l2 1 2-2-1-2a7 7 0 0 0 .7-1.6l2.2-.7Z"/></svg></button>
+      <button id="lang-toggle" class="btn-ghost btn-icon" data-i18n-title="header.lang_toggle_aria" title="Switch language" aria-label="EN, Switch language">EN</button>
+      <button id="theme-toggle" class="btn-ghost btn-icon" data-i18n-title="header.theme_title" data-i18n-aria-label="header.theme_title" title="Toggle theme" aria-label="Toggle theme"><svg class="theme-icon theme-icon-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.2 15.4A8.5 8.5 0 0 1 8.6 3.8 8.6 8.6 0 1 0 20.2 15.4Z"/></svg><svg class="theme-icon theme-icon-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3.5"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg></button>
+      <button id="help-toggle" class="btn-ghost btn-icon" data-i18n-title="header.help_title" data-i18n-aria-label="header.help_title" title="Toggle help hints (h)" aria-label="Toggle help hints (h)" aria-pressed="true"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.8 9a2.3 2.3 0 1 1 3.7 1.8c-.9.6-1.5 1-1.5 2.2M12 17h.01"/></svg></button>
+    </div>
+  </header>
+
+  <div id="embedding-mismatch-banner" class="embedding-mismatch-banner" hidden>
+    <span class="emb-banner-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><path d="M10.3 3.9 1.8 18.5a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4.5"/><path d="M12 17h.01"/></svg></span>
+    <span id="emb-banner-msg" class="emb-banner-msg"></span>
+    <div class="emb-banner-actions">
+      <button id="emb-reset-btn" class="btn-sm btn-warning" data-i18n="banner.emb_reset">Reset with current settings (deletes vectors)</button>
+      <button class="emb-banner-dismiss btn-ghost btn-icon" data-i18n-title="banner.dismiss_title" title="Dismiss for this session" aria-label="Dismiss">&times;</button>
+    </div>
+  </div>
+
+  <div id="dev-mode-banner" class="dev-mode-banner" role="status" hidden>
+    <span class="dev-mode-banner-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L4 17v3h3l5.3-5.3a4 4 0 0 0 5.4-5.4l-2.3 2.3-2.5-2.5Z"/></svg></span>
+    <span class="dev-mode-banner-msg" data-i18n="banner.dev_mode">Maintainer mode — all pages are visible. Run <code>mm web</code> without <code>--dev</code> for the polished surface.</span>
+  </div>
+
+  <div id="model-readiness-banner" class="model-readiness-banner" role="status" aria-live="polite" hidden>
+    <span class="model-readiness-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><path d="M6 3h12"/><path d="M6 21h12"/><path d="M7 3v4l5 5 5-5V3"/><path d="M7 21v-4l5-5 5 5v4"/></svg></span>
+    <span id="model-readiness-msg" class="model-readiness-msg" data-i18n="banner.model_loading">Loading model…</span>
+  </div>
+
+  <nav class="tab-nav-landmark" data-i18n-aria-label="nav.landmark_aria" aria-label="Main navigation">
+  <div class="tab-nav" role="tablist" aria-label="Navigation">
+    <button id="tabbtn-home" class="tab-btn" role="tab" aria-controls="tab-home" aria-selected="false" tabindex="-1" data-ui-tier="prod" data-tab="home" data-i18n="nav.home">Home</button>
+    <button id="tabbtn-search" class="tab-btn active" role="tab" aria-controls="tab-search" aria-selected="true" tabindex="0" data-ui-tier="prod" data-tab="search" data-i18n="nav.search">Search</button>
+    <button id="tabbtn-sources" class="tab-btn" role="tab" aria-controls="tab-sources" aria-selected="false" tabindex="-1" data-ui-tier="prod" data-tab="sources" data-i18n="nav.sources">Sources</button>
+    <button id="tabbtn-context-gateway" class="tab-btn" role="tab" aria-controls="tab-context-gateway" aria-selected="false" tabindex="-1" data-ui-tier="prod" data-tab="context-gateway" data-i18n="nav.context_gateway">Connections</button>
+    <button id="tabbtn-index" class="tab-btn" role="tab" aria-controls="tab-index" aria-selected="false" tabindex="-1" data-ui-tier="prod" data-tab="index" data-i18n="nav.index">Index</button>
+    <button id="tabbtn-tags" class="tab-btn" role="tab" aria-controls="tab-tags" aria-selected="false" tabindex="-1" data-ui-tier="prod" data-ui-adv="advanced" data-tab="tags" data-i18n="nav.tags">Tags</button>
+    <button id="tabbtn-timeline" class="tab-btn" role="tab" aria-controls="tab-timeline" aria-selected="false" tabindex="-1" data-ui-tier="prod" data-ui-adv="advanced" data-tab="timeline" data-i18n="nav.timeline">Timeline</button>
+    <button id="tabbtn-settings" class="tab-btn" role="tab" aria-controls="tab-settings" aria-selected="false" tabindex="-1" data-ui-tier="prod" data-tab="settings" data-i18n="nav.more">Settings</button>
+  </div>
+  </nav>
+
+  <main id="main" tabindex="-1">
+  <!-- ===== HOME TAB ===== -->
+  <div id="tab-home" class="tab-panel" role="tabpanel" aria-labelledby="tabbtn-home" hidden>
+    <div class="home-layout">
+      <!-- Quick Search (top of layout — DOM order matches visual & Tab order) -->
+      <div class="home-search-row">
+        <div class="home-search-wrap">
+          <input id="home-search-input" type="text" data-i18n-placeholder="home.quick_search_placeholder" placeholder="Quick search memories..." data-i18n-aria-label="home.quick_search_placeholder" aria-label="Quick search memories..." autocomplete="off" spellcheck="false" />
+          <button id="home-search-go" class="btn-primary" data-i18n="home.search_btn">Search</button>
+        </div>
+      </div>
+
+      <!-- S2.3 — first-run orientation. A <details open> so the first visit
+           lands expanded; _initHomeOrientation persists the collapse choice and
+           mirrors the open state onto .home-layout (orientation-open) so the
+           activity heatmap's confusing "sample" summary stays hidden while a
+           new user is still orienting. -->
+      <!-- Shown only while /api/bootstrap reports stage "unconfigured": adding
+           and indexing are refused (409) until ``mm init`` writes the config. -->
+      <section id="home-setup-callout" class="home-setup-callout" aria-labelledby="home-setup-title" hidden>
+        <div class="home-setup-variant" data-setup-stage="unconfigured">
+          <h2 id="home-setup-title" class="home-setup-title" data-i18n="home.setup.title">Finish setting up memtomem</h2>
+          <p class="home-setup-body" data-i18n="home.setup.body">Run this once in a terminal. Until it runs, memtomem cannot add or index files.</p>
+        </div>
+        <div class="home-setup-variant" data-setup-stage="restart_required" hidden>
+          <h2 id="home-setup-restart-title" class="home-setup-title" data-i18n="home.setup.restart_title">Restart mm web to finish setup</h2>
+          <p class="home-setup-body" data-i18n="home.setup.restart_body">Setup ran while this server was running. Stop mm web and start it again so it uses the new settings.</p>
+        </div>
+        <div class="home-setup-actions">
+          <code id="home-setup-command" class="home-setup-command">mm init</code>
+          <button id="home-setup-copy" class="btn-ghost btn-sm" type="button" data-i18n="home.setup.copy">Copy command</button>
+          <button id="home-setup-recheck" class="btn-primary btn-sm" type="button" data-i18n="home.setup.recheck">Check again</button>
+        </div>
+      </section>
+
+      <details id="home-orientation" class="home-orientation" open>
+        <summary class="home-orientation-summary" data-i18n="home.orientation.title">Getting started</summary>
+        <p class="home-orientation-intro"><span data-i18n="home.orientation.intro">Three steps to start using memtomem.</span> <span id="home-orientation-status" class="home-orientation-status" role="status"></span></p>
+        <div class="home-orientation-steps">
+          <div class="home-orientation-step">
+            <span class="home-orientation-step-num" aria-hidden="true">1</span>
+            <span class="home-orientation-step-text" data-i18n="home.orientation.step_add">Add your notes, docs, and code.</span>
+            <button id="home-orientation-add" class="btn-primary" data-i18n="home.orientation.step_add_cta">Add memories</button>
+          </div>
+          <div class="home-orientation-step">
+            <span class="home-orientation-step-num" aria-hidden="true">2</span>
+            <span class="home-orientation-step-text" data-i18n="home.orientation.step_search">Search everything by meaning, anytime.</span>
+            <button id="home-orientation-search" class="btn-ghost" data-i18n="home.orientation.step_search_cta">Try a search</button>
+          </div>
+          <div class="home-orientation-step">
+            <span class="home-orientation-step-num" aria-hidden="true">3</span>
+            <span class="home-orientation-step-text" data-i18n="home.orientation.step_connect">Connect Claude Code, Codex, and other tools to this memory store.</span>
+            <button id="home-orientation-connect" class="btn-ghost" data-i18n="home.orientation.step_connect_cta">Open Connections</button>
+          </div>
+        </div>
+      </details>
+
+      <!-- Recent Sources -->
+      <div class="home-recent card">
+        <div class="home-section-title" data-i18n="home.section.recent_sources">Recent Sources</div>
+        <div id="home-recent-list" class="home-recent-list">
+          <div class="loading-panel"><div class="spinner-panel"></div></div>
+        </div>
+      </div>
+
+      <!-- Quick Actions + Pinned Chunks -->
+      <div class="home-bottom-row">
+        <div class="home-quick card">
+          <div class="home-section-title" data-i18n="home.section.quick_actions">Quick Actions</div>
+          <div class="home-quick-actions">
+            <button id="home-search-btn" class="btn-ghost" data-i18n="home.action.search" data-i18n-title="home.action.search_title" title="Open the Search tab">Open Search</button>
+            <button id="home-index-btn" class="btn-ghost" data-i18n="home.action.index" data-i18n-title="home.action.index_title" title="Open the Index tab">Open Index</button>
+            <button id="home-reindex-btn" class="btn-ghost" data-i18n="home.action.reindex" data-i18n-title="home.action.reindex_title" title="Open Index and enable Force re-index. Indexing does not start until you run it.">Prepare Full Re-index</button>
+            <button id="home-export-btn" class="btn-ghost" data-ui-adv="advanced" data-i18n="home.action.export" data-i18n-title="home.action.export_title" title="Open Settings to the Export / Import section">Open Export</button>
+            <button id="home-dedup-btn" class="btn-ghost" data-ui-adv="advanced" data-i18n="home.action.dedup" data-i18n-title="home.action.dedup_title" title="Open Settings to the Deduplicate section. The scan does not start automatically.">Open Dedup Scan</button>
+            <button id="home-tags-btn" class="btn-ghost" data-ui-adv="advanced" data-i18n="home.action.tags" data-i18n-title="home.action.tags_title" title="Open the Tags tab">Open Tags</button>
+          </div>
+        </div>
+        <div class="home-pinned card">
+          <div class="home-section-title" data-i18n="home.section.pinned_chunks">Pinned Chunks</div>
+          <div id="home-pinned-list" class="home-pinned-list"></div>
+        </div>
+      </div>
+
+      <!-- Stats Cards -->
+      <div class="home-stats-row">
+        <div class="stat-card card">
+          <div class="stat-value" id="home-chunks">—</div>
+          <div class="stat-label" data-i18n="home.stat.total_chunks">Total Chunks</div>
+        </div>
+        <div class="stat-card card">
+          <div class="stat-value" id="home-sources">—</div>
+          <div class="stat-label" data-i18n="home.stat.source_files">Source Files</div>
+        </div>
+        <div class="stat-card card">
+          <div class="stat-value" id="home-namespaces">—</div>
+          <div class="stat-label"><span data-i18n="home.stat.namespaces">Namespaces</span> <span class="help-tip" data-help-i18n="glossary.namespace" tabindex="0" role="img" aria-label="A namespace groups related memories — by project, agent, or runtime — so you can scope a search to one set.">i</span></div>
+        </div>
+        <div class="stat-card card">
+          <div class="stat-value" id="home-total-size">—</div>
+          <div class="stat-label" data-i18n="home.stat.total_size">Total Size</div>
+        </div>
+        <div class="stat-card card" data-ui-tier="dev" hidden>
+          <div class="stat-value" id="home-sessions">—</div>
+          <div class="stat-label" data-i18n="home.stat.sessions">Sessions</div>
+        </div>
+        <div class="stat-card card" data-ui-tier="dev" hidden>
+          <div class="stat-value" id="home-scratch">—</div>
+          <div class="stat-label" data-i18n="home.stat.working_memory">Working Memory</div>
+        </div>
+      </div>
+
+      <!-- Namespaces + File Types + Chunk Sizes + Activity -->
+      <div class="home-activity-row">
+        <div class="card home-chart-card">
+          <div class="home-section-title" data-i18n="home.section.namespaces">Namespaces</div>
+          <div id="home-ns-chart" class="home-bar-chart"></div>
+        </div>
+        <div class="card home-chart-card">
+          <div class="home-section-title" data-i18n="home.section.file_types">File Types</div>
+          <div id="home-type-chart" class="home-bar-chart"></div>
+        </div>
+        <div class="home-activity card">
+          <div class="home-section-title" data-i18n="home.section.activity">Activity (1 year)</div>
+          <div id="home-activity-map" class="home-activity-map"></div>
+        </div>
+        <div class="card home-chart-card">
+          <div class="home-section-title"><span data-i18n="home.section.chunk_sizes">Chunk Sizes</span> <span class="muted-sm" data-i18n="home.section.chunk_sizes_unit">(tokens)</span> <span class="help-tip" data-help-i18n="glossary.token" tabindex="0" role="img" aria-label="Tokens are how models count text — roughly three-quarters of a word each. Chunk size is measured in tokens.">i</span></div>
+          <div id="home-chunk-dist" class="home-bar-chart"></div>
+        </div>
+      </div>
+
+      <!-- Storage Health -->
+      <div class="home-health card">
+        <div class="home-section-title" data-i18n="home.section.storage_health">Storage Health</div>
+        <div id="home-health-info" class="home-health-info"></div>
+      </div>
+
+      <!-- System info (embedding/storage) — quiet reference line at bottom -->
+      <div id="home-config-info" class="config-hint" hidden></div>
+
+      <!-- Remote inference endpoints — shown only when the running config
+           sends note text off the machine. Populated by _renderHomeInference. -->
+      <div id="home-inference-info" class="card" role="note" hidden></div>
+
+    </div>
+  </div>
+
+  <!-- ===== SEARCH TAB ===== -->
+  <div id="tab-search" class="tab-panel active" role="tabpanel" aria-labelledby="tabbtn-search">
+    <div class="tab-help-bar" id="help-search" role="status" hidden>
+      <span class="tab-help-bar-text" data-i18n="search.help">Narrow your search by tag, namespace, type, or relevance.</span>
+      <button class="tab-help-bar-dismiss" data-help-tab="search" data-i18n-title="common.dismiss_help" data-i18n-aria-label="common.dismiss_help" title="Dismiss help" aria-label="Dismiss help">✕</button>
+    </div>
+    <div class="search-bar">
+      <div class="search-input-wrap">
+        <input
+          id="search-input"
+          type="text"
+          data-i18n-placeholder="search.placeholder"
+          placeholder="Search memories…"
+          autocomplete="off"
+          spellcheck="false"
+          aria-label="Search memories"
+        />
+        <div id="search-history-dropdown" class="search-history-dropdown" hidden></div>
+      </div>
+      <button id="search-btn" class="btn-primary has-tip" data-i18n-title="search.search_btn_title" title="Run semantic search (Enter)" data-i18n="search.search_btn">Search</button>
+      <button id="filter-toggle" class="btn-ghost btn-icon has-tip" data-i18n-title="search.filter_toggle_title" title="Show/hide tag, type, sort and other filters" aria-controls="search-filters" aria-expanded="false"><span data-i18n="search.filter_toggle">▾ Filters</span><span id="filter-count-badge" class="filter-count-badge" hidden></span></button>
+      <button id="save-star-btn" class="btn-ghost btn-icon has-tip" title="Save current search" aria-label="Save current search">☆</button>
+      <button id="group-toggle" class="btn-ghost btn-icon has-tip" data-i18n-title="search.group_title" data-i18n-aria-label="search.group_title" title="Group results by source file" aria-label="Group results by source file"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 9 4.5-9 4.5-9-4.5Z"/><path d="m3 12 9 4.5 9-4.5"/><path d="m3 16.5 9 4.5 9-4.5"/></svg></button>
+      <button id="view-toggle" class="btn-ghost btn-icon has-tip" title="Switch to list view" aria-label="Switch to list view"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16"/><path d="M4 12h16"/><path d="M4 17h16"/></svg></button>
+    </div>
+    <div id="search-filters" class="search-filters" hidden>
+      <input id="tag-filter" type="text" data-i18n-placeholder="search.tag_filter_placeholder" placeholder="Filter by tag…" data-i18n-title="search.tag_filter_title" title="Comma-separated tags to include in results" data-i18n-aria-label="search.tag_filter_title" aria-label="Comma-separated tags to include in results" />
+      <select id="ns-filter" data-i18n-title="search.ns_filter_title" title="Limit search to a specific namespace">
+        <option value="" data-i18n="search.ns_all">All Namespaces</option>
+      </select>
+      <select id="scope-filter" data-i18n-title="search.scope_filter_title" title="Limit search to a scope tier. Default merges user with this project's tiers">
+        <option value="" data-i18n="search.scope_all">Default Scope</option>
+        <option value="user" data-i18n="search.scope_user">User</option>
+        <option value="project_shared" data-i18n="search.scope_project_shared">Project (shared)</option>
+        <option value="project_local" data-i18n="search.scope_project_local">Project (local)</option>
+        <option value="project_*" data-i18n="search.scope_project_any">Any project tier</option>
+      </select>
+      <select id="chunk-type-filter" data-i18n-title="search.type_filter_title" title="Filter by chunk type (markdown, code, etc.)">
+        <option value="" data-i18n="search.type_all">All Types</option>
+        <option value="markdown_section" data-i18n="search.type_markdown">Markdown</option>
+        <option value="python_function" data-i18n="search.type_py_func">Py Function</option>
+        <option value="python_class" data-i18n="search.type_py_class">Py Class</option>
+        <option value="js_function" data-i18n="search.type_js_func">JS Function</option>
+        <option value="code_function" data-i18n="search.type_code_func">Code Function</option>
+        <option value="code_class" data-i18n="search.type_code_class">Code Class</option>
+        <option value="code_block" data-i18n="search.type_code">Code</option>
+        <option value="rst_section" data-i18n="search.type_rst">RST</option>
+        <option value="raw_text" data-i18n="search.type_raw_text">Raw Text</option>
+      </select>
+      <select id="sort-select" data-i18n-title="search.sort_title" title="Sort order for search results">
+        <option value="score" data-i18n="search.sort_score">↓ Score</option>
+        <option value="date-desc" data-i18n="search.sort_newest">↓ Newest</option>
+        <option value="date-asc" data-i18n="search.sort_oldest">↑ Oldest</option>
+        <option value="source" data-i18n="search.sort_source">A→Z Source</option>
+      </select>
+      <span class="help-tip" data-help="Maximum results returned. Increase for broader coverage." tabindex="0" role="img" aria-label="Maximum results returned. Increase for broader coverage.">i</span>
+      <select id="top-k" title="Maximum number of results to return">
+        <option value="5">Top 5</option>
+        <option value="10" selected>Top 10</option>
+        <option value="20">Top 20</option>
+        <option value="50">Top 50</option>
+      </select>
+      <div class="context-window-row">
+        <label for="context-window" data-i18n="search.context_label">Context</label>
+        <select id="context-window" data-i18n-title="search.context_title" title="Include N neighboring chunks around each result for more context">
+          <option value="0">Off</option>
+          <option value="1">1</option>
+          <option value="2">2</option>
+          <option value="3">3</option>
+          <option value="5">5</option>
+          <option value="10">10</option>
+        </select>
+      </div>
+      <div class="date-range-picker">
+        <select id="date-range-preset" data-i18n-title="search.date_title" title="Filter results by date range">
+          <option value="" data-i18n="search.date_all">All Time</option>
+          <option value="today" data-i18n="search.date_today">Today</option>
+          <option value="7d" data-i18n="search.date_7d">Last 7 days</option>
+          <option value="30d" data-i18n="search.date_30d">Last 30 days</option>
+          <option value="90d" data-i18n="search.date_90d">Last 90 days</option>
+          <option value="custom" data-i18n="search.date_custom">Custom…</option>
+        </select>
+        <div id="date-range-custom" class="date-range-custom" hidden>
+          <input id="date-from" type="date" title="From date" />
+          <span class="date-range-sep">→</span>
+          <input id="date-to" type="date" title="To date" />
+        </div>
+      </div>
+      <button id="adv-toggle" class="btn-ghost btn-icon has-tip" data-i18n="search.adv_advanced" data-i18n-title="search.adv_title" title="Source multi-select, score threshold, saved searches, export" aria-controls="search-advanced" aria-expanded="false">⚙ Advanced</button>
+    </div>
+    <div id="search-advanced" class="search-advanced" hidden>
+      <div class="adv-row">
+        <label class="adv-label">Sources</label>
+        <select id="source-filter" multiple size="4" title="Ctrl/Cmd+click for multi-select">
+          <option value="" disabled>Loading…</option>
+        </select>
+        <p id="source-filter-partial" class="source-filter-partial" hidden></p>
+      </div>
+      <div class="adv-row">
+        <label class="adv-label">Min Relevance: <span id="score-val">0.0</span> <span class="help-tip" data-help="Minimum normalized relevance (0–1). Reranked results use rank percentile so raw negative model scores do not hide matches." tabindex="0" role="img" aria-label="Minimum normalized relevance (0–1). Reranked results use rank percentile so raw negative model scores do not hide matches.">i</span></label>
+        <input id="score-threshold" type="range" min="0" max="1" step="0.05" value="0" data-i18n-aria-label="search.min_relevance_aria" aria-label="Minimum relevance score" />
+      </div>
+      <div class="adv-row" style="display:none">
+        <label class="adv-label">Saved Searches</label>
+        <div class="saved-wrap">
+          <select id="saved-queries-select"><option value="">— Load saved —</option></select>
+          <button id="save-query-btn" class="btn-ghost btn-xs" title="Save current search">Save</button>
+          <button id="delete-query-btn" class="btn-ghost btn-xs" data-i18n-title="search.delete_query_aria" data-i18n-aria-label="search.delete_query_aria" title="Delete saved search" aria-label="Delete saved search">✕</button>
+        </div>
+      </div>
+      <div class="adv-row">
+        <label class="adv-label">Export Results</label>
+        <div class="saved-wrap">
+          <select id="export-format">
+            <option value="json">JSON</option>
+            <option value="csv">CSV</option>
+            <option value="markdown">Markdown</option>
+          </select>
+          <button id="export-all-btn" class="btn-ghost btn-xs">All Results</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="search-config-info" class="config-hint" hidden></div>
+    <div id="saved-searches-bar" class="saved-searches-bar" hidden></div>
+    <div id="active-filters" class="active-filters-row" hidden></div>
+
+    <div class="results-layout">
+      <div id="results-panel">
+        <div id="bulk-toolbar" class="bulk-toolbar" hidden>
+          <label class="bulk-select-all-wrap">
+            <input type="checkbox" id="bulk-select-all" />
+            <span id="bulk-count">0 selected</span>
+          </label>
+          <button id="bulk-delete-btn" class="btn-danger btn-xs" data-i18n="search.bulk_delete" disabled>Delete Selected</button>
+          <span class="flex-1"></span>
+          <select id="bulk-export-fmt" class="bulk-export-fmt-select">
+            <option value="json">JSON</option>
+            <option value="csv">CSV</option>
+            <option value="markdown">MD</option>
+          </select>
+          <button id="bulk-export-btn" class="btn-ghost btn-xs" disabled>Export</button>
+        </div>
+        <!-- First-run welcome card: a sibling of #results-empty so the empty
+             render path (which rewrites #results-empty.innerHTML) cannot wipe
+             it. Its visibility tracks the empty state via _syncWelcomeVisibility. -->
+        <div id="search-welcome" class="search-welcome" hidden>
+          <button id="search-welcome-dismiss" class="search-welcome-dismiss" data-i18n-title="welcome.dismiss" data-i18n-aria-label="welcome.dismiss" title="Dismiss" aria-label="Dismiss">✕</button>
+          <h2 class="search-welcome-title" data-i18n="welcome.title">Welcome to memtomem</h2>
+          <p class="search-welcome-intro" data-i18n="welcome.intro">Search indexed memories by keyword. Enable embeddings to search by meaning, too.</p>
+          <p class="search-welcome-units" data-i18n="glossary.units">Sources are the files you add. Each file is split into searchable chunks. Together, they form your memory collection.</p>
+          <div class="search-welcome-actions">
+            <button id="search-welcome-add" class="btn-primary" data-i18n="welcome.cta_add">+ Add a memory</button>
+            <button id="search-welcome-search" class="btn-ghost" data-i18n="welcome.cta_search">Try a search</button>
+          </div>
+        </div>
+        <div id="results-empty" class="empty-state">
+          <span class="empty-state-icon" aria-hidden="true"><svg class="ui-icon ui-icon-lg" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.8-3.8"/></svg></span>
+          <span data-i18n="search.empty_text">Enter a query to search</span>
+          <span class="empty-state-hint"><kbd>/</kbd> focus · <kbd>j</kbd>/<kbd>k</kbd> navigate · <kbd>p</kbd> pin · <kbd>c</kbd> copy</span>
+          <div id="recent-chips" class="recent-chips" hidden></div>
+        </div>
+        <div id="results-list" aria-live="polite" hidden></div>
+        <div id="load-more-row" class="load-more-row" hidden>
+          <button id="load-more-btn" class="btn-ghost" data-i18n="search.load_more">Load More</button>
+        </div>
+      </div>
+
+      <div id="results-divider" class="results-divider" role="separator" aria-orientation="vertical" tabindex="0" aria-label="Resize results panel" aria-valuemin="250" aria-valuemax="800" aria-valuenow="380"></div>
+
+      <div id="detail-panel">
+        <button id="mobile-back-btn" class="btn-ghost mobile-back-btn" data-i18n="search.mobile_back">← Back</button>
+        <div id="detail-empty" class="empty-state">
+          <p data-i18n="search.detail_empty">Select a result to view details</p>
+        </div>
+        <div id="detail-view" hidden>
+          <div class="detail-header">
+            <div class="detail-meta-row">
+              <span id="d-score" class="badge badge-blue result-debug-meta"></span>
+              <span id="d-type" class="badge badge-gray"></span>
+              <span id="d-namespace" class="badge badge-ns"></span>
+              <span id="d-source" class="badge badge-source badge-retrieval result-debug-meta"></span>
+              <span id="d-created" class="badge badge-gray"></span>
+              <span id="d-validity" class="badge badge-validity" hidden></span>
+            </div>
+            <div id="d-score-detail" class="score-detail-row" hidden>
+              <span id="d-rank-label" class="score-detail-rank"></span>
+              <div class="score-bar-wrap" title="">
+                <div id="d-score-bar" class="score-bar-fill"></div>
+              </div>
+              <span id="d-score-pct" class="score-detail-pct"></span>
+            </div>
+            <div class="detail-location">
+              <span id="d-file" class="file-path" data-i18n-title="search.view_source_title" title="View full source file"></span>
+              <span id="d-lines" class="lines-info"></span>
+            </div>
+            <div class="source-nav">
+              <button id="d-prev-btn" class="btn-ghost btn-xs" data-i18n-title="search.prev_title" data-i18n-aria-label="search.prev_title" title="Previous chunk in source" aria-label="Previous chunk in source" disabled>◀</button>
+              <span id="d-source-pos" class="source-pos"></span>
+              <button id="d-next-btn" class="btn-ghost btn-xs" data-i18n-title="search.next_title" data-i18n-aria-label="search.next_title" title="Next chunk in source" aria-label="Next chunk in source" disabled>▶</button>
+            </div>
+          </div>
+
+          <div class="editor-section">
+            <div id="d-hierarchy" class="hierarchy-title"></div>
+            <div class="editor-label-row">
+              <div class="editor-label-group"><span class="editor-label" data-i18n="search.detail_content">Content</span><span id="d-dirty-badge" class="dirty-badge" hidden data-i18n="search.detail_unsaved">Unsaved</span></div>
+              <div class="editor-section-actions">
+                <button id="d-copy-btn" class="btn-ghost btn-xs" title="Copy content" data-i18n="search.detail_copy">Copy</button>
+                <button id="d-expand-btn" class="btn-ghost btn-xs" title="Expand to full screen" data-i18n="search.detail_expand">Expand</button>
+                <button id="d-view-btn" class="btn-ghost btn-xs" title="Toggle highlighted view" data-i18n="search.detail_view">View</button>
+                <button id="d-preview-btn" class="btn-ghost btn-xs" hidden data-i18n="search.detail_preview">Preview</button>
+                <button id="d-diff-btn" class="btn-ghost btn-xs" hidden data-i18n="search.detail_diff">Diff</button>
+                <button id="d-history-btn" class="btn-ghost btn-xs" hidden data-i18n="search.detail_history">History</button>
+              </div>
+            </div>
+            <div id="d-code-view" class="detail-code-view" data-note-content hidden></div>
+            <textarea id="d-editor" spellcheck="false" data-i18n-aria-label="search.detail_editor_aria" aria-label="Memory content editor"></textarea>
+            <div id="d-word-count" class="word-count-bar"></div>
+            <div id="d-preview" class="md-preview" hidden></div>
+            <div id="d-diff" class="diff-view" hidden></div>
+          </div>
+
+          <div class="tag-editor-section">
+            <div class="editor-label" data-i18n="search.detail_tags">Tags</div>
+            <div id="d-tag-chips" class="tag-chips"></div>
+            <div class="tag-input-row">
+              <input id="d-tag-input" type="text" data-i18n-placeholder="search.detail_tag_placeholder" placeholder="Add tag…" data-i18n-aria-label="search.detail_tag_input_aria" aria-label="Add tag" autocomplete="off" />
+              <button id="d-tag-add-btn" class="btn-ghost" data-i18n="search.detail_tag_add">Add</button>
+              <button id="d-tag-save-btn" class="btn-primary" data-i18n="search.detail_tag_save">Save Tags</button>
+            </div>
+          </div>
+
+          <div class="detail-actions">
+            <button id="d-save-btn" class="btn-primary" data-i18n-title="search.detail_save_title" title="Save content and tag changes to this chunk" data-i18n="search.detail_save">Save Edit</button>
+            <button id="d-delete-btn" class="btn-danger" data-i18n-title="search.detail_delete_title" title="Permanently delete this chunk" data-i18n="search.detail_delete">Delete</button>
+            <button id="d-reset-btn" class="btn-ghost" data-i18n-title="search.detail_reset_title" title="Discard unsaved edits and restore original" hidden data-i18n="search.detail_reset">Reset</button>
+            <button id="d-similar-btn" class="btn-ghost" data-i18n-title="search.detail_similar_title" title="Find semantically similar chunks" hidden data-i18n="search.detail_similar">Find Similar</button>
+            <button id="d-source-btn" class="btn-ghost" data-i18n-title="search.detail_source_title" title="Show all chunks from the same source file" hidden data-i18n="search.detail_source_btn">⊞ Source</button>
+            <button id="d-pin-btn" class="btn-ghost" data-i18n-title="search.detail_pin_title" title="Pin this chunk to prevent decay removal" data-i18n="search.detail_pin">☆ Pin</button>
+          </div>
+          <div id="detail-msg" class="status-msg" hidden></div>
+          <div id="similar-panel" hidden>
+            <div class="similar-header">
+              <span class="editor-label" data-i18n="search.similar_header">Similar Chunks</span>
+              <button id="similar-close-btn" class="btn-ghost btn-xs" data-i18n-title="search.similar_close_aria" data-i18n-aria-label="search.similar_close_aria" title="Close similar memories panel" aria-label="Close similar memories panel">✕</button>
+            </div>
+            <div id="similar-list"></div>
+          </div>
+          <div id="source-chunks-panel" hidden>
+            <div class="similar-header">
+              <span class="editor-label" data-i18n="search.source_chunks_header">Chunks in Same Source</span>
+              <button id="source-chunks-close-btn" class="btn-ghost btn-xs" data-i18n-title="search.source_chunks_close_aria" data-i18n-aria-label="search.source_chunks_close_aria" title="Close source chunks panel" aria-label="Close source chunks panel">✕</button>
+            </div>
+            <div id="source-chunks-list"></div>
+          </div>
+          <div id="history-panel" hidden>
+            <div class="similar-header">
+              <span class="editor-label" data-i18n="search.history_header">Edit History</span>
+              <button id="history-close-btn" class="btn-ghost btn-xs" data-i18n-title="search.history_close_aria" data-i18n-aria-label="search.history_close_aria" title="Close edit history panel" aria-label="Close edit history panel">✕</button>
+            </div>
+            <div id="history-list"></div>
+          </div>
+          <div id="related-panel" hidden>
+            <div class="related-toggle" id="related-toggle">
+              <span class="editor-label" data-i18n="search.related_header">Related Chunks</span>
+              <span id="related-count" class="badge badge-gray"></span>
+              <span class="related-chevron" id="related-chevron">▸</span>
+            </div>
+            <div id="related-list" hidden></div>
+            <div id="related-preview" class="related-preview" hidden></div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div id="search-drop-overlay" class="search-drop-overlay" hidden>
+      <div class="search-drop-msg" data-i18n="search.drop_msg">📥 Drop files to index</div>
+    </div>
+  </div>
+
+  <!-- ===== SOURCES TAB ===== -->
+  <div id="tab-sources" class="tab-panel" role="tabpanel" aria-labelledby="tabbtn-sources" hidden>
+    <div class="tab-help-bar" id="help-sources" role="status" hidden>
+      <span class="tab-help-bar-text" data-i18n="sources.help">Indexed source files. Click a file to browse chunks. Drag the divider to resize. Sort by name, chunks, size, or recency.</span>
+      <button class="tab-help-bar-dismiss" data-help-tab="sources" data-i18n-title="common.dismiss_help" data-i18n-aria-label="common.dismiss_help" title="Dismiss help" aria-label="Dismiss help">✕</button>
+    </div>
+    <div id="sources-view" class="sources-view" role="region" aria-labelledby="tabbtn-sources">
+      <div class="sources-layout">
+        <div class="sources-sidebar">
+          <div class="sources-header">
+            <h2 id="sources-heading" data-i18n="sources.title">Sources</h2>
+            <div class="sources-actions">
+              <button id="memory-add-path-btn" class="btn-ghost btn-sm" data-i18n="sources.memory_dirs.add_btn">+ Add path</button>
+              <button id="memory-reindex-all-btn" class="btn-ghost btn-sm" data-i18n="sources.memory_dirs.reindex_all">Reindex all</button>
+            </div>
+          </div>
+          <div id="memory-add-row" class="memory-dirs-add" hidden>
+            <input id="memory-add-input" type="text" class="memory-dirs-add-input" data-i18n-placeholder="sources.memory_dirs.add_placeholder" placeholder="/absolute/path/to/directory" data-i18n-aria-label="sources.memory_dirs.add_placeholder" aria-label="/absolute/path/to/directory" />
+            <button type="button" id="memory-add-browse-btn" class="btn-ghost btn-sm" data-i18n="index.browse_btn" data-i18n-aria-label="index.browse_aria">Browse</button>
+            <button id="memory-add-submit" class="btn-primary btn-sm" data-i18n="sources.memory_dirs.add_submit">Add</button>
+            <button id="memory-add-cancel" class="btn-ghost btn-sm" data-i18n="sources.memory_dirs.add_cancel">Cancel</button>
+            <label class="checkbox-warn memory-dirs-add-unsafe" data-i18n-title="index.force_unsafe_title" title="Index files even if they contain secrets (API keys, tokens). Audit-logged. Git-tracked project_shared files are still blocked."><input type="checkbox" id="memory-add-force-unsafe" /> <span data-i18n="sources.memory_dirs.add_force_unsafe">Index without privacy gate</span></label>
+          </div>
+          <div id="sources-vendor-tabs" class="sources-vendor-tabs" role="tablist" aria-label="Sources vendor">
+            <button type="button" class="sources-vendor-tab active" role="tab" data-vendor="user" aria-selected="true" tabindex="0">
+              <span class="sources-vendor-tab-label" data-i18n="sources.memory_dirs.provider.user">User</span>
+              <span class="sources-vendor-tab-count" data-vendor-count="user" hidden>0</span>
+            </button>
+            <button type="button" class="sources-vendor-tab" role="tab" data-vendor="claude" aria-selected="false" tabindex="-1">
+              <span class="sources-vendor-tab-label" data-i18n="sources.memory_dirs.provider.claude">Claude</span>
+              <span class="sources-vendor-tab-count" data-vendor-count="claude" hidden>0</span>
+            </button>
+            <button type="button" class="sources-vendor-tab" role="tab" data-vendor="openai" aria-selected="false" tabindex="-1">
+              <span class="sources-vendor-tab-label" data-i18n="sources.memory_dirs.provider.openai">OpenAI</span>
+              <span class="sources-vendor-tab-count" data-vendor-count="openai" hidden>0</span>
+            </button>
+          </div>
+          <div class="sources-filter-row">
+            <input id="sources-filter" type="text" data-i18n-aria-label="sources.filter_aria" aria-label="Filter sources" data-i18n-placeholder="sources.filter_placeholder" placeholder="Type to filter by path or body… e.g. .md, src/, utils" autocomplete="off" data-i18n-title="sources.filter_title" title="Filters source list by partial path or indexed body match" />
+            <span id="sources-ns-chip" hidden></span>
+          </div>
+          <div class="sources-sort-row">
+            <button class="sources-sort-btn active" data-sort="name" data-i18n="sources.sort_name">Name</button>
+            <button class="sources-sort-btn" data-sort="chunks" data-i18n="sources.sort_chunks">Chunks</button>
+            <button class="sources-sort-btn" data-sort="size" data-i18n="sources.sort_size">Size</button>
+            <button class="sources-sort-btn" data-sort="recent" data-i18n="sources.sort_recent">Recent</button>
+          </div>
+          <div id="sources-stats" class="sources-stats" hidden></div>
+          <div id="sources-partial-note" class="sources-partial-note" hidden></div>
+          <div id="sources-body-filter-note" class="sources-partial-note" hidden></div>
+          <div id="sources-language-drift" class="source-language-drift-banner" hidden></div>
+          <div id="sources-list">
+            <div class="loading-panel"><div class="spinner-panel"></div></div>
+          </div>
+        </div>
+        <div id="sources-divider" class="sources-divider"></div>
+        <div class="chunks-browser" id="chunks-browser">
+          <div class="empty-state">
+            <span class="empty-state-icon" aria-hidden="true"><svg class="ui-icon ui-icon-lg" viewBox="0 0 24 24"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9Z"/><path d="M14 3v6h6"/><path d="M8 13h8"/><path d="M8 17h6"/></svg></span>
+            <span data-i18n="sources.empty_text">Select a source to browse its chunks</span>
+          </div>
+          <div id="chunks-browser-content" hidden>
+            <div class="chunks-browser-header">
+              <span id="chunks-browser-title" class="file-path"></span>
+              <span id="chunks-browser-count" class="badge badge-blue"></span>
+            </div>
+            <div id="chunks-browser-list"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===== CONTEXT GATEWAY TAB =====
+       Promoted from a Settings sub-section to a top-level tab in #962. The
+       sidebar reuses ``.settings-nav-btn`` / ``.settings-section`` classes so
+       ``switchSettingsSection`` resolves the panels via existing selectors
+       (``#settings-${name}``) regardless of which top-level tab hosts them.
+       ``activateTab('context-gateway')`` is the entry point; falling through
+       ``switchSettingsSection('ctx-*'/'hooks-sync')`` auto-redirects here. -->
+  <div id="tab-context-gateway" class="tab-panel" role="tabpanel" aria-labelledby="tabbtn-context-gateway" hidden>
+    <div class="settings-layout">
+      <nav class="settings-nav" data-i18n-aria-label="settings.nav.gateway_sections_aria" aria-label="Context Gateway sections">
+        <button class="settings-nav-group" type="button" data-group="integrations" aria-expanded="true">
+          <span class="nav-group-caret" aria-hidden="true">▾</span>
+          <span data-i18n="settings.nav.integrations">Context Gateway</span>
+        </button>
+        <button class="settings-nav-btn settings-nav-btn--landing" data-ui-tier="prod" data-section="ctx-overview" data-group="integrations">
+          <span class="nav-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0 2 5.3"/><path d="M20 4v7h-7"/></svg></span>
+          <span class="nav-labels">
+            <span class="nav-label" data-i18n="settings.nav.ctx_overview">Overview</span>
+            <span class="nav-sub" data-i18n="settings.nav.ctx_overview_sub">Push overview</span>
+          </span>
+        </button>
+        <button class="settings-nav-btn" data-ui-tier="prod" data-section="ctx-global" data-group="integrations">
+          <span class="nav-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3a13 13 0 0 1 0 18"/><path d="M12 3a13 13 0 0 0 0 18"/></svg></span>
+          <span class="nav-labels">
+            <span class="nav-label" data-i18n="settings.nav.ctx_global">Global library</span>
+            <span class="nav-sub" data-i18n="settings.nav.ctx_global_sub">Your user-tier Store</span>
+          </span>
+          <!-- ADR-0030 PR-F: pull-direction drift glance-dot (mirrors the wiki
+               dirty dot). Hidden until context-gateway-global.js flips it on when
+               the status-global probe reports has_pull_drift. role=img + an
+               aria-label folds the meaning into the button's accessible name; no
+               aria-live (ctx a11y — a glance dot, never announced as it appears). -->
+          <span class="ctx-global-nav-dot" role="img" hidden
+                data-i18n-title="settings.nav.ctx_global_drift_tip"
+                title="A tool's copy differs from your Store — Preview and Pull to reconcile."
+                data-i18n-aria-label="settings.nav.ctx_global_drift_tip"
+                aria-label="A tool's copy differs from your Store — Preview and Pull to reconcile."></span>
+        </button>
+        <button class="settings-nav-btn" data-ui-tier="prod" data-section="ctx-projects" data-group="integrations">
+          <span class="nav-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><path d="M3 6.5A1.5 1.5 0 0 1 4.5 5h4.2l2 2h8.8A1.5 1.5 0 0 1 21 8.5v9A1.5 1.5 0 0 1 19.5 19h-15A1.5 1.5 0 0 1 3 17.5Z"/></svg></span>
+          <span class="nav-labels">
+            <span class="nav-label" data-i18n="settings.nav.ctx_projects">Projects</span>
+            <span class="nav-sub" data-i18n="settings.nav.ctx_projects_sub">Multi-project portal</span>
+          </span>
+        </button>
+        <button class="settings-nav-btn" data-ui-tier="prod" data-section="ctx-skills" data-group="integrations">
+          <span class="nav-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><path d="M14 4a2 2 0 1 1 4 0v2h2a1 1 0 0 1 1 1v4h-2a2 2 0 1 0 0 4h2v4a1 1 0 0 1-1 1h-4v-2a2 2 0 1 0-4 0v2H8a1 1 0 0 1-1-1v-4H5a2 2 0 1 1 0-4h2V7a1 1 0 0 1 1-1h6Z"/></svg></span>
+          <span class="nav-labels">
+            <span class="nav-label" data-i18n="settings.nav.ctx_skills">Skills</span>
+            <span class="nav-sub" data-i18n="settings.nav.ctx_skills_sub">Reusable workflows</span>
+          </span>
+        </button>
+        <button class="settings-nav-btn" data-ui-tier="prod" data-section="ctx-commands" data-group="integrations">
+          <span class="nav-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><path d="M7 9a2 2 0 1 1 2-2v10a2 2 0 1 1-2-2h10a2 2 0 1 1-2 2V7a2 2 0 1 1 2 2Z"/></svg></span>
+          <span class="nav-labels">
+            <span class="nav-label" data-i18n="settings.nav.ctx_commands">Commands</span>
+            <span class="nav-sub" data-i18n="settings.nav.ctx_commands_sub">Slash commands</span>
+          </span>
+        </button>
+        <button class="settings-nav-btn" data-ui-tier="prod" data-section="ctx-agents" data-group="integrations">
+          <span class="nav-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><rect x="4" y="8" width="16" height="11" rx="2"/><path d="M12 4v4"/><circle cx="9.5" cy="13.5" r="1"/><circle cx="14.5" cy="13.5" r="1"/><path d="M9 16.5h6"/></svg></span>
+          <span class="nav-labels">
+            <span class="nav-label" data-i18n="settings.nav.ctx_agents">Subagents</span>
+            <span class="nav-sub" data-i18n="settings.nav.ctx_agents_sub">Specialized subagents</span>
+          </span>
+        </button>
+        <button class="settings-nav-btn" data-ui-tier="prod" data-section="ctx-mcp-servers" data-group="integrations">
+          <span class="nav-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><path d="M9 3v5"/><path d="M15 3v5"/><path d="M7 8h10v3a5 5 0 0 1-10 0Z"/><path d="M12 16v5"/></svg></span>
+          <span class="nav-labels">
+            <span class="nav-label" data-i18n="settings.nav.ctx_mcp_servers">MCP Servers</span>
+            <span class="nav-sub" data-i18n="settings.nav.ctx_mcp_servers_sub">Project tool servers</span>
+          </span>
+        </button>
+        <button class="settings-nav-btn" data-ui-tier="prod" data-section="hooks-sync" data-group="integrations">
+          <span class="nav-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.1 0l2.8-2.8a5 5 0 0 0-7.1-7.1L11 4.9"/><path d="M14 11a5 5 0 0 0-7.1 0l-2.8 2.8a5 5 0 0 0 7.1 7.1L13 19.1"/></svg></span>
+          <span class="nav-labels">
+            <span class="nav-label" data-i18n="settings.nav.hooks_sync">Hooks</span>
+            <span class="nav-sub" data-i18n="settings.nav.hooks_sync_sub">Lifecycle hooks</span>
+          </span>
+        </button>
+        <div class="settings-nav-divider" data-group="integrations" aria-hidden="true"></div>
+        <button class="settings-nav-btn" data-ui-tier="prod" data-section="ctx-wiki" data-group="integrations" data-i18n-title="settings.nav.ctx_wiki_tip" title="The optional wiki (~/.memtomem-wiki) stores the canonical copy of each skill, subagent, and command. This is the source version that projects install from. Run `mm context install` to copy a specific version into a project. Wiki edits don’t change installed copies automatically. Use Git to push and pull the wiki between machines. Projects work without the wiki.">
+          <span class="nav-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v16H6.5A2.5 2.5 0 0 0 4 21.5Z"/><path d="M4 5.5v16"/></svg></span>
+          <span class="nav-labels">
+            <span class="nav-label" data-i18n="settings.nav.ctx_wiki">Wiki</span>
+            <span class="nav-sub" data-i18n="settings.nav.ctx_wiki_sub">Reuse across your own projects</span>
+          </span>
+          <!-- #1417: nav/glance dirty dot. The wiki section body shows the same
+               state in #wiki-head, but from any OTHER gateway section the sidebar
+               gave no signal that the wiki has uncommitted edits `mm context
+               install` won't reach yet. Hidden until wiki.js (_renderWikiNavBadge)
+               or the eager /api/wiki/status probe flips it on. role=img + an
+               aria-label folds the meaning into the button's accessible name; no
+               aria-live (ctx a11y convention — a glance dot, never announced as
+               it appears). -->
+          <span class="wiki-nav-dirty" role="img" hidden
+                data-i18n-title="settings.nav.ctx_wiki_dirty_tip"
+                title="Uncommitted wiki edits — not yet reachable by `mm context install`. Commit with `mm wiki commit`."
+                data-i18n-aria-label="settings.nav.ctx_wiki_dirty_tip"
+                aria-label="Uncommitted wiki edits — not yet reachable by `mm context install`. Commit with `mm wiki commit`."></span>
+        </button>
+      </nav>
+      <div class="settings-content">
+
+        <!-- rank 11: persistent active-project + canonical-tier control bar,
+             hoisted out of the per-section content so one shared picker drives
+             every section's loader. Populated/toggled by _ctxRenderControlBar
+             (context-gateway.js); hidden on the Projects portal, which owns its
+             own roster. The inner controls carry their own labels/aria, so the
+             host stays a plain styling container. -->
+        <div id="ctx-control-bar" class="ctx-control-bar" hidden></div>
+
+        <!-- Drag-to-choose-a-destination announcements (#2297). A drag gesture
+             is invisible to a screen reader, so each hovered drop target says
+             what dropping there would do. Polite: it narrates an in-progress
+             gesture, never an error. Sits beside the control bar so it is not
+             inside a section the nav hides mid-drag. -->
+        <div id="ctx-drag-announce" class="sr-only" role="status" aria-live="polite"></div>
+
+        <!-- Context Gateway: Overview -->
+        <div class="settings-section active" id="settings-ctx-overview">
+          <p class="settings-section-desc" data-i18n="settings.ctx.overview_desc">Pick a section in the sidebar to pull what you already have, or create something new — then push it out to Claude Code, Codex, and your other detected runtimes.</p>
+          <div class="tab-help-bar" id="help-ctx-overview" role="status" hidden>
+            <span class="tab-help-bar-text" data-i18n="settings.ctx.primer">Edit skills, commands, and subagents in the Store (.memtomem/). Use Push to copy them to Runtimes such as Claude Code, Codex, and Kimi. Use Pull to bring a runtime’s copy back into the Store. Each operation copies changes in one direction.</span>
+            <button class="tab-help-bar-dismiss" data-help-tab="ctx-overview" data-i18n-title="common.dismiss_help" data-i18n-aria-label="common.dismiss_help" title="Dismiss help" aria-label="Dismiss help">✕</button>
+          </div>
+          <div class="ctx-header">
+            <div class="ctx-header-title">
+              <h2 data-i18n="settings.ctx.overview_title">Context Gateway</h2>
+              <button id="ctx-simple-active-chip" class="ctx-simple-active-chip" type="button" data-i18n-title="settings.ctx.simple_toggle_tooltip" title="Switch project or tier in full workspace"></button>
+              <span class="help-tip" data-help-i18n="settings.ctx.status_legend" tabindex="0" role="img" aria-label="In sync — nothing to do. Out of sync — Push to update the runtime. Not in runtime — Push to add it. Not yet pulled — Pull to bring it into the Store.">i</span>
+            </div>
+            <div>
+              <button id="ctx-mode-toggle" class="btn-ghost ctx-mode-toggle" type="button"
+                      data-i18n-title="settings.ctx.simple_toggle_tooltip"
+                      >Simple view</button>
+              <button id="ctx-refresh-btn" class="btn-ghost"
+                      data-i18n="settings.ctx.refresh"
+                      data-i18n-title="settings.ctx.refresh_tooltip"
+                      data-i18n-aria-label="settings.ctx.refresh_aria">Refresh</button>
+              <button id="ctx-sync-all-btn" class="btn-primary"
+                      data-i18n="settings.ctx.sync_all"
+                      data-i18n-title="settings.ctx.sync_all_tooltip"
+                      data-i18n-aria-label="settings.ctx.sync_all_aria">Push All</button>
+            </div>
+          </div>
+          <!-- Sync All per-phase progress + result summary (ADR-0021 §C).
+               Sibling of #ctx-overview-content so the post-sync overview
+               reload doesn't wipe the summary. Populated by context-gateway.js
+               (_renderCtxSyncStatus); hidden until a Sync All run starts. -->
+          <div id="ctx-sync-status" class="ctx-sync-status" role="status" aria-live="polite" hidden></div>
+          <div id="ctx-overview-content"></div>
+        </div>
+
+        <!-- Context Gateway: Global library (ADR-0030 PR-F — the user-tier
+             ~/.memtomem Store. Host-global like the Wiki: NO ctx-toolbar /
+             project-tier bar (absent from _CTX_SECTION_BAR_TYPE). Shows the
+             global inventory + a READ-ONLY pull-direction drift summary; Pull is
+             a leaf action into the shared #ctx-pull-modal. -->
+        <div class="settings-section" id="settings-ctx-global">
+          <p class="settings-section-desc" data-i18n="settings.ctx.global_desc">Your user-tier Store (~/.memtomem) — the skills, subagents, and commands shared across every project. Detection is automatic; Pull to bring a tool's copy back into the Store.</p>
+          <div class="ctx-header">
+            <div class="ctx-header-title">
+              <h2 data-i18n="settings.ctx.global_title">Global library</h2>
+              <span class="badge ctx-global-scope-chip" data-i18n="settings.ctx.global_scope_chip">User tier</span>
+            </div>
+            <button id="ctx-global-refresh-btn" class="btn-ghost"
+                    data-i18n="settings.ctx.refresh"
+                    data-i18n-title="settings.ctx.refresh_tooltip"
+                    data-i18n-aria-label="settings.ctx.refresh_aria">Refresh</button>
+          </div>
+          <div id="ctx-global-content"></div>
+        </div>
+
+        <!-- Context Gateway: Projects (Portal) -->
+        <div class="settings-section" id="settings-ctx-projects">
+          <p class="settings-section-desc" data-i18n="settings.ctx.portal_desc">Browse, switch, rename, and unregister the projects memtomem tracks. Health shows which roots are missing or not yet initialized.</p>
+          <div class="ctx-header">
+            <h2 data-i18n="settings.ctx.portal_title">Projects</h2>
+            <div>
+              <button id="ctx-projects-refresh-btn" class="btn-ghost"
+                      data-i18n="settings.ctx.refresh"
+                      data-i18n-title="settings.ctx.refresh_tooltip"
+                      data-i18n-aria-label="settings.ctx.refresh_aria">Refresh</button>
+              <button class="btn-ghost ctx-add-project-btn" data-type="projects"
+                      data-i18n="settings.ctx.add_project"
+                      data-i18n-title="settings.ctx.portal_add_project_tooltip"
+                      data-i18n-aria-label="settings.ctx.portal_add_project_aria">Add Project</button>
+            </div>
+          </div>
+          <div id="ctx-portal-heading-chips" class="ctx-portal-heading-chips"></div>
+          <div id="ctx-projects-list"></div>
+        </div>
+
+        <!-- Context Gateway: Skills -->
+        <div class="settings-section" id="settings-ctx-skills">
+          <p class="settings-section-desc" data-i18n="settings.ctx.skills_desc">Reusable workflows stored in .memtomem/skills/ and pushed to each runtime's skills folder (.claude/skills/ etc.).</p>
+          <div class="ctx-header">
+            <h2 data-i18n="settings.ctx.skills_title">Skills</h2>
+            <!-- rank 21: artifact-section toolbars render from one source
+                 (_ctxToolbarHtml + _CTX_TOOLBAR_CAPS in context-gateway.js),
+                 so button presence is a declared capability per type rather
+                 than hand-copied markup that drifts. Filled once at init by
+                 _ctxRenderToolbars(); the buttons carry the same classes /
+                 data-type / data-i18n* as before, so the existing bindings,
+                 write-block sweep, and i18n applyDOM are unchanged. -->
+            <div class="ctx-toolbar" data-type="skills"></div>
+          </div>
+          <div id="ctx-skills-status"></div>
+          <div id="ctx-skills-list"></div>
+          <div id="ctx-skills-detail" hidden></div>
+        </div>
+
+        <!-- Context Gateway: Commands -->
+        <div class="settings-section" id="settings-ctx-commands">
+          <p class="settings-section-desc" data-i18n="settings.ctx.commands_desc">Project slash commands stored in .memtomem/commands/ and pushed to each runtime's commands folder (.claude/commands/ etc.).</p>
+          <div class="ctx-header">
+            <h2 data-i18n="settings.ctx.commands_title">Commands</h2>
+            <div class="ctx-toolbar" data-type="commands"></div>
+          </div>
+          <div id="ctx-commands-status"></div>
+          <div id="ctx-commands-list"></div>
+          <div id="ctx-commands-detail" hidden></div>
+        </div>
+
+        <!-- Context Gateway: Agents -->
+        <div class="settings-section" id="settings-ctx-agents">
+          <p class="settings-section-desc" data-i18n="settings.ctx.agents_desc">Specialized subagents stored in .memtomem/agents/ and pushed to each runtime's agents folder (.claude/agents/ etc.).</p>
+          <div class="ctx-header">
+            <h2 data-i18n="settings.ctx.agents_title">Subagents</h2>
+            <div class="ctx-toolbar" data-type="agents"></div>
+          </div>
+          <div id="ctx-agents-status"></div>
+          <div id="ctx-agents-list"></div>
+          <div id="ctx-agents-detail" hidden></div>
+        </div>
+
+        <!-- Context Gateway: MCP Servers -->
+        <div class="settings-section" id="settings-ctx-mcp-servers">
+          <p class="settings-section-desc" data-i18n="settings.ctx.mcp_servers_desc">MCP server definitions stored in .memtomem/mcp-servers/ and pushed to the project's .mcp.json. Project-scoped only — a single store, with no user-level copy.</p>
+          <div class="ctx-header">
+            <h2><span data-i18n="settings.ctx.mcp_servers_title">MCP Servers</span> <span class="help-tip" data-help-i18n="glossary.mcp" tabindex="0" role="img" aria-label="MCP (Model Context Protocol) is the open standard memtomem uses to expose memory tools to AI assistants.">i</span></h2>
+            <div class="ctx-toolbar" data-type="mcp-servers"></div>
+          </div>
+          <div id="ctx-mcp-servers-status"></div>
+          <div id="ctx-mcp-servers-list"></div>
+          <div id="ctx-mcp-servers-detail" hidden></div>
+        </div>
+
+        <!-- Context Gateway: Wiki (ADR-0008 PR-E — read-only browser for the
+             GLOBAL ~/.memtomem-wiki repo. No ctx-toolbar / project-tier bar:
+             this surface is host-global, not project-scoped. -->
+        <div class="settings-section" id="settings-ctx-wiki">
+          <p class="settings-section-desc" data-i18n="settings.ctx.wiki_desc">Browse skills, subagents, and commands in the global wiki (~/.memtomem-wiki). The wiki is a separate Git repository from your ~/.memtomem store and configuration. Select Install to copy a snapshot into the current project's .memtomem/ store.</p>
+          <div class="ctx-header">
+            <div class="ctx-header-title">
+              <h2 data-i18n="settings.ctx.wiki_title">Wiki</h2>
+              <span class="help-tip" data-help-i18n="settings.ctx.wiki_dev_tip" tabindex="0" role="img" aria-label="Read-only in production. In dev mode you can seed vendor overrides, edit canonical and override files, and commit — all in the browser.">i</span>
+              <span class="badge wiki-scope-chip" data-i18n="settings.ctx.wiki_scope_chip">Global wiki</span>
+            </div>
+            <div class="wiki-header-actions">
+              <div id="wiki-head" class="wiki-head"></div>
+              <input type="search" id="wiki-filter-input" class="wiki-filter-input" data-i18n-placeholder="settings.ctx.wiki_filter_placeholder" placeholder="Filter wiki…" autocomplete="off" />
+              <button type="button" id="wiki-refresh-btn" class="btn-ghost btn-sm" data-i18n="common.refresh">Refresh</button>
+            </div>
+          </div>
+          <div id="wiki-status"></div>
+          <div id="wiki-list"></div>
+          <div id="wiki-detail" hidden></div>
+        </div>
+
+        <!-- Hooks Sync section -->
+        <div class="settings-section" id="settings-hooks-sync">
+          <p class="settings-section-desc" data-i18n="settings.hooks.desc">Lifecycle hooks run a command on events like a tool call or session end, stored in .memtomem/settings.json and applied to the active runtime only.</p>
+          <div class="hooks-sync-header">
+            <h2 data-i18n="settings.hooks.title">Hooks</h2>
+            <button id="hooks-sync-btn" class="btn-primary"
+                    data-i18n="settings.hooks.sync_now"
+                    data-i18n-title="settings.hooks.sync_now_tooltip"
+                    data-i18n-aria-label="settings.hooks.sync_now_aria">Sync Now</button>
+          </div>
+          <div id="hooks-sync-status"></div>
+          <!-- ADR-0010 §3 read-only signal: memtomem-managed hooks duplicated
+               across tiers (filled from the GET /api/settings-sync payload's
+               duplicate_tier_warnings; #1247 id 32). -->
+          <div id="hooks-duplicate-banner" class="hooks-duplicate-banner" hidden></div>
+          <!-- #2644: settings files no check could read (filled from the GET
+               payload's unscanned_settings). -->
+          <div id="hooks-unscanned-banner" class="hooks-duplicate-banner" hidden></div>
+          <!-- #1983 validation signal: canonical rules the sync drops for a
+               non-string matcher (matcher_warnings) and target rules the diff
+               skips as malformed (target_hooks.malformed). -->
+          <div id="hooks-matcher-banner" class="hooks-matcher-banner" hidden></div>
+          <div id="hooks-sync-content"></div>
+        </div>
+
+      </div>
+    </div>
+  </div>
+
+  <!-- ===== INDEX TAB ===== -->
+  <div id="tab-index" class="tab-panel" role="tabpanel" aria-labelledby="tabbtn-index" hidden>
+    <div class="tab-help-bar" id="help-index" role="status" hidden>
+      <span class="tab-help-bar-text" data-i18n="index.help">Three ways to add memories to memtomem.</span>
+      <button class="tab-help-bar-dismiss" data-help-tab="index" data-i18n-title="common.dismiss_help" data-i18n-aria-label="common.dismiss_help" title="Dismiss help" aria-label="Dismiss help">✕</button>
+    </div>
+    <div class="index-mode-toggle" role="tablist" data-i18n-aria-label="index.mode_aria" aria-label="Index mode">
+      <button id="index-mode-compose" class="btn-ghost btn-active"
+              role="tab" aria-selected="true" aria-controls="index-panel-compose"
+              tabindex="0"
+              data-mode="compose" data-i18n="index.mode.compose">New memory</button>
+      <button id="index-mode-folder" class="btn-ghost"
+              role="tab" aria-selected="false" aria-controls="index-panel-folder"
+              tabindex="-1"
+              data-mode="folder" data-i18n="index.mode.folder">Folder index</button>
+      <button id="index-mode-upload" class="btn-ghost"
+              role="tab" aria-selected="false" aria-controls="index-panel-upload"
+              tabindex="-1"
+              data-mode="upload" data-i18n="index.mode.upload">Upload files</button>
+    </div>
+    <div class="index-mode-guide" aria-live="polite">
+      <span data-mode-guide="compose" data-i18n="index.mode.compose_desc">Write a new note directly into your memtomem memories.</span>
+      <span data-mode-guide="folder" data-i18n="index.mode.folder_desc" hidden>Scan an existing directory in place.</span>
+      <span data-mode-guide="upload" data-i18n="index.mode.upload_desc" hidden>Copy files into memtomem uploads, then index them.</span>
+    </div>
+    <div class="index-layout">
+      <div class="card index-panels">
+        <div id="index-panel-folder" class="index-panel" role="tabpanel" aria-labelledby="index-mode-folder" hidden>
+          <p class="panel-help-text">
+            <span data-i18n="index.folder_oneshot_hint">One-shot scan. For automatic re-indexing, use </span><a href="#" id="folder-hint-sources-link" class="link-inline" data-i18n="index.folder_oneshot_link">Sources → Add path</a><span data-i18n="index.folder_oneshot_suffix">.</span>
+          </p>
+          <label class="field-label" for="index-path" data-i18n="index.path_label">Path</label>
+          <div class="path-input-row">
+            <input id="index-path" type="text" data-i18n-placeholder="index.path_placeholder" placeholder="e.g. ~/memories or /path/to/notes" />
+            <button type="button" id="path-picker-browse-btn" class="btn-ghost" data-i18n="index.browse_btn" data-i18n-aria-label="index.browse_aria">📁 Browse</button>
+          </div>
+          <label class="field-label" for="index-namespace" data-i18n="index.ns_label">Namespace</label>
+          <!-- placeholder is JS-owned (``_syncIndexHints``) so i18n.js
+               applyDOM doesn't overwrite the dynamic auto/config suffix
+               on every lang toggle. See ``_refreshAddFilePlaceholder``
+               for the same pattern. -->
+          <input id="index-namespace" type="text" placeholder="default (from config)" />
+          <div class="checkbox-row">
+            <label><input type="checkbox" id="index-recursive" checked /> <span data-i18n="index.recursive">Recursive</span></label>
+            <label><input type="checkbox" id="index-force" /> <span data-i18n="index.force">Force re-index</span></label>
+            <label data-i18n-title="index.register_source_title" title="Add this path to memory_dirs so future changes are auto-indexed"><input type="checkbox" id="index-register-source" /> <span data-i18n="index.register_source">Register as source</span></label>
+          </div>
+          <details class="index-risk-disclosure">
+            <summary data-i18n="index.advanced_options">Advanced options</summary>
+            <div class="index-risk-content">
+              <strong data-i18n="index.privacy_bypass_warning">Privacy bypass can expose secrets. Use only after reviewing the files.</strong>
+              <label class="checkbox-warn" data-i18n-title="index.force_unsafe_title" title="Index files even if they contain secrets (API keys, tokens). Audit-logged. Git-tracked project_shared files are still blocked."><input type="checkbox" id="index-force-unsafe" /> <span data-i18n="index.force_unsafe">Index without privacy gate</span></label>
+            </div>
+          </details>
+          <div class="mobile-sticky-actions index-primary-actions">
+            <button id="index-btn" class="btn-primary" data-i18n="index.index_btn">Index</button>
+            <button type="button" id="index-cancel-btn" class="btn-ghost" data-i18n="modal.cancel_btn" hidden>Cancel</button>
+          </div>
+          <div id="index-msg" class="status-msg" hidden></div>
+          <div id="index-progress" class="index-progress" hidden>
+            <div class="progress-bar-wrap">
+              <div id="index-progress-bar" class="progress-bar" style="width:0%"></div>
+            </div>
+            <div id="index-progress-label" class="progress-label">0 / 0 files</div>
+            <div id="index-progress-file" class="progress-file"></div>
+          </div>
+          <div id="index-result" class="index-result" hidden>
+            <table>
+              <tr><td data-i18n="index.result.files">Files scanned</td><td id="r-files"></td></tr>
+              <tr><td data-i18n="index.result.chunks">Total chunks</td><td id="r-chunks"></td></tr>
+              <tr><td data-i18n="index.result.indexed">Indexed</td><td id="r-indexed"></td></tr>
+              <tr><td data-i18n="index.result.skipped">Skipped</td><td id="r-skipped"></td></tr>
+              <tr><td data-i18n="index.result.deleted">Deleted</td><td id="r-deleted"></td></tr>
+              <tr><td data-i18n="index.result.duration">Duration</td><td id="r-duration"></td></tr>
+              <tr><td data-i18n="index.result.namespace">Namespace</td><td id="r-namespace"></td></tr>
+              <tr id="r-blocked-row" hidden>
+                <td data-i18n="index.result.blocked">Blocked (secrets)</td>
+                <td id="r-blocked" class="index-result-blocked"></td>
+              </tr>
+              <tr id="r-namespace-advisory-row" hidden>
+                <td data-i18n="index.result.namespace_advisory">Namespaces</td>
+                <td id="r-namespace-advisory" class="index-result-blocked"></td>
+              </tr>
+              <tr id="r-errors-row" hidden>
+                <td data-i18n="index.result.errors">Errors</td>
+                <td id="r-errors" class="index-result-errors"></td>
+              </tr>
+            </table>
+          </div>
+          <div id="index-config-hint" class="config-hint" hidden></div>
+        </div>
+
+        <div id="index-panel-upload" class="index-panel" role="tabpanel" aria-labelledby="index-mode-upload" hidden>
+          <div id="upload-drop" class="upload-drop">
+            <div class="upload-drop-icon" aria-hidden="true"><svg class="ui-icon ui-icon-lg" viewBox="0 0 24 24"><path d="M12 15V4"/><path d="m7 9 5-5 5 5"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg></div>
+            <p class="upload-drop-hint"><span data-i18n="index.upload_hint">Drop files here or</span> <label for="upload-input" class="upload-browse-link" data-i18n="index.upload_browse">browse</label></p>
+            <p class="upload-drop-ext" id="upload-drop-ext" data-i18n="index.upload_ext">.md .json .yaml .yml .toml .py .js .ts .go .rs .java …</p>
+            <input id="upload-input" type="file" multiple accept=".c,.cjs,.cpp,.cs,.cts,.go,.h,.hpp,.java,.js,.json,.jsx,.kt,.md,.mjs,.mts,.py,.pyi,.rb,.rs,.sh,.swift,.toml,.ts,.tsx,.yaml,.yml" hidden />
+          </div>
+          <div id="upload-file-list" class="upload-file-list" hidden></div>
+          <label class="field-label" for="upload-namespace" data-i18n="index.ns_label">Namespace</label>
+          <input id="upload-namespace" type="text" data-i18n-placeholder="index.ns_placeholder" placeholder="default (from config)" />
+          <div class="mobile-sticky-actions index-primary-actions">
+            <button id="upload-btn" class="btn-primary" disabled data-i18n="index.upload_btn">Upload &amp; Index</button>
+          </div>
+          <div id="upload-msg" class="status-msg" hidden></div>
+          <div id="upload-result" class="upload-result" hidden></div>
+          <p id="upload-usage" aria-live="polite" hidden>
+            <span data-i18n="index.upload_usage_label">Saved in</span>
+            <code>~/.memtomem/uploads/</code>
+            <span> · </span>
+            <span id="upload-usage-stats"></span>
+          </p>
+        </div>
+
+        <div id="index-panel-compose" class="index-panel" role="tabpanel" aria-labelledby="index-mode-compose">
+          <label class="field-label" for="add-title" data-i18n="index.add_heading_label">Title</label>
+          <input id="add-title" type="text" data-i18n-placeholder="index.add_heading_placeholder" placeholder="Optional heading" />
+          <label class="field-label" for="add-tags" data-i18n="index.add_tags_label">Tags</label>
+          <input id="add-tags" type="text" data-i18n-placeholder="index.add_tags_placeholder" placeholder="tag1, tag2, …" />
+          <label class="field-label" for="add-file" data-i18n="index.add_file_label">Target File</label>
+          <input id="add-file" type="text" placeholder="~/.memtomem/memories/" />
+          <label class="field-label" for="add-namespace" data-i18n="index.add_ns_label">Namespace</label>
+          <!-- JS-owned placeholder; see #index-namespace above. -->
+          <input id="add-namespace" type="text" placeholder="default (from config)" />
+          <div class="compose-content-header">
+            <label class="field-label" for="add-content" data-i18n="index.add_content_label">Content</label>
+            <div class="compose-mode-toggle" role="tablist" data-i18n-aria-label="index.compose_view_aria" aria-label="Content view">
+              <button type="button" id="add-mode-write" class="btn-ghost btn-xs btn-active" role="tab" aria-selected="true" data-i18n="index.compose_write">Write</button>
+              <button type="button" id="add-mode-preview" class="btn-ghost btn-xs" role="tab" aria-selected="false" data-i18n="index.compose_preview">Preview</button>
+            </div>
+          </div>
+          <textarea id="add-content" spellcheck="false" data-i18n-placeholder="index.add_content_placeholder" placeholder="Write your memory here…"></textarea>
+          <div id="add-preview" class="compose-preview note-markdown" hidden></div>
+          <div class="compose-meta-row">
+            <span id="add-metrics" class="compose-metrics" aria-live="polite"></span>
+            <span class="compose-shortcut-hint" data-i18n="index.compose_shortcut_hint">⌘/Ctrl+Enter to add</span>
+          </div>
+          <p class="panel-help-text" data-i18n="index.add_privacy_hint">Privacy guard scans for tokens, API keys, and private keys — not email or phone numbers.</p>
+          <div class="mobile-sticky-actions index-primary-actions">
+            <button id="add-btn" class="btn-primary" data-i18n="index.add_btn">Add</button>
+          </div>
+          <div id="add-msg" class="status-msg" hidden></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===== SETTINGS HUB ===== -->
+  <div id="tab-settings" class="tab-panel" role="tabpanel" aria-labelledby="tabbtn-settings" hidden>
+    <div class="settings-layout">
+      <nav class="settings-nav" data-i18n-aria-label="settings.nav.settings_sections_aria" aria-label="Settings sections">
+        <button class="settings-nav-group" type="button" data-group="general" aria-expanded="true">
+          <span class="nav-group-caret" aria-hidden="true">▾</span>
+          <span data-i18n="settings.nav.general">General</span>
+        </button>
+        <button class="settings-nav-btn active" data-ui-tier="prod" data-section="config" data-group="general" aria-current="page">
+          <span class="nav-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><path d="M4 6h16"/><path d="M4 12h16"/><path d="M4 18h16"/><circle cx="9" cy="6" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="10" cy="18" r="2"/></svg></span>
+          <span class="nav-labels">
+            <span class="nav-label" data-i18n="settings.nav.config">Config</span>
+            <span class="nav-sub" data-i18n="settings.nav.config_sub">Embedding &amp; DB</span>
+          </span>
+        </button>
+        <button class="settings-nav-btn" data-ui-tier="prod" data-section="namespaces" data-group="general">
+          <span class="nav-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><path d="m12 3 9 4.5-9 4.5-9-4.5Z"/><path d="m3 12 9 4.5 9-4.5"/><path d="m3 16.5 9 4.5 9-4.5"/></svg></span>
+          <span class="nav-labels">
+            <span class="nav-label" data-i18n="settings.nav.namespaces">Namespaces</span>
+            <span class="nav-sub" data-i18n="settings.nav.namespaces_sub">Organize memory</span>
+          </span>
+        </button>
+
+        <button class="settings-nav-group" type="button" data-ui-tier="dev" data-group="runtime" aria-expanded="false">
+          <span class="nav-group-caret" aria-hidden="true">▸</span>
+          <span data-i18n="settings.nav.runtime">Runtime</span>
+        </button>
+        <button class="settings-nav-btn" data-ui-tier="dev" data-section="harness-sessions" data-group="runtime">
+          <span class="nav-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><polygon points="7 5 19 12 7 19 7 5"/></svg></span>
+          <span class="nav-labels">
+            <span class="nav-label" data-i18n="settings.nav.sessions">Sessions</span>
+            <span class="nav-sub" data-i18n="settings.nav.sessions_sub">Episodic history</span>
+          </span>
+        </button>
+        <button class="settings-nav-btn" data-ui-tier="dev" data-section="harness-search-runs" data-group="runtime">
+          <span class="nav-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="4"/><circle cx="12" cy="12" r="1"/></svg></span>
+          <span class="nav-labels">
+            <span class="nav-label" data-i18n="settings.nav.search_runs">Search Runs</span>
+            <span class="nav-sub" data-i18n="settings.nav.search_runs_sub">Quality Lab feedback</span>
+          </span>
+        </button>
+        <button class="settings-nav-btn" data-ui-tier="dev" data-section="harness-quality" data-group="runtime">
+          <span class="nav-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><path d="m12 3 1.8 4.8L18.5 9.5l-4.7 1.7L12 16l-1.8-4.8-4.7-1.7 4.7-1.7Z"/></svg></span>
+          <span class="nav-labels">
+            <span class="nav-label" data-i18n="settings.nav.quality">Quality Lab</span>
+            <span class="nav-sub" data-i18n="settings.nav.quality_sub">Eval cases &amp; replay</span>
+          </span>
+        </button>
+        <button class="settings-nav-btn" data-ui-tier="dev" data-section="harness-scratch" data-group="runtime">
+          <span class="nav-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><path d="M4 20h4l10.5-10.5a2.1 2.1 0 0 0-3-3L5 17v3Z"/></svg></span>
+          <span class="nav-labels">
+            <span class="nav-label" data-i18n="settings.nav.working_memory">Working Memory</span>
+            <span class="nav-sub" data-i18n="settings.nav.working_memory_sub">Scratch KV</span>
+          </span>
+        </button>
+        <button class="settings-nav-btn" data-ui-tier="dev" data-section="harness-procedures" data-group="runtime">
+          <span class="nav-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><path d="M8 4h10a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-2h10"/><path d="M8 4a2 2 0 0 0-2 2v10"/></svg></span>
+          <span class="nav-labels">
+            <span class="nav-label" data-i18n="settings.nav.procedures">Procedures</span>
+            <span class="nav-sub" data-i18n="settings.nav.procedures_sub">Saved recipes</span>
+          </span>
+        </button>
+        <button class="settings-nav-btn" data-ui-tier="dev" data-section="harness-health" data-group="runtime">
+          <span class="nav-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><path d="M3 12h4l2.5-6 4 12 2.5-6H21"/></svg></span>
+          <span class="nav-labels">
+            <span class="nav-label" data-i18n="settings.nav.health">Health Report</span>
+            <span class="nav-sub" data-i18n="settings.nav.health_sub">Status + watchdog</span>
+          </span>
+        </button>
+        <button class="settings-nav-btn" data-ui-tier="dev" data-section="redaction" data-group="runtime">
+          <span class="nav-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><path d="M12 3 4 6.5v5.5c0 5 3.4 8.7 8 10 4.6-1.3 8-5 8-10V6.5Z"/></svg></span>
+          <span class="nav-labels">
+            <span class="nav-label" data-i18n="settings.nav.redaction">Redaction</span>
+            <span class="nav-sub" data-i18n="settings.nav.redaction_sub">Secret-gate stats</span>
+          </span>
+        </button>
+
+        <button class="settings-nav-group" type="button" data-ui-adv="advanced" data-group="data" aria-expanded="false">
+          <span class="nav-group-caret" aria-hidden="true">▸</span>
+          <span data-i18n="settings.nav.data">Data</span>
+        </button>
+        <button class="settings-nav-btn" data-ui-tier="prod" data-ui-adv="advanced" data-section="dedup" data-group="data">
+          <span class="nav-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><path d="m14 4 6 6"/><path d="M11 7 4 14l6 6 7-7Z"/><path d="M8 18 5 21"/></svg></span>
+          <span class="nav-labels">
+            <span class="nav-label" data-i18n="settings.nav.dedup">Deduplicate</span>
+            <span class="nav-sub" data-i18n="settings.nav.dedup_sub">Remove near-duplicates</span>
+          </span>
+        </button>
+        <button class="settings-nav-btn" data-ui-tier="prod" data-ui-adv="advanced" data-section="decay" data-group="data">
+          <span class="nav-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><path d="M6 3h12"/><path d="M6 21h12"/><path d="M7 3v4l5 5 5-5V3"/><path d="M7 21v-4l5-5 5 5v4"/></svg></span>
+          <span class="nav-labels">
+            <span class="nav-label" data-i18n="settings.nav.decay">Age-out</span>
+            <span class="nav-sub" data-i18n="settings.nav.decay_sub">Expire old memories</span>
+          </span>
+        </button>
+        <button class="settings-nav-btn" data-ui-tier="prod" data-ui-adv="advanced" data-section="export" data-group="data">
+          <span class="nav-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><path d="M8 5v14"/><path d="m4 9 4-4 4 4"/><path d="M16 19V5"/><path d="m12 15 4 4 4-4"/></svg></span>
+          <span class="nav-labels">
+            <span class="nav-label" data-i18n="settings.nav.export_import">Export / Import</span>
+            <span class="nav-sub" data-i18n="settings.nav.export_import_sub">JSON bundle I/O</span>
+          </span>
+        </button>
+
+        <div class="settings-nav-group settings-nav-group--danger" data-group="danger">
+          <span class="nav-group-caret" aria-hidden="true"><svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24"><path d="M10.3 3.9 1.8 18.5a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4.5"/><path d="M12 17h.01"/></svg></span>
+          <span data-i18n="settings.nav.danger_zone">Danger Zone</span>
+        </div>
+        <button class="settings-nav-btn settings-nav-btn--danger" data-ui-tier="prod" data-section="reset" data-group="danger">
+          <span class="nav-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><path d="M10.3 3.9 1.8 18.5a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4.5"/><path d="M12 17h.01"/></svg></span>
+          <span class="nav-labels">
+            <span class="nav-label" data-i18n="settings.nav.reset">Reset Database</span>
+            <span class="nav-sub" data-i18n="settings.nav.reset_sub">Delete all data</span>
+          </span>
+        </button>
+      </nav>
+      <div class="settings-content">
+
+        <!-- Config section -->
+        <div class="settings-section active" id="settings-config">
+          <div class="settings-page-header">
+            <h2 data-i18n="settings.config.title">Configuration</h2>
+          </div>
+          <p class="settings-section-desc" data-i18n="settings.config.desc">Server settings: embedding provider, storage backend, search and indexing parameters.</p>
+          <div id="config-browser" class="config-browser" hidden>
+            <div id="config-section-switcher" class="config-section-switcher" role="group" data-i18n-aria-label="settings.config.section_switcher_aria" aria-label="Configuration sections"></div>
+            <label class="config-search-wrap" for="config-search">
+              <span class="sr-only" data-i18n="settings.config.search_label">Search settings</span>
+              <input id="config-search" type="search" autocomplete="off" data-i18n-placeholder="settings.config.search_placeholder" placeholder="Search settings…" />
+            </label>
+          </div>
+          <div class="config-layout">
+            <div class="config-main">
+              <div id="config-reload-banner" class="config-reload-banner" hidden></div>
+              <div id="config-loading" class="empty-state"><div class="spinner-panel"></div></div>
+              <div id="config-content" hidden></div>
+            </div>
+            <div id="config-guide" class="config-guide" role="region" tabindex="0" data-i18n-aria-label="settings.config.guide_title" aria-label="Configuration Guide">
+              <div class="config-guide-inner">
+                <h4 class="config-guide-title" data-i18n="settings.config.guide_title">Configuration Guide</h4>
+                <p class="config-guide-text" data-i18n="settings.config.guide_text">Select a config section to see its documentation.</p>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Namespaces section -->
+        <div class="settings-section" id="settings-namespaces">
+          <p class="settings-section-desc" data-i18n="settings.ns.desc">Organize memories by namespace and review chunk counts per group.</p>
+          <div class="ns-layout">
+            <div id="ns-config-info" class="config-hint" hidden></div>
+            <div class="ns-header">
+              <h2 data-i18n="settings.ns.title">Namespaces</h2>
+              <button id="ns-refresh-btn" class="btn-ghost" data-i18n="settings.ns.refresh">Refresh</button>
+            </div>
+            <!-- Collapsed-by-default reference for the provider namespace labels
+                 a user sees in the list below. The labels are literal code, so the
+                 <dt><code> cells carry no data-i18n; only the <dd> descriptions are
+                 localized (applyDOM sets textContent, which would clobber inline
+                 markup inside a translated node). Mirrors docs/guides/configuration.md
+                 "How provider memory namespaces map back to each tool". -->
+            <details class="ns-help">
+              <summary class="ns-help-summary" data-i18n="settings.ns.help.summary">What do these namespace labels mean?</summary>
+              <p class="ns-help-intro" data-i18n="settings.ns.help.intro">Namespaces label where each memory came from so you can scope a search by origin. They are memtomem indexing labels — they do not replace each tool's own memory model.</p>
+              <dl class="ns-help-list">
+                <dt><code>default</code></dt>
+                <dd data-i18n="settings.ns.help.default">Memories you add directly, with no namespace set.</dd>
+                <dt><code>claude:&lt;project&gt;</code></dt>
+                <dd data-i18n="settings.ns.help.claude">Claude Code per-project auto-memory, bucketed by the project folder above memory/.</dd>
+                <dt><code>codex:*</code></dt>
+                <dd data-i18n="settings.ns.help.codex">Codex memories, split into codex:rollout_summaries (session recaps), codex:extensions (ad-hoc notes), and codex:global (everything else).</dd>
+                <dt><code>gemini-memory:&lt;slug&gt;</code></dt>
+                <dd data-i18n="settings.ns.help.gemini">Antigravity / Gemini global memory (~/.gemini/GEMINI.md), imported one-shot via mm ingest gemini-memory.</dd>
+                <dt><code>agent-runtime:&lt;id&gt;</code></dt>
+                <dd data-i18n="settings.ns.help.agent">A single agent's isolated scope during multi-agent runs.</dd>
+                <dt><code>shared</code></dt>
+                <dd data-i18n="settings.ns.help.shared">Knowledge shared across agents.</dd>
+              </dl>
+              <p class="ns-help-foot">
+                <span data-i18n="settings.ns.help.foot">Mapping rules come from mm init or the Config tab.</span>
+                <a href="https://github.com/memtomem/memtomem/blob/main/docs/guides/configuration.md#how-provider-memory-namespaces-map-back-to-each-tool" target="_blank" rel="noopener" data-i18n="settings.ns.help.learn">Learn more</a>
+              </p>
+            </details>
+            <div id="ns-list" class="ns-list">
+              <div class="loading-panel"><div class="spinner-panel"></div></div>
+            </div>
+          </div>
+        </div>
+
+
+        <!-- Dedup section -->
+        <div class="settings-section" id="settings-dedup">
+          <p class="settings-section-desc" data-i18n="settings.dedup.desc">Find near-duplicate chunks by similarity threshold and merge or skip them.</p>
+          <p class="settings-preflight-note" data-i18n="settings.dedup.preflight">Scan previews candidates only. Merge buttons appear on reviewed pairs and delete only the duplicate chunk you choose.</p>
+          <div class="dedup-controls">
+            <div class="dedup-params">
+              <label>
+                <span data-i18n="settings.dedup.threshold_label">Threshold</span> <span class="help-tip" data-help-i18n="settings.dedup.threshold_help" data-help="Similarity above which chunks are considered duplicates. Default 0.92 catches near-identical content." tabindex="0" role="img" aria-label="Similarity above which chunks are considered duplicates. Default 0.92 catches near-identical content.">i</span>
+                <input id="dedup-threshold" type="number" value="0.92" min="0.5" max="1" step="0.01" />
+              </label>
+              <label>
+                <span data-i18n="settings.dedup.limit_label">Limit</span>
+                <input id="dedup-limit" type="number" value="100" min="1" max="1000" class="w-60" />
+              </label>
+              <label>
+                <span data-i18n="settings.dedup.max_scan_label">Max Scan</span>
+                <input id="dedup-max-scan" type="number" value="500" min="10" max="5000" class="w-70" />
+              </label>
+            </div>
+            <button id="dedup-scan-btn" class="btn-primary" data-i18n="settings.dedup.scan_btn">Scan</button>
+          </div>
+          <div id="dedup-panel" class="dedup-panel">
+            <div id="dedup-empty" class="empty-state">
+              <span class="empty-state-icon" aria-hidden="true"><svg class="ui-icon ui-icon-lg" viewBox="0 0 24 24"><rect x="5" y="4" width="14" height="17" rx="2"/><path d="M9 4V2.5h6V4"/><path d="M9 10h6"/><path d="M9 14h6"/></svg></span>
+              <span data-i18n="settings.dedup.empty_text">Run Scan to see duplicate candidates</span>
+            </div>
+            <div id="dedup-list" hidden></div>
+            <div id="dedup-omitted" class="dedup-omitted" hidden></div>
+          </div>
+          <div id="dedup-msg" class="status-msg" hidden></div>
+        </div>
+
+        <!-- Decay section -->
+        <div class="settings-section" id="settings-decay">
+          <p class="settings-section-desc" data-i18n="settings.decay.desc">Expire chunks older than a cutoff date, optionally filtered by source path.</p>
+          <p class="settings-preflight-note" data-i18n="settings.decay.preflight">Run Scan first. Expire stays disabled until the current filters have a reviewed candidate count.</p>
+          <div id="decay-config-status" class="config-status" hidden></div>
+          <div class="decay-controls">
+            <div class="decay-params">
+              <label>
+                <span data-i18n="settings.decay.max_age_label">Max Age (days)</span>
+                <input id="decay-max-age" type="number" value="90" min="1" step="1" class="w-70" />
+              </label>
+              <label>
+                <span data-i18n="settings.decay.source_filter_label">Source Filter</span>
+                <input id="decay-source-filter" type="text" data-i18n-placeholder="settings.decay.source_filter_placeholder" placeholder="optional substring…" />
+              </label>
+            </div>
+            <div class="decay-actions">
+              <button id="decay-scan-btn" class="btn-primary" data-i18n="settings.decay.scan_btn">Scan</button>
+              <button id="decay-expire-btn" class="btn-danger" disabled data-i18n="settings.decay.expire_btn">Expire</button>
+            </div>
+          </div>
+          <div id="decay-result" class="decay-result" hidden>
+            <table>
+              <tr><td data-i18n="settings.decay.result.total">Total chunks</td><td id="decay-r-total"></td></tr>
+              <tr><td data-i18n="settings.decay.result.expired">Expired candidates</td><td id="decay-r-expired"></td></tr>
+              <tr><td data-i18n="settings.decay.result.deleted">Deleted chunks</td><td id="decay-r-deleted"></td></tr>
+            </table>
+          </div>
+          <div id="decay-msg" class="status-msg" hidden></div>
+        </div>
+
+        <!-- Reset section -->
+        <div class="settings-section" id="settings-reset">
+          <p class="settings-section-desc" data-i18n="settings.reset.desc">Permanently delete all memory data and reinitialize the database. Embedding config is kept.</p>
+          <div class="reset-panel">
+            <div class="reset-warning">
+              <strong data-i18n="settings.reset.warning_title">Danger Zone</strong>
+              <p data-i18n="settings.reset.warning_text">This will permanently delete ALL data (chunks, sessions, history, relations, entities, etc.) and reinitialize the database. Embedding configuration is preserved.</p>
+              <p data-i18n="settings.reset.backup_hint">Export a JSON bundle first if you may need to restore this database later.</p>
+            </div>
+            <div class="reset-info" id="reset-info">
+              <span data-i18n="settings.reset.chunk_count_label">Current chunks:</span>
+              <strong id="reset-chunk-count">—</strong>
+            </div>
+            <button id="reset-btn" class="btn-danger" data-i18n="settings.reset.reset_btn">Reset Database</button>
+            <div id="reset-result" hidden>
+              <table id="reset-result-table"></table>
+            </div>
+            <div id="reset-msg" class="status-msg" hidden></div>
+          </div>
+        </div>
+
+        <!-- Harness: Sessions -->
+        <div class="settings-section" id="settings-harness-sessions">
+          <p class="settings-section-desc" data-i18n="settings.sessions.desc">Browse episodic session history and per-session event timelines.</p>
+          <div class="harness-header">
+            <h2 data-i18n="settings.sessions.title">Episodic Sessions</h2>
+            <button id="sessions-refresh-btn" class="btn-ghost" data-i18n="settings.sessions.refresh">Refresh</button>
+          </div>
+          <div id="sessions-list" class="harness-list">
+            <div class="loading-panel"><div class="spinner-panel"></div></div>
+          </div>
+          <div id="session-events-panel" class="harness-detail" hidden>
+            <div class="harness-detail-header">
+              <h3 id="session-events-title" data-i18n="settings.sessions.events_title">Session Events</h3>
+              <button id="session-events-close" class="btn-ghost btn-xs" data-i18n="settings.sessions.events_close">Close</button>
+            </div>
+            <div id="session-events-list" class="harness-events"></div>
+          </div>
+        </div>
+
+        <!-- Harness: Search Runs (Quality Lab #1801) -->
+        <div class="settings-section" id="settings-harness-search-runs">
+          <p class="settings-section-desc" data-i18n="settings.search_runs.desc">Inspect observed search runs and attach relevance judgments for the Quality Lab.</p>
+          <div class="harness-header">
+            <h2 data-i18n="settings.search_runs.title">Search Runs</h2>
+            <button id="search-runs-refresh-btn" class="btn-ghost" data-i18n="settings.search_runs.refresh">Refresh</button>
+          </div>
+          <div id="search-runs-list" class="harness-list">
+            <div class="loading-panel"><div class="spinner-panel"></div></div>
+          </div>
+          <div id="search-run-detail-panel" class="harness-detail" hidden>
+            <div class="harness-detail-header">
+              <h3 id="search-run-detail-title" data-i18n="settings.search_runs.detail_title">Run Detail</h3>
+              <button id="search-run-detail-close" class="btn-ghost btn-xs" data-i18n="settings.search_runs.detail_close">Close</button>
+            </div>
+            <div id="search-run-detail" class="harness-events"></div>
+          </div>
+        </div>
+
+        <!-- Harness: Quality Lab (#1802 PR-5) -->
+        <div class="settings-section" id="settings-harness-quality">
+          <p class="settings-section-desc" data-i18n="settings.quality.desc">Durable evaluation cases promoted from labeled search runs; replay them into a deterministic retrieval-quality report.</p>
+          <div class="harness-header">
+            <h2 data-i18n="settings.quality.title">Quality Lab</h2>
+            <button id="quality-refresh-btn" class="btn-ghost" data-i18n="settings.quality.refresh">Refresh</button>
+            <button id="quality-replay-btn" class="btn-ghost" data-i18n="settings.quality.replay">Run replay</button>
+          </div>
+          <div id="quality-cases-list" class="harness-list">
+            <div class="loading-panel"><div class="spinner-panel"></div></div>
+          </div>
+          <div id="quality-report-panel" class="harness-detail" hidden>
+            <div class="harness-detail-header">
+              <h3 data-i18n="settings.quality.report_title">Replay Report</h3>
+              <button id="quality-report-close" class="btn-ghost btn-xs" data-i18n="settings.quality.report_close">Close</button>
+            </div>
+            <div id="quality-report" class="harness-events"></div>
+          </div>
+        </div>
+
+        <!-- Harness: Working Memory -->
+        <div class="settings-section" id="settings-harness-scratch">
+          <p class="settings-section-desc" data-i18n="settings.scratch.desc">Ephemeral key-value scratch pad with optional TTL, promotable to long-term memory.</p>
+          <div class="harness-header">
+            <h2 data-i18n="settings.scratch.title">Working Memory</h2>
+            <button id="scratch-refresh-btn" class="btn-ghost" data-i18n="settings.scratch.refresh">Refresh</button>
+          </div>
+          <div class="scratch-add-row">
+            <input id="scratch-key" type="text" data-i18n-placeholder="settings.scratch.key_placeholder" placeholder="Key" class="w-120" />
+            <input id="scratch-value" type="text" data-i18n-placeholder="settings.scratch.value_placeholder" placeholder="Value" />
+            <input id="scratch-ttl" type="number" data-i18n-placeholder="settings.scratch.ttl_placeholder" placeholder="TTL (min)" class="w-70" min="1" />
+            <span class="help-tip" data-help-i18n="glossary.ttl" tabindex="0" role="img" aria-label="TTL (time-to-live) is how long an entry is kept before it expires, in minutes.">i</span>
+            <button id="scratch-add-btn" class="btn-primary btn-xs" data-i18n="settings.scratch.add_btn">Add</button>
+          </div>
+          <div id="scratch-list" class="harness-list">
+            <div class="loading-panel"><div class="spinner-panel"></div></div>
+          </div>
+        </div>
+
+        <!-- Harness: Procedures -->
+        <div class="settings-section" id="settings-harness-procedures">
+          <p class="settings-section-desc" data-i18n="settings.procedures.desc">Saved procedures (recipes) available for recall.</p>
+          <div class="harness-header">
+            <h2 data-i18n="settings.procedures.title">Procedures</h2>
+            <button id="procedures-refresh-btn" class="btn-ghost" data-i18n="settings.procedures.refresh">Refresh</button>
+          </div>
+          <div id="procedures-list" class="harness-list">
+            <div class="loading-panel"><div class="spinner-panel"></div></div>
+          </div>
+        </div>
+
+        <!-- Harness: Health -->
+        <div class="settings-section" id="settings-harness-health">
+          <p class="settings-section-desc" data-i18n="settings.health.desc">Memory health report — coverage, dead chunks, session stats. Includes watchdog run.</p>
+          <div class="harness-header">
+            <h2 data-i18n="settings.health.title">Memory Health</h2>
+            <button id="health-refresh-btn" class="btn-ghost" data-i18n="settings.health.refresh">Refresh</button>
+          </div>
+          <div id="health-report" class="harness-health">
+            <div class="loading-panel"><div class="spinner-panel"></div></div>
+          </div>
+          <div class="health-watchdog-block">
+            <div class="harness-header">
+              <h3 data-i18n="settings.health.watchdog_heading">Watchdog</h3>
+              <div style="display:flex;gap:8px">
+                <button id="health-watchdog-run-btn" class="btn-primary" data-i18n="settings.watchdog.run_btn">Run Now</button>
+                <button id="health-watchdog-refresh-btn" class="btn-ghost" data-i18n="settings.watchdog.refresh">Refresh</button>
+              </div>
+            </div>
+            <p class="settings-section-desc" data-i18n="settings.health.watchdog_desc">Periodic background checks. Run manually to force an update.</p>
+            <div id="health-watchdog-status-bar" class="status-msg" style="display:none"></div>
+            <div id="health-watchdog-report">
+              <div class="empty-state" data-i18n="settings.watchdog.empty_hint">Click Run Now to see watchdog status</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Redaction stats section (ADR-0006 Axis E.1 audit surface) -->
+        <div class="settings-section" id="settings-redaction">
+          <p class="settings-section-desc" data-i18n="settings.redaction.desc">Process-lifetime counts from the secret-redaction gate — how many writes were passed, blocked, or bypassed (Index without privacy gate), per surface. Resets on restart.</p>
+          <div class="harness-header">
+            <h2 data-i18n="settings.redaction.title">Redaction Stats</h2>
+            <button id="redaction-stats-refresh-btn" class="btn-ghost" data-i18n="settings.redaction.refresh">Refresh</button>
+          </div>
+          <div id="redaction-stats-report" class="harness-health">
+            <div class="loading-panel"><div class="spinner-panel"></div></div>
+          </div>
+        </div>
+
+        <!-- Export/Import section -->
+        <div class="settings-section" id="settings-export">
+          <p class="settings-section-desc" data-i18n="settings.export.desc">Export filtered chunks to a JSON bundle or import a bundle to re-index.</p>
+          <div class="export-layout">
+            <div class="export-card card">
+              <h2 data-i18n="settings.export.title">Export</h2>
+              <p class="export-hint" data-i18n="settings.export.preflight">Preview the filters before downloading so the bundle size is explicit.</p>
+              <div class="export-filters">
+                <label class="field-label" for="exp-source" data-i18n="settings.export.source_label">Source Filter</label>
+                <input id="exp-source" type="text" data-i18n-placeholder="settings.export.source_placeholder" placeholder="optional path substring…" />
+                <label class="field-label" for="exp-tag" data-i18n="settings.export.tag_label">Tag Filter</label>
+                <input id="exp-tag" type="text" data-i18n-placeholder="settings.export.tag_placeholder" placeholder="exact tag…" />
+                <label class="field-label" for="exp-since" data-i18n="settings.export.since_label">Since (ISO date)</label>
+                <input id="exp-since" type="text" data-i18n-placeholder="settings.export.since_placeholder" placeholder="e.g. 2025-01-01" />
+                <label class="field-label" for="exp-namespace" data-i18n="settings.export.ns_label">Namespace</label>
+                <select id="exp-namespace">
+                  <option value="" data-i18n="settings.export.ns_all">All Namespaces</option>
+                </select>
+              </div>
+              <div class="export-btn-row">
+                <button id="exp-preview-btn" class="btn-ghost" data-i18n="settings.export.preview_btn">Preview</button>
+                <button id="exp-download-btn" class="btn-primary" data-i18n="settings.export.download_btn" disabled>Download JSON</button>
+              </div>
+              <div id="exp-preview" class="export-preview" hidden>
+                <span id="exp-count"></span> chunks will be exported
+              </div>
+              <div id="exp-held-warning" class="status-msg" hidden></div>
+              <div id="exp-msg" class="status-msg" hidden></div>
+            </div>
+            <div class="export-card card">
+              <h2 data-i18n="settings.import.title">Import</h2>
+              <p class="export-hint" data-i18n="settings.import.hint">Upload a memtomem_export.json bundle to re-index its chunks.</p>
+              <label class="field-label" data-i18n="settings.import.file_label">Bundle File (.json)</label>
+              <div class="custom-file-input">
+                <input id="imp-file" type="file" accept=".json" hidden />
+                <button type="button" class="btn-ghost btn-xs" id="imp-file-trigger" data-i18n="settings.import.choose_btn">Choose File</button>
+                <span id="imp-file-name" class="custom-file-name" data-i18n="settings.import.no_file">No file chosen</span>
+              </div>
+              <details class="mt-12" id="imp-project-options">
+                <summary data-i18n="settings.import.projects">Restore project memories</summary>
+                <p class="export-hint" data-i18n="settings.import.map_hint">Map original project folders to registered folders on this computer.</p>
+                <div id="imp-map-rows"></div>
+                <button type="button" class="btn-ghost btn-xs" id="imp-map-add" data-i18n="settings.import.map_add">Add project mapping</button>
+                <label class="field-label mt-12"><input type="checkbox" id="imp-confirm-shared" /> <span data-i18n="settings.import.confirm_shared">I approve restoring project-shared memories.</span></label>
+              </details>
+              <p class="export-hint" data-i18n="settings.import.source_authority">Restore source files separately. Missing sources may be hidden, and reindexing uses the files on disk.</p>
+              <div id="imp-warnings" class="status-msg" hidden></div>
+              <button id="imp-btn" class="btn-primary mt-12" disabled data-i18n="settings.import.import_btn">Import</button>
+              <div id="imp-msg" class="status-msg" hidden></div>
+              <div id="imp-result" class="import-result" hidden>
+                <table>
+                  <tr><td data-i18n="settings.import.result.total">Total chunks</td><td id="imp-total"></td></tr>
+                  <tr><td data-i18n="settings.import.result.imported">Imported</td><td id="imp-imported"></td></tr>
+                  <tr><td data-i18n="settings.import.result.skipped">Skipped</td><td id="imp-skipped"></td></tr>
+                  <tr><td data-i18n="settings.import.result.failed">Failed</td><td id="imp-failed"></td></tr>
+                </table>
+              </div>
+            </div>
+          </div>
+        </div>
+
+
+      </div>
+    </div>
+  </div>
+
+  <!-- ===== TAGS TAB ===== -->
+  <div id="tab-tags" class="tab-panel" role="tabpanel" aria-labelledby="tabbtn-tags" hidden>
+    <div class="tab-help-bar" id="help-tags" role="status" hidden>
+      <span class="tab-help-bar-text" data-i18n="tags.help">Tag cloud sized by frequency. Click a tag to filter search. Auto-Tag analyzes content to suggest tags for untagged chunks.</span>
+      <button class="tab-help-bar-dismiss" data-help-tab="tags" data-i18n-title="common.dismiss_help" data-i18n-aria-label="common.dismiss_help" title="Dismiss help" aria-label="Dismiss help">✕</button>
+    </div>
+    <div class="feature-page-header"><div><h2 data-i18n="tags.title">Tags</h2><p data-i18n="tags.page_desc">Explore, sort, and manage tags across indexed memories.</p></div></div>
+    <div class="tags-layout">
+      <div class="tags-left card">
+        <div class="tags-header-row">
+          <div class="tags-view-toggle">
+            <button id="tags-cloud-btn" class="btn-ghost btn-xs btn-active" data-i18n-title="tags.cloud_title" data-i18n-aria-label="tags.cloud_title" title="Cloud view" aria-label="Cloud view" data-i18n="tags.cloud_btn">Cloud</button>
+            <button id="tags-list-btn" class="btn-ghost btn-xs" data-i18n-title="tags.list_title" data-i18n-aria-label="tags.list_title" title="List view" aria-label="List view" data-i18n="tags.list_btn">List</button>
+          </div>
+          <button id="refresh-tags-btn" class="btn-ghost" data-i18n="tags.refresh">Refresh</button>
+        </div>
+        <input id="tags-search" type="text" data-i18n-placeholder="tags.filter_placeholder" placeholder="Filter tags..." autocomplete="off" />
+        <div class="tags-sort-row">
+          <button class="tags-sort-btn btn-ghost btn-xs btn-active" data-sort="count-desc" data-i18n-title="tags.sort_count_desc_title" data-i18n-aria-label="tags.sort_count_desc_title" title="Sort by count descending" aria-label="Sort by count descending" data-i18n="tags.sort_count_desc">Count&#8595;</button>
+          <button class="tags-sort-btn btn-ghost btn-xs" data-sort="count-asc" data-i18n-title="tags.sort_count_asc_title" data-i18n-aria-label="tags.sort_count_asc_title" title="Sort by count ascending" aria-label="Sort by count ascending" data-i18n="tags.sort_count_asc">Count&#8593;</button>
+          <button class="tags-sort-btn btn-ghost btn-xs" data-sort="az" data-i18n-title="tags.sort_az_title" data-i18n-aria-label="tags.sort_az_title" title="Sort alphabetically A-Z" aria-label="Sort alphabetically A-Z" data-i18n="tags.sort_az">A-Z</button>
+          <button class="tags-sort-btn btn-ghost btn-xs" data-sort="za" data-i18n-title="tags.sort_za_title" data-i18n-aria-label="tags.sort_za_title" title="Sort alphabetically Z-A" aria-label="Sort alphabetically Z-A" data-i18n="tags.sort_za">Z-A</button>
+          <button type="button" id="tags-hide-system-btn" class="btn-ghost btn-xs tags-system-toggle btn-active" aria-pressed="true" hidden></button>
+        </div>
+        <div id="tags-stats" class="tags-stats" hidden></div>
+        <div id="tags-empty" class="empty-state"><div class="spinner-panel"></div></div>
+        <div id="tags-cloud" class="tags-cloud" hidden></div>
+        <div id="tags-list" hidden></div>
+      </div>
+
+      <div class="tags-right card">
+        <h2 data-i18n="tags.autotag_title">Auto-Tag</h2>
+        <p class="tags-form-desc" data-i18n="tags.autotag_desc">Analyze chunk content and extract keyword-based tags automatically.</p>
+        <div class="tags-form">
+          <label class="field-label" for="autotag-source" data-i18n="tags.autotag_source_label">Source Filter</label>
+          <input id="autotag-source" type="text" data-i18n-placeholder="tags.autotag_source_placeholder" placeholder="optional path substring…" />
+
+          <label class="field-label" for="autotag-max" data-i18n="tags.autotag_max_label">Max Tags per Chunk</label>
+          <input id="autotag-max" type="number" value="5" min="1" max="20" />
+
+          <div class="checkbox-row">
+            <label>
+              <input type="checkbox" id="autotag-overwrite" />
+              <span data-i18n="tags.autotag_overwrite">Overwrite existing</span>
+            </label>
+            <label>
+              <input type="checkbox" id="autotag-dry-run" checked />
+              <span data-i18n="tags.autotag_dryrun">Dry run</span> <span class="help-tip" data-help="Preview suggested tags without applying. Uncheck to apply immediately." tabindex="0" role="img" aria-label="Preview suggested tags without applying. Uncheck to apply immediately.">i</span>
+            </label>
+          </div>
+
+          <button id="autotag-btn" class="btn-primary" data-i18n="tags.autotag_btn">Run Auto-Tag</button>
+          <div id="autotag-msg" class="status-msg" hidden></div>
+
+          <div id="autotag-result" class="autotag-result" hidden>
+            <table>
+              <tr><td data-i18n="tags.autotag_result.total">Total chunks</td><td id="at-total"></td></tr>
+              <tr><td data-i18n="tags.autotag_result.tagged">Tagged</td><td id="at-tagged"></td></tr>
+              <tr><td data-i18n="tags.autotag_result.skipped">Skipped</td><td id="at-skipped"></td></tr>
+            </table>
+            <div id="autotag-samples" class="autotag-samples" hidden>
+              <div class="autotag-samples-title">
+                <span data-i18n="tags.autotag_samples_title">Preview</span>
+                <span id="autotag-samples-count" class="autotag-samples-count"></span>
+                <button type="button" id="autotag-apply-btn" class="btn-primary btn-xs" data-i18n="tags.autotag_apply_btn" hidden>Apply these tags</button>
+              </div>
+              <div id="autotag-samples-list" class="autotag-samples-list"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+
+  <!-- ===== TIMELINE TAB ===== -->
+  <div id="tab-timeline" class="tab-panel" role="tabpanel" aria-labelledby="tabbtn-timeline" hidden>
+    <div class="tab-help-bar" id="help-timeline" role="status" hidden>
+      <span class="tab-help-bar-text" data-i18n="timeline.help">Activity timeline of indexed chunks. Heatmap shows daily activity. Toggle Chunks/Files view.</span>
+      <button class="tab-help-bar-dismiss" data-help-tab="timeline" data-i18n-title="common.dismiss_help" data-i18n-aria-label="common.dismiss_help" title="Dismiss help" aria-label="Dismiss help">✕</button>
+    </div>
+    <div class="feature-page-header"><div><h2 data-i18n="timeline.title">Timeline</h2><p data-i18n="timeline.page_desc">Review memory activity over time.</p></div></div>
+    <div class="timeline-controls">
+      <div class="date-range-picker">
+        <select id="tl-days" data-i18n-title="timeline.range_title" data-i18n-aria-label="timeline.range_title" title="Time range for timeline" aria-label="Time range for timeline">
+          <option value="1" data-i18n="timeline.today">Today</option>
+          <option value="7" data-i18n="timeline.7d">Last 7 days</option>
+          <option value="30" selected data-i18n="timeline.30d">Last 30 days</option>
+          <option value="90" data-i18n="timeline.90d">Last 90 days</option>
+          <option value="180" data-i18n="timeline.180d">Last 180 days</option>
+          <option value="365" data-i18n="timeline.365d">Last 365 days</option>
+          <option value="custom" data-i18n="timeline.custom">Custom…</option>
+        </select>
+        <div id="tl-date-custom" class="date-range-custom" hidden>
+          <input id="tl-date-from" type="date" data-i18n-title="timeline.from_date" data-i18n-aria-label="timeline.from_date" title="From date" aria-label="From date" />
+          <span class="date-range-sep">→</span>
+          <input id="tl-date-to" type="date" data-i18n-title="timeline.to_date" data-i18n-aria-label="timeline.to_date" title="To date" aria-label="To date" />
+        </div>
+      </div>
+      <label>
+        <span data-i18n="timeline.source_label">Source filter</span>
+        <input id="tl-source" type="text" data-i18n-placeholder="timeline.source_placeholder" placeholder="optional substring…" />
+      </label>
+      <label>
+        <span data-i18n="timeline.ns_label">Namespace</span>
+        <select id="tl-namespace">
+          <option value="" data-i18n="timeline.ns_all">All</option>
+        </select>
+      </label>
+      <label>
+        <span data-i18n="timeline.limit_label">Limit</span>
+        <input id="tl-limit" type="number" value="200" min="1" max="1000" class="w-70" />
+      </label>
+      <button id="tl-load-btn" class="btn-primary" data-i18n="timeline.load_btn">Load</button>
+      <div class="tl-view-toggle">
+        <button id="tl-view-chunks" class="tl-view-btn tl-view-active" aria-pressed="true" data-i18n="timeline.view_chunks">Chunks</button>
+        <button id="tl-view-files" class="tl-view-btn" aria-pressed="false" data-i18n="timeline.view_files">Files</button>
+      </div>
+    </div>
+    <div id="tl-heatmap" class="tl-heatmap" hidden></div>
+    <div id="tl-stats" class="tl-stats" hidden></div>
+    <div id="tl-empty" class="empty-state">
+      <span class="empty-state-icon" aria-hidden="true"><svg class="ui-icon ui-icon-lg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/></svg></span>
+      <span data-i18n="timeline.empty_text">Click Load to view the timeline</span>
+      <button type="button" class="btn-primary" id="tl-empty-load-btn" data-i18n="timeline.empty_cta">Load timeline</button>
+    </div>
+    <div id="tl-list" class="timeline-list" hidden></div>
+    <div id="tl-msg" class="status-msg" hidden></div>
+  </div>
+  </main>
+
+
+  <!-- Expand Modal (I2) -->
+  <div id="expand-modal" class="modal-overlay" hidden role="dialog" aria-modal="true" aria-labelledby="expand-modal-title">
+    <div class="modal-inner expand-modal-inner">
+      <div class="modal-header">
+        <span id="expand-modal-title" class="modal-title"></span>
+        <button id="expand-close-btn" class="btn-ghost" data-i18n-title="modal.close_expand_aria" data-i18n-aria-label="modal.close_expand_aria" title="Close dialog" aria-label="Close dialog">✕</button>
+      </div>
+      <pre id="expand-content" class="expand-content"></pre>
+    </div>
+  </div>
+
+  <!-- Source Preview Modal -->
+  <div id="source-preview-modal" class="modal-overlay" hidden role="dialog" aria-modal="true" aria-labelledby="source-preview-title">
+    <div class="modal-inner source-preview-inner">
+      <div class="modal-header">
+        <span id="source-preview-title" class="modal-title"></span>
+        <div class="source-preview-actions">
+          <span id="source-preview-info" class="source-preview-info"></span>
+          <button id="source-preview-close" class="btn-ghost" data-i18n-title="modal.close_source_preview_aria" data-i18n-aria-label="modal.close_source_preview_aria" title="Close source preview" aria-label="Close source preview">✕</button>
+        </div>
+      </div>
+      <div id="source-preview-body" class="source-preview-body"></div>
+    </div>
+  </div>
+
+  <!-- Settings Modal -->
+  <div id="settings-modal" class="modal-overlay" hidden role="dialog" aria-modal="true" aria-labelledby="settings-title">
+    <div class="modal-inner">
+      <div class="modal-header">
+        <span id="settings-title" class="modal-title" data-i18n="modal.settings_title">Quick Preferences</span>
+        <button id="settings-close-btn" class="btn-ghost" data-i18n-title="modal.close_settings_aria" data-i18n-aria-label="modal.close_settings_aria" title="Close settings" aria-label="Close settings">✕</button>
+      </div>
+      <div class="settings-form">
+        <label class="settings-label" data-i18n="modal.default_tab_label">Default Tab</label>
+        <select id="settings-default-tab">
+          <optgroup label="Main" data-i18n-label="modal.default_tab_main">
+            <option value="home" data-i18n="nav.home">Home</option>
+            <option value="search" data-i18n="nav.search">Search</option>
+            <option value="sources" data-i18n="nav.sources">Sources</option>
+            <option value="context-gateway" data-i18n="nav.context_gateway">Connections</option>
+            <option value="index" data-i18n="nav.index">Index</option>
+            <option value="tags" data-i18n="nav.tags">Tags</option>
+            <option value="timeline" data-i18n="nav.timeline">Timeline</option>
+          </optgroup>
+          <optgroup label="Settings" data-i18n-label="modal.default_tab_settings">
+            <option value="settings" data-i18n="modal.default_tab_settings_hub">⚙ Settings Hub</option>
+          </optgroup>
+        </select>
+        <label class="settings-label" data-i18n="modal.default_topk_label">Default Top-K</label>
+        <select id="settings-default-topk">
+          <option value="5">Top 5</option>
+          <option value="10">Top 10</option>
+          <option value="20">Top 20</option>
+          <option value="50">Top 50</option>
+        </select>
+        <div class="settings-actions">
+          <button id="settings-open-hub-btn" class="btn-ghost" type="button" data-i18n="modal.open_full_settings">Open full Settings →</button>
+          <span class="flex-1"></span>
+          <button id="settings-reset-btn" class="btn-ghost" data-i18n="modal.reset_btn">Reset Defaults</button>
+          <button id="settings-save-btn" class="btn-primary" data-i18n="modal.save_btn">Save</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Keyboard Shortcuts Modal -->
+  <div id="shortcuts-modal" class="modal-overlay" hidden role="dialog" aria-modal="true" aria-labelledby="shortcuts-title">
+    <div class="modal-inner">
+      <div class="modal-header">
+        <span id="shortcuts-title" class="modal-title" data-i18n="modal.shortcuts_title">Keyboard Shortcuts</span>
+        <button id="shortcuts-close-btn" class="btn-ghost" data-i18n-title="modal.close_shortcuts_aria" data-i18n-aria-label="modal.close_shortcuts_aria" title="Close keyboard shortcuts" aria-label="Close keyboard shortcuts">✕</button>
+      </div>
+      <table class="shortcuts-table">
+        <tbody>
+          <tr><td><kbd>/</kbd></td><td data-i18n="shortcut.focus_search">Focus search input</td></tr>
+          <tr><td><kbd>j</kbd> / <kbd>k</kbd></td><td data-i18n="shortcut.navigate">Navigate results (next / prev)</td></tr>
+          <tr><td><kbd>p</kbd></td><td data-i18n="shortcut.pin">Pin / unpin selected chunk</td></tr>
+          <tr><td><kbd>c</kbd></td><td data-i18n="shortcut.copy">Copy selected chunk content</td></tr>
+          <tr><td><kbd>Enter</kbd></td><td data-i18n="shortcut.open_detail">Open selected result detail</td></tr>
+          <tr><td><kbd>Backspace</kbd></td><td data-i18n="shortcut.back">Back to results list from detail</td></tr>
+          <tr><td><kbd>1</kbd>–<kbd>8</kbd></td><td data-i18n="shortcut.switch_tabs">Switch tabs (Home=1 … Settings=8)</td></tr>
+          <tr><td><kbd>⌘K</kbd></td><td data-i18n="shortcut.cmd_palette">Command palette</td></tr>
+          <tr><td><kbd>g</kbd> <kbd>s</kbd></td><td data-i18n="shortcut.go_sources">Go to Sources</td></tr>
+          <tr><td><kbd>Esc</kbd></td><td data-i18n="shortcut.close">Close panel, dropdown, or modal</td></tr>
+          <tr><td><kbd>h</kbd></td><td data-i18n="shortcut.toggle_help">Toggle help hints</td></tr>
+          <tr><td><kbd>?</kbd></td><td data-i18n="shortcut.toggle_shortcuts">Toggle this help</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- Command Palette (Cmd+K) -->
+  <div id="cmd-palette" class="modal-overlay" hidden role="dialog" aria-modal="true" data-i18n-aria-label="modal.cmd_palette_aria_label">
+    <div class="cmd-palette-inner">
+      <input id="cmd-input" type="text" class="cmd-input" role="combobox" aria-expanded="true" aria-controls="cmd-list" aria-autocomplete="list" data-i18n-placeholder="modal.cmd_placeholder" placeholder="Type a command, tab, or search…" autocomplete="off" spellcheck="false" />
+      <div id="cmd-list" class="cmd-list" role="listbox"></div>
+      <div class="cmd-palette-footer" data-i18n="modal.cmd_footer_hint">↑↓ Navigate · ↵ Select · Esc Close</div>
+    </div>
+  </div>
+
+  <!-- Toast container (A1) -->
+  <!-- No aria-live here: each toast carries its own role (alert for errors,
+       status otherwise) so an assertive error toast is not nested inside a
+       polite region and double-announced. See showToast in app.js. -->
+  <div id="toast-container" class="toast-container"></div>
+
+  <!-- Confirm Dialog (A3) -->
+  <div id="confirm-modal" class="modal-overlay" hidden role="dialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby="confirm-message confirm-warning">
+    <div class="modal-inner confirm-dialog">
+      <div class="modal-header">
+        <span id="confirm-title" class="modal-title"></span>
+      </div>
+      <p id="confirm-message" class="confirm-message"></p>
+      <p id="confirm-warning" class="confirm-warning" hidden></p>
+      <fieldset id="confirm-choices" class="checkbox-row" hidden></fieldset>
+      <label id="confirm-extra-row" class="confirm-extra" hidden>
+        <input type="checkbox" id="confirm-extra-checkbox">
+        <span id="confirm-extra-label"></span>
+      </label>
+      <div class="confirm-actions">
+        <button id="confirm-cancel-btn" class="btn-ghost" data-i18n="modal.cancel_btn">Cancel</button>
+        <button id="confirm-ok-btn" class="btn-danger" data-i18n="modal.delete_btn">Delete</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Tag management (rename / merge / delete) — #688. Two-phase: rename and
+       merge collect a value first, then every action runs a dry-run preview
+       (authoritative affected count + sample) before the OK button applies. -->
+  <div id="tag-manage-modal" class="modal-overlay" hidden role="dialog" aria-modal="true" aria-labelledby="tag-manage-title">
+    <div class="modal-inner confirm-dialog tag-manage-dialog">
+      <div class="modal-header">
+        <span id="tag-manage-title" class="modal-title"></span>
+      </div>
+      <label id="tag-manage-input-row" class="tag-manage-input-row" hidden>
+        <span id="tag-manage-input-label"></span>
+        <input type="text" id="tag-manage-input" autocomplete="off" spellcheck="false" />
+      </label>
+      <p id="tag-manage-impact" class="confirm-message"></p>
+      <div id="tag-manage-samples" class="tag-manage-samples"></div>
+      <p id="tag-manage-error" class="tag-manage-error" hidden></p>
+      <div class="confirm-actions">
+        <button id="tag-manage-cancel-btn" class="btn-ghost" data-i18n="modal.cancel_btn">Cancel</button>
+        <button id="tag-manage-ok-btn" class="btn-primary"></button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Context Gateway 409 mtime conflict dialog (issue #763). Three buttons:
+       Reload (discard buffer), Open diff (switch to diff tab with user-buffer
+       vs on-disk), Force save (overwrite — backend logs WARNING). -->
+  <div id="ctx-conflict-modal" class="modal-overlay" hidden role="dialog" aria-modal="true" aria-labelledby="ctx-conflict-title">
+    <div class="modal-inner confirm-dialog ctx-conflict-dialog">
+      <div class="modal-header">
+        <span id="ctx-conflict-title" class="modal-title" data-i18n="settings.ctx.conflict_title">File changed on disk</span>
+      </div>
+      <p id="ctx-conflict-message" class="confirm-message" data-i18n="settings.ctx.conflict_msg">Someone else modified this file while you were editing. Choose how to resolve.</p>
+      <div id="ctx-conflict-diff" class="diff-view ctx-conflict-diff" hidden></div>
+      <div id="ctx-conflict-preview-row">
+        <div class="ctx-conflict-col">
+          <div class="ctx-conflict-col-label" data-i18n="settings.ctx.conflict_your_edits">Your edits</div>
+          <pre id="ctx-conflict-yours" class="ctx-conflict-pre"></pre>
+        </div>
+        <div class="ctx-conflict-col">
+          <div class="ctx-conflict-col-label" data-i18n="settings.ctx.conflict_on_disk">Current on disk</div>
+          <pre id="ctx-conflict-theirs" class="ctx-conflict-pre"></pre>
+        </div>
+      </div>
+      <div class="confirm-actions">
+        <button id="ctx-conflict-reload-btn" class="btn-ghost" data-i18n="settings.ctx.conflict_reload">Reload (discard my edits)</button>
+        <button id="ctx-conflict-diff-btn" class="btn-ghost" data-i18n="settings.ctx.conflict_diff">Open diff editor</button>
+        <button id="ctx-conflict-force-btn" class="btn-danger" data-i18n="settings.ctx.conflict_force">Force save (overwrite)</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Wiki commit (ADR-0027 §3, dev tier): commit the editor's Saved-but-
+       uncommitted changes to an asset as an ISOLATED git commit. Message is
+       user-supplied with a generated default; Commit posts to
+       POST /api/wiki/{type}/{name}/commit (server-resolved targets only). -->
+  <div id="wiki-commit-modal" class="modal-overlay" hidden role="dialog" aria-modal="true" aria-labelledby="wiki-commit-title">
+    <div class="modal-inner confirm-dialog wiki-commit-dialog">
+      <div class="modal-header">
+        <span id="wiki-commit-title" class="modal-title" data-i18n="settings.ctx.wiki_commit_title">Commit wiki changes</span>
+      </div>
+      <p id="wiki-commit-targets" class="confirm-message"></p>
+      <label class="wiki-commit-msg-row">
+        <span id="wiki-commit-msg-label" data-i18n="settings.ctx.wiki_commit_msg_label">Commit message</span>
+        <textarea id="wiki-commit-msg" class="wiki-commit-msg" rows="2" autocomplete="off" spellcheck="false"></textarea>
+      </label>
+      <p id="wiki-commit-error" class="tag-manage-error" hidden></p>
+      <div class="confirm-actions">
+        <button id="wiki-commit-cancel-btn" class="btn-ghost" data-i18n="modal.cancel_btn">Cancel</button>
+        <button id="wiki-commit-ok-btn" class="btn-primary" data-i18n="settings.ctx.wiki_commit_submit">Commit</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Context Gateway per-artifact Move/Copy destination modal (B-6 #1289).
+       Consumes POST /api/context/{kind}/{name}/transfer. A dry-run preview
+       (?dry_run=1) gates the Apply button — a destination collision, a
+       same-(project,tier) no-op, or a sync-ineligible destination keeps Apply
+       disabled and shows the inline warning; the apply leg threads the
+       project_shared confirm / user-tier host-write round-trips. Source identity
+       and scope/tier are pinned at open. skills/commands/agents get the full
+       surface; mcp-servers (#1314) ride the same modal in a constrained
+       copy-only / cross-project / project_shared variant (mode, tier, and
+       rename controls hidden — see the note paragraph below). -->
+  <div id="ctx-move-copy-modal" class="modal-overlay" hidden role="dialog" aria-modal="true" aria-labelledby="ctx-mc-title" aria-describedby="ctx-mc-subject">
+    <div class="modal-inner confirm-dialog ctx-move-copy-dialog">
+      <div class="modal-header">
+        <span id="ctx-mc-title" class="modal-title" data-i18n="settings.ctx.move_copy_title">Move or copy</span>
+      </div>
+      <p id="ctx-mc-subject" class="confirm-message"></p>
+      <!-- mcp-servers (#1314) ride this modal in a constrained copy-only,
+           cross-project, project_shared variant; this note explains why the
+           mode/tier choices are absent. JS toggles ``hidden`` per kind. -->
+      <p id="ctx-mc-mcp-note" class="confirm-message ctx-mc-note" data-i18n="settings.ctx.move_copy_mcp_note" hidden>MCP servers have a single store: the copy keeps the name and lands in the destination project's shared store.</p>
+
+      <fieldset id="ctx-mc-mode-field" class="ctx-mc-field">
+        <legend data-i18n="settings.ctx.move_copy_mode_label">Action</legend>
+        <label class="ctx-mc-radio"><input type="radio" name="ctx-mc-mode" value="copy" checked><span data-i18n="settings.ctx.move_copy_mode_copy">Copy (keep original)</span></label>
+        <label class="ctx-mc-radio"><input type="radio" name="ctx-mc-mode" value="move"><span data-i18n="settings.ctx.move_copy_mode_move">Move (remove original)</span></label>
+      </fieldset>
+
+      <fieldset id="ctx-mc-tier-field" class="ctx-mc-field">
+        <legend data-i18n="settings.ctx.move_copy_tier_label">Store in</legend>
+        <label class="ctx-mc-radio"><input type="radio" name="ctx-mc-tier" value="project_shared"><span data-i18n="settings.ctx.tier_option_project_shared">Project (shared)</span></label>
+        <label class="ctx-mc-radio"><input type="radio" name="ctx-mc-tier" value="project_local"><span data-i18n="settings.ctx.tier_option_project_local">Project (local)</span></label>
+        <label class="ctx-mc-radio"><input type="radio" name="ctx-mc-tier" value="user"><span data-i18n="settings.ctx.tier_option_user">User</span></label>
+      </fieldset>
+
+      <label id="ctx-mc-project-row" class="ctx-mc-input-row">
+        <span data-i18n="settings.ctx.move_copy_project_label">Destination project</span>
+        <select id="ctx-mc-project"></select>
+      </label>
+
+      <label id="ctx-mc-rename-row" class="ctx-mc-input-row">
+        <span data-i18n="settings.ctx.move_copy_rename_label">New name (optional)</span>
+        <input type="text" id="ctx-mc-rename" autocomplete="off" spellcheck="false" data-i18n-placeholder="settings.ctx.move_copy_rename_placeholder" />
+      </label>
+
+      <p id="ctx-mc-preview" class="confirm-message ctx-mc-preview" hidden></p>
+      <p id="ctx-mc-warning" class="ctx-mc-warning" role="alert" hidden></p>
+
+      <div class="confirm-actions">
+        <button id="ctx-mc-cancel-btn" class="btn-ghost" data-i18n="modal.cancel_btn">Cancel</button>
+        <button id="ctx-mc-apply-btn" class="btn-primary" data-i18n="settings.ctx.move_copy_apply" disabled>Apply</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Pull picker (ADR-0030 PR-D2) — source-selectable Pull from a tool -->
+  <div id="ctx-pull-modal" class="modal-overlay" hidden role="dialog" aria-modal="true" aria-labelledby="ctx-pull-title" aria-describedby="ctx-pull-subject">
+    <div class="modal-inner confirm-dialog ctx-pull-dialog">
+      <div class="modal-header">
+        <span id="ctx-pull-title" class="modal-title" data-i18n="settings.ctx.pull_title">Pull from a tool</span>
+      </div>
+      <p id="ctx-pull-subject" class="confirm-message"></p>
+
+      <fieldset id="ctx-pull-tier-field" class="ctx-mc-field">
+        <legend data-i18n="settings.ctx.pull_dest_label">Store in</legend>
+        <label class="ctx-mc-radio"><input type="radio" name="ctx-pull-tier" value="project_shared" checked><span data-i18n="settings.ctx.tier_option_project_shared">Project (shared)</span></label>
+        <label class="ctx-mc-radio"><input type="radio" name="ctx-pull-tier" value="user"><span data-i18n="settings.ctx.tier_option_user">User</span></label>
+      </fieldset>
+
+      <fieldset class="ctx-mc-field">
+        <legend data-i18n="settings.ctx.pull_source_label">Pull from</legend>
+        <div id="ctx-pull-candidates" class="ctx-pull-candidates"></div>
+      </fieldset>
+
+      <label id="ctx-pull-overwrite-row" class="ctx-pull-check-row" hidden>
+        <input type="checkbox" id="ctx-pull-overwrite">
+        <span data-i18n="settings.ctx.pull_overwrite">Replace the existing copy</span>
+      </label>
+      <label id="ctx-pull-force-row" class="ctx-pull-check-row" hidden>
+        <input type="checkbox" id="ctx-pull-force">
+        <span data-i18n="settings.ctx.pull_force_unsafe">Pull despite the security warning</span>
+      </label>
+
+      <p id="ctx-pull-warning" class="ctx-mc-warning" role="alert" hidden></p>
+
+      <div class="confirm-actions">
+        <button id="ctx-pull-cancel-btn" class="btn-ghost" data-i18n="modal.cancel_btn">Cancel</button>
+        <button id="ctx-pull-apply-btn" class="btn-primary" data-i18n="settings.ctx.pull_apply" disabled>Pull</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Folder picker (issue #582 4.12) -->
+  <div id="path-picker-modal" class="modal-overlay" hidden role="dialog" aria-modal="true" data-i18n-aria-label="picker.aria_label">
+    <div class="modal-inner path-picker-dialog">
+      <div class="modal-header">
+        <span class="modal-title" data-i18n="picker.title">Pick a folder</span>
+      </div>
+      <nav id="path-picker-breadcrumb" class="path-picker-breadcrumb" aria-label="breadcrumb"></nav>
+      <ul id="path-picker-list" class="path-picker-list" role="listbox"></ul>
+      <p id="path-picker-empty" class="path-picker-empty" hidden data-i18n="picker.empty">No subdirectories</p>
+      <!-- Load-failure state (#1247 id 28): replaces the listing so a failed
+           (re)load isn't a dead blank modal — Retry re-runs the failed
+           navigation in place. role=status announces the failure to AT. -->
+      <div id="path-picker-error" class="path-picker-error" hidden role="status">
+        <p data-i18n="picker.error">Could not list folder.</p>
+        <button type="button" id="path-picker-retry-btn" class="btn-ghost" data-i18n="picker.retry">Retry</button>
+      </div>
+      <div class="confirm-actions">
+        <button type="button" id="path-picker-cancel-btn" class="btn-ghost" data-i18n="picker.cancel">Cancel</button>
+        <button type="button" id="path-picker-select-btn" class="btn-primary" data-i18n="picker.select" disabled>Select</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Install Guide Modal -->
+  <div id="ctx-install-guide-modal" class="modal-overlay" hidden role="dialog" aria-modal="true" aria-labelledby="ctx-install-guide-title">
+    <div class="modal-inner confirm-dialog ctx-install-guide-dialog">
+      <div class="modal-header">
+        <span id="ctx-install-guide-title" class="modal-title"></span>
+        <button id="ctx-install-guide-close-btn" class="btn-ghost"
+                data-i18n-title="settings.ctx.install_guide_close_aria"
+                data-i18n-aria-label="settings.ctx.install_guide_close_aria"
+                title="Close install guide" aria-label="Close install guide">✕</button>
+      </div>
+      <div id="ctx-install-guide-body" class="ctx-install-guide-body">
+      </div>
+      <div class="confirm-actions">
+        <button type="button" id="ctx-install-guide-ok-btn" class="btn-primary" data-i18n="settings.ctx.install_guide_ok">OK</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- First-run wizard (S3.1) — a one-time, 3-step guided intro shown over Home
+       on a genuine first run (see _showFirstRunWizard / _applyLandingTab). The
+       always-available recap is the Home orientation block above; this modal is
+       the active first-run tour and collapses that block on close so a
+       dismissing user is not shown the same three steps twice. Reuses the modal
+       a11y stack (openModal / registerModalCloser). -->
+  <div id="first-run-wizard" class="modal-overlay" hidden role="dialog" aria-modal="true" aria-labelledby="fr-wizard-title" aria-describedby="fr-wizard-counter-text">
+    <div class="modal-inner fr-wizard-inner">
+      <div class="modal-header">
+        <span id="fr-wizard-title" class="modal-title" data-i18n="welcome.title">Welcome to memtomem</span>
+        <button id="fr-wizard-close" class="btn-ghost" data-i18n-title="common.close" data-i18n-aria-label="common.close" title="Close" aria-label="Close">✕</button>
+      </div>
+      <div class="fr-wizard-counter">
+        <span class="fr-wizard-dots" aria-hidden="true">
+          <span class="fr-wizard-dot" data-step="1"></span>
+          <span class="fr-wizard-dot" data-step="2"></span>
+          <span class="fr-wizard-dot" data-step="3"></span>
+        </span>
+        <span id="fr-wizard-counter-text" class="fr-wizard-counter-text"></span>
+      </div>
+      <div class="fr-wizard-steps">
+        <section class="fr-wizard-step" data-step="1">
+          <h3 class="fr-wizard-step-title" data-i18n="wizard.step1_title">Add your memories</h3>
+          <p class="fr-wizard-step-body" data-i18n="home.orientation.step_add">Add your notes, docs, and code.</p>
+          <button id="fr-wizard-cta-add" class="btn-primary fr-wizard-cta" data-i18n="home.orientation.step_add_cta">Add memories</button>
+        </section>
+        <section class="fr-wizard-step" data-step="2" hidden>
+          <h3 class="fr-wizard-step-title" data-i18n="wizard.step2_title">Search by meaning</h3>
+          <p class="fr-wizard-step-body" data-i18n="home.orientation.step_search">Search everything by meaning, anytime.</p>
+          <button id="fr-wizard-cta-search" class="btn-primary fr-wizard-cta" data-i18n="home.orientation.step_search_cta">Try a search</button>
+        </section>
+        <section class="fr-wizard-step" data-step="3" hidden>
+          <h3 class="fr-wizard-step-title" data-i18n="wizard.step3_title">Connect your tools</h3>
+          <p class="fr-wizard-step-body" data-i18n="home.orientation.step_connect">Connect Claude Code, Codex, and other tools to this memory store.</p>
+          <button id="fr-wizard-cta-connect" class="btn-primary fr-wizard-cta" data-i18n="home.orientation.step_connect_cta">Open Connections</button>
+        </section>
+      </div>
+      <div class="fr-wizard-nav">
+        <button id="fr-wizard-skip" class="btn-ghost" data-i18n="wizard.skip">Skip</button>
+        <div class="fr-wizard-nav-right">
+          <button id="fr-wizard-back" class="btn-ghost" data-i18n="wizard.back" hidden>Back</button>
+          <button id="fr-wizard-next" class="btn-ghost" data-i18n="wizard.next">Next</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="vendor/purify.min.js?v=8"></script>
+  <script src="vendor/marked.umd.js?v=2"></script>
+  <script src="vendor/prism.min.js?v=2"></script>
+  <script src="vendor/prism-python.min.js?v=1"></script>
+  <script src="vendor/prism-typescript.min.js?v=1"></script>
+  <script src="vendor/prism-json.min.js?v=1"></script>
+  <script src="vendor/prism-bash.min.js?v=1"></script>
+  <script src="vendor/prism-yaml.min.js?v=1"></script>
+  <script src="i18n.js?v=8"></script>
+  <script src="icons.js?v=1"></script>
+  <script src="app.js?v=257"></script>
+  <script src="chunk-progress.js?v=1"></script>
+  <script src="settings-config.js?v=39"></script>
+  <script src="sources-memory-dirs.js?v=25"></script>
+  <script src="settings-maintenance.js?v=14"></script>
+  <script src="settings-namespaces.js?v=30"></script>
+  <script src="settings-harness.js?v=17"></script>
+  <script src="settings-hooks-watchdog.js?v=33"></script>
+  <script src="timeline.js?v=6"></script>
+  <script src="context-gateway-core.js?v=8"></script>
+  <script src="context-gateway-controls.js?v=4"></script>
+  <script src="context-gateway-overview.js?v=12"></script>
+  <script src="context-gateway-list.js?v=5"></script>
+  <script src="context-gateway-conflict.js?v=5"></script>
+  <script src="context-gateway-detail.js?v=10"></script>
+  <script src="context-gateway-actions.js?v=8"></script>
+  <script src="context-gateway-pull.js?v=4"></script>
+  <script src="context-gateway-global.js?v=2"></script>
+  <script src="context-portal.js?v=54"></script>
+  <script src="wiki.js?v=14"></script>
+  <script src="path-picker.js?v=4"></script>
+</body>
+</html>
