@@ -23,6 +23,7 @@ import os
 import sys
 from pathlib import Path
 
+import portalocker
 import pytest
 from httpx import ASGITransport, AsyncClient
 
@@ -797,3 +798,201 @@ def test_append_lock_without_dir_fd_refuses_a_visible_redirect(tmp_path, monkeyp
     lock = root / "plain" / ".note.md.lock"
     os.close(memory_writer.open_append_sidecar(lock))
     assert lock.is_file()
+
+
+# --- the held adjacent lock must still be the one at the path (#4162) -----------------
+#
+# The sidecar is opened before the flock is waited for, so a parent renamed away and
+# replaced in between leaves the flock on an inode in the moved directory while the
+# preflight and the append walk the replacement. The swap here is made right after the
+# real flock on the adjacent sidecar succeeds, so a check placed before the flock, or
+# in the opener, would not see it.
+
+_real_lock = portalocker.lock
+not_on_windows = pytest.mark.skipif(
+    sys.platform == "win32", reason="Windows refuses to rename a directory holding an open lock"
+)
+
+
+def _swap_after_the_sidecar_flock(monkeypatch, sidecar: Path, swap) -> list[bool]:
+    """Run ``swap`` once, right after the flock on ``sidecar`` is taken; return what fired.
+
+    A flock that is not the sidecar's (the runtime lock, taken first, when a fresh
+    append's sidecar does not exist yet) is passed through.
+    """
+    fired: list[bool] = []
+
+    def lock_then_swap(fp, flags, *args, **kwargs):
+        result = _real_lock(fp, flags, *args, **kwargs)
+        if not fired:
+            try:
+                named = os.stat(sidecar)
+            except OSError:
+                named = None
+            if named is not None and os.path.samestat(os.fstat(fp.fileno()), named):
+                fired.append(True)
+                swap()
+        return result
+
+    monkeypatch.setattr(_atomic.portalocker, "lock", lock_then_swap)
+    return fired
+
+
+def _replace_parent(root: Path, moved: Path, replacement: str, sidecar_name: str):
+    def swap() -> None:
+        root.rename(moved)
+        root.mkdir()
+        if replacement == "own_sidecar":
+            (root / sidecar_name).write_bytes(b"")
+
+    return swap
+
+
+@not_on_windows
+@pytest.mark.parametrize("replacement", ["empty", "own_sidecar"])
+@pytest.mark.parametrize("has_dir_fd", [True, False], ids=["dir_fd", "by_path"])
+async def test_append_lock_held_in_a_moved_parent_is_refused(
+    tmp_path, monkeypatch, replacement, has_dir_fd
+):
+    if not has_dir_fd:
+        monkeypatch.setattr(memory_writer, "_HAS_DIR_FD", False)
+    root = tmp_path.resolve() / "memories"
+    root.mkdir()
+    target = root / "note.md"
+    sidecar = _atomic.memory_lock_path(target)
+    moved = tmp_path.resolve() / "moved"
+    fired = _swap_after_the_sidecar_flock(
+        monkeypatch, sidecar, _replace_parent(root, moved, replacement, sidecar.name)
+    )
+    entered: list[bool] = []
+
+    with pytest.raises(_atomic.AppendLockError):
+        async with _atomic.async_writable_memory_file_lock(target, timeout=1, resolved_append=True):
+            entered.append(True)  # pragma: no cover - the refusal comes first
+
+    assert fired == [True], "the swap never ran"
+    assert entered == []
+    assert not target.exists()
+    # The flock the refused acquire took is released, on the inode it sat on.
+    with open(moved / sidecar.name, "r+b") as fp:
+        _real_lock(fp, portalocker.LOCK_EX | portalocker.LOCK_NB)
+        portalocker.unlock(fp)
+    # And the in-process guard: the same call again takes the replacement's lock.
+    async with _atomic.async_writable_memory_file_lock(target, timeout=1, resolved_append=True):
+        entered.append(True)
+    assert entered == [True]
+    assert fired == [True]
+
+
+@not_on_windows
+async def test_mem_add_does_not_write_into_a_parent_that_replaced_the_locked_one(
+    bm25_only_components, tmp_path, monkeypatch
+):
+    comp, mem_dir = bm25_only_components
+    target = mem_dir.resolve() / "note.md"
+    sidecar = _atomic.memory_lock_path(target)
+    fired = _swap_after_the_sidecar_flock(
+        monkeypatch, sidecar, _replace_parent(mem_dir, tmp_path / "moved", "empty", sidecar.name)
+    )
+    app = AppContext.from_components(comp)
+
+    first = await memory_crud.mem_add(content=_ENTRY, file=str(target), ctx=StubCtx(app))
+
+    assert fired == [True], "the swap never ran"
+    assert first.startswith("Error:"), first
+    assert "could not be confirmed" in first, first
+    assert str(target) not in first, "the refusal names the path"
+    assert list(mem_dir.iterdir()) == [], "the replacement directory received a write"
+
+    second = await memory_crud.mem_add(content=_ENTRY, file=str(target), ctx=StubCtx(app))
+
+    assert second.startswith("Memory added"), second
+    assert target.is_file()
+
+
+def _held_sidecar(path: Path) -> int:
+    return os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+
+
+def _no_inode(info: os.stat_result) -> os.stat_result:
+    return os.stat_result((info.st_mode, 0, info.st_dev, *tuple(info)[3:]))
+
+
+# The unit tests below never rename or remove a file they hold open: Windows refuses it.
+# The descriptor is on ``held.lock``; ``.note.md.lock`` is the path under test.
+
+
+def test_a_sidecar_still_at_its_path_is_confirmed(tmp_path):
+    lock = tmp_path / ".note.md.lock"
+    fd = _held_sidecar(lock)
+    try:
+        _atomic._require_sidecar_still_named(fd, lock)
+    finally:
+        os.close(fd)
+
+
+@pytest.mark.parametrize("stand_in", ["absent", "other_file", "directory", "link"])
+def test_a_sidecar_that_is_no_longer_at_its_path_is_refused(tmp_path, stand_in):
+    lock = tmp_path / ".note.md.lock"
+    held = tmp_path / "held.lock"
+    fd = _held_sidecar(held)
+    try:
+        if stand_in == "other_file":
+            lock.write_bytes(b"")
+        elif stand_in == "directory":
+            lock.mkdir()
+        elif stand_in == "link":
+            _link_or_skip(lock, held)
+        with pytest.raises(_atomic.AppendLockError):
+            _atomic._require_sidecar_still_named(fd, lock)
+    finally:
+        os.close(fd)
+
+
+def test_a_failed_lookup_of_the_sidecar_is_the_same_refusal(tmp_path, monkeypatch):
+    lock = tmp_path / ".note.md.lock"
+    fd = _held_sidecar(lock)
+    real_stat = os.stat
+
+    def denied(path, *args, **kwargs):
+        if path == lock:
+            raise PermissionError(errno.EACCES, "denied", str(path))
+        return real_stat(path, *args, **kwargs)
+
+    try:
+        monkeypatch.setattr(os, "stat", denied)
+        with pytest.raises(_atomic.AppendLockError) as info:
+            _atomic._require_sidecar_still_named(fd, lock)
+    finally:
+        os.close(fd)
+    assert isinstance(info.value.__cause__, PermissionError)
+
+
+@pytest.mark.parametrize("unknown_side", ["held", "named"])
+def test_a_sidecar_with_no_identity_cannot_be_compared_and_is_accepted(
+    tmp_path, monkeypatch, unknown_side
+):
+    """The limit, pinned: where either side's ``st_ino`` is 0 the identity is unknown.
+
+    A different regular file stands at the path, which is refused when both sides
+    report an inode (``other_file`` above); zero on exactly one side must not be.
+    """
+    lock = tmp_path / ".note.md.lock"
+    lock.write_bytes(b"")
+    fd = _held_sidecar(tmp_path / "held.lock")
+    real_fstat, real_stat = os.fstat, os.stat
+
+    def fstat(arg):
+        info = real_fstat(arg)
+        return _no_inode(info) if unknown_side == "held" and arg == fd else info
+
+    def stat(path, *args, **kwargs):
+        info = real_stat(path, *args, **kwargs)
+        return _no_inode(info) if unknown_side == "named" and path == lock else info
+
+    try:
+        monkeypatch.setattr(os, "fstat", fstat)
+        monkeypatch.setattr(os, "stat", stat)
+        _atomic._require_sidecar_still_named(fd, lock)
+    finally:
+        os.close(fd)
