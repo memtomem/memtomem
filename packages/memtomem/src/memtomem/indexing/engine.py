@@ -283,6 +283,16 @@ def _decision_path(file_path: Path) -> Path:
         return file_path
 
 
+def _same_resolution(first: Path, second: Path) -> bool:
+    """Whether two resolutions of a source name the same path, letter case included.
+
+    ``PureWindowsPath`` equality ignores case, but a case-sensitive Windows
+    directory holds ``a.md`` and ``A.md`` as two files (#4251). Comparing the
+    parts keeps case there and is ``Path`` equality on POSIX.
+    """
+    return first.parts == second.parts
+
+
 def _require_same_source(file_path: Path, source_key: str) -> None:
     """Stop a pass whose path names another source than the one it read (#3173, #3180).
 
@@ -403,7 +413,7 @@ def _read_bound_source_bytes(path: str | Path, expected: os.stat_result, bound_t
     except SourceRelinkedError:
         raise
     except (OSError, _SourceNotRegular, _SourceTooLarge) as exc:
-        if _decision_path(Path(path)) != bound_to:
+        if not _same_resolution(_decision_path(Path(path)), bound_to):
             raise SourceRelinkedError("Source path changed while it was read; retry") from exc
         raise
 
@@ -3180,7 +3190,7 @@ class IndexEngine:
             _decision_path(file_path) if written_source is None else written_source.source_path
         )
         source_key = fold_path_form(str(decision_path))
-        if decision_path != guard_path:
+        if not _same_resolution(decision_path, guard_path):
             raise SourceRelinkedError("Source path changed after exclusion check; retry")
         # Reuse the roots resolved by exclusion. A root relinked while we
         # await the namespace lookup must not turn its name into a namespace.

@@ -13,6 +13,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   first release that honours `HF_HUB_DISABLE_IMPLICIT_TOKEN` before it opens a saved Hugging
   Face login.
 
+### Fixed
+
+- **An index pass on Windows no longer treats `a.md` and `A.md` as one path when it checks
+  for a relink (#4251).** `PureWindowsPath` equality ignores case, but a case-sensitive Windows
+  directory holds the two as different files. On such a directory, on a filesystem that reports
+  no inode, a path swapped to its case sibling while the pass judged it could put a
+  missing-source hold on the live file, or store the sibling's text under it. Both checks now
+  compare the path with its case kept, and the pass retries as a relink.
+
 ## [0.8.0] — 2026-12-19
 
 ### Upgrading
