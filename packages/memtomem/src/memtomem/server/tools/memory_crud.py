@@ -3,12 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-import contextvars
-import functools
 import logging
 import os
 import stat
-import threading
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, ParamSpec, TypeVar, cast
@@ -16,7 +13,7 @@ from uuid import UUID
 
 import anyio
 
-from memtomem._settlement import settle_shielded_result
+from memtomem._settlement import drain_thread_write, settle_thread_write
 from memtomem.config import TargetScope
 from memtomem.constants import writable_namespace_arg
 from memtomem.errors import IndexingError, RetryableError, StorageError
@@ -83,44 +80,8 @@ _T = TypeVar("_T")
 async def _append_settled(
     append: Callable[_P, _T], *args: _P.args, **kwargs: _P.kwargs
 ) -> tuple[_T, asyncio.CancelledError | None]:
-    """Run an append on a thread; a cancel waits for a running one (#4066).
-
-    A thread cannot be stopped, so an await that ended with the cancel would
-    release the file's locks while the append is still to come, and leave the
-    caller not knowing that it landed. Returns the append's result and the
-    cancel, if one arrived: the caller records the write, then raises it.
-
-    An append that did not start, or that failed, raises the cancel itself. One
-    still queued in the executor is dropped, as ``asyncio.to_thread`` drops it:
-    some tools built on this one release a claim of their own on a cancel (a
-    candidate approval), and a retry after that would write the entry twice. The
-    worker's check of ``abandoned`` decides; an append past it is waited for.
-
-    The worker is an executor future, not a Task: ``asyncio.run`` cancels every
-    Task when it shuts down, and a cancelled Task wrapping the thread reports
-    done while the thread is still running.
-    """
-    abandoned = threading.Event()
-
-    def run() -> _T | None:
-        return None if abandoned.is_set() else append(*args, **kwargs)
-
-    # ``asyncio.to_thread`` carries the caller's contextvars; keep that.
-    ctx = contextvars.copy_context()
-    future = asyncio.get_running_loop().run_in_executor(None, functools.partial(ctx.run, run))
-    try:
-        return cast(_T, await asyncio.shield(future)), None
-    except asyncio.CancelledError as exc:
-        abandoned.set()
-        # The MCP runtime cancels through an anyio scope, which repeats the cancel
-        # on every loop cycle. The scope here holds those back; without it each one
-        # would wake the wait and start it over, keeping a core busy. A repeated
-        # ``task.cancel()`` still gets in and is dropped: the first cancel propagates.
-        with anyio.CancelScope(shield=True):
-            result, _repeat = await settle_shielded_result(future, what="memory append")
-        if result is None:
-            raise
-        return cast(_T, result), exc
+    """Run an append on a thread; a cancel waits for a running one (#4066)."""
+    return await settle_thread_write("memory append", append, *args, **kwargs)
 
 
 def edit_base_mismatch_message(exc: EditBaseMismatchError) -> str:
@@ -865,8 +826,16 @@ async def _mutate_file_and_reindex(
             raise AssertionError("explain_read_only_span returned")
         mutation_completed = False
         try:
-            written = await asyncio.to_thread(mutate, pre_image)
+            written, cancelled = await settle_thread_write("memory rewrite", mutate, pre_image)
             mutation_completed = True
+            if cancelled is not None:
+                # The rewrite already landed on disk without re-indexing: drop
+                # warmed results and mark the session incomplete while still
+                # holding the file locks (#4038).
+                app.search_pipeline.invalidate_cache()
+                with anyio.CancelScope(shield=True):
+                    await flag_untracked_write(app, provenance_session_id)
+                raise cancelled
             # The valve covers this edit only: bound to the judged file plus the
             # edit, and not forwarded when the rewrite read something else.
             valve_text = rewrite_valve_text(pre_image.data, written) if force_unsafe else None
@@ -926,7 +895,14 @@ async def _mutate_file_and_reindex(
                 # mutation that already landed and must still be rolled back.
                 outcome = exc.outcome
             else:
-                outcome = await asyncio.to_thread(restore_pre_image_quietly, source_file, pre_image)
+                outcome, restore_cancelled = await drain_thread_write(
+                    "memory rewrite rollback", restore_pre_image_quietly, source_file, pre_image
+                )
+                if restore_cancelled is not None:
+                    app.search_pipeline.invalidate_cache()
+                    with anyio.CancelScope(shield=True):
+                        await flag_untracked_write(app, provenance_session_id)
+                    raise restore_cancelled
             # Past the refusals above, this span's write may have landed and been
             # partly indexed, and every arm below answers with a reply rather than
             # a raise: flag before the reply hides the failure from the span (#3895).
