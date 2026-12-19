@@ -1915,6 +1915,7 @@ def _open_walked_leaf(key: Path) -> int:
     except OSError as exc:
         _refuse_changed_path(key, exc)
         raise
+    leaf = -1
     try:
         for name in key.parent.parts[1:]:
             try:
@@ -1929,12 +1930,19 @@ def _open_walked_leaf(key: Path) -> int:
             dir_fd = child
         flags = os.O_RDONLY | _O_NONBLOCK | _O_NOFOLLOW | _O_BINARY
         try:
-            return os.open(key.name, flags, dir_fd=dir_fd)
+            leaf = os.open(key.name, flags, dir_fd=dir_fd)
         except OSError as exc:
             _refuse_changed_path(key, exc)
             raise
+        return leaf
     finally:
-        os.close(dir_fd)
+        try:
+            os.close(dir_fd)
+        except BaseException:
+            # The leaf is not the caller's until this returns.
+            if leaf >= 0:
+                os.close(leaf)
+            raise
 
 
 def open_bound_descriptor(key: Path) -> int:

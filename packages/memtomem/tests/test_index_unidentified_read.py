@@ -461,6 +461,61 @@ def test_the_device_and_a_mixed_answer_are_still_compared(
         os.close(descriptor)
 
 
+@pytest.mark.parametrize(
+    ("expected_dev", "opened", "refused"),
+    [
+        pytest.param(7, (7, 0), False, id="same-device-no-inode"),
+        pytest.param(7, (8, 0), True, id="other-device-no-inode"),
+        pytest.param(7, (7, 5), True, id="none-then-inode"),
+    ],
+)
+def test_the_bound_read_compares_its_descriptor_with_the_stat(
+    tmp_path, monkeypatch, expected_dev, opened, refused
+):
+    """The same comparison, reached through ``_read_source_bytes`` with ``bound_to``."""
+    path = tmp_path / "f"
+    path.write_bytes(b"x")
+    key = Path(os.path.realpath(path))
+    real_open = engine_mod.open_bound_descriptor
+    opens = []
+
+    def opening(bound: Path) -> int:
+        descriptor = real_open(bound)
+        opens.append(bound)
+        _fstat_answering(monkeypatch, descriptor, st_dev=opened[0], st_ino=opened[1])
+        return descriptor
+
+    monkeypatch.setattr(engine_mod, "open_bound_descriptor", opening)
+    want = SimpleNamespace(st_dev=expected_dev, st_ino=0)
+    if refused:
+        with pytest.raises(SourceRelinkedError):
+            engine_mod._read_source_bytes(key, expected=want, bound_to=key)
+    else:
+        assert engine_mod._read_source_bytes(key, expected=want, bound_to=key) == b"x"
+    assert opens == [key]
+
+
+def test_a_failed_bound_read_tells_paths_apart_by_case(tmp_path, monkeypatch):
+    """``A.md`` judged, ``a.md`` read back: another source, not a missing one.
+
+    A case-sensitive directory can hold both. ``Path`` equality on Windows ignores
+    case, so there this fails without the case-keeping comparison; elsewhere
+    ``Path`` already keeps case.
+    """
+    root = Path(os.path.realpath(tmp_path))
+    judged, now = root / "A.md", root / "a.md"
+
+    def missing(_bound: Path) -> int:
+        raise FileNotFoundError(2, "No such file", str(judged))
+
+    monkeypatch.setattr(engine_mod, "open_bound_descriptor", missing)
+    monkeypatch.setattr(engine_mod, "_decision_path", lambda _path: now)
+    with pytest.raises(SourceRelinkedError):
+        engine_mod._read_source_bytes(
+            now, expected=SimpleNamespace(st_dev=7, st_ino=0), bound_to=judged
+        )
+
+
 # ---- the primitive --------------------------------------------------------------------
 
 
