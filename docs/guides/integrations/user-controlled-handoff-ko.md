@@ -24,7 +24,7 @@ Handoff는 작업 목표, 완료한 일, 변경 파일, Git 상태, 검증 결�
 
 ```bash
 cd /path/to/project
-uvx --from 'memtomem==0.7.18' mm mem init --scope project_local
+uvx --from 'memtomem==0.8.0' mm mem init --scope project_local
 ```
 
 각 런타임은 같은 memtomem 데이터베이스와 프로젝트를 보고 있어야 합니다.
