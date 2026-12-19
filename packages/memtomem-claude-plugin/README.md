@@ -57,10 +57,11 @@ write-time indexing.
     back to archives at `storage.googleapis.com/qdrant-fastembed`.
   - ONNX models run on ONNX Runtime, whose official builds from 1.29 upload
     telemetry to Microsoft on Linux and macOS by default. The plugin launches
-    the server with `ORT_DISABLE_TELEMETRY=1`, which turns that upload off.
-    On Windows, ONNX Runtime does not read the variable; it emits events
-    through Windows' own diagnostic data system, which Windows records only
-    while a trace session is collecting (see ONNX Runtime's `docs/Privacy.md`).
+    the server with `ORT_DISABLE_TELEMETRY=1`, which turns that upload off, and
+    memtomem also calls `onnxruntime.disable_telemetry_events()` before
+    creating an ONNX Runtime session (covering Windows TraceLogging/ETW
+    events and host processes as well, unless `ORT_DISABLE_TELEMETRY` is
+    explicitly set to a falsy value such as `0`).
   - The embedding, reranker, or LLM provider you configure (OpenAI, Cohere,
     Anthropic, Ollama, or any service at an OpenAI-compatible `base_url` you
     choose) receives the text it embeds, reranks, or processes.
