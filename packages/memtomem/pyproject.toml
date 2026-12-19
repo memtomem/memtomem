@@ -127,7 +127,8 @@ onnx = [
     # first release that checks HF_HUB_DISABLE_IMPLICIT_TOKEN before it looks a token up:
     # 1.19.0 and older open a saved Hugging Face login even with the flag set, and releases
     # before 1.0 send requests through `requests`, which honours ~/.netrc. The Hermes
-    # plugin's launch sets that flag and relies on this floor.
+    # plugin's launch sets that flag; it also carries this floor with `--with` while it
+    # pins a release older than the one that declares it here.
     "huggingface-hub>=1.20,<2",
     "urllib3>=2.7.0",
     # Security floor for a fastembed dependency memtomem never imports:

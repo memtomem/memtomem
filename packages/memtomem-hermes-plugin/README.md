@@ -21,7 +21,7 @@ from `packages/memtomem-plugin-assets/`; edit the sources there, not the files h
   extra to Hermes's environment to fix it.
 - Git on `PATH`, for the commit lookup under [Install](#install).
 - `uv` on `PATH`. The server is started with
-  `uvx --python 3.12 --from 'memtomem[onnx]==0.7.18' memtomem-server`.
+  `uvx --python 3.12 --from 'memtomem[onnx]==0.7.18' --with 'huggingface-hub>=1.20' memtomem-server`.
   Without `uv` the plugin still installs and enables, and the server fails at start with
   `missing executable 'uvx'`.
 - Python 3.12. uv uses a 3.12 it can find; if there is none, it downloads one (about 70 MiB)
@@ -104,17 +104,14 @@ example below sets it. Before this package's 0.1.15, the nearest `.env` was read
 **A saved Hugging Face login is not used.** memtomem downloads a model or a tokenizer from
 Hugging Face when its configuration uses one hosted there, as ONNX embedding and the local
 reranker do. This package's server entry
-sets `HF_HUB_DISABLE_IMPLICIT_TOKEN=1`, and memtomem's `onnx` extra holds
-`huggingface-hub` at 1.20 or later, so those downloads do not open the login that
+sets `HF_HUB_DISABLE_IMPLICIT_TOKEN=1` and holds `huggingface-hub` at 1.20 or later
+(`--with` in its launch line), so those downloads do not open the login that
 `hf auth login` saved (normally `~/.cache/huggingface/token`) and use neither it nor an
 `HF_TOKEN` variable. Hermes's plugin catalog rules say a plugin never reads another
 tool's login. The floor is part of it: `huggingface-hub` 1.19 and older read the saved
-login even with the variable set. memtomem 0.7.18 and older declare a lower floor, so an
-entry that starts one of them, including this package at an older commit, needs
-`--with "huggingface-hub>=1.20"` before `memtomem-server` in its launch line. For a gated or
-private model, add your own `mcp_servers.memtomem` entry (see "Scope" below) without that
-variable and with `HF_TOKEN` under `env:`. Before this package's 0.1.23, a saved login was
-sent with model downloads.
+login even with the variable set. For a gated or private model, add your own
+`mcp_servers.memtomem` entry (see "Scope" below) without that variable and with `HF_TOKEN`
+under `env:`. Before this package's 0.1.23, a saved login was sent with model downloads.
 
 ## Korean keyword search
 
@@ -141,7 +138,7 @@ to `config.yaml`. Hermes uses your entry instead of this package's:
 mcp_servers:
   memtomem:
     command: uvx
-    args: ["--python", "3.12", "--from", "memtomem[onnx,korean]==0.7.18", "memtomem-server"]
+    args: ["--python", "3.12", "--from", "memtomem[onnx,korean]==0.7.18", "--with", "huggingface-hub>=1.20", "memtomem-server"]
     env:
       MEMTOMEM_TOOL_MODE: core
       MEMTOMEM_EXTRA_TOOLS: mem_update_coverage
@@ -212,7 +209,7 @@ your own server entry to `config.yaml`:
 mcp_servers:
   memtomem:
     command: uvx
-    args: ["--python", "3.12", "--from", "memtomem[onnx]==0.7.18", "memtomem-server"]
+    args: ["--python", "3.12", "--from", "memtomem[onnx]==0.7.18", "--with", "huggingface-hub>=1.20", "memtomem-server"]
     env:
       MEMTOMEM_TOOL_MODE: core
       MEMTOMEM_EXTRA_TOOLS: mem_update_coverage
@@ -227,9 +224,8 @@ Keep the quotes around `"1"`: Hermes accepts only string values under `env:` and
 start a server whose value is the number `1`. Without `PYTHON_DOTENV_DISABLED`, memtomem
 reads the nearest `.env` again (see "First run" above). Without
 `HF_HUB_DISABLE_IMPLICIT_TOKEN`, model downloads use a saved Hugging Face login or
-`HF_TOKEN` again. An entry that pins memtomem 0.7.18 or older also needs
-`"--with", "huggingface-hub>=1.20"` before `"memtomem-server"`: without it, uv can resolve an
-older `huggingface-hub`, which reads the saved login even with the variable set.
+`HF_TOKEN` again; without the `--with` floor, uv can resolve an older `huggingface-hub`,
+which reads the saved login even with the variable set.
 
 ## Files outside memtomem's own data
 
