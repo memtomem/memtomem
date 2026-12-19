@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 import yaml
 from packaging.requirements import Requirement
+from packaging.specifiers import SpecifierSet
 from packaging.utils import canonicalize_name
 
 
@@ -318,6 +319,21 @@ def test_hermes_plugin_matches_contract() -> None:
     # lower floor brings back the read the flag is there to prevent.
     hub_floor = "huggingface-hub>=1.20"
     assert contract["hermes"]["hub_floor"] == hub_floor
+    # The onnx extra declares the same floor (#3369), compared whole: one requirement,
+    # on every platform, with exactly this range. The launch keeps `--with` while it pins
+    # a published release whose extra still allows older huggingface-hub; it can go once
+    # the pinned release is one that declares this floor.
+    assert core["mcp_extras"] == ["onnx"]
+    with (_ROOT / "packages/memtomem/pyproject.toml").open("rb") as handle:
+        onnx = tomllib.load(handle)["project"]["optional-dependencies"]["onnx"]
+    hub = [
+        parsed
+        for parsed in map(Requirement, onnx)
+        if canonicalize_name(parsed.name) == "huggingface-hub"
+    ]
+    assert len(hub) == 1, onnx
+    assert hub[0].marker is None and hub[0].url is None and not hub[0].extras, hub[0]
+    assert hub[0].specifier == SpecifierSet(">=1.20,<2"), hub[0]
     requirement = f"memtomem[{','.join(core['mcp_extras'])}]=={core['version']}"
     launch_args = [
         "--python",

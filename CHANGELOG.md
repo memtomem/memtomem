@@ -5,6 +5,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Upgrading
+
+- **`memtomem[onnx]` now needs `huggingface-hub` 1.20 or later (#3369).** The `onnx` extra
+  declares `huggingface-hub>=1.20,<2` instead of `>=0.20,<2`, so an environment that cannot
+  resolve `huggingface-hub` 1.20 or later can no longer install `memtomem[onnx]`. 1.20.0 is the
+  first release that honours `HF_HUB_DISABLE_IMPLICIT_TOKEN` before it opens a saved Hugging
+  Face login.
+
 ## [0.8.0] — 2026-12-19
 
 ### Upgrading
