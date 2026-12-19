@@ -1926,8 +1926,10 @@ def _open_walked_leaf(key: Path) -> int:
             child = _only_directory(opened)
             if child is None:
                 raise SourcePathChangedError(_CHANGED_PATH.format(key=key))
-            os.close(dir_fd)
-            dir_fd = child
+            # ``finally`` owns ``child`` before the parent is closed: if that close
+            # fails, the child is closed there and the parent is not closed twice.
+            parent, dir_fd = dir_fd, child
+            os.close(parent)
         flags = os.O_RDONLY | _O_NONBLOCK | _O_NOFOLLOW | _O_BINARY
         try:
             leaf = os.open(key.name, flags, dir_fd=dir_fd)

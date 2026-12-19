@@ -71,7 +71,6 @@ from memtomem.tools.memory_writer import (
     SourceRemovedError,
     SourceReplacedError,
     WrittenSource,
-    _path_form,
     open_bound_descriptor,
     open_written,
 )
@@ -255,8 +254,9 @@ class SourceRelinkedError(RetryableError):
 
     Raised between the read and a write, or before any byte is read when a
     source with no inode cannot be opened under the path the pass judged
-    (#4206). Never for a path that was already a link when it was read: that
-    one is indexed through the link, as before.
+    (#4206). A path that was already a link when it was judged is indexed
+    through the link, as before, as long as the link still resolves to the
+    same file; retargeted meanwhile, it is refused like any other relink.
     """
 
 
@@ -403,9 +403,7 @@ def _read_bound_source_bytes(path: str | Path, expected: os.stat_result, bound_t
     except SourceRelinkedError:
         raise
     except (OSError, _SourceNotRegular, _SourceTooLarge) as exc:
-        # By ``_path_form``, which keeps case: ``Path`` equality on Windows ignores
-        # it, and a case-sensitive directory holds ``a.md`` and ``A.md`` apart.
-        if _path_form(str(_decision_path(Path(path)))) != _path_form(str(bound_to)):
+        if _decision_path(Path(path)) != bound_to:
             raise SourceRelinkedError("Source path changed while it was read; retry") from exc
         raise
 

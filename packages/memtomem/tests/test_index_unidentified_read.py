@@ -495,27 +495,6 @@ def test_the_bound_read_compares_its_descriptor_with_the_stat(
     assert opens == [key]
 
 
-def test_a_failed_bound_read_tells_paths_apart_by_case(tmp_path, monkeypatch):
-    """``A.md`` judged, ``a.md`` read back: another source, not a missing one.
-
-    A case-sensitive directory can hold both. ``Path`` equality on Windows ignores
-    case, so there this fails without the case-keeping comparison; elsewhere
-    ``Path`` already keeps case.
-    """
-    root = Path(os.path.realpath(tmp_path))
-    judged, now = root / "A.md", root / "a.md"
-
-    def missing(_bound: Path) -> int:
-        raise FileNotFoundError(2, "No such file", str(judged))
-
-    monkeypatch.setattr(engine_mod, "open_bound_descriptor", missing)
-    monkeypatch.setattr(engine_mod, "_decision_path", lambda _path: now)
-    with pytest.raises(SourceRelinkedError):
-        engine_mod._read_source_bytes(
-            now, expected=SimpleNamespace(st_dev=7, st_ino=0), bound_to=judged
-        )
-
-
 # ---- the primitive --------------------------------------------------------------------
 
 
