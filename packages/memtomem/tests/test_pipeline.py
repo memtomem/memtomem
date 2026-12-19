@@ -1380,7 +1380,8 @@ class CloseAwareFakeReranker:
 class TestRerankerSwapLeasing:
     """#1777: ``swap_reranker`` must not close a generation an in-flight
     search still leases; the close is deferred to the last lease release.
-    Zero-lease swaps keep the pre-#1777 synchronous-close contract.
+    Zero-lease swaps keep the pre-#1777 synchronous-close contract for a
+    close that finishes within ``_RETIRED_RERANKER_CLOSE_WAIT_S`` (#3102).
     """
 
     _make_result = staticmethod(TestRerankCandidatePool._make_result)
@@ -1433,8 +1434,9 @@ class TestRerankerSwapLeasing:
 
     @pytest.mark.asyncio
     async def test_swap_with_no_inflight_search_closes_synchronously(self):
-        """Zero leases → the old reranker is closed before swap_reranker
-        returns (the contract the web swap tests depend on)."""
+        """Zero leases → a close that finishes within the bound (#3102) is
+        done before swap_reranker returns (the contract the web swap tests
+        depend on)."""
         old = CloseAwareFakeReranker()
         pipeline, _ = self._blocked_pipeline([], old)
 
@@ -1532,6 +1534,160 @@ class TestRerankerSwapLeasing:
         if pipeline._bg_tasks:
             await asyncio.gather(*pipeline._bg_tasks)
         assert old.close_calls == 1
+
+
+class TestRetiredRerankerCloseWaitBound:
+    """#3102: a zero-lease swap waits for the retired reranker's close only
+    up to ``_RETIRED_RERANKER_CLOSE_WAIT_S``. A close that joins an inference
+    abandoned by a rerank timeout can take as long as that inference — with
+    no bound if it is wedged — and the Web PATCH and ``mem_config`` callers
+    hold a config lock while they wait. The close itself still completes, in the tracked task that
+    ``pipeline.close()`` drains.
+    """
+
+    _make_pipeline = TestRerankCandidatePool._make_pipeline
+
+    @pytest.fixture
+    def short_bound(self, monkeypatch):
+        import memtomem.search.pipeline as pipeline_module
+
+        # raising=False: on a base without the constant the test still reaches
+        # the outer wait_for and fails there, on the bug, not on setattr.
+        monkeypatch.setattr(pipeline_module, "_RETIRED_RERANKER_CLOSE_WAIT_S", 0.05, raising=False)
+
+    @pytest.mark.asyncio
+    async def test_swap_returns_while_the_retired_close_is_still_running(self, short_bound, caplog):
+        import logging
+
+        gate = asyncio.Event()
+
+        class WedgedClose:
+            close_calls = 0
+
+            async def close(self) -> None:
+                self.close_calls += 1
+                await gate.wait()
+
+        from memtomem.config import RerankConfig
+
+        old = WedgedClose()
+        pipeline = self._make_pipeline([], reranker=old, rerank_config=RerankConfig(enabled=True))
+        assert pipeline.rerank_active is True
+        drain = None
+        try:
+            with caplog.at_level(logging.WARNING, logger="memtomem.search.pipeline"):
+                await asyncio.wait_for(pipeline.swap_reranker(None, None), timeout=2)
+
+            assert pipeline._reranker is None
+            assert pipeline.rerank_active is False
+            warnings = [
+                r
+                for r in caplog.records
+                if r.name == "memtomem.search.pipeline" and r.levelno == logging.WARNING
+            ]
+            assert len(warnings) == 1
+            assert "WedgedClose" in warnings[0].getMessage()
+            assert old.close_calls == 1
+            (close_task,) = pipeline._bg_tasks
+            assert not close_task.done()
+
+            drain = asyncio.create_task(pipeline.close())
+            await asyncio.sleep(0.05)
+            assert not drain.done()  # the shutdown drain still waits for the close
+        finally:
+            gate.set()
+            await asyncio.wait_for(pipeline.close(), timeout=2)
+            if drain is not None:
+                await drain
+        assert close_task.done() and not close_task.cancelled()
+        assert old.close_calls == 1
+
+    @pytest.mark.asyncio
+    async def test_local_reranker_with_abandoned_inference_does_not_hold_the_swap(
+        self, short_bound
+    ):
+        """The issue's path, with the real LocalReranker and no model load:
+        a rerank timeout abandons a running inference, then a swap retires it."""
+        import threading
+
+        from memtomem.config import RerankConfig
+        from memtomem.search.reranker.local import LocalReranker
+
+        started = threading.Event()
+        release = threading.Event()
+
+        class _BlockingModel:
+            def predict(self, pairs):
+                started.set()
+                release.wait(10)
+                return [0.5] * len(pairs)
+
+        reranker = LocalReranker(RerankConfig(enabled=True, provider="local"))
+        reranker._model = _BlockingModel()
+        candidates = [TestRerankCandidatePool._make_result("a", rank=1)]
+        pipeline = self._make_pipeline(
+            [], reranker=reranker, rerank_config=RerankConfig(enabled=True)
+        )
+        drain = None
+        try:
+            rerank = asyncio.ensure_future(reranker.rerank("q", candidates, top_k=5))
+            assert await asyncio.to_thread(started.wait, 5)
+            rerank.cancel()  # what the pipeline's wait_for timeout does
+            with pytest.raises(asyncio.CancelledError):
+                await rerank
+            abandoned = reranker._abandoned
+            assert abandoned is not None and not abandoned.done()
+
+            await asyncio.wait_for(pipeline.swap_reranker(None, None), timeout=2)
+
+            assert pipeline._reranker is None
+            assert not abandoned.done()
+            (close_task,) = pipeline._bg_tasks
+            assert not close_task.done()  # still joining the abandoned inference
+            drain = asyncio.create_task(pipeline.close())
+            await asyncio.sleep(0.05)
+            assert not drain.done()
+        finally:
+            release.set()
+            await asyncio.wait_for(pipeline.close(), timeout=5)
+            if drain is not None:
+                await drain
+        assert close_task.done() and not close_task.cancelled()
+        assert abandoned.done()
+        assert reranker._closed is True
+        with pytest.raises(RuntimeError):
+            reranker._infer_executor.submit(lambda: None)
+
+    @pytest.mark.asyncio
+    async def test_cancelled_swap_caller_does_not_cancel_the_close(self):
+        # The default bound, not short_bound: the swap must still be waiting
+        # when it is cancelled.
+        gate = asyncio.Event()
+
+        class SlowClose:
+            closed = False
+
+            async def close(self) -> None:
+                await gate.wait()
+                self.closed = True
+
+        old = SlowClose()
+        pipeline = self._make_pipeline([], reranker=old, rerank_config=None)
+        try:
+            swap = asyncio.create_task(pipeline.swap_reranker(None, None))
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            (close_task,) = pipeline._bg_tasks
+            assert swap.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await swap
+            assert pipeline._reranker is None
+            assert not close_task.cancelled()
+        finally:
+            gate.set()
+            await asyncio.wait_for(pipeline.close(), timeout=2)
+        assert close_task.done() and not close_task.cancelled()
+        assert old.closed is True
 
 
 class TestComponentGenerationLease:

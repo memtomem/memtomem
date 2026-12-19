@@ -321,8 +321,8 @@ def test_hermes_plugin_matches_contract() -> None:
     assert contract["hermes"]["hub_floor"] == hub_floor
     # The onnx extra declares the same floor (#3369), compared whole: one requirement,
     # on every platform, with exactly this range. The launch keeps `--with` while it pins
-    # a published release whose extra still allows older huggingface-hub (0.7.18 and
-    # older); it can go once the pinned release is one that declares this floor.
+    # a published release whose extra still allows older huggingface-hub; it can go once
+    # the pinned release is one that declares this floor.
     assert core["mcp_extras"] == ["onnx"]
     with (_ROOT / "packages/memtomem/pyproject.toml").open("rb") as handle:
         onnx = tomllib.load(handle)["project"]["optional-dependencies"]["onnx"]
