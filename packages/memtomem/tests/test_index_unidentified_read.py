@@ -17,6 +17,7 @@ across the whole read would let that check pass these tests.
 
 from __future__ import annotations
 
+import errno
 import os
 import stat as stat_module
 import sys
@@ -365,6 +366,75 @@ async def test_a_path_that_names_something_unreadable_only_while_judged_is_not_h
             other.chmod(0o644)
 
     assert fired
+    assert _contents_under(storage, key) == before
+    assert _reason_under(storage, key) is None
+
+
+def _judged_under_another_case(monkeypatch, a: Path) -> Path:
+    """The guard's one resolution of ``a`` lands on ``A.md`` beside it, as a swap would.
+
+    On a case-sensitive Windows directory ``a.md`` and ``A.md`` are two files,
+    but ``PureWindowsPath`` equality says they are one (#4251). Returns ``A.md``.
+    """
+    judged = Path(os.path.realpath(a)).with_name("A.md")
+    real_resolve = engine_mod.resolve_path
+    fired: list[bool] = []
+
+    def resolve(path, *args, **kwargs):
+        if Path(path) == a and not fired and sys._getframe(1).f_code.co_name == "_index_file":
+            fired.append(True)
+            return judged
+        return real_resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(engine_mod, "resolve_path", resolve)
+    return judged
+
+
+async def test_a_failed_bound_open_under_another_case_is_a_relink_not_a_hold(
+    components, engine, memory_dir, monkeypatch
+):
+    """``A.md`` is absent when the bound open runs: that names the judged path, not the live source."""
+    storage = components.storage
+    a = memory_dir / "a.md"
+    await _indexed(engine, a, _A)
+    key = norm_path(a)
+    before = _contents_under(storage, key)
+    _inodeless(monkeypatch, a)
+    judged = _judged_under_another_case(monkeypatch, a)
+
+    def missing(path):
+        raise FileNotFoundError(errno.ENOENT, "No such file or directory", str(path))
+
+    monkeypatch.setattr(engine_mod, "open_bound_descriptor", missing)
+
+    with pytest.raises(SourceRelinkedError):
+        await engine.index_file(a, force=True)
+
+    assert judged.name == "A.md"
+    assert _contents_under(storage, key) == before
+    assert _reason_under(storage, key) is None
+
+
+async def test_a_bound_read_under_another_case_is_not_stored_for_the_source(
+    components, engine, memory_dir, monkeypatch
+):
+    """An empty ``A.md`` is read through the bound open: its text must not replace ``a.md``'s."""
+    storage = components.storage
+    a = memory_dir / "a.md"
+    await _indexed(engine, a, _A)
+    key = norm_path(a)
+    before = _contents_under(storage, key)
+    empty_sibling = memory_dir / "sibling.md"
+    empty_sibling.write_bytes(b"")
+    _inodeless(monkeypatch, a)
+    _judged_under_another_case(monkeypatch, a)
+    monkeypatch.setattr(
+        engine_mod, "open_bound_descriptor", lambda path: os.open(empty_sibling, os.O_RDONLY)
+    )
+
+    with pytest.raises(SourceRelinkedError):
+        await engine.index_file(a, force=True)
+
     assert _contents_under(storage, key) == before
     assert _reason_under(storage, key) is None
 
