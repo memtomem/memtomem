@@ -147,8 +147,9 @@ def _lock_error(exc: OSError, busy: str) -> CollectionError:
 
 
 def _prepare_runtime_dir() -> None:
-    # Run inside the lock primitive (and after async_file_lock's in-process guard) so a
-    # runtime directory removed while waiting is recreated with 0o700, never default umask.
+    # Run inside the lock primitive, after async_file_lock's in-process guard and before
+    # the lock file is opened, so a runtime directory removed while waiting for that guard
+    # is recreated with 0o700, never default umask. A removal after the open is not seen.
     ensure_runtime_dir()
 
 

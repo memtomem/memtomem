@@ -23,6 +23,7 @@ from memtomem._runtime_paths import ensure_runtime_dir, runtime_dir, validate_ru
 from memtomem.cli import cli
 from memtomem.collections import credentials, notion, notion_auth, service
 from memtomem.collections.common import CollectionError
+from memtomem.context import _atomic
 from memtomem.server.tools import collections
 from memtomem.server.tools.meta import mem_do
 
@@ -1461,35 +1462,31 @@ def test_a_present_credential_is_read_without_the_lock(monkeypatch, vault):
 
 
 async def test_search_lock_recreates_removed_runtime_dir_with_owner_only_mode():
-    rt = runtime_dir()
-    entered, release = asyncio.Event(), asyncio.Event()
-
-    async def hold() -> None:
-        async with credentials.search_lock("notion"):
-            entered.set()
-            await release.wait()
+    rt = ensure_runtime_dir()
+    # Hold only the in-process guard the search lock waits on first, so no lock
+    # file is open while the directory is removed: Windows cannot delete an open
+    # file, and an empty directory is what a removal during this wait leaves.
+    guard = _atomic._intra_async_lock_for(rt / "collection-notion-search.lock")
 
     async def wait_and_lock() -> None:
         async with credentials.search_lock("notion"):
             pass
 
-    holder = asyncio.create_task(hold())
+    await guard.acquire()
     waiter = None
     old_umask = os.umask(0o022)
     try:
-        await asyncio.wait_for(entered.wait(), _WAIT_S)
         waiter = asyncio.create_task(wait_and_lock())
         await asyncio.sleep(0.05)
         assert not waiter.done()
-        for child in list(rt.iterdir()):
-            child.unlink()
+        assert list(rt.iterdir()) == []
         rt.rmdir()
-        release.set()
-        await asyncio.wait_for(holder, _WAIT_S)
+        guard.release()
         await asyncio.wait_for(waiter, _WAIT_S)
     finally:
-        release.set()
-        await _drain(waiter, holder)
+        if guard.locked():
+            guard.release()
+        await _drain(waiter)
         os.umask(old_umask)
 
     assert validate_runtime_dir(rt)
