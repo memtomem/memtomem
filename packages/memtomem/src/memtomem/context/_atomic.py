@@ -69,6 +69,7 @@ __all__ = [
     "iter_installed_files",
     "link_or_copy_file",
     "memory_lock_path",
+    "observe_lock_contention",
     "ordered_detached_sources",
     "writable_memory_file_lock",
     "rename_no_replace",
@@ -107,6 +108,32 @@ this skip they would trip the next ``mm context update`` into
 ``reason="dirty"`` purely on the prior backup, refusing every future
 update until the user manually deletes the ``.bak``.
 """
+
+
+_lock_contention_hook: Callable[[Path], None] | None = None
+
+
+@contextmanager
+def observe_lock_contention(callback: Callable[[Path], None]) -> Iterator[None]:
+    """Invoke *callback(lock_path)* after each failed ``LOCK_EX | LOCK_NB`` poll.
+
+    Test seam for proving that two callers actually contended at the OS lock
+    primitive before the current holder releases. Refuses nesting so concurrent
+    observers cannot silently drop each other's callback.
+    """
+    global _lock_contention_hook
+    if _lock_contention_hook is not None:
+        raise RuntimeError("lock contention observer is already installed")
+    _lock_contention_hook = callback
+    try:
+        yield
+    finally:
+        _lock_contention_hook = None
+
+
+def _notify_lock_contention(lock_path: Path) -> None:
+    if _lock_contention_hook is not None:
+        _lock_contention_hook(lock_path)
 
 
 def _release_quietly(fp: IO[bytes], lock_path: Path) -> None:
@@ -276,6 +303,7 @@ def _file_lock(
                     # it at a holder that does not exist (#2229).
                     if not is_lock_contention(exc):
                         raise_lock_io_failure(exc, lock_path, label="file")
+                    _notify_lock_contention(lock_path)
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise TimeoutError(
@@ -954,6 +982,7 @@ async def _sidecar_lock(
                     # Same split as :func:`_file_lock` (#2229) — see there.
                     if not is_lock_contention(exc):
                         raise_lock_io_failure(exc, lock_path, label="file")
+                    _notify_lock_contention(lock_path)
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise TimeoutError(

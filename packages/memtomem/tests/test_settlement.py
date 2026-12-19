@@ -20,13 +20,18 @@ exists to close.
 from __future__ import annotations
 
 import asyncio
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
+import anyio
 import pytest
 
 from memtomem._settlement import (
+    drain_thread_write,
     settle_shielded,
     settle_shielded_result,
     settle_shielded_value,
+    settle_thread_write,
 )
 
 
@@ -163,3 +168,168 @@ class TestSharedShieldContract:
         future = asyncio.ensure_future(_boom(RuntimeError("nope")))
         with pytest.raises(RuntimeError):
             await settle_shielded(future, what="probe")
+
+
+class TestThreadWriteSettlement:
+    """Contract for ``settle_thread_write`` and ``drain_thread_write`` (#4038)."""
+
+    @pytest.mark.asyncio
+    async def test_returns_none_result_when_cancelled_while_running(self) -> None:
+        """A worker returning ``None`` must still report completion rather than
+        being confused with a dropped or failed run."""
+        entered = threading.Event()
+        release = threading.Event()
+
+        def worker() -> None:
+            entered.set()
+            assert release.wait(10)
+            return None
+
+        async def run() -> tuple[None, asyncio.CancelledError | None]:
+            return await settle_thread_write("none return", worker)
+
+        task = asyncio.create_task(run())
+        assert await asyncio.to_thread(entered.wait, 10)
+        task.cancel("stop")
+        await asyncio.wait({task}, timeout=0.05)
+        assert not task.done()
+        release.set()
+        result, cancelled = await task
+        assert result is None
+        assert isinstance(cancelled, asyncio.CancelledError)
+        assert cancelled.args == ("stop",)
+
+    @pytest.mark.asyncio
+    async def test_settle_thread_write_drops_queued_work_on_cancel(self) -> None:
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        blocker_release = threading.Event()
+        blocker_entered = threading.Event()
+        ran: list[str] = []
+
+        def occupy() -> None:
+            blocker_entered.set()
+            assert blocker_release.wait(10)
+
+        blocker = loop.run_in_executor(None, occupy)
+        while not blocker_entered.is_set():
+            await asyncio.sleep(0.005)
+
+        task = asyncio.create_task(settle_thread_write("queued write", lambda: ran.append("ran")))
+        await asyncio.sleep(0.02)
+        task.cancel()
+        await asyncio.wait({task}, timeout=0.05)
+        assert not task.done()
+        blocker_release.set()
+        try:
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            await blocker
+        assert ran == []
+
+    @pytest.mark.asyncio
+    async def test_drain_thread_write_runs_queued_work_on_cancel(self) -> None:
+        """Rollbacks must still run even if cancelled before reaching a worker."""
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        blocker_release = threading.Event()
+        blocker_entered = threading.Event()
+        ran: list[str] = []
+
+        def occupy() -> None:
+            blocker_entered.set()
+            assert blocker_release.wait(10)
+
+        blocker = loop.run_in_executor(None, occupy)
+        while not blocker_entered.is_set():
+            await asyncio.sleep(0.005)
+
+        task = asyncio.create_task(
+            drain_thread_write("queued rollback", lambda: (ran.append("ran"), "ok")[1])
+        )
+        await asyncio.sleep(0.02)
+        task.cancel()
+        await asyncio.wait({task}, timeout=0.05)
+        assert not task.done()
+        blocker_release.set()
+        try:
+            result, cancelled = await task
+        finally:
+            await blocker
+        assert ran == ["ran"]
+        assert result == "ok"
+        assert isinstance(cancelled, asyncio.CancelledError)
+
+    @pytest.mark.asyncio
+    async def test_redelivered_anyio_cancel_does_not_spin(self, monkeypatch) -> None:
+        entered = threading.Event()
+        release = threading.Event()
+        waits: list[None] = []
+        real_shield = asyncio.shield
+
+        def counting_shield(*args, **kwargs):
+            waits.append(None)
+            return real_shield(*args, **kwargs)
+
+        def worker() -> str:
+            entered.set()
+            assert release.wait(10)
+            return "ok"
+
+        scope = anyio.CancelScope()
+
+        async def run() -> tuple[str, asyncio.CancelledError | None]:
+            with scope:
+                return await settle_thread_write("scoped", worker)
+            raise AssertionError("unreachable")
+
+        task = asyncio.create_task(run())
+        try:
+            assert await asyncio.to_thread(entered.wait, 10)
+            monkeypatch.setattr(asyncio, "shield", counting_shield)
+            scope.cancel()
+            await asyncio.wait({task}, timeout=0.1)
+            assert not task.done()
+            assert len(waits) == 1
+            release.set()
+            result, cancelled = await task
+            assert result == "ok"
+            assert isinstance(cancelled, asyncio.CancelledError)
+        finally:
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+
+    @pytest.mark.asyncio
+    async def test_worker_exception_without_cancel_propagates(self) -> None:
+        boom = ValueError("bad span")
+
+        def worker() -> None:
+            raise boom
+
+        with pytest.raises(ValueError) as excinfo:
+            await settle_thread_write("failing write", worker)
+        assert excinfo.value is boom
+
+    @pytest.mark.asyncio
+    async def test_cancellation_wins_when_worker_raises_and_logs(self, caplog) -> None:
+        entered = threading.Event()
+        release = threading.Event()
+
+        def worker() -> None:
+            entered.set()
+            assert release.wait(10)
+            raise RuntimeError("boom")
+
+        task = asyncio.create_task(settle_thread_write("failing write", worker))
+        assert await asyncio.to_thread(entered.wait, 10)
+        task.cancel("first")
+        await asyncio.wait({task}, timeout=0.05)
+        release.set()
+        with pytest.raises(asyncio.CancelledError) as excinfo:
+            await task
+        assert excinfo.value.args == ("first",)
+        assert any(
+            r.name == "memtomem._settlement" and r.exc_info and r.exc_info[0] is RuntimeError
+            for r in caplog.records
+        )
