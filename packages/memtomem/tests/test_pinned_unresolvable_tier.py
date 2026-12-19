@@ -19,6 +19,8 @@ shard and pin the same answers on 3.13+.
 from __future__ import annotations
 
 import errno
+import shutil
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -32,6 +34,7 @@ from memtomem.search.pipeline import (
     _normalize_source_roots,
     _source_is_excluded,
 )
+from memtomem.storage.sqlite_helpers import norm_path
 
 _TIER_DIR = {"project_shared": "memories", "project_local": "memories.local"}
 _SCOPES = tuple(_TIER_DIR)
@@ -338,3 +341,126 @@ async def test_compose_drops_a_stale_hit_under_a_tier_that_fails_to_resolve(
     bundle = await ContextAssembler(store, Pipeline()).compose("deployment")
     assert [b.block_id for b in bundle.pinned] == ["profile"]
     assert [r["content"] for r in bundle.retrieved] == ["ordinary memory"]
+
+
+# -- symlink loops whose targets add a path component (#3686) --------------------------------
+
+
+def _symlink_or_skip(link: Path, target: str) -> None:
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except (OSError, NotImplementedError) as exc:  # pragma: no cover - Windows without symlinks
+        pytest.skip(f"cannot create a symlink here: {exc}")
+
+
+@pytest.mark.requires_symlinks
+def test_loop_adding_component_keeps_single_expansion_and_excludes_hit(tmp_path):
+    """A loop like ``memories.local -> memories.local/extra`` is expanded once (#3686)."""
+    store, root = _store(tmp_path)
+    tier = _tier(root, "project_local")
+    _symlink_or_skip(tier, "memories.local/extra")
+
+    expected_root = tier / "extra" / "pinned"
+    store_roots = store.search_exclusion_roots()
+    assert expected_root in store_roots
+    normalized = _normalize_source_roots(store_roots)
+    assert normalized == tuple(sorted(store_roots, key=str))
+    assert expected_root in normalized
+
+    stored_once = Path(norm_path(tier / "pinned" / "general" / "old.md"))
+    pre_loop = tier / "pinned" / "general" / "old.md"
+    assert _source_is_excluded(stored_once, normalized)
+    assert _source_is_excluded(pre_loop, normalized)
+    assert not _source_is_excluded(Path(norm_path(tier / "notes.md")), normalized)
+    assert not _source_is_excluded(tier / "notes.md", normalized)
+
+
+@pytest.mark.requires_symlinks
+def test_two_step_loop_adding_component_under_linked_dot_memtomem_excludes_hit(tmp_path):
+    store, root = _store(tmp_path)
+    (root / ".memtomem").rmdir()
+    actual = root / "actual"
+    actual.mkdir()
+    _symlink_or_skip(root / ".memtomem", str(actual))
+    _symlink_or_skip(actual / "memories.local", "other/extra")
+    _symlink_or_skip(actual / "other", "memories.local")
+
+    normalized = _normalize_source_roots(store.search_exclusion_roots())
+    expected_root = actual / "memories.local" / "extra" / "pinned"
+    assert expected_root in normalized
+
+    stored_once = Path(norm_path(actual / "memories.local" / "pinned" / "general" / "old.md"))
+    pre_loop = actual / "memories.local" / "pinned" / "general" / "old.md"
+    assert _source_is_excluded(stored_once, normalized)
+    assert _source_is_excluded(pre_loop, normalized)
+    assert not _source_is_excluded(
+        Path(norm_path(actual / "memories.local" / "notes.md")), normalized
+    )
+    assert not _source_is_excluded(actual / "memories.local" / "notes.md", normalized)
+
+
+@pytest.mark.requires_symlinks
+def test_user_pinned_loop_adding_component_excludes_hit(tmp_path):
+    config = Mem2MemConfig()
+    user_dir = tmp_path / "user-memory"
+    user_dir.mkdir()
+    _symlink_or_skip(user_dir / "pinned", "pinned/extra")
+    config.indexing.memory_dirs = [user_dir]
+    store = PinnedContextStore(config)
+
+    normalized = _normalize_source_roots(store.search_exclusion_roots())
+    expected_root = user_dir.resolve() / "pinned" / "extra"
+    assert normalized == (expected_root,)
+    assert _source_is_excluded(
+        Path(norm_path(user_dir / "pinned" / "general" / "old.md")), normalized
+    )
+    assert _source_is_excluded(user_dir / "pinned" / "general" / "old.md", normalized)
+    assert not _source_is_excluded(Path(norm_path(user_dir / "notes.md")), normalized)
+
+
+@pytest.mark.requires_symlinks
+@pytest.mark.skipif(
+    sys.version_info < (3, 13),
+    reason="Path.resolve() in PinnedContextStore.__init__ raises on a user_base loop on Python <3.13",
+)
+def test_user_base_loop_adding_component_excludes_hit(tmp_path):
+    config = Mem2MemConfig()
+    user_dir = tmp_path / "user-memory"
+    _symlink_or_skip(user_dir, "user-memory/extra")
+    config.indexing.memory_dirs = [user_dir]
+    store = PinnedContextStore(config)
+
+    normalized = _normalize_source_roots(store.search_exclusion_roots())
+    expected_root = user_dir.parent.resolve() / "user-memory" / "extra" / "pinned"
+    assert normalized == (expected_root,)
+    assert _source_is_excluded(
+        Path(norm_path(user_dir / "pinned" / "general" / "old.md")), normalized
+    )
+    assert not _source_is_excluded(Path(norm_path(user_dir / "notes.md")), normalized)
+
+
+@pytest.mark.asyncio
+@pytest.mark.requires_symlinks
+async def test_compose_with_real_pipeline_drops_stale_hit_after_component_loop(
+    bm25_only_components, tmp_path
+):
+    comp, _mem_dir = bm25_only_components
+    project = tmp_path / "proj_loop_compose"
+    tier = project / ".memtomem" / "memories.local"
+    pinned_dir = tier / "pinned" / "general"
+    pinned_dir.mkdir(parents=True)
+
+    stale_file = pinned_dir / "old.md"
+    stale_file.write_text("# Old Pinned\n\ndeployment checklist alpha\n", encoding="utf-8")
+    note_file = tier / "notes.md"
+    note_file.write_text("# Project Notes\n\ndeployment checklist beta\n", encoding="utf-8")
+
+    await comp.index_engine.index_file(stale_file, force=True)
+    await comp.index_engine.index_file(note_file, force=True)
+
+    shutil.rmtree(tier)
+    _symlink_or_skip(tier, "memories.local/extra")
+
+    store = PinnedContextStore(comp.config, project_root=project)
+    bundle = await ContextAssembler(store, comp.search_pipeline).compose("deployment checklist")
+    assert [item["content"] for item in bundle.retrieved] == ["deployment checklist beta"]
