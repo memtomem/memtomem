@@ -283,6 +283,124 @@ class TestCancelledScratchPromote:
         assert "already promoted" in retry
         assert _count_text_in_tree(mem_dir, unique) == 1
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("via", ["task_cancel", "anyio_scope"])
+    async def test_retry_while_cancelled_append_is_running_refuses_and_does_not_duplicate(
+        self, tool_app, monkeypatch, via
+    ):
+        from memtomem.server.tools.scratch import mem_scratch_promote, mem_scratch_set
+
+        app, mem_dir = tool_app
+        ctx = StubCtx(app)
+        unique = "Scratch body claimed before append."
+        await mem_scratch_set(key="promote-k", value=unique, ctx=ctx)  # type: ignore[arg-type]
+
+        append = _HeldAppend(monkeypatch)
+        call = _CancelledCall(mem_scratch_promote(key="promote-k", ctx=ctx), via)  # type: ignore[arg-type]
+        try:
+            await append.reached()
+            call.cancel()
+            await asyncio.wait({call.task}, timeout=0.05)
+            assert not call.task.done()
+
+            # A retry started while the first append is still running must be
+            # refused immediately instead of seeing the key unpromoted.
+            retry = await mem_scratch_promote(key="promote-k", ctx=ctx)  # type: ignore[arg-type]
+            assert retry.startswith("Error:") and "already in progress" in retry
+
+            append.release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await call.task
+        finally:
+            append.release.set()
+            await asyncio.gather(call.task, return_exceptions=True)
+
+        entry = await app.storage.scratch_get("promote-k")
+        assert entry is not None and entry["promoted"] and not entry["claimed"]
+        assert _count_text_in_tree(mem_dir, unique) == 1
+
+    @pytest.mark.asyncio
+    async def test_concurrent_promote_past_initial_read_refuses_second_and_writes_once(
+        self, tool_app, monkeypatch
+    ):
+        from memtomem.server.tools.scratch import mem_scratch_promote, mem_scratch_set
+
+        app, mem_dir = tool_app
+        ctx = StubCtx(app)
+        unique = "Scratch body concurrent promote race."
+        await mem_scratch_set(key="promote-race", value=unique, ctx=ctx)  # type: ignore[arg-type]
+
+        real_get = app.storage.scratch_get
+        both_read = asyncio.Event()
+        reads = 0
+
+        async def sync_initial_read(key: str):
+            nonlocal reads
+            entry = await real_get(key)
+            reads += 1
+            if reads == 2:
+                both_read.set()
+            elif reads == 1:
+                await asyncio.wait_for(both_read.wait(), timeout=5)
+            return entry
+
+        monkeypatch.setattr(app.storage, "scratch_get", sync_initial_read)
+        append = _HeldAppend(monkeypatch)
+
+        first_task = asyncio.create_task(
+            mem_scratch_promote(key="promote-race", file=str(mem_dir / "a.md"), ctx=ctx)  # type: ignore[arg-type]
+        )
+        second_task = asyncio.create_task(
+            mem_scratch_promote(key="promote-race", file=str(mem_dir / "b.md"), ctx=ctx)  # type: ignore[arg-type]
+        )
+        try:
+            await append.reached()
+            monkeypatch.setattr(app.storage, "scratch_get", real_get)
+            done, pending = await asyncio.wait({first_task, second_task}, timeout=2.0)
+            assert len(done) == 1 and len(pending) == 1
+            loser_reply = next(iter(done)).result()
+            assert loser_reply.startswith("Error:") and "already in progress" in loser_reply
+
+            append.release.set()
+            winner_reply = await next(iter(pending))
+            assert winner_reply.startswith("Promoted 'promote-race'")
+        finally:
+            append.release.set()
+            await asyncio.gather(first_task, second_task, return_exceptions=True)
+
+        assert _count_text_in_tree(mem_dir, unique) == 1
+
+    @pytest.mark.asyncio
+    async def test_pre_append_failure_after_claim_releases_key_for_retry(
+        self, tool_app, monkeypatch
+    ):
+        from memtomem.server.tools.scratch import mem_scratch_promote, mem_scratch_set
+        from memtomem.source_provenance import AppendRefusedError
+        from memtomem.tools import memory_writer
+
+        app, mem_dir = tool_app
+        ctx = StubCtx(app)
+        unique = "Scratch body released on pre-append failure."
+        await mem_scratch_set(key="promote-rel", value=unique, ctx=ctx)  # type: ignore[arg-type]
+
+        real_append = memory_writer.append_entry
+
+        def fail_before_writing(*args, **kwargs):
+            raise AppendRefusedError("refused before write")
+
+        monkeypatch.setattr(memory_writer, "append_entry", fail_before_writing)
+        refusal = await mem_scratch_promote(key="promote-rel", ctx=ctx)  # type: ignore[arg-type]
+        assert "refused before write" in refusal
+
+        entry = await app.storage.scratch_get("promote-rel")
+        assert entry is not None and not entry["promoted"] and not entry["claimed"]
+        assert _count_text_in_tree(mem_dir, unique) == 0
+
+        monkeypatch.setattr(memory_writer, "append_entry", real_append)
+        retry = await mem_scratch_promote(key="promote-rel", ctx=ctx)  # type: ignore[arg-type]
+        assert retry.startswith("Promoted 'promote-rel'")
+        assert _count_text_in_tree(mem_dir, unique) == 1
+
 
 class TestCancelledConsolidationApply:
     @staticmethod
@@ -388,6 +506,126 @@ class TestCancelledConsolidationApply:
         assert _count_text_in_tree(mem_dir, unique) == 0
 
         monkeypatch.undo()
+        retry = await mem_consolidate_apply(group_id=0, summary=unique, ctx=ctx)  # type: ignore[arg-type]
+        assert retry.startswith("Consolidation applied for group 0."), retry
+        assert _count_text_in_tree(mem_dir, unique) == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("via", ["task_cancel", "anyio_scope"])
+    async def test_retry_while_cancelled_append_is_running_refuses_and_does_not_duplicate(
+        self, tool_app, monkeypatch, via
+    ):
+        from memtomem.server.tools.consolidation import mem_consolidate_apply
+
+        app, mem_dir = tool_app
+        ctx = await self._seed_preview(app, mem_dir)
+        unique = "Consolidated summary claimed before append."
+
+        append = _HeldAppend(monkeypatch)
+        call = _CancelledCall(
+            mem_consolidate_apply(group_id=0, summary=unique, ctx=ctx),  # type: ignore[arg-type]
+            via,
+        )
+        try:
+            await append.reached()
+            call.cancel()
+            await asyncio.wait({call.task}, timeout=0.05)
+            assert not call.task.done()
+
+            # A retry started while the first append is still running must see
+            # the preview claimed and refuse immediately.
+            retry = await mem_consolidate_apply(group_id=0, summary=unique, ctx=ctx)  # type: ignore[arg-type]
+            assert retry.startswith("Error:") and "already in progress" in retry
+
+            append.release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await call.task
+        finally:
+            append.release.set()
+            await asyncio.gather(call.task, return_exceptions=True)
+
+        runs = await app.storage.maintenance_run_latest(kind="consolidate_apply", limit=2)
+        assert len(runs) == 1 and runs[0]["status"] == "error"
+        assert await app.storage.scratch_get("consolidation_groups") is None
+        assert _count_text_in_tree(mem_dir, unique) == 1
+
+    @pytest.mark.asyncio
+    async def test_concurrent_apply_past_initial_read_refuses_second_and_writes_once(
+        self, tool_app, monkeypatch
+    ):
+        from memtomem.server.tools.consolidation import mem_consolidate_apply
+
+        app, mem_dir = tool_app
+        ctx = await self._seed_preview(app, mem_dir)
+        unique = "Consolidated summary concurrent apply race."
+
+        real_get = app.storage.scratch_get
+        both_read = asyncio.Event()
+        reads = 0
+
+        async def sync_initial_read(key: str):
+            nonlocal reads
+            entry = await real_get(key)
+            if key == "consolidation_groups" and reads < 2:
+                reads += 1
+                if reads == 2:
+                    both_read.set()
+                else:
+                    await asyncio.wait_for(both_read.wait(), timeout=5)
+            return entry
+
+        monkeypatch.setattr(app.storage, "scratch_get", sync_initial_read)
+        append = _HeldAppend(monkeypatch)
+
+        first_task = asyncio.create_task(
+            mem_consolidate_apply(group_id=0, summary=unique, ctx=ctx)  # type: ignore[arg-type]
+        )
+        second_task = asyncio.create_task(
+            mem_consolidate_apply(group_id=0, summary=unique, ctx=ctx)  # type: ignore[arg-type]
+        )
+        try:
+            await append.reached()
+            monkeypatch.setattr(app.storage, "scratch_get", real_get)
+            done, pending = await asyncio.wait({first_task, second_task}, timeout=2.0)
+            assert len(done) == 1 and len(pending) == 1
+            loser_reply = next(iter(done)).result()
+            assert loser_reply.startswith("Error:") and "already in progress" in loser_reply
+
+            append.release.set()
+            winner_reply = await next(iter(pending))
+            assert winner_reply.startswith("Consolidation applied for group 0.")
+        finally:
+            append.release.set()
+            await asyncio.gather(first_task, second_task, return_exceptions=True)
+
+        assert _count_text_in_tree(mem_dir, unique) == 1
+
+    @pytest.mark.asyncio
+    async def test_pre_append_failure_after_claim_releases_preview_for_retry(
+        self, tool_app, monkeypatch
+    ):
+        from memtomem.server.tools.consolidation import mem_consolidate_apply
+        from memtomem.source_provenance import AppendRefusedError
+        from memtomem.tools import memory_writer
+
+        app, mem_dir = tool_app
+        ctx = await self._seed_preview(app, mem_dir)
+        unique = "Consolidated summary released on pre-append failure."
+
+        real_append = memory_writer.append_entry
+
+        def fail_before_writing(*args, **kwargs):
+            raise AppendRefusedError("refused before write")
+
+        monkeypatch.setattr(memory_writer, "append_entry", fail_before_writing)
+        refusal = await mem_consolidate_apply(group_id=0, summary=unique, ctx=ctx)  # type: ignore[arg-type]
+        assert "refused before write" in refusal
+
+        preview = await app.storage.scratch_get("consolidation_groups")
+        assert preview is not None and not preview["claimed"]
+        assert _count_text_in_tree(mem_dir, unique) == 0
+
+        monkeypatch.setattr(memory_writer, "append_entry", real_append)
         retry = await mem_consolidate_apply(group_id=0, summary=unique, ctx=ctx)  # type: ignore[arg-type]
         assert retry.startswith("Consolidation applied for group 0."), retry
         assert _count_text_in_tree(mem_dir, unique) == 1

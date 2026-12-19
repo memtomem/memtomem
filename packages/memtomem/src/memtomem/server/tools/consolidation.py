@@ -31,6 +31,10 @@ class _AlreadyConsolidated(Exception):
     """Another summary covered an original after this one was published."""
 
 
+class _PreviewClaimLost(Exception):
+    """The consolidation preview was claimed, replaced, or dropped before append."""
+
+
 class _TierUnconfirmed(Exception):
     """Originals whose tier could not be confirmed after the summary was written (#3229).
 
@@ -248,6 +252,11 @@ async def mem_consolidate_apply(
     entry = await app.storage.scratch_get("consolidation_groups")
     if not entry:
         return "Error: run mem_consolidate first to identify groups."
+    if entry.get("claimed"):
+        return (
+            "Error: consolidation apply for this preview is already in progress; "
+            "nothing was written."
+        )
 
     # Check expiration (scratch_get does not filter expired entries)
     if entry.get("expires_at"):
@@ -588,7 +597,25 @@ async def mem_consolidate_apply(
             invalidate_cache=True,
         )
 
+    claim_token: str | None = None
     appended: list[str] = []
+
+    async def claim_before_write() -> None:
+        nonlocal claim_token
+        token = await app.storage.scratch_claim(
+            "consolidation_groups", expected_value=entry["value"]
+        )
+        if token is None:
+            raise _PreviewClaimLost
+        claim_token = token
+
+    async def release_if_claimed() -> None:
+        if claim_token is not None:
+            try:
+                await app.storage.scratch_release("consolidation_groups", token=claim_token)
+            except Exception:
+                logger.warning("could not release consolidation preview claim", exc_info=True)
+
     try:
         if await app.storage.is_source_hidden(Path(group["source"])):
             # Held since the checks above, with the row already open: nothing
@@ -623,6 +650,7 @@ async def mem_consolidate_apply(
                     date_str=datetime.now(timezone.utc).strftime("%Y-%m-%d"),
                 ),
                 new_file_only=True,
+                before_append=claim_before_write,
                 on_appended=appended.append,
             )
             if stats is None:
@@ -631,11 +659,25 @@ async def mem_consolidate_apply(
                 # that already exists #3474): nothing was
                 # consolidated, so neither record the run as applied nor drop
                 # the preview a retry needs.
+                await release_if_claimed()
                 outcome = _ApplyOutcome(
                     add_result, status="error", summary=run_summary, error=add_result
                 )
             else:
                 outcome = await link_published(add_result, stats)
+    except _PreviewClaimLost:
+        current = await app.storage.scratch_get("consolidation_groups")
+        if current is not None and current.get("claimed"):
+            refusal = (
+                "Error: consolidation apply for this preview is already in progress; "
+                "nothing was written."
+            )
+        else:
+            refusal = (
+                "Error: consolidation preview changed or expired before writing; "
+                "run mem_consolidate again."
+            )
+        outcome = _ApplyOutcome(refusal, status="error", summary=run_summary, error=refusal)
     except (Exception, asyncio.CancelledError) as exc:
         # The mutation may have partly landed — ``_mem_add_core`` can have
         # appended and indexed the summary before the failure — so the row
@@ -683,14 +725,16 @@ async def mem_consolidate_apply(
                 exc.mutation_detail("mem_consolidate_apply", outcome="appended", surface="mcp")
                 + after
             )
-        if appended:
-            # The summary file already landed on disk; drop the preview so a
-            # retry cannot write a second summary file.
-            with anyio.CancelScope(shield=True):
+        with anyio.CancelScope(shield=True):
+            if appended:
+                # The summary file already landed on disk; drop the preview so a
+                # retry cannot write a second summary file.
                 try:
                     await _drop_preview(app, entry)
                 except Exception:
                     logger.warning("could not drop the consolidation preview", exc_info=True)
+            else:
+                await release_if_claimed()
         raise
 
     # The one place a returned outcome finishes the row, outside the handler

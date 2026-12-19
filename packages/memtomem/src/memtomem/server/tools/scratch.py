@@ -15,6 +15,33 @@ from memtomem.server.tool_registry import register
 logger = logging.getLogger(__name__)
 
 
+class _ScratchClaimLost(Exception):
+    """The scratch key was claimed, promoted, replaced, or deleted before append."""
+
+
+def _scratch_unavailable_message(
+    key: str, entry: dict | None, *, changed: bool = False
+) -> str | None:
+    """Return a refusal string when ``entry`` cannot be promoted, or ``None``."""
+    if entry is None:
+        return f"Key '{key}' not found in working memory."
+    if entry.get("promoted"):
+        # Promoted means its body is already in a memory file — also after an
+        # append the indexer refused. Appending it again would duplicate it.
+        return (
+            f"Error: '{key}' was already promoted to long-term memory; nothing was "
+            "written. Its entry is in the memory file it was promoted to."
+        )
+    if entry.get("claimed"):
+        return f"Error: promotion of '{key}' is already in progress; nothing was written."
+    if changed:
+        return (
+            f"Error: '{key}' changed while it was being promoted; nothing was written. "
+            "Promote it again."
+        )
+    return None
+
+
 @mcp.tool()
 @tool_handler
 @register("scratch")
@@ -119,23 +146,33 @@ async def mem_scratch_promote(
 
     app = await _get_app_initialized(ctx)
     entry = await app.storage.scratch_get(key)
-
-    if entry is None:
-        return f"Key '{key}' not found in working memory."
-    if entry.get("promoted"):
-        # Promoted means its body is already in a memory file — also after an
-        # append the indexer refused. Appending it again would duplicate it.
-        return (
-            f"Error: '{key}' was already promoted to long-term memory; nothing was "
-            "written. Its entry is in the memory file it was promoted to."
-        )
+    unavailable = _scratch_unavailable_message(key, entry)
+    if unavailable is not None:
+        return unavailable
+    assert entry is not None
 
     # Save to long-term through the core ``mem_add`` wraps, so a refusal (an
     # excluded target #2488, a namespace mix, the redaction guard) is told apart
     # from a save: nothing was written, so the entry must not be marked promoted.
     from memtomem.indexing.engine import PrivacyRejection
 
+    claim_token: str | None = None
     appended: list[str] = []
+
+    async def claim_before_write() -> None:
+        nonlocal claim_token
+        token = await app.storage.scratch_claim(key, expected_value=entry["value"])
+        if token is None:
+            raise _ScratchClaimLost
+        claim_token = token
+
+    async def release_if_claimed() -> None:
+        if claim_token is not None:
+            try:
+                await app.storage.scratch_release(key, token=claim_token)
+            except Exception:
+                logger.warning("could not release scratch claim for key %r", key, exc_info=True)
+
     try:
         result, stats = await _mem_add_core(
             content=entry["value"],
@@ -146,25 +183,36 @@ async def mem_scratch_promote(
             template=None,
             ctx=ctx,
             event_type="scratch_promote",
+            before_append=claim_before_write,
             on_appended=appended.append,
+        )
+    except _ScratchClaimLost:
+        current = await app.storage.scratch_get(key)
+        return _scratch_unavailable_message(key, current, changed=True) or (
+            f"Error: '{key}' could not be claimed for promotion; nothing was written."
         )
     except PrivacyRejection as exc:
         if exc.mutation_outcome != "appended":
+            with anyio.CancelScope(shield=True):
+                await release_if_claimed()
             raise
         # In the file, unindexed: marked promoted so a retry cannot append it twice.
         await app.storage.scratch_promote(key, expected_value=entry["value"])
         return exc.mutation_detail("mem_scratch_promote", outcome="appended", surface="mcp")
     except (Exception, asyncio.CancelledError):
-        if appended:
-            # The entry already landed on disk; mark it promoted even under
-            # MCP's repeating cancel scope so a retry cannot append it twice.
-            with anyio.CancelScope(shield=True):
+        with anyio.CancelScope(shield=True):
+            if appended:
+                # The entry already landed on disk; mark it promoted even under
+                # MCP's repeating cancel scope so a retry cannot append it twice.
                 try:
                     await app.storage.scratch_promote(key, expected_value=entry["value"])
                 except Exception:
                     logger.warning("could not mark scratch key %r promoted", key, exc_info=True)
+            else:
+                await release_if_claimed()
         raise
     if stats is None:
+        await release_if_claimed()
         return result
 
     # Mark as promoted

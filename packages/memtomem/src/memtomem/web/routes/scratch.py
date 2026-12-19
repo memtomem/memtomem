@@ -68,6 +68,15 @@ async def _mark_promoted(storage, key: str, value: str) -> bool:
     return True
 
 
+async def _release_claim(storage, key: str, token: str) -> None:
+    """Release an in-flight promotion claim when no durable write landed."""
+    try:
+        async with writer_transaction(storage):
+            await storage.scratch_release(key, token=token)
+    except Exception:
+        logger.warning("Failed to release scratch claim for %r", key, exc_info=True)
+
+
 @router.get("", response_model=ScratchListResponse)
 async def list_scratch(
     storage=Depends(get_storage),
@@ -124,6 +133,16 @@ async def promote_scratch(
         entry = await storage.scratch_get(key)
     if not entry:
         raise HTTPException(status_code=404, detail=f"Key '{key}' not found")
+    if entry.get("promoted"):
+        raise HTTPException(
+            status_code=409,
+            detail=f"Key '{key}' was already promoted to long-term memory.",
+        )
+    if entry.get("claimed"):
+        raise HTTPException(
+            status_code=409,
+            detail=f"Promotion of '{key}' is already in progress.",
+        )
 
     from memtomem import privacy
     from memtomem.tools.memory_writer import (
@@ -265,6 +284,11 @@ async def promote_scratch(
                     status_code=409,
                     detail=f"Key '{key}' was already promoted to long-term memory.",
                 )
+            if current.get("claimed"):
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Promotion of '{key}' is already in progress.",
+                )
             if current.get("value") != entry["value"]:
                 # Replaced while this request waited for the lock: the value it
                 # guarded is no longer the entry's, so promote nothing.
@@ -311,6 +335,29 @@ async def promote_scratch(
             blocker = preflight.blocker("promote", target.name, needs_valve=needs_valve)
             if blocker is not None:
                 raise index_blocked_http(blocker)
+            async with writer_transaction(storage):
+                claim_token = await storage.scratch_claim(key, expected_value=entry["value"])
+            if claim_token is None:
+                with writer_busy_as_503(WRITER_BUSY_NOTHING_CHANGED_DETAIL):
+                    current = await storage.scratch_get(key)
+                if not current:
+                    raise HTTPException(status_code=404, detail=f"Key '{key}' not found")
+                if current.get("promoted"):
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"Key '{key}' was already promoted to long-term memory.",
+                    )
+                if current.get("claimed"):
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"Promotion of '{key}' is already in progress.",
+                    )
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Key '{key}' changed while it was being promoted; nothing "
+                    "was written. Promote it again.",
+                )
+            appended_landed = False
             try:
                 appended, cancelled = await settle_thread_write(
                     "scratch promotion append",
@@ -321,6 +368,7 @@ async def promote_scratch(
                     tags=body.tags,
                     judged=judged,
                 )
+                appended_landed = True
                 if cancelled is not None:
                     # The entry already landed on disk; mark it promoted so a
                     # second promote cannot append it again (#4038).
@@ -337,12 +385,19 @@ async def promote_scratch(
                     raise cancelled
             except SourceChangedError as exc:
                 # Nothing was written; the entry stays in scratch, unpromoted.
+                await _release_claim(storage, key, claim_token)
                 refusal = await refuse_changed_append(index_engine, target, judged, op="promote")
                 search_pipeline.invalidate_cache()
                 raise index_blocked_http(refusal) from exc
             except AppendRefusedError as exc:
                 # Nothing was written, and the file is the one judged: no hold (#3916, #3985).
+                await _release_claim(storage, key, claim_token)
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
+            except BaseException:
+                if not appended_landed:
+                    with anyio.CancelScope(shield=True):
+                        await _release_claim(storage, key, claim_token)
+                raise
             try:
                 stats = await index_engine.index_file(
                     target,

@@ -406,7 +406,9 @@ class TestApply:
         )
 
         assert "Originals linked: 2/2" in other[0]
-        assert "(unlinked)" in out and "another summary covered these originals" in out
+        assert out.startswith("Error:") and "consolidation preview changed" in out
+        assert _written(memory_dir, "the other summary") == 1
+        assert _written(memory_dir, "this summary") == 0
         other_id = UUID(other[0].split("Summary chunk id: ")[1].split("\n")[0])
         targets = await storage.get_consolidation_targets([c.id for c in originals])
         assert targets == {c.id: [other_id] for c in originals}

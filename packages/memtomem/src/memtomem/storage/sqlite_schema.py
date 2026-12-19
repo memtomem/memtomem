@@ -804,9 +804,14 @@ def create_tables(
             session_id TEXT,
             created_at TEXT NOT NULL,
             expires_at TEXT,
-            promoted BOOLEAN DEFAULT 0
+            promoted BOOLEAN DEFAULT 0,
+            claim_token TEXT DEFAULT NULL
         )
     """)
+    try:
+        db.execute("ALTER TABLE working_memory ADD COLUMN claim_token TEXT DEFAULT NULL")
+    except sqlite3.OperationalError:
+        pass  # column already exists
     db.execute(
         "CREATE INDEX IF NOT EXISTS idx_working_session_created "
         "ON working_memory(session_id, created_at)"

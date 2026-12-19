@@ -78,6 +78,39 @@ class TestScratch:
         entry = await storage.scratch_get("key")
         assert entry["value"] == "v2"
 
+    @pytest.mark.asyncio
+    async def test_claim_release_and_promote(self, storage):
+        await storage.scratch_set("claim_k", "v1")
+        assert (await storage.scratch_get("claim_k"))["claimed"] is False
+
+        assert await storage.scratch_claim("claim_k", expected_value="wrong") is None
+        token = await storage.scratch_claim("claim_k", expected_value="v1")
+        assert token is not None
+        assert (await storage.scratch_get("claim_k"))["claimed"] is True
+        assert await storage.scratch_claim("claim_k", expected_value="v1") is None
+
+        assert await storage.scratch_release("claim_k", token="wrong-token") is False
+        assert (await storage.scratch_get("claim_k"))["claimed"] is True
+        assert await storage.scratch_release("claim_k", token=token) is True
+        assert (await storage.scratch_get("claim_k"))["claimed"] is False
+
+        token2 = await storage.scratch_claim("claim_k", expected_value="v1")
+        assert token2 is not None
+        assert await storage.scratch_promote("claim_k", expected_value="v1") is True
+        entry = await storage.scratch_get("claim_k")
+        assert entry["promoted"] is True and entry["claimed"] is False
+        assert await storage.scratch_claim("claim_k", expected_value="v1") is None
+
+    @pytest.mark.asyncio
+    async def test_claimed_entry_survives_cleanup(self, storage):
+        past = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat(timespec="seconds")
+        await storage.scratch_set("in_flight", "val", session_id="sess-claim", expires_at=past)
+        token = await storage.scratch_claim("in_flight", expected_value="val")
+        assert token is not None
+        cleaned = await storage.scratch_cleanup(session_id="sess-claim")
+        assert cleaned == 0
+        assert await storage.scratch_get("in_flight") is not None
+
 
 class TestWorkingMemoryIndexes:
     """Verify schema declares indexes that back scratch_list (session_id +

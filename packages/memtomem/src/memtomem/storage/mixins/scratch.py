@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from uuid import uuid4
 
 from memtomem.storage.base import WRITER_WAIT_S
 
@@ -31,7 +32,8 @@ class ScratchMixin:
         # rather than being refused at once (#3182).
         db = await self._get_db_after_wait(wait=WRITER_WAIT_S)
         row = db.execute(
-            "SELECT key, value, session_id, created_at, expires_at, promoted FROM working_memory WHERE key = ?",
+            "SELECT key, value, session_id, created_at, expires_at, promoted, claim_token "
+            "FROM working_memory WHERE key = ?",
             (key,),
         ).fetchone()
         if row is None:
@@ -43,6 +45,7 @@ class ScratchMixin:
             "created_at": row[3],
             "expires_at": row[4],
             "promoted": bool(row[5]),
+            "claimed": row[6] is not None,
         }
 
     async def scratch_list(self, session_id: str | None = None) -> list[dict]:
@@ -94,13 +97,15 @@ class ScratchMixin:
         total = 0
         with self._rolls_back_if_standalone(db):
             c1 = db.execute(
-                "DELETE FROM working_memory WHERE expires_at IS NOT NULL AND expires_at < ? AND promoted = 0",
+                "DELETE FROM working_memory WHERE expires_at IS NOT NULL AND expires_at < ? "
+                "AND promoted = 0 AND claim_token IS NULL",
                 (now,),
             )
             total += c1.rowcount
             if session_id:
                 c2 = db.execute(
-                    "DELETE FROM working_memory WHERE session_id = ? AND promoted = 0",
+                    "DELETE FROM working_memory WHERE session_id = ? "
+                    "AND promoted = 0 AND claim_token IS NULL",
                     (session_id,),
                 )
                 total += c2.rowcount
@@ -110,6 +115,42 @@ class ScratchMixin:
             # #1572 hazard (same fix as cleanup_old_sessions).
             self._commit_if_standalone(db)
         return total
+
+    async def scratch_claim(self, key: str, *, expected_value: str | None = None) -> str | None:
+        """Atomically claim an unpromoted, unclaimed working-memory row before writing.
+
+        Returns an opaque claim token when the row is claimed, or ``None`` if it
+        is missing, already promoted, already claimed, or replaced with a
+        different value (#4259).
+        """
+        token = uuid4().hex
+        db = self._get_db()
+        with self._rolls_back_if_standalone(db):
+            if expected_value is None:
+                cursor = db.execute(
+                    "UPDATE working_memory SET claim_token = ? "
+                    "WHERE key = ? AND promoted = 0 AND claim_token IS NULL",
+                    (token, key),
+                )
+            else:
+                cursor = db.execute(
+                    "UPDATE working_memory SET claim_token = ? "
+                    "WHERE key = ? AND value = ? AND promoted = 0 AND claim_token IS NULL",
+                    (token, key, expected_value),
+                )
+            self._commit_if_standalone(db)
+        return token if cursor.rowcount > 0 else None
+
+    async def scratch_release(self, key: str, *, token: str) -> bool:
+        """Release a working-memory claim held under ``token`` when no write landed."""
+        db = self._get_db()
+        with self._rolls_back_if_standalone(db):
+            cursor = db.execute(
+                "UPDATE working_memory SET claim_token = NULL WHERE key = ? AND claim_token = ?",
+                (key, token),
+            )
+            self._commit_if_standalone(db)
+        return cursor.rowcount > 0
 
     async def scratch_promote(self, key: str, *, expected_value: str | None = None) -> bool:
         """Mark a working memory entry as promoted.
@@ -122,10 +163,14 @@ class ScratchMixin:
         db = self._get_db()
         with self._rolls_back_if_standalone(db):
             if expected_value is None:
-                cursor = db.execute("UPDATE working_memory SET promoted = 1 WHERE key = ?", (key,))
+                cursor = db.execute(
+                    "UPDATE working_memory SET promoted = 1, claim_token = NULL WHERE key = ?",
+                    (key,),
+                )
             else:
                 cursor = db.execute(
-                    "UPDATE working_memory SET promoted = 1 WHERE key = ? AND value = ?",
+                    "UPDATE working_memory SET promoted = 1, claim_token = NULL "
+                    "WHERE key = ? AND value = ?",
                     (key, expected_value),
                 )
             self._commit_if_standalone(db)

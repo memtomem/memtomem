@@ -641,3 +641,54 @@ class TestCliAndWebAppendCancellation:
             )
         assert excinfo.value.status_code == 409
         assert target.read_text(encoding="utf-8").count("Web scratch body written once.") == 1
+
+    @pytest.mark.asyncio
+    async def test_web_scratch_promote_retry_while_append_running_returns_409(
+        self, bm25_only_components, monkeypatch
+    ):
+        from fastapi import HTTPException
+
+        from memtomem.tools import memory_writer
+        from memtomem.web.routes.scratch import promote_scratch
+        from memtomem.web.schemas.scratch import ScratchPromoteRequest
+
+        comp, mem_dir = bm25_only_components
+        target_a = mem_dir / "scratch-web-a.md"
+        target_b = mem_dir / "scratch-web-b.md"
+        await comp.storage.scratch_set("k-web-inflight", "Web scratch inflight body.")
+
+        worker = _HeldWorker(monkeypatch, memory_writer, "append_entry")
+        call = _CancelledCall(
+            promote_scratch(
+                "k-web-inflight",
+                ScratchPromoteRequest(file=str(target_a)),
+                storage=comp.storage,
+                config=comp.config,
+                index_engine=comp.index_engine,
+                search_pipeline=comp.search_pipeline,
+            ),
+            "task_cancel",
+        )
+        try:
+            assert await asyncio.to_thread(worker.entered.wait, 10)
+            call.cancel()
+            await asyncio.wait({call.task}, timeout=0.05)
+            assert not call.task.done()
+
+            with pytest.raises(HTTPException) as excinfo:
+                await promote_scratch(
+                    "k-web-inflight",
+                    ScratchPromoteRequest(file=str(target_b)),
+                    storage=comp.storage,
+                    config=comp.config,
+                    index_engine=comp.index_engine,
+                    search_pipeline=comp.search_pipeline,
+                )
+            assert excinfo.value.status_code == 409
+            assert "already in progress" in str(excinfo.value.detail)
+        finally:
+            worker.release.set()
+            await asyncio.gather(call.task, return_exceptions=True)
+
+        assert target_a.read_text(encoding="utf-8").count("Web scratch inflight body.") == 1
+        assert not target_b.exists()
