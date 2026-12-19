@@ -765,8 +765,9 @@ def test_windows_branch_withholds_taskkill_when_sidecar_becomes_deeply_nested(
 #
 # On POSIX the stop takes its target from ``web.pid``. While it pins the pid, the
 # Web UI can exit (emptying and unlinking ``web.pid``) and a replacement can lock a new
-# ``web.pid``, so re-probing ``web.pid`` right before each signal confirms the pinned
-# process still holds it.
+# ``web.pid``, so ``web.pid`` is re-probed right before each signal: it must still be
+# locked and still name the pinned pid and start token. (A replacement that has locked
+# the file but not yet rewritten it is not told apart by this.)
 
 
 def _posix_web_ui(
@@ -917,6 +918,52 @@ def test_posix_branch_withholds_signal_when_web_pid_reprobe_reports_mid_probe_ch
     assert result.exit_code == 1, result.output
     assert "No signal was sent" in result.output
     assert f"Could not confirm pid {live_helper.pid} against" in result.output
+
+
+@posix_only
+@pytest.mark.parametrize("reprobe", [1, 2], ids=["before-sigterm", "before-sigkill"])
+def test_posix_branch_rechecks_the_generation_after_each_web_pid_reprobe(
+    live_helper: subprocess.Popen[bytes],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    reprobe: int,
+) -> None:
+    """The pinned process stops being the recorded one while ``web.pid`` is re-probed:
+    the signal that re-probe gated is not sent (signalled by number, it could reach a
+    process that reused the pid)."""
+    from memtomem import _process_birth
+
+    _runtime, pid_file, _birth = _posix_web_ui(monkeypatch, tmp_path, live_helper)
+    sent, runs = _record_signals(monkeypatch)
+    monkeypatch.setattr(web_cmd, "_wait_for_pid_file_release", lambda _timeout: False)
+    real_probe = _liveness.probe_pid_file
+    real_recorded = _process_birth.is_recorded_process
+    calls: list[int] = []
+
+    def recorded(pid: int, birth: str | None) -> bool:
+        return len(calls) < reprobe and real_recorded(pid, birth)
+
+    def counting_probe(path: Path) -> _liveness.ServerState:
+        state = real_probe(path)
+        calls.append(1)
+        return state
+
+    def install_counting_probe() -> None:
+        monkeypatch.setattr(_liveness, "probe_pid_file", counting_probe)
+
+    monkeypatch.setattr(_process_birth, "is_recorded_process", recorded)
+    with _held(pid_file):
+        _before_the_pin(monkeypatch, install_counting_probe)
+        result = CliRunner().invoke(web, ["stop"])
+
+    assert runs == []
+    assert result.exit_code == 1, result.output
+    assert len(calls) >= reprobe
+    if reprobe == 1:
+        assert sent == []
+        assert "No signal was sent" in result.output
+    else:
+        assert sent == [(live_helper.pid, signal.SIGTERM)]
 
 
 # ── Linux: a process that exits after the check is not signalled by number (#3926) ──

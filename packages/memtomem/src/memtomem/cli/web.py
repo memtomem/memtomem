@@ -787,7 +787,9 @@ def _pid_file_still_names(pid_file: Path | None, pid: int, birth: str | None) ->
     On POSIX ``mm web stop`` takes its target from ``web.pid``. While it pins the
     pid, the holder can exit (emptying and unlinking ``web.pid``) and a replacement
     can lock a new ``web.pid``; re-probing confirms that *pid_file* is still locked
-    with the same pid and start token, with no probe error or mid-probe change.
+    with the same pid and start token, with no probe error or mid-probe change. It
+    does not say who holds the lock: a replacement that has locked the file but not
+    yet rewritten it still shows the old payload.
     """
     from memtomem.cli._liveness import probe_pid_file
 
@@ -989,7 +991,16 @@ def _web_stop() -> None:
                     handed_off = True
         else:
             # On Linux the signals go through the pidfd ``pinned_process`` opened before
-            # its check (#3926); elsewhere to the number.
+            # its check (#3926); elsewhere to the number. The re-probe above takes time,
+            # so the generation is checked again after it, right before each send:
+            # signalled by number, a pid that died and was reused during the re-probe
+            # would otherwise be another process.
+            if not target.still_recorded():
+                raise click.ClickException(
+                    f"pid {pid} exited or is no longer the process that recorded "
+                    f"{_shown(state.pid_file or _web_pid_file())} after it was checked. "
+                    "No signal was sent; run `mm web status`, then `mm web stop` again."
+                )
             try:
                 target.send_signal(signal.SIGTERM)
             except ProcessLookupError:
@@ -1008,7 +1019,7 @@ def _web_stop() -> None:
             ):
                 if not still_holder():
                     handed_off = True
-                else:
+                elif target.still_recorded():
                     try:
                         target.send_signal(signal.SIGKILL)
                     except ProcessLookupError:
