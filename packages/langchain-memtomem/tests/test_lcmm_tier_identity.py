@@ -1,9 +1,10 @@
 """#3268: a root is judged by the registered tier whose directory holds it.
 
-A shared tier registered inside a local one is spelled as the local tier, and a
-differently cased spelling of a registered tier that does not exist yet cannot
-be told apart from it. Opening a store at either is refused before anything is
-created.
+A shared tier registered inside a local one is judged by the shared tier, the
+deepest registered root that holds it (#3980): it opens as ``project_shared``
+with consent and is refused without it. A differently cased spelling of a
+registered tier that does not exist yet cannot be told apart from it, so opening
+a store there is refused. Neither refusal creates anything.
 """
 
 from __future__ import annotations
@@ -62,7 +63,7 @@ async def test_a_root_under_an_alias_of_an_absent_tier_is_refused(
 async def test_a_root_in_a_plain_shared_tier_still_opens_with_consent(
     isolated_home: Path, tmp_path: Path
 ) -> None:
-    """Positive control for the two refusals above."""
+    """Positive control for the refusals above."""
     tier = tmp_path / "proj" / ".memtomem" / "memories"
     tier.mkdir(parents=True)
     _register(isolated_home, tier)
