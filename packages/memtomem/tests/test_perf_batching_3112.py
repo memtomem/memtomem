@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
@@ -383,3 +385,75 @@ async def test_import_chunks_preserve_ids_prefetches_in_batch(
     assert set(preserved_rows) == set(preserved_ids)
     colliding_row = (await orig_batch([colliding_id]))[colliding_id]
     assert colliding_row.content == "Existing different body at colliding id"
+
+
+class _NonReentrantBackend:
+    """A backend with the entity and hold methods, no batch method, no ``_in_transaction``,
+    and a ``transaction()`` that refuses to nest."""
+
+    def __init__(self) -> None:
+        self.entries = 0
+        self.open = False
+        self.calls: list[tuple[str, str]] = []
+
+    @contextlib.asynccontextmanager
+    async def transaction(self, *, wait: float = 0.0):
+        if self.open:
+            raise RuntimeError("transaction() does not nest")
+        self.entries += 1
+        self.open = True
+        try:
+            yield
+        finally:
+            self.open = False
+
+    async def filter_persisted_chunk_ids(self, ids):
+        return set(ids)
+
+    async def upsert_entities(self, chunk_id, rows):
+        self.calls.append(("upsert", chunk_id))
+        return len(rows)
+
+    async def delete_entities_for_chunk(self, chunk_id):
+        self.calls.append(("delete", chunk_id))
+
+    async def hold_source(self, source, reason, *, as_stored=False):
+        self.calls.append((reason, str(source)))
+        return True
+
+    async def release_absence_hold(self, source):
+        self.calls.append(("release", str(source)))
+        return True
+
+
+@pytest.mark.asyncio
+async def test_entity_fallback_composes_with_a_caller_transaction_it_cannot_see(tmp_path: Path):
+    backend = _NonReentrantBackend()
+    named = _make_chunk("Meeting with Alice Johnson on 2026-01-05", source=tmp_path / "a.md")
+    plain = _make_chunk("nothing to extract here", source=tmp_path / "b.md")
+
+    async with backend.transaction():
+        written = await sync_entities_for_chunks(backend, [named, plain])
+
+    assert backend.entries == 1
+    assert written == 2
+    assert backend.calls == [("upsert", str(named.id)), ("delete", str(plain.id))]
+
+
+@pytest.mark.asyncio
+async def test_hold_orphans_composes_with_a_caller_transaction_it_cannot_see(tmp_path: Path):
+    backend = _NonReentrantBackend()
+    gone, unreachable = tmp_path / "gone.md", tmp_path / "unreachable.md"
+    result = OrphanScanResult(
+        total_sources=2,
+        first_pass_orphans=1,
+        confirmed_orphans=[gone],
+        unavailable_sources=[unreachable],
+    )
+
+    async with backend.transaction():
+        outcome = await hold_orphans(backend, result, SimpleNamespace(retain_missing_dirs=False))
+
+    assert backend.entries == 1
+    assert outcome.changed
+    assert backend.calls == [("scan_missing", str(gone)), ("scan_unavailable", str(unreachable))]

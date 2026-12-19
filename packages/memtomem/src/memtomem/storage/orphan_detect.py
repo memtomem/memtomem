@@ -284,7 +284,12 @@ async def hold_orphans(
             retained = [key for key in retained if key not in linked]
     changed = False
     if retained or missing or result.unavailable_sources:
-        use_txn = hasattr(storage, "transaction") and not getattr(storage, "_in_transaction", False)
+        # One transaction for the batch only where the backend says no transaction
+        # is open (SQLite's ``_in_transaction``). A backend that cannot say gets
+        # the per-call writes, outside any transaction of this function's own:
+        # its caller may hold one, and whether ``transaction()`` nests is not part
+        # of the backend contract.
+        use_txn = getattr(storage, "_in_transaction", None) is False
         txn = storage.transaction() if use_txn else contextlib.nullcontext()
         async with txn:
             for sf in retained:
