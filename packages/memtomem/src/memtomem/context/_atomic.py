@@ -69,6 +69,7 @@ __all__ = [
     "iter_installed_files",
     "link_or_copy_file",
     "memory_lock_path",
+    "observe_lock_contention",
     "ordered_detached_sources",
     "writable_memory_file_lock",
     "rename_no_replace",
@@ -107,6 +108,32 @@ this skip they would trip the next ``mm context update`` into
 ``reason="dirty"`` purely on the prior backup, refusing every future
 update until the user manually deletes the ``.bak``.
 """
+
+
+_lock_contention_hook: Callable[[Path], None] | None = None
+
+
+@contextmanager
+def observe_lock_contention(callback: Callable[[Path], None]) -> Iterator[None]:
+    """Invoke *callback(lock_path)* after each failed ``LOCK_EX | LOCK_NB`` poll.
+
+    Test seam for proving that two callers actually contended at the OS lock
+    primitive before the current holder releases. Refuses nesting so concurrent
+    observers cannot silently drop each other's callback.
+    """
+    global _lock_contention_hook
+    if _lock_contention_hook is not None:
+        raise RuntimeError("lock contention observer is already installed")
+    _lock_contention_hook = callback
+    try:
+        yield
+    finally:
+        _lock_contention_hook = None
+
+
+def _notify_lock_contention(lock_path: Path) -> None:
+    if _lock_contention_hook is not None:
+        _lock_contention_hook(lock_path)
 
 
 def _release_quietly(fp: IO[bytes], lock_path: Path) -> None:
@@ -151,7 +178,11 @@ def _close_quietly(fp: IO[bytes], lock_path: Path) -> None:
 
 @contextmanager
 def _file_lock(
-    lock_path: Path, *, timeout: float | None = None, create_parent: bool = True
+    lock_path: Path,
+    *,
+    timeout: float | None = None,
+    create_parent: bool = True,
+    prepare: Callable[[], None] | None = None,
 ) -> Iterator[None]:
     """Cross-process exclusive lock on a sidecar lockfile.
 
@@ -202,7 +233,12 @@ def _file_lock(
       unlock or to close on the way out. Both are still attempted and their
       failures logged; releasing the descriptor is what drops the lock, and
       the OS reclaims it even when ``close`` itself reports an error.
+
+    ``prepare`` runs before ``os.open`` when provided so callers can validate
+    or create the parent with stricter checks than ``mkdir(parents=True)``.
     """
+    if prepare is not None:
+        prepare()
     try:
         if create_parent:
             lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -267,6 +303,7 @@ def _file_lock(
                     # it at a holder that does not exist (#2229).
                     if not is_lock_contention(exc):
                         raise_lock_io_failure(exc, lock_path, label="file")
+                    _notify_lock_contention(lock_path)
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise TimeoutError(
@@ -457,7 +494,13 @@ def _intra_async_lock_for(lock_path: Path) -> asyncio.Lock:
 
 
 @asynccontextmanager
-async def async_file_lock(lock_path: Path, *, timeout: float) -> AsyncIterator[None]:
+async def async_file_lock(
+    lock_path: Path,
+    *,
+    timeout: float,
+    create_parent: bool = True,
+    prepare: Callable[[], None] | None = None,
+) -> AsyncIterator[None]:
     """Async, bounded, two-layer sidecar lock — the L2 primitive of the
     memory-file lock order above.
 
@@ -493,10 +536,17 @@ async def async_file_lock(lock_path: Path, *, timeout: float) -> AsyncIterator[N
 
     Memory-file callers whose span can run on a source whose parent directory
     is gone must take :func:`async_memory_file_lock` instead — this entry point
-    creates the parent, which is correct for a span that is about to write the
-    file and wrong for one that is only removing its index rows (#2346).
+    creates the parent by default, which is correct for a span that is about to
+    write the file and wrong for one that is only removing its index rows
+    (#2346). Pass ``create_parent=False`` with ``prepare`` when the parent must
+    be validated/created after acquiring the in-process guard (#4236).
     """
-    async with _sidecar_lock(lock_path, timeout=timeout, create_parent=True):
+    async with _sidecar_lock(
+        lock_path,
+        timeout=timeout,
+        create_parent=create_parent,
+        prepare=prepare,
+    ):
         yield
 
 
@@ -932,6 +982,7 @@ async def _sidecar_lock(
                     # Same split as :func:`_file_lock` (#2229) — see there.
                     if not is_lock_contention(exc):
                         raise_lock_io_failure(exc, lock_path, label="file")
+                    _notify_lock_contention(lock_path)
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise TimeoutError(

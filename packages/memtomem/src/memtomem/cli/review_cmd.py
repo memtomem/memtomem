@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import anyio
 import click
 
+from memtomem._settlement import settle_thread_write
 from memtomem.formation import DEFAULT_STALE_CLAIM_MINUTES
+
+logger = logging.getLogger(__name__)
 
 
 @click.group("review")
@@ -282,6 +287,7 @@ async def _decide(candidate_id: str, decision: str, reviewer: str, reason: str) 
                 raise click.ClickException("Candidate state changed concurrently")
             write_location = "the durable destination"
             append_note: str | None = None
+            appended_durable = False
             try:
                 if candidate["destination"] == "pinned":
                     block = PinnedContextStore(
@@ -322,7 +328,8 @@ async def _decide(candidate_id: str, decision: str, reviewer: str, reason: str) 
                         if refusal is not None:
                             raise click.ClickException(refusal.removeprefix("Error: "))
                         try:
-                            appended = await asyncio.to_thread(
+                            appended, cancelled = await settle_thread_write(
+                                "candidate approval append",
                                 append_entry,
                                 target,
                                 candidate["content"],
@@ -330,6 +337,9 @@ async def _decide(candidate_id: str, decision: str, reviewer: str, reason: str) 
                                 tags=["formation-approved", candidate["kind"]],
                                 judged=judged,
                             )
+                            appended_durable = True
+                            if cancelled is not None:
+                                raise cancelled
                         except SourceChangedError as exc:
                             # Nothing was written: the claim is released below, as
                             # for a preflight refusal.
@@ -389,11 +399,33 @@ async def _decide(candidate_id: str, decision: str, reviewer: str, reason: str) 
                             raise _WriteSettled(detail.removeprefix("Error: ") + suffix) from exc
             except _WriteSettled as exc:
                 raise click.ClickException(str(exc)) from exc
-            except asyncio.CancelledError:
-                await comp.storage.release_memory_candidate(candidate_id)
-                raise
-            except Exception:
-                await comp.storage.release_memory_candidate(candidate_id)
+            except (Exception, asyncio.CancelledError) as exc:
+                if appended_durable:
+                    quarantine_reason = (
+                        "Durable write landed before approval was cancelled; "
+                        "inspect the memory file and do not re-approve this candidate."
+                        if isinstance(exc, asyncio.CancelledError)
+                        else (
+                            f"Durable write landed before approval failed ({type(exc).__name__}); "
+                            "inspect the memory file and do not re-approve this candidate."
+                        )
+                    )
+                    with anyio.CancelScope(shield=True):
+                        try:
+                            _ = await comp.storage.mark_claimed_candidate_write_uncertain(
+                                candidate_id, actor="cli-approve", reason=quarantine_reason
+                            ) or await comp.storage.mark_memory_candidate_write_uncertain(
+                                candidate_id, actor="cli-approve", reason=quarantine_reason
+                            )
+                        except Exception:
+                            logger.warning(
+                                "Failed to quarantine candidate %s after write",
+                                candidate_id,
+                                exc_info=True,
+                            )
+                else:
+                    with anyio.CancelScope(shield=True):
+                        await comp.storage.release_memory_candidate(candidate_id)
                 raise
             if not await comp.storage.finalize_memory_candidate(candidate_id):
                 warning = (

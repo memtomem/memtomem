@@ -22,6 +22,7 @@ import logging
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
 
+from memtomem._settlement import drain_thread_write, settle_thread_write
 from memtomem.context import _atomic
 from memtomem.context._atomic import async_memory_file_lock
 from memtomem.errors import NamespaceResolutionError, StorageError
@@ -300,8 +301,10 @@ async def mutate_source_and_reindex(
         raise AssertionError("explain_read_only_span returned")
     mutation_completed = False
     try:
-        written = await asyncio.to_thread(mutate, pre_image)
+        written, cancelled = await settle_thread_write("memory rewrite", mutate, pre_image)
         mutation_completed = True
+        if cancelled is not None:
+            raise cancelled
         # The valve covers this edit only: bound to the judged file plus the
         # edit, and not forwarded when the rewrite read something else.
         valve_text = rewrite_valve_text(pre_image.data, written) if force_unsafe else None
@@ -344,7 +347,11 @@ async def mutate_source_and_reindex(
             # mutation that already landed and must still be rolled back.
             outcome = exc.outcome
         else:
-            outcome = await asyncio.to_thread(restore_pre_image_quietly, source_file, pre_image)
+            outcome, restore_cancelled = await drain_thread_write(
+                "memory rewrite rollback", restore_pre_image_quietly, source_file, pre_image
+            )
+            if restore_cancelled is not None:
+                raise restore_cancelled
         if isinstance(exc, PrivacyRejection):
             # The pre-image passed the preflight and its chunks are the ones in
             # the store; re-indexing it would only lift the hold just placed.

@@ -33,12 +33,20 @@ keeps an identifier such as ``"SyncPhaseError"`` unflagged.
 Text is classified by where it is published:
 
 * **public** — every ``str`` / ``bytes`` literal and f-string that is neither a
-  docstring nor a route path (below); the docstring of every function the running
-  app or MCP server publishes, read at test time from the mounted FastAPI routes
-  (``prod`` and ``dev`` modes) and the MCP tool registries
-  (:func:`_published_callables`); and the docstring of any class in
-  ``web/routes/`` (a pydantic model publishes its docstring);
-* **developer** — module docstrings and every other function or class docstring;
+  docstring nor a route path (below); the docstring of every MCP tool the
+  running server registers — the core tools on ``mcp`` and the
+  ``@register``-ed ``ACTIONS`` (:func:`_published_callables`); and the
+  effective OpenAPI document returned by ``create_app(mode=...).openapi()``
+  for ``prod`` and ``dev`` modes (:func:`_scan_openapi`), covering every
+  included operation's ``description``, explicit ``summary`` (when
+  ``route.summary`` is set rather than synthesized from the handler name),
+  parameter and response descriptions, ``info`` / ``tags`` descriptions, and
+  every component schema's ``description`` and property descriptions;
+* **developer** — module docstrings, un-published function docstrings, class
+  docstrings in the AST walk (published Pydantic schema docstrings are checked
+  through the OpenAPI document instead), and FastAPI route docstrings omitted
+  from OpenAPI (``include_in_schema=False``, overridden by ``description=``, or
+  text after ``\\f``);
 * **internal** — ``#`` comments, which are not in the AST at all.
 
 A route path is a frozen wire identifier, so the node written as one is not
@@ -63,13 +71,16 @@ dropped; one that reaches past it, and the rest of the value, are still matched.
 memory import/export modules whole — "Import" is their own feature's verb.
 
 **Limits, stated honestly.** A green run means no pattern in
-:data:`_STALE_ACTION_COPY` matches public text under the scan roots, and
-:data:`_TOKEN_START_LABEL` matches at no token start of such text, outside an
-exempt span (the real trees carry one match per site exemption). It does not
-prove the trees are free of Sync/Import copy: a spelling no pattern names still
-passes (the hyphen patterns name ``re-``/``reverse-`` and ``<word>-import``, not
-every compound), ``web/schemas/`` is not walked, a file in
-:data:`_OTHER_FEATURE_FILES` is not read at all.
+:data:`_STALE_ACTION_COPY` matches public text under the scan roots or in the
+effective ``prod``/``dev`` OpenAPI documents, and :data:`_TOKEN_START_LABEL`
+matches at no token start of AST public text, outside an exempt span (the real
+trees carry one match per site exemption and one OpenAPI match for
+``ContextImportNeedsConfirmation`` pending `#3645`). It does not prove the
+trees are free of Sync/Import copy: a spelling no pattern names still passes
+(the hyphen patterns name ``re-``/``reverse-`` and ``<word>-import``, not every
+compound), ``web/schemas/`` is policed only through the OpenAPI document
+rather than AST-walked, and a file in :data:`_OTHER_FEATURE_FILES` is not read
+at all (its OpenAPI operations are skipped too).
 
 A label glued to a following word is caught only at a token start of a
 concatenated literal, and only before an ASCII capital ``A``–``Z``: written as
@@ -85,16 +96,14 @@ t-string does not parse. The token-start check errs toward flagging a
 concatenation whose token starts with an identifier (``"SyncPhaseError"
 " raised"``).
 
-The checks also err toward flagging in one place: a mounted route's whole
-docstring and every class docstring under ``web/routes/`` count as public,
-though FastAPI publishes less (``include_in_schema=False``, an explicit
-``description=``, text after ``\\f``, classes that are not schema models).
-Such docstrings exist; none is flagged today.
+FastAPI's auto-generated ``summary`` (synthesized from the Python handler's
+``__name__`` when ``route.summary is None``) is treated as an identifier rather
+than human copy; an explicit ``summary=`` on a route is checked in both the
+AST and OpenAPI scans.
 
-A function's docstring counts as published only when that function is
-mounted or registered: a route module the app never includes, or a tool the
-server never registers, is read as developer text. A published callable whose
-definition the walk cannot find fails
+An MCP tool's docstring counts as published only when that tool is registered:
+a tool the server never registers is read as developer text. A published MCP
+callable whose definition the walk cannot find fails
 :func:`test_every_published_callable_is_found_by_the_walk`, and a tool
 decorator that hides the function (no ``functools.wraps``) fails
 :func:`test_published_callables_reads_the_live_registries`, instead of quietly
@@ -113,10 +122,10 @@ import textwrap
 import tokenize
 import types
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
-from typing import Any
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -307,42 +316,216 @@ class ScanReport:
 
 
 def _published_callables() -> frozenset[tuple[str, str]]:
-    """``(module, __qualname__)`` of every function the product publishes.
+    """``(module, __qualname__)`` of every MCP tool callable the server publishes.
 
     Read from the running registries rather than from decorators in source:
-    every route ``create_app`` mounts in ``prod`` and ``dev`` mode (its
-    docstring becomes the OpenAPI description) and every MCP tool — the core
-    tools registered straight on ``mcp`` and the ``@register``-ed ``ACTIONS``
-    (their docstrings become tool descriptions and ``mem_do`` help). A
-    wrapper made with ``functools.wraps`` carries the defining function's
-    ``__module__`` and ``__qualname__``; without it the registries do not name
-    the defining function, and the registry tests below fail.
+    the core tools registered straight on ``mcp`` and the ``@register``-ed
+    ``ACTIONS`` (their docstrings become tool descriptions and ``mem_do``
+    help). A wrapper made with ``functools.wraps`` carries the defining
+    function's ``__module__`` and ``__qualname__``; without it the registries
+    do not name the defining function, and the registry tests below fail.
 
-    The route walk follows ``original_router`` the way
-    ``tests/test_web_invariants_registry.py`` does; ``_tool_manager`` is
-    FastMCP-private, the coupling ``tests/test_server_instructions.py`` accepts.
+    ``_tool_manager`` is FastMCP-private, the coupling
+    ``tests/test_server_instructions.py`` accepts. FastAPI routes and schemas
+    are checked separately against the effective OpenAPI document in
+    :func:`_scan_openapi`.
     """
-    from starlette.routing import Route
-
     from memtomem.server import mcp
     from memtomem.server.tool_registry import ACTIONS
-    from memtomem.web.app import create_app
-
-    def walk(routes: list[object]) -> Iterator[Route]:
-        for route in routes:
-            if isinstance(route, Route):
-                yield route
-            elif hasattr(route, "original_router"):
-                yield from walk(route.original_router.routes)
-            elif hasattr(route, "routes"):
-                yield from walk(route.routes)
 
     fns: list[Any] = []
-    for mode in ("prod", "dev"):
-        fns.extend(r.endpoint for r in walk(create_app(lifespan=None, mode=mode).routes))
     fns.extend(tool.fn for tool in mcp._tool_manager.list_tools())
     fns.extend(info.fn for info in ACTIONS.values())
     return frozenset((fn.__module__, fn.__qualname__) for fn in fns)
+
+
+@dataclass(frozen=True)
+class _OpenApiExemption:
+    """One exact substring, exempt only at one OpenAPI surface location."""
+
+    location: str
+    text: str
+    reason: str
+
+
+_OPENAPI_EXEMPTIONS = (
+    _OpenApiExemption(
+        "schema:ContextImportNeedsConfirmation.description",
+        "Unconfirmed user-tier import",
+        "schema description in web/schemas/context.py pending copy decision (#3645)",
+    ),
+)
+
+
+@dataclass(frozen=True)
+class OpenApiOffence:
+    location: str
+    pattern: str
+
+    def __str__(self) -> str:
+        return f"{self.location}: [{self.pattern}]"
+
+
+@dataclass
+class OpenApiReport:
+    offences: list[OpenApiOffence] = field(default_factory=list)
+    operations: int = 0
+    excluded_operations: int = 0
+    schemas: int = 0
+    texts_checked: int = 0
+    exemption_hits: Counter[_OpenApiExemption] = field(default_factory=Counter)
+
+
+def _walk_mounted_routes(routes: list[object], prefix: str = "") -> Iterator[tuple[str, Any]]:
+    """Yield ``(full_path, route)`` for mounted Starlette/FastAPI routes."""
+    from starlette.routing import Route
+
+    for route in routes:
+        if isinstance(route, Route):
+            yield prefix + getattr(route, "path_format", route.path), route
+        elif hasattr(route, "original_router"):
+            ctx_prefix = getattr(getattr(route, "include_context", None), "prefix", "")
+            yield from _walk_mounted_routes(route.original_router.routes, prefix + ctx_prefix)
+        elif hasattr(route, "routes"):
+            yield from _walk_mounted_routes(route.routes, prefix + getattr(route, "prefix", ""))
+
+
+def _openapi_exempt_spans(
+    value: str,
+    location: str,
+    span_exemptions: tuple[re.Pattern[str], ...],
+    openapi_exemptions: tuple[_OpenApiExemption, ...],
+) -> list[tuple[int, int, _OpenApiExemption | None]]:
+    spans: list[tuple[int, int, _OpenApiExemption | None]] = []
+    for rx in span_exemptions:
+        spans.extend((*m.span(), None) for m in rx.finditer(value))
+    for site in openapi_exemptions:
+        if site.location == location:
+            start = value.find(site.text)
+            while start != -1:
+                spans.append((start, start + len(site.text), site))
+                start = value.find(site.text, start + 1)
+    return spans
+
+
+def _collect_openapi_texts(
+    app: Any,
+    excluded_modules: frozenset[str],
+    report: OpenApiReport,
+    seen_ops: set[tuple[str, str]],
+    seen_schemas: set[str],
+) -> Iterator[tuple[str, str]]:
+    """Extract published ``(location, text)`` pairs from one FastAPI app's OpenAPI spec."""
+    from fastapi.routing import APIRoute
+
+    route_by_key: dict[tuple[str, str], APIRoute] = {}
+    for full_path, route in _walk_mounted_routes(app.routes):
+        if isinstance(route, APIRoute) and route.include_in_schema:
+            for method in route.methods or ():
+                route_by_key[(full_path, method.lower())] = route
+
+    spec = app.openapi()
+    info = spec.get("info")
+    if isinstance(info, dict):
+        for field_name in ("title", "description"):
+            val = info.get(field_name)
+            if isinstance(val, str) and val:
+                yield f"info.{field_name}", val
+
+    for tag in spec.get("tags") or ():
+        if isinstance(tag, dict):
+            val = tag.get("description")
+            if isinstance(val, str) and val:
+                yield f"tag:{tag.get('name', '<unnamed>')}.description", val
+
+    for path, methods in (spec.get("paths") or {}).items():
+        if not isinstance(methods, dict):
+            continue
+        for method, op in methods.items():
+            if not isinstance(op, dict):
+                continue
+            key = (path, method.lower())
+            assert key in route_by_key, f"OpenAPI operation missing mounted APIRoute: {key}"
+            route = route_by_key[key]
+            if route.endpoint.__module__ in excluded_modules:
+                if key not in seen_ops:
+                    seen_ops.add(key)
+                    report.excluded_operations += 1
+                continue
+            if key not in seen_ops:
+                seen_ops.add(key)
+                report.operations += 1
+            op_loc = f"{method.upper()} {path}"
+            desc = op.get("description")
+            if isinstance(desc, str) and desc:
+                yield f"{op_loc} description", desc
+            # Auto-generated summary is synthesized from route.name (Python identifier);
+            # only an explicit summary= carries human-authored copy.
+            if route.summary is not None:
+                summary = op.get("summary")
+                if isinstance(summary, str) and summary:
+                    yield f"{op_loc} summary", summary
+            for param in op.get("parameters") or ():
+                if isinstance(param, dict):
+                    pdesc = param.get("description")
+                    if isinstance(pdesc, str) and pdesc:
+                        yield f"{op_loc} param:{param.get('name', '<unnamed>')}", pdesc
+            for status, resp in (op.get("responses") or {}).items():
+                if isinstance(resp, dict):
+                    rdesc = resp.get("description")
+                    if isinstance(rdesc, str) and rdesc:
+                        yield f"{op_loc} response:{status}", rdesc
+
+    schemas = (spec.get("components") or {}).get("schemas") or {}
+    for schema_name, schema in schemas.items():
+        if not isinstance(schema, dict):
+            continue
+        if schema_name not in seen_schemas:
+            seen_schemas.add(schema_name)
+            report.schemas += 1
+        sdesc = schema.get("description")
+        if isinstance(sdesc, str) and sdesc:
+            yield f"schema:{schema_name}.description", sdesc
+        for prop_name, prop in (schema.get("properties") or {}).items():
+            if isinstance(prop, dict):
+                pdesc = prop.get("description")
+                if isinstance(pdesc, str) and pdesc:
+                    yield f"schema:{schema_name}.{prop_name}.description", pdesc
+
+
+def _scan_openapi(
+    apps: Sequence[Any],
+    *,
+    patterns: tuple[str, ...] = _STALE_ACTION_COPY,
+    span_exemptions: tuple[re.Pattern[str], ...] = _SPAN_EXEMPTIONS,
+    openapi_exemptions: tuple[_OpenApiExemption, ...] = _OPENAPI_EXEMPTIONS,
+    other_feature_files: frozenset[str] | set[str] = frozenset(_OTHER_FEATURE_FILES),
+) -> OpenApiReport:
+    report = OpenApiReport()
+    excluded_modules = frozenset(_dotted(relpath) for relpath in other_feature_files)
+    compiled = [(p, re.compile(p)) for p in patterns]
+    seen_texts: set[tuple[str, str]] = set()
+    seen_ops: set[tuple[str, str]] = set()
+    seen_schemas: set[str] = set()
+
+    for app in apps:
+        for location, value in _collect_openapi_texts(
+            app, excluded_modules, report, seen_ops, seen_schemas
+        ):
+            if (location, value) in seen_texts:
+                continue
+            seen_texts.add((location, value))
+            report.texts_checked += 1
+            exempt = _openapi_exempt_spans(value, location, span_exemptions, openapi_exemptions)
+            for _start, _end, site in exempt:
+                if site is not None:
+                    report.exemption_hits[site] += 1
+            for pattern, rx in compiled:
+                for m in rx.finditer(value):
+                    if not any(s <= m.start() and m.end() <= e for s, e, _ in exempt):
+                        report.offences.append(OpenApiOffence(location, pattern))
+                        break
+    return report
 
 
 def _dotted(relpath: str) -> str:
@@ -490,9 +673,11 @@ def _public_literals(
         # A docstring sits in its owner's body, so *qual* is the owner's qualname.
         if isinstance(owner, _FuncDef) and (module, qual) not in endpoints:
             continue
-        if isinstance(owner, ast.ClassDef) and not relpath.startswith("web/routes/"):
-            continue
-        if isinstance(owner, ast.Module) or id(node) in not_top_level or id(node) in route_paths:
+        if (
+            isinstance(owner, ast.Module | ast.ClassDef)
+            or id(node) in not_top_level
+            or id(node) in route_paths
+        ):
             continue
         if isinstance(node, ast.JoinedStr) or (
             isinstance(node, ast.Constant) and isinstance(node.value, str | bytes)
@@ -753,10 +938,30 @@ def real_scan(published: frozenset[tuple[str, str]]) -> ScanReport:
     return _scan(endpoints=published)
 
 
-def test_no_stale_sync_import_action_copy_remains(real_scan: ScanReport) -> None:
-    """No public text under the scan roots carries Sync/Import *action* copy."""
+@pytest.fixture(scope="module")
+def openapi_apps() -> tuple[Any, Any]:
+    from memtomem.web.app import create_app
+
+    return (
+        create_app(lifespan=None, mode="prod"),
+        create_app(lifespan=None, mode="dev"),
+    )
+
+
+@pytest.fixture(scope="module")
+def real_openapi_scan(openapi_apps: tuple[Any, Any]) -> OpenApiReport:
+    return _scan_openapi(openapi_apps)
+
+
+def test_no_stale_sync_import_action_copy_remains(
+    real_scan: ScanReport, real_openapi_scan: OpenApiReport
+) -> None:
+    """No public text under the scan roots or OpenAPI specs carries Sync/Import *action* copy."""
     assert not real_scan.offences, "stale action copy:\n" + "\n".join(
         str(o) for o in real_scan.offences
+    )
+    assert not real_openapi_scan.offences, "stale OpenAPI copy:\n" + "\n".join(
+        str(o) for o in real_openapi_scan.offences
     )
 
 
@@ -770,41 +975,65 @@ def test_scan_reaches_every_root_and_former_module(real_scan: ScanReport) -> Non
     assert not missing, f"scan no longer reaches {sorted(missing)}"
 
 
-def test_each_site_exemption_fires_exactly_once(real_scan: ScanReport) -> None:
+def test_openapi_scan_reaches_operations_and_schemas(real_openapi_scan: OpenApiReport) -> None:
+    """Floors well under today's counts, so an empty OpenAPI document cannot pass."""
+    assert real_openapi_scan.operations > 100, real_openapi_scan
+    assert real_openapi_scan.schemas > 100, real_openapi_scan
+    assert real_openapi_scan.excluded_operations >= 1, real_openapi_scan
+    assert real_openapi_scan.texts_checked > 200, real_openapi_scan
+
+
+def test_each_site_exemption_fires_exactly_once(
+    real_scan: ScanReport, real_openapi_scan: OpenApiReport
+) -> None:
     """A site exemption that matches nothing is stale; one that matches twice
     — two literals, or twice in one — is wider than the text it was written for."""
     for site in _SITE_EXEMPTIONS:
         assert real_scan.site_hits[site] == 1, (site, real_scan.site_hits[site])
+    for oa_site in _OPENAPI_EXEMPTIONS:
+        assert real_openapi_scan.exemption_hits[oa_site] == 1, (
+            oa_site,
+            real_openapi_scan.exemption_hits[oa_site],
+        )
 
 
 def test_every_published_callable_is_found_by_the_walk(
-    published: frozenset[tuple[str, str]], real_scan: ScanReport
+    published: frozenset[tuple[str, str]],
+    real_scan: ScanReport,
+    openapi_apps: tuple[Any, Any],
 ) -> None:
-    """Each mounted route and registered tool under the scan roots matches a
-    def the walk saw, so its docstring was classified, not skipped.
+    """Each registered MCP tool under the scan roots matches a def the walk saw,
+    and every mounted web route lives under a scan root or ``web/app.py``.
 
-    Every published callable must come from a scan root, ``web/app.py`` or
-    FastAPI itself (its ``openapi.json`` handler). A published function
-    defined anywhere else is outside the walk, so its docstring would go
-    unread; a new one fails here until the roots or this list say why.
+    A published MCP function defined outside the scan roots would have its
+    docstring go unread; a mounted web route module outside ``web/routes/``
+    would have its non-docstring literals go unread.
     """
     prefixes = tuple(_dotted(root + "/x.py").removesuffix("x") for root in _SCAN_ROOTS)
     excluded = {_dotted(relpath) for relpath in _OTHER_FEATURE_FILES}
-    outside = sorted(
-        m
-        for m, _ in published
-        if not m.startswith(prefixes) and m != "memtomem.web.app" and m != "fastapi.applications"
-    )
-    assert not outside, f"published from outside the scan roots: {outside}"
+    outside = sorted(m for m, _ in published if not m.startswith(prefixes))
+    assert not outside, f"published MCP callable outside the scan roots: {outside}"
     in_roots = {(m, q) for m, q in published if m.startswith(prefixes) and m not in excluded}
     missing = sorted(in_roots - real_scan.defs)
     assert not missing, f"published but not found by the walk: {missing}"
     per_root = Counter(
         next(r for r in _SCAN_ROOTS if m.startswith(_dotted(r))) for m, _ in in_roots
     )
-    # Floors, well under today's counts, so an empty registry cannot pass.
-    assert per_root["web/routes"] > 100, per_root
+    # Floor well under today's count, so an empty registry cannot pass.
     assert per_root["server/tools"] > 50, per_root
+
+    route_modules = {
+        route.endpoint.__module__
+        for app in openapi_apps
+        for _path, route in _walk_mounted_routes(app.routes)
+    }
+    web_prefix = _dotted("web/routes/x.py").removesuffix("x")
+    outside_web = sorted(
+        m
+        for m in route_modules
+        if not m.startswith(web_prefix) and m != "memtomem.web.app" and m != "fastapi.applications"
+    )
+    assert not outside_web, f"mounted web route outside web/routes: {outside_web}"
 
 
 def test_other_feature_files_exist() -> None:
@@ -1161,14 +1390,14 @@ def test_scan_flags_planted_shape(
             id="tool",
         ),
         pytest.param(
-            _ROUTE,
+            _TOOL,
             'class Api:\n    async def x(self):\n        """Sync the skills."""\n',
             "Api.x",
             3,
             id="method",
         ),
         pytest.param(
-            _ROUTE,
+            _TOOL,
             'def mount():\n    async def x():\n        """Sync the skills."""\n',
             "mount.<locals>.x",
             3,
@@ -1233,32 +1462,181 @@ def test_walk_qualnames_match_cpython() -> None:
 
 def test_published_callables_reads_the_live_registries(
     published: frozenset[tuple[str, str]],
+    openapi_apps: tuple[Any, Any],
 ) -> None:
-    """Spot-checks with one witness per registry: a decorated route, a route
-    registered with ``add_api_route`` in another module, a core MCP tool and a
-    ``@register``-ed action."""
+    """Spot-checks with one witness per registry: a core MCP tool, a
+    ``@register``-ed action, and the ``prod`` / ``dev`` OpenAPI specs."""
     from memtomem.server import mcp
     from memtomem.server.tool_registry import ACTIONS
-    from memtomem.web.routes import context_skills
 
-    # Defined in ``namespaces``, mounted by ``namespaces_read.add_api_route``.
-    assert ("memtomem.web.routes.namespaces", "list_namespaces") in published
-    # Mounted only in ``dev`` mode (``_DEV_ONLY_ROUTERS``).
-    assert ("memtomem.web.routes.namespaces", "delete_namespace") in published
-    assert ("memtomem.web.routes.context_skills", "import_skill_to_user") in published
-    assert hasattr(context_skills, "import_skill_to_user")
     core = {t.name for t in mcp._tool_manager.list_tools()}
     assert "mem_search" in core
     assert ("memtomem.server.tools.search", "mem_search") in published
     assert "context_detect" in ACTIONS
     assert ("memtomem.server.tools.context", "mem_context_detect") in published
 
+    prod_spec = openapi_apps[0].openapi()
+    dev_spec = openapi_apps[1].openapi()
+    assert "get" in prod_spec["paths"]["/api/namespaces"]
+    assert "/api/namespaces/{namespace}" in dev_spec["paths"]
+    assert "delete" in dev_spec["paths"]["/api/namespaces/{namespace}"]
+    assert "post" in prod_spec["paths"]["/api/context/skills/{name}/import-to-user"]
+    schemas = prod_spec["components"]["schemas"]
+    assert "PullApplyRequest" in schemas
+    assert "ContextImportNeedsConfirmation" in schemas
 
-def test_class_docstrings_are_public_only_under_web_routes(tmp_path: Path) -> None:
-    source = 'class Report:\n    """Sync report for one runtime."""\n'
-    assert _found(tmp_path / "a", {_ROUTE: source}) == {(_ROUTE, 2, r"Sync(ed)?(?!\w)")}
+
+def test_class_docstrings_are_not_public_in_ast_scan(tmp_path: Path) -> None:
+    """Class docstrings are developer text in the AST scan; published Pydantic
+    model docstrings are policed through :func:`_scan_openapi` instead."""
+    source = 'class _LockHelper:\n    """Sync helper for one runtime."""\n'
+    assert _found(tmp_path / "a", {_ROUTE: source}) == set()
     assert _found(tmp_path / "b", {_ENGINE: source}) == set()
     assert _found(tmp_path / "c", {_TOOL: source}) == set()
+
+
+def test_openapi_planted_negatives_pass() -> None:
+    """Planted FastAPI cases that are NOT published into OpenAPI must pass:
+    ``include_in_schema=False``, ``description=`` overriding a stale docstring,
+    text after ``\\f``, private helper classes, and auto-generated summaries."""
+    from fastapi import APIRouter, FastAPI
+    from pydantic import BaseModel
+
+    class _PrivateLockHelper:
+        """Sync lock helper not published in OpenAPI."""
+
+    class HiddenSchema(BaseModel):
+        """Sync payload used only by a hidden route."""
+
+        x: str
+
+    router = APIRouter()
+
+    @router.get("/hidden", include_in_schema=False)
+    async def hidden_route() -> dict[str, str]:
+        """Sync skills from runtime."""
+        return {}
+
+    @router.get("/hidden-with-schema", include_in_schema=False, response_model=HiddenSchema)
+    async def hidden_schema_route() -> dict[str, str]:
+        """Push cleanly."""
+        return {"x": "ok"}
+
+    @router.post("/overridden", description="Push skills to runtime.")
+    async def overridden_route() -> dict[str, str]:
+        """Sync skills from runtime."""
+        return {}
+
+    @router.post("/formfeed")
+    async def formfeed_route() -> dict[str, str]:
+        """Push skills to runtime.
+
+        \f
+        Internal implementation note: Sync skills from runtime.
+        """
+        return {}
+
+    @router.post("/auto-summary")
+    async def sync_skills() -> dict[str, str]:
+        """Push skills to runtime."""
+        return {}
+
+    app = FastAPI()
+    app.include_router(router, prefix="/api")
+    _ = _PrivateLockHelper()
+    report = _scan_openapi([app])
+    assert report.offences == []
+    assert report.operations == 3
+    assert report.schemas == 0
+
+
+def test_openapi_planted_positives_fail() -> None:
+    """Published OpenAPI operation descriptions, explicit summaries, query
+    descriptions, and component schema descriptions with stale copy fail."""
+    from fastapi import APIRouter, FastAPI, Query
+    from pydantic import BaseModel
+
+    class PublishedReport(BaseModel):
+        """Sync report for one runtime."""
+
+        ok: bool
+
+    router = APIRouter()
+
+    @router.get("/from-docstring", response_model=PublishedReport)
+    async def from_docstring() -> dict[str, bool]:
+        """Sync skills from runtime."""
+        return {"ok": True}
+
+    @router.post("/from-description", description="Import skills from runtime.")
+    async def from_description() -> dict[str, str]:
+        """Push skills cleanly."""
+        return {}
+
+    @router.post("/from-summary", summary="Sync skills")
+    async def from_summary() -> dict[str, str]:
+        """Push skills cleanly."""
+        return {}
+
+    @router.get("/from-param")
+    async def from_param(
+        tier: str = Query("user", description="the tier to import into"),
+    ) -> dict[str, str]:
+        """Push skills cleanly."""
+        return {"tier": tier}
+
+    app = FastAPI()
+    app.include_router(router, prefix="/api")
+    report = _scan_openapi([app])
+    by_loc = {(o.location, o.pattern) for o in report.offences}
+    assert ("GET /api/from-docstring description", r"Sync(ed)?(?!\w)") in by_loc
+    assert ("POST /api/from-description description", r"Import(ed)?(?!\w)") in by_loc
+    assert ("POST /api/from-summary summary", r"Sync(ed)?(?!\w)") in by_loc
+    assert ("GET /api/from-param param:tier", r"tier to import into") in by_loc
+    assert ("schema:PublishedReport.description", r"Sync(ed)?(?!\w)") in by_loc
+
+
+def test_openapi_excludes_other_feature_module_operations() -> None:
+    from fastapi import FastAPI
+
+    app = FastAPI()
+
+    @app.post("/api/other")
+    async def other_route() -> dict[str, str]:
+        """Import chunks from bundle."""
+        return {}
+
+    other_route.__module__ = "memtomem.web.routes.planted_other"
+    unexcluded = _scan_openapi([app], other_feature_files=frozenset())
+    assert [(o.location, o.pattern) for o in unexcluded.offences] == [
+        ("POST /api/other description", r"Import(ed)?(?!\w)")
+    ]
+    excluded = _scan_openapi([app], other_feature_files=frozenset({"web/routes/planted_other.py"}))
+    assert excluded.offences == []
+    assert excluded.excluded_operations == 1
+
+
+def test_openapi_exemption_is_scoped_to_location_and_text() -> None:
+    from fastapi import FastAPI
+
+    app = FastAPI()
+
+    @app.get("/one")
+    async def route_one() -> dict[str, str]:
+        """Unconfirmed user-tier import."""
+        return {}
+
+    @app.get("/two")
+    async def route_two() -> dict[str, str]:
+        """Unconfirmed user-tier import."""
+        return {}
+
+    exemption = _OpenApiExemption("GET /one description", "Unconfirmed user-tier import", "planted")
+    report = _scan_openapi([app], openapi_exemptions=(exemption,))
+    assert report.exemption_hits[exemption] == 1
+    assert [(o.location, o.pattern) for o in report.offences] == [
+        ("GET /two description", r"-tier import\b")
+    ]
 
 
 # Every path below carries ``reverse-sync``, so a path that is read is reported.
