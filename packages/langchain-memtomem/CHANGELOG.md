@@ -13,13 +13,19 @@ All notable changes to `langchain-memtomem` are recorded here. The format follow
   `<0.8`, which kept langchain-memtomem 0.2.2 from installing beside memtomem 0.8.0. The
   floor is unchanged.
 - **With memtomem 0.8.0, a root in a shared tier registered inside a local tier opens as
-  `project_shared`.** memtomem 0.7.18 and earlier refused such a root with
-  `TierWouldNotRoundTrip`, with or without `confirm_project_shared=True`. memtomem 0.8.0
-  judges it by the deepest registered tier that holds it (#3980), so
-  `MemtomemPipelineStore.open(..., confirm_project_shared=True)` opens it as
-  `project_shared`; without that confirmation it is still refused, and nothing is created.
-  A root under a differently cased spelling of a registered tier that does not exist yet is
-  still refused.
+  `project_shared`, with consent.** What such a root does depends on the memtomem installed
+  beside this package:
+  - 0.7.9 to 0.7.16 judge it as the local tier, so it opens without
+    `confirm_project_shared=True`;
+  - 0.7.17 and 0.7.18 refuse it with `TierWouldNotRoundTrip`, with or without that
+    confirmation (#3268);
+  - 0.8.0 judges it by the deepest registered tier that holds it (#3980), so
+    `MemtomemPipelineStore.open(..., confirm_project_shared=True)` opens it as
+    `project_shared`, and without the confirmation it is refused and nothing is created.
+
+  From 0.7.17 on, a root under a differently cased spelling of a registered tier that does
+  not exist yet is refused as well. Keep memtomem at 0.8.0 or later where a shared tier sits
+  inside a local one.
 
 ## [0.2.2] — 2026-12-14
 
