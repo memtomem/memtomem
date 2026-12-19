@@ -255,8 +255,8 @@ class SourceRelinkedError(RetryableError):
     Raised between the read and a write, or before any byte is read when a
     source with no inode cannot be opened under the path the pass judged
     (#4206). A path that was already a link when it was judged is indexed
-    through the link, as before, as long as the link still resolves to the
-    same file; retargeted meanwhile, it is refused like any other relink.
+    through the link, as before; a change to its resolution that the pass
+    sees is refused like any other relink.
     """
 
 
