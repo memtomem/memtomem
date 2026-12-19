@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -27,6 +28,13 @@ ENTITY_BACKFILL_DONE = "done"
 ENTITY_BACKFILL_STALE = "stale"
 
 
+_INSERT_ENTITIES_SQL = (
+    "INSERT INTO chunk_entities (chunk_id, entity_type, entity_value, "
+    "confidence, position, created_at) VALUES (?, ?, ?, ?, ?, ?) "
+    "ON CONFLICT(chunk_id, entity_type, entity_value COLLATE NOCASE) DO NOTHING"
+)
+
+
 class EntityMixin:
     """Mixin providing entity extraction storage methods.
 
@@ -35,26 +43,31 @@ class EntityMixin:
     compose under the backend's ``transaction()`` context manager.
     """
 
-    async def upsert_entities(self, chunk_id: str, entities: list[dict]) -> int:
-        """Insert entities for a chunk. Replaces existing entities if any."""
-        if not entities:
+    async def _replace_entities_batch(
+        self, chunk_entities: Sequence[tuple[str, list[dict]]], *, op_name: str
+    ) -> int:
+        if not chunk_entities:
             return 0
         db = self._get_db()
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
 
         # Build params before touching the DB: a malformed entity dict (missing a
         # required key) must raise BEFORE the DELETE, never mid-transaction (#1572).
-        rows = [
-            (
-                chunk_id,
-                e["entity_type"],
-                e["entity_value"],
-                e.get("confidence", 1.0),
-                e.get("position", 0),
-                now,
-            )
-            for e in entities
-        ]
+        chunk_ids: list[str] = []
+        rows: list[tuple[str, str, str, float, int, str]] = []
+        for chunk_id, entities in chunk_entities:
+            chunk_ids.append(chunk_id)
+            for e in entities:
+                rows.append(
+                    (
+                        chunk_id,
+                        e["entity_type"],
+                        e["entity_value"],
+                        e.get("confidence", 1.0),
+                        e.get("position", 0),
+                        now,
+                    )
+                )
 
         try:
             # The rollback itself lives in the context manager (#2167), which
@@ -62,30 +75,45 @@ class EntityMixin:
             # ``except`` below stays for the ``StorageError`` translation that
             # callers of this method match on.
             with self._rolls_back_if_standalone(db):
-                # Overwrite mode: replace this chunk's entities atomically.
-                db.execute("DELETE FROM chunk_entities WHERE chunk_id = ?", (chunk_id,))
-                # Targeted conflict clause, not ``INSERT OR IGNORE`` (#2145): two
-                # rows differing only in the case of ``entity_value`` are one
-                # mention as far as ``idx_entities_unique`` — and the Stage-7b
-                # boost, which matches ``COLLATE NOCASE`` — are concerned, so the
-                # second is dropped rather than raising mid-transaction. Naming the
-                # conflict target keeps *only* that collision silent: ``OR IGNORE``
-                # would swallow a ``NOT NULL`` violation too, and since the DELETE
-                # above has already run, a malformed row would then leave the chunk
-                # with fewer entities than it had and no error to say so.
-                cur = db.executemany(
-                    "INSERT INTO chunk_entities (chunk_id, entity_type, entity_value, "
-                    "confidence, position, created_at) VALUES (?, ?, ?, ?, ?, ?) "
-                    "ON CONFLICT(chunk_id, entity_type, entity_value COLLATE NOCASE) DO NOTHING",
-                    rows,
-                )
-                inserted = cur.rowcount
+                batch_size = 500
+                for i in range(0, len(chunk_ids), batch_size):
+                    batch = chunk_ids[i : i + batch_size]
+                    marks = ",".join("?" * len(batch))
+                    db.execute(f"DELETE FROM chunk_entities WHERE chunk_id IN ({marks})", batch)
+                inserted = 0
+                if rows:
+                    # Targeted conflict clause, not ``INSERT OR IGNORE`` (#2145): two
+                    # rows differing only in the case of ``entity_value`` are one
+                    # mention as far as ``idx_entities_unique`` — and the Stage-7b
+                    # boost, which matches ``COLLATE NOCASE`` — are concerned, so the
+                    # second is dropped rather than raising mid-transaction. Naming the
+                    # conflict target keeps *only* that collision silent: ``OR IGNORE``
+                    # would swallow a ``NOT NULL`` violation too, and since the DELETE
+                    # above has already run, a malformed row would then leave the chunk
+                    # with fewer entities than it had and no error to say so.
+                    cur = db.executemany(_INSERT_ENTITIES_SQL, rows)
+                    inserted = cur.rowcount
                 self._commit_if_standalone(db)
         except Exception as exc:
-            raise StorageError(f"upsert_entities failed, transaction rolled back: {exc}") from exc
+            raise StorageError(f"{op_name} failed, transaction rolled back: {exc}") from exc
         # Rows actually stored, not rows offered: a caller counting entities
         # would otherwise over-report the ones the conflict clause collapsed.
         return inserted
+
+    async def upsert_entities(self, chunk_id: str, entities: list[dict]) -> int:
+        """Insert entities for a chunk. Replaces existing entities if any."""
+        if not entities:
+            return 0
+        return await self._replace_entities_batch([(chunk_id, entities)], op_name="upsert_entities")
+
+    async def replace_entities_batch(self, chunk_entities: Sequence[tuple[str, list[dict]]]) -> int:
+        """Atomically replace entities for multiple chunks in one transaction (#3112).
+
+        Unlike :meth:`upsert_entities`, an empty list for a ``chunk_id``
+        deletes any existing entities for that chunk, matching
+        :func:`~memtomem.tools.entity_sync.sync_entities_for_chunks`.
+        """
+        return await self._replace_entities_batch(chunk_entities, op_name="replace_entities_batch")
 
     async def filter_persisted_chunk_ids(self, chunk_ids: list[str]) -> set[str]:
         """Return which of ``chunk_ids`` actually have a ``chunks`` row.
