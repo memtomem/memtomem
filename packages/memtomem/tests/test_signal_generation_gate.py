@@ -976,9 +976,14 @@ def test_posix_branch_rechecks_the_generation_after_each_web_pid_reprobe(
     real_probe = _liveness.probe_pid_file
     real_recorded = _process_birth.is_recorded_process
     calls: list[int] = []
+    # How many re-probes had run each time the generation check said no.
+    rejected_after: list[int] = []
 
     def recorded(pid: int, birth: str | None) -> bool:
-        return len(calls) < reprobe and real_recorded(pid, birth)
+        if len(calls) < reprobe:
+            return real_recorded(pid, birth)
+        rejected_after.append(len(calls))
+        return False
 
     def counting_probe(path: Path) -> _liveness.ServerState:
         state = real_probe(path)
@@ -995,7 +1000,8 @@ def test_posix_branch_rechecks_the_generation_after_each_web_pid_reprobe(
 
     assert runs == []
     assert result.exit_code == 1, result.output
-    assert len(calls) >= reprobe
+    # The check that said no is the one right after the re-probe that gated the send.
+    assert rejected_after[:1] == [reprobe]
     if reprobe == 1:
         assert sent == []
         assert f"pid {live_helper.pid} could no longer be verified" in result.output
