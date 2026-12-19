@@ -1039,7 +1039,9 @@ class SearchOpsMixin:
             for row in rows[:limit]
         ], next_cursor
 
-    async def get_source_summaries(self) -> dict[str, tuple[list[str], str]]:
+    async def get_source_summaries(
+        self, *, paths: Sequence[str] | None = None
+    ) -> dict[str, tuple[list[str], str]]:
         """Return ``{source_file_path_str: (heading_hierarchy, first_chunk_content)}``.
 
         The "first chunk" is the section with the smallest ``start_line`` per
@@ -1049,19 +1051,52 @@ class SearchOpsMixin:
         aggregation; no LLM, no extra storage column. Hidden sources are
         left out in this statement, so a hold committed after the caller
         read its visibility set still yields no excerpt.
+
+        When ``paths`` is provided, only those ``source_file`` values are
+        queried (chunked to stay below SQLite's parameter ceiling).
         """
-        sql = (
-            "SELECT f.source_file, f.content, f.heading_hierarchy FROM ("
-            "  SELECT source_file, content, heading_hierarchy,"
-            "         ROW_NUMBER() OVER ("
-            "           PARTITION BY source_file ORDER BY start_line, rowid"
-            "         ) AS rn"
-            "  FROM chunks"
-            f") AS f WHERE f.rn = 1 AND {visible_path_sql('f.source_file')}"  # nosec B608
-        )
+        unique_paths: list[str] | None = None
+        if paths is not None:
+            unique_paths = list(dict.fromkeys(paths))
+            if not unique_paths:
+                return {}
+
+        visibility_sql = visible_path_sql("f.source_file")
+
+        def _fetch_all(conn: sqlite3.Connection) -> list[tuple[str, str | None, str | None]]:
+            if unique_paths is None:
+                sql = (
+                    "SELECT f.source_file, f.content, f.heading_hierarchy FROM ("
+                    "  SELECT source_file, content, heading_hierarchy,"
+                    "         ROW_NUMBER() OVER ("
+                    "           PARTITION BY source_file ORDER BY start_line, rowid"
+                    "         ) AS rn"
+                    "  FROM chunks"
+                    f") AS f WHERE f.rn = 1 AND {visibility_sql}"  # nosec B608
+                )
+                return conn.execute(sql).fetchall()
+
+            collected: list[tuple[str, str | None, str | None]] = []
+            batch_size = 500
+            for i in range(0, len(unique_paths), batch_size):
+                batch = unique_paths[i : i + batch_size]
+                marks = placeholders(len(batch))
+                sql = (
+                    "SELECT f.source_file, f.content, f.heading_hierarchy FROM ("
+                    "  SELECT source_file, content, heading_hierarchy,"
+                    "         ROW_NUMBER() OVER ("
+                    "           PARTITION BY source_file ORDER BY start_line, rowid"
+                    "         ) AS rn"
+                    "  FROM chunks"
+                    f"  WHERE source_file IN ({marks})"  # nosec B608
+                    f") AS f WHERE f.rn = 1 AND {visibility_sql}"  # nosec B608
+                )
+                collected.extend(conn.execute(sql, batch).fetchall())
+            return collected
+
         async with self._lease_read_db() as db:
             # The screen is path-level, so it runs on the one row kept per file.
-            rows = await self._run_read_in_thread(db, lambda conn: conn.execute(sql).fetchall())
+            rows = await self._run_read_in_thread(db, _fetch_all)
         result: dict[str, tuple[list[str], str]] = {}
         for source, content, hh_json in rows:
             try:

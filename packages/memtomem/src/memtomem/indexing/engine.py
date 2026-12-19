@@ -67,9 +67,11 @@ from memtomem.storage.sqlite_helpers import resolve_path
 from memtomem.storage.orphan_detect import RetainRule
 from memtomem.tools.entity_sync import sync_entities_for_chunks
 from memtomem.tools.memory_writer import (
+    SourcePathChangedError,
     SourceRemovedError,
     SourceReplacedError,
     WrittenSource,
+    open_bound_descriptor,
     open_written,
 )
 from memtomem.indexing.dir_stats import (  # noqa: F401
@@ -250,8 +252,11 @@ def _exclude_match_keys(
 class SourceRelinkedError(RetryableError):
     """The path being indexed names another source than the one its content was read from (#3180).
 
-    Raised between the read and a write, never for a path that was already a
-    link when it was read: that one is indexed through the link, as before.
+    Raised between the read and a write, or before any byte is read when a
+    source with no inode cannot be opened under the path the pass judged
+    (#4206). A path that was already a link when it was judged is indexed
+    through the link, as before; a change to its resolution that the pass
+    sees is refused like any other relink.
     """
 
 
@@ -346,18 +351,61 @@ def _read_regular_descriptor(
     return data, info
 
 
-def _read_source_bytes(path: str | Path, *, expected: os.stat_result | None = None) -> bytes:
+def _read_source_bytes(
+    path: str | Path,
+    *,
+    expected: os.stat_result | None = None,
+    bound_to: Path | None = None,
+) -> bytes:
     """Read the source at ``path`` without waiting on a pipe, no further than the limit.
 
     A symlink is followed. With ``expected``, a different file raises
     :class:`SourceRelinkedError` before the read. Raises ``OSError`` where the path does not open or
     read, :class:`_SourceNotRegular` or :class:`_SourceTooLarge`.
+
+    ``expected`` is compared by ``os.path.samestat``, which says nothing where a
+    filesystem reports no inode (``st_ino == 0``): any two files on the device
+    are the same file to it (#4206). There, when ``bound_to`` is given, the file
+    is opened by :func:`open_bound_descriptor` under that path, the resolution
+    the pass judged, so that a link standing on the path only while it is opened
+    is refused (:class:`SourceRelinkedError`) instead of read. Where the platform
+    can neither walk nor name a descriptor that open is the one by path, and
+    that exposure remains. ``samestat`` still runs on the descriptor.
     """
-    descriptor = os.open(path, _SOURCE_READ_FLAGS)
+    if expected is None or expected.st_ino != 0 or bound_to is None:
+        descriptor = os.open(path, _SOURCE_READ_FLAGS)
+        try:
+            return _read_regular_descriptor(descriptor, expected=expected)[0]
+        finally:
+            os.close(descriptor)
+    return _read_bound_source_bytes(path, expected, bound_to)
+
+
+def _read_bound_source_bytes(path: str | Path, expected: os.stat_result, bound_to: Path) -> bytes:
+    """:func:`_read_source_bytes` for a source with no inode: the open is bound to ``bound_to``.
+
+    Whatever else goes wrong with the open or the read is read in the light of
+    the path: when ``path`` no longer resolves to ``bound_to``, the failure (a
+    missing file, a directory, a refused read) belongs to the path the pass
+    judged, which the source no longer names. That is a relink, not a property
+    of the source, so no absence or read-error hold is put on a source that is
+    there. When it still resolves to ``bound_to`` the failure is raised as it is.
+    """
     try:
-        return _read_regular_descriptor(descriptor, expected=expected)[0]
-    finally:
-        os.close(descriptor)
+        try:
+            descriptor = open_bound_descriptor(bound_to)
+        except SourcePathChangedError as exc:
+            raise SourceRelinkedError("Source path changed while it was opened; retry") from exc
+        try:
+            return _read_regular_descriptor(descriptor, expected=expected)[0]
+        finally:
+            os.close(descriptor)
+    except SourceRelinkedError:
+        raise
+    except (OSError, _SourceNotRegular, _SourceTooLarge) as exc:
+        if _decision_path(Path(path)) != bound_to:
+            raise SourceRelinkedError("Source path changed while it was read; retry") from exc
+        raise
 
 
 def _source_still_holds(path: Path, content: str) -> bool:
@@ -365,6 +413,12 @@ def _source_still_holds(path: Path, content: str) -> bool:
 
     A path that opens as something other than a regular file, or as a file past
     the limit, does not. Blocking, but not on a pipe; ``OSError`` propagates.
+
+    A comparison, not the read that produces what a pass stores: it opens by
+    ``path`` with no ``expected``, unbound on every filesystem. Two callers:
+    the receipt-hit validation (through ``IndexEngine._source_unchanged``, off
+    the event loop) and the check inside the write transaction right before a
+    receipt is recorded.
     """
     try:
         data = _read_source_bytes(path)
@@ -2284,6 +2338,10 @@ class IndexEngine:
         ``storage.transaction()`` — that span is owned by a single task and
         yielding inside it lets another task find the connection taken. The
         in-transaction supersede check therefore reads synchronously on purpose.
+
+        The reread is by path with no ``expected`` stat, unbound on every
+        filesystem (:func:`_source_still_holds`): a content comparison, not the
+        read that produced ``content``.
         """
         return await asyncio.to_thread(_source_still_holds, file_path, content)
 
@@ -3021,8 +3079,8 @@ class IndexEngine:
             file_path, guard_roots, user_spec, walk_root=walk_root, decision_path=guard_path
         ):
             _require_same_source(file_path, fold_path_form(str(guard_path)))
-            logger.debug("Skipping excluded file %s", file_path)
             if purge_key is None:
+                logger.debug("Skipping excluded file %s", file_path)
                 return {
                     "total": 0,
                     "indexed": 0,
@@ -3031,6 +3089,7 @@ class IndexEngine:
                     "errors": [],
                     "excluded": True,
                 }
+            logger.debug("Skipping excluded file %s", file_path)
             # The caller replaced this file, so its stored chunks describe bytes
             # that are gone (#3158). Delete by the key captured before the locks:
             # ``file_path`` may have become a link since, and a delete without
@@ -3038,6 +3097,13 @@ class IndexEngine:
             # write, it waits out another task's write transaction instead of
             # being refused at once and leaving those chunks searchable (#3171).
             async with self._storage.transaction(wait=WRITER_WAIT_S):
+                if written_source is None:
+                    # ``purge_key`` was captured before ``work_path`` resolved
+                    # ``file_path``, and the leaf can be restored while this
+                    # waits for the writer. If it was linked to an excluded
+                    # target, the verdict above judged that target rather than
+                    # ``purge_key`` (#4181), so check right before the delete.
+                    _require_same_source(Path(purge_key), fold_path_form(str(guard_path)))
                 deleted = await self._storage.delete_by_source(Path(purge_key), as_stored=True)
             return {
                 "total": 0,
@@ -3069,7 +3135,8 @@ class IndexEngine:
         try:
             if opened is None:
                 content = _decoded_source(
-                    _read_source_bytes(file_path, expected=stat_result), file_path.name
+                    _read_source_bytes(file_path, expected=stat_result, bound_to=guard_path),
+                    file_path.name,
                 )
             else:
                 content = _opened_text(opened, file_path.name)

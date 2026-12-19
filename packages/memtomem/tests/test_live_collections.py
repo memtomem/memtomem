@@ -4,6 +4,8 @@ import asyncio
 import errno
 import json
 import logging
+import os
+import stat
 import threading
 import time
 from types import SimpleNamespace
@@ -17,9 +19,11 @@ import portalocker
 import pytest
 from click.testing import CliRunner
 
+from memtomem._runtime_paths import ensure_runtime_dir, runtime_dir, validate_runtime_dir
 from memtomem.cli import cli
 from memtomem.collections import credentials, notion, notion_auth, service
 from memtomem.collections.common import CollectionError
+from memtomem.context import _atomic
 from memtomem.server.tools import collections
 from memtomem.server.tools.meta import mem_do
 
@@ -43,6 +47,7 @@ def vault(monkeypatch, tmp_path):
             store[name] = data
 
     monkeypatch.setattr(credentials, "_backend", NativeStore)
+    monkeypatch.setattr(credentials, "runtime_dir", lambda: tmp_path)
     monkeypatch.setattr(credentials, "ensure_runtime_dir", lambda: tmp_path)
     monkeypatch.setattr(collections, "_get_server_transport", lambda: "stdio")
     return store
@@ -871,12 +876,12 @@ async def test_a_cancelled_search_blocks_nothing(monkeypatch, vault, tmp_path):
     taken = []
     lock = credentials.async_file_lock
 
-    def counted(path, *, timeout):
+    def counted(path, *, timeout, **kwargs):
         # Called right before the caller awaits the lock: the second call is the waiter.
         taken.append(path)
         if len(taken) == 2:
             contending.set()
-        return lock(path, timeout=timeout)
+        return lock(path, timeout=timeout, **kwargs)
 
     async def hang(token, query, on_scope_leak=None):
         sending.set()
@@ -1454,3 +1459,105 @@ def test_a_present_credential_is_read_without_the_lock(monkeypatch, vault):
 
     monkeypatch.setattr(credentials, "ensure_runtime_dir", unusable)
     assert credentials.load("slack") == {"access_token": "xoxp-test"}
+
+
+async def test_search_lock_recreates_removed_runtime_dir_with_owner_only_mode():
+    rt = ensure_runtime_dir()
+    # Hold only the in-process guard the search lock waits on first, so no lock
+    # file is open while the directory is removed: Windows cannot delete an open
+    # file, and an empty directory is what a removal during this wait leaves.
+    guard = _atomic._intra_async_lock_for(rt / "collection-notion-search.lock")
+
+    async def wait_and_lock() -> None:
+        async with credentials.search_lock("notion"):
+            pass
+
+    await guard.acquire()
+    waiter = None
+    old_umask = os.umask(0o022)
+    try:
+        waiter = asyncio.create_task(wait_and_lock())
+        await asyncio.sleep(0.05)
+        assert not waiter.done()
+        assert list(rt.iterdir()) == []
+        rt.rmdir()
+        guard.release()
+        await asyncio.wait_for(waiter, _WAIT_S)
+    finally:
+        if guard.locked():
+            guard.release()
+        await _drain(waiter)
+        os.umask(old_umask)
+
+    assert validate_runtime_dir(rt)
+    if os.name != "nt":
+        assert stat.S_IMODE(rt.stat().st_mode) == 0o700
+    assert ensure_runtime_dir() == rt
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX mode bits")
+async def test_search_lock_refuses_runtime_dir_corrupted_during_wait():
+    rt = runtime_dir()
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def hold() -> None:
+        async with credentials.search_lock("notion"):
+            entered.set()
+            await release.wait()
+
+    async def wait_and_lock() -> None:
+        async with credentials.search_lock("notion"):
+            pass
+
+    holder = asyncio.create_task(hold())
+    waiter = None
+    try:
+        await asyncio.wait_for(entered.wait(), _WAIT_S)
+        waiter = asyncio.create_task(wait_and_lock())
+        await asyncio.sleep(0.05)
+        assert not waiter.done()
+        os.chmod(rt, 0o755)
+        release.set()
+        await asyncio.wait_for(holder, _WAIT_S)
+        with pytest.raises(CollectionError) as caught:
+            await asyncio.wait_for(waiter, _WAIT_S)
+        assert caught.value.code == "runtime_unavailable"
+    finally:
+        release.set()
+        await _drain(waiter, holder)
+        if rt.exists():
+            os.chmod(rt, 0o700)
+
+
+def test_change_lock_creates_missing_runtime_dir_with_owner_only_mode():
+    rt = runtime_dir()
+    assert not rt.exists()
+    old_umask = os.umask(0o022)
+    try:
+        with credentials.change_lock("slack"):
+            pass
+    finally:
+        os.umask(old_umask)
+
+    assert validate_runtime_dir(rt)
+    if os.name != "nt":
+        assert stat.S_IMODE(rt.stat().st_mode) == 0o700
+    assert ensure_runtime_dir() == rt
+
+
+@pytest.mark.parametrize("kind", ["change", "search"])
+async def test_collection_locks_do_not_mkdir_missing_parent(monkeypatch, tmp_path, kind):
+    missing = tmp_path / "missing-runtime-dir"
+    monkeypatch.setattr(credentials, "runtime_dir", lambda: missing)
+    monkeypatch.setattr(credentials, "ensure_runtime_dir", lambda: missing)
+
+    with pytest.raises(CollectionError) as caught:
+        if kind == "change":
+            with credentials.change_lock("slack"):
+                pass
+        else:
+            async with credentials.search_lock("notion"):
+                pass
+
+    assert caught.value.code == "runtime_unavailable"
+    assert not missing.exists()
