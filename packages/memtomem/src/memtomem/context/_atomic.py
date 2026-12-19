@@ -410,6 +410,10 @@ def memory_lock_path(data_path: Path, *, resolved: bool = False) -> Path:
 # phases within one wait budget. Older writers and peers with a different
 # runtime share only the adjacent lock. Where they can write, an adjacent
 # sidecar must already exist before a protected read starts; see ADR-0047.
+# An append opens its adjacent sidecar before it waits for the flock, so once
+# the flock is held it confirms that descriptor is still the file at the path
+# (#4162): a missing or different adjacent sidecar, as a parent replaced during
+# the wait leaves, is refused. Where the filesystem gives no inode it cannot tell.
 #
 # Disjoint domains (config.json sidecar, web _gateway_lock/_config_lock) never
 # nest with this memory-file domain.
@@ -610,7 +614,49 @@ def ordered_detached_sources(sources: Iterable[Path]) -> list[Path]:
 
 
 class AppendLockError(OSError):
-    """An append was refused before acquiring its adjacent lock."""
+    """An append was refused before its body was entered, over its adjacent lock.
+
+    Raised while opening the lock, and again once the flock is held, when the lock turns
+    out not to be the file now at its path (:func:`_require_sidecar_still_named`). The
+    flock is released and nothing was written, so a retry takes the lock where it is now.
+    """
+
+
+def _require_sidecar_still_named(fd: int, lock_path: Path) -> None:
+    """Refuse unless the held descriptor ``fd`` is the regular file now at ``lock_path`` (#4162).
+
+    The append lock is opened by a walk of the gated parent before the flock is waited
+    for, and the preflight and the append resolve the path again on their own. A parent
+    renamed away and replaced in between leaves the flock on an inode in the moved
+    directory while the write lands in the replacement, where a peer that locks the
+    replacement's adjacent sidecar is not excluded. Run after the flock is taken, this
+    sees that: the path holds no file, a link, a directory, or another inode.
+
+    Where either side reports ``st_ino`` 0 the filesystem gives no identity and nothing
+    can be compared, as for ``PreImage.identity``; that is not refused. A lookup that
+    fails for any reason is the same refusal.
+
+    Not covered: a parent replaced after this check, before the preflight's read and the
+    append's open, which each resolve the path by themselves.
+    """
+    try:
+        held = os.fstat(fd)
+        named = os.stat(lock_path, follow_symlinks=False)
+    except OSError as exc:
+        raise AppendLockError(_LOCK_MOVED) from exc
+    if not stat.S_ISREG(named.st_mode) or (
+        held.st_ino != 0
+        and named.st_ino != 0
+        and (held.st_dev, held.st_ino) != (named.st_dev, named.st_ino)
+    ):
+        raise AppendLockError(_LOCK_MOVED)
+
+
+# No path: the web routes return ``str(exc)`` to the client, as for ``_open_append_lock``'s.
+_LOCK_MOVED = (
+    "The memory file lock could not be confirmed to be the one in the file's directory (the "
+    "directory may have been replaced while waiting for it); nothing was written. Retry."
+)
 
 
 def _open_append_lock(path: Path) -> int:
@@ -645,6 +691,7 @@ async def async_writable_memory_file_lock(
                 timeout=remaining,
                 create_parent=False,
                 opener=_open_append_lock,
+                held_check=_require_sidecar_still_named,
             ):
                 yield
         else:
@@ -808,6 +855,7 @@ async def _sidecar_lock(
     prepare: Callable[[], None] | None = None,
     existing_only: bool = False,
     opener: Callable[[Path], int] | None = None,
+    held_check: Callable[[int, Path], None] | None = None,
 ) -> AsyncIterator[bool]:
     """Shared body of :func:`async_file_lock` and :func:`async_memory_file_lock`.
 
@@ -829,6 +877,11 @@ async def _sidecar_lock(
     would wait for itself.
 
     ``opener`` lets append writers create the parent and lock in one descriptor walk.
+
+    ``held_check`` runs with the descriptor and the path once the flock is held, before
+    the body: a raise releases the flock and the in-process guard, and the body is not
+    entered. The open happens before the wait for the flock, so only a check made after
+    it sees a path that changed during the wait.
 
     ``existing_only`` opens the lock file without creating it and without
     following a link. No file there is an answer, not an error: layer 1 alone
@@ -910,6 +963,8 @@ async def _sidecar_lock(
                     await asyncio.sleep(min(delay, remaining))
                     delay = min(delay * 2, 0.5)
             try:
+                if held_check is not None:
+                    held_check(fd, lock_path)
                 yield True
             except BaseException:
                 # See :func:`_file_lock` — the body's exception wins, and here

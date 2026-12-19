@@ -112,6 +112,13 @@ from memtomem.storage.sqlite_helpers import match_source_filter_value, norm_path
 
 logger = logging.getLogger(__name__)
 
+# How long a zero-lease ``swap_reranker`` waits for the retired instance's
+# close before returning with the close still running (#3102). A local or
+# fastembed close joins an inference a rerank timeout abandoned, which takes
+# as long as that inference, and the Web PATCH and ``mem_config`` callers
+# hold a config lock while they wait.
+_RETIRED_RERANKER_CLOSE_WAIT_S = 5.0
+
 
 class _DeadlineKwargs(TypedDict, total=False):
     """``deadline`` for storage reads, present only when the search has a budget."""
@@ -957,17 +964,20 @@ class SearchPipeline:
     async def swap_reranker(self, reranker: object | None, config: RerankConfig | None) -> None:
         """Atomically install a new (reranker, config) generation (#1777).
 
-        The single hot-swap API for the web hot-reload and PATCH paths.
+        The single hot-swap API for the web hot-reload and PATCH paths and
+        ``mem_config``'s rerank toggle.
         Publishes the new pair before any await — a hanging close still
         leaves the pipeline on the new reranker. Closes the old instance
-        immediately when no in-flight search leases it; otherwise defers
+        immediately when no in-flight search leases it, waiting for that
+        close up to ``_RETIRED_RERANKER_CLOSE_WAIT_S`` (#3102) — past it the
+        close goes on in its tracked task and this returns; otherwise defers
         the close to the last lease release.
 
         Contract: ``reranker`` must be ``None`` or a fresh instance never
         previously installed. Re-installing the live instance early-returns
         below WITHOUT retiring the old generation, so its leases no longer
         guard the instance — a later swap would see zero leases on the new
-        generation and close it out from under an in-flight search. Both
+        generation and close it out from under an in-flight search. All
         production call sites always pass a fresh ``create_reranker``
         product or ``None``; supporting identity re-install would take a
         per-instance (not per-generation) refcount.
@@ -980,11 +990,21 @@ class SearchPipeline:
             # The swap is committed once published, so cancelling the caller
             # must not abandon the retirement: the close runs as a tracked
             # task, which ``close()`` gathers if it is still running.
+            # ``asyncio.wait`` cancels ``t`` neither on its timeout nor when
+            # the caller is cancelled.
             t = asyncio.create_task(close_reranker_safely(old.reranker))
             t.add_done_callback(_bg_task_error_cb)
             self._bg_tasks.add(t)
             t.add_done_callback(self._bg_tasks.discard)
-            await asyncio.shield(t)
+            await asyncio.wait({t}, timeout=_RETIRED_RERANKER_CLOSE_WAIT_S)
+            if not t.done():
+                logger.warning(
+                    "Retired reranker %s did not close within %.0f s (a timed-out "
+                    "inference may still be running); the close continues in the "
+                    "background",
+                    type(old.reranker).__name__,
+                    _RETIRED_RERANKER_CLOSE_WAIT_S,
+                )
         else:
             self._retired_rerank_entries.add(old)
 
