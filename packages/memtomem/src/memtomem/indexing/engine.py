@@ -3031,12 +3031,6 @@ class IndexEngine:
                     "errors": [],
                     "excluded": True,
                 }
-            if written_source is None:
-                # ``purge_key`` was captured before ``work_path`` resolved
-                # ``file_path``. If the leaf was briefly linked to an excluded
-                # target during that resolution and then restored, the verdict
-                # above judged that target rather than ``purge_key`` (#4181).
-                _require_same_source(Path(purge_key), fold_path_form(str(guard_path)))
             logger.debug("Skipping excluded file %s", file_path)
             # The caller replaced this file, so its stored chunks describe bytes
             # that are gone (#3158). Delete by the key captured before the locks:
@@ -3045,6 +3039,13 @@ class IndexEngine:
             # write, it waits out another task's write transaction instead of
             # being refused at once and leaving those chunks searchable (#3171).
             async with self._storage.transaction(wait=WRITER_WAIT_S):
+                if written_source is None:
+                    # ``purge_key`` was captured before ``work_path`` resolved
+                    # ``file_path``, and the leaf can be restored while this
+                    # waits for the writer. If it was linked to an excluded
+                    # target, the verdict above judged that target rather than
+                    # ``purge_key`` (#4181), so check right before the delete.
+                    _require_same_source(Path(purge_key), fold_path_form(str(guard_path)))
                 deleted = await self._storage.delete_by_source(Path(purge_key), as_stored=True)
             return {
                 "total": 0,
