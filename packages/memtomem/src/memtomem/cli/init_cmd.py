@@ -2221,17 +2221,24 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
     from memtomem.cli.config_cmd import _fresh_effective_config, _rebuild_fts
     from memtomem.errors import ConfigError, EmbeddingDimensionMismatchError
 
-    try:
-        cfg = _fresh_effective_config()
-        db_path = cfg.storage.sqlite_path.expanduser()
-        exists = db_path.exists()
-    except (ConfigError, OSError, RuntimeError, ValueError) as exc:
-        click.secho(
-            f"  Could not verify the saved index settings ({type(exc).__name__}). "
-            "Check the configuration before rebuilding the keyword index.",
-            fg="yellow",
-        )
+    def _load_effective():
+        try:
+            loaded = _fresh_effective_config()
+            path = loaded.storage.sqlite_path.expanduser()
+            return loaded, path, path.exists()
+        except (ConfigError, OSError, RuntimeError, ValueError) as exc:
+            click.secho(
+                f"  Could not verify the saved index settings ({type(exc).__name__}). "
+                "Check the configuration before rebuilding the keyword index.",
+                fg="yellow",
+            )
+            return None
+
+    initial = _load_effective()
+    if initial is None:
         return
+    cfg, db_path, exists = initial
+    before_prompt_tokenizer = cfg.search.tokenizer
 
     # An environment override can select a different store. Never offer to
     # reset one database and print recovery commands that would reset another.
@@ -2245,12 +2252,21 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
             fg="yellow",
         )
 
+    # Re-read after the prompt: another process (e.g. ``mm config set search.tokenizer``)
+    # may have updated config.json and rebuilt the keyword index while the prompt was
+    # open, so reusing the pre-prompt snapshot would overwrite it (#4117).
+    refreshed = _load_effective()
+    if refreshed is None:
+        return
+    cfg, db_path, exists = refreshed
+
     effective = cfg.search.tokenizer
     if exists:
         state["_active_db_tokenizer"] = effective
     if not exists or before == (str(db_path), effective):
         return
 
+    requested = effective if effective != before_prompt_tokenizer else state["tokenizer"]
     if before is None:
         click.echo(
             f"  Search tokenizer: unknown (the previous config was unreadable) -> {effective}."
@@ -2259,10 +2275,10 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
     try:
         _rebuild_fts(
             cfg,
-            requested=state["tokenizer"],
+            requested=requested,
             effective=effective,
             during_init=True,
-            retry_command=_cli_command(state, f"config set search.tokenizer {state['tokenizer']}"),
+            retry_command=_cli_command(state, f"config set search.tokenizer {requested}"),
             fallback_step=_fts_fallback_recovery_step(state, effective),
         )
     except EmbeddingDimensionMismatchError:
