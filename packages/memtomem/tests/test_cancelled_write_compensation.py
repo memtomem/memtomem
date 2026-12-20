@@ -391,3 +391,367 @@ class TestCancelledConsolidationApply:
         retry = await mem_consolidate_apply(group_id=0, summary=unique, ctx=ctx)  # type: ignore[arg-type]
         assert retry.startswith("Consolidation applied for group 0."), retry
         assert _count_text_in_tree(mem_dir, unique) == 1
+
+
+# --- A second call while the first one's append is still running (#4259) -------------
+#
+# #4198's compensation runs once the first append has landed. A retry, or any second
+# call on the same scratch key, that starts before then read the entry unpromoted (or
+# the preview still present) and appended it again. Both tools now hold a per-key lock
+# from their read to their last mark, so the second call waits and then reads what the
+# first one left.
+
+
+class _SecondCall:
+    """Observes a second call reaching the key lock (or, unfixed, the write core)."""
+
+    def __init__(self, monkeypatch) -> None:
+        from memtomem.server.tools import memory_crud
+
+        self.core_entries = 0
+        self.progressed = asyncio.Event()
+        real_core = memory_crud._mem_add_core
+
+        async def counting_core(*args, **kwargs):
+            self.core_entries += 1
+            if self.core_entries > 1:
+                self.progressed.set()
+            return await real_core(*args, **kwargs)
+
+        monkeypatch.setattr(memory_crud, "_mem_add_core", counting_core)
+        real_lock = getattr(AppContext, "get_scratch_key_lock", None)
+
+        def observed_lock(app, key):
+            lock = real_lock(app, key)
+            if lock.locked():
+                self.progressed.set()
+            return lock
+
+        if real_lock is not None:
+            monkeypatch.setattr(AppContext, "get_scratch_key_lock", observed_lock)
+
+    async def reached(self) -> None:
+        await asyncio.wait_for(self.progressed.wait(), 10)
+
+
+async def _settle(*tasks: asyncio.Task | None) -> None:
+    """Cancel what is still running and wait a bounded time for every task to end."""
+    live = [t for t in tasks if t is not None]
+    for t in live:
+        if not t.done():
+            t.cancel()
+    if not live:
+        return
+    done, pending = await asyncio.wait(live, timeout=20)
+    for t in done:
+        if not t.cancelled():
+            t.exception()  # retrieved, so a failure here is not reported as unhandled
+    assert not pending, f"{len(pending)} task(s) still running after cleanup"
+
+
+async def _first_held_then_second(first, second, append: _HeldAppend, monkeypatch, *, cancel):
+    """Run ``first`` until its append is held, start ``second``, then release both."""
+    observed = _SecondCall(monkeypatch)
+    t1 = asyncio.create_task(first)
+    t2: asyncio.Task | None = None
+    try:
+        await append.reached()
+        if cancel:
+            t1.cancel()
+            await asyncio.wait({t1}, timeout=0.05)
+            assert not t1.done()
+        t2 = asyncio.create_task(second)
+        await observed.reached()
+        assert observed.core_entries == 1, "the second call entered the write core"
+        assert not t2.done()
+        append.release.set()
+        r1, r2 = await asyncio.wait_for(asyncio.gather(t1, t2, return_exceptions=True), timeout=20)
+    finally:
+        append.release.set()
+        await _settle(t1, t2)
+    return r1, r2
+
+
+class TestScratchPromoteSecondCallWhileHeld:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("cancel", [True, False], ids=["retry_after_cancel", "concurrent"])
+    async def test_second_promote_waits_and_is_refused(self, tool_app, monkeypatch, cancel):
+        from memtomem.server.tools.scratch import mem_scratch_promote, mem_scratch_set
+
+        app, mem_dir = tool_app
+        ctx = StubCtx(app)
+        unique = "Scratch body promoted while another promote waits."
+        await mem_scratch_set(key="held-k", value=unique, ctx=ctx)  # type: ignore[arg-type]
+
+        r1, r2 = await _first_held_then_second(
+            mem_scratch_promote(key="held-k", ctx=ctx),  # type: ignore[arg-type]
+            mem_scratch_promote(key="held-k", ctx=ctx),  # type: ignore[arg-type]
+            _HeldAppend(monkeypatch),
+            monkeypatch,
+            cancel=cancel,
+        )
+
+        if cancel:
+            assert isinstance(r1, asyncio.CancelledError)
+        else:
+            assert isinstance(r1, str) and r1.startswith("Promoted 'held-k'"), r1
+        assert isinstance(r2, str) and "already promoted" in r2, r2
+        assert _count_text_in_tree(mem_dir, unique) == 1
+
+    @pytest.mark.asyncio
+    async def test_promotes_to_different_files_are_serialised(self, tool_app, monkeypatch):
+        from memtomem.server.tools.scratch import mem_scratch_promote, mem_scratch_set
+
+        app, mem_dir = tool_app
+        ctx = StubCtx(app)
+        unique = "Scratch body aimed at two different files."
+        await mem_scratch_set(key="two-files", value=unique, ctx=ctx)  # type: ignore[arg-type]
+
+        r1, r2 = await _first_held_then_second(
+            mem_scratch_promote(key="two-files", file="first.md", ctx=ctx),  # type: ignore[arg-type]
+            mem_scratch_promote(key="two-files", file="second.md", ctx=ctx),  # type: ignore[arg-type]
+            _HeldAppend(monkeypatch),
+            monkeypatch,
+            cancel=False,
+        )
+
+        assert isinstance(r1, str) and r1.startswith("Promoted 'two-files'"), r1
+        assert isinstance(r2, str) and "already promoted" in r2, r2
+        assert _count_text_in_tree(mem_dir, unique) == 1
+
+    @pytest.mark.asyncio
+    async def test_value_replaced_while_waiting_is_not_promoted(self, tool_app, monkeypatch):
+        from memtomem.server.tools.scratch import mem_scratch_promote, mem_scratch_set
+
+        app, mem_dir = tool_app
+        ctx = StubCtx(app)
+        old, new = "Scratch value the first call writes.", "Scratch value set while waiting."
+        await mem_scratch_set(key="replaced", value=old, ctx=ctx)  # type: ignore[arg-type]
+
+        append = _HeldAppend(monkeypatch)
+        observed = _SecondCall(monkeypatch)
+        t1 = asyncio.create_task(mem_scratch_promote(key="replaced", ctx=ctx))  # type: ignore[arg-type]
+        t2: asyncio.Task | None = None
+        try:
+            await append.reached()
+            t2 = asyncio.create_task(mem_scratch_promote(key="replaced", ctx=ctx))  # type: ignore[arg-type]
+            await observed.reached()
+            await mem_scratch_set(key="replaced", value=new, ctx=ctx)  # type: ignore[arg-type]
+            append.release.set()
+            r1, r2 = await asyncio.wait_for(asyncio.gather(t1, t2), timeout=20)
+        finally:
+            append.release.set()
+            await _settle(t1, t2)
+
+        assert r1.startswith("Promoted 'replaced'"), r1
+        assert "changed while this call waited" in r2, r2
+        assert _count_text_in_tree(mem_dir, old) == 1
+        assert _count_text_in_tree(mem_dir, new) == 0
+        entry = await app.storage.scratch_get("replaced")
+        assert entry is not None and entry["value"] == new and not entry["promoted"]
+
+    @pytest.mark.asyncio
+    async def test_call_cancelled_while_waiting_writes_nothing_and_frees_the_lock(
+        self, tool_app, monkeypatch
+    ):
+        from memtomem.server.tools.scratch import mem_scratch_promote, mem_scratch_set
+
+        app, mem_dir = tool_app
+        ctx = StubCtx(app)
+        unique = "Scratch body whose promote is cancelled while it waits for the key."
+        await mem_scratch_set(key="waiting", value=unique, ctx=ctx)  # type: ignore[arg-type]
+
+        observed = _SecondCall(monkeypatch)
+        lock = app.get_scratch_key_lock("waiting")
+        await lock.acquire()
+        waiter: asyncio.Task | None = None
+        try:
+            waiter = asyncio.create_task(mem_scratch_promote(key="waiting", ctx=ctx))  # type: ignore[arg-type]
+            await observed.reached()
+            waiter.cancel()
+            await asyncio.wait({waiter}, timeout=5)
+            assert waiter.cancelled()
+        finally:
+            if lock.locked():
+                lock.release()
+            await _settle(waiter)
+
+        assert observed.core_entries == 0
+        assert _count_text_in_tree(mem_dir, unique) == 0
+        entry = await app.storage.scratch_get("waiting")
+        assert entry is not None and not entry["promoted"]
+        again = await asyncio.wait_for(
+            mem_scratch_promote(key="waiting", ctx=ctx),  # type: ignore[arg-type]
+            timeout=10,
+        )
+        assert again.startswith("Promoted 'waiting'"), again
+        assert _count_text_in_tree(mem_dir, unique) == 1
+
+    @pytest.mark.asyncio
+    async def test_key_given_as_a_number_shares_the_rows_lock(self, tool_app, monkeypatch):
+        """``mem_do`` can pass ``1`` where another caller passes ``"1"``: one row, one lock."""
+        from memtomem.server.tools.meta import mem_do
+        from memtomem.server.tools.scratch import mem_scratch_promote, mem_scratch_set
+
+        app, mem_dir = tool_app
+        ctx = StubCtx(app)
+        unique = "Scratch body under a numeric key."
+        await mem_scratch_set(key="1", value=unique, ctx=ctx)  # type: ignore[arg-type]
+
+        r1, r2 = await _first_held_then_second(
+            mem_scratch_promote(key="1", ctx=ctx),  # type: ignore[arg-type]
+            mem_do(action="scratch_promote", params={"key": 1}, ctx=ctx),  # type: ignore[arg-type]
+            _HeldAppend(monkeypatch),
+            monkeypatch,
+            cancel=False,
+        )
+
+        assert isinstance(r1, str) and r1.startswith("Promoted '1'"), r1
+        assert isinstance(r2, str) and "already promoted" in r2, r2
+        assert _count_text_in_tree(mem_dir, unique) == 1
+
+    @pytest.mark.asyncio
+    async def test_connection_contexts_of_one_runtime_share_the_lock(
+        self, bm25_only_components, monkeypatch
+    ):
+        from memtomem.server.tools.scratch import mem_scratch_promote, mem_scratch_set
+
+        comp, mem_dir = bm25_only_components
+        owner = AppContext.from_components(comp)
+        ctx_a = StubCtx(AppContext.from_runtime_owner(owner))
+        ctx_b = StubCtx(AppContext.from_runtime_owner(owner))
+        unique = "Scratch body promoted through two connections."
+        await mem_scratch_set(key="two-conns", value=unique, ctx=ctx_a)  # type: ignore[arg-type]
+
+        r1, r2 = await _first_held_then_second(
+            mem_scratch_promote(key="two-conns", ctx=ctx_a),  # type: ignore[arg-type]
+            mem_scratch_promote(key="two-conns", ctx=ctx_b),  # type: ignore[arg-type]
+            _HeldAppend(monkeypatch),
+            monkeypatch,
+            cancel=False,
+        )
+
+        assert isinstance(r1, str) and r1.startswith("Promoted 'two-conns'"), r1
+        assert isinstance(r2, str) and "already promoted" in r2, r2
+        assert _count_text_in_tree(mem_dir, unique) == 1
+
+
+class TestConsolidationApplySecondCallWhileHeld:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("cancel", [True, False], ids=["retry_after_cancel", "concurrent"])
+    async def test_second_apply_waits_and_is_refused(self, tool_app, monkeypatch, cancel):
+        from memtomem.server.tools.consolidation import mem_consolidate_apply
+
+        app, mem_dir = tool_app
+        ctx = await TestCancelledConsolidationApply._seed_preview(app, mem_dir)
+        unique = "Consolidated summary written while another apply waits."
+
+        r1, r2 = await _first_held_then_second(
+            mem_consolidate_apply(group_id=0, summary=unique, ctx=ctx),  # type: ignore[arg-type]
+            mem_consolidate_apply(group_id=0, summary=unique, ctx=ctx),  # type: ignore[arg-type]
+            _HeldAppend(monkeypatch),
+            monkeypatch,
+            cancel=cancel,
+        )
+
+        if cancel:
+            assert isinstance(r1, asyncio.CancelledError)
+        else:
+            assert isinstance(r1, str) and r1.startswith("Consolidation applied"), r1
+        assert isinstance(r2, str) and r2.startswith("Error: run mem_consolidate first"), r2
+        assert _count_text_in_tree(mem_dir, unique) == 1
+
+    @pytest.mark.asyncio
+    async def test_preview_replaced_while_waiting_is_not_applied(self, tool_app, monkeypatch):
+        from memtomem.server.tools.consolidation import mem_consolidate, mem_consolidate_apply
+
+        app, mem_dir = tool_app
+        ctx = await TestCancelledConsolidationApply._seed_preview(app, mem_dir)
+        first, second = "Summary of the first scan.", "Summary queued against the first scan."
+
+        append = _HeldAppend(monkeypatch)
+        observed = _SecondCall(monkeypatch)
+        t1 = asyncio.create_task(mem_consolidate_apply(group_id=0, summary=first, ctx=ctx))  # type: ignore[arg-type]
+        t2: asyncio.Task | None = None
+        try:
+            await append.reached()
+            t2 = asyncio.create_task(
+                mem_consolidate_apply(group_id=0, summary=second, ctx=ctx)  # type: ignore[arg-type]
+            )
+            await observed.reached()
+            other = mem_dir / "other.md"
+            await app.storage.upsert_chunks(
+                [
+                    Chunk(
+                        content=f"other chunk {i}",
+                        metadata=ChunkMetadata(source_file=other),
+                        embedding=[0.1] * 1024,
+                    )
+                    for i in range(2)
+                ]
+            )
+            rescan = await mem_consolidate(min_group_size=2, source_filter="other.md", ctx=ctx)  # type: ignore[arg-type]
+            assert "other chunk" in rescan
+            new_preview = await app.storage.scratch_get("consolidation_groups")
+            append.release.set()
+            r1, r2 = await asyncio.wait_for(asyncio.gather(t1, t2), timeout=20)
+        finally:
+            append.release.set()
+            await _settle(t1, t2)
+
+        assert r1.startswith("Consolidation applied"), r1
+        assert "preview changed while this call waited" in r2, r2
+        assert _count_text_in_tree(mem_dir, second) == 0
+        kept = await app.storage.scratch_get("consolidation_groups")
+        assert kept is not None and kept["value"] == new_preview["value"]
+
+
+class TestConsolidationApplyExpiredWhileWaiting:
+    @pytest.mark.asyncio
+    async def test_preview_expiring_while_waiting_is_not_applied(self, tool_app, monkeypatch):
+        from datetime import datetime, timedelta, timezone
+
+        from memtomem.server.tools.consolidation import mem_consolidate_apply
+
+        app, mem_dir = tool_app
+        ctx = await TestCancelledConsolidationApply._seed_preview(app, mem_dir)
+        unique = "Summary of a preview that expired while this call waited."
+        observed = _SecondCall(monkeypatch)
+        lock = app.get_scratch_key_lock("consolidation_groups")
+        await lock.acquire()
+        waiter: asyncio.Task | None = None
+        try:
+            waiter = asyncio.create_task(
+                mem_consolidate_apply(group_id=0, summary=unique, ctx=ctx)  # type: ignore[arg-type]
+            )
+            await observed.reached()
+            # The same preview, now past its expiry: the value comparison alone passes.
+            entry = await app.storage.scratch_get("consolidation_groups")
+            past = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat(timespec="seconds")
+            await app.storage.scratch_set("consolidation_groups", entry["value"], expires_at=past)
+            lock.release()
+            out = await asyncio.wait_for(waiter, timeout=10)
+        finally:
+            if lock.locked():
+                lock.release()
+            await _settle(waiter)
+
+        assert "stale" in out, out
+        assert observed.core_entries == 0
+        assert _count_text_in_tree(mem_dir, unique) == 0
+        assert await app.storage.scratch_get("consolidation_groups") is None
+
+
+class TestScratchKeyLockRegistry:
+    @pytest.mark.asyncio
+    async def test_lock_is_shared_while_held_and_dropped_once_released(self, tool_app):
+        import gc
+
+        app, _ = tool_app
+        lock = app.get_scratch_key_lock("k")
+        async with lock:
+            assert app.get_scratch_key_lock("k") is lock
+            assert AppContext.from_runtime_owner(app).get_scratch_key_lock("k") is lock
+        del lock
+        gc.collect()
+        assert "k" not in app._scratch_key_locks

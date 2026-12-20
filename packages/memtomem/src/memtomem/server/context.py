@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import weakref
 from dataclasses import dataclass, field
 from pathlib import Path
 from collections.abc import Callable, Iterator
@@ -304,6 +305,18 @@ class AppContext:
     _memory_file_locks: dict[str, asyncio.Lock] = field(
         default_factory=dict, init=False, repr=False
     )
+    # Per-scratch-key locks held from a promotion's (or a consolidation apply's)
+    # read of its working-memory row to its last mark of that row (#4259). A
+    # second call on the same key waits, then reads what the first one left,
+    # rather than appending the same body again. In-process only, like L1: a
+    # second MCP server, the CLI or ``mm web`` is not serialised by it. Taken
+    # outermost, before anything ``_mem_add_core`` takes (L1 → L2 → L3), and
+    # never while holding one of those. Weak values: a lock lives while a holder
+    # or waiter references it, so caller-supplied keys do not accumulate, and
+    # nothing evicts a lock someone still holds.
+    _scratch_key_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = field(
+        default_factory=weakref.WeakValueDictionary, init=False, repr=False
+    )
     # Sessions whose ``mem_session_end`` effectful phase (billable LLM
     # auto-summary, archive-chunk write) is in flight (issue #1571). This is
     # the at-most-once *claim* — a second/retried end whose session id is
@@ -477,6 +490,18 @@ class AppContext:
         if lock is None:
             lock = asyncio.Lock()
             self._memory_file_locks[key] = lock
+        return lock
+
+    def get_scratch_key_lock(self, key: str) -> asyncio.Lock:
+        """Return the ``asyncio.Lock`` for working-memory row ``key`` (#4259).
+
+        The caller must keep the returned lock referenced for as long as it
+        holds or waits for it: the registry keeps only weak references.
+        """
+        lock = self._scratch_key_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._scratch_key_locks[key] = lock
         return lock
 
     # ── in-flight session-bound writes ────────────────────────────────────
@@ -1356,6 +1381,7 @@ class AppContext:
         ctx._rerank_toggle_lock = owner._rerank_toggle_lock
         ctx._watch_roots_lock = owner._watch_roots_lock
         ctx._memory_file_locks = owner._memory_file_locks
+        ctx._scratch_key_locks = owner._scratch_key_locks
         ctx._components = owner._components
         ctx._watcher = owner._watcher
         return ctx
