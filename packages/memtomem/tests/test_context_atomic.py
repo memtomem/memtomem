@@ -1646,32 +1646,36 @@ class TestAsyncMemoryFileLock:
 
     @pytest.mark.requires_symlinks
     async def test_a_dangling_sidecar_symlink_fails_closed(self, tmp_path: Path) -> None:
-        """``ENOENT`` does not by itself prove the directory is gone.
+        """A link at the sidecar's name is refused before any degrade decision.
 
-        A symlink at the sidecar's own path pointing nowhere answers ``ENOENT``
-        from ``os.open`` while the directory and the memory file are both live.
-        Degrading there would drop the flock on a file that still exists — a
-        silent loss of exclusion, and the one shape where "absence" is a lie.
-        Fail closed: raise, so the caller sees a lock failure instead of
-        running unlocked.
+        A link pointing nowhere sits in a live directory beside a live memory
+        file. Following it would create the link's target and lock it (#4037),
+        and dropping the flock on a file that still exists would be no better.
+        Neither happens: the lock refuses the link with ``ELOOP``, the caller
+        sees a lock failure instead of running unlocked, and the link's target
+        is not created.
         """
         src = tmp_path / "live" / "n.md"
         src.parent.mkdir()
         src.write_text("real content\n", encoding="utf-8")
-        memory_lock_path(src).symlink_to(tmp_path / "no-such-dir" / "target.lock")
+        target = tmp_path / "elsewhere" / "target.lock"
+        target.parent.mkdir()
+        memory_lock_path(src).symlink_to(target)
         entered = False
 
-        with pytest.raises(FileNotFoundError):
+        with pytest.raises(OSError) as refused:
             async with async_memory_file_lock(src, timeout=5.0):
                 entered = True  # pragma: no cover - the point is that it does not run
 
+        assert refused.value.errno == errno.ELOOP
         assert entered is False
         assert src.read_text(encoding="utf-8") == "real content\n"
+        assert not target.exists()
 
     async def test_a_parent_that_returns_before_the_open_completes_fails_closed(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """The other half of the same disambiguation.
+        """``ENOENT`` from the open is only acted on while the parent is still gone.
 
         If the directory is recreated between the failed open and the check,
         the ``ENOENT`` we are holding no longer describes the world. Raising is

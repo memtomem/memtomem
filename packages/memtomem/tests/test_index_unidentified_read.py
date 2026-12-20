@@ -593,3 +593,99 @@ def test_open_bound_descriptor_refuses_a_link_on_the_path(tmp_path, binding):
 def test_open_bound_descriptor_leaves_a_missing_file_missing(tmp_path):
     with pytest.raises(FileNotFoundError):
         writer_mod.open_bound_descriptor(Path(os.path.realpath(tmp_path)) / "absent.md")
+
+
+# ---- a close that fails during the walk (#4255) ---------------------------------------
+
+
+class _DescriptorLedger:
+    """``os`` as ``memory_writer`` sees it, recording every descriptor the walk opens.
+
+    Entries are kept per open, not per number: a number freed by a close can come
+    back from the next open. A close of a number no entry holds is recorded as
+    foreign and not passed on: closing one descriptor twice shows up there, and
+    the number may already belong to someone else. ``arm`` picks, at each
+    open, the descriptor whose close is to fail; that close releases it and then
+    raises ``EIO``, as Linux reports a close that failed after the descriptor was
+    already gone.
+    """
+
+    def __init__(self, arm) -> None:
+        self.opened: list[dict] = []
+        self.held: dict[int, dict] = {}
+        self.foreign: list[int] = []
+        self.armed: int | None = None
+        self.fired = False
+        self._arm = arm
+
+    def open(self, path, flags, mode=0o777, *, dir_fd=None):
+        fd = os.open(path, flags, mode, dir_fd=dir_fd)
+        entry = {"fd": fd, "path": path, "closes": 0}
+        self.opened.append(entry)
+        self.held[fd] = entry
+        if self.armed is None and not self.fired:
+            self.armed = self._arm(path, flags, fd, dir_fd)
+        return fd
+
+    def close(self, fd):
+        entry = self.held.pop(fd, None)
+        if entry is None:
+            self.foreign.append(fd)
+            return
+        entry["closes"] += 1
+        os.close(fd)
+        if fd == self.armed:
+            self.armed, self.fired = None, True
+            raise OSError(errno.EIO, "close failed")
+
+    def __getattr__(self, name):
+        return getattr(os, name)
+
+
+def _walk_failing_a_close(monkeypatch, tmp_path, arm):
+    leaf_dir = tmp_path / "a" / "b"
+    leaf_dir.mkdir(parents=True)
+    (leaf_dir / "f.md").write_text("x", encoding="utf-8")
+    key = Path(os.path.realpath(leaf_dir)) / "f.md"
+    ledger = _DescriptorLedger(arm)
+    monkeypatch.setattr(writer_mod, "os", ledger)
+
+    try:
+        with pytest.raises(OSError) as raised:
+            writer_mod._open_walked_leaf(key)
+
+        assert raised.value.errno == errno.EIO
+        assert ledger.fired
+        assert ledger.foreign == []
+        assert [(entry["path"], entry["closes"]) for entry in ledger.opened] == [
+            (entry["path"], 1) for entry in ledger.opened
+        ]
+    finally:
+        # What a regression left open is not left to the rest of the session.
+        for fd in list(ledger.held):
+            os.close(fd)
+    return key, ledger
+
+
+@pytest.mark.skipif(not writer_mod._WALKS, reason="the descriptor walk needs O_SEARCH/O_PATH")
+def test_a_failed_parent_close_closes_the_child_and_not_the_parent_again(monkeypatch, tmp_path):
+    def the_anchor(path, flags, fd, dir_fd):
+        return fd if dir_fd is None else None
+
+    key, ledger = _walk_failing_a_close(monkeypatch, tmp_path, the_anchor)
+
+    # The walk stopped at the anchor's close, holding the anchor's first child.
+    assert [entry["path"] for entry in ledger.opened] == [key.anchor, key.parent.parts[1]]
+
+
+@pytest.mark.skipif(not writer_mod._WALKS, reason="the descriptor walk needs O_SEARCH/O_PATH")
+def test_a_failed_last_directory_close_closes_the_leaf(monkeypatch, tmp_path):
+    def the_leaf_directory(path, flags, fd, dir_fd):
+        # By what the open is, not by its name: an ancestor can be called f.md too.
+        return dir_fd if not flags & os.O_DIRECTORY else None
+
+    key, ledger = _walk_failing_a_close(monkeypatch, tmp_path, the_leaf_directory)
+
+    # The whole walk ran, and the leaf was its last open.
+    walked = [key.anchor, *key.parent.parts[1:], key.name]
+    assert [entry["path"] for entry in ledger.opened] == walked
