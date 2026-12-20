@@ -75,7 +75,23 @@ def _row(daemon: DaemonState) -> dict[str, object]:
     return row
 
 
-@click.group("daemon")
+# Click's raw-paragraph marker preserves one copyable example per line.
+DAEMON_EPILOG = """\
+Examples:
+
+On POSIX, configure your MCP client to launch the server with --shared NAME to
+request a shared daemon. stop without NAME stops every running shared daemon and
+ends their sessions.
+
+\b
+  mm daemon status
+  mm daemon status main --json
+  mm daemon stop main
+  mm daemon stop main --grace 10
+"""
+
+
+@click.group("daemon", epilog=DAEMON_EPILOG)
 def daemon() -> None:
     """Report and stop shared daemons (one engine serving several client sessions)."""
 
