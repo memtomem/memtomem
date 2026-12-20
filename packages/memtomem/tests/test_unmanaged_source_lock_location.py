@@ -37,7 +37,7 @@ from memtomem.context._atomic import (
     detached_source_lock_key,
     memory_lock_path,
 )
-from memtomem.errors import NamespaceMutationBusyError
+from memtomem.errors import NamespaceMutationBusyError, NamespaceMutationLockError
 from memtomem.services import namespace_management
 from memtomem.source_provenance import UPLOAD_DIR
 from memtomem.storage.base import NamespaceChunkCandidate, NamespaceRenameResult
@@ -563,8 +563,10 @@ async def test_an_unsafe_runtime_directory_fails_the_operation_and_creates_nothi
             with pytest.raises(RuntimeDirValidationError):
                 await comp.index_engine.index_file(source, ingress_guarded=True, force=True)
         else:
-            with pytest.raises(NamespaceMutationBusyError):
+            with pytest.raises(NamespaceMutationLockError) as locked:
                 await _run(comp, operation, source)
+            assert str(runtime_dir()) in str(locked.value)
+            assert "nothing was changed" in str(locked.value)
     finally:
         os.chmod(runtime_dir(), 0o700)
 
