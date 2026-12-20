@@ -12,7 +12,7 @@ import anyio
 
 from memtomem.config import TargetScope
 from memtomem.server import mcp
-from memtomem.server.context import CtxType, _get_app_initialized
+from memtomem.server.context import AppContext, CtxType, _get_app_initialized
 from memtomem.server.error_handler import tool_handler
 from memtomem.server.tool_registry import register
 from memtomem.storage.base import WRITER_WAIT_S
@@ -233,6 +233,73 @@ async def mem_consolidate_apply(
             directory; the explicit confirm prevents silent commits to
             shared trust tier.
     """
+    app = await _get_app_initialized(ctx)
+
+    entry = await app.storage.scratch_get("consolidation_groups")
+    if not entry:
+        return "Error: run mem_consolidate first to identify groups."
+    stale = await _refuse_if_expired(app, entry)
+    if stale is not None:
+        return stale
+
+    # Held from the read under it to the last drop of the preview (#4259): a
+    # second apply waits here, then reads what this one left, rather than writing
+    # a second summary while this one's append is still running. The lock is
+    # referenced here for as long as it is held (the registry keeps weak
+    # references).
+    lock = app.get_scratch_key_lock("consolidation_groups")
+    async with lock:
+        current = await app.storage.scratch_get("consolidation_groups")
+        if not current:
+            return "Error: run mem_consolidate first to identify groups."
+        if current["value"] != entry["value"]:
+            # Another scan replaced the preview while this call waited. Group ids
+            # restart at 0 in every scan, so this group id may name other originals.
+            return (
+                "Error: the consolidation preview changed while this call waited; "
+                "run mem_consolidate again."
+            )
+        # It can have expired while this call waited.
+        stale = await _refuse_if_expired(app, current)
+        if stale is not None:
+            return stale
+        return await _consolidate_apply_held(
+            app,
+            current,
+            group_id=group_id,
+            summary=summary,
+            keep_originals=keep_originals,
+            confirm_project_shared=confirm_project_shared,
+            ctx=ctx,
+        )
+
+
+async def _refuse_if_expired(app: AppContext, entry: dict) -> str | None:
+    """Drop an expired preview and say so, or ``None`` while it is live.
+
+    ``scratch_get`` does not filter expired entries.
+    """
+    from datetime import datetime, timezone
+
+    if entry.get("expires_at"):
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        if entry["expires_at"] < now:
+            await _drop_preview(app, entry)
+            return "Error: consolidation groups are stale (>1 hour). Run mem_consolidate again."
+    return None
+
+
+async def _consolidate_apply_held(
+    app: AppContext,
+    entry: dict,
+    *,
+    group_id: int,
+    summary: str,
+    keep_originals: bool,
+    confirm_project_shared: bool,
+    ctx: CtxType,
+) -> str:
+    """Apply group ``group_id`` of preview ``entry``; the caller holds the preview's lock."""
     import json
     from datetime import datetime, timezone
     from uuid import UUID
@@ -242,19 +309,6 @@ async def mem_consolidate_apply(
         DECAY_FLOOR,
         link_consolidation_relations,
     )
-
-    app = await _get_app_initialized(ctx)
-
-    entry = await app.storage.scratch_get("consolidation_groups")
-    if not entry:
-        return "Error: run mem_consolidate first to identify groups."
-
-    # Check expiration (scratch_get does not filter expired entries)
-    if entry.get("expires_at"):
-        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        if entry["expires_at"] < now:
-            await _drop_preview(app, entry)
-            return "Error: consolidation groups are stale (>1 hour). Run mem_consolidate again."
 
     preview = json.loads(entry["value"])
     # A bare list is the shape before ``preview_id``.
