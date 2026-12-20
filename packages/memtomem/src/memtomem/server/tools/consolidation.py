@@ -807,15 +807,14 @@ async def _consolidate_apply_held(
     )
     if outcome.invalidate_cache:
         app.search_pipeline.invalidate_cache()
-    drop_ok = True
     drop_err: BaseException | None = None
     drop_cancel_final: asyncio.CancelledError | None = None
     if outcome.drop_preview:
-        drop_ok, _, drop_err, drop_cancel_final = await _drop_preview_settled(app, entry)
+        _, _, drop_err, drop_cancel_final = await _drop_preview_settled(app, entry)
     cancelled = finish_cancel or drop_cancel_final
     if cancelled is not None:
         raise cancelled
-    if not drop_ok:
+    if drop_err is not None:
         from memtomem.errors import TransactionOwnedError
 
         if isinstance(drop_err, TransactionOwnedError):
@@ -824,7 +823,6 @@ async def _consolidate_apply_held(
                 "- Warning: the consolidation preview could not be discarded because the "
                 "database writer stayed busy; do not apply it again."
             )
-        assert drop_err is not None
         raise drop_err
     if not finish_ok and outcome.drop_preview:
         return (

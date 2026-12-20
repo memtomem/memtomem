@@ -227,15 +227,14 @@ async def _promote_held(
         if exc.mutation_outcome != "appended":
             raise
         # In the file, unindexed: marked promoted so a retry cannot append it twice.
-        ok, mark_err, cancelled = await _mark_promoted_settled(
+        _, mark_err, cancelled = await _mark_promoted_settled(
             app, key, entry["key"], entry["value"]
         )
         if cancelled is not None:
             raise cancelled
         detail = exc.mutation_detail("mem_scratch_promote", outcome="appended", surface="mcp")
-        if not ok:
+        if mark_err is not None:
             if not isinstance(mark_err, TransactionOwnedError):
-                assert mark_err is not None
                 raise mark_err
             detail += (
                 " The scratch entry could not be marked promoted because the database "
@@ -256,12 +255,11 @@ async def _promote_held(
     # Mark as promoted
     # Only the value that was written: an entry replaced meanwhile keeps its own
     # promotable state (``scratch_set`` cleared it).
-    ok, mark_err, cancelled = await _mark_promoted_settled(app, key, entry["key"], entry["value"])
+    _, mark_err, cancelled = await _mark_promoted_settled(app, key, entry["key"], entry["value"])
     if cancelled is not None:
         raise cancelled
-    if not ok:
+    if mark_err is not None:
         if not isinstance(mark_err, TransactionOwnedError):
-            assert mark_err is not None
             raise mark_err
         return (
             f"Promoted '{key}' to long-term memory, but the scratchpad entry could not "
