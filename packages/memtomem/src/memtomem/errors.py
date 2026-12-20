@@ -367,6 +367,21 @@ class PermanentError(Exception):
     retryable = False
 
 
+class NamespaceMutationLockError(Mem2MemError, PermanentError):
+    """A source lock or path required for a namespace mutation failed permanently.
+
+    Raised before anything is committed when inspecting a source's parent
+    directory or establishing its detached or adjacent sidecar lock raises a
+    non-contention ``OSError`` (such as ``EACCES``, ``ELOOP``, or a
+    non-regular file at the sidecar path). Unlike
+    :class:`NamespaceMutationBusyError`, retrying will not resolve it.
+    """
+
+    def __init__(self, message: str, *, path: str | None = None) -> None:
+        super().__init__(message)
+        self.path = path
+
+
 class RetryableEmbeddingError(EmbeddingError, RetryableError):
     """Embedding provider failure classified as safe to retry."""
 

@@ -36,6 +36,7 @@ from memtomem.errors import (
     EvalCaseNotFoundError,
     EvalCaseValidationError,
     NamespaceMutationBusyError,
+    NamespaceMutationLockError,
     NamespaceResolutionError,
     SchemaDowngradeError,
     SchemaMigrationBlockedError,
@@ -102,6 +103,19 @@ class TestHintMapping:
 
         assert "retry the same command" in message
         assert "storage backend error" not in message
+
+    def test_permanent_namespace_lock_error_gets_no_retry_or_storage_hint(self) -> None:
+        """``NamespaceMutationLockError`` is permanent and non-DB; no retry/DB hint (#4262)."""
+        exc = NamespaceMutationLockError(
+            "Namespace mutation failed at /tmp/.note.md.lock (Permission denied); "
+            "nothing was changed in this operation.",
+            path="/tmp/.note.md.lock",
+        )
+        assert is_handled_failure(exc) is True
+        message = _message_of(exc)
+        assert message == str(exc)
+        assert "Hint:" not in message
+        assert "retry" not in message.lower()
 
     def test_unknown_exception_falls_back_to_plain_message(self) -> None:
         message = _message_of(RuntimeError("boom"))
