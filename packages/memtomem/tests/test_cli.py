@@ -2338,6 +2338,50 @@ class TestHelpEpilog:
             "rename, merge and delete only preview until you add --apply; --yes needs --apply."
         ) in flattened
 
+    def test_collection_help_shows_examples(self, runner: CliRunner) -> None:
+        result = runner.invoke(cli, ["collection", "--help"])
+        assert result.exit_code == 0
+        lines = [line.strip() for line in result.output.splitlines()]
+        assert "Examples:" in lines
+        assert "mm collection list" in lines
+        assert "mm collection connect notion" in lines
+        assert 'mm collection search notion "launch plan"' in lines
+        assert 'mm collection search slack "incident review" --json' in lines
+        assert "mm collection disconnect slack" in lines
+
+        flattened = " ".join(result.output.split())
+        assert (
+            "Connect each collection once before searching it: Notion opens a browser, "
+            "Slack asks for a user token you already have."
+        ) in flattened
+
+    def test_collection_search_help_names_query(self, runner: CliRunner) -> None:
+        result = runner.invoke(cli, ["collection", "search", "--help"])
+        assert result.exit_code == 0
+        assert not [line for line in result.output.splitlines() if "NAME" in line]
+        flattened = " ".join(result.output.split())
+        assert "Search one collection for QUERY and show links to the original results." in (
+            flattened
+        )
+
+    def test_daemon_help_shows_examples(self, runner: CliRunner) -> None:
+        result = runner.invoke(cli, ["daemon", "--help"])
+        assert result.exit_code == 0
+        lines = [line.strip() for line in result.output.splitlines()]
+        assert "Examples:" in lines
+        assert "mm daemon status" in lines
+        assert "mm daemon status main --json" in lines
+        assert "mm daemon stop main" in lines
+        assert "mm daemon stop main --grace 10" in lines
+
+        # Click wraps prose, while examples must remain separate lines.
+        flattened = " ".join(result.output.split())
+        assert (
+            "On POSIX, configure your MCP client to launch the server with --shared NAME to "
+            "request a shared daemon. stop without NAME stops every running shared daemon and "
+            "ends their sessions."
+        ) in flattened
+
     def test_epilog_examples_fit_an_80_column_terminal(self, runner: CliRunner) -> None:
         """Raw paragraphs are exempt from Click's wrapping, so width is on us.
 
@@ -2355,6 +2399,8 @@ class TestHelpEpilog:
             "session",
             "pinned",
             "tags",
+            "collection",
+            "daemon",
         ):
             result = runner.invoke(cli, [command, "--help"])
             assert result.exit_code == 0

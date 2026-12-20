@@ -13,6 +13,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   first release that honours `HF_HUB_DISABLE_IMPLICIT_TOKEN` before it opens a saved Hugging
   Face login.
 
+### Changed
+
+- **`mm collection --help` ends with examples, and `mm collection search --help` describes
+  `QUERY` (#4267).** The group help closes with a note that each collection is connected once
+  before it is searched, and five commands to copy: `mm collection list`,
+  `mm collection connect notion`, `mm collection search notion "launch plan"`,
+  `mm collection search slack "incident review" --json` and `mm collection disconnect slack`.
+  The `search` summary named a `NAME` argument the usage line does not show; it now reads
+  "Search one collection for QUERY and show links to the original results."
+
 ### Fixed
 
 - **An index pass on Windows no longer treats `a.md` and `A.md` as one path when it checks
