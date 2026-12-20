@@ -178,6 +178,14 @@ def _git_unanswered_message(tier: str, cause: str) -> str:
     )
 
 
+def _git_failure(result: subprocess.CompletedProcess[bytes]) -> str:
+    cause = f"git exited with status {result.returncode}"
+    stderr = result.stderr.decode("utf-8", errors="replace").strip()
+    if stderr:
+        cause += f": {stderr}"
+    return cause
+
+
 def _require_local_tier_ignored(root: Path) -> None:
     """Abort unless Git reports the project_local tier directory under *root* as ignored.
 
@@ -188,6 +196,10 @@ def _require_local_tier_ignored(root: Path) -> None:
     first) and is named without a trailing slash. An answer Git cannot give — no ``git``, a
     ``.git`` it does not accept, a timeout — is a refusal too.
 
+    An empty ``.git`` in a nested project can make Git answer for the parent repository.
+    ``core.worktree`` can also point elsewhere. Only accept an "ignored" answer if Git's
+    working tree is the project root itself (#3889).
+
     The caller's ``GIT_DIR``, ``GIT_WORK_TREE``, ``GIT_COMMON_DIR`` and ``GIT_INDEX_FILE``
     are dropped; its other Git configuration, including settings injected through
     ``GIT_CONFIG_COUNT``, is Git's view of the repository and stays.
@@ -197,21 +209,28 @@ def _require_local_tier_ignored(root: Path) -> None:
     if git is None:
         raise click.ClickException(_git_unanswered_message(tier, "git was not found on PATH"))
     env = {k: v for k, v in os.environ.items() if k not in _GIT_REPOSITORY_VARIABLES}
-    try:
+
+    def run_git(*args: str) -> subprocess.CompletedProcess[bytes]:
         # The root goes to ``git -C``, not to ``cwd=``: ``which`` may return a relative path
         # (a relative ``PATH`` entry), which only names the file it found from the current
         # directory. With ``cwd=root`` it would name a file under the project instead.
-        result = subprocess.run(  # nosec B603
-            [git, "-C", str(root), "check-ignore", "--quiet", "--", tier],
+        return subprocess.run(  # nosec B603
+            [git, "-C", str(root), *args],
             env=env,
             stdin=subprocess.DEVNULL,
             capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             timeout=_GIT_CHECK_TIMEOUT_S,
             check=False,
         )
+
+    try:
+        result = run_git("check-ignore", "--quiet", "--", tier)
+        if result.returncode == 1:
+            raise click.ClickException(_tier_not_ignored_message(root, tier))
+        if result.returncode != 0:
+            raise click.ClickException(_git_unanswered_message(tier, _git_failure(result)))
+
+        result = run_git("rev-parse", "--show-toplevel")
     except subprocess.TimeoutExpired as exc:
         raise click.ClickException(
             _git_unanswered_message(tier, f"no answer within {_GIT_CHECK_TIMEOUT_S} s")
@@ -220,14 +239,25 @@ def _require_local_tier_ignored(root: Path) -> None:
         raise click.ClickException(
             _git_unanswered_message(tier, f"{type(exc).__name__}: {exc}")
         ) from exc
-    if result.returncode == 0:
-        return
-    if result.returncode == 1:
-        raise click.ClickException(_tier_not_ignored_message(root, tier))
-    cause = f"git exited with status {result.returncode}"
-    if result.stderr.strip():
-        cause += f": {result.stderr.strip()}"
-    raise click.ClickException(_git_unanswered_message(tier, cause))
+    if result.returncode != 0:
+        raise click.ClickException(_git_unanswered_message(tier, _git_failure(result)))
+
+    # Git prints an absolute path followed by one LF. Other whitespace belongs to the name.
+    try:
+        top = Path(os.fsdecode(result.stdout.removesuffix(b"\n")))
+        if not top.is_absolute():
+            raise ValueError("git rev-parse --show-toplevel did not return an absolute path")
+        same = root.samefile(top)
+    except (OSError, ValueError) as exc:
+        raise click.ClickException(
+            _git_unanswered_message(tier, f"could not verify Git's working tree: {exc}")
+        ) from exc
+    if not same:
+        raise click.ClickException(
+            f"Git answered for the working tree at {top}, not for the project root {root}. "
+            "Check the project's .git and core.worktree settings. Aborting before registration. "
+            "This run did not change the registration."
+        )
 
 
 @dataclass
@@ -431,6 +461,7 @@ def init_cmd(scope: str, confirm_project_shared: bool, dry_run: bool, as_json: b
     directory is ignored, and a run where it is not aborts before
     registration too, whatever the ``.gitignore`` says (a marker comment
     without its patterns, a ``!`` rule, a file of the tier already tracked).
+    Git's working tree must also be the project root itself.
     Deliberately CLI-only: exposing registration over MCP
     would let the same principal the gate blocks self-authorize (#1700).
 
