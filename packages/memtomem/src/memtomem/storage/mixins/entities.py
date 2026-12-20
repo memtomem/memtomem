@@ -43,6 +43,12 @@ class EntityMixin:
     compose under the backend's ``transaction()`` context manager.
     """
 
+    def _entity_write_error(self, op_name: str, exc: Exception) -> StorageError:
+        """Build a StorageError whose rollback claim matches transaction ownership."""
+        if self._in_transaction:
+            return StorageError(f"{op_name} failed: {exc}")
+        return StorageError(f"{op_name} failed, transaction rolled back: {exc}")
+
     async def _replace_entities_batch(
         self, chunk_entities: Sequence[tuple[str, list[dict]]], *, op_name: str
     ) -> int:
@@ -53,10 +59,12 @@ class EntityMixin:
 
         # Build params before touching the DB: a malformed entity dict (missing a
         # required key) must raise BEFORE the DELETE, never mid-transaction (#1572).
-        chunk_ids: list[str] = []
+        # Collapse repeated chunk_ids with last-entry-wins so a later ``(cid, [])``
+        # clears prior entries for ``cid`` instead of merging them (#4252).
+        latest_by_chunk = dict(chunk_entities)
+        chunk_ids: list[str] = list(latest_by_chunk.keys())
         rows: list[tuple[str, str, str, float, int, str]] = []
-        for chunk_id, entities in chunk_entities:
-            chunk_ids.append(chunk_id)
+        for chunk_id, entities in latest_by_chunk.items():
             for e in entities:
                 rows.append(
                     (
@@ -95,7 +103,7 @@ class EntityMixin:
                     inserted = cur.rowcount
                 self._commit_if_standalone(db)
         except Exception as exc:
-            raise StorageError(f"{op_name} failed, transaction rolled back: {exc}") from exc
+            raise self._entity_write_error(op_name, exc) from exc
         # Rows actually stored, not rows offered: a caller counting entities
         # would otherwise over-report the ones the conflict clause collapsed.
         return inserted
@@ -112,6 +120,7 @@ class EntityMixin:
         Unlike :meth:`upsert_entities`, an empty list for a ``chunk_id``
         deletes any existing entities for that chunk, matching
         :func:`~memtomem.tools.entity_sync.sync_entities_for_chunks`.
+        Repeated ``chunk_id`` entries use last-entry-wins semantics.
         """
         return await self._replace_entities_batch(chunk_entities, op_name="replace_entities_batch")
 
@@ -160,9 +169,7 @@ class EntityMixin:
                 cur = db.execute("DELETE FROM chunk_entities WHERE chunk_id = ?", (chunk_id,))
                 self._commit_if_standalone(db)
         except Exception as exc:
-            raise StorageError(
-                f"delete_entities_for_chunk failed, transaction rolled back: {exc}"
-            ) from exc
+            raise self._entity_write_error("delete_entities_for_chunk", exc) from exc
         return cur.rowcount
 
     async def list_chunks_missing_entities(
@@ -251,9 +258,7 @@ class EntityMixin:
                 )
                 self._commit_if_standalone(db)
         except Exception as exc:
-            raise StorageError(
-                f"entity_backfill_set_state failed, transaction rolled back: {exc}"
-            ) from exc
+            raise self._entity_write_error("entity_backfill_set_state", exc) from exc
 
     async def search_entities(
         self,
