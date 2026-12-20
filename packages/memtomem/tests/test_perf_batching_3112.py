@@ -13,6 +13,7 @@ from uuid import UUID, uuid4
 import pytest
 from httpx import ASGITransport, AsyncClient
 
+from memtomem.errors import StorageError
 from memtomem.models import Chunk, ChunkMetadata, ChunkType
 from memtomem.storage.orphan_detect import OrphanScanResult, hold_orphans
 from memtomem.tools.bundle_format import BUNDLE_FORMAT
@@ -265,14 +266,92 @@ async def test_sync_entities_for_chunks_composes_inside_outer_transaction(
     try:
         with pytest.raises(RuntimeError, match="abort"):
             async with storage.transaction():
-                await sync_entities_for_chunks(storage, [c1, c2], enabled=True)
+                written = await sync_entities_for_chunks(storage, [c1, c2], enabled=True)
                 assert commits == []
+                assert written > 0
+                in_txn_rows = db.execute(
+                    "SELECT chunk_id, entity_value FROM chunk_entities WHERE chunk_id IN (?, ?)",
+                    (str(c1.id), str(c2.id)),
+                ).fetchall()
+                assert {r[0] for r in in_txn_rows} == {str(c1.id), str(c2.id)}
+                assert len(in_txn_rows) == written
                 raise RuntimeError("abort")
     finally:
         db.set_trace_callback(None)
 
     assert await storage.get_entities_for_chunk(str(c1.id)) == []
     assert await storage.get_entities_for_chunk(str(c2.id)) == []
+
+
+@pytest.mark.asyncio
+async def test_replace_entities_batch_last_entry_wins_on_duplicate_chunk_ids(
+    bm25_only_components, tmp_path: Path
+):
+    comp, _ = bm25_only_components
+    storage = comp.storage
+    c1 = _make_chunk("Chunk 1", source=tmp_path / "dup1.md")
+    c2 = _make_chunk("Chunk 2", source=tmp_path / "dup2.md")
+    await storage.upsert_chunks([c1, c2])
+    await storage.upsert_entities(
+        str(c1.id),
+        [{"entity_type": "tool", "entity_value": "PriorEntity", "confidence": 1.0}],
+    )
+
+    # A trailing empty list clears the chunk instead of keeping the earlier entry.
+    written = await storage.replace_entities_batch(
+        [
+            (str(c1.id), [{"entity_type": "tool", "entity_value": "FirstEntity"}]),
+            (str(c2.id), [{"entity_type": "tool", "entity_value": "KeptEntity"}]),
+            (str(c1.id), []),
+        ]
+    )
+    assert written == 1
+    assert await storage.get_entities_for_chunk(str(c1.id)) == []
+    c2_rows = await storage.get_entities_for_chunk(str(c2.id))
+    assert [r["entity_value"] for r in c2_rows] == ["KeptEntity"]
+
+    # Repeated non-empty entries replace rather than merge.
+    written2 = await storage.replace_entities_batch(
+        [
+            (str(c2.id), [{"entity_type": "tool", "entity_value": "OldReplacement"}]),
+            (str(c2.id), [{"entity_type": "tool", "entity_value": "FinalEntity"}]),
+        ]
+    )
+    assert written2 == 1
+    c2_rows_after = await storage.get_entities_for_chunk(str(c2.id))
+    assert [r["entity_value"] for r in c2_rows_after] == ["FinalEntity"]
+
+
+@pytest.mark.asyncio
+async def test_entity_write_storage_error_claims_rollback_only_when_standalone(
+    bm25_only_components, tmp_path: Path
+):
+    comp, _ = bm25_only_components
+    storage = comp.storage
+    c1 = _make_chunk("Chunk 1", source=tmp_path / "err1.md")
+    await storage.upsert_chunks([c1])
+
+    # Standalone failure: _rolls_back_if_standalone rolled back, message says so.
+    with pytest.raises(StorageError, match="transaction rolled back") as standalone_exc:
+        await storage.replace_entities_batch(
+            [(str(c1.id), [{"entity_type": "person", "entity_value": object()}])]
+        )
+    assert "replace_entities_batch failed, transaction rolled back:" in str(standalone_exc.value)
+
+    # Caller-owned transaction: _rolls_back_if_standalone defers rollback to caller,
+    # so the StorageError must not claim the transaction was rolled back by this call.
+    with pytest.raises(StorageError) as txn_exc:
+        async with storage.transaction():
+            await storage.replace_entities_batch(
+                [(str(c1.id), [{"entity_type": "person", "entity_value": "Alice"}])]
+            )
+            await storage.replace_entities_batch(
+                [(str(c1.id), [{"entity_type": "person", "entity_value": object()}])]
+            )
+    assert "replace_entities_batch failed:" in str(txn_exc.value)
+    assert "rolled back" not in str(txn_exc.value)
+    # Outer transaction() still rolled back the earlier write.
+    assert await storage.get_entities_for_chunk(str(c1.id)) == []
 
 
 @pytest.mark.asyncio
