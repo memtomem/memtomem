@@ -86,6 +86,7 @@ _MUST_GATE = {
     ("web/routes/scratch.py", "promote_scratch"),
     ("server/tools/hermes_mirror.py", "mem_hermes_mirror_apply"),
     ("server/tools/session.py", "_write_summary_archive"),
+    ("tools/header_migration.py", "apply_header_migrations"),
 }
 
 #: Acquires that are deliberately ungated, each with the reason.

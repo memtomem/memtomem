@@ -2364,6 +2364,24 @@ class TestHelpEpilog:
             flattened
         )
 
+    def test_daemon_help_shows_examples(self, runner: CliRunner) -> None:
+        result = runner.invoke(cli, ["daemon", "--help"])
+        assert result.exit_code == 0
+        lines = [line.strip() for line in result.output.splitlines()]
+        assert "Examples:" in lines
+        assert "mm daemon status" in lines
+        assert "mm daemon status main --json" in lines
+        assert "mm daemon stop main" in lines
+        assert "mm daemon stop main --grace 10" in lines
+
+        # Click wraps prose, while examples must remain separate lines.
+        flattened = " ".join(result.output.split())
+        assert (
+            "On POSIX, configure your MCP client to launch the server with --shared NAME to "
+            "request a shared daemon. stop without NAME stops every running shared daemon and "
+            "ends their sessions."
+        ) in flattened
+
     def test_epilog_examples_fit_an_80_column_terminal(self, runner: CliRunner) -> None:
         """Raw paragraphs are exempt from Click's wrapping, so width is on us.
 
@@ -2382,6 +2400,7 @@ class TestHelpEpilog:
             "pinned",
             "tags",
             "collection",
+            "daemon",
         ):
             result = runner.invoke(cli, [command, "--help"])
             assert result.exit_code == 0
