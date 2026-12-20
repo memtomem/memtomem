@@ -624,7 +624,7 @@ class _DescriptorLedger:
         self.opened.append(entry)
         self.held[fd] = entry
         if self.armed is None and not self.fired:
-            self.armed = self._arm(self, path, fd, dir_fd)
+            self.armed = self._arm(path, flags, fd, dir_fd)
         return fd
 
     def close(self, fd):
@@ -669,7 +669,7 @@ def _walk_failing_a_close(monkeypatch, tmp_path, arm):
 
 @pytest.mark.skipif(not writer_mod._WALKS, reason="the descriptor walk needs O_SEARCH/O_PATH")
 def test_a_failed_parent_close_closes_the_child_and_not_the_parent_again(monkeypatch, tmp_path):
-    def the_anchor(ledger, path, fd, dir_fd):
+    def the_anchor(path, flags, fd, dir_fd):
         return fd if dir_fd is None else None
 
     key, ledger = _walk_failing_a_close(monkeypatch, tmp_path, the_anchor)
@@ -680,12 +680,12 @@ def test_a_failed_parent_close_closes_the_child_and_not_the_parent_again(monkeyp
 
 @pytest.mark.skipif(not writer_mod._WALKS, reason="the descriptor walk needs O_SEARCH/O_PATH")
 def test_a_failed_last_directory_close_closes_the_leaf(monkeypatch, tmp_path):
-    leaf_name = "f.md"
-
-    def the_leaf_directory(ledger, path, fd, dir_fd):
-        return dir_fd if path == leaf_name else None
+    def the_leaf_directory(path, flags, fd, dir_fd):
+        # By what the open is, not by its name: an ancestor can be called f.md too.
+        return dir_fd if not flags & os.O_DIRECTORY else None
 
     key, ledger = _walk_failing_a_close(monkeypatch, tmp_path, the_leaf_directory)
 
-    assert key.name == leaf_name
-    assert ledger.opened[-1]["path"] == leaf_name
+    # The whole walk ran, and the leaf was its last open.
+    walked = [key.anchor, *key.parent.parts[1:], key.name]
+    assert [entry["path"] for entry in ledger.opened] == walked
