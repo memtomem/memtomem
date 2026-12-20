@@ -121,7 +121,7 @@ DELEGATED_GATES: frozenset[tuple[str, str, str | None]] = frozenset(
         # Pre-check → shared core. Forwards into memory_crud._mem_add_core,
         # which re-gates on the same derived scope; without the forwarded
         # name the consent would be filed under mem_add.
-        ("server/tools/consolidation.py", "mem_consolidate_apply", "mem_consolidate_apply"),
+        ("server/tools/consolidation.py", "_consolidate_apply_held", "mem_consolidate_apply"),
         # Gate helper → its caller. Returns (flag, reason) and writes
         # nothing; transfer_context_artifact emits once the request is known
         # to be applying, naming itself.

@@ -8,8 +8,23 @@ import click
 from memtomem.collections import credentials, service
 from memtomem.collections.common import NAMES, CollectionError, encode
 
+# Click's raw-paragraph marker preserves one copyable example per line.
+COLLECTION_EPILOG = """\
+Examples:
 
-@click.group()
+Connect each collection once before searching it: Notion opens a browser,
+Slack asks for a user token you already have.
+
+\b
+  mm collection list
+  mm collection connect notion
+  mm collection search notion "launch plan"
+  mm collection search slack "incident review" --json
+  mm collection disconnect slack
+"""
+
+
+@click.group(epilog=COLLECTION_EPILOG)
 def collection():
     """Connect to and search original apps in real time."""
 
@@ -61,7 +76,7 @@ def disconnect(name: str):
 @click.argument("query")
 @click.option("--json", "as_json", is_flag=True, help="Output machine-readable JSON.")
 def search(name: str, query: str, as_json: bool):
-    """Search just NAME and show its original links."""
+    """Search one collection for QUERY and show links to the original results."""
     try:
         result = asyncio.run(service.search(name, query))
     except CollectionError as exc:

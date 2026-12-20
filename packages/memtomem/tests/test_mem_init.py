@@ -342,10 +342,10 @@ def _write_gitignore(root: Path, *lines: str) -> None:
     (root / ".gitignore").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-# The two refusals the check can give. A test names the one it expects: a refusal for the
-# other reason (Git failed to run, say) must not satisfy a test about "not ignored".
+# Distinguish an unignored tier from a failed Git command or the wrong working tree.
 _NOT_IGNORED = "Git does not report"
 _UNANSWERED = "could not ask Git"
+_OTHER_WORKTREE = "not for the project root"
 
 
 def _assert_refused_before_registration(result, reason: str) -> None:
@@ -355,7 +355,15 @@ def _assert_refused_before_registration(result, reason: str) -> None:
     assert _loaded_config().indexing.project_memory_dirs == []
 
 
-def _fake_git(monkeypatch: pytest.MonkeyPatch, *, returncode=0, stderr="", raises=None):
+def _git(root: Path, *args: str) -> bytes:
+    return subprocess.run(
+        ["git", "-C", str(root), *args], capture_output=True, check=True, timeout=60
+    ).stdout
+
+
+def _fake_git(
+    monkeypatch: pytest.MonkeyPatch, *, returncode=0, stderr="", raises=None, toplevel=None
+):
     """Replace ``subprocess.run`` and return the ``(args, kwargs)`` of each call.
 
     ``shutil.which`` answers with an absolute path too, so a run reaches the replaced
@@ -368,7 +376,12 @@ def _fake_git(monkeypatch: pytest.MonkeyPatch, *, returncode=0, stderr="", raise
         calls.append((list(args), kwargs))
         if raises is not None:
             raise raises
-        return subprocess.CompletedProcess(args, returncode, "", stderr)
+        if args[-1] == "--show-toplevel":
+            if isinstance(toplevel, subprocess.CompletedProcess):
+                return toplevel
+            out = os.fsencode(args[2]) + b"\n" if toplevel is None else toplevel
+            return subprocess.CompletedProcess(args, 0, out, b"")
+        return subprocess.CompletedProcess(args, returncode, b"", stderr.encode("utf-8"))
 
     monkeypatch.setattr(
         shutil, "which", lambda *_a, **_k: os.path.join(os.sep, "usr", "bin", "git")
@@ -509,9 +522,14 @@ def test_init_drops_the_four_repository_variables_and_keeps_the_rest_of_the_envi
 
     assert _invoke(["init"]).exit_code == 0
 
-    env = calls[0][1]["env"]
-    assert [name for name in dropped if name in env] == []
-    assert {name: env.get(name) for name in kept} == kept
+    assert [args[3:] for args, _ in calls] == [
+        ["check-ignore", "--quiet", "--", ".memtomem/memories.local"],
+        ["rev-parse", "--show-toplevel"],
+    ]
+    for _, kwargs in calls:
+        env = kwargs["env"]
+        assert [name for name in dropped if name in env] == []
+        assert {name: env.get(name) for name in kept} == kept
 
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
@@ -588,11 +606,112 @@ def test_init_runs_the_git_that_which_found_and_hands_the_root_to_git_not_to_cwd
     result = _invoke(["init"])
 
     assert result.exit_code == 0, result.output
-    assert len(calls) == 1
-    args, kwargs = calls[0]
-    assert args[:2] == [found, "-C"]
-    assert Path(args[2]).resolve() == project.resolve()
-    assert "cwd" not in kwargs
+    assert len(calls) == 2
+    for args, kwargs in calls:
+        assert args[:2] == [found, "-C"]
+        assert Path(args[2]).resolve() == project.resolve()
+        assert "cwd" not in kwargs
+
+
+# ---------------------------------------------------------------------------
+# project_local: the answer has to be about the root's own working tree (#3889)
+# ---------------------------------------------------------------------------
+
+
+def _assert_wrong_worktree(root: Path, other: Path) -> None:
+    _write_gitignore(root, _GITIGNORE_MARKER)
+    (root / ".memtomem" / "memories.local").mkdir(parents=True)
+    # Verify that check-ignore alone would pass and Git actually found the other tree.
+    _git(root, "check-ignore", "--quiet", "--", ".memtomem/memories.local")
+    top = _git(root, "rev-parse", "--show-toplevel").removesuffix(b"\n")
+    assert other.samefile(os.fsdecode(top))
+
+    _assert_refused_before_registration(_invoke(["init"]), _OTHER_WORKTREE)
+
+
+def test_init_refuses_when_a_repository_above_the_root_answers(
+    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An empty .git marks the project but Git continues up to the parent repository."""
+    parent = tmp_path / "parent"
+    init_git_repo(monkeypatch, parent)
+    _write_gitignore(parent, ".memtomem/")
+    root = parent / "nested"
+    (root / ".git").mkdir(parents=True)
+    monkeypatch.chdir(root)
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.resolve()))
+
+    _assert_wrong_worktree(root, parent)
+
+
+def test_init_refuses_when_core_worktree_names_another_directory(
+    home: Path, git_project: Path, tmp_path: Path
+) -> None:
+    other = tmp_path / "other"
+    (other / ".memtomem" / "memories.local").mkdir(parents=True)
+    _write_gitignore(other, *_BLOCK)
+    _git(git_project, "config", "core.worktree", str(other))
+
+    _assert_wrong_worktree(git_project, other)
+
+
+def test_init_registers_a_linked_worktree(
+    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A linked worktree's .git is a file and its top-level directory is its own."""
+    main = tmp_path / "main"
+    init_git_repo(monkeypatch, main)
+    _git(
+        main,
+        "-c",
+        "user.email=t@example.invalid",
+        "-c",
+        "user.name=t",
+        "commit",
+        "--allow-empty",
+        "-qm",
+        "init",
+    )
+    linked = tmp_path / "linked worktree"
+    _git(main, "worktree", "add", "-q", "--detach", str(linked))
+    assert (linked / ".git").is_file()
+    monkeypatch.chdir(linked)
+
+    result = _invoke(["init"])
+
+    assert result.exit_code == 0, result.output
+    tier = linked / ".memtomem" / "memories.local"
+    assert is_project_tier_registered(tier, _loaded_config().indexing.project_memory_dirs)
+
+
+@pytest.mark.parametrize(
+    "toplevel",
+    [
+        pytest.param(b"", id="empty"),
+        pytest.param(b".\n", id="relative"),
+        pytest.param(b"\xff\n", id="invalid-path"),
+        pytest.param(subprocess.CompletedProcess([], 128, b"", b"fatal: failed"), id="git-error"),
+    ],
+)
+def test_init_refuses_when_the_worktree_cannot_be_verified(
+    home: Path, project: Path, monkeypatch: pytest.MonkeyPatch, toplevel
+) -> None:
+    _fake_git(monkeypatch, toplevel=toplevel)
+
+    _assert_refused_before_registration(_invoke(["init"]), _UNANSWERED)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="trailing spaces are not portable on Windows")
+def test_init_preserves_trailing_whitespace_in_the_worktree_path(
+    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "project "
+    init_git_repo(monkeypatch, root)
+    monkeypatch.chdir(root)
+
+    result = _invoke(["init"])
+
+    assert result.exit_code == 0, result.output
 
 
 # ---------------------------------------------------------------------------

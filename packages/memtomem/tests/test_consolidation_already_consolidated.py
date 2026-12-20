@@ -394,8 +394,13 @@ class TestApply:
         async def other_apply_first(*args, **kwargs):
             if not other:
                 other.append("")
+                # Another process's apply: its own context, so its own preview
+                # lock (#4259). In one process the second apply waits for the first.
                 other[0] = await mem_consolidate_apply(
-                    group_id=0, summary="the other summary", keep_originals=False, ctx=ctx
+                    group_id=0,
+                    summary="the other summary",
+                    keep_originals=False,
+                    ctx=_ctx(components),
                 )
             return await real(*args, **kwargs)
 
