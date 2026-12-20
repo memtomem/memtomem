@@ -346,6 +346,7 @@ def _write_gitignore(root: Path, *lines: str) -> None:
 _NOT_IGNORED = "Git does not report"
 _UNANSWERED = "could not ask Git"
 _OTHER_WORKTREE = "not for the project root"
+_ALIASED_IN_INDEX = "Git already tracks"
 
 
 def _assert_refused_before_registration(result, reason: str) -> None:
@@ -362,7 +363,13 @@ def _git(root: Path, *args: str) -> bytes:
 
 
 def _fake_git(
-    monkeypatch: pytest.MonkeyPatch, *, returncode=0, stderr="", raises=None, toplevel=None
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    returncode=0,
+    stderr="",
+    raises=None,
+    toplevel=None,
+    ls_files=None,
 ):
     """Replace ``subprocess.run`` and return the ``(args, kwargs)`` of each call.
 
@@ -381,6 +388,8 @@ def _fake_git(
                 return toplevel
             out = os.fsencode(args[2]) + b"\n" if toplevel is None else toplevel
             return subprocess.CompletedProcess(args, 0, out, b"")
+        if "ls-files" in args and ls_files is not None:
+            return ls_files
         return subprocess.CompletedProcess(args, returncode, b"", stderr.encode("utf-8"))
 
     monkeypatch.setattr(
@@ -525,6 +534,7 @@ def test_init_drops_the_four_repository_variables_and_keeps_the_rest_of_the_envi
     assert [args[3:] for args, _ in calls] == [
         ["check-ignore", "--quiet", "--", ".memtomem/memories.local"],
         ["rev-parse", "--show-toplevel"],
+        ["--icase-pathspecs", "ls-files", "-z", "--", ".memtomem/memories.local"],
     ]
     for _, kwargs in calls:
         env = kwargs["env"]
@@ -606,7 +616,7 @@ def test_init_runs_the_git_that_which_found_and_hands_the_root_to_git_not_to_cwd
     result = _invoke(["init"])
 
     assert result.exit_code == 0, result.output
-    assert len(calls) == 2
+    assert len(calls) == 3
     for args, kwargs in calls:
         assert args[:2] == [found, "-C"]
         assert Path(args[2]).resolve() == project.resolve()
@@ -712,6 +722,99 @@ def test_init_preserves_trailing_whitespace_in_the_worktree_path(
     result = _invoke(["init"])
 
     assert result.exit_code == 0, result.output
+
+
+# ---------------------------------------------------------------------------
+# project_local: the index may spell the tier differently (#3888)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("spelling", "note"),
+    [
+        (".memtomem/MEMORIES.LOCAL", "note.md"),
+        (".MEMTOMEM/memories.local", "nested/note.md"),
+        (".MemToMem/Memories.Local", "note.md"),
+        (".memtomem/memories.local.bak", "note.md"),
+    ],
+)
+def test_init_checks_which_directory_the_index_spelling_names(
+    home: Path, git_project: Path, spelling: str, note: str
+) -> None:
+    """Create the lowercase name first. A different spelling in Git may be the same tier."""
+    root = git_project
+    _write_gitignore(root, *_BLOCK)
+    tier = root / ".memtomem" / "memories.local"
+    tier.mkdir(parents=True)
+    other = root / spelling
+    path = other / note
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("x\n", encoding="utf-8")
+    # Pin the index spelling independently of the filesystem and core.ignorecase.
+    indexed = f"{spelling}/{note}"
+    blob = _git(root, "hash-object", "-w", "--", indexed).decode().strip()
+    _git(root, "update-index", "--add", "--cacheinfo", f"100644,{blob},{indexed}")
+    before = _git(root, "ls-files", "-z")
+    assert before == os.fsencode(indexed) + b"\0"
+    if "/" in note:
+        path.unlink()  # The entry in the index outlives the file.
+    _git(root, "check-ignore", "--quiet", "--", ".memtomem/memories.local")
+
+    result = _invoke(["init"])
+
+    if other.samefile(tier):
+        _assert_refused_before_registration(result, _ALIASED_IN_INDEX)
+        assert "git --icase-pathspecs ls-files" in result.output
+        assert "note.md" not in result.output
+    else:
+        assert result.exit_code == 0, result.output
+        assert is_project_tier_registered(tier, _loaded_config().indexing.project_memory_dirs)
+    assert _git(root, "ls-files", "-z") == before
+
+
+@pytest.mark.requires_symlinks
+@pytest.mark.parametrize("parent", [True, False])
+def test_init_does_not_follow_a_distinct_index_spelling_through_a_symlink(
+    home: Path, git_project: Path, parent: bool
+) -> None:
+    root = git_project
+    _write_gitignore(root, *_BLOCK)
+    tier = root / ".memtomem" / "memories.local"
+    tier.mkdir(parents=True)
+    other = root / (".MEMTOMEM/memories.local" if parent else ".memtomem/MEMORIES.LOCAL")
+    if other.exists():
+        pytest.skip("the two spellings already name the same directory")
+    other.mkdir(parents=True)
+    note = other / "note.md"
+    note.write_text("x\n", encoding="utf-8")
+    _git(root, "add", "-f", "--", note.relative_to(root).as_posix())
+    note.unlink()
+    other.rmdir()
+    if parent:
+        other.parent.rmdir()
+        other.parent.symlink_to(tier.parent, target_is_directory=True)
+    else:
+        other.symlink_to(tier, target_is_directory=True)
+
+    result = _invoke(["init"])
+
+    assert result.exit_code == 0, result.output
+    assert is_project_tier_registered(tier, _loaded_config().indexing.project_memory_dirs)
+
+
+def test_init_refuses_when_git_cannot_list_the_index(
+    home: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No answer about the index is a refusal, not an assumption that the index is clean."""
+    _fake_git(
+        monkeypatch,
+        ls_files=subprocess.CompletedProcess([], 128, b"", b"fatal: index file corrupt\n"),
+    )
+
+    result = _invoke(["init"])
+
+    _assert_refused_before_registration(result, _UNANSWERED)
+    assert "fatal: index file corrupt" in result.output
 
 
 # ---------------------------------------------------------------------------

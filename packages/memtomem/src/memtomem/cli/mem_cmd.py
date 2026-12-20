@@ -178,6 +178,36 @@ def _git_unanswered_message(tier: str, cause: str) -> str:
     )
 
 
+def _indexed_tier_alias(root: Path, tier: str, listing: bytes) -> bool:
+    """Does a tracked path use another spelling of the same tier directory?"""
+    parts = tier.split("/")
+    seen: set[tuple[bytes, ...]] = set()
+    for entry in listing.split(b"\0"):
+        # Compare the tier prefix only. The note may be nested or gone from disk.
+        fields = entry.split(b"/", len(parts))
+        spelling = tuple(fields[:-1])
+        if len(spelling) != len(parts) or spelling in seen:
+            continue
+        seen.add(spelling)
+        # Check each component without following links. A distinct directory
+        # replaced by a symlink is a different index entry, even if it now
+        # points to the tier. Git does not traverse that link when staging.
+        parent = root
+        for name, raw in zip(parts, spelling, strict=True):
+            directory = parent / name
+            expected = directory.lstat()
+            try:
+                actual = (parent / os.fsdecode(raw)).lstat()
+            except FileNotFoundError:
+                break
+            if not os.path.samestat(expected, actual):
+                break
+            parent = directory
+        else:
+            return True
+    return False
+
+
 def _git_failure(result: subprocess.CompletedProcess[bytes]) -> str:
     cause = f"git exited with status {result.returncode}"
     stderr = result.stderr.decode("utf-8", errors="replace").strip()
@@ -200,6 +230,9 @@ def _require_local_tier_ignored(root: Path) -> None:
     ``core.worktree`` can also point elsewhere. Only accept an "ignored" answer if Git's
     working tree is the project root itself (#3889).
 
+    On a case-insensitive filesystem Git can still track a note under another
+    spelling of the ignored tier. Check the index before registering (#3888).
+
     The caller's ``GIT_DIR``, ``GIT_WORK_TREE``, ``GIT_COMMON_DIR`` and ``GIT_INDEX_FILE``
     are dropped; its other Git configuration, including settings injected through
     ``GIT_CONFIG_COUNT``, is Git's view of the repository and stays.
@@ -214,31 +247,31 @@ def _require_local_tier_ignored(root: Path) -> None:
         # The root goes to ``git -C``, not to ``cwd=``: ``which`` may return a relative path
         # (a relative ``PATH`` entry), which only names the file it found from the current
         # directory. With ``cwd=root`` it would name a file under the project instead.
-        return subprocess.run(  # nosec B603
-            [git, "-C", str(root), *args],
-            env=env,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=_GIT_CHECK_TIMEOUT_S,
-            check=False,
-        )
+        try:
+            return subprocess.run(  # nosec B603
+                [git, "-C", str(root), *args],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=_GIT_CHECK_TIMEOUT_S,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise click.ClickException(
+                _git_unanswered_message(tier, f"no answer within {_GIT_CHECK_TIMEOUT_S} s")
+            ) from exc
+        except OSError as exc:
+            raise click.ClickException(
+                _git_unanswered_message(tier, f"{type(exc).__name__}: {exc}")
+            ) from exc
 
-    try:
-        result = run_git("check-ignore", "--quiet", "--", tier)
-        if result.returncode == 1:
-            raise click.ClickException(_tier_not_ignored_message(root, tier))
-        if result.returncode != 0:
-            raise click.ClickException(_git_unanswered_message(tier, _git_failure(result)))
+    result = run_git("check-ignore", "--quiet", "--", tier)
+    if result.returncode == 1:
+        raise click.ClickException(_tier_not_ignored_message(root, tier))
+    if result.returncode != 0:
+        raise click.ClickException(_git_unanswered_message(tier, _git_failure(result)))
 
-        result = run_git("rev-parse", "--show-toplevel")
-    except subprocess.TimeoutExpired as exc:
-        raise click.ClickException(
-            _git_unanswered_message(tier, f"no answer within {_GIT_CHECK_TIMEOUT_S} s")
-        ) from exc
-    except OSError as exc:
-        raise click.ClickException(
-            _git_unanswered_message(tier, f"{type(exc).__name__}: {exc}")
-        ) from exc
+    result = run_git("rev-parse", "--show-toplevel")
     if result.returncode != 0:
         raise click.ClickException(_git_unanswered_message(tier, _git_failure(result)))
 
@@ -257,6 +290,23 @@ def _require_local_tier_ignored(root: Path) -> None:
             f"Git answered for the working tree at {top}, not for the project root {root}. "
             "Check the project's .git and core.worktree settings. Aborting before registration. "
             "This run did not change the registration."
+        )
+
+    result = run_git("--icase-pathspecs", "ls-files", "-z", "--", tier)
+    if result.returncode != 0:
+        raise click.ClickException(_git_unanswered_message(tier, _git_failure(result)))
+    try:
+        tracked = _indexed_tier_alias(root, tier, result.stdout)
+    except (OSError, ValueError) as exc:
+        raise click.ClickException(
+            _git_unanswered_message(tier, f"could not compare indexed directories: {exc}")
+        ) from exc
+    if tracked:
+        raise click.ClickException(
+            f"Git already tracks files under another spelling of {tier}/. "
+            "Aborting before registration. This run did not change the registration. "
+            f"From {root}, review `git --icase-pathspecs ls-files -- {tier}` "
+            "and stop tracking any local notes before retrying."
         )
 
 
