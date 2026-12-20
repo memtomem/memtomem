@@ -34,7 +34,7 @@ from memtomem.cli._index_progress import (
 from memtomem._claude_plugin_contract import LAUNCH_ENV
 from memtomem._runtime_paths import _hint_quote, scrub_text
 from memtomem.cli.init_presets import PRESETS, _VALID_PRESETS, get_preset
-from memtomem.config import EmbeddingConfig, validate_default_namespace_write
+from memtomem.config import EmbeddingConfig, Mem2MemConfig, validate_default_namespace_write
 from memtomem.cli.wizard import (
     StepRetry,
     WizardCancel,
@@ -2218,36 +2218,65 @@ def _previous_fts_target() -> tuple[str, str] | None:
 
 def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
     """Reconcile vectors first, then rebuild the keyword index search will read."""
-    from memtomem.cli.config_cmd import _fresh_effective_config, _rebuild_fts
+    from memtomem.cli.config_cmd import _rebuild_fts
+    from memtomem.config import _override_path, _read_config_file, check_relative_config_paths
+    from memtomem.config_signature import _build_config
     from memtomem.errors import ConfigError, EmbeddingDimensionMismatchError
+    from memtomem.storage.fts_tokenizer import validate_tokenizer
+
+    def saved_settings() -> tuple[Mem2MemConfig, Path, str]:
+        # Read once so the retry command and the effective target describe the
+        # same revision. A broken file must not redirect us to the default DB.
+        snapshot = _read_config_file(_override_path())
+        if snapshot.error is not None:
+            raise snapshot.error
+        data = snapshot.data
+        sections = ("storage", "search")
+        if not isinstance(data, dict) or any(
+            not isinstance(data.get(k, {}), dict) for k in sections
+        ):
+            raise ConfigError("Invalid saved index settings")
+        cfg = _build_config(_override_snapshot=snapshot, quiet=True, validate_profile=False)
+        check_relative_config_paths(cfg)
+        if any(d.layer == "config.json" and d.section in sections for d in cfg.load_diagnostics):
+            raise ConfigError("Rejected saved index settings")
+        # Search follows env overrides, but a retry must preserve the saved value.
+        requested = data.get("search", {}).get("tokenizer", cfg.search.tokenizer)
+        return cfg, cfg.storage.sqlite_path.expanduser(), validate_tokenizer(requested)
 
     try:
-        cfg = _fresh_effective_config()
-        db_path = cfg.storage.sqlite_path.expanduser()
+        cfg, db_path, requested = saved_settings()
+        # Never offer to reset a different database selected by an override.
+        if str(db_path) == str(Path(state["db_path"]).expanduser()):
+            interactive = not state["non_interactive"]
+            _maybe_offer_embedding_reset(state, interactive=interactive)
+            if interactive:
+                # A second terminal can finish its own rebuild during the prompt.
+                cfg, db_path, requested = saved_settings()
+        else:
+            status_cmd = _cli_command(state, "embedding-reset --mode status")
+            click.secho(
+                "  The active database differs from the saved path. Skipping the wizard's "
+                f"vector reset. Run '{status_cmd}' to check the active store.",
+                fg="yellow",
+            )
         exists = db_path.exists()
     except (ConfigError, OSError, RuntimeError, ValueError) as exc:
+        state["db_path"] = state["tokenizer"] = "unverified"
         click.secho(
             f"  Could not verify the saved index settings ({type(exc).__name__}). "
-            "Check the configuration before rebuilding the keyword index.",
+            "The keyword (FTS) index was not rebuilt. Check ~/.memtomem/config.json, "
+            f"then run '{_cli_command(state, 'config set search.tokenizer TOKENIZER')}' "
+            "with the intended tokenizer (unicode61 or kiwipiepy).",
             fg="yellow",
         )
         return
 
-    # An environment override can select a different store. Never offer to
-    # reset one database and print recovery commands that would reset another.
-    if str(db_path) == str(Path(state["db_path"]).expanduser()):
-        _maybe_offer_embedding_reset(state, interactive=not state["non_interactive"])
-    else:
-        status_cmd = _cli_command(state, "embedding-reset --mode status")
-        click.secho(
-            "  The active database differs from the saved path. Skipping the wizard's "
-            f"vector reset. Run '{status_cmd}' to check the active store.",
-            fg="yellow",
-        )
-
     effective = cfg.search.tokenizer
-    if exists:
-        state["_active_db_tokenizer"] = effective
+    state["db_path"], state["tokenizer"] = str(db_path), effective
+    retry = _cli_command(state, f"config set search.tokenizer {requested}")
+    if exists and effective != "unicode61":
+        state["_fts_retry_command"] = retry
     if not exists or before == (str(db_path), effective):
         return
 
@@ -2259,11 +2288,11 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
     try:
         _rebuild_fts(
             cfg,
-            requested=state["tokenizer"],
+            requested=requested,
             effective=effective,
             during_init=True,
-            retry_command=_cli_command(state, f"config set search.tokenizer {state['tokenizer']}"),
-            fallback_step=_fts_fallback_recovery_step(state, effective),
+            retry_command=retry,
+            fallback_step=_fts_fallback_recovery_step(state, effective, retry),
         )
     except EmbeddingDimensionMismatchError:
         # A populated zero-dimensional store cannot open under a dense provider.
@@ -2278,10 +2307,7 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
             f"      1. {_cli_command(state, 'embedding-reset --mode apply-current')}",
             fg="yellow",
         )
-        click.secho(
-            f"      2. {_cli_command(state, f'config set search.tokenizer {effective}')}",
-            fg="yellow",
-        )
+        click.secho(f"      2. {retry}", fg="yellow")
 
 
 # Canonical hint prefix. ``_extra_hint_target`` picks the environment and
@@ -2536,9 +2562,8 @@ def _cli_command(state: dict | None, subcommand: str) -> str:
     return f"mm {subcommand}"
 
 
-def _fts_fallback_recovery_step(state: dict | None, effective: str) -> str:
+def _fts_fallback_recovery_step(state: dict | None, effective: str, cmd: str) -> str:
     """Actionable follow-up printed when an init-time FTS rebuild falls back."""
-    cmd = _cli_command(state, f"config set search.tokenizer {effective}")
     if _extra_hint_target(state) == "uvx":
         return f"Run '{cmd}' for a {effective} index."
     return f"Install it and run '{cmd}' for a {effective} index."
@@ -2593,9 +2618,9 @@ def _extra_install_hint(extras: list[str], state: dict | None = None) -> str:
     ``_profile`` as PyPI install (matches the ``state=None`` default)."""
     target = _extra_hint_target(state)
     if target == "uvx":
-        active_tok = (state or {}).get("_active_db_tokenizer")
-        if active_tok and active_tok != "unicode61" and "korean" in extras:
-            return _cli_command(state, f"config set search.tokenizer {active_tok}")
+        retry = (state or {}).get("_fts_retry_command")
+        if retry and "korean" in extras:
+            return retry
         rerun = " --non-interactive <same options>" if (state or {}).get("non_interactive") else ""
         return f"{_uvx_extra_prefix()} memtomem init{rerun}"
     if target in ("workspace", "project"):
@@ -3558,9 +3583,10 @@ def _write_config_and_summary(
         # from the Web UI's full-config dump.
         try:
             written = json.loads(config_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            written = existing  # unreachable in practice; stay safe
-        _emit_preserved_block(existing_before, written, wizard_touched_keys)
+        except (OSError, ValueError):
+            written = None
+        if isinstance(written, dict):
+            _emit_preserved_block(existing_before, written, wizard_touched_keys)
 
     # Reuse the selected install environment so optional extras configured by
     # the wizard remain available when an editor later starts the MCP server.
@@ -3638,7 +3664,7 @@ def _write_config_and_summary(
         click.echo(f"  Provider:   {state['provider']}/{state['model']} ({state['dimension']}d)")
     if state.get("rerank_enabled"):
         click.echo(f"  Reranker:   fastembed/{state['rerank_model']}")
-    click.echo(f"  Storage:    {state['db_path']}")
+    click.echo(f"  Storage:    {scrub_text(str(state['db_path']))}")
     click.echo(f"  Memory:     {state['memory_dir']}")
     provider_dirs = state.get("provider_dirs", []) or []
     if provider_dirs:

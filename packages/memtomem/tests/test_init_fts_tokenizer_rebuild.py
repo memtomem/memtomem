@@ -667,6 +667,177 @@ class TestFailedRebuild:
         assert store.search_hits(QUERY_GATEWAY) == 1
 
 
+# A second terminal can change the FTS target during the reset prompt (#4117).
+@pytest.fixture(name="store")
+def prompt_store(home: Path, monkeypatch: pytest.MonkeyPatch, onnx_extra: None) -> Store:
+    """A switch to provider none will prompt, but BM25 works without a reset."""
+    monkeypatch.setattr("memtomem.cli.init_cmd._isatty", lambda: True)
+    store = _minimal_store_with_notes(home)
+    assert store.init("--preset", "english").exit_code == 0
+    assert _mm("embedding-reset", "--mode", "apply-current", "--yes").exit_code == 0
+    assert store.stored_dimension() == 384
+    assert _bm25_hits(QUERY_GATEWAY) == 1
+    return store
+
+
+def _decline_after(store: Store, monkeypatch: pytest.MonkeyPatch, action) -> str:
+    """Run a second writer at the real confirmation point, before answering no."""
+    import click
+
+    real_confirm = click.confirm
+    calls = []
+
+    def confirm(text, *args, **kwargs):
+        if "reset the vector index now?" in text.lower():
+            try:
+                calls.append(action(store.home / ".memtomem" / "config.json"))
+            except Exception as exc:
+                calls.append(exc)  # The wizard would otherwise swallow this.
+        return real_confirm(text, *args, **kwargs)
+
+    monkeypatch.setattr(click, "confirm", confirm)
+    answers = f"{store.memory_dir}\nn\n"
+    result = store.init("--preset", "korean", "--provider", "none", input=answers)
+    assert calls == [None]
+    assert result.exit_code == 0, result.output
+    assert "Skipped." in result.output
+    assert "Vector index reset" not in result.output
+    assert store.stored_dimension() == 384
+    return result.output
+
+
+def test_declined_reset_keeps_the_tokenizer_set_during_the_prompt(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from memtomem.cli.config_cmd import _fresh_effective_config
+
+    rebuilt = {}
+
+    def other_terminal(_path):
+        # config set needs its own event loop and the same checkout as the wizard.
+        cli = [sys.executable, "-B", "-c", "from memtomem.cli import cli; cli()"]
+        src = str(Path(__file__).resolve().parents[1] / "src")
+        env = {**os.environ, "PYTHONPATH": src, "PYTHONUTF8": "1"}
+        cmd = [*cli, "config", "set", "search.tokenizer", "unicode61"]
+        done = subprocess.run(cmd, env=env, capture_output=True, encoding="utf-8", timeout=60)
+        assert done.returncode == 0, done.stdout + done.stderr
+        assert f"{REBUILT} unicode61 ({len(NOTES)} chunks)" in done.stdout
+        rebuilt.update(store.fts_terms())
+
+    output = _decline_after(store, monkeypatch, other_terminal)
+
+    assert _fresh_effective_config().search.tokenizer == "unicode61"
+    assert store.search_hits(QUERY_GATEWAY) == 1
+    assert store.fts_terms() == rebuilt
+    assert REBUILT not in output
+    assert "tokenizer=unicode61" in output
+    assert "tokenizer=kiwipiepy" not in output
+
+
+@pytest.mark.parametrize("exists", [True, False])
+def test_database_path_changed_during_the_prompt_is_replanned(
+    store: Store, monkeypatch: pytest.MonkeyPatch, exists: bool
+) -> None:
+    switched = Store(store.home, store.home / "data" / "switched.db")
+    before = store.fts_terms()
+    if exists:
+        shutil.copy2(store.db, switched.db)
+        assert switched.fts_terms() == before
+
+    def switch_database(path):
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["storage"]["sqlite_path"] = str(switched.db)
+        path.write_text(json.dumps(data), encoding="utf-8")
+
+    output = _decline_after(store, monkeypatch, switch_database)
+
+    assert store.fts_terms() == before
+    assert f"Storage:    {switched.db}" in output
+    if exists:
+        assert switched.stored_dimension() == 384
+        assert "게이트웨이 는" in " ".join(switched.fts_terms().values())
+        assert _bm25_hits(QUERY_HEARD) == 1
+    else:
+        assert not switched.db.exists()
+        assert REBUILT not in output
+        assert PENDING not in output
+
+
+@pytest.mark.parametrize(
+    "problem", ["invalid-json", "non-object", "missing", "rejected-search", "invalid-tokenizer"]
+)
+def test_config_broken_during_the_prompt_skips_the_stale_rebuild(
+    store: Store, monkeypatch: pytest.MonkeyPatch, problem: str
+) -> None:
+    """Neither the old database nor a database at the default path may be rebuilt."""
+    other = Store(store.home, store.home / ".memtomem" / "memtomem.db")
+    shutil.copy2(store.db, other.db)
+    with monkeypatch.context() as env:
+        env.setenv("MEMTOMEM_STORAGE__SQLITE_PATH", str(other.db))
+        assert _mm("config", "set", "search.tokenizer", "kiwipiepy").exit_code == 0
+    assert _mm("config", "set", "search.tokenizer", "unicode61").exit_code == 0
+    before, other_before = store.fts_terms(), other.fts_terms()
+    assert before != other_before
+
+    def break_config(path):
+        if problem == "missing":
+            path.unlink()
+        elif problem in ("invalid-json", "non-object"):
+            path.write_text("{" if problem == "invalid-json" else "[]", encoding="utf-8")
+        else:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            data["search"] = (
+                {"tokenizer": []}
+                if problem == "invalid-tokenizer"
+                else {"tokenizer": "kiwipiepy", "system_namespace_prefixes": ["a\x00b"]}
+            )
+            path.write_text(json.dumps(data), encoding="utf-8")
+
+    output = _decline_after(store, monkeypatch, break_config)
+
+    assert store.fts_terms() == before
+    assert other.fts_terms() == other_before
+    assert "Could not verify the saved index settings" in output
+    assert "mm config set search.tokenizer" in output
+    assert "tokenizer=unverified" in output
+    assert REBUILT not in output
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_env_override_keeps_the_saved_tokenizer_for_retry(
+    home: Path, monkeypatch: pytest.MonkeyPatch, fail: bool
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from memtomem.cli.config_cmd import _fresh_effective_config
+    from memtomem.errors import StorageError
+    from memtomem.storage.sqlite_backend import SqliteBackend
+
+    store = _minimal_store_with_notes(home)
+    other = Store(home, home / "data" / "other.db")
+    shutil.copy2(store.db, other.db)
+    monkeypatch.setenv("MEMTOMEM_SEARCH__TOKENIZER", "unicode61")
+
+    with monkeypatch.context() as patch:
+        if fail:
+            failure = AsyncMock(side_effect=StorageError("simulated rebuild failure"))
+            patch.setattr(SqliteBackend, "rebuild_fts", failure)
+        result = other.init("--preset", "korean", "--provider", "none")
+    assert other.config_tokenizer() == "kiwipiepy"
+    if fail:
+        assert result.exit_code == 1
+        assert "Re-run 'mm config set search.tokenizer kiwipiepy' to retry." in result.output
+        retry = _mm("config", "set", "search.tokenizer", "kiwipiepy")
+        assert retry.exit_code == 0, retry.output
+    else:
+        assert result.exit_code == 0, result.output
+        assert "not the requested kiwipiepy" in result.output
+        assert "tokenizer=unicode61" in result.output
+    assert other.search_hits(QUERY_GATEWAY) == 1
+    monkeypatch.delenv("MEMTOMEM_SEARCH__TOKENIZER")
+    assert _fresh_effective_config().search.tokenizer == "kiwipiepy"
+
+
 # ---------------------------------------------------------------------------
 # 5. The interactive picker shares the save flow
 # ---------------------------------------------------------------------------
