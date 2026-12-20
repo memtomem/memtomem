@@ -631,6 +631,7 @@ class TestScratchPromoteSecondCallWhileHeld:
             cancel=False,
         )
 
+        assert isinstance(r1, str) and r1.startswith("Promoted 'two-conns'"), r1
         assert isinstance(r2, str) and "already promoted" in r2, r2
         assert _count_text_in_tree(mem_dir, unique) == 1
 
