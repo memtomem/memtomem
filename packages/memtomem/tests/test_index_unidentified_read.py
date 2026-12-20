@@ -30,6 +30,7 @@ import pytest
 import memtomem.indexing.engine as engine_mod
 import memtomem.tools.memory_writer as writer_mod
 from memtomem.indexing.engine import SourceRelinkedError
+from memtomem.storage.source_holds import RELINKED_HOLD
 from memtomem.storage.sqlite_helpers import norm_path
 from test_index_relinked_midflight import _A, _B, _contents_under, _reason_under, _temporary_link
 
@@ -163,6 +164,27 @@ def binding(request, monkeypatch, tmp_path):
 # ---- the swap inside the open ----------------------------------------------------
 
 
+def _prepare_link_swap(
+    base: Path, where: str, target_text: str, *, initial_text: str | None = None
+) -> tuple[Path, Path, Path, Path, str]:
+    """Create source ``a`` and target ``b`` plus ``(swap, target, component)`` for ``_link_inside_open``."""
+    if where == "leaf":
+        a, b = base / "a.md", base / "b.md"
+        b.write_text(target_text, encoding="utf-8")
+        if initial_text is not None:
+            a.write_text(initial_text, encoding="utf-8")
+        return a, b, a, b, "a.md"
+    a = base / "sub" / "a.md"
+    other = base / "other"
+    other.mkdir()
+    (other / "a.md").write_text(target_text, encoding="utf-8")
+    b = other / "a.md"
+    if initial_text is not None:
+        a.parent.mkdir(exist_ok=True)
+        a.write_text(initial_text, encoding="utf-8")
+    return a, b, a.parent, other, "sub"
+
+
 @pytest.mark.requires_symlinks
 @pytest.mark.parametrize("target_text", [_B, ""], ids=["other-text", "empty-target"])
 @pytest.mark.parametrize("where", ["leaf", "parent"])
@@ -170,17 +192,7 @@ async def test_link_only_inside_the_open_is_refused(
     components, engine, memory_dir, monkeypatch, binding, where, target_text
 ):
     storage = components.storage
-    if where == "leaf":
-        a, b = memory_dir / "a.md", memory_dir / "b.md"
-        b.write_text(target_text, encoding="utf-8")
-        swap, target, component = a, b, "a.md"
-    else:
-        a = memory_dir / "sub" / "a.md"
-        other = memory_dir / "other"
-        other.mkdir()
-        (other / "a.md").write_text(target_text, encoding="utf-8")
-        b = other / "a.md"
-        swap, target, component = a.parent, other, "sub"
+    a, b, swap, target, component = _prepare_link_swap(memory_dir, where, target_text)
     await _indexed(engine, a, _A)
     engine._config.exclude_patterns = [f"**/{b.parent.name}/{b.name}"]
     assert engine.is_excluded(b)
@@ -689,3 +701,95 @@ def test_a_failed_last_directory_close_closes_the_leaf(monkeypatch, tmp_path):
     # The whole walk ran, and the leaf was its last open.
     walked = [key.anchor, *key.parent.parts[1:], key.name]
     assert [entry["path"] for entry in ledger.opened] == walked
+
+
+# ---- a just-written file without an inode (#4263) -------------------------------------
+
+
+@pytest.mark.requires_symlinks
+@pytest.mark.parametrize("target_text", [_B, ""], ids=["other-text", "empty-target"])
+@pytest.mark.parametrize("where", ["leaf", "parent"])
+def test_open_written_refuses_a_link_only_inside_the_open(
+    tmp_path, monkeypatch, binding, where, target_text
+):
+    a, _b, swap, target, component = _prepare_link_swap(
+        tmp_path, where, target_text, initial_text=_A
+    )
+    written = writer_mod.WrittenSource(Path(os.path.realpath(a)), None)
+    injected = _link_inside_open(monkeypatch, swap, target, opened=a, component=component)
+
+    with pytest.raises(writer_mod.SourcePathChangedError):
+        writer_mod.open_written(written)
+
+    assert len(injected) == 1
+    assert not swap.is_symlink()
+
+
+@pytest.mark.requires_symlinks
+@pytest.mark.parametrize("target_text", [_B, ""], ids=["other-text", "empty-target"])
+@pytest.mark.parametrize("where", ["leaf", "parent"])
+async def test_written_source_reindex_refuses_a_link_only_inside_the_open(
+    components, engine, memory_dir, monkeypatch, binding, where, target_text
+):
+    storage = components.storage
+    a, b, swap, target, component = _prepare_link_swap(memory_dir, where, target_text)
+    await _indexed(engine, a, _A)
+    engine._config.exclude_patterns = [f"**/{b.parent.name}/{b.name}"]
+    assert engine.is_excluded(b)
+    key, b_key = norm_path(a), norm_path(b)
+    before = _contents_under(storage, key)
+    assert before
+    written = writer_mod.WrittenSource(Path(os.path.realpath(a)), None)
+    injected = _link_inside_open(monkeypatch, swap, target, opened=a, component=component)
+
+    stats = await engine.index_file(a, force=True, lock_held=True, written_source=written)
+
+    assert stats.relinked_files == 1
+    assert stats.indexed_chunks == 0
+    assert len(injected) == 1
+    assert not swap.is_symlink()
+    assert _contents_under(storage, key) == before
+    assert _contents_under(storage, b_key) == []
+    assert _reason_under(storage, key) == RELINKED_HOLD
+
+
+def test_open_written_without_identity_refuses_descriptor_naming_another_file(
+    tmp_path, monkeypatch
+):
+    a, b = tmp_path / "a.md", tmp_path / "b.md"
+    a.write_text(_A, encoding="utf-8")
+    b.write_text(_B, encoding="utf-8")
+    key = Path(os.path.realpath(a))
+    monkeypatch.setattr(writer_mod, "_WALKS", False)
+    monkeypatch.setattr(writer_mod, "_descriptor_path", lambda fd: str(b))
+
+    with pytest.raises(writer_mod.SourcePathChangedError):
+        writer_mod.open_written(writer_mod.WrittenSource(key, None))
+
+
+def test_open_written_without_identity_reads_unbound_when_descriptor_cannot_be_named(
+    tmp_path, monkeypatch
+):
+    a = tmp_path / "a.md"
+    a.write_bytes(b"written bytes")
+    key = Path(os.path.realpath(a))
+    monkeypatch.setattr(writer_mod, "_WALKS", False)
+    monkeypatch.setattr(writer_mod, "_descriptor_path", lambda fd: None)
+
+    with writer_mod.open_written(writer_mod.WrittenSource(key, None)) as handle:
+        assert handle.read() == b"written bytes"
+
+
+def test_open_written_without_identity_maps_missing_to_source_removed(tmp_path, binding):
+    absent = Path(os.path.realpath(tmp_path)) / "absent.md"
+    with pytest.raises(writer_mod.SourceRemovedError, match="before it was re-indexed"):
+        writer_mod.open_written(writer_mod.WrittenSource(absent, None))
+
+
+@pytest.mark.requires_symlinks
+def test_open_written_without_identity_refuses_a_dangling_link(tmp_path, binding):
+    a = tmp_path / "a.md"
+    a.symlink_to(tmp_path / "gone.md")
+    key = Path(os.path.realpath(tmp_path)) / "a.md"
+    with pytest.raises(writer_mod.SourcePathChangedError):
+        writer_mod.open_written(writer_mod.WrittenSource(key, None))
