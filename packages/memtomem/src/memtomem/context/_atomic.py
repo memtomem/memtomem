@@ -176,6 +176,97 @@ def _close_quietly(fp: IO[bytes], lock_path: Path) -> None:
         logger.warning("closing %s failed while unwinding an error", lock_path, exc_info=True)
 
 
+# One name chooses the branch of :func:`_open_creating_sidecar` and supplies its
+# flag, so a test that sets it to 0 runs the branch a platform without the flag runs.
+_SIDECAR_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+
+
+def _sidecar_link_refusal(lock_path: Path) -> OSError:
+    return OSError(
+        errno.ELOOP,
+        "lock file is a symbolic link, or its path has a symbolic link loop",
+        str(lock_path),
+    )
+
+
+def _sidecar_kind_refusal(lock_path: Path) -> OSError:
+    return OSError(errno.EINVAL, "lock file is not a regular file", str(lock_path))
+
+
+def _open_creating_sidecar(lock_path: Path) -> int:
+    """Open the lock file at *lock_path*, creating it, and refuse a link at that name.
+
+    A link at a lock file's name would otherwise have its target created and
+    locked, wherever it points: inside a ``read_only_memory_dirs`` root, or any
+    directory the link names (#4037). A link there is refused with ``ELOOP``.
+    Something else that is not a regular file either fails the open with the
+    open's own error (a directory, on POSIX) or, once opened or seen before
+    the open, is refused with ``EINVAL``. All are plain ``OSError``: the lock
+    could not be established (#2229).
+
+    Where the platform has ``O_NOFOLLOW`` the open itself refuses a link, with
+    nothing in between. Where it does not (Windows), the name is looked at
+    first and a link or junction there is refused before the open. A link
+    swapped in between that look and the open is still followed: its target can
+    be created and locked, and the caller's body runs holding that lock.
+    Closing it needs a reparse-point-aware ``CreateFileW``. The append writers'
+    opener has the same race, but they resolve the whole path before the open
+    and check the held descriptor against the name afterwards
+    (:func:`_require_sidecar_still_named`); this open does neither.
+
+    Absence keeps its own type only when the open raises it: a parent that is
+    gone answers ``FileNotFoundError`` / ``NotADirectoryError`` here exactly as
+    the bare open did, which is what ``degrade_on_missing_parent`` decides on.
+    Once a descriptor exists, every failure to check it is the ``EINVAL``
+    refusal, so nothing after a successful open reads as a missing parent.
+
+    ``O_NONBLOCK`` lets a FIFO at the name reach the type check instead of
+    waiting in the open for a peer.
+    """
+    if not _SIDECAR_O_NOFOLLOW:
+        try:
+            found = os.stat(lock_path, follow_symlinks=False)
+        except (FileNotFoundError, NotADirectoryError):
+            pass  # nothing there to look at: the open answers for it
+        else:
+            # A junction keeps a directory's mode bits, so it is asked first.
+            if stat.S_ISLNK(found.st_mode) or lock_path.is_junction():
+                raise _sidecar_link_refusal(lock_path)
+            if not stat.S_ISREG(found.st_mode):
+                raise _sidecar_kind_refusal(lock_path)
+    flags = (
+        os.O_RDWR
+        | os.O_CREAT
+        | _SIDECAR_O_NOFOLLOW
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        fd = os.open(lock_path, flags, 0o600)
+    except OSError as exc:
+        # ``ELOOP`` is the usual answer to ``O_NOFOLLOW`` on a link; FreeBSD
+        # says ``EMLINK``.
+        if exc.errno in (errno.ELOOP, errno.EMLINK):
+            raise _sidecar_link_refusal(lock_path) from exc
+        raise
+    try:
+        try:
+            opened = os.fstat(fd)
+        except OSError as exc:
+            raise _sidecar_kind_refusal(lock_path) from exc
+        if not stat.S_ISREG(opened.st_mode):
+            raise _sidecar_kind_refusal(lock_path)
+    except BaseException:
+        # The refusal is what the caller acts on; a failed close must not
+        # replace it (an ``ENOENT`` from it would read as a missing parent).
+        try:
+            os.close(fd)
+        except OSError:
+            logger.warning("closing the refused lock file %s failed", lock_path, exc_info=True)
+        raise
+    return fd
+
+
 @contextmanager
 def _file_lock(
     lock_path: Path,
@@ -262,7 +353,7 @@ def _file_lock(
     # os.open + os.fdopen: pin 0o600 mode while still handing portalocker
     # a file object — its Windows backend calls .fileno() on the argument,
     # so a bare fd int won't do.
-    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    fd = _open_creating_sidecar(lock_path)
     try:
         fp = os.fdopen(fd, "rb+")
     except BaseException:
@@ -947,7 +1038,7 @@ async def _sidecar_lock(
             elif opener is not None:
                 fd = opener(lock_path)
             else:
-                fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+                fd = _open_creating_sidecar(lock_path)
         except (FileNotFoundError, NotADirectoryError):
             # Deciding here rather than on a prior ``is_dir()`` is what keeps
             # this race-free in the direction that matters: nothing is ever
@@ -955,14 +1046,13 @@ async def _sidecar_lock(
             if not degrade_on_missing_parent:
                 raise
             # ``ENOENT``/``ENOTDIR`` do not by themselves prove the parent is
-            # gone. A dangling symlink at the sidecar's own path answers
-            # ``ENOENT`` while the directory and the memory file are perfectly
-            # live, and degrading there would drop the flock on a file that
-            # still exists. So confirm the premise, and fail CLOSED when it
-            # does not hold: re-raise rather than run unlocked. A parent that
-            # came back between the open and this check re-raises too, which
-            # is the same answer for the same reason — the caller retries and
-            # gets the full sidecar.
+            # gone, and degrading on a live directory would drop the flock on
+            # a file that still exists. (A link at the sidecar's own name is
+            # refused before this, with ``ELOOP``.) So confirm the premise, and
+            # fail CLOSED when it does not hold: re-raise rather than run
+            # unlocked. A parent that came back between the open and this
+            # check re-raises too, which is the same answer for the same
+            # reason — the caller retries and gets the full sidecar.
             if lock_path.parent.is_dir():
                 raise
             yield False

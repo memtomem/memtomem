@@ -22,6 +22,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   missing-source hold on the live file, or store the sibling's text under it. Both checks now
   compare the path with its case kept, and the pass retries as a relink.
 
+- **A lock file that is a symbolic link is refused instead of followed (part of #4037).** When
+  memtomem created a lock file it was about to take (the `.<name>.lock` beside a memory file,
+  for example) and a symbolic link was already at that name, it followed the link: it created
+  the link's target, wherever it pointed (inside a `read_only_memory_dirs` root, for example),
+  and locked that file. The lock is now refused with `ELOOP`, and the operation that wanted it
+  fails before it runs. Something else at that name that is not a regular file fails the same
+  way, with `EINVAL` or the open's own error. Remove the link and retry. On Windows, which has
+  no `O_NOFOLLOW`, a link already at the name is refused, but a link put there between that
+  check and the open can still be followed.
+
 ## [0.8.0] — 2026-12-19
 
 ### Upgrading
