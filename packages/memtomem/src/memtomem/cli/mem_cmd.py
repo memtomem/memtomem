@@ -913,6 +913,210 @@ async def _rescan(
     return scanned, violations
 
 
+def _match_json_payload(match) -> dict[str, object]:
+    return {
+        "header_start_line": match.header_start_line,
+        "header_end_line": match.header_end_line,
+        "heading_line": match.heading_line,
+        "heading": match.heading,
+        "created": match.created,
+        "tags": list(match.tags),
+        "preceding_heading": match.preceding_heading,
+        "changes_previous_chunk": match.has_preceding_content,
+    }
+
+
+def _match_context_note(match, *, tense: str) -> str:
+    verb = "leaves" if tense == "preview" else "left"
+    if match.preceding_heading:
+        return f" ({verb} {match.preceding_heading})"
+    if match.has_preceding_content:
+        return f" ({verb} file preamble)"
+    return ""
+
+
+@mem.command("migrate-headers")
+@click.argument("path", required=False, type=click.Path())
+@click.option(
+    "--apply",
+    "apply_",
+    is_flag=True,
+    default=False,
+    help=(
+        "Rewrite matching files in place under locks and identity checks, then re-index. "
+        "Without this flag, prints a preview and changes nothing."
+    ),
+)
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    default=False,
+    help="Emit a structured JSON report instead of human-readable output.",
+)
+def migrate_headers_cmd(path: str | None, apply_: bool, as_json: bool) -> None:
+    """Migrate pre-#2762 entry headers from above to directly under ``## `` headings.
+
+    Before #2762, entries whose content started with a ``## `` heading were
+    written with their ``> created:`` / ``> tags:`` blockquote above that
+    heading, placing the header in the preceding section's chunk (or file
+    preamble) and leaving the ``## `` section without tags or entry time.
+
+    Preview is the default and writes nothing. Pass ``--apply`` to rewrite
+    matching files in place and re-index them. Moving a header out of a
+    preceding section changes that previous entry's chunk content, hash, and
+    chunk ID upon re-indexing.
+    """
+    from memtomem.source_provenance import (
+        ReadOnlySourceError,
+        UnmanagedSourceError,
+    )
+    from memtomem.tools.header_migration import (
+        MIGRATION_IMPACT_NOTE,
+        apply_header_migrations,
+        preview_header_migrations,
+    )
+    from memtomem.tools.memory_writer import SourcePathChangedError
+
+    target_path = Path(path) if path is not None else None
+
+    async def _run():
+        if not apply_:
+            from memtomem.config_signature import build_fresh_config
+            from memtomem.embedding.noop import NoopEmbedder
+            from memtomem.indexing.engine import IndexEngine
+
+            config = build_fresh_config(
+                migrate=False,
+                strict_overrides=False,
+                quiet=True,
+                validate_profile=False,
+            )
+            engine = IndexEngine(storage=None, embedder=NoopEmbedder(), config=config.indexing)
+            return preview_header_migrations(engine, target_path=target_path)
+
+        from memtomem.cli._bootstrap import cli_components
+
+        async with cli_components() as comp:
+            return await apply_header_migrations(
+                comp.index_engine, target_path=target_path, surface="cli"
+            )
+
+    try:
+        try:
+            report = asyncio.run(_run())
+        except (
+            FileNotFoundError,
+            ValueError,
+            ReadOnlySourceError,
+            UnmanagedSourceError,
+            SourcePathChangedError,
+        ) as exc:
+            raise click.ClickException(str(exc)) from exc
+    except Exception as exc:
+        if as_json:
+            exit_json_failure(exc, shape="ok" if apply_ else "error")
+        raise_cli_error(exc)
+
+    if as_json:
+        if not apply_:
+            payload = {
+                "applied": False,
+                "scanned_files": report.scanned_files,
+                "total_files": len(report.files),
+                "total_entries": report.total_entries,
+                "impact": MIGRATION_IMPACT_NOTE,
+                "files": [
+                    {
+                        "path": str(f.path),
+                        "entries": [_match_json_payload(m) for m in f.matches],
+                    }
+                    for f in report.files
+                ],
+                "errors": [{"path": str(e.path), "error": e.error} for e in report.errors],
+            }
+        else:
+            payload = {
+                "ok": not report.errors,
+                "applied": True,
+                "scanned_files": report.scanned_files,
+                "total_files": len(report.files),
+                "total_entries": report.total_entries,
+                "skipped_clean": report.skipped_clean,
+                "impact": MIGRATION_IMPACT_NOTE,
+                "files": [
+                    {
+                        "path": str(f.path),
+                        "entries_moved": f.entries_moved,
+                        "indexed_chunks": f.indexed_chunks,
+                        "deleted_chunks": f.deleted_chunks,
+                        "warning": f.warning,
+                        "entries": [_match_json_payload(m) for m in f.matches],
+                    }
+                    for f in report.files
+                ],
+                "errors": [{"path": str(e.path), "error": e.error} for e in report.errors],
+            }
+        click.echo(json.dumps(payload, indent=2, sort_keys=True))
+        if report.errors:
+            raise SystemExit(1)
+        return
+
+    if not apply_:
+        for f in report.files:
+            click.echo(str(f.path))
+            for m in f.matches:
+                tags_part = f" tags={list(m.tags)}" if m.tags else ""
+                note = _match_context_note(m, tense="preview")
+                click.echo(
+                    f"  line {m.header_start_line} -> under {m.heading} (line {m.heading_line}): "
+                    f"created={m.created}{tags_part}{note}"
+                )
+        for err in report.errors:
+            click.echo(f"ERROR {err.path}: {err.error}")
+        if not report.files and not report.errors:
+            click.echo(f"0 entries to migrate ({report.scanned_files} file(s) scanned).")
+            return
+        if report.files:
+            noun = "entry" if report.total_entries == 1 else "entries"
+            click.echo(
+                f"\nSummary: {report.total_entries} {noun} across {len(report.files)} file(s) "
+                f"would move ({report.scanned_files} scanned)."
+            )
+            click.echo(f"Note: {MIGRATION_IMPACT_NOTE}")
+            click.echo(
+                "Preview only — no files changed. Re-run with --apply to rewrite and re-index."
+            )
+        if report.errors:
+            click.echo(f"Errors: {len(report.errors)} file(s) could not be scanned.")
+            raise SystemExit(1)
+        return
+
+    for f in report.files:
+        click.echo(
+            f"{f.path}: moved {f.entries_moved} header(s), re-indexed {f.indexed_chunks} chunk(s)"
+        )
+        for m in f.matches:
+            tags_part = f" tags={list(m.tags)}" if m.tags else ""
+            note = _match_context_note(m, tense="apply")
+            click.echo(f"  - {m.heading}: created={m.created}{tags_part}{note}")
+        if f.warning:
+            click.echo(f"  Warning: {f.warning}")
+    for err in report.errors:
+        click.echo(f"ERROR {err.path}: {err.error}")
+    if not report.files and not report.errors:
+        click.echo(f"0 entries to migrate ({report.scanned_files} file(s) scanned).")
+        return
+    if report.files:
+        click.echo(
+            f"\nSummary: moved {report.total_entries} header(s) across {len(report.files)} file(s)."
+        )
+        click.echo(f"Note: {MIGRATION_IMPACT_NOTE}")
+    if report.errors:
+        click.echo(f"Errors: {len(report.errors)} file(s) failed.")
+        raise SystemExit(1)
+
+
 def _register_shared_subcommands() -> None:
     from memtomem.cli.memory_doctor_cmd import memory_doctor
 
