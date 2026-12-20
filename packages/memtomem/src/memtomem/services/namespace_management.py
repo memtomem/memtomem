@@ -20,6 +20,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from contextlib import AsyncExitStack
 from typing import TYPE_CHECKING, TypeVar
 
+from memtomem._runtime_paths import RuntimeDirValidationError
 from memtomem.context._atomic import (
     async_detached_source_lock,
     async_existing_memory_file_lock,
@@ -27,7 +28,11 @@ from memtomem.context._atomic import (
     ordered_detached_sources,
     memory_lock_path,
 )
-from memtomem.errors import NamespaceMutationBusyError, TransactionOwnedError
+from memtomem.errors import (
+    NamespaceMutationBusyError,
+    NamespaceMutationLockError,
+    TransactionOwnedError,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -53,6 +58,38 @@ def _busy_error() -> NamespaceMutationBusyError:
     )
 
 
+def _failed_lock_path(exc: OSError, fallback: str | Path | None) -> str | None:
+    """Return the path named on *exc*, or *fallback* when the error carries none."""
+    target = getattr(exc, "target", None)
+    if target is not None:
+        return str(target)
+    if exc.filename:
+        return str(exc.filename)
+    return str(fallback) if fallback is not None else None
+
+
+def _lock_error(exc: OSError, fallback: str | Path | None = None) -> NamespaceMutationLockError:
+    """Classify a non-contention lock or path ``OSError`` as permanent (#4262)."""
+    path = _failed_lock_path(exc, fallback)
+    if isinstance(exc, RuntimeDirValidationError):
+        detail = exc.short_reason()
+    else:
+        detail = exc.strerror or str(exc) or type(exc).__name__
+    if path is not None:
+        location = "" if path in detail else f" at {path}"
+        msg = (
+            f"Namespace mutation failed because a required source lock or path "
+            f"could not be established{location} ({detail}); nothing was changed "
+            "in this operation."
+        )
+    else:
+        msg = (
+            "Namespace mutation failed because a required source lock or path "
+            f"could not be established ({detail}); nothing was changed in this operation."
+        )
+    return NamespaceMutationLockError(msg, path=path)
+
+
 def _lockable_sources(candidates: Sequence[NamespaceChunkCandidate]) -> set[Path]:
     """Resolved source paths that may be locked, skipping deleted parent trees.
 
@@ -74,7 +111,7 @@ def _lockable_sources(candidates: Sequence[NamespaceChunkCandidate]) -> set[Path
             # tree that another process deliberately removed.
             continue
         except OSError as exc:
-            raise _busy_error() from exc
+            raise _lock_error(exc, source.parent) from exc
         if not stat.S_ISDIR(parent_stat.st_mode):
             continue
         lockable.add(source)
@@ -133,26 +170,41 @@ async def _coordinated_mutation(
 
         try:
             async with AsyncExitStack() as stack:
-                for source in ordered_detached_sources(planned_sources):
-                    remaining = max(deadline - time.monotonic(), 0.0)
-                    await stack.enter_async_context(
-                        async_detached_source_lock(source, timeout=remaining)
+                active_source: Path | None = None
+                is_sidecar = False
+                try:
+                    for source in ordered_detached_sources(planned_sources):
+                        active_source = source
+                        remaining = max(deadline - time.monotonic(), 0.0)
+                        await stack.enter_async_context(
+                            async_detached_source_lock(source, timeout=remaining)
+                        )
+                    # All sources are resolved, so one policy check covers each directory.
+                    writable_dirs = {
+                        parent: is_managed_source(parent)
+                        for parent in {s.parent for s in planned_sources}
+                    }
+                    is_sidecar = True
+                    for src in sorted(planned_sources, key=_sidecar_order):
+                        active_source = src
+                        remaining = max(deadline - time.monotonic(), 0.0)
+                        if not writable_dirs[src.parent]:
+                            await stack.enter_async_context(
+                                async_existing_memory_file_lock(src, timeout=remaining)
+                            )
+                        else:
+                            await stack.enter_async_context(
+                                async_file_lock(memory_lock_path(src), timeout=remaining)
+                            )
+                except TimeoutError as exc:
+                    raise _busy_error() from exc
+                except OSError as exc:
+                    fallback = (
+                        _sidecar_order(active_source)
+                        if is_sidecar and active_source is not None
+                        else active_source
                     )
-                # All sources are resolved, so one policy check covers each directory.
-                writable_dirs = {
-                    parent: is_managed_source(parent)
-                    for parent in {s.parent for s in planned_sources}
-                }
-                for src in sorted(planned_sources, key=_sidecar_order):
-                    remaining = max(deadline - time.monotonic(), 0.0)
-                    if not writable_dirs[src.parent]:
-                        await stack.enter_async_context(
-                            async_existing_memory_file_lock(src, timeout=remaining)
-                        )
-                    else:
-                        await stack.enter_async_context(
-                            async_file_lock(memory_lock_path(src), timeout=remaining)
-                        )
+                    raise _lock_error(exc, fallback) from exc
 
                 # This is the authoritative snapshot. Candidate changes on
                 # already-held sources are safe; a newly seen source requires
@@ -169,7 +221,7 @@ async def _coordinated_mutation(
                         # rows between the service snapshot and storage CAS.
                         # The raw transaction rolled back, so re-snapshot.
                         retarget = True
-        except (TimeoutError, OSError, TransactionOwnedError) as exc:
+        except (TimeoutError, TransactionOwnedError) as exc:
             raise _busy_error() from exc
 
         if retarget:

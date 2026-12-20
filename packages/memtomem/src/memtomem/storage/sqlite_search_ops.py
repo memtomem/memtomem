@@ -1049,8 +1049,9 @@ class SearchOpsMixin:
         first paragraph) — drives the fallback shown when no AI summary has
         been generated yet, or when the LLM is disabled. Pure read-side
         aggregation; no LLM, no extra storage column. Hidden sources are
-        left out in this statement, so a hold committed after the caller
-        read its visibility set still yields no excerpt.
+        left out at read time: each SQL statement (and each batch when
+        ``paths`` exceeds the parameter ceiling) sees the holds committed
+        before it, not holds committed later.
 
         When ``paths`` is provided, only those ``source_file`` values are
         queried (chunked to stay below SQLite's parameter ceiling).

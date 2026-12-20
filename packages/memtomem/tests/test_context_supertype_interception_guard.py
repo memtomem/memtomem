@@ -1026,6 +1026,33 @@ INTERCEPT_SITES: dict[tuple[str, str, tuple[str, ...], int], _Row] = {
         "",
         "Close-and-reraise around the descriptor's identity check; nothing is swallowed.",
     ),
+    ("context/_atomic.py", "_open_creating_sidecar", ("OSError",), 0): (
+        _I,
+        "",
+        "The creating open of a lock file: a link at that name (``ELOOP``/``EMLINK`` "
+        "from ``O_NOFOLLOW``) becomes the ``ELOOP`` refusal, chained, and every other "
+        "``OSError`` is re-raised. It runs before any body, so no recovery exception "
+        "can exist to demote.",
+    ),
+    ("context/_atomic.py", "_open_creating_sidecar", ("OSError",), 1): (
+        _I,
+        "",
+        "The ``fstat`` of the descriptor just opened: any failure becomes the ``EINVAL`` "
+        "refusal, chained, so it cannot read as a missing parent. It runs before any "
+        "body, so no recovery exception can exist to demote.",
+    ),
+    ("context/_atomic.py", "_open_creating_sidecar", ("OSError",), 2): (
+        _I,
+        "",
+        "A failed close of the refused descriptor, inside the close-and-reraise: the "
+        "close's own error is logged and suppressed so that the refusal already being "
+        "raised is the one re-raised.",
+    ),
+    ("context/_atomic.py", "_open_creating_sidecar", ("BaseException",), 0): (
+        _I,
+        "",
+        "Close-and-reraise around the descriptor's type check; nothing is swallowed.",
+    ),
     ("context/_atomic.py", "_file_lock", ("<dynamic>",), 0): (
         _I,
         "",
