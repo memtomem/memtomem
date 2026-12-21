@@ -504,11 +504,10 @@ def memory_lock_path(data_path: Path, *, resolved: bool = False) -> Path:
 #       either (#4037). On its ``False`` the engine leaves it, takes L3 and
 #       rechecks: still gone runs the vanished-file pass under L3; back
 #       again is a ``TimeoutError`` (retryable) instead of a run without the
-#       flock. That holds at the recheck only: the pass awaits the hold
-#       snapshot before it stats the file, so a directory and file recreated
-#       in that wait are read without the flock, the same window the
-#       missing-parent fast path has. The namespace service skips ``apply``
-#       and retargets. These
+#       flock. Like the missing-parent fast path, that pass is
+#       ``missing_only``: a file recreated after the recheck is refused with
+#       a retryable ``TimeoutError`` rather than read (#4296). The namespace
+#       service skips ``apply`` and retargets. These
 #       are the writable branch's guarantees only. The missing-parent fast
 #       path and an existing-only acquire that yields ``False`` run without
 #       this file's flock by design, and ``lock_held=True`` takes none of

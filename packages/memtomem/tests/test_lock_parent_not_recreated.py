@@ -163,3 +163,40 @@ async def test_bulk_indexing_reports_the_recreated_directory_as_retryable(
     assert len(stats.errors) == 1
     assert "removed and recreated" in stats.errors[0]
     assert list(stats.retryable_errors) == list(stats.errors)
+
+
+async def test_the_degraded_pass_refuses_a_file_recreated_during_the_hold_snapshot(
+    bm25_only_components, monkeypatch
+):
+    """Like the fast path (#4296), the pass run after a degraded acquire is missing-only.
+
+    The directory is still gone at the L3 recheck; a writer then recreates it, takes
+    the sidecar and writes the file while the pass awaits ``source_hold_snapshot``.
+    """
+    comp, mem_dir = bm25_only_components
+    engine = comp.index_engine
+    directory, note = await _indexed_note(comp, mem_dir)
+    _remove_during_policy_check(engine, monkeypatch, directory)
+    entered_snapshot = asyncio.Event()
+    release_snapshot = asyncio.Event()
+    real_snapshot = comp.storage.source_hold_snapshot
+
+    async def blocking_snapshot(source_file, *, as_stored=False):
+        entered_snapshot.set()
+        await asyncio.wait_for(release_snapshot.wait(), 5)
+        return await real_snapshot(source_file, as_stored=as_stored)
+
+    monkeypatch.setattr(comp.storage, "source_hold_snapshot", blocking_snapshot)
+    task = asyncio.create_task(engine.index_file(note))
+    await asyncio.wait_for(entered_snapshot.wait(), 5)
+
+    async with contextlib.AsyncExitStack() as writer:
+        directory.mkdir()
+        await writer.enter_async_context(
+            atomic_mod.async_file_lock(atomic_mod.memory_lock_path(note), timeout=5)
+        )
+        note.write_text("## Note\n\nrewritten under the writer's lock.\n", encoding="utf-8")
+        release_snapshot.set()
+        # The match tells the engine's refusal from ``wait_for``'s own timeout.
+        with pytest.raises(TimeoutError, match="became present while indexing without"):
+            await asyncio.wait_for(task, 5)

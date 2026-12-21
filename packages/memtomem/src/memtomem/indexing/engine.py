@@ -1802,7 +1802,9 @@ class IndexEngine:
                                 f"could not acquire {lock_path}: its directory was "
                                 "removed and recreated while the lock was being taken"
                             )
-                        return await run()
+                        # No flock: a file recreated after this check is
+                        # refused, not indexed, as on the fast path (#4296).
+                        return await run(missing_only=True)
                 held.push_async_exit(adjacent)
             else:
                 await held.enter_async_context(
