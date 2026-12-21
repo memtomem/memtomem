@@ -3196,12 +3196,22 @@ class TestIndexFile:
     ):
         """A missing-only pass whose ``stat`` fails other than "missing" cannot
         tell that the source is absent, so it raises for a retry under L2 rather
-        than writing a ``stat_error`` hold without the file's flock (#4296)."""
+        than writing a ``stat_error`` hold without the file's flock (#4296).
+
+        The source is indexed first: for a chunkless source the hold call only
+        clears visibility, so a hold written before the raise would go unseen."""
         import errno
+        import shutil
 
         components, root = bm25_only_components
         engine = components.index_engine
         path = root / "unreadable" / "note.md"
+        path.parent.mkdir()
+        path.write_text("# Unreadable\n\nIndexed before the parent goes.\n", encoding="utf-8")
+        initial = await engine.index_file(path)
+        assert initial.indexed_chunks > 0
+        shutil.rmtree(path.parent)
+
         real_snapshot = components.storage.source_hold_snapshot
         real_stat = Path.stat
         failing = False
@@ -3223,7 +3233,7 @@ class TestIndexFile:
             await asyncio.wait_for(engine.index_file(path), 5)
         assert isinstance(caught.value.__cause__, PermissionError)
         assert await real_snapshot(path) is None
-        assert await components.storage.list_chunks_by_source(path) == []
+        assert len(await components.storage.list_chunks_by_source(path)) == initial.indexed_chunks
 
     async def test_index_markdown_file(self, components, memory_dir):
         """Index a markdown file with two headings; verify chunks stored."""

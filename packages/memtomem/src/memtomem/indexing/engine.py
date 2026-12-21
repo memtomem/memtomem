@@ -266,6 +266,12 @@ def _present_without_file_lock(file_path: Path) -> TimeoutError:
     )
 
 
+def _unverified_missing_without_file_lock(file_path: Path) -> TimeoutError:
+    """Refusal for a pass entered without the adjacent flock whose ``stat`` fails
+    other than "missing", so absence cannot be confirmed (#4296)."""
+    return TimeoutError(f"Source could not be verified missing without file lock: {file_path}")
+
+
 class _LockedIndexRun(Protocol):
     async def __call__(self, *, missing_only: bool = False) -> tuple[IndexFileResult, float]: ...
 
@@ -3030,9 +3036,7 @@ class IndexEngine:
             return await self._delete_missing_source(file_path, path_scope=path_scope, key=hold_key)
         except OSError as exc:
             if missing_only:
-                raise TimeoutError(
-                    f"Source could not be verified missing without file lock: {file_path}"
-                ) from exc
+                raise _unverified_missing_without_file_lock(file_path) from exc
             held = await self._hold_waiting(file_path, f"stat_error:{exc.errno}", key=hold_key)
             return {
                 "total": 0,

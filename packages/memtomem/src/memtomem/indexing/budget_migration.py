@@ -26,6 +26,7 @@ from memtomem.indexing.engine import (
     _SourceNotRegular,
     _SourceTooLarge,
     _present_without_file_lock,
+    _unverified_missing_without_file_lock,
 )
 from memtomem.indexing.privacy_projection import POLICY_VERSION
 from memtomem.models import Chunk
@@ -235,9 +236,16 @@ class ReviewedEngine(IndexEngine):
         # missing-only pass, which ran without the file's flock because the parent
         # directory was gone (#4296). Nothing here may read the source then: a
         # source still missing fails as the hash would have failed on it, and a
-        # source a writer recreated meanwhile is refused for a retry under the lock.
+        # source a writer recreated meanwhile, or one whose absence a stat error
+        # leaves unconfirmed, is refused for a retry under the lock as the base
+        # pass refuses it.
         if kwargs.get("missing_only"):
-            file_path.stat()
+            try:
+                file_path.stat()
+            except (FileNotFoundError, NotADirectoryError):
+                raise
+            except OSError as exc:
+                raise _unverified_missing_without_file_lock(file_path) from exc
             raise _present_without_file_lock(file_path)
         await self._validate_source_commit(file_path)
         self.previous = await self._storage.list_chunks_by_source(file_path, limit=None)
