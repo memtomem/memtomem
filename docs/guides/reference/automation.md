@@ -337,7 +337,9 @@ value:
   `CroniterNotAlphaError: …`: croniter cannot read the expression, so the
   dispatcher skips the schedule on every tick and it never runs on its own.
   An expression stored with non-ASCII digits or spaces that croniter 6
-  accepted is refused by croniter 7 this way. `mm schedule list` marks such a
+  accepted is refused by croniter 7 this way, and croniter 8 refuses
+  `0 0 * * 5,5#3` (literal weekdays mixed with `#`) and a reversed year range
+  that croniter 7 accepted. `mm schedule list` marks such a
   row `automatic runs blocked`; `mm schedule run-now <id>` still runs it.
   Under croniter 6 only, a random `R` field whose range leaves the field's
   bounds (`R(0-60)` for minutes) fails this way only on its out-of-range
@@ -356,7 +358,11 @@ value:
   30th). `mm schedule list` marks such a row `cron check failed`. The message
   is the same for both causes, so look at the row's `cron_expr`: one with no
   random field and a date that never occurs is skipped on every tick like a
-  blocked row; replace it the same way.
+  blocked row; replace it the same way. Under croniter 8 it also covers a
+  `last_run_at` so late that the search runs past the largest date Python can
+  hold (`9999-12-31T23:59:30+00:00`), which croniter 7 reported as
+  `unchecked: OverflowError: …`; on Windows it is `unchecked: OSError: …`
+  under both.
 
   `mm schedule add` and `schedule_register` look for a date only when the
   expression has five fields separated by ASCII whitespace and is written
