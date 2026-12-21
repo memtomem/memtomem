@@ -28,6 +28,7 @@ import pytest
 
 from memtomem._settlement import (
     drain_thread_write,
+    settle_async_outcome,
     settle_shielded,
     settle_shielded_result,
     settle_shielded_value,
@@ -333,3 +334,81 @@ class TestThreadWriteSettlement:
             r.name == "memtomem._settlement" and r.exc_info and r.exc_info[0] is RuntimeError
             for r in caplog.records
         )
+
+
+class TestAsyncOutcomeSettlement:
+    """Contract for ``settle_async_outcome`` (#4275)."""
+
+    @pytest.mark.asyncio
+    async def test_survives_anyio_cancel_and_repeated_task_cancel(self) -> None:
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def work() -> str:
+            started.set()
+            await release.wait()
+            return "done"
+
+        scope = anyio.CancelScope()
+
+        async def runner():
+            with scope:
+                try:
+                    await asyncio.Future()
+                except asyncio.CancelledError:
+                    return await settle_async_outcome("async work", work())
+            raise AssertionError("unreachable")
+
+        task = asyncio.create_task(runner())
+        try:
+            await asyncio.sleep(0.01)
+            scope.cancel()
+            await started.wait()
+            task.cancel("first")
+            await asyncio.sleep(0.01)
+            task.cancel("second")
+            await asyncio.sleep(0.01)
+            assert not task.done()
+            release.set()
+            outcome = await asyncio.wait_for(task, timeout=5)
+        finally:
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+
+        assert outcome.ok
+        assert outcome.value == "done"
+        assert outcome.error is None
+        assert isinstance(outcome.cancelled, asyncio.CancelledError)
+        assert outcome.cancelled.args == ("first",)
+
+    @pytest.mark.asyncio
+    async def test_preserves_error_alongside_cancellation(self) -> None:
+        started = asyncio.Event()
+        release = asyncio.Event()
+        boom = RuntimeError("writer busy")
+
+        async def work() -> str:
+            started.set()
+            await release.wait()
+            raise boom
+
+        async def runner():
+            return await settle_async_outcome("failing async work", work())
+
+        task = asyncio.create_task(runner())
+        try:
+            await started.wait()
+            task.cancel("cancel-msg")
+            await asyncio.sleep(0.01)
+            assert not task.done()
+            release.set()
+            outcome = await asyncio.wait_for(task, timeout=5)
+        finally:
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+
+        assert not outcome.ok
+        assert outcome.value is None
+        assert outcome.error is boom
+        assert isinstance(outcome.cancelled, asyncio.CancelledError)
+        assert outcome.cancelled.args == ("cancel-msg",)

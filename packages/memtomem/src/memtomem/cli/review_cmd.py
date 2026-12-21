@@ -8,10 +8,9 @@ import logging
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-import anyio
 import click
 
-from memtomem._settlement import settle_thread_write
+from memtomem._settlement import settle_async_outcome, settle_thread_write
 from memtomem.formation import DEFAULT_STALE_CLAIM_MINUTES
 
 logger = logging.getLogger(__name__)
@@ -410,24 +409,54 @@ async def _decide(candidate_id: str, decision: str, reviewer: str, reason: str) 
                             "inspect the memory file and do not re-approve this candidate."
                         )
                     )
-                    with anyio.CancelScope(shield=True):
-                        try:
-                            _ = await comp.storage.mark_claimed_candidate_write_uncertain(
-                                candidate_id, actor="cli-approve", reason=quarantine_reason
-                            ) or await comp.storage.mark_memory_candidate_write_uncertain(
+
+                    async def _quarantine() -> bool:
+                        return bool(
+                            await comp.storage.mark_claimed_candidate_write_uncertain(
                                 candidate_id, actor="cli-approve", reason=quarantine_reason
                             )
-                        except Exception:
-                            logger.warning(
-                                "Failed to quarantine candidate %s after write",
-                                candidate_id,
-                                exc_info=True,
+                            or await comp.storage.mark_memory_candidate_write_uncertain(
+                                candidate_id, actor="cli-approve", reason=quarantine_reason
                             )
+                        )
+
+                    q_outcome = await settle_async_outcome(
+                        f"quarantine memory candidate {candidate_id}",
+                        _quarantine(),
+                    )
+                    if not q_outcome.ok:
+                        logger.warning(
+                            "Failed to quarantine candidate %s after write",
+                            candidate_id,
+                            exc_info=q_outcome.error,
+                        )
                 else:
-                    with anyio.CancelScope(shield=True):
-                        await comp.storage.release_memory_candidate(candidate_id)
+                    r_outcome = await settle_async_outcome(
+                        f"release memory candidate {candidate_id}",
+                        comp.storage.release_memory_candidate(candidate_id),
+                    )
+                    if not r_outcome.ok:
+                        logger.warning(
+                            "Failed to release candidate %s",
+                            candidate_id,
+                            exc_info=r_outcome.error,
+                        )
                 raise
-            if not await comp.storage.finalize_memory_candidate(candidate_id):
+            finalize_outcome = await settle_async_outcome(
+                f"finalize memory candidate {candidate_id}",
+                comp.storage.finalize_memory_candidate(candidate_id),
+            )
+            if not finalize_outcome.ok:
+                if finalize_outcome.cancelled is not None:
+                    raise finalize_outcome.cancelled
+                raise click.ClickException(
+                    "Durable write completed, but the approval claim could not be finalized "
+                    "because the database writer stayed busy; inspect the memory file and do "
+                    "not re-approve this candidate."
+                ) from finalize_outcome.error
+            if finalize_outcome.cancelled is not None:
+                raise finalize_outcome.cancelled
+            if not finalize_outcome.value:
                 warning = (
                     "Durable write completed, but the approval claim was recovered "
                     "concurrently. The content already persists at "

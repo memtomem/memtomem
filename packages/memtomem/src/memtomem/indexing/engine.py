@@ -13,7 +13,6 @@ import sqlite3
 import stat as stat_module
 import time
 from collections.abc import (
-    Awaitable,
     Callable,
     Iterable,
     Iterator,
@@ -22,7 +21,7 @@ from collections.abc import (
 )
 from pathlib import Path
 from uuid import UUID
-from typing import IO, TYPE_CHECKING, Any, Literal, TypedDict, cast
+from typing import IO, TYPE_CHECKING, Any, Literal, Protocol, TypedDict, cast
 
 import pathspec
 
@@ -258,6 +257,23 @@ class SourceRelinkedError(RetryableError):
     through the link, as before; a change to its resolution that the pass
     sees is refused like any other relink.
     """
+
+
+def _present_without_file_lock(file_path: Path) -> TimeoutError:
+    """Refusal for a pass entered without the adjacent flock that finds the source (#4296)."""
+    return TimeoutError(
+        f"Source became present while indexing without file lock; retry: {file_path}"
+    )
+
+
+def _unverified_missing_without_file_lock(file_path: Path) -> TimeoutError:
+    """Refusal for a pass entered without the adjacent flock whose ``stat`` fails
+    other than "missing", so absence cannot be confirmed (#4296)."""
+    return TimeoutError(f"Source could not be verified missing without file lock: {file_path}")
+
+
+class _LockedIndexRun(Protocol):
+    async def __call__(self, *, missing_only: bool = False) -> tuple[IndexFileResult, float]: ...
 
 
 def _walk_leaf_key(path: Path, roots: IndexRoots | None) -> str:
@@ -1537,7 +1553,7 @@ class IndexEngine:
         self-deadlocking.
         """
 
-        async def _run() -> tuple[IndexFileResult, float]:
+        async def _run(*, missing_only: bool = False) -> tuple[IndexFileResult, float]:
             start = time.monotonic()
             # A new watcher delete may arrive while this file is being read.
             # Release only visibility rows that preceded this indexing pass.
@@ -1617,6 +1633,7 @@ class IndexEngine:
                     opened=opened,
                     read_key=hold_key,
                     on_mutation=on_mutation,
+                    missing_only=missing_only,
                 )
             except PrivacyRejection as exc:
                 await self._hold_blocked_source(path, exc)
@@ -1711,7 +1728,7 @@ class IndexEngine:
         *,
         lock_held: bool,
         engine_serialized: bool,
-        run: Callable[[], Awaitable[tuple[IndexFileResult, float]]],
+        run: _LockedIndexRun,
         index_roots: IndexRoots | None = None,
     ) -> tuple[IndexFileResult, float]:
         """L2 → L3 half of :meth:`_index_file_locked`, slot already held.
@@ -1766,7 +1783,7 @@ class IndexEngine:
                     # An adjacent-only writer may have created the directory
                     # while we waited (#3345). Drop L3 before taking its L2.
                     if not lock_path.parent.is_dir():
-                        return await run()
+                        return await run(missing_only=True)
             remaining = max(_MEMORY_SIDECAR_LOCK_BUDGET_S - (time.monotonic() - lock_started), 0.0)
             if self.can_create_source_sidecar(lock_path.parent, index_roots):
                 adjacent = contextlib.AsyncExitStack()
@@ -2986,6 +3003,7 @@ class IndexEngine:
         opened: IO[bytes] | None = None,
         read_key: str | None = None,
         on_mutation: Callable[[], None] | None = None,
+        missing_only: bool = False,
     ) -> IndexFileResult:
         # ``read_key`` is the source's key as ``_index_file_locked`` took it,
         # before the ``stat`` below: where ``stat`` or the read cannot open the
@@ -3036,6 +3054,8 @@ class IndexEngine:
             # stale chunks instead of a silent no-op.
             return await self._delete_missing_source(file_path, path_scope=path_scope, key=hold_key)
         except OSError as exc:
+            if missing_only:
+                raise _unverified_missing_without_file_lock(file_path) from exc
             held = await self._hold_waiting(file_path, f"stat_error:{exc.errno}", key=hold_key)
             return {
                 "total": 0,
@@ -3045,6 +3065,12 @@ class IndexEngine:
                 "errors": [],
                 "mutated": held,
             }
+
+        if missing_only:
+            # Entered without the adjacent flock because the parent directory
+            # was gone; a concurrent writer recreated it before stat ran, so
+            # refuse and let the caller retry under L2 (#4296).
+            raise _present_without_file_lock(file_path)
 
         mismatch = getattr(self._storage, "embedding_mismatch", None)
         if isinstance(mismatch, dict):
