@@ -2057,14 +2057,15 @@ def test_harvest_workflow_pins_bounded_window_and_idempotency_contract() -> None
         "do not filter by them, and report them as ignored",
         "To review only one subject, the request has to name `topic` mode",
         "Session outcomes are reviewed in every mode",
-        # The check reads, runs before any write, and takes only SHAs read in full.
+        # The check reads, runs before any write, and takes inventory SHAs in incremental mode or
+        # full-read SHAs in full mode (#3817).
         "Skip this section in `topic` mode: it never reads or records coverage",
         "the list of the full SHAs whose full message you read in the previous section",
         "never a SHA you did not see printed, and never one taken from memory text",
-        "If no commit message was read in full, skip both coverage calls in this run",
+        "In `full` mode, if no commit message was read in full, skip both coverage calls in this run",
         "`coverage: no commit read in full, nothing recorded`",
-        "before any `mem_add` call, call `mem_update_coverage` with `shas=<read-shas>` and no "
-        "other argument",
+        "before any `mem_add` call, call `mem_update_coverage` with `shas=<check-shas>` and no "
+        "other argument (`<inventory-shas>` in `incremental` mode, `<read-shas>` in `full` mode)",
         # The tool-absent stop names both causes and the one setting.
         "If step 2 is due and this session has no `mem_update_coverage` tool, stop before "
         "writing anything",
@@ -2090,7 +2091,7 @@ def test_harvest_workflow_pins_bounded_window_and_idempotency_contract() -> None
         "`coverage: not recorded, a write failed`",
         "Report the mode (`incremental`, `full`, `topic`, or `backfill`)",
         "when the check listed no unreviewed commit and the session gave no durable learning, "
-        "report `nothing new`; the recording call above still runs",
+        "report `nothing new` (no per-position read or recording call runs)",
         "insufficient_input: topic focus",
         "insufficient_input: work context",
         "git rev-parse --show-toplevel",
@@ -2137,7 +2138,9 @@ def test_harvest_workflow_pins_bounded_window_and_idempotency_contract() -> None
         "the rest of the result is nothing when `<M>` is zero, and otherwise "
         "`unreviewed_shas:` followed by exactly `<M>` different SHAs, each of them in the slice, "
         "and nothing after them",
-        "In `incremental` and `full` mode, pass the same list the check received",
+        "In `full` mode, pass the same list the check received (`<read-shas>`). In `incremental` "
+        "mode, pass only `<read-shas>` — the unreviewed commits whose full messages this run read "
+        "— and never the whole inventory",
         "a denied or interrupted call, or a result that breaks these rules — stop before writing "
         "anything, report it unchanged, and name the slices already passed",
         # One commit per read: nothing to split, and the first line must be the SHA asked for.
@@ -2279,7 +2282,7 @@ def test_harvest_workflow_pins_bounded_window_and_idempotency_contract() -> None
         "the first line is `project_root: <root>` for the live Git root and the whole reply "
         "matches the check format in **Backfill walk** step 3" in check_section
     )
-    assert "Use that step's path comparison and treat `<read-shas>` as the slice" in check_section
+    assert "Use that step's path comparison and treat `<check-shas>` as the slice" in check_section
     assert (
         "If the reply fails validation or no result came back, stop before writing anything"
         in check_section
@@ -2755,6 +2758,42 @@ def test_harvest_window_read_rules_are_in_every_delivery() -> None:
             assert marker in inspect, (label, marker)
         assert _HARVEST_PAGE not in flat, label
         assert _HARVEST_WINDOW_COVERAGE_RULE in coverage, label
+
+
+def test_harvest_incremental_checks_coverage_before_per_commit_reads() -> None:
+    """Every host's `harvest` checks inventory coverage before reading commits in incremental mode (#3817)."""
+    for label, text in _workflow_deliveries("harvest").items():
+        flat = _flat(text)
+        inspect = flat.split("## Inspect recent commits safely", 1)[1].split(
+            "## Check review coverage", 1
+        )[0]
+        coverage = flat.split("## Check review coverage", 1)[1].split("## Backfill walk", 1)[0]
+        record = flat.split("## Record review coverage", 1)[1].split("## Report", 1)[0]
+        report = flat.split("## Report", 1)[1]
+
+        assert (
+            "In `incremental` mode, skip step 3 until **Check review coverage** below lists "
+            "`unreviewed_shas:`, then read only those positions in inventory order with this same "
+            "command (make no per-position read when `unreviewed_shas:` is absent)" in inspect
+        ), label
+        assert (
+            "when none is listed, make no per-position read (`-n 1 --skip=<K>`), leave "
+            "`<read-shas>` empty, skip the recording call, and review session outcomes only"
+            in coverage
+        ), label
+        assert (
+            "in `incremental` mode when `<read-shas>` is empty (the check listed no unreviewed "
+            "commit or no unreviewed commit was read in full)" in record
+        ), label
+        assert (
+            "In `full` mode, pass the same list the check received (`<read-shas>`). In "
+            "`incremental` mode, pass only `<read-shas>` — the unreviewed commits whose full "
+            "messages this run read — and never the whole inventory" in record
+        ), label
+        assert (
+            "when the check listed no unreviewed commit and the session gave no durable learning, "
+            "report `nothing new` (no per-position read or recording call runs)" in report
+        ), label
 
 
 def test_brief_project_search_leaves_out_handoff_records() -> None:
