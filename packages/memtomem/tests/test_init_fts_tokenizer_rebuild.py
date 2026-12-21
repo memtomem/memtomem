@@ -1432,3 +1432,261 @@ class TestConfigChangedDuringResetPrompt:
         assert CHANGED_WHILE_WAITING in result.output
         assert REBUILT not in result.output
         assert store.fts_terms() == store_terms
+
+
+# ---------------------------------------------------------------------------
+# 8. Recovery commands when MEMTOMEM_SEARCH__TOKENIZER overrides saved (#4290)
+# ---------------------------------------------------------------------------
+
+
+def _assert_override_note(
+    plain_output: str,
+    *,
+    saved: str,
+    effective: str,
+    expected_cmd: str,
+) -> None:
+    normalized = " ".join(plain_output.split())
+    assert f"Saved search.tokenizer is {saved}, overridden by effective {effective}." in normalized
+    assert f"keeps {saved};" in normalized
+    assert f"the override {effective} if still set, otherwise {saved}" in normalized
+    assert "korean extra installed" in normalized
+    assert expected_cmd in normalized
+
+
+class TestTokenizerOverrideRecoveryHints:
+    """When ``MEMTOMEM_SEARCH__TOKENIZER`` overrides the saved tokenizer, the
+    three recovery messages in ``mm init`` must name the command that keeps
+    the saved value and explain that the built index follows whichever value is
+    in effect when the command runs (#4290)."""
+
+    def test_fallback_recovery_keeps_saved_tokenizer_under_env_override(
+        self, home: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Hint 1 (fallback): saved ``unicode61``, ``MEMTOMEM_SEARCH__TOKENIZER=kiwipiepy``,
+        ``kiwipiepy`` unavailable."""
+        import click
+
+        from memtomem.cli import init_cmd
+        from memtomem.storage import fts_tokenizer
+
+        store = _minimal_store_with_notes(home)
+        # Switch config.json to a second database so returning to ``store``
+        # changes the target database even while the env override is active.
+        other = Store(home, home / "data" / "other.db")
+        assert other.init("--preset", "minimal").exit_code == 0
+        monkeypatch.setenv("MEMTOMEM_SEARCH__TOKENIZER", "kiwipiepy")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(init_cmd, "_isatty", lambda: True)
+            patch.setattr(init_cmd, "_check_extras", lambda _state, _needed: (["korean"], None))
+            patch.setattr(init_cmd, "_install_extras", lambda *_a, **_kw: False)
+            patch.setitem(sys.modules, "kiwipiepy", None)
+            patch.setattr(fts_tokenizer, "_kiwi_instance", None)
+            patch.setattr(fts_tokenizer, "_kiwi_unavailable", False)
+
+            fallback = store.init(
+                "--preset",
+                "english",
+                "--provider",
+                "none",
+                input=f"{store.memory_dir}\n3\n",
+            )
+
+        plain = click.unstyle(fallback.output)
+        assert fallback.exit_code == 0, fallback.output
+        assert f"warning: FTS index rebuilt with unicode61 ({len(NOTES)} chunks)" in plain
+        expected_cmd = "mm config set search.tokenizer unicode61"
+        assert "config set search.tokenizer kiwipiepy" not in plain
+        _assert_override_note(
+            plain, saved="unicode61", effective="kiwipiepy", expected_cmd=expected_cmd
+        )
+
+        # Simulate installing kiwipiepy.
+        monkeypatch.setattr(fts_tokenizer, "_kiwi_unavailable", False)
+        monkeypatch.setattr(fts_tokenizer, "_kiwi_instance", None)
+
+        # 1) With the override still set: builds kiwipiepy, keeps saved unicode61.
+        with_override = _mm(*expected_cmd.split()[1:])
+        assert with_override.exit_code == 0, with_override.output
+        assert f"{REBUILT} kiwipiepy ({len(NOTES)} chunks)" in with_override.output
+        assert store.search_hits(QUERY_HEARD) == 1
+        assert "게이트웨이 는" in " ".join(store.fts_terms().values())
+
+        monkeypatch.delenv("MEMTOMEM_SEARCH__TOKENIZER")
+        assert _saved_effective_tokenizer() == "unicode61"
+
+        # 2) Without the override: builds unicode61 and keeps saved unicode61.
+        without_override = _mm(*expected_cmd.split()[1:])
+        assert without_override.exit_code == 0, without_override.output
+        assert f"{REBUILT} unicode61 ({len(NOTES)} chunks)" in without_override.output
+        assert store.search_hits(QUERY_GATEWAY) == 1
+        assert "게이트웨이 는" not in " ".join(store.fts_terms().values())
+        assert _saved_effective_tokenizer() == "unicode61"
+
+    @pytest.mark.parametrize("unchanged_target", [False, True])
+    def test_uvx_missing_korean_keeps_saved_tokenizer_under_env_override(
+        self, home: Path, monkeypatch: pytest.MonkeyPatch, unchanged_target: bool
+    ) -> None:
+        """Hint 2 (uvx): saved ``unicode61``, ``MEMTOMEM_SEARCH__TOKENIZER=kiwipiepy``,
+        existing database, ``uvx`` origin, and ``korean`` extra missing — both
+        when the target changed and when the rebuild-skip check fires."""
+        import click
+
+        from memtomem.cli import init_cmd
+        from memtomem.cli.init_cmd import RuntimeProfile
+        from memtomem.storage import fts_tokenizer
+
+        store = _minimal_store_with_notes(home)
+        if not unchanged_target:
+            other = Store(home, home / "data" / "other.db")
+            assert other.init("--preset", "minimal").exit_code == 0
+        monkeypatch.setenv("MEMTOMEM_SEARCH__TOKENIZER", "kiwipiepy")
+
+        profile = RuntimeProfile(
+            cwd_install_type="pypi",
+            cwd_install_dir=None,
+            runtime_interpreter=Path(sys.executable),
+            workspace_venv_path=None,
+            mm_binary_origin="uvx",
+            runtime_matches_workspace=False,
+        )
+
+        with monkeypatch.context() as patch:
+            patch.setattr(init_cmd, "_runtime_profile", lambda: profile)
+            patch.setattr(init_cmd, "_isatty", lambda: True)
+            patch.setattr(
+                init_cmd,
+                "_check_extras",
+                lambda _state, needed=None: (
+                    [x for x in (needed or []) if x == "korean"],
+                    None,
+                ),
+            )
+            patch.setitem(sys.modules, "kiwipiepy", None)
+            patch.setattr(fts_tokenizer, "_kiwi_instance", None)
+            patch.setattr(fts_tokenizer, "_kiwi_unavailable", False)
+
+            result = store.init(
+                "--preset",
+                "english",
+                "--provider",
+                "none",
+                input=f"{store.memory_dir}\n3\n",
+            )
+
+        plain = click.unstyle(result.output)
+        assert result.exit_code == 0, result.output
+        if unchanged_target:
+            assert REBUILT not in plain
+        expected_cmd = 'uvx --python 3.12 --from "memtomem[all]" memtomem config set search.tokenizer unicode61'
+        assert [line for line in plain.splitlines() if line.startswith("      → ")] == [
+            f"      → {expected_cmd}"
+        ]
+        assert "config set search.tokenizer kiwipiepy" not in plain
+        assert '"memtomem[all]" memtomem init' not in plain
+        _assert_override_note(
+            plain, saved="unicode61", effective="kiwipiepy", expected_cmd=expected_cmd
+        )
+
+        # Simulate installing kiwipiepy.
+        monkeypatch.setattr(fts_tokenizer, "_kiwi_unavailable", False)
+        monkeypatch.setattr(fts_tokenizer, "_kiwi_instance", None)
+
+        # Extract the ``config set search.tokenizer <tok>`` subcommand from the hint.
+        subcommand = expected_cmd.split("memtomem ", 1)[1].split()
+
+        # 1) With the override still set: builds kiwipiepy, keeps saved unicode61.
+        with_override = _mm(*subcommand)
+        assert with_override.exit_code == 0, with_override.output
+        assert f"{REBUILT} kiwipiepy ({len(NOTES)} chunks)" in with_override.output
+        assert store.search_hits(QUERY_HEARD) == 1
+        assert "게이트웨이 는" in " ".join(store.fts_terms().values())
+
+        monkeypatch.delenv("MEMTOMEM_SEARCH__TOKENIZER")
+        assert _saved_effective_tokenizer() == "unicode61"
+
+        # 2) Without the override: builds unicode61 and keeps saved unicode61.
+        without_override = _mm(*subcommand)
+        assert without_override.exit_code == 0, without_override.output
+        assert f"{REBUILT} unicode61 ({len(NOTES)} chunks)" in without_override.output
+        assert store.search_hits(QUERY_GATEWAY) == 1
+        assert "게이트웨이 는" not in " ".join(store.fts_terms().values())
+        assert _saved_effective_tokenizer() == "unicode61"
+
+    @pytest.mark.parametrize(
+        ("saved_tok", "env_tok"),
+        [
+            ("unicode61", "kiwipiepy"),
+            ("kiwipiepy", "unicode61"),
+        ],
+    )
+    def test_dimension_mismatch_step2_keeps_saved_tokenizer_under_env_override(
+        self,
+        home: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        onnx_extra: None,
+        saved_tok: str,
+        env_tok: str,
+    ) -> None:
+        """Step 3 (dimension mismatch): both override directions, with a changed
+        target. Step 1 (``embedding-reset --mode apply-current``) must run first,
+        then step 2 keeps the saved choice and builds whichever tokenizer is in
+        effect when it runs."""
+        import click
+
+        store = _minimal_store_with_notes(home)
+        if saved_tok == "kiwipiepy":
+            # Seed the database with kiwipiepy terms before switching config to
+            # another path, so returning to ``store`` is a changed target.
+            assert _mm("config", "set", "search.tokenizer", "kiwipiepy").exit_code == 0
+        other = Store(home, home / "data" / "other.db")
+        assert other.init("--preset", "minimal").exit_code == 0
+
+        monkeypatch.setenv("MEMTOMEM_SEARCH__TOKENIZER", env_tok)
+        preset = "english" if saved_tok == "unicode61" else "korean"
+        result = store.init("--preset", preset)
+
+        plain = click.unstyle(result.output)
+        assert result.exit_code == 0, result.output
+        assert PENDING in plain
+        step1_cmd = "mm embedding-reset --mode apply-current"
+        step2_cmd = f"mm config set search.tokenizer {saved_tok}"
+        assert f"1. {step1_cmd}" in plain
+        assert f"2. {step2_cmd}" in plain
+        assert f"2. mm config set search.tokenizer {env_tok}" not in plain
+        _assert_override_note(plain, saved=saved_tok, effective=env_tok, expected_cmd=step2_cmd)
+
+        # Before step 1: the store refuses the tokenizer rebuild.
+        refused = _mm(*step2_cmd.split()[1:])
+        assert refused.exit_code == 1
+
+        # Step 1 resolves the embedding dimension mismatch.
+        reset = _mm(*step1_cmd.split()[1:], "--yes")
+        assert reset.exit_code == 0, reset.output
+
+        # 1) Step 2 with the override still set: builds env_tok, keeps saved_tok.
+        with_override = _mm(*step2_cmd.split()[1:])
+        assert with_override.exit_code == 0, with_override.output
+        assert f"{REBUILT} {env_tok} ({len(NOTES)} chunks)" in with_override.output
+        if env_tok == "kiwipiepy":
+            assert _bm25_hits(QUERY_HEARD) == 1
+            assert "게이트웨이 는" in " ".join(store.fts_terms().values())
+        else:
+            assert _bm25_hits(QUERY_GATEWAY) == 1
+            assert "게이트웨이 는" not in " ".join(store.fts_terms().values())
+
+        monkeypatch.delenv("MEMTOMEM_SEARCH__TOKENIZER")
+        assert _saved_effective_tokenizer() == saved_tok
+
+        # 2) Step 2 without the override: builds saved_tok and keeps saved_tok.
+        without_override = _mm(*step2_cmd.split()[1:])
+        assert without_override.exit_code == 0, without_override.output
+        assert f"{REBUILT} {saved_tok} ({len(NOTES)} chunks)" in without_override.output
+        if saved_tok == "kiwipiepy":
+            assert _bm25_hits(QUERY_HEARD) == 1
+            assert "게이트웨이 는" in " ".join(store.fts_terms().values())
+        else:
+            assert _bm25_hits(QUERY_GATEWAY) == 1
+            assert "게이트웨이 는" not in " ".join(store.fts_terms().values())
+        assert _saved_effective_tokenizer() == saved_tok
