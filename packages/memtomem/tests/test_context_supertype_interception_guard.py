@@ -944,6 +944,16 @@ INTERCEPT_SITES: dict[tuple[str, str, tuple[str, ...], int], _Row] = {
     ("cli/context_cmd.py", "_memory_migrate_run", ("OSError",), 0): (
         _U,
         "no_recovery_callee",
+        "Preflight read of a memory file, reported as a CLI error; " + _NONSKILL,
+    ),
+    ("cli/context_cmd.py", "_memory_migrate_run", ("OSError",), 1): (
+        _U,
+        "no_recovery_callee",
+        "Creation of the memory tier directory, reported as a CLI error; " + _NONSKILL,
+    ),
+    ("cli/context_cmd.py", "_memory_migrate_run", ("OSError",), 2): (
+        _U,
+        "no_recovery_callee",
         "Memory lock acquisition, reported as a CLI error; " + _NONSKILL,
     ),
     ("cli/context_cmd.py", "_memory_migrate_run", ("ClickException",), 0): (
@@ -951,12 +961,12 @@ INTERCEPT_SITES: dict[tuple[str, str, tuple[str, ...], int], _Row] = {
         "no_recovery_callee",
         "Prints the batch state and re-raises; " + _NONSKILL,
     ),
-    ("cli/context_cmd.py", "_memory_migrate_run", ("OSError",), 1): (
+    ("cli/context_cmd.py", "_memory_migrate_run", ("OSError",), 3): (
         _U,
         "no_recovery_callee",
         "Read of a memory file, reported as a CLI error; " + _NONSKILL,
     ),
-    ("cli/context_cmd.py", "_memory_migrate_run", ("OSError",), 2): (
+    ("cli/context_cmd.py", "_memory_migrate_run", ("OSError",), 4): (
         _U,
         "no_recovery_callee",
         "No-replace move of a memory file, reported as a CLI error; " + _NONSKILL,

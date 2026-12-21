@@ -2421,13 +2421,8 @@ async def _memory_migrate_run(
     ``stdout_buf`` / ``stderr_buf``: when provided, every plan/summary/
     error message that the CLI would emit via ``click.echo`` /
     ``click.secho`` is appended to the corresponding list INSTEAD of
-    being written to the global ``sys.stdout`` / ``sys.stderr``. Used by
-    the MCP wrapper (``mem_context_memory_migrate``) to capture per-call
-    output without ``contextlib.redirect_stdout`` — which would leak
-    output from other concurrent MCP tool calls into the migrate
-    response while this coroutine is suspended on I/O. When both
-    buffers are ``None`` (CLI default) the helper behaves exactly as
-    before.
+    being written to the global ``sys.stdout`` / ``sys.stderr``, for a
+    caller that wants this call's output alone. ``None``, the default, prints.
     """
     from contextlib import AsyncExitStack
 
@@ -2442,6 +2437,7 @@ async def _memory_migrate_run(
     )
     from memtomem.context.migrate import move_file_no_replace
     from memtomem.errors import ConfigError
+    from memtomem.indexing.engine import _same_resolution
     from memtomem.memory_scope import (
         MemoryScopeError,
         is_project_tier_registered,
@@ -2452,7 +2448,7 @@ async def _memory_migrate_run(
     )
     from memtomem.storage.sqlite_helpers import is_under_any_root
 
-    # Routed emit: when capture buffers are provided (MCP path) the
+    # Routed emit: when capture buffers are provided the
     # message is appended to the buffer ONLY; nothing touches
     # ``sys.stdout`` / ``sys.stderr``. Default (CLI path) calls
     # ``click.secho`` so the terminal output and color codes are
@@ -2558,8 +2554,9 @@ async def _memory_migrate_run(
             write through it would land wherever it points.
             """
             try:
-                src_unchanged = src.resolve() == src and src.is_file()
-                to_dir_unchanged = to_dir.resolve() == to_dir
+                src_unchanged = _same_resolution(src.resolve(), src) and src.is_file()
+                to_dir_unchanged = _same_resolution(to_dir.resolve(), to_dir)
+                to_dir_usable = to_dir.is_dir() or not os.path.lexists(to_dir)
             except (OSError, RuntimeError) as exc:
                 raise click.ClickException(f"Cannot check {src} for migration: {exc}") from exc
             if not src_unchanged:
@@ -2568,6 +2565,8 @@ async def _memory_migrate_run(
                 )
             if not to_dir_unchanged:
                 raise click.ClickException(f"Target directory is now reached by a link: {to_dir}.")
+            if not to_dir_usable:
+                raise click.ClickException(f"Target directory is not a directory: {to_dir}.")
             if os.path.lexists(tgt):
                 raise click.ClickException(
                     f"Target already exists: {tgt}. Move or rename it first."
@@ -2622,7 +2621,10 @@ async def _memory_migrate_run(
             lineage = await comp.storage.count_chunk_links_for_source(src)
 
             if to_scope == "project_shared":
-                content = src.read_text(encoding="utf-8")
+                try:
+                    content = src.read_text(encoding="utf-8")
+                except OSError as exc:
+                    raise click.ClickException(f"Cannot read {src}: {exc}") from exc
                 guard = privacy.enforce_write_guard(
                     content,
                     surface="memory_migrate",
@@ -2707,7 +2709,10 @@ async def _memory_migrate_run(
         for entry in plan:
             _refuse_unmovable(entry["source"], entry["target"])
 
-        to_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            to_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise click.ClickException(f"Cannot create {to_dir}: {exc}") from exc
         # ADR-0011 PR-D: hold an exclusive sidecar
         # lock on BOTH source and target paths spanning the FS move and
         # the DB UPDATE. A concurrent ``mm web`` watcher fires
@@ -2787,6 +2792,14 @@ async def _memory_migrate_run(
                         fg="red",
                     )
 
+            def _warn_leftover(name: str, leftover: Path | None) -> None:
+                if leftover is not None:
+                    _emit_err(
+                        f"  ! {name} was moved, but its old copy could not be removed: "
+                        f"{leftover}. Check it and delete it by hand.",
+                        fg="yellow",
+                    )
+
             for i, entry in enumerate(plan, 1):
                 src, tgt = entry["source"], entry["target"]
 
@@ -2846,7 +2859,7 @@ async def _memory_migrate_run(
                         raise click.exceptions.Exit(1)
 
                 try:
-                    move_file_no_replace(src, tgt)
+                    leftover = move_file_no_replace(src, tgt)
                 except FileExistsError as exc:
                     _emit_batch_stop(src.name)
                     raise click.ClickException(
@@ -2854,16 +2867,17 @@ async def _memory_migrate_run(
                     ) from exc
                 except OSError as exc:
                     _emit_batch_stop(src.name)
-                    if exc.errno in (errno.ENOTSUP, errno.EOPNOTSUPP):
-                        raise click.ClickException(
-                            f"Cannot move {src.name}: the filesystem of {src.parent} or of "
-                            f"{tgt.parent} has no rename that refuses to replace an existing "
-                            "file (ExFAT and FAT32 do not). Nothing was changed for this file."
-                        ) from exc
-                    raise click.ClickException(f"Cannot move {src} to {tgt}: {exc}") from exc
+                    hint = (
+                        " A volume with no rename that refuses to replace an existing file, "
+                        "such as ExFAT or FAT32, answers this."
+                        if exc.errno in (errno.ENOTSUP, errno.EOPNOTSUPP)
+                        else ""
+                    )
+                    raise click.ClickException(f"Cannot move {src} to {tgt}: {exc}.{hint}") from exc
                 except MigratePartialError as exc:
                     _emit_batch_stop(src.name)
                     raise click.ClickException(exc.message) from exc
+                _warn_leftover(src.name, leftover)
                 try:
                     updated = await comp.storage.update_chunks_scope_for_source(
                         src,
@@ -2883,7 +2897,7 @@ async def _memory_migrate_run(
                     n_done = len(completed)
                     n_total = len(plan)
                     try:
-                        move_file_no_replace(tgt, src)
+                        _warn_leftover(tgt.name, move_file_no_replace(tgt, src))
                     except Exception as revert_exc:
                         # The double-
                         # failure branch is the highest-risk failure

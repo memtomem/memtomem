@@ -45,6 +45,7 @@ def tiers(tmp_path, monkeypatch):
     comp.storage.count_chunk_links_for_source = AsyncMock(return_value=0)
     comp.storage.update_chunks_scope_for_source = AsyncMock(return_value=1)
     t.indexing = comp.config.indexing
+    t.count = comp.storage.count_chunks_by_source
     t.update = comp.storage.update_chunks_scope_for_source
 
     @asynccontextmanager
@@ -123,7 +124,11 @@ async def test_a_source_under_a_read_only_root_is_refused(tiers, apply):
 
 @pytest.mark.requires_symlinks
 @pytest.mark.parametrize("swapped", ["name", "directory"])
-async def test_a_link_made_during_the_prompt_creates_nothing_behind_it(tiers, monkeypatch, swapped):
+async def test_a_link_made_during_the_prompt_stops_before_any_lock(tiers, monkeypatch, swapped):
+    tiers.indexing.read_only_memory_dirs = [tiers.vault]
+    locks = MagicMock(side_effect=AssertionError("a lock was asked for"))
+    monkeypatch.setattr(_atomic, "async_detached_source_lock", locks)
+
     def confirm(*_args, **_kwargs):
         if swapped == "name":
             tiers.dst.symlink_to(tiers.vault / "planted.md")
@@ -135,13 +140,58 @@ async def test_a_link_made_during_the_prompt_creates_nothing_behind_it(tiers, mo
     monkeypatch.setattr(click, "confirm", confirm)
     message, _ = await _run(tiers.src, confirm=False)
 
-    assert message is not None
+    assert ("already exists" if swapped == "name" else "reached by a link") in message
+    locks.assert_not_called()
     assert tiers.src.read_text() == "SRC\n"
     assert _names(tiers.vault) == []
 
 
+async def test_a_tier_that_became_a_file_during_the_prompt_is_a_message(tiers, monkeypatch):
+    def confirm(*_args, **_kwargs):
+        tiers.shared.rmdir()
+        tiers.shared.write_text("FILE\n", encoding="utf-8")
+        return True
+
+    monkeypatch.setattr(click, "confirm", confirm)
+    message, _ = await _run(tiers.src, confirm=False)
+
+    assert "not a directory" in message
+    assert tiers.shared.read_text() == "FILE\n"
+    assert tiers.src.read_text() == "SRC\n"
+
+
+async def test_a_tier_that_cannot_be_created_is_a_message(tiers):
+    tiers.shared.rmdir()
+    real = Path.mkdir
+
+    def mkdir(self, *args, **kwargs):
+        if self == tiers.shared:
+            raise PermissionError(errno.EACCES, "Permission denied", str(self))
+        real(self, *args, **kwargs)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(Path, "mkdir", mkdir)
+        message, _ = await _run(tiers.src)
+
+    assert "Cannot create" in message
+    assert tiers.src.read_text() == "SRC\n"
+
+
+@pytest.mark.parametrize("apply", [False, True])
+async def test_a_source_deleted_while_the_plan_is_made_is_a_message(tiers, apply):
+    async def count(_source):
+        tiers.src.unlink()
+        return 1
+
+    tiers.count.side_effect = count
+    message, _ = await _run(tiers.src, apply=apply)
+
+    assert "Cannot read" in message
+
+
 @pytest.mark.requires_symlinks
-async def test_a_link_made_after_the_checks_does_not_redirect_a_lock(tiers, monkeypatch):
+@pytest.mark.parametrize("target", ["missing", "source"])
+async def test_a_link_made_after_the_checks_does_not_redirect_a_lock(tiers, monkeypatch, target):
     """The locks are keyed on the checked path, so no lock file lands beside the link's target."""
     keyed: list[tuple[Path, bool]] = []
     real_detached = _atomic.async_detached_source_lock
@@ -158,7 +208,7 @@ async def test_a_link_made_after_the_checks_does_not_redirect_a_lock(tiers, monk
 
     def lock_path(path, *, resolved=False):
         if not os.path.lexists(tiers.dst):
-            tiers.dst.symlink_to(tiers.vault / "planted.md")
+            tiers.dst.symlink_to(tiers.src if target == "source" else tiers.vault / "planted.md")
         return real_lock_path(path, resolved=resolved)
 
     monkeypatch.setattr(_atomic, "memory_lock_path", lock_path)
@@ -325,6 +375,18 @@ async def test_a_volume_without_an_exclusive_rename_is_named(tiers, monkeypatch)
     tiers.update.assert_not_awaited()
 
 
+async def test_an_old_copy_left_behind_is_named(tiers, monkeypatch):
+    monkeypatch.setattr(migrate, "_remove_staging_entry", lambda _path: None)
+    _split_filesystems(monkeypatch)
+    message, err = await _run(tiers.src)
+
+    assert message is None
+    (leftover,) = _notes(tiers.user)
+    assert str(tiers.user / leftover) in err
+    assert tiers.dst.read_text() == "SRC\n"
+    tiers.update.assert_awaited_once()
+
+
 async def test_a_partial_move_is_a_message(tiers, monkeypatch):
     def partial(src, dst):
         raise MigratePartialError("bytes are at X", src_path=src, dst_path=dst)
@@ -372,10 +434,11 @@ def _split_filesystems(monkeypatch, before=lambda src, dst: None):
 
 def test_a_move_carries_bytes_mode_and_time(pair, filesystem):
     src, dst = pair
-    src.chmod(0o600)
+    # Not 0o600, which a new staging file has anyway.
+    src.chmod(0o640)
     mode = src.stat().st_mode
 
-    move_file_no_replace(src, dst)
+    assert move_file_no_replace(src, dst) is None
 
     assert dst.read_bytes() == b"one\r\ntwo\n"
     assert dst.stat().st_mode == mode
@@ -408,16 +471,31 @@ def test_an_occupied_destination_is_left_alone(pair, filesystem, occupant):
 def test_a_source_saved_again_during_a_copy_is_kept(pair, monkeypatch):
     src, dst = pair
 
-    def save_again(_src, target):
-        if target == dst and not src.exists():
-            src.write_bytes(b"newer")
+    _split_filesystems(monkeypatch)
+    real_copy = migrate.shutil.copy2
 
-    _split_filesystems(monkeypatch, save_again)
+    def copy(source, target, **kwargs):
+        src.write_bytes(b"newer")
+        return real_copy(source, target, **kwargs)
+
+    monkeypatch.setattr(migrate.shutil, "copy2", copy)
     move_file_no_replace(src, dst)
 
     assert src.read_bytes() == b"newer"
     assert dst.read_bytes() == b"one\r\ntwo\n"
     assert _names(src.parent) == ["n.md"]
+
+
+def test_an_old_copy_that_cannot_be_removed_is_returned(pair, monkeypatch):
+    src, dst = pair
+    _split_filesystems(monkeypatch)
+    monkeypatch.setattr(migrate, "_remove_staging_entry", lambda _path: None)
+
+    leftover = move_file_no_replace(src, dst)
+
+    assert dst.read_bytes() == b"one\r\ntwo\n"
+    assert [leftover] == list(src.parent.iterdir())
+    assert leftover.read_bytes() == b"one\r\ntwo\n"
 
 
 def test_a_source_that_cannot_be_put_back_is_reported_and_kept(pair, monkeypatch):

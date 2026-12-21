@@ -60,6 +60,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   - A note under a read-only root, or a move into one, is refused. It used to be moved.
   - A source deleted or replaced by a link during the wait, and a lock that cannot be taken, end in
     a message instead of a traceback or a moved link.
+  - After a move between two volumes, an old copy that could not be removed is named.
   - A move from or to a volume with no rename that refuses to replace a file is refused. ExFAT and
     FAT32 on macOS are such volumes; the move used to work there.
 

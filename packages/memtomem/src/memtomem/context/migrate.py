@@ -2219,12 +2219,16 @@ def _promote_move(staging: StagingClaim, dst: Path) -> None:
         raise
 
 
-def move_file_no_replace(src: Path, dst: Path) -> None:
+def move_file_no_replace(src: Path, dst: Path) -> Path | None:
     """Move the file *src* to *dst*, which must not exist; never replace anything there.
 
     One exclusive rename on a single filesystem. Only a cross-filesystem move
     (``EXDEV``) goes through :func:`_stage_move` and :func:`_promote_move`, so a
     file another writer puts at *src* while the bytes are copied is not deleted.
+
+    Returns ``None``, or after such a move the hidden entry beside *src* that
+    still holds the original because it could not be removed. The move is done
+    then; the entry is a leftover for the caller to name.
 
     Raises :class:`FileExistsError` when *dst* is taken, by a dangling link too.
     A volume without an exclusive rename (ExFAT and FAT32 on macOS answer
@@ -2235,7 +2239,7 @@ def move_file_no_replace(src: Path, dst: Path) -> None:
     """
     try:
         rename_no_replace(src, dst, allow_cross_parent=True)
-        return
+        return None
     except OSError as exc:
         if rename_refused_by_occupant(exc, dst):
             raise FileExistsError(errno.EEXIST, "destination already exists", str(dst)) from exc
@@ -2265,8 +2269,10 @@ def move_file_no_replace(src: Path, dst: Path) -> None:
         if holding is not None:
             _discard_claimed_staging(staging)
         raise
-    if holding is not None:
-        _discard_claimed_staging(holding)
+    if holding is None:
+        return None
+    _discard_claimed_staging(holding)
+    return holding.path if os.path.lexists(holding.path) else None
 
 
 # Per-(kind, runtime) file suffix for non-skill fan-out cleanup. Source of

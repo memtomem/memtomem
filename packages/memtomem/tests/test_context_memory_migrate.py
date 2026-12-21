@@ -1279,9 +1279,9 @@ def test_memory_migrate_glob_rejects_duplicate_target_basenames(monkeypatch, fak
     """Codex Blocker 1: a recursive glob can match two sources in
     different subdirectories with the same basename. The flat rename
     ``to_dir / src.name`` would land both at the same destination —
-    the second move silently overwriting the first migrated
-    file. Pre-flight must reject the whole batch on collision so the
-    user can disambiguate before any FS move happens.
+    the second move would be refused once the first had landed. Pre-flight
+    must reject the whole batch on collision so the user can disambiguate
+    before any FS move happens.
     """
     from memtomem.cli.context_cmd import memory_migrate_cmd
 
@@ -1341,8 +1341,8 @@ def test_memory_migrate_glob_rejects_case_only_target_collision(
     NTFS). Two source files ``a/Rule.md`` and ``b/rule.md`` resolve
     to distinct ``Path`` objects (``to_dir/Rule.md`` vs
     ``to_dir/rule.md``) but flatten to the *same* directory entry on
-    those FSes — without a casefold'd key the second move
-    would silently overwrite the first migrated file.
+    those FSes — without a casefold'd key the second move would be
+    refused and leave the batch half migrated.
 
     This test is FS-independent: it uses a casefold'd-set key in the
     code under test, so the rejection fires on any host regardless of
