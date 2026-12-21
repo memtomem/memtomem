@@ -75,7 +75,7 @@ class ScratchMixin:
         value, in the same statement, as :meth:`scratch_promote` does: a caller
         done with the value it read must not delete one that replaced it.
         """
-        db = self._get_db()
+        db = await self._get_db_after_wait(wait=WRITER_WAIT_S)
         with self._rolls_back_if_standalone(db):
             if expected_value is None:
                 cursor = db.execute("DELETE FROM working_memory WHERE key = ?", (key,))
@@ -119,7 +119,7 @@ class ScratchMixin:
         value that replaced it meanwhile (``scratch_set`` replaces the row and
         clears ``promoted``), or the replacement could never be promoted.
         """
-        db = self._get_db()
+        db = await self._get_db_after_wait(wait=WRITER_WAIT_S)
         with self._rolls_back_if_standalone(db):
             if expected_value is None:
                 cursor = db.execute("UPDATE working_memory SET promoted = 1 WHERE key = ?", (key,))
