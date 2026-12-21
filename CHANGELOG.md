@@ -7,15 +7,23 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Upgrading
 
-- **Schedules are now tested against croniter 8, which reads some cron expressions differently
-  (#4294).** memtomem requires `croniter>=2.0`, so a fresh install already resolves 8.0.0. Under
-  8.0.0, `mm schedule add` and `mem_schedule_register` refuse `0 0 * * 5,5#3` (literal weekdays
-  mixed with `#` nth-weekday) and a reversed year range such as `0 0 1 1 * 0 2030-2027`. A
-  schedule stored with either is listed `automatic runs blocked`. Two expressions keep parsing but
-  fire on other dates: `0 0 13 * fri#2` fires only on a Friday the 13th instead of on the second
-  Friday of each month, and `0 0 */5 * 0-6` fires every day instead of every fifth day. Run
-  `mm schedule list` after upgrading, rewrite any schedule marked blocked, and check expressions
-  that combine a day of month with a day of week, or `#`, against the dates you intend.
+- **The lockfile moves croniter to 8.0.0, which reads some cron expressions differently
+  (#4294).** memtomem declares `croniter>=2.0`, so an installation without other constraints may
+  already use 8.0.0. Measured from 2026-01-01 UTC, comparing 7.0.0 with 8.0.0:
+  - `mm schedule add` and `schedule_register` refuse `0 0 * * 5,5#3`, which croniter 7 read as
+    the third Friday of the month (`0 0 * * 5#3` still does), and a reversed year range such as
+    `0 0 1 1 * 0 2030-2027`. A schedule already stored with either is listed
+    `automatic runs blocked: cron not accepted`; replace it as
+    [the automation guide](docs/guides/reference/automation.md) describes.
+  - Two expressions still parse but match other dates. The next four slots of
+    `0 0 13 * fri#2` were 2026-01-09, 02-13, 03-13 and 04-10 under 7 and are 2026-02-13,
+    03-13, 11-13 and 2027-08-13 under 8. Those of `0 0 */5 * 0-6` were 2026-01-06, 01-11, 01-16
+    and 01-21 and are 2026-01-02, 01-03, 01-04 and 01-05. `mm schedule list` does not show the
+    next slot and does not flag either. Check an expression that combines a day of month with
+    a day of week or `#` before the upgraded dispatcher runs it, by asking croniter in
+    memtomem's environment, for example
+    `python -c "from datetime import datetime; from croniter import croniter;
+    print(croniter('0 0 13 * fri#2', datetime.now()).get_next(datetime))"`.
 
 - **`memtomem[onnx]` now needs `huggingface-hub` 1.20 or later (#3369).** The `onnx` extra
   declares `huggingface-hub>=1.20,<2` instead of `>=0.20,<2`, so an environment that cannot

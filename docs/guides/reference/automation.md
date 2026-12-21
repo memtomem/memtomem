@@ -358,7 +358,11 @@ value:
   30th). `mm schedule list` marks such a row `cron check failed`. The message
   is the same for both causes, so look at the row's `cron_expr`: one with no
   random field and a date that never occurs is skipped on every tick like a
-  blocked row; replace it the same way.
+  blocked row; replace it the same way. Under croniter 8 it also covers a
+  `last_run_at` so late that the search runs past the largest date Python can
+  hold (`9999-12-31T23:59:30+00:00`), which croniter 7 reported as
+  `unchecked: OverflowError: …`; on Windows it is `unchecked: OSError: …`
+  under both.
 
   `mm schedule add` and `schedule_register` look for a date only when the
   expression has five fields separated by ASCII whitespace and is written
