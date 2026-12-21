@@ -259,6 +259,13 @@ class SourceRelinkedError(RetryableError):
     """
 
 
+def _present_without_file_lock(file_path: Path) -> TimeoutError:
+    """Refusal for a pass entered without the adjacent flock that finds the source (#4296)."""
+    return TimeoutError(
+        f"Source became present while indexing without file lock; retry: {file_path}"
+    )
+
+
 class _LockedIndexRun(Protocol):
     async def __call__(self, *, missing_only: bool = False) -> tuple[IndexFileResult, float]: ...
 
@@ -3040,9 +3047,7 @@ class IndexEngine:
             # Entered without the adjacent flock because the parent directory
             # was gone; a concurrent writer recreated it before stat ran, so
             # refuse and let the caller retry under L2 (#4296).
-            raise TimeoutError(
-                f"Source became present while indexing without file lock; retry: {file_path}"
-            )
+            raise _present_without_file_lock(file_path)
 
         mismatch = getattr(self._storage, "embedding_mismatch", None)
         if isinstance(mismatch, dict):

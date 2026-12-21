@@ -3142,7 +3142,8 @@ class TestIndexFile:
                 "# Recreated\n\nWritten while writer holds sidecar.\n", encoding="utf-8"
             )
             release_snapshot.set()
-            with pytest.raises(TimeoutError):
+            # The match tells the engine's refusal from ``wait_for``'s own timeout.
+            with pytest.raises(TimeoutError, match="became present while indexing without"):
                 await asyncio.wait_for(task, 5)
             assert await components.storage.list_chunks_by_source(path) == []
 
@@ -3189,6 +3190,40 @@ class TestIndexFile:
         assert stats.indexed_chunks == 0
         assert await real_snapshot(path) is not None
         assert len(await components.storage.list_chunks_by_source(path)) == initial.indexed_chunks
+
+    async def test_missing_parent_pass_refuses_unverifiable_stat_without_hold(
+        self, bm25_only_components, monkeypatch
+    ):
+        """A missing-only pass whose ``stat`` fails other than "missing" cannot
+        tell that the source is absent, so it raises for a retry under L2 rather
+        than writing a ``stat_error`` hold without the file's flock (#4296)."""
+        import errno
+
+        components, root = bm25_only_components
+        engine = components.index_engine
+        path = root / "unreadable" / "note.md"
+        real_snapshot = components.storage.source_hold_snapshot
+        real_stat = Path.stat
+        failing = False
+
+        async def arming_snapshot(source_file, *, as_stored=False):
+            nonlocal failing
+            failing = True
+            return await real_snapshot(source_file, as_stored=as_stored)
+
+        def stat(self, *args, **kwargs):
+            if failing and self == path:
+                raise PermissionError(errno.EACCES, "denied", str(self))
+            return real_stat(self, *args, **kwargs)
+
+        monkeypatch.setattr(components.storage, "source_hold_snapshot", arming_snapshot)
+        monkeypatch.setattr(Path, "stat", stat)
+
+        with pytest.raises(TimeoutError, match="could not be verified missing") as caught:
+            await asyncio.wait_for(engine.index_file(path), 5)
+        assert isinstance(caught.value.__cause__, PermissionError)
+        assert await real_snapshot(path) is None
+        assert await components.storage.list_chunks_by_source(path) == []
 
     async def test_index_markdown_file(self, components, memory_dir):
         """Index a markdown file with two headings; verify chunks stored."""
