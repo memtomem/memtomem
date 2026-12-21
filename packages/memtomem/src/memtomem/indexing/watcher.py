@@ -2087,15 +2087,17 @@ class FileWatcher:
                 # Its older chunks could not be hidden (#2629). Retry next
                 # debounce window rather than leave them served.
                 return file_path
-        except TimeoutError:
+        except TimeoutError as exc:
             # #1587: a CRUD span or ``memory-migrate`` held this file's sidecar
-            # past the bounded acquire budget. The change is NOT lost — return
-            # the path so ``_process_events`` retries it next debounce window
-            # (the debounce interval is the natural backoff). Warn, not error:
-            # this is expected contention, not a failure.
+            # past the bounded acquire budget, or (#4037) its directory was
+            # removed and recreated while the lock was being taken. The change
+            # is NOT lost — return the path so ``_process_events`` schedules a
+            # retry with exponential backoff and jitter. Warn, not error: this
+            # is expected, not a failure.
             logger.warning(
-                "Auto-reindex deferred for %s: file locked by another writer; will retry",
+                "Auto-reindex deferred for %s: %s; will retry",
                 file_path.name,
+                exc,
             )
             return file_path
         except NamespaceResolutionError as exc:
