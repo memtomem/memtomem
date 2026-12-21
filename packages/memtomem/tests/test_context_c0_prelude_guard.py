@@ -914,6 +914,12 @@ C0_SITES: dict[tuple[str, str, int, str], tuple[str, str, str]] = {
         "Adjacent sidecar of such a source, taken only if it is already "
         "there, in the same sorted pass as the managed sources' sidecars.",
     ),
+    ("tools/header_migration.py", "apply_header_migrations", 0, "async_memory_file_lock"): (
+        MEMORY_L2,
+        "",
+        "Memory file (L2) — pre-#2762 header migration locks each writable "
+        "markdown file across its bound pre-image read, in-place rewrite, and re-index.",
+    ),
     # ── INFRASTRUCTURE — the lock-composition helpers themselves ─────────
     ("context/_canonical_txn.py", "canonical_sidecar_lock", 0, "_file_lock"): (
         INFRASTRUCTURE,

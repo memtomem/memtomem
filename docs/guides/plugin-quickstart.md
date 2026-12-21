@@ -90,8 +90,8 @@ to run instead depends on where those settings live:
   directories.
 
 ```bash
-uvx --python 3.12 --from 'memtomem[onnx]==0.7.18' mm init --preset minimal --non-interactive --mcp skip
-uvx --python 3.12 --from 'memtomem[onnx]==0.7.18' mm status
+uvx --python 3.12 --from 'memtomem[onnx]==0.8.0' mm init --preset minimal --non-interactive --mcp skip
+uvx --python 3.12 --from 'memtomem[onnx]==0.8.0' mm status
 ```
 
 These commands and the plugin server use `--python 3.12`. They require
@@ -130,7 +130,7 @@ If your settings live only in `config.d/` fragments or `MEMTOMEM_*` variables,
 preview them instead:
 
 ```bash
-uvx --python 3.12 --from 'memtomem[onnx]==0.7.18' mm config show
+uvx --python 3.12 --from 'memtomem[onnx]==0.8.0' mm config show
 ```
 
 A warning it prints, some of them on stderr, means a fragment or setting was not
@@ -150,7 +150,7 @@ Open the terminal in **the root of the project you are onboarding**, and run
 this diagnostic from the same folder:
 
 ```bash
-uvx --python 3.12 --from "memtomem[all]==0.7.18" mm doctor --claude-mcp
+uvx --python 3.12 --from "memtomem[all]==0.8.0" mm doctor --claude-mcp
 ```
 
 The plugin does not put `mm` on your PATH, so use the pinned command above.
@@ -231,7 +231,7 @@ path, and user-tier write destination (`User sources`) match the ones you saw
 earlier. An install message, a list of
 tool names, or an internal error is not success. If there is an error, check
 the plugin's actual launch command and dependencies; the default server pin is
-`memtomem[onnx]==0.7.18`. Confirming the plugin is enabled and successfully
+`memtomem[onnx]==0.8.0`. Confirming the plugin is enabled and successfully
 reading data are separate steps.
 
 If you use Codex CLI, skip this section and follow Path B only.
@@ -243,17 +243,52 @@ Run in a terminal:
 ```bash
 codex plugin marketplace add memtomem/memtomem
 codex plugin add memtomem@memtomem
+```
+
+Before starting a new Codex thread, run the coexistence check in the same
+terminal (unlike Claude Code, the Codex check compares manual entries with the
+installed plugin's bundled server, so it can detect a duplicate only after the
+plugin is installed):
+
+```bash
+uvx --python 3.12 --from 'memtomem==0.8.0' mm doctor --mcp-client codex
+```
+
+The plugin does not put `mm` on your `PATH`, so use the pinned command above
+(if you installed the CLI separately, `mm doctor --mcp-client codex` is the same
+diagnostic). Exit code `0` means no duplicate risk was detected, `1` means a
+manual entry under another name (an alias in `~/.codex/config.toml`) can start
+a second server alongside the plugin's, and `2` means the inspection was
+incomplete. If it reports a duplicate or incomplete inspection, preview and
+reconcile with [Keep manual MCP and plugin skills](mcp-clients.md#keep-manual-mcp-and-plugin-skills)
+before starting Codex. A manual `[mcp_servers.memtomem]` entry with that exact
+name suppresses the plugin's bundled server instead of running twice.
+
+Then start Codex and open a new thread so the plugin's skills and MCP server
+load:
+
+```bash
 codex
 ```
 
-After installing, start a new Codex thread so the plugin's skills and MCP
-server load. In the new thread, ask:
+In the new thread, ask:
 
 ```text
 Use the $memtomem-status skill to check the current memory store.
 ```
 
-You are ready when it shows the same storage, database path, and user-tier write destination (`User sources`) you saw earlier.
+Check which server answered the call before trusting the result:
+
+- In the tool call and in `/mcp` (or `codex mcp list` in a terminal), Codex
+  identifies each server by name (`mcp__<server>__mem_status`). Make sure only
+  `memtomem` is active and no aliased manual server answered the call.
+- Because a manual `[mcp_servers.memtomem]` section overrides the plugin under
+  the same `memtomem` name, check `codex mcp list` (or `codex mcp get memtomem`
+  / `/mcp`) to confirm the active `memtomem` server runs the plugin's pinned
+  command (`uvx --python 3.12 --from memtomem[onnx]==0.8.0 memtomem-server`).
+
+You are ready when the plugin's server answered and shows the same storage,
+database path, and user-tier write destination (`User sources`) you saw earlier.
 
 If you use Claude Code, skip this section.
 
@@ -338,7 +373,7 @@ specific test before every PR", needs its own store. Initialize it at the root
 of the actual Git repository:
 
 ```bash
-uvx --python 3.12 --from 'memtomem[onnx]==0.7.18' mm mem init --scope project_local
+uvx --python 3.12 --from 'memtomem[onnx]==0.8.0' mm mem init --scope project_local
 ```
 
 This creates and registers a local memory tier that is not committed to Git.

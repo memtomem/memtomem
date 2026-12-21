@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import weakref
 from dataclasses import dataclass, field
 from pathlib import Path
 from collections.abc import Callable, Iterator
@@ -304,6 +305,28 @@ class AppContext:
     _memory_file_locks: dict[str, asyncio.Lock] = field(
         default_factory=dict, init=False, repr=False
     )
+    # Per-scratch-key locks held from a promotion's (or a consolidation apply's)
+    # read of its working-memory row to its last mark of that row (#4259). A
+    # second call on the same key waits, then reads what the first one left,
+    # rather than appending the same body again. In-process only, like L1: a
+    # second MCP server, the CLI or ``mm web`` is not serialised by it. Taken
+    # outermost, before anything ``_mem_add_core`` takes (L1 → L2 → L3), and
+    # never while holding one of those. Weak values: a lock lives while a holder
+    # or waiter references it, so caller-supplied keys do not accumulate, and
+    # nothing evicts a lock someone still holds.
+    _scratch_key_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = field(
+        default_factory=weakref.WeakValueDictionary, init=False, repr=False
+    )
+    # Scratch values whose post-append mark/drop failed after the entry landed on
+    # disk (for example, the SQLite writer stayed busy past WRITER_WAIT_S) (#4275).
+    # Maps row key -> exact value written, so a queued retry refuses instead of
+    # appending again, while a later mem_scratch_set / mem_consolidate replaces
+    # or clears it. Shared across secondary connections via from_runtime_owner.
+    _scratch_uncertain_values: dict[str, str] = field(default_factory=dict, init=False, repr=False)
+    # Candidate ids whose post-append quarantine failed (#4275); shared via
+    # from_runtime_owner so a subsequent in-process approval refuses even if
+    # stale-claim recovery runs meanwhile.
+    _uncertain_candidate_ids: set[str] = field(default_factory=set, init=False, repr=False)
     # Sessions whose ``mem_session_end`` effectful phase (billable LLM
     # auto-summary, archive-chunk write) is in flight (issue #1571). This is
     # the at-most-once *claim* — a second/retried end whose session id is
@@ -478,6 +501,42 @@ class AppContext:
             lock = asyncio.Lock()
             self._memory_file_locks[key] = lock
         return lock
+
+    def get_scratch_key_lock(self, key: str) -> asyncio.Lock:
+        """Return the ``asyncio.Lock`` for working-memory row ``key`` (#4259).
+
+        The caller must keep the returned lock referenced for as long as it
+        holds or waits for it: the registry keeps only weak references.
+        """
+        lock = self._scratch_key_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._scratch_key_locks[key] = lock
+        return lock
+
+    def mark_scratch_uncertain(self, key: str, value: str) -> None:
+        """Record that ``key`` holding ``value`` was written on disk but unmarked (#4275)."""
+        self._scratch_uncertain_values[key] = value
+
+    def is_scratch_value_uncertain(self, key: str, value: str) -> bool:
+        """Return whether ``key`` still holds a value whose mark/drop failed (#4275)."""
+        return self._scratch_uncertain_values.get(key) == value
+
+    def clear_scratch_uncertain(self, key: str) -> None:
+        """Clear any uncertain-write marker for ``key`` after an explicit overwrite."""
+        self._scratch_uncertain_values.pop(key, None)
+
+    def mark_candidate_uncertain(self, candidate_id: str) -> None:
+        """Record that ``candidate_id`` landed on disk while quarantine failed (#4275)."""
+        self._uncertain_candidate_ids.add(candidate_id)
+
+    def is_candidate_uncertain(self, candidate_id: str) -> bool:
+        """Return whether ``candidate_id`` has an unrecorded durable write (#4275)."""
+        return candidate_id in self._uncertain_candidate_ids
+
+    def clear_candidate_uncertain(self, candidate_id: str) -> None:
+        """Clear any uncertain-write marker for ``candidate_id`` after explicit resolution."""
+        self._uncertain_candidate_ids.discard(candidate_id)
 
     # ── in-flight session-bound writes ────────────────────────────────────
 
@@ -1356,6 +1415,9 @@ class AppContext:
         ctx._rerank_toggle_lock = owner._rerank_toggle_lock
         ctx._watch_roots_lock = owner._watch_roots_lock
         ctx._memory_file_locks = owner._memory_file_locks
+        ctx._scratch_key_locks = owner._scratch_key_locks
+        ctx._scratch_uncertain_values = owner._scratch_uncertain_values
+        ctx._uncertain_candidate_ids = owner._uncertain_candidate_ids
         ctx._components = owner._components
         ctx._watcher = owner._watcher
         return ctx

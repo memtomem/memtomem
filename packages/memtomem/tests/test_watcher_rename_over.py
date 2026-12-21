@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import itertools
 import os
 import shutil
 import sys
@@ -308,6 +309,55 @@ async def test_concurrent_probes_do_not_turn_each_other_into_a_hide(
 # A real observer
 # ===========================================================================
 
+# The native observer sometimes never hands the handler the events of a save made
+# in the first seconds after it starts, even after it has delivered an earlier
+# one (#3979). A native save the observer stayed silent about is made again,
+# with a new marker; any other failure stays a failure.
+_SAVE_DEADLINE_S = 45.0
+_SILENT_AFTER_S = 5.0
+_ATTEMPT_RESERVE_S = 6.0
+
+
+def _names(events: list[tuple[bool, Path, Path | None]], path: Path) -> bool:
+    return any(path in (src, dest) for _file_delete, src, dest in events)
+
+
+def _deletes(events: list[tuple[bool, Path, Path | None]]) -> set[Path]:
+    return {src for file_delete, src, _dest in events if file_delete}
+
+
+async def _rename_over_until_observed(
+    storage, note: Path, dispatched: list[tuple[bool, Path, Path | None]]
+) -> None:
+    """Save *note* by rename-over until the observer reports it, keeping it visible.
+
+    A new save is made only when, 5 s after the last one, no event naming the
+    note reached the handler, or when its content was indexed with no delete
+    reported for it. An event for the note whose content never gets indexed is
+    a failure, not a reason to save again.
+    """
+    overall = time.monotonic() + _SAVE_DEADLINE_S
+    for save in itertools.count(1):
+        # Letters only: the BM25 tokenizer keeps the marker one token.
+        marker = "zebrafresh" + "".join(chr(ord("a") + int(d)) for d in str(save))
+        began = len(dispatched)
+        _rename_over(note, f"# Note\n\nzebrashared {marker} text.\n")
+        saved_at = time.monotonic()
+        while not await storage.bm25_search(marker):
+            assert await storage.bm25_search("zebrashared"), "the saved file was hidden"
+            now = time.monotonic()
+            silent = not _names(dispatched[began:], note)
+            if silent and now - saved_at >= _SILENT_AFTER_S and overall - now >= _ATTEMPT_RESERVE_S:
+                break
+            assert now < overall, (
+                f"the new content was never indexed (save {save}; events since: "
+                f"{dispatched[began:]})"
+            )
+            await asyncio.sleep(0.05)
+        else:
+            if note in _deletes(dispatched) or overall - time.monotonic() < _ATTEMPT_RESERVE_S:
+                return
+
 
 @pytest.mark.parametrize(
     "backend",
@@ -324,12 +374,30 @@ async def test_a_rename_over_save_never_hides_the_file(
 ):
     note = memory_dir / "saved.md"
     await _index_note(components, note, "zebrashared")
+    native = backend == "native"
+    # watchdog falls back to kqueue or polling when FSEvents cannot be imported.
+    if native and Observer.__module__ != "watchdog.observers.fsevents":
+        pytest.skip("watchdog's native observer here is not FSEvents")
     deleted: list[Path] = []
     seen: list[Path] = []
     journaled: list[Path] = []
+    # What watchdog handed the handler, recorded before any of memtomem's handling.
+    dispatched: list[tuple[bool, Path, Path | None]] = []
     storage = components.storage
     real_journal = storage.queue_source_check_sync
     real_enqueue = _MarkdownEventHandler._enqueue
+    real_dispatch = _MarkdownEventHandler.dispatch
+
+    def spy_dispatch(self, event) -> None:
+        dest = os.fsdecode(event.dest_path) if event.dest_path else None
+        dispatched.append(
+            (
+                isinstance(event, FileDeletedEvent),
+                Path(os.fsdecode(event.src_path)),
+                Path(dest) if dest else None,
+            )
+        )
+        real_dispatch(self, event)
 
     def spy_journal(path: Path) -> bool:
         journaled.append(Path(path))
@@ -343,6 +411,7 @@ async def test_a_rename_over_save_never_hides_the_file(
 
     monkeypatch.setattr(storage, "queue_source_check_sync", spy_journal)
     monkeypatch.setattr(_MarkdownEventHandler, "_enqueue", spy_enqueue)
+    monkeypatch.setattr(_MarkdownEventHandler, "dispatch", spy_dispatch)
     monkeypatch.setattr(
         watcher_module,
         "_create_observer",
@@ -356,20 +425,25 @@ async def test_a_rename_over_save_never_hides_the_file(
     assert watcher.observer_error is None
     try:
         ready = memory_dir / "ready.md"
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + (30 if native else 10)
         while ready not in seen:
             assert time.monotonic() < deadline, "the observer never delivered an event"
             ready.write_text(f"# Ready {time.monotonic()}\n", encoding="utf-8")
             await asyncio.sleep(0.2)
 
-        _rename_over(note, "# Note\n\nzebrashared zebrafresh text.\n")
-        deadline = time.monotonic() + 15
-        while not await storage.bm25_search("zebrafresh"):
-            assert time.monotonic() < deadline, "the new content was never indexed"
-            assert await storage.bm25_search("zebrashared"), "the saved file was hidden"
-            await asyncio.sleep(0.05)
+        if native:
+            await _rename_over_until_observed(storage, note, dispatched)
+        else:
+            _rename_over(note, "# Note\n\nzebrashared zebrafresh text.\n")
+            deadline = time.monotonic() + 15
+            while not await storage.bm25_search("zebrafresh"):
+                assert time.monotonic() < deadline, "the new content was never indexed"
+                assert await storage.bm25_search("zebrashared"), "the saved file was hidden"
+                await asyncio.sleep(0.05)
     finally:
         await watcher.stop()
 
-    assert note in deleted, f"the {backend} observer reported no delete, so this proves nothing"
+    assert note in _deletes(dispatched) and note in deleted, (
+        f"the {backend} observer reported no delete, so this proves nothing"
+    )
     assert note not in journaled, "the rename-over was journaled as a delete"

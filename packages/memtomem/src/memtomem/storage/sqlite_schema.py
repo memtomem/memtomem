@@ -218,6 +218,16 @@ def create_tables(
             queued_at TEXT NOT NULL
         )
     """)
+    # Edits the file watcher could not index yet (#4047). Unlike the two
+    # tables above, a row here hides nothing. Plain user-data table: no
+    # SCHEMA_VERSION bump.
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS deferred_reindexes (
+            path TEXT PRIMARY KEY,
+            token TEXT NOT NULL,
+            deferred_at TEXT NOT NULL
+        )
+    """)
     # Retain a source-local token after release to avoid ABA when a source is
     # held, released, then held again during one indexing pass.
     db.execute("""

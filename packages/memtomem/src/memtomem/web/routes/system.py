@@ -12,6 +12,7 @@ on the read side at ``memtomem.indexing.engine.memory_dir_stats``.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 from pathlib import Path
@@ -23,6 +24,7 @@ from fastapi.responses import JSONResponse
 from memtomem.config import (
     FIELD_CONSTRAINTS,
     MUTABLE_FIELDS,
+    MemoryDirKind,
     RerankConfig,
     assign_section_fields,
     build_comparand,
@@ -125,7 +127,7 @@ from memtomem.web.schemas.sources import (
     StatsResponse,
 )
 from memtomem.config import resolve_project_memory_dirs
-from memtomem.web.source_visibility import load_source_visibility
+from memtomem.web.source_visibility import load_source_visibility, stat_file_sizes
 
 __all__ = [
     "AddMemoryRequest",
@@ -545,18 +547,29 @@ async def get_stats(
         key=lambda t: -t[0].count(os.sep),
     )
 
-    memo = RootMatchCache()
-    all_sources: list[SourceOut] = []
     rows = await storage.get_source_files_with_counts()
     # The Sources tree's rule (held/pending and the ``project_local`` tier), so
     # the Home dashboard lists no source the Sources tab hides (#3109).
     visibility = await load_source_visibility(storage, config, resolved_roots=project_roots)
+    visible_rows: list[
+        tuple[
+            Path,
+            int,
+            str | None,
+            str | None,
+            int,
+            int,
+            int,
+            str | None,
+            MemoryDirKind | None,
+            str,
+        ]
+    ] = []
     for p, cnt, last_indexed_iso, ns_csv, avg_tok, min_tok, max_tok in rows:
         hidden_reasons, source_scope = visibility.check(p)
         if hidden_reasons:
             continue
 
-        namespaces = ns_csv.split(",") if ns_csv else ["default"]
         # Grouped by the stored key, as ``GET /api/sources`` groups it, not by
         # where a since-relinked path points (#2878).
         target = fold_path_form(str(p))
@@ -569,7 +582,7 @@ async def get_stats(
             None,
         )
 
-        source_kind: str | None = None
+        source_kind: MemoryDirKind | None = None
         memory_dir_str: str | None = None
         if match is None:
             source_kind = None
@@ -578,11 +591,40 @@ async def get_stats(
             owning_dir, source_kind = match
             memory_dir_str = str(owning_dir)
 
-        try:
-            file_size = Path(p).stat().st_size
-        except OSError:
-            file_size = None
+        visible_rows.append(
+            (
+                p,
+                cnt,
+                last_indexed_iso,
+                ns_csv,
+                avg_tok,
+                min_tok,
+                max_tok,
+                memory_dir_str,
+                source_kind,
+                source_scope,
+            )
+        )
 
+    file_sizes = (
+        await asyncio.to_thread(stat_file_sizes, [row[0] for row in visible_rows])
+        if visible_rows
+        else []
+    )
+    all_sources: list[SourceOut] = []
+    for (
+        p,
+        cnt,
+        last_indexed_iso,
+        ns_csv,
+        avg_tok,
+        min_tok,
+        max_tok,
+        memory_dir_str,
+        source_kind,
+        source_scope,
+    ), file_size in zip(visible_rows, file_sizes):
+        namespaces = ns_csv.split(",") if ns_csv else ["default"]
         all_sources.append(
             SourceOut(
                 path=str(p),

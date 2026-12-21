@@ -14,6 +14,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
+from memtomem._settlement import settle_thread_write
 from memtomem.chunking.code_languages import DEFAULT_SUPPORTED_EXTENSIONS
 from memtomem.constants import InvalidNameError, writable_namespace_arg
 from memtomem.errors import NamespaceResolutionError, TransactionOwnedError
@@ -1091,7 +1092,8 @@ async def add_memory(
             # and the like, which pushed the boundary past the new entry (#2765).
             pre_lines = len(split_source_lines(indexer_text(judged.data, errors="replace")))
             try:
-                appended = await _asyncio.to_thread(
+                appended, cancelled = await settle_thread_write(
+                    "memory append",
                     _sys.append_entry,
                     target,
                     req.content,
@@ -1099,6 +1101,9 @@ async def add_memory(
                     tags=tags,
                     judged=judged,
                 )
+                if cancelled is not None:
+                    search_pipeline.invalidate_cache()
+                    raise cancelled
             except SourceChangedError as exc:
                 refusal = await refuse_changed_append(index_engine, target, judged, op="add")
                 search_pipeline.invalidate_cache()

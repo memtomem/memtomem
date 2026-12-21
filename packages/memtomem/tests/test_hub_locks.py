@@ -140,7 +140,7 @@ def test_a_setting_already_on_is_left_alone(monkeypatch, tmp_path, caplog):
 
 
 def test_a_hub_without_the_setting_is_left_alone(monkeypatch, tmp_path, caplog):
-    # huggingface-hub before the shared store (the onnx extra allows >=0.20).
+    # huggingface-hub before the shared store (the onnx extra allows 1.20, which predates it).
     monkeypatch.delattr(constants, "HF_HUB_DISABLE_SHARED_BLOBS", raising=False)
     monkeypatch.setattr(hub_locks, "_flock_works", lambda d: False)
     with caplog.at_level(logging.WARNING, logger="memtomem.embedding.hub_locks"):

@@ -20,7 +20,11 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 from memtomem.constants import InvalidNameError, validate_namespace
-from memtomem.errors import NamespaceConflictError, NamespaceMutationBusyError
+from memtomem.errors import (
+    NamespaceConflictError,
+    NamespaceMutationBusyError,
+    NamespaceMutationLockError,
+)
 from memtomem.models import Chunk, ChunkMetadata
 from memtomem.search.dedup import DedupCoverage, DedupScanner
 from memtomem.storage.base import NamespaceRenameResult
@@ -2495,6 +2499,33 @@ class TestNamespaceCRUD:
         assert resp.status_code == 503, resp.text
         assert "nothing was changed" in resp.json()["detail"]
         assert "/" not in resp.json()["detail"]
+
+    async def test_rename_permanent_lock_failure_is_409_not_503_retryable(
+        self, client: AsyncClient, caplog
+    ):
+        """A permanent sidecar/path failure must not return 503 or advise a retry (#4262)."""
+        failing_path = "/tmp/locked-dir/.note.md.lock"
+        with patch(
+            "memtomem.web.routes.namespaces.namespace_management.rename_namespace",
+            new=AsyncMock(
+                side_effect=NamespaceMutationLockError(
+                    f"Namespace mutation failed at {failing_path} (Permission denied); "
+                    "nothing was changed in this operation.",
+                    path=failing_path,
+                )
+            ),
+        ):
+            resp = await client.post(
+                "/api/namespaces/default/rename",
+                json={"new_name": "general"},
+            )
+
+        assert resp.status_code == 409, resp.text
+        detail = resp.json()["detail"]
+        assert "nothing was changed" in detail
+        assert "retry" not in detail.lower()
+        assert "/" not in detail
+        assert any(failing_path in r.getMessage() for r in caplog.records)
 
     async def test_rename_merge_reports_resulting_total(self, app, client: AsyncClient):
         """On a merge the moved count and the namespace's size differ.

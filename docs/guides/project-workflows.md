@@ -34,8 +34,8 @@ behaviour is the same everywhere and only the invocation differs.
 
 This guide describes the workflows as this checkout's contract pins them:
 <!-- plugin-versions:start -->
-memtomem `0.7.18` and these plugin versions:
-`claude` 0.5.56 · `codex` 0.3.55 · `opencode` 0.3.48 · `kimi` 0.2.43 · `antigravity` 0.2.32 · `cursor` 0.1.9.
+memtomem `0.8.0` and these plugin versions:
+`claude` 0.5.57 · `codex` 0.3.56 · `opencode` 0.3.49 · `kimi` 0.2.44 · `antigravity` 0.2.33 · `cursor` 0.1.10.
 <!-- plugin-versions:end -->
 A version listed here can be ahead of what npm (the OpenCode plugin) and the
 Claude plugin directory serve: each of those gets a version only once that
@@ -224,19 +224,25 @@ kind, `from-<runtime>`, and `git-head-<sha>`. Items land in the project tier;
 only a personal preference you explicitly asked to keep across projects goes to
 user scope.
 
-**Review coverage.** In `incremental` and `full` mode, `harvest` calls the
-`mem_update_coverage` MCP tool before writing anything, to learn which of the
-read commits an earlier run already reviewed, and again once the last `mem_add`
-has ended, to record this run, even when it saved nothing. In every mode that
+**Review coverage.** In `incremental` mode, `harvest` calls the
+`mem_update_coverage` MCP tool on the listed inventory SHAs before reading any
+commit message, reads only the commits listed as unreviewed (making no
+per-position read when none is unreviewed), and calls `mem_update_coverage`
+again once the last `mem_add` has ended to record only the commits whose full
+message was read and reviewed, skipping the record call when none was read. In
+`full` mode, `harvest` reads the window first, calls `mem_update_coverage` on
+the read commits before writing anything, and calls it again on that same list
+once the last `mem_add` has ended, even when it saved nothing; when no commit
+message was read in full, neither call is made and the run reviews session
+outcomes only. In every mode that
 records, the record is made only when each `mem_add` call confirmed its write,
 or when the run made none: a refusal, an error, or a call that returned no
 result is a failed write, nothing is recorded, even when a retry of that call
-then succeeds, and the next run reviews those commits again. When
-no commit message was read in full, neither call is made and the run reviews
-session outcomes only. In `backfill` mode the checks come first and use the
-listed SHAs, before any message is read, one call per slice it walks; the record
-call passes only the commits of the review slice that were read and reviewed,
-and is not made when the walk finds no review slice.
+then succeeds, and the next run reviews those commits again. In `backfill` mode
+the checks come first and use the listed SHAs, before any message is read, one
+call per slice it walks; the record call passes only the commits of the review
+slice that were read and reviewed, and is not made when the walk finds no review
+slice.
 
 The workflow in this checkout validates both coverage replies in `incremental`,
 `full`, and `backfill` mode. Before writing, it checks that the reply names the live

@@ -15,14 +15,17 @@ covers what the *tool* says and accepts. Two things matter here:
 
 from __future__ import annotations
 
+import os
+import sys
 from unittest.mock import AsyncMock
 
 import pytest
 
+from memtomem.context._atomic import memory_lock_path
 from memtomem.errors import NamespaceMutationBusyError
 from memtomem.server.context import AppContext
 from memtomem.server.tools.meta import mem_do
-from memtomem.server.tools.namespace import mem_ns_rename
+from memtomem.server.tools.namespace import mem_ns_assign, mem_ns_rename
 
 from helpers import make_chunk
 from test_validate_namespace import _StubCtx
@@ -142,6 +145,40 @@ class TestRenameConflict:
         assert out.startswith("Error (retryable):")
         assert "nothing was changed" in out
         assert raw_writer.await_count == 3
+
+    @pytest.mark.skipif(
+        sys.platform == "win32" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+        reason="needs POSIX permission bits that bind the caller",
+    )
+    async def test_permanent_sidecar_lock_failure_is_permanent_and_names_path(
+        self, ctx, components, tmp_path
+    ):
+        """A chmod 0555 source dir returns Error (permanent), names the path, no retry (#4262)."""
+        source_dir = tmp_path / "memories" / "locked-ns"
+        source_dir.mkdir(parents=True)
+        source = source_dir / "note.md"
+        source.write_text("# Note\n\nSome content\n", encoding="utf-8")
+        stats = await components.index_engine.index_file(
+            source, ingress_guarded=True, namespace="src-ns"
+        )
+        assert not stats.errors
+        sidecar = memory_lock_path(source)
+        if sidecar.exists():
+            sidecar.unlink()
+
+        os.chmod(source_dir, 0o555)
+        try:
+            rename_out = await mem_ns_rename(old="src-ns", new="dst-ns", ctx=ctx)
+            assign_out = await mem_ns_assign(namespace="dst-ns", old_namespace="src-ns", ctx=ctx)
+        finally:
+            os.chmod(source_dir, 0o755)
+
+        for out in (rename_out, assign_out):
+            assert out.startswith("Error (permanent):"), out
+            assert str(sidecar) in out
+            assert "nothing was changed" in out
+            assert "retry" not in out.lower()
+        assert dict(await components.storage.list_namespaces()) == {"src-ns": 1}
 
     async def test_existing_target_is_refused(self, ctx, storage):
         await storage.upsert_chunks(

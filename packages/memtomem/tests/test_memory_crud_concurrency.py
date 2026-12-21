@@ -669,6 +669,59 @@ class TestRollbackAgainstExternalRemoval:
         assert "delete failed" in out
         assert "removed by another process" in out
 
+    @pytest.mark.parametrize("op", ["edit", "delete"])
+    @pytest.mark.asyncio
+    async def test_restore_without_identity_after_move_and_replace_is_not_retryable(
+        self, bm25_only_components, monkeypatch, op
+    ):
+        """#4057: when ``PreImage.identity`` is ``None`` (``st_ino == 0``), a
+        move-and-replace between the write and rollback leaves the edit/delete in
+        the moved file. Neither ``mem_edit`` nor ``mem_delete`` may re-raise
+        ``RetryableError`` as ``Error (retryable):``."""
+        from memtomem.tools.memory_writer import PreImage, read_bound_pre_image
+
+        comp, mem_dir = bm25_only_components
+        app = AppContext.from_components(comp)
+        ctx = StubCtx(app)
+
+        await memory_crud.mem_add(content="Alpha body", title="Alpha", file="d.md", ctx=ctx)
+        await memory_crud.mem_add(content="Beta body", title="Beta", file="d.md", ctx=ctx)
+        f = mem_dir / "d.md"
+        before = f.read_bytes()
+        alpha, _beta = await _chunks_by_start_line(comp, f)
+
+        def blind_read(path):
+            pre, source_path = read_bound_pre_image(path)
+            return PreImage(data=pre.data, identity=None), source_path
+
+        monkeypatch.setattr(memory_crud, "read_bound_pre_image", blind_read)
+
+        moved = mem_dir / "moved.md"
+
+        def move_and_replace() -> None:
+            replacement = mem_dir / "replacement.md"
+            replacement.write_text("# Somebody else's file\n", encoding="utf-8")
+            os.replace(f, moved)
+            os.replace(replacement, f)
+
+        self._failing_index(app, move_and_replace, NamespaceResolutionError("store down"))
+
+        if op == "edit":
+            out = await memory_crud.mem_edit(chunk_id=str(alpha.id), new_content="EDIT", ctx=ctx)
+        else:
+            out = await memory_crud.mem_delete(chunk_id=str(alpha.id), ctx=ctx)
+
+        assert not out.startswith("Error (retryable)")
+        assert out.startswith("Error:")
+        assert "could not be verified" in out
+        assert "rolled back" not in out
+        assert f.read_bytes() == before
+        moved_text = moved.read_text(encoding="utf-8")
+        if op == "edit":
+            assert "EDIT" in moved_text
+        else:
+            assert "Alpha body" not in moved_text and "Beta body" in moved_text
+
 
 class TestForwardWriteAgainstExternalRemoval:
     """#2367: the *edit itself* must not recreate or splice a changed source.

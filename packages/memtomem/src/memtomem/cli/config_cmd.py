@@ -66,7 +66,13 @@ def config() -> None:
 
 
 @config.command("show")
-@click.option("--format", "fmt", type=click.Choice(["table", "json"]), default="table")
+@click.option(
+    "--format",
+    "fmt",
+    type=click.Choice(["table", "json"]),
+    default="table",
+    help="Output format: table (key = value lines under each section), json (one object keyed by section).",
+)
 @click.option("--json", "as_json", is_flag=True, help="Shortcut for --format json.")
 def config_show(fmt: str, *, as_json: bool = False) -> None:
     """Show current configuration (API keys masked)."""

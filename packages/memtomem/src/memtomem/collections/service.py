@@ -64,33 +64,70 @@ async def search(collection: str, query: str) -> dict:
 
             hits = await slack.search(record["access_token"], query)
         else:
-            from memtomem.collections import notion, notion_auth
-
-            # A reconnect can land between the load above and this refresh; block the
-            # connection that actually searched, not the one first read.
-            searched = await asyncio.to_thread(notion_auth.usable_record, record)
-            try:
-                hits = await notion.search(searched["access_token"], query)
-            except notion.ScopeLeak:
-                # The query already reached a mixed-source search; stop the next one before
-                # it is sent instead of refusing every search only after the fact.
-                error = credentials.blocked_error()
-                try:
-                    if not await asyncio.to_thread(credentials.block, collection, searched):
-                        error = CollectionError(
-                            "unsupported_scope",
-                            "This search ran outside Notion. The connection it used was "
-                            "replaced or removed meanwhile, so nothing was blocked.",
-                        )
-                except CollectionError:
-                    # Still report the scope: the caller must learn the query left Notion.
-                    error = CollectionError(
-                        "unsupported_scope",
-                        "This connection searched outside Notion, and blocking it failed; "
-                        "run mm collection disconnect notion before searching again.",
-                    )
-                raise error from None
+            hits = await _search_notion(query)
     return search_payload(collection, hits)
+
+
+async def _search_notion(query: str) -> list:
+    from memtomem.collections import notion, notion_auth
+
+    # One search at a time across the CLI and MCP: a search reads the stored connection
+    # only after the one before it recorded its outcome.
+    async with credentials.search_lock("notion"):
+        record = await asyncio.to_thread(credentials.load, "notion")
+        if record is None:
+            raise CollectionError("not_connected", "Run mm collection connect notion first.")
+        if record.get("blocked"):
+            raise credentials.blocked_error()
+        # A reconnect can land between the load above and this refresh; act on the
+        # connection that actually searches, not the one first read. A connection an
+        # earlier search left unconfirmed is refused here before a refresh, and below
+        # before a search.
+        searched = await asyncio.to_thread(notion_auth.usable_record, record)
+        # Before anything is sent: a search whose outcome is never recorded (the process
+        # dies) or that searches outside Notion leaves this behind, and it refuses the
+        # next search even when the block below cannot be saved.
+        credentials.begin_search("notion", searched)
+        leaked = False
+
+        def observed_leak() -> None:
+            nonlocal leaked
+            leaked = True
+
+        try:
+            return await notion.search(searched["access_token"], query, on_scope_leak=observed_leak)
+        except Exception as exc:
+            if not (leaked or isinstance(exc, notion.ScopeLeak)):
+                raise
+            leaked = True
+            raise await _block_after_leak(searched) from None
+        finally:
+            # A result that was not seen (timeout, provider error, cancellation) blocks
+            # nothing, as before. After a leak the record stays, cancelled or not.
+            if not leaked:
+                credentials.end_search("notion", searched)
+
+
+async def _block_after_leak(searched: dict) -> CollectionError:
+    # The query already reached a mixed-source search; flag the stored connection too, so
+    # that mm collection list reports it.
+    try:
+        if not await asyncio.to_thread(credentials.block, "notion", searched):
+            return CollectionError(
+                "unsupported_scope",
+                "This search ran outside Notion. The connection it used was replaced or "
+                "removed meanwhile; the connection now stored was left unchanged.",
+            )
+    except CollectionError:
+        # Still report the scope: the caller must learn the query left Notion.
+        return CollectionError(
+            "unsupported_scope",
+            "This connection searched outside Notion. Further searches on it are refused, "
+            "but the block could not be saved in the credential store, so mm collection "
+            "list may still show it as connected. Reconnect a personal Notion workspace "
+            "with mm collection connect notion.",
+        )
+    return credentials.blocked_error()
 
 
 async def connect(collection: str, slack_token: str | None = None) -> None:

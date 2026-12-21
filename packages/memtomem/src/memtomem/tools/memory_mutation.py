@@ -22,6 +22,7 @@ import logging
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
 
+from memtomem._settlement import drain_thread_write, settle_thread_write
 from memtomem.context import _atomic
 from memtomem.context._atomic import async_memory_file_lock
 from memtomem.errors import NamespaceResolutionError, StorageError
@@ -183,6 +184,8 @@ async def mutate_source_and_reindex(
     *,
     force_unsafe: bool = False,
     stored: ChunkMetadata | None = None,
+    op: str = "edit",
+    surface: RemedySurface = "web",
 ) -> IndexingStats:
     """Backup-read → ``mutate`` (in a worker thread) → incremental re-index with
     ``lock_held=True``, restoring the pre-image and re-raising on failure.
@@ -231,9 +234,10 @@ async def mutate_source_and_reindex(
     that would re-index the source's project rows as another scope or go
     through a key that now names another file (#2923). A refusal of the
     result after the write restores the pre-image and re-raises with
-    ``mutation_outcome="rolled_back"``, without the rollback re-index that would
-    lift the hold the refusal placed; a restore that could not run (a failure,
-    a file with more than one hard-linked name, #3985) re-raises with
+    ``mutation_outcome="rolled_back"`` (or ``"rolled_back_unverified"`` when
+    file identity was unavailable, #4057), without the rollback re-index that
+    would lift the hold the refusal placed; a restore that could not run (a
+    failure, a file with more than one hard-linked name, #3985) re-raises with
     ``"not_rolled_back"``, and one that found the file changed with
     ``"superseded"`` (:func:`outcome_after_restore`). A
     :class:`~memtomem.errors.NamespaceResolutionError` from past the write
@@ -260,7 +264,7 @@ async def mutate_source_and_reindex(
     # that now names another file (#2923). Asked before the pre-image is read:
     # through a relinked key the read, the privacy preflight and its hold would
     # all act on the other file.
-    refusal = await index_engine.rewrite_refusal(str(source_file), op="edit", surface="web")
+    refusal = await index_engine.rewrite_refusal(str(source_file), op=op, surface=surface)
     if refusal is not None:
         raise MutationBlockedError(refusal)
     try:
@@ -273,7 +277,7 @@ async def mutate_source_and_reindex(
         # checked it: nothing it led to is judged or held (#3806).
         from memtomem.indexing.scope_guard import path_changed_detail
 
-        raise MutationBlockedError(path_changed_detail(source_file.name, op="edit")) from exc
+        raise MutationBlockedError(path_changed_detail(source_file.name, op=op)) from exc
     except OSError as exc:
         # A chunk stored read-only whose source cannot be read keeps the
         # read-only refusal (#3793); a write still raises the error, among them
@@ -291,7 +295,7 @@ async def mutate_source_and_reindex(
         raise rejection
     if preflight.relinked:
         await index_engine.hold_relinked_mutation(source_file, preflight)
-    blocker = preflight.blocker("edit", source_file.name, needs_valve=force_unsafe)
+    blocker = preflight.blocker(op, source_file.name, needs_valve=force_unsafe)
     if blocker is not None:
         raise MutationBlockedError(blocker)
     if mutate is None:
@@ -299,8 +303,10 @@ async def mutate_source_and_reindex(
         raise AssertionError("explain_read_only_span returned")
     mutation_completed = False
     try:
-        written = await asyncio.to_thread(mutate, pre_image)
+        written, cancelled = await settle_thread_write("memory rewrite", mutate, pre_image)
         mutation_completed = True
+        if cancelled is not None:
+            raise cancelled
         # The valve covers this edit only: bound to the judged file plus the
         # edit, and not forwarded when the rewrite read something else.
         valve_text = rewrite_valve_text(pre_image.data, written) if force_unsafe else None
@@ -343,7 +349,11 @@ async def mutate_source_and_reindex(
             # mutation that already landed and must still be rolled back.
             outcome = exc.outcome
         else:
-            outcome = await asyncio.to_thread(restore_pre_image_quietly, source_file, pre_image)
+            outcome, restore_cancelled = await drain_thread_write(
+                "memory rewrite rollback", restore_pre_image_quietly, source_file, pre_image
+            )
+            if restore_cancelled is not None:
+                raise restore_cancelled
         if isinstance(exc, PrivacyRejection):
             # The pre-image passed the preflight and its chunks are the ones in
             # the store; re-indexing it would only lift the hold just placed.
@@ -359,6 +369,14 @@ async def mutate_source_and_reindex(
         if outcome is RestoreOutcome.failed:
             logger.error(
                 "%s: the rollback failed after %s; the file may still hold the partial edit",
+                source_file,
+                exc,
+            )
+        elif outcome is RestoreOutcome.restored_unverified:
+            logger.warning(
+                "%s: rolled back without file-identity verification after %s — the pre-image "
+                "was written back, but whether another process replaced the file first could not "
+                "be checked",
                 source_file,
                 exc,
             )
@@ -511,6 +529,8 @@ def outcome_after_restore(restore: RestoreOutcome) -> MutationOutcome:
     """What a refused write's caller is told, given what the restore did."""
     if restore is RestoreOutcome.restored:
         return "rolled_back"
+    if restore is RestoreOutcome.restored_unverified:
+        return "rolled_back_unverified"
     if restore is RestoreOutcome.failed:
         return "not_rolled_back"
     return "superseded"

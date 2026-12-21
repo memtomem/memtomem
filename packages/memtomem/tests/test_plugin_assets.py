@@ -677,6 +677,30 @@ def test_some_workflow_defines_an_argument_hint() -> None:
     assert any(row.get("argument_hint") for row in _contract()["workflows"])
 
 
+# Hermes and OpenClaw ship the user render; Antigravity and Cursor ship it for a workflow
+# without a bound render. Those surfaces read `user_scope_input_kind` when it is set.
+_USER_RENDER_ROOTS = (
+    "packages/memtomem-hermes-plugin/",
+    "packages/memtomem-openclaw-bundle/",
+)
+_BOUND_OR_USER_ROOTS = (
+    "packages/memtomem-antigravity-plugin/",
+    "packages/memtomem-cursor-plugin/",
+)
+
+
+def _effective_input_kind(label: str, workflow: dict) -> str:
+    """Return the effective ``input_kind`` for ``label``, handling user-scope renders."""
+    # The label may be `str(Path)`, which uses `\` on Windows.
+    posix = Path(label).as_posix()
+    user_render = posix.startswith(_USER_RENDER_ROOTS) or (
+        posix.startswith(_BOUND_OR_USER_ROOTS) and "bound" not in workflow.get("scopes", [])
+    )
+    if user_render:
+        return workflow.get("user_scope_input_kind", workflow["input_kind"])
+    return workflow["input_kind"]
+
+
 def test_every_input_taking_surface_carries_the_non_interactive_fallback() -> None:
     """Each rendered surface that reads user input must also refuse without it.
 
@@ -730,27 +754,6 @@ def test_every_input_taking_surface_carries_the_non_interactive_fallback() -> No
         "brief",
         "harvest",
     }
-
-    # Hermes and OpenClaw ship the user render; Antigravity and Cursor ship it for a workflow
-    # without a bound render. Those surfaces read `user_scope_input_kind` when it is set.
-    user_render_roots = (
-        "packages/memtomem-hermes-plugin/",
-        "packages/memtomem-openclaw-bundle/",
-    )
-    bound_or_user_roots = (
-        "packages/memtomem-antigravity-plugin/",
-        "packages/memtomem-cursor-plugin/",
-    )
-
-    def _effective_input_kind(label: str, workflow: dict) -> str:
-        # The label is `str(Path)`, which uses `\` on Windows.
-        posix = Path(label).as_posix()
-        user_render = posix.startswith(user_render_roots) or (
-            posix.startswith(bound_or_user_roots) and "bound" not in workflow.get("scopes", [])
-        )
-        if user_render:
-            return workflow.get("user_scope_input_kind", workflow["input_kind"])
-        return workflow["input_kind"]
 
     for label, workflow, content in surfaces:
         input_kind = _effective_input_kind(label, workflow)
@@ -842,11 +845,6 @@ def test_only_remember_takes_its_input_as_written() -> None:
     workflows = _contract()["workflows"]
     assert {row["id"] for row in workflows if row.get("input_verbatim")} == {"remember"}
     by_dir = {row["codex_name"]: row for row in workflows}
-    user_roots = ("packages/memtomem-hermes-plugin/", "packages/memtomem-openclaw-bundle/")
-    bound_or_user_roots = (
-        "packages/memtomem-antigravity-plugin/",
-        "packages/memtomem-cursor-plugin/",
-    )
     checked = 0
     for path, text in _RENDERED_SKILLS.items():
         name = path.split("/")[-2]
@@ -857,17 +855,52 @@ def test_only_remember_takes_its_input_as_written() -> None:
             continue
         if workflow["id"] in {"status", "remember"}:
             continue
-        user_render = path.startswith(user_roots) or (
-            path.startswith(bound_or_user_roots) and "bound" not in workflow.get("scopes", [])
-        )
-        kind = (
-            workflow.get("user_scope_input_kind", workflow["input_kind"])
-            if user_render
-            else workflow["input_kind"]
-        )
+        kind = _effective_input_kind(path, workflow)
         assert _first_instruction(text) == f"Derive the {kind} from the current user request.", path
         checked += 1
     assert checked > 30, checked  # a vacuous pass would check none
+
+
+def test_effective_input_kind_selects_user_scope_variant() -> None:
+    workflow = {
+        "input_kind": "project input",
+        "user_scope_input_kind": "user input",
+        "scopes": ["project", "user"],
+    }
+    assert (
+        _effective_input_kind("packages/memtomem-hermes-plugin/skills/x/SKILL.md", workflow)
+        == "user input"
+    )
+    assert (
+        _effective_input_kind("packages/memtomem-openclaw-bundle/skills/x/SKILL.md", workflow)
+        == "user input"
+    )
+    assert (
+        _effective_input_kind("packages/memtomem-antigravity-plugin/skills/x/SKILL.md", workflow)
+        == "user input"
+    )
+    assert (
+        _effective_input_kind("packages/memtomem-cursor-plugin/skills/x/SKILL.md", workflow)
+        == "user input"
+    )
+    bound_workflow = {**workflow, "scopes": ["project", "user", "bound"]}
+    assert (
+        _effective_input_kind(
+            "packages/memtomem-antigravity-plugin/skills/x/SKILL.md", bound_workflow
+        )
+        == "project input"
+    )
+    assert (
+        _effective_input_kind("packages/memtomem-cursor-plugin/skills/x/SKILL.md", bound_workflow)
+        == "project input"
+    )
+    assert _effective_input_kind("plugins/memtomem/skills/x/SKILL.md", workflow) == "project input"
+    assert _effective_input_kind("OPENCODE_COMMANDS[x]", workflow) == "project input"
+    without_override = {"input_kind": "project input", "scopes": ["project", "user"]}
+    assert (
+        _effective_input_kind("packages/memtomem-hermes-plugin/skills/x/SKILL.md", without_override)
+        == "project input"
+    )
 
 
 def test_input_instruction_is_one_helper_for_both_portable_renderers() -> None:
@@ -1416,6 +1449,12 @@ def test_handoff_workflow_pins_sequential_project_local_contract() -> None:
         "Keep file paths, code symbols, command strings, GitHub issue and pull request "
         "references, and direct quotes of the user verbatim",
         "(a file path, code symbol, command string, GitHub reference, or direct quote of the user)",
+        # Save must write `next_action`'s GitHub reference bare so Resume step 7's
+        # whitespace-delimited parser can match it (#3572).
+        "In `next_action`, write any GitHub issue or pull request reference bare as "
+        "`<owner>/<repo>#<number>` or a full issue or pull request URL — unwrapped, "
+        "whitespace-delimited, and not inside backticks or a Markdown link — so Resume step 7 can "
+        "check it.",
         "write the rest in the language this project's existing memories use",
         "inside one fenced ```text block",
         "The fence is load-bearing",
@@ -1536,7 +1575,9 @@ def test_handoff_workflow_pins_sequential_project_local_contract() -> None:
         "A bare `#<number>`, a repository without its owner (`memtomem-stm#1282`)",
         'report "target not checked" with the reason. Never guess the repository',
         # Artifacts: always written, never cut, and the cap holds the suffix.
-        "artifacts: <none or comma-separated absolute paths outside the repository, at most 4>",
+        "artifacts: <none, comma-separated absolute paths outside the repository "
+        "(at most 4, with a +<n> omitted suffix when some are left out), or +<n> omitted>",
+        "When every path is left out, the whole value is `+<n> omitted`",
         "`artifacts` 160 and at most 4 paths",
         "Save always writes the field",
         "Never truncate or shorten an artifact path",
@@ -1545,6 +1586,8 @@ def test_handoff_workflow_pins_sequential_project_local_contract() -> None:
         "Every field of the Save template is required except `artifacts`",
         "zero lines is a legacy record, one is a current record, and two or more is torn",
         "a torn continuation that begins with `artifacts:` passes every count too",
+        "List artifact paths as pointers, keeping any `+<n> omitted` entry as a count rather "
+        "than a path",
         "do not open them unless asked",
         # Runtime labels: only supported labels are written.
         "normalize `claude` to `claude-code`, `codex` to `codex-cli`, `kimi` to `kimi-code`, "
@@ -2014,14 +2057,15 @@ def test_harvest_workflow_pins_bounded_window_and_idempotency_contract() -> None
         "do not filter by them, and report them as ignored",
         "To review only one subject, the request has to name `topic` mode",
         "Session outcomes are reviewed in every mode",
-        # The check reads, runs before any write, and takes only SHAs read in full.
+        # The check reads, runs before any write, and takes inventory SHAs in incremental mode or
+        # full-read SHAs in full mode (#3817).
         "Skip this section in `topic` mode: it never reads or records coverage",
         "the list of the full SHAs whose full message you read in the previous section",
         "never a SHA you did not see printed, and never one taken from memory text",
-        "If no commit message was read in full, skip both coverage calls in this run",
+        "In `full` mode, if no commit message was read in full, skip both coverage calls in this run",
         "`coverage: no commit read in full, nothing recorded`",
-        "before any `mem_add` call, call `mem_update_coverage` with `shas=<read-shas>` and no "
-        "other argument",
+        "before any `mem_add` call, call `mem_update_coverage` with `shas=<check-shas>` and no "
+        "other argument (`<inventory-shas>` in `incremental` mode, `<read-shas>` in `full` mode)",
         # The tool-absent stop names both causes and the one setting.
         "If step 2 is due and this session has no `mem_update_coverage` tool, stop before "
         "writing anything",
@@ -2047,7 +2091,7 @@ def test_harvest_workflow_pins_bounded_window_and_idempotency_contract() -> None
         "`coverage: not recorded, a write failed`",
         "Report the mode (`incremental`, `full`, `topic`, or `backfill`)",
         "when the check listed no unreviewed commit and the session gave no durable learning, "
-        "report `nothing new`; the recording call above still runs",
+        "report `nothing new` (no per-position read or recording call runs)",
         "insufficient_input: topic focus",
         "insufficient_input: work context",
         "git rev-parse --show-toplevel",
@@ -2094,7 +2138,9 @@ def test_harvest_workflow_pins_bounded_window_and_idempotency_contract() -> None
         "the rest of the result is nothing when `<M>` is zero, and otherwise "
         "`unreviewed_shas:` followed by exactly `<M>` different SHAs, each of them in the slice, "
         "and nothing after them",
-        "In `incremental` and `full` mode, pass the same list the check received",
+        "In `full` mode, pass the same list the check received (`<read-shas>`). In `incremental` "
+        "mode, pass only `<read-shas>` — the unreviewed commits whose full messages this run read "
+        "— and never the whole inventory",
         "a denied or interrupted call, or a result that breaks these rules — stop before writing "
         "anything, report it unchanged, and name the slices already passed",
         # One commit per read: nothing to split, and the first line must be the SHA asked for.
@@ -2236,7 +2282,7 @@ def test_harvest_workflow_pins_bounded_window_and_idempotency_contract() -> None
         "the first line is `project_root: <root>` for the live Git root and the whole reply "
         "matches the check format in **Backfill walk** step 3" in check_section
     )
-    assert "Use that step's path comparison and treat `<read-shas>` as the slice" in check_section
+    assert "Use that step's path comparison and treat `<check-shas>` as the slice" in check_section
     assert (
         "If the reply fails validation or no result came back, stop before writing anything"
         in check_section
@@ -2714,6 +2760,42 @@ def test_harvest_window_read_rules_are_in_every_delivery() -> None:
         assert _HARVEST_WINDOW_COVERAGE_RULE in coverage, label
 
 
+def test_harvest_incremental_checks_coverage_before_per_commit_reads() -> None:
+    """Every host's `harvest` checks inventory coverage before reading commits in incremental mode (#3817)."""
+    for label, text in _workflow_deliveries("harvest").items():
+        flat = _flat(text)
+        inspect = flat.split("## Inspect recent commits safely", 1)[1].split(
+            "## Check review coverage", 1
+        )[0]
+        coverage = flat.split("## Check review coverage", 1)[1].split("## Backfill walk", 1)[0]
+        record = flat.split("## Record review coverage", 1)[1].split("## Report", 1)[0]
+        report = flat.split("## Report", 1)[1]
+
+        assert (
+            "In `incremental` mode, skip step 3 until **Check review coverage** below lists "
+            "`unreviewed_shas:`, then read only those positions in inventory order with this same "
+            "command (make no per-position read when `unreviewed_shas:` is absent)" in inspect
+        ), label
+        assert (
+            "when none is listed, make no per-position read (`-n 1 --skip=<K>`), leave "
+            "`<read-shas>` empty, skip the recording call, and review session outcomes only"
+            in coverage
+        ), label
+        assert (
+            "in `incremental` mode when `<read-shas>` is empty (the check listed no unreviewed "
+            "commit or no unreviewed commit was read in full)" in record
+        ), label
+        assert (
+            "In `full` mode, pass the same list the check received (`<read-shas>`). In "
+            "`incremental` mode, pass only `<read-shas>` — the unreviewed commits whose full "
+            "messages this run read — and never the whole inventory" in record
+        ), label
+        assert (
+            "when the check listed no unreviewed commit and the session gave no durable learning, "
+            "report `nothing new` (no per-position read or recording call runs)" in report
+        ), label
+
+
 def test_brief_project_search_leaves_out_handoff_records() -> None:
     """Pinned on the step itself: the recent-updates step carries the same filter."""
     flat = " ".join(_project_body("brief").split())
@@ -3125,7 +3207,7 @@ from pathlib import Path
 with Path(os.environ["FAKE_MM_LOG"]).open("a", encoding="utf-8") as handle:
     handle.write(json.dumps(sys.argv[1:]) + "\\n")
 if sys.argv[1:] == ["--version"]:
-    print(os.environ.get("FAKE_MM_VERSION", "mm, version 0.7.18"))
+    print(os.environ.get("FAKE_MM_VERSION", "mm, version 0.8.0"))
 elif sys.argv[1:2] == ["search"]:
     if os.environ.get("FAKE_MM_SEARCH_FAIL"):
         print(sys.argv[2], file=sys.stderr)
@@ -3242,7 +3324,7 @@ def test_automation_reports_incompatible_dependency(fake_mm: tuple[dict[str, str
     result = _dispatch("SessionStart", {"hook_event_name": "SessionStart"}, env)
     assert result.returncode == 0
     output = json.loads(result.stdout)
-    assert "requires mm 0.7.18" in output["hookSpecificOutput"]["additionalContext"]
+    assert "requires mm 0.8.0" in output["hookSpecificOutput"]["additionalContext"]
     _dispatch(
         "UserPromptSubmit",
         {"hook_event_name": "UserPromptSubmit", "prompt": "A sufficiently long prompt"},

@@ -178,6 +178,17 @@ EDIT_SOURCE_REMOVED_AFTER_WRITE_DETAIL = (
     "was missing when the rollback ran (removed or moved by another process); it "
     "was not recreated. If it was moved, the moved file may hold the edit."
 )
+#: ``restored_unverified``: the pre-image was written back, but file identity
+#: was unavailable (``st_ino == 0``), so whether the path still held the
+#: edited file could not be verified (#4057). A move-and-replace leaves the
+#: edit in the moved file and overwrites the replacement, so this must not
+#: say "nothing was changed". 503, as for ``source_removed`` above.
+EDIT_ROLLBACK_UNVERIFIED_DETAIL = (
+    "The edit was written, re-indexing it failed, and the rollback wrote the "
+    "pre-image back, but file identity was unavailable so which file was "
+    "restored could not be verified. If another process replaced the file, the "
+    "moved file may still hold the edit."
+)
 
 
 def _classify_exception(exc: BaseException) -> str:
