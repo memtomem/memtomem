@@ -2219,6 +2219,56 @@ def _promote_move(staging: StagingClaim, dst: Path) -> None:
         raise
 
 
+def move_file_no_replace(src: Path, dst: Path) -> None:
+    """Move the file *src* to *dst*, which must not exist; never replace anything there.
+
+    One exclusive rename on a single filesystem. Only a cross-filesystem move
+    (``EXDEV``) goes through :func:`_stage_move` and :func:`_promote_move`, so a
+    file another writer puts at *src* while the bytes are copied is not deleted.
+
+    Raises :class:`FileExistsError` when *dst* is taken, by a dangling link too.
+    A volume without an exclusive rename (ExFAT and FAT32 on macOS answer
+    ``ENOTSUP``) is that ``OSError``, with *src* in place: a check followed by a
+    replacing rename could overwrite a file. When a cross-filesystem move fails
+    and the source could not be put back, :class:`MigratePartialError` names
+    where the bytes are.
+    """
+    try:
+        rename_no_replace(src, dst, allow_cross_parent=True)
+        return
+    except OSError as exc:
+        if rename_refused_by_occupant(exc, dst):
+            raise FileExistsError(errno.EEXIST, "destination already exists", str(dst)) from exc
+        if exc.errno != errno.EXDEV:
+            raise
+
+    # A fixed hint: the note's own name may already be as long as a name can be.
+    staging, holding = _stage_move(src, dst, "memory", label=src.name)
+    try:
+        _promote_move(staging, dst)
+    except BaseException as exc:
+        parked = staging if holding is None else holding
+        held = _restore_source(parked, src, allow_cross_parent=holding is None)
+        if held is not None:
+            observations = [RollbackObservation(ROLE_MOVED_INTO, parked.path, held)]
+            if holding is not None:
+                observations.append(
+                    RollbackObservation(ROLE_STAGING_COPY, staging.path, staging.check())
+                )
+            raise not_restored_error(
+                src.name,
+                src,
+                dst,
+                observations,
+                identity_refusal=isinstance(exc, StagingIdentityLostError),
+            ) from exc
+        if holding is not None:
+            _discard_claimed_staging(staging)
+        raise
+    if holding is not None:
+        _discard_claimed_staging(holding)
+
+
 # Per-(kind, runtime) file suffix for non-skill fan-out cleanup. Source of
 # truth lives next to the generators (``commands._COMMAND_RUNTIME_SUFFIX``
 # / ``agents._AGENT_RUNTIME_SUFFIX``), but importing those introduces a
