@@ -22,6 +22,7 @@ import os
 import shutil
 import subprocess
 import sys
+import unicodedata
 from pathlib import Path
 
 import pytest
@@ -35,7 +36,7 @@ from memtomem.config import (
     load_config_overrides,
     register_project_memory_dir,
 )
-from memtomem.memory_scope import is_project_tier_registered
+from memtomem.memory_scope import is_project_tier_registered, project_tier_dir
 
 from .helpers import init_git_repo, set_home
 
@@ -864,6 +865,61 @@ def test_init_refuses_when_git_cannot_list_the_index(
 
     _assert_refused_before_registration(result, _UNANSWERED)
     assert "fatal: index file corrupt" in result.output
+
+
+def test_indexed_tier_alias_skips_short_entries_and_deduplicates_prefixes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Direct unit contract for ``_indexed_tier_alias`` edge cases and prefix deduplication."""
+    from memtomem.cli.mem_cmd import _indexed_tier_alias
+
+    tier = ".memtomem/memories.local"
+    (tmp_path / ".memtomem" / "memories.local").mkdir(parents=True)
+    (tmp_path / ".memtomem" / "memories").mkdir(parents=True)
+
+    assert _indexed_tier_alias(tmp_path, tier, b"") is False
+    assert (
+        _indexed_tier_alias(
+            tmp_path, tier, b".memtomem\0.memtomem/README.md\0.memtomem/memories.local\0"
+        )
+        is False
+    )
+    assert _indexed_tier_alias(tmp_path, tier, b".memtomem/deleted/note.md\0") is False
+
+    real_samestat = os.path.samestat
+    calls = 0
+
+    def counting_samestat(s1: os.stat_result, s2: os.stat_result) -> bool:
+        nonlocal calls
+        calls += 1
+        return real_samestat(s1, s2)
+
+    monkeypatch.setattr(os.path, "samestat", counting_samestat)
+    repeated = b".memtomem/memories/a.md\0.memtomem/memories/b.md\0.memtomem/memories/sub/c.md\0"
+    assert _indexed_tier_alias(tmp_path, tier, repeated) is False
+    assert calls == 2
+
+    mixed = b".memtomem/memories/a.md\0.memtomem/memories.local/nested/note.md\0"
+    assert _indexed_tier_alias(tmp_path, tier, mixed) is True
+
+
+def test_local_tier_parent_has_no_non_ascii_case_aliases(tmp_path: Path) -> None:
+    """Pin the invariant behind ``git --icase-pathspecs ls-files -z -- .memtomem``:
+    Git's ASCII-only pathspec covers the parent directory only while none of its
+    characters has a non-ASCII Unicode case alias or NFD decomposition."""
+    parent = project_tier_dir("project_local", tmp_path).parent.relative_to(tmp_path).as_posix()
+    assert parent.isascii()
+    assert unicodedata.normalize("NFD", parent) == parent
+    lower_chars = {ch.lower() for ch in parent}
+    upper_chars = {ch.upper() for ch in parent}
+    aliases = [
+        ch
+        for cp in range(0x80, 0x110000)
+        if (ch := chr(cp)).casefold() in lower_chars
+        or ch.lower() in lower_chars
+        or ch.upper() in upper_chars
+    ]
+    assert aliases == []
 
 
 # ---------------------------------------------------------------------------
