@@ -2218,12 +2218,15 @@ def _previous_fts_target() -> tuple[str, str] | None:
 
 def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
     """Reconcile vectors first, then rebuild the keyword index search will read."""
-    from memtomem.cli.config_cmd import _fresh_effective_config, _rebuild_fts
+    from memtomem.cli.config_cmd import _rebuild_fts
+    from memtomem.config_signature import build_fresh_config
     from memtomem.errors import ConfigError, EmbeddingDimensionMismatchError
 
-    def _load_effective():
+    def _load_effective(*, strict: bool):
         try:
-            loaded = _fresh_effective_config()
+            loaded = build_fresh_config(
+                migrate=False, strict_overrides=strict, quiet=True, validate_profile=False
+            )
             path = loaded.storage.sqlite_path.expanduser()
             return loaded, path, path.exists()
         except (ConfigError, OSError, RuntimeError, ValueError) as exc:
@@ -2234,7 +2237,9 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
             )
             return None
 
-    initial = _load_effective()
+    # Tolerant, like every inspection pass: the vector-reset step reports a
+    # rejected section itself.
+    initial = _load_effective(strict=False)
     if initial is None:
         return
     cfg, db_path, exists = initial
@@ -2255,12 +2260,18 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
     # Re-read after the prompt: another process (e.g. ``mm config set search.tokenizer``)
     # may have updated config.json and rebuilt the keyword index while the prompt was
     # open, so reusing the pre-prompt snapshot would overwrite it (#4117).
-    refreshed = _load_effective()
+    # Strict, because this read picks the database to rebuild: a tolerant load
+    # reads a config.json left malformed as defaults (and a rejected section as
+    # its baseline), which can aim the rebuild at ``~/.memtomem/memtomem.db``
+    # instead of the database init configured.
+    refreshed = _load_effective(strict=True)
     if refreshed is None:
         return
     cfg, db_path, exists = refreshed
 
     effective = cfg.search.tokenizer
+    if effective != before_prompt_tokenizer:
+        state["_reconciled_tokenizer"] = effective
     if exists:
         state["_active_db_tokenizer"] = effective
     if not exists or before == (str(db_path), effective):
@@ -3661,7 +3672,10 @@ def _write_config_and_summary(
         click.echo(f"  Providers:  {len(provider_dirs)} folder(s) added")
     ns_label = "auto" if state["enable_auto_ns"] else "manual"
     click.echo(f"  Namespace:  {ns_label} (default: {state['default_ns']})")
-    click.echo(f"  Search:     top_k={state['top_k']}, tokenizer={state['tokenizer']}")
+    # A concurrent ``mm config set`` during the reset prompt can leave a different
+    # tokenizer in effect (#4117); report the one the index was reconciled to.
+    shown_tokenizer = state.get("_reconciled_tokenizer", state["tokenizer"])
+    click.echo(f"  Search:     top_k={state['top_k']}, tokenizer={shown_tokenizer}")
     click.echo(f"  Decay:      {'on' if state['decay_enabled'] else 'off'}")
     # Install-line label is derived from the profile so the uvx case is
     # visible in the summary instead of being lumped into the generic

@@ -1113,12 +1113,16 @@ def _run_during_reset_prompt(monkeypatch: pytest.MonkeyPatch, action) -> None:
     monkeypatch.setattr(click, "confirm", _confirm)
 
 
-def _run_mm_subprocess(home: Path, *args: str) -> None:
-    """Run ``mm`` in a separate process with ``home``'s isolated environment."""
+def _run_mm_subprocess(home: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    """Run ``mm`` in a separate process with ``home``'s isolated environment.
+
+    Returns the result instead of asserting on it: this runs inside the reset
+    prompt, whose exception handler would turn a failed assertion into a warning.
+    """
     env = dict(os.environ)
     env["HOME"] = str(home)
     env["USERPROFILE"] = str(home)
-    res = subprocess.run(
+    return subprocess.run(
         [sys.executable, "-c", "from memtomem.cli import cli; cli()", *args],
         env=env,
         cwd=str(home / "cwd"),
@@ -1126,7 +1130,19 @@ def _run_mm_subprocess(home: Path, *args: str) -> None:
         text=True,
         check=False,
     )
+
+
+def _assert_ran_once(runs: list[subprocess.CompletedProcess[str]]) -> None:
+    assert len(runs) == 1
+    res = runs[0]
     assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+
+
+def _summary_search_line(output: str) -> str:
+    """The completion summary's ``Search:`` row."""
+    rows = [line.strip() for line in output.splitlines() if line.strip().startswith("Search:")]
+    assert len(rows) == 1, rows
+    return rows[0]
 
 
 def _saved_effective_tokenizer() -> str:
@@ -1154,9 +1170,12 @@ class TestConcurrentUpdateDuringResetPrompt:
         assert _mm("config", "set", "search.tokenizer", "unicode61").exit_code == 0
         assert _bm25_hits(QUERY_GATEWAY) == 1
 
+        runs: list[subprocess.CompletedProcess[str]] = []
         _run_during_reset_prompt(
             monkeypatch,
-            lambda: _run_mm_subprocess(home, "config", "set", "search.tokenizer", "unicode61"),
+            lambda: runs.append(
+                _run_mm_subprocess(home, "config", "set", "search.tokenizer", "unicode61")
+            ),
         )
 
         # Init writes kiwipiepy, prompts for 384d -> 0d reset, and user declines.
@@ -1168,8 +1187,10 @@ class TestConcurrentUpdateDuringResetPrompt:
             input=f"{store.memory_dir}\n3\nn\n",
         )
 
+        _assert_ran_once(runs)
         assert result.exit_code == 0, result.output
         assert _saved_effective_tokenizer() == "unicode61"
+        assert _summary_search_line(result.output) == "Search:     top_k=10, tokenizer=unicode61"
         assert REBUILT not in result.output
         assert store.search_hits(QUERY_GATEWAY) == 1
         assert store.search_hits(QUERY_HEARD) == 0
@@ -1192,9 +1213,12 @@ class TestConcurrentUpdateDuringResetPrompt:
         other = Store(home, home / "data" / "other.db")
         assert other.init("--preset", "minimal").exit_code == 0
 
+        runs: list[subprocess.CompletedProcess[str]] = []
         _run_during_reset_prompt(
             monkeypatch,
-            lambda: _run_mm_subprocess(home, "config", "set", "search.tokenizer", "unicode61"),
+            lambda: runs.append(
+                _run_mm_subprocess(home, "config", "set", "search.tokenizer", "unicode61")
+            ),
         )
 
         result = store.init(
@@ -1205,8 +1229,10 @@ class TestConcurrentUpdateDuringResetPrompt:
             input=f"{store.memory_dir}\n3\nn\n",
         )
 
+        _assert_ran_once(runs)
         assert result.exit_code == 0, result.output
         assert _saved_effective_tokenizer() == "unicode61"
+        assert _summary_search_line(result.output) == "Search:     top_k=10, tokenizer=unicode61"
         assert f"{REBUILT} unicode61 ({len(NOTES)} chunks)." in result.output
         assert "not the requested" not in result.output
         assert store.search_hits(QUERY_GATEWAY) == 1
@@ -1218,7 +1244,7 @@ class TestConcurrentUpdateDuringResetPrompt:
         monkeypatch: pytest.MonkeyPatch,
         onnx_extra: None,
     ) -> None:
-        from memtomem.cli import config_cmd
+        from memtomem import config_signature
         from memtomem.errors import ConfigError
 
         monkeypatch.setattr("memtomem.cli.init_cmd._isatty", lambda: True)
@@ -1228,15 +1254,17 @@ class TestConcurrentUpdateDuringResetPrompt:
         assert _mm("config", "set", "search.tokenizer", "unicode61").exit_code == 0
         before_terms = store.fts_terms()
 
-        real_fresh = config_cmd._fresh_effective_config
+        real_build = config_signature.build_fresh_config
         fail_next = [False]
 
-        def _fresh_or_fail():
+        def _build_or_fail(**kwargs):
+            # Fail only the post-prompt re-read; later readers in init stay real.
             if fail_next[0]:
+                fail_next[0] = False
                 raise ConfigError("simulated post-prompt config failure")
-            return real_fresh()
+            return real_build(**kwargs)
 
-        monkeypatch.setattr(config_cmd, "_fresh_effective_config", _fresh_or_fail)
+        monkeypatch.setattr(config_signature, "build_fresh_config", _build_or_fail)
         _run_during_reset_prompt(monkeypatch, lambda: fail_next.__setitem__(0, True))
 
         result = store.init(
@@ -1251,3 +1279,47 @@ class TestConcurrentUpdateDuringResetPrompt:
         assert "Could not verify the saved index settings (ConfigError)" in result.output
         assert REBUILT not in result.output
         assert store.fts_terms() == before_terms
+
+    def test_config_file_corrupted_during_prompt_rebuilds_nothing(
+        self,
+        home: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        onnx_extra: None,
+    ) -> None:
+        """A ``config.json`` left malformed while the prompt is open must not be
+        read as "every setting is default": that would aim the rebuild at the
+        default ``~/.memtomem/memtomem.db``, not the database init configured."""
+        monkeypatch.setattr("memtomem.cli.init_cmd._isatty", lambda: True)
+        store = _minimal_store_with_notes(home)
+        # A kiwipiepy-built database at the default path: a unicode61 rebuild
+        # would visibly rewrite its terms.
+        assert _mm("config", "set", "search.tokenizer", "kiwipiepy").exit_code == 0
+        default = Store(home, home / ".memtomem" / "memtomem.db")
+        default.db.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(store.db, default.db)
+        default_terms = default.fts_terms()
+        assert "게이트웨이 는" in " ".join(default_terms.values())
+
+        assert store.init("--preset", "english").exit_code == 0
+        assert _mm("embedding-reset", "--mode", "apply-current", "--yes").exit_code == 0
+        assert _mm("config", "set", "search.tokenizer", "unicode61").exit_code == 0
+        store_terms = store.fts_terms()
+
+        config_file = home / ".memtomem" / "config.json"
+        _run_during_reset_prompt(
+            monkeypatch, lambda: config_file.write_text("{not json", encoding="utf-8")
+        )
+
+        result = store.init(
+            "--preset",
+            "minimal",
+            "--tokenizer",
+            "kiwipiepy",
+            input=f"{store.memory_dir}\n3\nn\n",
+        )
+
+        assert result.exit_code == 0, result.output
+        assert "Could not verify the saved index settings (JSONDecodeError)" in result.output
+        assert REBUILT not in result.output
+        assert default.fts_terms() == default_terms
+        assert store.fts_terms() == store_terms
