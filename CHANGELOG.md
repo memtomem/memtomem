@@ -7,6 +7,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Upgrading
 
+- **Schedules are now tested against croniter 8, which reads some cron expressions differently
+  (#4294).** memtomem requires `croniter>=2.0`, so a fresh install already resolves 8.0.0. Under
+  8.0.0, `mm schedule add` and `mem_schedule_register` refuse `0 0 * * 5,5#3` (literal weekdays
+  mixed with `#` nth-weekday) and a reversed year range such as `0 0 1 1 * 0 2030-2027`. A
+  schedule stored with either is listed `automatic runs blocked`. Two expressions keep parsing but
+  fire on other dates: `0 0 13 * fri#2` fires only on a Friday the 13th instead of on the second
+  Friday of each month, and `0 0 */5 * 0-6` fires every day instead of every fifth day. Run
+  `mm schedule list` after upgrading, rewrite any schedule marked blocked, and check expressions
+  that combine a day of month with a day of week, or `#`, against the dates you intend.
+
 - **`memtomem[onnx]` now needs `huggingface-hub` 1.20 or later (#3369).** The `onnx` extra
   declares `huggingface-hub>=1.20,<2` instead of `>=0.20,<2`, so an environment that cannot
   resolve `huggingface-hub` 1.20 or later can no longer install `memtomem[onnx]`. 1.20.0 is the

@@ -337,7 +337,9 @@ value:
   `CroniterNotAlphaError: …`: croniter cannot read the expression, so the
   dispatcher skips the schedule on every tick and it never runs on its own.
   An expression stored with non-ASCII digits or spaces that croniter 6
-  accepted is refused by croniter 7 this way. `mm schedule list` marks such a
+  accepted is refused by croniter 7 this way, and croniter 8 refuses
+  `0 0 * * 5,5#3` (literal weekdays mixed with `#`) and a reversed year range
+  that croniter 7 accepted. `mm schedule list` marks such a
   row `automatic runs blocked`; `mm schedule run-now <id>` still runs it.
   Under croniter 6 only, a random `R` field whose range leaves the field's
   bounds (`R(0-60)` for minutes) fails this way only on its out-of-range
