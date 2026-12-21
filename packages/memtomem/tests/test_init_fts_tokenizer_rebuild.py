@@ -1229,8 +1229,11 @@ class TestConfigChangedDuringResetPrompt:
 
         plain = " ".join(click.unstyle(result.output).split())
         retry = "mm config set search.tokenizer kiwipiepy"
-        assert f"To rebuild it for the tokenizer this run selected, run '{retry}'." in plain
-        assert "use the value 'mm config show' reports." in plain
+        assert (
+            "Before rebuilding, run 'mm config show' and check that storage.sqlite_path "
+            f"still names {store.db}." in plain
+        )
+        assert f"Then run '{retry}' to rebuild it for the tokenizer this run selected" in plain
         assert _mm("config", "show").exit_code == 0
         rerun = _mm(*retry.split()[1:])
         assert rerun.exit_code == 0, rerun.output
@@ -1290,6 +1293,50 @@ class TestConfigChangedDuringResetPrompt:
         assert REBUILT not in result.output
         assert default.fts_terms() == default_terms
         assert store.fts_terms() == store_terms
+        # The retry acts on whatever config.json names now, so the warning has
+        # the user check the path, naming init's database, before running it.
+        import click
+
+        plain = " ".join(click.unstyle(result.output).split())
+        assert f"check that storage.sqlite_path still names {store.db}." in plain
+        assert "If config.json was deleted or damaged meanwhile, restore it first" in plain
+
+    def test_unrelated_change_skips_and_the_same_value_retry_rebuilds(
+        self, home: Path, monkeypatch: pytest.MonkeyPatch, onnx_extra: None
+    ) -> None:
+        """An edit to another key also skips the rebuild; the saved tokenizer is
+        still the one init selected, so re-setting that same value repairs the
+        stale index."""
+        import click
+
+        monkeypatch.setattr("memtomem.cli.init_cmd._isatty", lambda: True)
+        store = _onnx_store(home, tokenizer="unicode61")
+        runs: list[subprocess.CompletedProcess[str]] = []
+        completed = _run_during_reset_prompt(
+            monkeypatch,
+            lambda: runs.append(
+                _run_mm_subprocess(home, "config", "set", "search.default_top_k", "7")
+            ),
+        )
+
+        result = _init_minimal_kiwipiepy(store)
+
+        assert completed == [True]
+        assert len(runs) == 1
+        assert runs[0].returncode == 0, f"stdout:\n{runs[0].stdout}\nstderr:\n{runs[0].stderr}"
+        assert result.exit_code == 0, result.output
+        assert CHANGED_WHILE_WAITING in result.output
+        assert REBUILT not in result.output
+        assert _saved_effective_tokenizer() == "kiwipiepy"
+        assert _bm25_hits(QUERY_HEARD) == 0
+
+        plain = " ".join(click.unstyle(result.output).split())
+        retry = "mm config set search.tokenizer kiwipiepy"
+        assert f"Then run '{retry}'" in plain
+        rerun = _mm(*retry.split()[1:])
+        assert rerun.exit_code == 0, rerun.output
+        assert f"{REBUILT} kiwipiepy ({len(NOTES)} chunks)." in rerun.output
+        assert _bm25_hits(QUERY_HEARD) == 1
 
     @pytest.mark.parametrize("change", ["malformed", "deleted"])
     @pytest.mark.parametrize("built_with", ["kiwipiepy", "unicode61"])

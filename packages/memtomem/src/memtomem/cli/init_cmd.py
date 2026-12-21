@@ -2281,9 +2281,18 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
             "index was not rebuilt. Keyword search may miss notes until it is.",
             fg="yellow",
         )
+        # The retry loads config.json tolerantly and rebuilds the store it names:
+        # after a deleted or damaged file that is the default database, which
+        # this skip just protected. Have the user check the file first.
         click.secho(
-            f"  To rebuild it for the tokenizer this run selected, run '{retry}'. "
-            f"To keep a tokenizer saved meanwhile instead, use the value '{show}' reports.",
+            f"  Before rebuilding, run '{show}' and check that storage.sqlite_path "
+            f"still names {db_path}. If config.json was deleted or damaged meanwhile, "
+            "restore it first: the rebuild acts on whichever database it names.",
+            fg="yellow",
+        )
+        click.secho(
+            f"  Then run '{retry}' to rebuild it for the tokenizer this run selected, "
+            f"or the same command with the tokenizer '{show}' reports to keep that one.",
             fg="yellow",
         )
         return
