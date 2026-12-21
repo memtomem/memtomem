@@ -1280,15 +1280,20 @@ class TestConcurrentUpdateDuringResetPrompt:
         assert REBUILT not in result.output
         assert store.fts_terms() == before_terms
 
-    def test_config_file_corrupted_during_prompt_rebuilds_nothing(
+    @pytest.mark.parametrize("change", ["malformed", "deleted", "null_storage", "path_switch"])
+    def test_config_changed_under_prompt_rebuilds_neither_database(
         self,
         home: Path,
         monkeypatch: pytest.MonkeyPatch,
         onnx_extra: None,
+        change: str,
     ) -> None:
-        """A ``config.json`` left malformed while the prompt is open must not be
-        read as "every setting is default": that would aim the rebuild at the
-        default ``~/.memtomem/memtomem.db``, not the database init configured."""
+        """The rebuild stays pinned to the database chosen before the prompt.
+
+        A ``config.json`` deleted, malformed or stripped of its storage section
+        reads as defaults, and a genuine path switch names another store: each
+        would aim the rebuild at the default ``~/.memtomem/memtomem.db`` instead
+        of the database init configured. Neither may be rebuilt."""
         monkeypatch.setattr("memtomem.cli.init_cmd._isatty", lambda: True)
         store = _minimal_store_with_notes(home)
         # A kiwipiepy-built database at the default path: a unicode61 rebuild
@@ -1306,8 +1311,60 @@ class TestConcurrentUpdateDuringResetPrompt:
         store_terms = store.fts_terms()
 
         config_file = home / ".memtomem" / "config.json"
+
+        def _change() -> None:
+            if change == "malformed":
+                config_file.write_text("{not json", encoding="utf-8")
+            elif change == "deleted":
+                config_file.unlink()
+            else:
+                data = json.loads(config_file.read_text(encoding="utf-8"))
+                if change == "null_storage":
+                    data["storage"] = None
+                else:
+                    data["storage"]["sqlite_path"] = str(default.db)
+                    data["search"]["tokenizer"] = "unicode61"
+                config_file.write_text(json.dumps(data), encoding="utf-8")
+
+        _run_during_reset_prompt(monkeypatch, _change)
+
+        result = store.init(
+            "--preset",
+            "minimal",
+            "--tokenizer",
+            "kiwipiepy",
+            input=f"{store.memory_dir}\n3\nn\n",
+        )
+
+        assert result.exit_code == 0, result.output
+        assert (
+            "Could not verify the saved index settings "
+            "(the database path changed while init was waiting)"
+        ) in result.output
+        assert REBUILT not in result.output
+        assert default.fts_terms() == default_terms
+        assert store.fts_terms() == store_terms
+
+    @pytest.mark.parametrize("content", ["[]", "null"])
+    def test_non_object_config_under_prompt_keeps_the_summary(
+        self,
+        home: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        onnx_extra: None,
+        content: str,
+    ) -> None:
+        """A ``config.json`` replaced by a JSON array or ``null`` during the
+        prompt must not crash the completion summary."""
+        monkeypatch.setattr("memtomem.cli.init_cmd._isatty", lambda: True)
+        store = _minimal_store_with_notes(home)
+        assert store.init("--preset", "english").exit_code == 0
+        assert _mm("embedding-reset", "--mode", "apply-current", "--yes").exit_code == 0
+        assert _mm("config", "set", "search.tokenizer", "unicode61").exit_code == 0
+        store_terms = store.fts_terms()
+
+        config_file = home / ".memtomem" / "config.json"
         _run_during_reset_prompt(
-            monkeypatch, lambda: config_file.write_text("{not json", encoding="utf-8")
+            monkeypatch, lambda: config_file.write_text(content, encoding="utf-8")
         )
 
         result = store.init(
@@ -1319,7 +1376,7 @@ class TestConcurrentUpdateDuringResetPrompt:
         )
 
         assert result.exit_code == 0, result.output
-        assert "Could not verify the saved index settings (JSONDecodeError)" in result.output
+        assert result.exception is None
+        assert _summary_search_line(result.output) == "Search:     top_k=10, tokenizer=kiwipiepy"
         assert REBUILT not in result.output
-        assert default.fts_terms() == default_terms
         assert store.fts_terms() == store_terms

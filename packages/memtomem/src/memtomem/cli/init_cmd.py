@@ -2216,30 +2216,38 @@ def _previous_fts_target() -> tuple[str, str] | None:
         return None
 
 
+def _same_database(a: Path, b: Path) -> bool:
+    """Whether two configured database paths name the same file."""
+    if str(a) == str(b):
+        return True
+    try:
+        return a.exists() and b.exists() and os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
 def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
     """Reconcile vectors first, then rebuild the keyword index search will read."""
-    from memtomem.cli.config_cmd import _rebuild_fts
-    from memtomem.config_signature import build_fresh_config
+    from memtomem.cli.config_cmd import _fresh_effective_config, _rebuild_fts
     from memtomem.errors import ConfigError, EmbeddingDimensionMismatchError
 
-    def _load_effective(*, strict: bool):
+    def _cannot_verify(reason: str) -> None:
+        click.secho(
+            f"  Could not verify the saved index settings ({reason}). "
+            "Check the configuration before rebuilding the keyword index.",
+            fg="yellow",
+        )
+
+    def _load_effective():
         try:
-            loaded = build_fresh_config(
-                migrate=False, strict_overrides=strict, quiet=True, validate_profile=False
-            )
+            loaded = _fresh_effective_config()
             path = loaded.storage.sqlite_path.expanduser()
             return loaded, path, path.exists()
         except (ConfigError, OSError, RuntimeError, ValueError) as exc:
-            click.secho(
-                f"  Could not verify the saved index settings ({type(exc).__name__}). "
-                "Check the configuration before rebuilding the keyword index.",
-                fg="yellow",
-            )
+            _cannot_verify(type(exc).__name__)
             return None
 
-    # Tolerant, like every inspection pass: the vector-reset step reports a
-    # rejected section itself.
-    initial = _load_effective(strict=False)
+    initial = _load_effective()
     if initial is None:
         return
     cfg, db_path, exists = initial
@@ -2260,14 +2268,18 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
     # Re-read after the prompt: another process (e.g. ``mm config set search.tokenizer``)
     # may have updated config.json and rebuilt the keyword index while the prompt was
     # open, so reusing the pre-prompt snapshot would overwrite it (#4117).
-    # Strict, because this read picks the database to rebuild: a tolerant load
-    # reads a config.json left malformed as defaults (and a rejected section as
-    # its baseline), which can aim the rebuild at ``~/.memtomem/memtomem.db``
-    # instead of the database init configured.
-    refreshed = _load_effective(strict=True)
+    # It only supplies the tokenizer: the database stays the one chosen before
+    # the prompt. A config.json deleted, malformed or stripped of its storage
+    # section reads as defaults, which would otherwise aim the rebuild at
+    # ``~/.memtomem/memtomem.db``; a genuine path change is not init's to follow.
+    refreshed = _load_effective()
     if refreshed is None:
         return
+    pinned_path = db_path
     cfg, db_path, exists = refreshed
+    if not _same_database(pinned_path, db_path):
+        _cannot_verify("the database path changed while init was waiting")
+        return
 
     effective = cfg.search.tokenizer
     if effective != before_prompt_tokenizer:
@@ -3586,7 +3598,10 @@ def _write_config_and_summary(
         try:
             written = json.loads(config_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
-            written = existing  # unreachable in practice; stay safe
+            written = existing
+        # Another process can rewrite the file before this read (#4117).
+        if not isinstance(written, dict):
+            written = existing
         _emit_preserved_block(existing_before, written, wizard_touched_keys)
 
     # Reuse the selected install environment so optional extras configured by
