@@ -7,11 +7,10 @@ import os
 from pathlib import Path
 
 from watchdog.events import FileSystemEventHandler
-from watchdog.utils.dirsnapshot import DirectorySnapshot
 
 from memtomem.config import IndexingConfig
 from memtomem.indexing import watcher as watcher_mod
-from memtomem.indexing.watcher import FileWatcher, _FilteredPollingObserver
+from memtomem.indexing.watcher import FileWatcher
 
 
 async def _wait_for_chunks(components, path: Path, text: str, *, timeout: float = 4.0) -> bool:
@@ -35,8 +34,27 @@ async def _wait_for_search_empty(components, query: str, *, timeout: float = 4.0
     return False
 
 
+def _scheduled_emitter(observer, root: Path):
+    observer.schedule(FileSystemEventHandler(), str(root), recursive=True)
+    (emitter,) = observer.emitters
+    return emitter
+
+
+def _snapshot_paths(observer, root: Path) -> set[Path]:
+    """Paths in the snapshot the observer's own scheduled emitter takes."""
+    emitter = _scheduled_emitter(observer, root)
+    return {Path(p) for p in emitter._take_snapshot().paths}
+
+
+def _admitted(name: str, supported: set[str]) -> bool:
+    # The handler's rule, evaluated by the running interpreter: Path.suffix
+    # semantics differ across Python versions (``..md`` on 3.14).
+    is_sidecar = name.startswith(".") and name.endswith(".lock")
+    return not is_sidecar and Path(name).suffix.lower() in supported
+
+
 def test_polling_observer_snapshot_skips_lock_sidecars_and_unsupported_files(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch
 ) -> None:
     root = tmp_path / "memories"
     sub = root / "sub"
@@ -44,27 +62,35 @@ def test_polling_observer_snapshot_skips_lock_sidecars_and_unsupported_files(
     sub.mkdir(parents=True)
     lock_named_dir.mkdir()
 
-    expected_files = {
-        root / "note.md",
-        root / "UPPER.MD",
-        root / ".hidden.md",
-        root / "..md",
+    files = [
+        root / name
+        for name in (
+            "note.md",
+            "UPPER.MD",
+            ".hidden.md",
+            "..md",
+            "a..md",
+            ".note.md.lock",
+            "raw.jsonl",
+            "note.md.tmp",
+            "note.md.bak",
+            "image.png",
+            "noext",
+            ".md",
+            "trailing.",
+        )
+    ] + [
         sub / "nested.md",
-        lock_named_dir / "inside.md",
-    }
-    skipped_files = {
-        root / ".note.md.lock",
-        root / "raw.jsonl",
-        root / "note.md.tmp",
-        root / "note.md.bak",
-        root / "image.png",
-        root / "noext",
-        root / ".md",
         sub / ".nested.md.lock",
         sub / "other.log",
-    }
-    for path in expected_files | skipped_files:
+        lock_named_dir / "inside.md",
+    ]
+    for path in files:
         path.write_text("x", encoding="utf-8")
+    expected_files = {path for path in files if _admitted(path.name, {".md"})}
+    skipped_files = set(files) - expected_files
+    assert {root / "note.md", sub / "nested.md", lock_named_dir / "inside.md"} <= expected_files
+    assert {root / ".note.md.lock", root / "raw.jsonl", sub / "other.log"} <= skipped_files
 
     # A looping symlink inside a watched directory must not abort the walk.
     loop_link = root / "loop"
@@ -73,33 +99,23 @@ def test_polling_observer_snapshot_skips_lock_sidecars_and_unsupported_files(
     except (OSError, NotImplementedError):
         pass
 
-    config = IndexingConfig(watcher_backend="polling", supported_extensions=frozenset({".md"}))
-    observer = watcher_mod._create_observer(config)
-    assert isinstance(observer, _FilteredPollingObserver)
-
     stat_calls: list[Path] = []
+    real_stat = os.stat
 
-    def recording_stat(path: str) -> os.stat_result:
+    def recording_stat(path, *args, **kwargs):
         stat_calls.append(Path(path))
-        return os.stat(path)
+        return real_stat(path, *args, **kwargs)
 
-    snap = DirectorySnapshot(
-        str(root),
-        recursive=True,
-        stat=recording_stat,
-        listdir=observer._listdir,
-    )
+    config = IndexingConfig(watcher_backend="polling", supported_extensions=frozenset({".md"}))
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "stat", recording_stat)
+        observer = watcher_mod._create_observer(config)
+        paths = _snapshot_paths(observer, root)
 
     expected_paths = {root, sub, lock_named_dir, *expected_files}
-    assert {Path(p) for p in snap.paths} == expected_paths
-    assert set(stat_calls) == expected_paths
+    assert paths == expected_paths
+    # Skipped files are never stat'ed, which is the point of filtering in listdir.
     assert not (set(stat_calls) & skipped_files)
-
-    # The scheduled PollingEmitter itself uses the filtered snapshot.
-    observer.schedule(FileSystemEventHandler(), str(root), recursive=True)
-    (emitter,) = observer.emitters
-    emitter_snap = emitter._take_snapshot()
-    assert {Path(p) for p in emitter_snap.paths} == expected_paths
 
 
 def test_filtered_polling_observer_excludes_sidecars_even_if_extensions_broadened(
@@ -120,10 +136,64 @@ def test_filtered_polling_observer_excludes_sidecars_even_if_extensions_broadene
         supported_extensions=frozenset({".md", ".lock"}),
     )
     observer = watcher_mod._create_observer(config)
-    assert isinstance(observer, _FilteredPollingObserver)
+    assert _snapshot_paths(observer, root) == {root, kept}
 
-    snap = DirectorySnapshot(str(root), recursive=True, listdir=observer._listdir)
-    assert {Path(p) for p in snap.paths} == {root, kept}
+
+def _bump_mtime(path: Path) -> None:
+    st = path.stat()
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000_000))
+
+
+def _poll(emitter, observer) -> set[tuple[str, str]]:
+    emitter.queue_events(0)
+    events = set()
+    while not observer.event_queue.empty():
+        event, _watch = observer.event_queue.get_nowait()
+        if not event.is_directory:
+            events.add((event.event_type, Path(event.src_path).name))
+    return events
+
+
+def test_changing_extensions_rebases_snapshot_without_synthetic_events(tmp_path: Path) -> None:
+    root = tmp_path / "memories"
+    root.mkdir()
+    edited = root / "edited.md"
+    gone = root / "gone.md"
+    untouched = root / "untouched.txt"
+    for path in (edited, gone, untouched):
+        path.write_text("x", encoding="utf-8")
+
+    config = IndexingConfig(watcher_backend="polling", supported_extensions=frozenset({".md"}))
+    observer = watcher_mod._create_observer(config)
+    emitter = _scheduled_emitter(observer, root)
+    emitter.on_thread_start()  # the baseline snapshot a started emitter takes
+
+    # Changes the narrower filter already covers, made before the reconfigure,
+    # must still be reported by the next poll.
+    edited.write_text("edited", encoding="utf-8")
+    _bump_mtime(edited)
+    gone.unlink()
+    (root / "fresh.md").write_text("x", encoding="utf-8")
+
+    observer.set_supported_extensions(frozenset({".md", ".txt"}))
+    assert _poll(emitter, observer) == {
+        ("modified", "edited.md"),
+        ("deleted", "gone.md"),
+        ("created", "fresh.md"),
+    }
+
+    # A newly admitted file is reported once it changes, not before.
+    assert _poll(emitter, observer) == set()
+    untouched.write_text("now edited", encoding="utf-8")
+    _bump_mtime(untouched)
+    assert _poll(emitter, observer) == {("modified", "untouched.txt")}
+    created_after = root / "created_after.txt"
+    created_after.write_text("x", encoding="utf-8")
+    assert _poll(emitter, observer) == {("created", "created_after.txt")}
+
+    # Retiring the extension reports no deletions for the files it covered.
+    observer.set_supported_extensions(frozenset({".md"}))
+    assert _poll(emitter, observer) == set()
 
 
 async def test_polling_watcher_indexes_file_renamed_from_unsupported_to_supported(
@@ -194,6 +264,10 @@ async def test_polling_watcher_reconfigure_updates_filtered_extensions(
 
         config.supported_extensions = frozenset({".md", ".txt"})
         await watcher.reconfigure(config)
+        # Admitting .txt must not index the untouched file on the next polls.
+        await asyncio.sleep(0.35)
+        assert await comp.storage.list_chunks_by_source(txt) == []
+
         txt.write_text("# Plain\n\nReconfiguredtxt updated body.\n", encoding="utf-8")
         assert await _wait_for_chunks(comp, txt, "Reconfiguredtxt updated body.")
     finally:

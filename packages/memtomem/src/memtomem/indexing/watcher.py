@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
+import functools
 import logging
 import os
 import random
@@ -13,12 +15,13 @@ import threading
 import time
 from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
 from watchdog.observers.api import BaseObserver
 from watchdog.observers.polling import PollingEmitter, PollingObserver
+from watchdog.utils.dirsnapshot import DirectorySnapshot
 
 from memtomem._runtime_paths import _hint_quote
 from memtomem._settlement import settle_shielded_result
@@ -222,9 +225,47 @@ def _is_lock_sidecar_name(name: str) -> bool:
 
 
 def _entry_suffix_lower(name: str) -> str:
-    """Return ``Path(name).suffix.lower()`` without constructing a ``Path``."""
-    dot = name.rfind(".")
-    return name[dot:].lower() if 0 < dot < len(name) - 1 else ""
+    """Return the suffix the event handler tests for a file called *name*.
+
+    The handler matches ``Path(path).suffix``, whose rules change between Python
+    versions (3.14 gives ``..md`` no suffix and ``a.`` the suffix ``.``), so this
+    defers to ``Path`` rather than re-deriving them.
+    """
+    return Path(name).suffix.lower()
+
+
+class _SnapshotEntry:
+    """The part of ``os.DirEntry`` that ``DirectorySnapshot.walk`` reads."""
+
+    __slots__ = ("name",)
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+
+def _snapshot_from_entries(
+    root: str, recursive: bool, entries: dict[str, os.stat_result]
+) -> DirectorySnapshot:
+    """Build a ``DirectorySnapshot`` of *entries* without reading the disk."""
+    children: dict[str, list[_SnapshotEntry]] = {}
+    for path in entries:
+        if path != root:
+            parent = os.path.normpath(os.path.dirname(path))
+            children.setdefault(parent, []).append(_SnapshotEntry(os.path.basename(path)))
+
+    def recorded_stat(path: str) -> os.stat_result:
+        try:
+            return entries[path]
+        except KeyError:
+            raise FileNotFoundError(path) from None
+
+    def recorded_listdir(path: str | None) -> Iterator[os.DirEntry[str]]:
+        found = children.get(os.path.normpath(path or "."), [])
+        return iter(cast("list[os.DirEntry[str]]", found))
+
+    return DirectorySnapshot(
+        root, recursive=recursive, stat=recorded_stat, listdir=recorded_listdir
+    )
 
 
 class _FilteredPollingObserver(PollingObserver):
@@ -234,16 +275,79 @@ class _FilteredPollingObserver(PollingObserver):
         self._supported: frozenset[str] = (
             frozenset(ext.lower() for ext in config.supported_extensions) - NEVER_INDEX_EXTENSIONS
         )
+        # BaseObserver passes no keyword arguments to its emitter class before
+        # watchdog 7, so bind them here, as watchdog's own PollingObserverVFS does.
+        emitter_class = functools.partial(PollingEmitter, stat=os.stat, listdir=self._listdir)
         BaseObserver.__init__(
             self,
-            PollingEmitter,
+            cast("type[PollingEmitter]", emitter_class),
             timeout=config.watcher_poll_interval_ms / 1000.0,
-            stat=os.stat,
-            listdir=self._listdir,
         )
 
     def set_supported_extensions(self, extensions: frozenset[str]) -> None:
-        self._supported = extensions
+        """Change the filter without reporting files it newly admits or retires.
+
+        A file whose extension becomes supported was present, unwatched, before
+        the change; a native observer reports it only once it is next touched.
+        Each emitter's last snapshot is therefore re-based to include such files
+        as they stand now (and to drop retired ones), so the next poll does not
+        report every one of them as created. Changes to files the old filter
+        already covered stay pending for that poll.
+        """
+        with self._lock, contextlib.ExitStack() as held:
+            emitters = [e for e in self.emitters if isinstance(e, PollingEmitter)]
+            # Hold each emitter's poll lock so no poll sees the new filter
+            # against a snapshot taken with the old one.
+            for emitter in emitters:
+                held.enter_context(emitter._lock)
+            previous = self._supported
+            self._supported = extensions
+            admitted = extensions - previous
+            retired = previous - extensions
+            if not admitted and not retired:
+                return
+            for emitter in emitters:
+                self._rebase_snapshot(emitter, admitted, retired)
+
+    def _rebase_snapshot(
+        self, emitter: PollingEmitter, admitted: frozenset[str], retired: frozenset[str]
+    ) -> None:
+        root = emitter.watch.path
+        recursive = emitter.watch.is_recursive
+        previous = emitter._snapshot
+        if root not in previous.paths:
+            # Not started yet: its first snapshot will use the new filter.
+            return
+        try:
+            current = DirectorySnapshot(root, recursive=recursive, listdir=self._listdir)
+        except OSError:
+            # The next poll reports the failure (watchdog treats it as deletion).
+            return
+
+        entries: dict[str, os.stat_result] = {}
+        for raw_path in previous.paths:
+            st = previous.stat_info(raw_path)
+            path = os.fsdecode(raw_path)  # str already: the watch path is str
+            if (
+                stat.S_ISDIR(st.st_mode)
+                or _entry_suffix_lower(os.path.basename(path)) not in retired
+            ):
+                entries[path] = st
+        known_dirs = {os.path.normpath(p) for p, st in entries.items() if stat.S_ISDIR(st.st_mode)}
+        known_inodes = {(st.st_ino, st.st_dev) for st in entries.values()}
+        for raw_path in current.paths - previous.paths:
+            st = current.stat_info(raw_path)
+            path = os.fsdecode(raw_path)
+            if (
+                not stat.S_ISDIR(st.st_mode)
+                and _entry_suffix_lower(os.path.basename(path)) in admitted
+                # A file in a directory the last poll did not see, or one whose
+                # inode it saw under another name, is a pending create or move.
+                and os.path.normpath(os.path.dirname(path)) in known_dirs
+                and (st.st_ino, st.st_dev) not in known_inodes
+            ):
+                entries[path] = st
+        emitter._snapshot = _snapshot_from_entries(root, recursive, entries)
 
     def _listdir(self, root: str | None) -> Iterator[os.DirEntry[str]]:
         supported = self._supported
