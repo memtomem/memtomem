@@ -222,7 +222,7 @@ async def test_overflow_rescans_and_replays_two_case_sensitive_windows_roots(mon
     ids = {"Vault": (1, 1), "vault": (1, 2)}
     monkeypatch.setattr(sqlite_helpers, "_source_identity", ids.__getitem__)
     walk = AsyncMock(return_value=None)
-    reindex = AsyncMock(side_effect=lambda path: path)  # both request a retry
+    reindex = AsyncMock(side_effect=lambda path, current: path)  # both request a retry
     monkeypatch.setattr(watcher, "_rescan_root", walk)
     monkeypatch.setattr(watcher, "_reindex", reindex)
 

@@ -551,6 +551,7 @@ async def get_stats(
     # The Sources tree's rule (held/pending and the ``project_local`` tier), so
     # the Home dashboard lists no source the Sources tab hides (#3109).
     visibility = await load_source_visibility(storage, config, resolved_roots=project_roots)
+    memo = RootMatchCache()
     visible_rows: list[
         tuple[
             Path,

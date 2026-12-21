@@ -139,6 +139,7 @@ async def list_sources(
         key=lambda t: -t[0].count(os.sep),
     )
 
+    memo = RootMatchCache()
     visible_rows: list[
         tuple[
             Path, int, str | None, str | None, int, int, int, str | None, MemoryDirKind | None, str
