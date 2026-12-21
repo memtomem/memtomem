@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import functools
 import logging
 import os
 import random
@@ -11,13 +12,14 @@ import stat
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
-from watchdog.observers.polling import PollingObserver
+from watchdog.observers.api import BaseObserver
+from watchdog.observers.polling import PollingEmitter, PollingObserver
 
 from memtomem._runtime_paths import _hint_quote
 from memtomem._settlement import settle_shielded_result
@@ -35,7 +37,7 @@ from memtomem.storage.sqlite_helpers import (
 )
 
 if TYPE_CHECKING:
-    from watchdog.observers.api import BaseObserver, ObservedWatch
+    from watchdog.observers.api import ObservedWatch
 
     from memtomem.indexing.engine import IndexEngine
     from memtomem.models import IndexingStats
@@ -215,9 +217,56 @@ def _stop_observer(observer: BaseObserver) -> None:
         observer.join()
 
 
+def _entry_suffix_lower(name: str) -> str:
+    """Return the suffix the event handler tests for a file called *name*.
+
+    The handler matches ``Path(path).suffix``, whose rules change between Python
+    versions (3.14 gives ``..md`` no suffix and ``a.`` the suffix ``.``), so this
+    defers to ``Path`` rather than re-deriving them.
+    """
+    return Path(name).suffix.lower()
+
+
+def _polling_listdir(root: str | None) -> Iterator[os.DirEntry[str]]:
+    """List *root* for a polling snapshot, without files no config can index.
+
+    Skips ``NEVER_INDEX_EXTENSIONS`` files, lock sidecars among them, which dominate
+    large stores (#3833 counted 5,168 sidecars against 149 other unsupported
+    files), so each poll neither stats nor diffs them. The rule ignores the
+    configured ``supported_extensions`` on purpose: a filter that follows it
+    would report every untouched file of a newly added extension as created.
+    """
+    entries: list[os.DirEntry[str]] = []
+    with os.scandir(root) as it:
+        for entry in it:
+            # ``.lock`` is never indexed, which covers every ``.{name}.lock`` sidecar.
+            if _entry_suffix_lower(entry.name) not in NEVER_INDEX_EXTENSIONS:
+                entries.append(entry)
+                continue
+            # Directories are walked whatever their name, e.g. ``x.lock``.
+            try:
+                if entry.is_dir():
+                    entries.append(entry)
+            except OSError:
+                # Match DirectorySnapshot.walk, which suppresses stat errors
+                # such as a looping symlink.
+                pass
+    return iter(entries)
+
+
+class _FilteredPollingObserver(PollingObserver):
+    """PollingObserver whose snapshots skip files no config can index (#3833)."""
+
+    def __init__(self, *, timeout: float) -> None:
+        # BaseObserver passes no keyword arguments to its emitter class before
+        # watchdog 7, so bind them here, as watchdog's own PollingObserverVFS does.
+        emitter_class = functools.partial(PollingEmitter, stat=os.stat, listdir=_polling_listdir)
+        BaseObserver.__init__(self, cast("type[PollingEmitter]", emitter_class), timeout=timeout)
+
+
 def _create_observer(config: IndexingConfig) -> BaseObserver:
     if effective_watcher_backend(config) == "polling":
-        return PollingObserver(timeout=config.watcher_poll_interval_ms / 1000.0)
+        return _FilteredPollingObserver(timeout=config.watcher_poll_interval_ms / 1000.0)
     return Observer()
 
 
@@ -2038,15 +2087,17 @@ class FileWatcher:
                 # Its older chunks could not be hidden (#2629). Retry next
                 # debounce window rather than leave them served.
                 return file_path
-        except TimeoutError:
+        except TimeoutError as exc:
             # #1587: a CRUD span or ``memory-migrate`` held this file's sidecar
-            # past the bounded acquire budget. The change is NOT lost — return
-            # the path so ``_process_events`` retries it next debounce window
-            # (the debounce interval is the natural backoff). Warn, not error:
-            # this is expected contention, not a failure.
+            # past the bounded acquire budget, or (#4037) its directory was
+            # removed and recreated while the lock was being taken. The change
+            # is NOT lost — return the path so ``_process_events`` schedules a
+            # retry with exponential backoff and jitter. Warn, not error: this
+            # is expected, not a failure.
             logger.warning(
-                "Auto-reindex deferred for %s: file locked by another writer; will retry",
+                "Auto-reindex deferred for %s: %s; will retry",
                 file_path.name,
+                exc,
             )
             return file_path
         except NamespaceResolutionError as exc:

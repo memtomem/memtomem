@@ -20,6 +20,8 @@ import sqlite3
 from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
 
+from memtomem.storage.base import WRITER_WAIT_S
+
 # Rows older than this are dropped lazily on the next run start. Matches
 # HistoryMixin's retention window.
 _MAINTENANCE_RUN_MAX_AGE_DAYS = 90
@@ -57,7 +59,7 @@ class MaintenanceRunMixin:
             policy_name: Owning policy, when the run came from one.
             source: ``scheduler`` for unattended runs, ``mcp`` for tool calls.
         """
-        db = self._get_db()
+        db = await self._get_db_after_wait(wait=WRITER_WAIT_S)
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
         with self._rolls_back_if_standalone(db):
             # The prune is a DELETE, so it has to be inside the protected
@@ -86,7 +88,7 @@ class MaintenanceRunMixin:
         """Finalize a run row opened by ``maintenance_run_start``."""
         if status not in _FINAL_STATUSES:
             raise ValueError(f"status must be one of {sorted(_FINAL_STATUSES)}, got {status!r}")
-        db = self._get_db()
+        db = await self._get_db_after_wait(wait=WRITER_WAIT_S)
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
         unique_ns = sorted({ns for ns in namespaces if ns})
         with self._rolls_back_if_standalone(db):

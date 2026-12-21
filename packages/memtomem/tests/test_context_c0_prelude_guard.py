@@ -66,7 +66,7 @@ _WRAPPERS = frozenset(
 
 #: The raw lock primitives. Only an acquisition when the path argument derives
 #: from a canonical-lock path builder (below).
-_PRIMITIVES = frozenset({"_file_lock", "async_file_lock"})
+_PRIMITIVES = frozenset({"_file_lock", "async_file_lock", "async_noncreating_file_lock"})
 
 #: Memory-file (L2) wrappers that build their OWN key from a DATA path.
 #:
@@ -99,6 +99,7 @@ _COORDINATORS = {"context/_atomic.py", "indexing/engine.py", "services/namespace
 _LOCK_PHASE_USERS = {
     "async_detached_source_lock": _COORDINATORS | {"cli/context_cmd.py"},
     "async_existing_memory_file_lock": _COORDINATORS,
+    "async_noncreating_file_lock": _COORDINATORS,
 }
 
 #: Container methods that carry a lock path into the container they mutate.
@@ -767,12 +768,13 @@ C0_SITES: dict[tuple[str, str, int, str], tuple[str, str, str]] = {
         "",
         "Memory file (L2).",
     ),
-    ("indexing/engine.py", "IndexEngine._locked_index", 0, "async_file_lock"): (
+    ("indexing/engine.py", "IndexEngine._locked_index", 0, "async_noncreating_file_lock"): (
         MEMORY_L2,
         "",
         "Per-memory-file indexing lock. Extracted from ``_index_file_locked`` "
         "in #2105 so the engine-wide file-concurrency slot is taken above it; "
-        "still the only place the engine acquires L2.",
+        "still the only place the engine acquires L2. Never creates the "
+        "parent (#4037).",
     ),
     ("indexing/engine.py", "IndexEngine._locked_index", 0, "async_detached_source_lock"): (
         MEMORY_L2,
@@ -883,7 +885,12 @@ C0_SITES: dict[tuple[str, str, int, str], tuple[str, str, str]] = {
         "containers filled by ``.add()``; it had been building its keys from "
         "unresolved paths the whole time.",
     ),
-    ("services/namespace_management.py", "_coordinated_mutation", 0, "async_file_lock"): (
+    (
+        "services/namespace_management.py",
+        "_coordinated_mutation",
+        0,
+        "async_noncreating_file_lock",
+    ): (
         MEMORY_L2,
         "",
         "Memory file (L2) — the namespace-mutation service freezes every "
@@ -913,6 +920,12 @@ C0_SITES: dict[tuple[str, str, int, str], tuple[str, str, str]] = {
         "",
         "Adjacent sidecar of such a source, taken only if it is already "
         "there, in the same sorted pass as the managed sources' sidecars.",
+    ),
+    ("tools/header_migration.py", "apply_header_migrations", 0, "async_memory_file_lock"): (
+        MEMORY_L2,
+        "",
+        "Memory file (L2) — pre-#2762 header migration locks each writable "
+        "markdown file across its bound pre-image read, in-place rewrite, and re-index.",
     ),
     # ── INFRASTRUCTURE — the lock-composition helpers themselves ─────────
     ("context/_canonical_txn.py", "canonical_sidecar_lock", 0, "_file_lock"): (
