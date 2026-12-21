@@ -56,6 +56,7 @@ __all__ = [
     "async_existing_memory_file_lock",
     "async_file_lock",
     "async_memory_file_lock",
+    "async_noncreating_file_lock",
     "async_writable_memory_file_lock",
     "atomic_write_bytes",
     "atomic_write_text",
@@ -497,10 +498,20 @@ def memory_lock_path(data_path: Path, *, resolved: bool = False) -> Path:
 #       reads ENOENT/ENOTDIR as the answer: a probe leaves a window in
 #       which the dir is removed after the check and recreated by the
 #       acquire's own ``mkdir``, which is the failure the rule exists to
-#       prevent, only rarer. ``_locked_index`` still probes and still has
-#       that window; it is pre-existing and narrow (only a concurrent
-#       writer can open it), and closing it there means giving the engine
-#       a way to learn that it degraded, which is not this rule's job.
+#       prevent, only rarer. ``_locked_index`` and the namespace service
+#       still probe first, but their writable acquire is
+#       ``async_noncreating_file_lock``, which never creates the parent
+#       either (#4037). On its ``False`` the engine leaves it, takes L3 and
+#       rechecks: still gone runs the vanished-file pass under L3; back
+#       again is a ``TimeoutError`` (retryable) instead of a run without the
+#       flock. Like the missing-parent fast path, that pass is
+#       ``missing_only``: a file recreated after the recheck is refused with
+#       a retryable ``TimeoutError`` rather than read (#4296). The namespace
+#       service skips ``apply`` and retargets. These
+#       are the writable branch's guarantees only. The missing-parent fast
+#       path and an existing-only acquire that yields ``False`` run without
+#       this file's flock by design, and ``lock_held=True`` takes none of
+#       its own because its caller owns that decision.
 #   L3  IndexEngine._index_lock. ``index_file(lock_held=True)`` asserts the
 #       caller already holds (or #1566-skipped) this file's L2 sidecar and
 #       enters at L3 directly; the sidecar is HOISTED above ``_index_lock`` so
@@ -639,6 +650,31 @@ async def async_file_lock(
         prepare=prepare,
     ):
         yield
+
+
+@asynccontextmanager
+async def async_noncreating_file_lock(lock_path: Path, *, timeout: float) -> AsyncIterator[bool]:
+    """:func:`async_file_lock` for a coordinator that may create the sidecar but never its parent.
+
+    Takes the sidecar path, as :func:`async_file_lock` does, and opens it without
+    creating the directory it lives in. Yields whether the flock was taken:
+    ``False`` means the directory was gone at the open, decided by errno as in
+    :func:`async_memory_file_lock`, and only the in-process guard is held. A
+    directory that is back by the time that answer is confirmed raises the
+    open's error instead (fail closed).
+
+    For the two coordinators that keep their own policy for a missing directory
+    (``IndexEngine._locked_index`` and the namespace service): before this, their
+    creating acquire could ``mkdir`` a directory removed after their own check of
+    it (#4037). They leave this context on ``False`` before deciding what to do.
+    """
+    async with _sidecar_lock(
+        lock_path,
+        timeout=timeout,
+        create_parent=False,
+        degrade_on_missing_parent=True,
+    ) as cross_process_held:
+        yield cross_process_held
 
 
 @asynccontextmanager

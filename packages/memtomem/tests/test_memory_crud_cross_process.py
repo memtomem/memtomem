@@ -166,17 +166,17 @@ async def test_index_file_acquires_sidecar_while_index_lock_free(bm25_only_compo
 
     engine = comp.index_engine
     index_lock_held_at_acquire: list[bool] = []
-    real = atomic_mod.async_file_lock
+    real = atomic_mod.async_noncreating_file_lock
 
     from contextlib import asynccontextmanager
 
     @asynccontextmanager
     async def spy(lock_path, *, timeout):
         index_lock_held_at_acquire.append(engine._index_lock.locked())
-        async with real(lock_path, timeout=timeout):
-            yield
+        async with real(lock_path, timeout=timeout) as held:
+            yield held
 
-    monkeypatch.setattr(atomic_mod, "async_file_lock", spy)
+    monkeypatch.setattr(atomic_mod, "async_noncreating_file_lock", spy)
     await engine.index_file(src.resolve())
 
     assert index_lock_held_at_acquire == [False], (
@@ -193,17 +193,17 @@ async def test_index_file_lock_held_skips_sidecar(bm25_only_components, monkeypa
     src.write_text("## Rule\n\nbody.\n", encoding="utf-8")
 
     calls: list[Path] = []
-    real = atomic_mod.async_file_lock
+    real = atomic_mod.async_noncreating_file_lock
 
     from contextlib import asynccontextmanager
 
     @asynccontextmanager
     async def spy(lock_path, *, timeout):
         calls.append(lock_path)
-        async with real(lock_path, timeout=timeout):
-            yield
+        async with real(lock_path, timeout=timeout) as held:
+            yield held
 
-    monkeypatch.setattr(atomic_mod, "async_file_lock", spy)
+    monkeypatch.setattr(atomic_mod, "async_noncreating_file_lock", spy)
     await comp.index_engine.index_file(src.resolve(), force=True, lock_held=True)
 
     assert calls == [], "lock_held=True must not acquire the sidecar"
@@ -215,25 +215,36 @@ async def test_index_file_parent_gone_skips_sidecar_without_mkdir(
 ):
     """#1566: when the parent dir is gone, the sidecar is skipped so we never
     ``mkdir``-resurrect the directory the user removed."""
-    comp, _mem_dir = bm25_only_components
-    missing = tmp_path / "gone" / "orphan.md"  # parent 'gone/' never created
+    comp, mem_dir = bm25_only_components
+    # Under the managed root, so a wrong turn would reach the writable acquire.
+    missing = mem_dir / "gone" / "orphan.md"  # parent 'gone/' never created
 
     calls: list[Path] = []
-    real = atomic_mod.async_file_lock
+    real = atomic_mod.async_noncreating_file_lock
 
     from contextlib import asynccontextmanager
 
     @asynccontextmanager
     async def spy(lock_path, *, timeout):
         calls.append(lock_path)
-        async with real(lock_path, timeout=timeout):
-            yield
+        async with real(lock_path, timeout=timeout) as held:
+            yield held
 
-    monkeypatch.setattr(atomic_mod, "async_file_lock", spy)
+    monkeypatch.setattr(atomic_mod, "async_noncreating_file_lock", spy)
+
+    real_existing = atomic_mod.async_existing_memory_file_lock
+
+    @asynccontextmanager
+    async def spy_existing(data_path, *, timeout):
+        calls.append(Path(data_path))
+        async with real_existing(data_path, timeout=timeout) as held:
+            yield held
+
+    monkeypatch.setattr(atomic_mod, "async_existing_memory_file_lock", spy_existing)
     await comp.index_engine.index_file(missing)  # delete-by-source pass
 
     assert calls == [], "parent-gone path must skip the sidecar"
-    assert not (tmp_path / "gone").exists(), "sidecar acquire resurrected the deleted parent dir"
+    assert not (mem_dir / "gone").exists(), "sidecar acquire resurrected the deleted parent dir"
 
 
 @pytest.mark.asyncio
@@ -248,17 +259,17 @@ async def test_stream_acquires_sidecar_while_index_lock_free(bm25_only_component
 
     engine = comp.index_engine
     index_lock_held_at_acquire: list[bool] = []
-    real = atomic_mod.async_file_lock
+    real = atomic_mod.async_noncreating_file_lock
 
     from contextlib import asynccontextmanager
 
     @asynccontextmanager
     async def spy(lock_path, *, timeout):
         index_lock_held_at_acquire.append(engine._index_lock.locked())
-        async with real(lock_path, timeout=timeout):
-            yield
+        async with real(lock_path, timeout=timeout) as held:
+            yield held
 
-    monkeypatch.setattr(atomic_mod, "async_file_lock", spy)
+    monkeypatch.setattr(atomic_mod, "async_noncreating_file_lock", spy)
     async for _event in engine.index_path_stream(src, recursive=False):
         pass
 
@@ -402,7 +413,7 @@ async def test_index_path_acquires_sidecar_per_file_while_index_lock_free(
     engine = comp.index_engine
     lock_paths: list[Path] = []
     index_lock_held_at_acquire: list[bool] = []
-    real = atomic_mod.async_file_lock
+    real = atomic_mod.async_noncreating_file_lock
 
     from contextlib import asynccontextmanager
 
@@ -410,10 +421,10 @@ async def test_index_path_acquires_sidecar_per_file_while_index_lock_free(
     async def spy(lock_path, *, timeout):
         lock_paths.append(Path(lock_path))
         index_lock_held_at_acquire.append(engine._index_lock.locked())
-        async with real(lock_path, timeout=timeout):
-            yield
+        async with real(lock_path, timeout=timeout) as held:
+            yield held
 
-    monkeypatch.setattr(atomic_mod, "async_file_lock", spy)
+    monkeypatch.setattr(atomic_mod, "async_noncreating_file_lock", spy)
     await engine.index_path(mem_dir, recursive=True)
 
     assert sorted(p.name for p in lock_paths) == [".a.md.lock", ".b.md.lock"], (
@@ -737,7 +748,8 @@ async def test_index_path_parent_gone_falls_back_to_index_lock(
     ``_index_lock`` instead, so ``engine_serialized=False`` never leaves a
     file unlocked (#2105)."""
     comp, mem_dir = bm25_only_components
-    missing = tmp_path / "gone" / "orphan.md"  # parent 'gone/' never created
+    # Under the managed root, so a wrong turn would reach the writable acquire.
+    missing = mem_dir / "gone" / "orphan.md"  # parent 'gone/' never created
 
     engine = comp.index_engine
     monkeypatch.setattr(
@@ -745,17 +757,27 @@ async def test_index_path_parent_gone_falls_back_to_index_lock(
     )
 
     calls: list[Path] = []
-    real = atomic_mod.async_file_lock
+    real = atomic_mod.async_noncreating_file_lock
 
     from contextlib import asynccontextmanager
 
     @asynccontextmanager
     async def spy(lock_path, *, timeout):
         calls.append(Path(lock_path))
-        async with real(lock_path, timeout=timeout):
-            yield
+        async with real(lock_path, timeout=timeout) as held:
+            yield held
 
-    monkeypatch.setattr(atomic_mod, "async_file_lock", spy)
+    monkeypatch.setattr(atomic_mod, "async_noncreating_file_lock", spy)
+
+    real_existing = atomic_mod.async_existing_memory_file_lock
+
+    @asynccontextmanager
+    async def spy_existing(data_path, *, timeout):
+        calls.append(Path(data_path))
+        async with real_existing(data_path, timeout=timeout) as held:
+            yield held
+
+    monkeypatch.setattr(atomic_mod, "async_existing_memory_file_lock", spy_existing)
 
     index_lock_held: list[bool] = []
     orig = engine._index_file
@@ -769,7 +791,7 @@ async def test_index_path_parent_gone_falls_back_to_index_lock(
     await engine.index_path(mem_dir, recursive=True)
 
     assert calls == [], "parent-gone path must skip the sidecar"
-    assert not (tmp_path / "gone").exists(), "sidecar acquire resurrected the deleted parent dir"
+    assert not (mem_dir / "gone").exists(), "sidecar acquire resurrected the deleted parent dir"
     assert index_lock_held == [True], "the sidecar-skipping bulk file must still hold _index_lock"
 
 

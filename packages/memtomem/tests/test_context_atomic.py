@@ -1721,6 +1721,53 @@ class TestAsyncMemoryFileLock:
             assert cross_process_held is False
 
 
+class TestAsyncNoncreatingFileLock:
+    """#4037 — the coordinators' writable acquire, which may create a sidecar but never its parent.
+
+    Takes the sidecar path, like ``async_file_lock``. Both values of the bit are
+    asserted, so a helper hard-wired to either answer fails here.
+    """
+
+    async def test_a_live_parent_takes_the_flock_and_creates_the_sidecar(
+        self, tmp_path: Path
+    ) -> None:
+        lock_path = memory_lock_path(tmp_path / "live" / "n.md")
+        lock_path.parent.mkdir()
+
+        async with _atomic_mod.async_noncreating_file_lock(lock_path, timeout=5.0) as held:
+            assert held is True
+            assert lock_path.is_file()
+
+    async def test_a_missing_parent_is_not_created(self, tmp_path: Path) -> None:
+        lock_path = memory_lock_path(tmp_path / "gone" / "n.md")
+
+        async with _atomic_mod.async_noncreating_file_lock(lock_path, timeout=5.0) as held:
+            assert held is False
+
+        assert list(tmp_path.iterdir()) == []
+
+    async def test_a_spent_budget_still_takes_a_free_lock(self, tmp_path: Path) -> None:
+        """#3849: the budget bounds waiting, not taking."""
+        lock_path = memory_lock_path(tmp_path / "live" / "n.md")
+        lock_path.parent.mkdir()
+
+        async with _atomic_mod.async_noncreating_file_lock(lock_path, timeout=0.0) as held:
+            assert held is True
+
+    @pytest.mark.requires_symlinks
+    async def test_a_link_at_the_sidecar_name_is_refused(self, tmp_path: Path) -> None:
+        lock_path = memory_lock_path(tmp_path / "live" / "n.md")
+        lock_path.parent.mkdir()
+        lock_path.symlink_to(tmp_path / "nowhere")
+
+        with pytest.raises(OSError) as refused:
+            async with _atomic_mod.async_noncreating_file_lock(lock_path, timeout=5.0):
+                pass  # pragma: no cover - the point is that it does not run
+
+        assert refused.value.errno == errno.ELOOP
+        assert not (tmp_path / "nowhere").exists()
+
+
 class TestStrictTreeWalkers:
     """The carry-then-delete strict walkers — REFUSE symlinks/special files
     (unlike copy_tree_atomic's skip-and-warn), guard their root, and keep the
