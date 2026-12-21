@@ -643,9 +643,8 @@ def _open_same_file(
     it, the second one put in place before the open and left there. That
     narrows the window without closing it: a link put in place after the
     first resolution and taken away before the second is not seen.
-    (:func:`open_written` takes :func:`_open_bound_written` instead, which
-    binds the open itself where the platform can, and keeps these two
-    resolutions where it cannot.)
+    (:func:`open_written` takes :func:`_open_bound_written` instead where the
+    platform walks by descriptor (:data:`_WALKS`), which binds the open itself.)
 
     Raises :class:`SourceRemovedError` or :class:`SourceReplacedError`.
     """
@@ -691,32 +690,21 @@ def _has_link_on_path(path: Path) -> bool:
 
 
 def _open_bound_written(file_path: Path) -> IO[bytes]:
-    """Open ``file_path`` bound to the resolved path when no inode was recorded (#4263).
+    """Open ``file_path`` by a walk that follows no link, when no inode was recorded (#4263).
 
-    Uses :func:`open_bound_descriptor` so a symlink placed on ``file_path`` or a
-    parent directory — even only while the open runs — raises
+    Only where :data:`_WALKS` (:func:`open_written` decides). The descriptor
+    comes from :func:`_open_walked_leaf` itself, not from
+    :func:`open_bound_descriptor`, whose other branch can leave the open
+    unbound: here every open is the walk, so a symlink placed on ``file_path``
+    or a parent directory — even only while the open runs — raises
     :class:`SourcePathChangedError` (a :class:`SourceReplacedError`) instead of
     reading the link target.
-
-    Where the platform can neither walk nor name a descriptor, that open is not
-    bound (:func:`open_bound_descriptor`), and the path is instead required to
-    resolve to itself before the open and after it, as :func:`_open_same_file`
-    does for a file with no identity: the first sees a link put in place before
-    the open and taken away right after it, the second one left in place. The
-    first resolution's refusal waits until the open shows whether the descriptor
-    could be named, since only an unbound open needs it.
 
     ``ENXIO`` (a socket at the path, or a device with nothing behind it) is a
     replacement, as :func:`_open_existing` answers it.
     """
-    refused_before: SourceReplacedError | None = None
-    if not _WALKS:
-        try:
-            _require_resolves_to(file_path, file_path, _REINDEX)
-        except SourceReplacedError as exc:
-            refused_before = exc
     try:
-        fd = open_bound_descriptor(file_path)
+        fd = _open_walked_leaf(file_path)
     except FileNotFoundError as exc:
         if _has_link_on_path(file_path):
             raise SourcePathChangedError(_CHANGED_PATH.format(key=file_path)) from exc
@@ -741,10 +729,6 @@ def _open_bound_written(file_path: Path) -> IO[bytes]:
             raise SourceReplacedError(
                 f"{file_path} is no longer {_REINDEX.file}; {_REINDEX.replaced}"
             )
-        if not _WALKS and _descriptor_path(fd) is None:
-            if refused_before is not None:
-                raise refused_before
-            _require_resolves_to(file_path, file_path, _REINDEX)
         raw = io.FileIO(fd, "rb", closefd=True)
     except BaseException:
         os.close(fd)
@@ -760,15 +744,21 @@ def open_written(source: WrittenSource) -> IO[bytes]:
     """Open the file a memory tool wrote, for its re-index to read (#3320).
 
     ``source.source_path`` is opened as given, read-only, and the descriptor
-    must be the regular file the write went through (:func:`_open_same_file`,
-    or :func:`_open_bound_written` when ``source.identity`` is ``None`` because
-    the filesystem reports no inode, #4263). Raises :class:`SourceReplacedError`
-    when something else answers to the path now — a link, another file, a
-    directory, a FIFO (opened ``O_NONBLOCK`` so one with no writer does not
-    block) — and :class:`SourceRemovedError` when nothing does. The caller
-    reads the bytes off the handle and closes it.
+    must be the regular file the write went through (:func:`_open_same_file`).
+    When ``source.identity`` is ``None`` because the filesystem reports no
+    inode (#4263), a platform that walks by descriptor (:data:`_WALKS`) opens
+    it by that walk instead (:func:`_open_bound_written`), which refuses a link
+    on the path, even one in place only while the open runs; elsewhere
+    :func:`_open_same_file` requires the path to resolve to itself before the
+    open and after it, which narrows that window without closing it.
+
+    Raises :class:`SourceReplacedError` when something else answers to the
+    path now — a link, another file, a directory, a FIFO (opened
+    ``O_NONBLOCK`` so one with no writer does not block) — and
+    :class:`SourceRemovedError` when nothing does. The caller reads the bytes
+    off the handle and closes it.
     """
-    if source.identity is None:
+    if source.identity is None and _WALKS:
         return _open_bound_written(source.source_path)
     return _open_same_file(
         source.source_path,
