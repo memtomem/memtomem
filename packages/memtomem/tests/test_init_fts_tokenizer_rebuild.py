@@ -1505,9 +1505,7 @@ class TestTokenizerOverrideRecoveryHints:
         assert f"warning: FTS index rebuilt with unicode61 ({len(NOTES)} chunks)" in plain
         expected_cmd = "mm config set search.tokenizer unicode61"
         emitted = [
-            cmd
-            for cmd in re.findall(r"Run '([^']*)'", " ".join(plain.split()))
-            if "search.tokenizer" in cmd
+            cmd for cmd in re.findall(r"Run '([^'\n]*)'", plain) if "search.tokenizer" in cmd
         ]
         assert emitted == [expected_cmd]
         assert "config set search.tokenizer kiwipiepy" not in plain
