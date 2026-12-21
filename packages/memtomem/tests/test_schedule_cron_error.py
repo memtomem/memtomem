@@ -155,14 +155,22 @@ class TestBlocked:
 
 
 class TestUnchecked:
-    def test_a_date_that_never_comes_is_unchecked(self, wired):
+    def test_a_date_that_never_comes_is_unchecked(self, wired, caplog):
         sid = _insert(wired, NEVER)
 
         got = _error(wired, sid)
 
         assert got.startswith("unchecked: CroniterBadDateError: "), got
-        due = asyncio.run(wired.schedule_list_due(BASE + timedelta(days=1)))
+        with caplog.at_level(logging.WARNING, logger="memtomem.storage.mixins.schedules"):
+            due = asyncio.run(wired.schedule_list_due(BASE + timedelta(days=1)))
         assert sid not in [d["id"] for d in due]
+        # The expression parses, so the skip is logged as no next slot, never as
+        # an invalid expression.
+        messages = [r.getMessage() for r in caplog.records]
+        assert len(messages) == 1, messages
+        assert messages[0].startswith(
+            f"schedule {sid}: no next slot for '{NEVER}' from last_run_at "
+        ), messages
 
     @pytest.mark.parametrize("expr", [RANDOM, RARE])
     def test_a_random_field_is_never_reported_blocked(self, wired, expr):
