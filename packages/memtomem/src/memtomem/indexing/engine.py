@@ -1728,10 +1728,12 @@ class IndexEngine:
         # a module-top ``from`` import would freeze the value.
         from memtomem.context._atomic import (
             _MEMORY_SIDECAR_LOCK_BUDGET_S,
+            SidecarLockMovedError,
             async_detached_source_lock,
             async_existing_memory_file_lock,
             async_file_lock,
             memory_lock_path,
+            require_sidecar_still_named,
         )
 
         # One sidecar per physical file — ``memory_lock_path`` resolves, which
@@ -1766,12 +1768,28 @@ class IndexEngine:
                     if not lock_path.parent.is_dir():
                         return await run()
             remaining = max(_MEMORY_SIDECAR_LOCK_BUDGET_S - (time.monotonic() - lock_started), 0.0)
-            if self.can_create_source_sidecar(lock_path.parent, index_roots):
-                await held.enter_async_context(async_file_lock(lock_path, timeout=remaining))
-            else:
-                await held.enter_async_context(
-                    async_existing_memory_file_lock(source, timeout=remaining)
-                )
+            try:
+                if self.can_create_source_sidecar(lock_path.parent, index_roots):
+                    await held.enter_async_context(
+                        async_file_lock(
+                            lock_path,
+                            timeout=remaining,
+                            held_check=require_sidecar_still_named,
+                        )
+                    )
+                else:
+                    await held.enter_async_context(
+                        async_existing_memory_file_lock(
+                            source,
+                            timeout=remaining,
+                            held_check=require_sidecar_still_named,
+                        )
+                    )
+            except SidecarLockMovedError as exc:
+                # Parent directory was replaced while waiting for the sidecar
+                # flock (#4297): surface as a retryable TimeoutError so callers
+                # re-resolve and re-acquire in the replacement directory.
+                raise TimeoutError(str(exc)) from exc
             logger.debug(
                 "source_index lock_acquired pid=%d lock_ms=%.1f",
                 os.getpid(),

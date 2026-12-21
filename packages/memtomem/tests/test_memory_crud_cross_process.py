@@ -171,9 +171,9 @@ async def test_index_file_acquires_sidecar_while_index_lock_free(bm25_only_compo
     from contextlib import asynccontextmanager
 
     @asynccontextmanager
-    async def spy(lock_path, *, timeout):
+    async def spy(lock_path, *, timeout, **kwargs):
         index_lock_held_at_acquire.append(engine._index_lock.locked())
-        async with real(lock_path, timeout=timeout):
+        async with real(lock_path, timeout=timeout, **kwargs):
             yield
 
     monkeypatch.setattr(atomic_mod, "async_file_lock", spy)
@@ -198,9 +198,9 @@ async def test_index_file_lock_held_skips_sidecar(bm25_only_components, monkeypa
     from contextlib import asynccontextmanager
 
     @asynccontextmanager
-    async def spy(lock_path, *, timeout):
+    async def spy(lock_path, *, timeout, **kwargs):
         calls.append(lock_path)
-        async with real(lock_path, timeout=timeout):
+        async with real(lock_path, timeout=timeout, **kwargs):
             yield
 
     monkeypatch.setattr(atomic_mod, "async_file_lock", spy)
@@ -224,9 +224,9 @@ async def test_index_file_parent_gone_skips_sidecar_without_mkdir(
     from contextlib import asynccontextmanager
 
     @asynccontextmanager
-    async def spy(lock_path, *, timeout):
+    async def spy(lock_path, *, timeout, **kwargs):
         calls.append(lock_path)
-        async with real(lock_path, timeout=timeout):
+        async with real(lock_path, timeout=timeout, **kwargs):
             yield
 
     monkeypatch.setattr(atomic_mod, "async_file_lock", spy)
@@ -253,9 +253,9 @@ async def test_stream_acquires_sidecar_while_index_lock_free(bm25_only_component
     from contextlib import asynccontextmanager
 
     @asynccontextmanager
-    async def spy(lock_path, *, timeout):
+    async def spy(lock_path, *, timeout, **kwargs):
         index_lock_held_at_acquire.append(engine._index_lock.locked())
-        async with real(lock_path, timeout=timeout):
+        async with real(lock_path, timeout=timeout, **kwargs):
             yield
 
     monkeypatch.setattr(atomic_mod, "async_file_lock", spy)
@@ -407,10 +407,10 @@ async def test_index_path_acquires_sidecar_per_file_while_index_lock_free(
     from contextlib import asynccontextmanager
 
     @asynccontextmanager
-    async def spy(lock_path, *, timeout):
+    async def spy(lock_path, *, timeout, **kwargs):
         lock_paths.append(Path(lock_path))
         index_lock_held_at_acquire.append(engine._index_lock.locked())
-        async with real(lock_path, timeout=timeout):
+        async with real(lock_path, timeout=timeout, **kwargs):
             yield
 
     monkeypatch.setattr(atomic_mod, "async_file_lock", spy)
@@ -750,9 +750,9 @@ async def test_index_path_parent_gone_falls_back_to_index_lock(
     from contextlib import asynccontextmanager
 
     @asynccontextmanager
-    async def spy(lock_path, *, timeout):
+    async def spy(lock_path, *, timeout, **kwargs):
         calls.append(Path(lock_path))
-        async with real(lock_path, timeout=timeout):
+        async with real(lock_path, timeout=timeout, **kwargs):
             yield
 
     monkeypatch.setattr(atomic_mod, "async_file_lock", spy)

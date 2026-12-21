@@ -22,11 +22,13 @@ from typing import TYPE_CHECKING, TypeVar
 
 from memtomem._runtime_paths import RuntimeDirValidationError
 from memtomem.context._atomic import (
+    SidecarLockMovedError,
     async_detached_source_lock,
     async_existing_memory_file_lock,
     async_file_lock,
     ordered_detached_sources,
     memory_lock_path,
+    require_sidecar_still_named,
 )
 from memtomem.errors import (
     NamespaceMutationBusyError,
@@ -190,12 +192,24 @@ async def _coordinated_mutation(
                         remaining = max(deadline - time.monotonic(), 0.0)
                         if not writable_dirs[src.parent]:
                             await stack.enter_async_context(
-                                async_existing_memory_file_lock(src, timeout=remaining)
+                                async_existing_memory_file_lock(
+                                    src,
+                                    timeout=remaining,
+                                    held_check=require_sidecar_still_named,
+                                )
                             )
                         else:
                             await stack.enter_async_context(
-                                async_file_lock(memory_lock_path(src), timeout=remaining)
+                                async_file_lock(
+                                    memory_lock_path(src),
+                                    timeout=remaining,
+                                    held_check=require_sidecar_still_named,
+                                )
                             )
+                except SidecarLockMovedError:
+                    # Directory replaced while awaiting the sidecar (#4297):
+                    # unwind the exit stack and retarget against the new tree.
+                    raise
                 except TimeoutError as exc:
                     raise _busy_error() from exc
                 except OSError as exc:
@@ -221,6 +235,14 @@ async def _coordinated_mutation(
                         # rows between the service snapshot and storage CAS.
                         # The raw transaction rolled back, so re-snapshot.
                         retarget = True
+        except SidecarLockMovedError:
+            if attempt + 1 >= _MAX_RETARGET_ATTEMPTS or deadline - time.monotonic() <= 0:
+                break
+            try:
+                candidates = await load_candidates()
+            except TransactionOwnedError as exc:
+                raise _busy_error() from exc
+            retarget = True
         except (TimeoutError, TransactionOwnedError) as exc:
             raise _busy_error() from exc
 

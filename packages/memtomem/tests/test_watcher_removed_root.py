@@ -130,10 +130,10 @@ async def test_indexing_in_flight_at_remove_writes_after_the_sweep(
             real_lock = _atomic.async_file_lock
             waiting = asyncio.Event()
 
-            def _spy(path, *, timeout):
+            def _spy(path, *, timeout, **kwargs):
                 if path == lock_path:
                     waiting.set()
-                return real_lock(path, timeout=timeout)
+                return real_lock(path, timeout=timeout, **kwargs)
 
             monkeypatch.setattr(_atomic, "async_file_lock", _spy)
             task = asyncio.create_task(comp.index_engine.index_file(gone))
