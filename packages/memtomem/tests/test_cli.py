@@ -2382,6 +2382,24 @@ class TestHelpEpilog:
             "ends their sessions."
         ) in flattened
 
+    def test_gc_help_shows_examples(self, runner: CliRunner) -> None:
+        result = runner.invoke(cli, ["gc", "--help"])
+        assert result.exit_code == 0
+        lines = [line.strip() for line in result.output.splitlines()]
+        assert "Examples:" in lines
+        assert "mm gc orphan-sources" in lines
+        assert "mm gc orphan-sources --under ~/notes/archive" in lines
+        assert "mm gc orphan-sources --apply --under ~/notes/archive" in lines
+        assert "mm gc orphan-projects" in lines
+        assert "mm gc orphan-projects --apply" in lines
+
+        # Click wraps prose, while examples must remain separate lines.
+        flattened = " ".join(result.output.split())
+        assert (
+            "Both commands only preview until you add --apply; --yes skips the prompts and "
+            "needs --apply."
+        ) in flattened
+
     def test_epilog_examples_fit_an_80_column_terminal(self, runner: CliRunner) -> None:
         """Raw paragraphs are exempt from Click's wrapping, so width is on us.
 
@@ -2399,6 +2417,7 @@ class TestHelpEpilog:
             "session",
             "pinned",
             "tags",
+            "gc",
             "collection",
             "daemon",
         ):

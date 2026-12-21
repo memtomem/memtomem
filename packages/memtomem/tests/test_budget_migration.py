@@ -588,3 +588,121 @@ async def test_a_relative_store_applied_from_another_directory_is_refused(
     with pytest.raises(ValueError, match="database path changed"):
         await migration.apply_plan(config, plan, tmp_path / "report.json")
     assert not list(tmp_path.glob("before-budget-migration-*.db"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recreated", [True, False])
+async def test_missing_parent_pass_reads_no_source_bytes(storage, reviewed, monkeypatch, recreated):
+    """A pass entered without the file's flock, because the parent directory was
+    gone, never reads the reviewed source: one a writer recreates meanwhile is
+    refused for a retry, one still missing fails as before (#4296)."""
+    import shutil
+
+    engine, _, _, manifest = reviewed
+    source = Path(manifest["reindex"][0]["source"]).parent / "gone" / "source.md"
+    source.parent.mkdir()
+    source.write_text("# Heading\n\nReplacement body.\n")
+    old = Chunk(
+        content="Previous body.",
+        metadata=ChunkMetadata(source_file=source, start_line=1, end_line=3, namespace="private"),
+    )
+    await storage.upsert_chunks([old])
+    entry = {
+        "source": str(source),
+        "source_sha256": migration.source_hash(source),
+        "state_hash": migration.state_hash(storage._get_db(), source),
+    }
+    engine.entries[str(source)] = entry
+    shutil.rmtree(source.parent)
+    before = migration.state_hash(storage._get_db(), source)
+
+    reads: list[Path] = []
+    real_read = engine_mod._read_source_bytes
+
+    def counting_read(path, *args, **kwargs):
+        reads.append(Path(path))
+        return real_read(path, *args, **kwargs)
+
+    monkeypatch.setattr(migration, "_read_source_bytes", counting_read)
+    monkeypatch.setattr(engine_mod, "_read_source_bytes", counting_read)
+
+    real_snapshot = storage.source_hold_snapshot
+
+    async def recreating_snapshot(source_file, *, as_stored=False):
+        if recreated and not source.exists():
+            # Another writer recreates the source while the unlocked pass awaits.
+            source.parent.mkdir()
+            source.write_text("# Heading\n\nWritten by another writer.\n")
+        return await real_snapshot(source_file, as_stored=as_stored)
+
+    monkeypatch.setattr(storage, "source_hold_snapshot", recreating_snapshot)
+
+    if recreated:
+        expected = pytest.raises(TimeoutError, match="became present while indexing without")
+    else:
+        expected = pytest.raises(FileNotFoundError)
+    with expected:
+        await engine.index_file(source, force=True, path_scope="explicit")
+
+    assert reads == []
+    assert migration.state_hash(storage._get_db(), source) == before
+    assert storage._get_meta(engine.receipt_key(source)) is None
+
+
+@pytest.mark.asyncio
+async def test_missing_parent_pass_stat_error_is_refused_for_retry(storage, reviewed, monkeypatch):
+    """A stat error other than "missing" in a missing-only pass is refused with
+    the base pass's retryable refusal, not raised raw, and reads no bytes (#4296)."""
+    import errno
+    import shutil
+
+    engine, _, _, manifest = reviewed
+    source = Path(manifest["reindex"][0]["source"]).parent / "gone" / "source.md"
+    source.parent.mkdir()
+    source.write_text("# Heading\n\nReplacement body.\n")
+    old = Chunk(
+        content="Previous body.",
+        metadata=ChunkMetadata(source_file=source, start_line=1, end_line=3, namespace="private"),
+    )
+    await storage.upsert_chunks([old])
+    engine.entries[str(source)] = {
+        "source": str(source),
+        "source_sha256": migration.source_hash(source),
+        "state_hash": migration.state_hash(storage._get_db(), source),
+    }
+    shutil.rmtree(source.parent)
+    before = migration.state_hash(storage._get_db(), source)
+
+    reads: list[Path] = []
+    real_read = engine_mod._read_source_bytes
+
+    def counting_read(path, *args, **kwargs):
+        reads.append(Path(path))
+        return real_read(path, *args, **kwargs)
+
+    monkeypatch.setattr(migration, "_read_source_bytes", counting_read)
+    monkeypatch.setattr(engine_mod, "_read_source_bytes", counting_read)
+
+    real_snapshot = storage.source_hold_snapshot
+    real_stat = Path.stat
+    failing = False
+
+    async def arming_snapshot(source_file, *, as_stored=False):
+        nonlocal failing
+        failing = True
+        return await real_snapshot(source_file, as_stored=as_stored)
+
+    def stat(self, *args, **kwargs):
+        if failing and self == source:
+            raise PermissionError(errno.EACCES, "denied", str(self))
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(storage, "source_hold_snapshot", arming_snapshot)
+    monkeypatch.setattr(Path, "stat", stat)
+
+    with pytest.raises(TimeoutError, match="could not be verified missing") as caught:
+        await engine.index_file(source, force=True, path_scope="explicit")
+    assert isinstance(caught.value.__cause__, PermissionError)
+    assert reads == []
+    assert migration.state_hash(storage._get_db(), source) == before
+    assert storage._get_meta(engine.receipt_key(source)) is None
