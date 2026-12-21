@@ -90,7 +90,7 @@ class TestNamespaceCoordinator:
         timeouts: list[float] = []
 
         @asynccontextmanager
-        async def fake_lock(lock_path: Path, *, timeout: float):
+        async def fake_lock(lock_path: Path, *, timeout: float, **_kwargs):
             events.append(("enter", lock_path))
             timeouts.append(timeout)
             try:
@@ -135,7 +135,7 @@ class TestNamespaceCoordinator:
         storage.rename_namespace = AsyncMock()
 
         @asynccontextmanager
-        async def fake_lock(_lock_path: Path, *, timeout: float):
+        async def fake_lock(_lock_path: Path, *, timeout: float, **_kwargs):
             assert timeout > 0
             yield
 
@@ -162,7 +162,7 @@ class TestNamespaceCoordinator:
         timeouts: list[float] = []
 
         @asynccontextmanager
-        async def fake_lock(_lock_path: Path, *, timeout: float):
+        async def fake_lock(_lock_path: Path, *, timeout: float, **_kwargs):
             timeouts.append(timeout)
             clock.now += namespace_management._NAMESPACE_MUTATION_BUDGET_S + 1
             yield
@@ -196,7 +196,7 @@ class TestNamespaceCoordinator:
 
         def recording(into: list[float]):
             @asynccontextmanager
-            async def fake_lock(_path: Path, *, timeout: float):
+            async def fake_lock(_path: Path, *, timeout: float, **_kwargs):
                 into.append(timeout)
                 yield
 
@@ -239,7 +239,7 @@ class TestNamespaceCoordinator:
         entered: list[Path] = []
 
         @asynccontextmanager
-        async def fake_lock(lock_path: Path, *, timeout: float):
+        async def fake_lock(lock_path: Path, *, timeout: float, **_kwargs):
             entered.append(lock_path)
             yield
 
@@ -385,7 +385,7 @@ class TestNamespaceCoordinator:
         storage.rename_namespace.assert_not_awaited()
 
         @asynccontextmanager
-        async def raise_eloop(lock_path: Path, *, timeout: float):
+        async def raise_eloop(lock_path: Path, *, timeout: float, **_kwargs):
             raise OSError(errno.ELOOP, "Too many levels of symbolic links", str(lock_path))
             yield  # pragma: no cover
 
@@ -442,7 +442,7 @@ class TestNamespaceCoordinator:
         storage.rename_namespace = AsyncMock()
 
         @asynccontextmanager
-        async def fail_existing(_src: Path, *, timeout: float):
+        async def fail_existing(_src: Path, *, timeout: float, **_kwargs):
             raise PermissionError(errno.EACCES, "Permission denied", str(sidecar))
             yield  # pragma: no cover
 

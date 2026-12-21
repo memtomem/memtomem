@@ -471,9 +471,9 @@ async def test_engine_index_file_acquires_sidecar_lock_for_watcher_cooperation(
     lock_calls: list[Path] = []
 
     @asynccontextmanager
-    async def _spy_async_file_lock(lock_path, *, timeout):
+    async def _spy_async_file_lock(lock_path, *, timeout, **kwargs):
         lock_calls.append(lock_path)
-        async with real_async_file_lock(lock_path, timeout=timeout):
+        async with real_async_file_lock(lock_path, timeout=timeout, **kwargs):
             yield
 
     # The engine imports lazily inside ``index_file`` so patching the module
@@ -613,9 +613,9 @@ async def test_memory_migrate_asks_the_next_sidecar_once_the_budget_is_spent(
     asked: list[tuple[Path, float]] = []
 
     @asynccontextmanager
-    async def _spending_lock(lock_path, *, timeout):
+    async def _spending_lock(lock_path, *, timeout, **kwargs):
         asked.append((lock_path, timeout))
-        async with async_file_lock(lock_path, timeout=timeout):
+        async with async_file_lock(lock_path, timeout=timeout, **kwargs):
             if len(asked) == 1:
                 clock.now += budget + 1
             yield

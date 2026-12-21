@@ -51,6 +51,7 @@ __all__ = [
     "AppendLockError",
     "COPY_SKIP_NAMES",
     "DIRTY_SKIP_SUFFIXES",
+    "SidecarLockMovedError",
     "StrictTreeError",
     "async_detached_source_lock",
     "async_existing_memory_file_lock",
@@ -71,6 +72,7 @@ __all__ = [
     "memory_lock_path",
     "observe_lock_contention",
     "ordered_detached_sources",
+    "require_sidecar_still_named",
     "writable_memory_file_lock",
     "rename_no_replace",
     "validate_tree_strict",
@@ -591,6 +593,7 @@ async def async_file_lock(
     timeout: float,
     create_parent: bool = True,
     prepare: Callable[[], None] | None = None,
+    held_check: Callable[[int, Path], None] | None = None,
 ) -> AsyncIterator[None]:
     """Async, bounded, two-layer sidecar lock — the L2 primitive of the
     memory-file lock order above.
@@ -637,6 +640,7 @@ async def async_file_lock(
         timeout=timeout,
         create_parent=create_parent,
         prepare=prepare,
+        held_check=held_check,
     ):
         yield
 
@@ -741,6 +745,37 @@ class AppendLockError(OSError):
     """
 
 
+class SidecarLockMovedError(OSError):
+    """A held adjacent sidecar is no longer the regular file at its path (#4297)."""
+
+
+def _sidecar_matches_path(fd: int, lock_path: Path) -> bool:
+    """Whether held descriptor ``fd`` is the regular file now at ``lock_path``."""
+    held = os.fstat(fd)
+    named = os.stat(lock_path, follow_symlinks=False)
+    return stat.S_ISREG(named.st_mode) and (
+        held.st_ino == 0
+        or named.st_ino == 0
+        or (held.st_dev, held.st_ino) == (named.st_dev, named.st_ino)
+    )
+
+
+def require_sidecar_still_named(fd: int, lock_path: Path) -> None:
+    """Refuse unless held descriptor ``fd`` is the regular file now at ``lock_path`` (#4297).
+
+    Raises :class:`SidecarLockMovedError` when *lock_path* is missing, its
+    parent is no longer a directory, or it names a link, directory, or a
+    different inode. Other ``OSError`` failures (such as ``EACCES``) propagate
+    to the caller's permanent lock-error handling.
+    """
+    try:
+        same = _sidecar_matches_path(fd, lock_path)
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        raise SidecarLockMovedError(_SIDECAR_MOVED) from exc
+    if not same:
+        raise SidecarLockMovedError(_SIDECAR_MOVED)
+
+
 def _require_sidecar_still_named(fd: int, lock_path: Path) -> None:
     """Refuse unless the held descriptor ``fd`` is the regular file now at ``lock_path`` (#4162).
 
@@ -759,15 +794,10 @@ def _require_sidecar_still_named(fd: int, lock_path: Path) -> None:
     append's open, which each resolve the path by themselves.
     """
     try:
-        held = os.fstat(fd)
-        named = os.stat(lock_path, follow_symlinks=False)
+        same = _sidecar_matches_path(fd, lock_path)
     except OSError as exc:
         raise AppendLockError(_LOCK_MOVED) from exc
-    if not stat.S_ISREG(named.st_mode) or (
-        held.st_ino != 0
-        and named.st_ino != 0
-        and (held.st_dev, held.st_ino) != (named.st_dev, named.st_ino)
-    ):
+    if not same:
         raise AppendLockError(_LOCK_MOVED)
 
 
@@ -775,6 +805,10 @@ def _require_sidecar_still_named(fd: int, lock_path: Path) -> None:
 _LOCK_MOVED = (
     "The memory file lock could not be confirmed to be the one in the file's directory (the "
     "directory may have been replaced while waiting for it); nothing was written. Retry."
+)
+_SIDECAR_MOVED = (
+    "The memory file lock could not be confirmed to be the one in the file's directory (the "
+    "directory may have been replaced while waiting for it); retry."
 )
 
 
@@ -888,7 +922,10 @@ async def async_detached_source_lock(
 
 @asynccontextmanager
 async def async_existing_memory_file_lock(
-    data_path: Path, *, timeout: float
+    data_path: Path,
+    *,
+    timeout: float,
+    held_check: Callable[[int, Path], None] | None = None,
 ) -> AsyncIterator[bool]:
     """L2 for a source where no adjacent lock may be created: open an existing sidecar.
 
@@ -908,6 +945,7 @@ async def async_existing_memory_file_lock(
         timeout=timeout,
         create_parent=False,
         existing_only=True,
+        held_check=held_check,
     ) as cross_process_held:
         yield cross_process_held
 

@@ -530,10 +530,10 @@ async def test_the_rename_waits_for_a_writer_taken_while_it_locked_its_sources(e
     owner = _Owner(env.storage)
     real_lock = ns_mgmt_mod.async_file_lock
 
-    def lock_then_own(lock_path, *, timeout):
+    def lock_then_own(lock_path, *, timeout, **kwargs):
         @asynccontextmanager
         async def wrapped():
-            async with real_lock(lock_path, timeout=timeout):
+            async with real_lock(lock_path, timeout=timeout, **kwargs):
                 if owner.task is None:
                     await owner.start()
                 yield
@@ -644,10 +644,10 @@ async def test_a_rename_whose_locked_reload_times_out_is_the_busy_503(env, short
     owner = _Owner(env.storage)
     real_lock = ns_mgmt_mod.async_file_lock
 
-    def lock_then_own(lock_path, *, timeout):
+    def lock_then_own(lock_path, *, timeout, **kwargs):
         @asynccontextmanager
         async def wrapped():
-            async with real_lock(lock_path, timeout=timeout):
+            async with real_lock(lock_path, timeout=timeout, **kwargs):
                 if owner.task is None:
                     await owner.start()
                 yield

@@ -3074,9 +3074,9 @@ class TestIndexFile:
         sidecar = atomic_mod.async_file_lock
 
         @contextlib.asynccontextmanager
-        async def observe_sidecar(key, *, timeout):
+        async def observe_sidecar(key, *, timeout, **kwargs):
             attempted.set()
-            async with sidecar(key, timeout=timeout):
+            async with sidecar(key, timeout=timeout, **kwargs):
                 yield
 
         monkeypatch.setattr(atomic_mod, "async_file_lock", observe_sidecar)
@@ -4035,9 +4035,9 @@ class TestBulkSymlinkedLeaf:
         real_detached = atomic_mod.async_detached_source_lock
 
         @contextlib.asynccontextmanager
-        async def spy(lock_path, *, timeout):
+        async def spy(lock_path, *, timeout, **kwargs):
             lock_paths.append(Path(lock_path))
-            async with real(lock_path, timeout=timeout):
+            async with real(lock_path, timeout=timeout, **kwargs):
                 yield
 
         @contextlib.asynccontextmanager
