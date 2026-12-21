@@ -2226,9 +2226,10 @@ def move_file_no_replace(src: Path, dst: Path) -> Path | None:
     (``EXDEV``) goes through :func:`_stage_move` and :func:`_promote_move`, so a
     file another writer puts at *src* while the bytes are copied is not deleted.
 
-    Returns ``None``, or after such a move the hidden entry beside *src* that
-    still holds the original because it could not be removed. The move is done
-    then; the entry is a leftover for the caller to name.
+    Returns ``None``, or after such a move the name beside *src* the original
+    was parked under, when that name is not seen to be free again. The move is
+    done either way: a clean-up that fails does not fail it. What is there now
+    may be the old copy or another writer's entry.
 
     Raises :class:`FileExistsError` when *dst* is taken, by a dangling link too.
     A volume without an exclusive rename (ExFAT and FAT32 on macOS answer
@@ -2271,8 +2272,9 @@ def move_file_no_replace(src: Path, dst: Path) -> Path | None:
         raise
     if holding is None:
         return None
-    _discard_claimed_staging(holding)
-    return holding.path if os.path.lexists(holding.path) else None
+    with contextlib.suppress(OSError):
+        _discard_claimed_staging(holding)
+    return None if holding.check() is ClaimState.ABSENT else holding.path
 
 
 # Per-(kind, runtime) file suffix for non-skill fan-out cleanup. Source of

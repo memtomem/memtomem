@@ -387,6 +387,43 @@ async def test_an_old_copy_left_behind_is_named(tiers, monkeypatch):
     tiers.update.assert_awaited_once()
 
 
+async def test_a_warning_that_cannot_be_written_does_not_stop_the_update(tiers, monkeypatch):
+    class Full(list):
+        def append(self, _line):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(migrate, "_remove_staging_entry", lambda _path: None)
+    _split_filesystems(monkeypatch)
+    with pytest.raises(OSError):
+        await _memory_migrate_run(
+            [tiers.src],
+            "user",
+            "project_shared",
+            True,
+            False,
+            True,
+            stdout_buf=[],
+            stderr_buf=Full(),
+        )
+
+    tiers.update.assert_awaited_once()
+    assert tiers.dst.read_text() == "SRC\n"
+
+
+async def test_leftovers_of_a_move_and_of_putting_it_back_are_both_named(tiers, monkeypatch):
+    monkeypatch.setattr(migrate, "_remove_staging_entry", lambda _path: None)
+    _split_filesystems(monkeypatch)
+    tiers.update.side_effect = RuntimeError("db")
+    message, err = await _run(tiers.src)
+
+    assert "filesystem move reverted" in message
+    assert tiers.src.read_text() == "SRC\n"
+    (from_move,) = [n for n in _notes(tiers.user) if n != "n.md"]
+    (from_return,) = _notes(tiers.shared)
+    assert str(tiers.user / from_move) in err
+    assert str(tiers.shared / from_return) in err
+
+
 async def test_a_partial_move_is_a_message(tiers, monkeypatch):
     def partial(src, dst):
         raise MigratePartialError("bytes are at X", src_path=src, dst_path=dst)
@@ -496,6 +533,37 @@ def test_an_old_copy_that_cannot_be_removed_is_returned(pair, monkeypatch):
     assert dst.read_bytes() == b"one\r\ntwo\n"
     assert [leftover] == list(src.parent.iterdir())
     assert leftover.read_bytes() == b"one\r\ntwo\n"
+
+
+def test_a_parked_name_taken_by_another_writer_is_returned_and_kept(pair, monkeypatch):
+    src, dst = pair
+    _split_filesystems(monkeypatch)
+    real = migrate._discard_claimed_staging
+
+    def swap_first(claim):
+        claim.path.rename(claim.path.with_name("aside"))
+        claim.path.write_bytes(b"theirs")
+        real(claim)
+
+    monkeypatch.setattr(migrate, "_discard_claimed_staging", swap_first)
+    leftover = move_file_no_replace(src, dst)
+
+    assert leftover.read_bytes() == b"theirs"
+    assert dst.read_bytes() == b"one\r\ntwo\n"
+
+
+def test_a_failing_clean_up_does_not_fail_the_move(pair, monkeypatch):
+    src, dst = pair
+    _split_filesystems(monkeypatch)
+
+    def fail(_path):
+        raise PermissionError(errno.EACCES, "Permission denied")
+
+    monkeypatch.setattr(migrate, "_remove_staging_entry", fail)
+    leftover = move_file_no_replace(src, dst)
+
+    assert leftover.parent == src.parent
+    assert dst.read_bytes() == b"one\r\ntwo\n"
 
 
 def test_a_source_that_cannot_be_put_back_is_reported_and_kept(pair, monkeypatch):

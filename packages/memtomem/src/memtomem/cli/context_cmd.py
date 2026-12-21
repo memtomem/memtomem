@@ -2612,8 +2612,8 @@ async def _memory_migrate_run(
                 raise click.ClickException(
                     f"Duplicate target after rename: {tgt}. Glob matched two "
                     f"sources whose basenames collide at the destination "
-                    f"({src.name}, case-insensitive); flat rename would "
-                    "silently overwrite on case-insensitive filesystems. "
+                    f"({src.name}, case-insensitive), so the second move could be "
+                    "refused after the first is done. "
                     "Narrow the glob or rename one source before migrating."
                 )
             seen_targets.add(target_key)
@@ -2792,13 +2792,20 @@ async def _memory_migrate_run(
                         fg="red",
                     )
 
-            def _warn_leftover(name: str, leftover: Path | None) -> None:
-                if leftover is not None:
-                    _emit_err(
-                        f"  ! {name} was moved, but its old copy could not be removed: "
-                        f"{leftover}. Check it and delete it by hand.",
-                        fg="yellow",
-                    )
+            # Named on the way out, whatever the outcome: a warning that cannot be
+            # written must not come between a move and its database update.
+            leftovers: list[tuple[str, Path | None]] = []
+
+            def _warn_leftovers() -> None:
+                for name, leftover in leftovers:
+                    if leftover is not None:
+                        _emit_err(
+                            f"  ! An entry is left where {name} was parked during its move: "
+                            f"{leftover}. If it is the old copy of that note, delete it.",
+                            fg="yellow",
+                        )
+
+            stack.callback(_warn_leftovers)
 
             for i, entry in enumerate(plan, 1):
                 src, tgt = entry["source"], entry["target"]
@@ -2859,7 +2866,7 @@ async def _memory_migrate_run(
                         raise click.exceptions.Exit(1)
 
                 try:
-                    leftover = move_file_no_replace(src, tgt)
+                    leftovers.append((src.name, move_file_no_replace(src, tgt)))
                 except FileExistsError as exc:
                     _emit_batch_stop(src.name)
                     raise click.ClickException(
@@ -2877,7 +2884,6 @@ async def _memory_migrate_run(
                 except MigratePartialError as exc:
                     _emit_batch_stop(src.name)
                     raise click.ClickException(exc.message) from exc
-                _warn_leftover(src.name, leftover)
                 try:
                     updated = await comp.storage.update_chunks_scope_for_source(
                         src,
@@ -2897,7 +2903,7 @@ async def _memory_migrate_run(
                     n_done = len(completed)
                     n_total = len(plan)
                     try:
-                        _warn_leftover(tgt.name, move_file_no_replace(tgt, src))
+                        leftovers.append((src.name, move_file_no_replace(tgt, src)))
                     except Exception as revert_exc:
                         # The double-
                         # failure branch is the highest-risk failure
