@@ -179,6 +179,53 @@ class TestSessionEventsJson:
         assert "No session ID provided" in result.output
 
 
+class TestSessionEventsHints:
+    def test_no_session_suggests_list_and_start(self, runner, monkeypatch):
+        monkeypatch.setattr("memtomem.cli.session_cmd._read_current_session", lambda: None)
+
+        result = runner.invoke(cli, ["session", "events"])
+
+        assert result.exit_code == 1
+        assert "No session ID provided and no active session." in result.output
+        output = " ".join(result.output.splitlines())
+        assert "mm session list" in output
+        assert "mm session start" in output
+
+    @pytest.mark.parametrize("session_id", ["sess-missing", "sess-current"])
+    def test_explicit_id_without_events_suggests_list(self, runner, monkeypatch, session_id):
+        comp = _mock_components(events=[])
+        monkeypatch.setattr("memtomem.cli._bootstrap.cli_components", _patched_cli_components(comp))
+        monkeypatch.setattr(
+            "memtomem.cli.session_cmd._read_current_session", lambda: "sess-current"
+        )
+
+        result = runner.invoke(cli, ["session", "events", session_id])
+
+        assert result.exit_code == 0
+        comp.storage.get_session_events.assert_awaited_once_with(session_id)
+        lines = result.stdout.splitlines()
+        assert "No events for this session." in lines
+        message_index = lines.index("No events for this session.")
+        assert lines[message_index + 1 : message_index + 2] == [
+            "Check the ID with: mm session list"
+        ]
+
+    def test_active_session_without_events_has_no_hint(self, runner, monkeypatch):
+        comp = _mock_components(events=[])
+        monkeypatch.setattr("memtomem.cli._bootstrap.cli_components", _patched_cli_components(comp))
+        monkeypatch.setattr(
+            "memtomem.cli.session_cmd._read_current_session", lambda: "sess-current"
+        )
+
+        result = runner.invoke(cli, ["session", "events"])
+
+        assert result.exit_code == 0
+        comp.storage.get_session_events.assert_awaited_once_with("sess-current")
+        lines = result.stdout.splitlines()
+        assert "No events for this session." in lines
+        assert all("mm session list" not in line for line in lines)
+
+
 def _assert_one_warning_without_traceback(
     caplog: pytest.LogCaptureFixture, result, expected: str = "db is locked"
 ) -> None:

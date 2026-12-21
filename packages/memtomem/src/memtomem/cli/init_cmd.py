@@ -2216,11 +2216,32 @@ def _previous_fts_target() -> tuple[str, str] | None:
         return None
 
 
+#: ``_config_file_bytes`` result for a config file that exists but cannot be read.
+_UNREADABLE = object()
+
+
+def _config_file_bytes(path_of: Callable[[], Path]) -> bytes | object | None:
+    """config.json's raw bytes, ``None`` when absent, :data:`_UNREADABLE` on error."""
+    try:
+        return path_of().read_bytes()
+    except FileNotFoundError:
+        return None
+    except (OSError, RuntimeError):
+        return _UNREADABLE
+
+
 def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
     """Reconcile vectors first, then rebuild the keyword index search will read."""
     from memtomem.cli.config_cmd import _fresh_effective_config, _rebuild_fts
+    from memtomem.config import _override_path
     from memtomem.errors import ConfigError, EmbeddingDimensionMismatchError
 
+    # The rebuild below acts on this snapshot after the vector-reset prompt,
+    # which can stay open indefinitely. Another process (``mm config set``, the
+    # web UI) may save config.json meanwhile and rebuild the index itself, so
+    # the file's bytes are captured before the snapshot is taken and compared
+    # before the rebuild (#4117).
+    config_before = _config_file_bytes(_override_path)
     try:
         cfg = _fresh_effective_config()
         db_path = cfg.storage.sqlite_path.expanduser()
@@ -2249,6 +2270,31 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
     if exists:
         state["_active_db_tokenizer"] = effective
     if not exists or before == (str(db_path), effective):
+        return
+
+    config_after = _config_file_bytes(_override_path)
+    if _UNREADABLE in (config_before, config_after) or config_after != config_before:
+        retry = _cli_command(state, f"config set search.tokenizer {state['tokenizer']}")
+        show = _cli_command(state, "config show")
+        click.secho(
+            "  The configuration changed while init was waiting, so the keyword (FTS) "
+            "index was not rebuilt. Keyword search may miss notes until it is.",
+            fg="yellow",
+        )
+        # The retry loads config.json tolerantly and rebuilds the store it names:
+        # after a deleted or damaged file that is the default database, which
+        # this skip just protected. Have the user check the file first.
+        click.secho(
+            f"  Before rebuilding, run '{show}' and check that storage.sqlite_path "
+            f"still names {db_path}. If config.json was deleted or damaged meanwhile, "
+            "restore it first: the rebuild acts on whichever database it names.",
+            fg="yellow",
+        )
+        click.secho(
+            f"  Then run '{retry}' to rebuild it for the tokenizer this run selected, "
+            f"or the same command with the tokenizer '{show}' reports to keep that one.",
+            fg="yellow",
+        )
         return
 
     if before is None:
@@ -3558,8 +3604,11 @@ def _write_config_and_summary(
         # from the Web UI's full-config dump.
         try:
             written = json.loads(config_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            written = existing  # unreachable in practice; stay safe
+        except (OSError, ValueError):
+            written = existing
+        # Another process can rewrite the file before this read (#4117).
+        if not isinstance(written, dict):
+            written = existing
         _emit_preserved_block(existing_before, written, wizard_touched_keys)
 
     # Reuse the selected install environment so optional extras configured by
