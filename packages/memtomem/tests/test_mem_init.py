@@ -534,7 +534,7 @@ def test_init_drops_the_four_repository_variables_and_keeps_the_rest_of_the_envi
     assert [args[3:] for args, _ in calls] == [
         ["check-ignore", "--quiet", "--", ".memtomem/memories.local"],
         ["rev-parse", "--show-toplevel"],
-        ["--icase-pathspecs", "ls-files", "-z", "--", ".memtomem/memories.local"],
+        ["--icase-pathspecs", "ls-files", "-z", "--", ".memtomem"],
     ]
     for _, kwargs in calls:
         env = kwargs["env"]
@@ -735,6 +735,8 @@ def test_init_preserves_trailing_whitespace_in_the_worktree_path(
         (".memtomem/MEMORIES.LOCAL", "note.md"),
         (".MEMTOMEM/memories.local", "nested/note.md"),
         (".MemToMem/Memories.Local", "note.md"),
+        (".memtomem/memorie\u017f.local", "note.md"),
+        (".memtomem/memories", "note.md"),
         (".memtomem/memories.local.bak", "note.md"),
     ],
 )
@@ -764,12 +766,126 @@ def test_init_checks_which_directory_the_index_spelling_names(
 
     if other.samefile(tier):
         _assert_refused_before_registration(result, _ALIASED_IN_INDEX)
-        assert "git --icase-pathspecs ls-files" in result.output
+        assert "git --icase-pathspecs ls-files -- .memtomem" in result.output
+        assert "GIT_DIR" not in result.output
         assert "note.md" not in result.output
     else:
         assert result.exit_code == 0, result.output
         assert is_project_tier_registered(tier, _loaded_config().indexing.project_memory_dirs)
     assert _git(root, "ls-files", "-z") == before
+
+
+def test_init_allows_tracked_file_directly_under_memtomem(home: Path, git_project: Path) -> None:
+    """Listing tracked files under ``.memtomem`` must ignore top-level files there."""
+    root = git_project
+    _write_gitignore(root, *_BLOCK)
+    meta = root / ".memtomem" / "README.md"
+    meta.parent.mkdir(parents=True, exist_ok=True)
+    meta.write_text("docs\n", encoding="utf-8")
+    _git(root, "add", "-f", "--", ".memtomem/README.md")
+
+    result = _invoke(["init"])
+
+    assert result.exit_code == 0, result.output
+    tier = root / ".memtomem" / "memories.local"
+    assert is_project_tier_registered(tier, _loaded_config().indexing.project_memory_dirs)
+
+
+def test_init_catches_non_ascii_tier_alias_returned_under_parent_dir(
+    home: Path, git_project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``git --icase-pathspecs ls-files -- .memtomem`` surfaces ``memorieſ.local`` (U+017F)
+    even though Git's ASCII-only pathspec on ``.memtomem/memories.local`` misses it."""
+    root = git_project
+    _write_gitignore(root, *_BLOCK)
+    tier = root / ".memtomem" / "memories.local"
+    tier.mkdir(parents=True)
+    alias = root / ".memtomem" / "memorie\u017f.local"
+    note = alias / "note.md"
+    note.parent.mkdir(parents=True, exist_ok=True)
+    note.write_text("x\n", encoding="utf-8")
+    indexed = ".memtomem/memorie\u017f.local/note.md"
+    blob = _git(root, "hash-object", "-w", "--", indexed).decode().strip()
+    _git(root, "update-index", "--add", "--cacheinfo", f"100644,{blob},{indexed}")
+
+    # Confirm Git's ASCII-only pathspec misses U+017F while listing ``.memtomem`` returns it.
+    assert (
+        _git(root, "--icase-pathspecs", "ls-files", "-z", "--", ".memtomem/memories.local") == b""
+    )
+    assert (
+        _git(root, "--icase-pathspecs", "ls-files", "-z", "--", ".memtomem")
+        == os.fsencode(indexed) + b"\0"
+    )
+
+    if not alias.samefile(tier):
+        # On filesystems that do not fold U+017F to 's' (Linux ext4, Windows NTFS),
+        # simulate APFS directory identity for this pair so the refusal path is exercised.
+        tier_id = (tier.lstat().st_dev, tier.lstat().st_ino)
+        alias_id = (alias.lstat().st_dev, alias.lstat().st_ino)
+        real_samestat = os.path.samestat
+
+        def fake_samestat(s1: os.stat_result, s2: os.stat_result) -> bool:
+            pair = {(s1.st_dev, s1.st_ino), (s2.st_dev, s2.st_ino)}
+            if pair == {tier_id, alias_id}:
+                return True
+            return real_samestat(s1, s2)
+
+        monkeypatch.setattr(os.path, "samestat", fake_samestat)
+
+    result = _invoke(["init"])
+
+    _assert_refused_before_registration(result, _ALIASED_IN_INDEX)
+    assert "git --icase-pathspecs ls-files -- .memtomem" in result.output
+    assert "note.md" not in result.output
+
+
+@pytest.mark.parametrize(
+    "env_vars",
+    [
+        pytest.param({}, id="no-git-vars"),
+        pytest.param(
+            {"GIT_DIR": "/other/.git", "GIT_INDEX_FILE": "/other/index"},
+            id="subset-of-git-vars",
+        ),
+        pytest.param(
+            {
+                "GIT_DIR": "/other/.git",
+                "GIT_WORK_TREE": "/other",
+                "GIT_COMMON_DIR": "/other/.git",
+                "GIT_INDEX_FILE": "/other/index",
+            },
+            id="all-git-vars",
+        ),
+    ],
+)
+def test_init_alias_refusal_names_inherited_git_variables(
+    home: Path, project: Path, monkeypatch: pytest.MonkeyPatch, env_vars: dict[str, str]
+) -> None:
+    """When Git repository variables are set in the caller's environment, the alias refusal
+    tells the user to unset them before running the diagnostic command."""
+    all_vars = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE")
+    for name in all_vars:
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env_vars.items():
+        monkeypatch.setenv(name, value)
+    _fake_git(
+        monkeypatch,
+        ls_files=subprocess.CompletedProcess([], 0, b".memtomem/memories.local/note.md\0", b""),
+    )
+
+    result = _invoke(["init"])
+
+    _assert_refused_before_registration(result, _ALIASED_IN_INDEX)
+    assert "git --icase-pathspecs ls-files -- .memtomem" in result.output
+    if env_vars:
+        assert "unset" in result.output
+    else:
+        assert "unset" not in result.output
+    for name in all_vars:
+        if name in env_vars:
+            assert name in result.output
+        else:
+            assert name not in result.output
 
 
 @pytest.mark.requires_symlinks

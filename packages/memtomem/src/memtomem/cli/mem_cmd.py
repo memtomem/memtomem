@@ -151,6 +151,14 @@ _GIT_REPOSITORY_VARIABLES = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_
 _GIT_CHECK_TIMEOUT_S = 20
 
 
+def _unset_git_variables_note(*, plural: bool = False) -> str:
+    named = [name for name in _GIT_REPOSITORY_VARIABLES if name in os.environ]
+    if not named:
+        return ""
+    pronoun = "them" if plural else "it"
+    return f" Run {pronoun} with {', '.join(named)} unset: the check above was made without them."
+
+
 def _tier_not_ignored_message(root: Path, tier: str) -> str:
     message = (
         f"Git does not report {tier}/ under {root} as ignored, which the project_local tier "
@@ -163,12 +171,17 @@ def _tier_not_ignored_message(root: Path, tier: str) -> str:
         f"{root}, `git check-ignore -v -n -- {tier}` names the matching rule if there is one, "
         f"and `git ls-files -- {tier}` lists tracked files."
     )
-    named = [name for name in _GIT_REPOSITORY_VARIABLES if name in os.environ]
-    if named:
-        message += (
-            f" Run them with {', '.join(named)} unset: the check above was made without them."
-        )
-    return message
+    return message + _unset_git_variables_note(plural=True)
+
+
+def _tier_tracked_alias_message(root: Path, tier: str, tier_parent: str) -> str:
+    message = (
+        f"Git already tracks files under another spelling of {tier}/. "
+        "Aborting before registration. This run did not change the registration. "
+        f"From {root}, review `git --icase-pathspecs ls-files -- {tier_parent}` "
+        "and stop tracking any local notes before retrying."
+    )
+    return message + _unset_git_variables_note()
 
 
 def _git_unanswered_message(tier: str, cause: str) -> str:
@@ -237,7 +250,9 @@ def _require_local_tier_ignored(root: Path) -> None:
     are dropped; its other Git configuration, including settings injected through
     ``GIT_CONFIG_COUNT``, is Git's view of the repository and stays.
     """
-    tier = project_tier_dir("project_local", root).relative_to(root).as_posix()
+    tier_dir = project_tier_dir("project_local", root)
+    tier = tier_dir.relative_to(root).as_posix()
+    tier_parent = tier_dir.parent.relative_to(root).as_posix()
     git = shutil.which("git")
     if git is None:
         raise click.ClickException(_git_unanswered_message(tier, "git was not found on PATH"))
@@ -292,7 +307,12 @@ def _require_local_tier_ignored(root: Path) -> None:
             "This run did not change the registration."
         )
 
-    result = run_git("--icase-pathspecs", "ls-files", "-z", "--", tier)
+    # List tracked files under ``.memtomem`` rather than ``.memtomem/memories.local``:
+    # Git's ``--icase-pathspecs`` folds ASCII case only, so it misses Unicode aliases of
+    # ``memories.local`` such as ``memorieſ.local`` (U+017F) on APFS. No letter of
+    # ``.memtomem`` has a non-ASCII case alias, so ASCII folding covers the parent while
+    # ``_indexed_tier_alias`` decides by filesystem identity.
+    result = run_git("--icase-pathspecs", "ls-files", "-z", "--", tier_parent)
     if result.returncode != 0:
         raise click.ClickException(_git_unanswered_message(tier, _git_failure(result)))
     try:
@@ -302,12 +322,7 @@ def _require_local_tier_ignored(root: Path) -> None:
             _git_unanswered_message(tier, f"could not compare indexed directories: {exc}")
         ) from exc
     if tracked:
-        raise click.ClickException(
-            f"Git already tracks files under another spelling of {tier}/. "
-            "Aborting before registration. This run did not change the registration. "
-            f"From {root}, review `git --icase-pathspecs ls-files -- {tier}` "
-            "and stop tracking any local notes before retrying."
-        )
+        raise click.ClickException(_tier_tracked_alias_message(root, tier, tier_parent))
 
 
 @dataclass
