@@ -76,6 +76,7 @@ from memtomem.context.settings import (
     _lock_unavailable_warning,
     _moved_leg_warning,
     _rule_content_equal,
+    _same_directory,
     check_settings_alias,
     settings_lock_paths,
     settings_write_path,
@@ -528,7 +529,7 @@ def plan_hook_copy(
 
     src_root = src_project_root.expanduser().resolve()
     dst_root = dst_project_root.expanduser().resolve()
-    if src_root == dst_root:
+    if src_root == dst_root or _same_directory(src_root, dst_root):
         raise ValueError(
             "source and destination are the same project; cross-tier moves "
             "within one project are `mm context settings-migrate`'s job, and "

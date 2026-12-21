@@ -43,6 +43,7 @@ from memtomem.context.settings import (
     _normalize_matcher,
     _read_with_mtime,
     _rule_content_equal,
+    _same_resolved_entry,
     _stamp_status_markers,
     resolve_scope_path,
     check_settings_alias,
@@ -344,14 +345,11 @@ def plan_migration(
 
     source_path = resolve_scope_path(project_root, source_scope)
     target_path = resolve_scope_path(project_root, target_scope)
-    try:
-        if source_path.resolve(strict=False) == target_path.resolve(strict=False):
-            raise ValueError(
-                f"settings-migrate source and target resolve to the same "
-                f"file ({source_path}); refusing to migrate in-place."
-            )
-    except (OSError, RuntimeError):
-        pass
+    if _same_resolved_entry(source_path, target_path):
+        raise ValueError(
+            f"settings-migrate source and target resolve to the same "
+            f"file ({source_path}); refusing to migrate in-place."
+        )
     # Both tiers' links are checked before anything else, even for a plan that
     # turns out to have nothing to move (#3023): an unreadable source link would
     # otherwise read as an empty source and report "0 entries", and a target
@@ -362,7 +360,7 @@ def plan_migration(
         "source_write_path": settings_write_path(source_path),
         "target_write_path": settings_write_path(target_path),
     }
-    if write_paths["source_write_path"] == write_paths["target_write_path"]:
+    if _same_resolved_entry(write_paths["source_write_path"], write_paths["target_write_path"]):
         raise ValueError(
             f"settings-migrate source and target resolve to the same "
             f"file ({source_path}); refusing to migrate in-place."

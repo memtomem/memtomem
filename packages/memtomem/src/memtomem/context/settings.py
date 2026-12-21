@@ -54,8 +54,11 @@ import logging
 import os
 import re
 import stat
+import sys
 import time
 import tomllib
+import unicodedata
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
@@ -63,6 +66,7 @@ from typing import Protocol
 from memtomem._file_access import stat_if_present
 from memtomem.context._abandon import abandon_sync_on_exit, sync_is_abandoned
 from memtomem.context._atomic import _file_lock, _lock_path_for, atomic_write_text
+from memtomem.storage import sqlite_helpers as _sqlite_helpers
 from memtomem.context._host_homes import (
     HostHomes,
     host_home,
@@ -1373,11 +1377,19 @@ def _is_under_project_root(target: Path, project_root: Path) -> bool:
     try:
         resolved_target = target.resolve(strict=False)
         resolved_root = project_root.resolve(strict=False)
+        if resolved_target.is_relative_to(resolved_root):
+            return True
+        # On case-insensitive filesystems (macOS APFS, Windows NTFS), two
+        # spellings of project_root differing only in case or Unicode form
+        # still name the same directory.
+        return any(
+            _same_directory(ancestor, resolved_root)
+            for ancestor in (resolved_target, *resolved_target.parents)
+        )
     except PermissionError:
         raise
     except (OSError, RuntimeError):
         return False
-    return resolved_target.is_relative_to(resolved_root)
 
 
 def host_write_targets(project_root: Path, *, scope: str) -> list[Path]:
@@ -1685,27 +1697,380 @@ class SettingsAliasError(ValueError):
         super().__init__(f"{path} {self.why}.")
 
 
-def _settings_entry(path: Path) -> str:
-    """*path* as a directory entry: its parent resolved, its last name kept.
+_MAX_ENTRY_SYMLINKS = 40
 
-    Two spellings of one entry (``/tmp/x/a`` and ``/private/tmp/x/a`` on
-    macOS, a home reached through a symlinked ancestor) come out equal, while
-    a symlink *at* the entry is not followed — that is what tells "the same
-    path" from "a link to that file".
+
+@dataclass(frozen=True)
+class _ResolvedEntry:
+    """An addressable filesystem entry anchored at its deepest existing directory.
+
+    ``directory`` is a real existing directory reached with every intermediate
+    symlink followed and every existing component normalized to its on-disk name;
+    ``tail`` holds the remaining relative components (at least one); ``exists``
+    is ``True`` only when the final component itself exists on disk.
     """
-    absolute = os.path.abspath(path)
-    return os.path.join(os.path.realpath(os.path.dirname(absolute)), os.path.basename(absolute))
+
+    directory: Path
+    tail: tuple[str, ...]
+    exists: bool
+
+
+def _fold_entry_name(name: str) -> str:
+    return unicodedata.normalize("NFC", name).casefold()
+
+
+def _fold_lock_part(name: str) -> str:
+    if _sqlite_helpers.FOLDS_UNICODE_FORMS:
+        return unicodedata.normalize("NFC", name).casefold()
+    return name.casefold()
+
+
+def _same_unicode_form(a: str, b: str) -> bool:
+    return unicodedata.normalize("NFC", a).casefold() == unicodedata.normalize("NFC", b).casefold()
+
+
+def _scandir_names(directory: Path) -> list[str] | None:
+    try:
+        with os.scandir(directory) as it:
+            return [entry.name for entry in it]
+    except (FileNotFoundError, NotADirectoryError, PermissionError):
+        return None
+
+
+def _lstat_if_present(path: Path) -> os.stat_result | None:
+    try:
+        return os.lstat(path)
+    except PermissionError:
+        raise
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+
+
+def _stat_if_present(path: Path) -> os.stat_result | None:
+    try:
+        return os.stat(path)
+    except PermissionError:
+        raise
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+
+
+def _same_directory(a: Path, b: Path) -> bool:
+    """Whether *a* and *b* refer to the same existing directory."""
+    if a.parts == b.parts:
+        return _stat_if_present(a) is not None
+    sa = _stat_if_present(a)
+    sb = _stat_if_present(b)
+    if sa is None or sb is None:
+        return False
+    if not (stat.S_ISDIR(sa.st_mode) and stat.S_ISDIR(sb.st_mode)):
+        return False
+    if sa.st_ino != 0 and sb.st_ino != 0:
+        return (sa.st_dev, sa.st_ino) == (sb.st_dev, sb.st_ino)
+    # Inodeless filesystems: compare folded parts on platforms/volumes that fold.
+    if len(a.parts) != len(b.parts):
+        return False
+    return all(_fold_lock_part(pa) == _fold_lock_part(pb) for pa, pb in zip(a.parts, b.parts))
+
+
+def _canonical_existing_name(directory: Path, name: str, st: os.stat_result) -> str:
+    """Return the exact on-disk entry spelling in *directory* matching *name*."""
+    entries = _scandir_names(directory)
+    if entries is None or name in entries:
+        return name
+    folded = _fold_entry_name(name)
+    for entry_name in entries:
+        if _fold_entry_name(entry_name) != folded:
+            continue
+        entry_stat = _lstat_if_present(directory / entry_name)
+        if entry_stat is None:
+            continue
+        if st.st_ino != 0 and entry_stat.st_ino != 0:
+            if (entry_stat.st_dev, entry_stat.st_ino) == (st.st_dev, st.st_ino):
+                return entry_name
+        else:
+            return entry_name
+    return name
+
+
+def _flip_one_char_case(name: str) -> str | None:
+    for idx, ch in enumerate(name):
+        swapped = ch.swapcase()
+        if swapped != ch and len(swapped) == 1 and swapped.casefold() == ch.casefold():
+            return name[:idx] + swapped + name[idx + 1 :]
+    return None
+
+
+def _directory_is_case_insensitive(directory: Path) -> bool:
+    """Judge *directory*'s case rule from its entries without writing to disk."""
+    entries = _scandir_names(directory)
+    if entries is not None:
+        entry_set = set(entries)
+        for existing in sorted(entries):
+            alt = _flip_one_char_case(existing)
+            if alt is None:
+                continue
+            if alt in entry_set:
+                return False
+            return _lstat_if_present(directory / alt) is not None
+    cur = directory
+    while cur != cur.parent:
+        alt = _flip_one_char_case(cur.name)
+        parent = cur.parent
+        cur_stat = _stat_if_present(cur)
+        parent_stat = _stat_if_present(parent)
+        if (
+            alt is not None
+            and cur_stat is not None
+            and parent_stat is not None
+            and cur_stat.st_dev == parent_stat.st_dev
+        ):
+            parent_entries = _scandir_names(parent)
+            if parent_entries is not None and alt in parent_entries:
+                return False
+            return _lstat_if_present(parent / alt) is not None
+        cur = parent
+    return sys.platform in ("darwin", "win32")
+
+
+def _same_entry_name_in_dir(directory: Path, name1: str, name2: str) -> bool:
+    """Whether *name1* and *name2* name the same directory entry inside *directory*."""
+    if name1 == name2:
+        return True
+    folds_unicode = _sqlite_helpers.FOLDS_UNICODE_FORMS
+    if name1.casefold() != name2.casefold():
+        if not (folds_unicode and _same_unicode_form(name1, name2)):
+            return False
+    entries = _scandir_names(directory)
+    if entries is not None:
+        in1 = name1 in entries
+        in2 = name2 in entries
+        if in1 and in2:
+            # Distinct directory entries (e.g. hard links on a case-sensitive
+            # volume): replacing one entry leaves the other intact.
+            return False
+        if in1:
+            return _lstat_if_present(directory / name2) is not None
+        if in2:
+            return _lstat_if_present(directory / name1) is not None
+    else:
+        e1 = _lstat_if_present(directory / name1) is not None
+        e2 = _lstat_if_present(directory / name2) is not None
+        if e1 and not e2:
+            return False
+        if e2 and not e1:
+            return False
+    if name1.casefold() == name2.casefold():
+        return _directory_is_case_insensitive(directory)
+    return folds_unicode and _same_unicode_form(name1, name2)
+
+
+def _resolve_entry(path: Path, *, follow_final: bool = True) -> _ResolvedEntry | None:
+    """Resolve *path* component by component to its directory entry.
+
+    Follows every parent-directory symlink (and the final component when
+    ``follow_final`` is true) without lexically collapsing ``..`` across
+    regular files or missing directories. Returns ``None`` for a symlink loop,
+    an ``ENOTDIR`` traversal, or (when ``follow_final`` is true) a target that
+    lands on a directory or non-regular file.
+    """
+    raw = path if path.is_absolute() else Path(os.path.abspath(path))
+    anchor = raw.anchor
+    if not anchor:
+        return None
+    cur = Path(anchor)
+    root_stat = _lstat_if_present(cur)
+    if root_stat is None or not stat.S_ISDIR(root_stat.st_mode):
+        return None
+    queue = deque(p for p in raw.parts[1:] if p not in ("", "."))
+    if not queue:
+        return None
+    links_followed = 0
+    missing_tail: list[str] = []
+
+    while queue:
+        part = queue.popleft()
+        if not part or part == ".":
+            continue
+        if missing_tail:
+            if part == "..":
+                return None
+            missing_tail.append(part)
+            continue
+        if part == "..":
+            cur = cur.parent
+            continue
+        candidate = cur / part
+        st = _lstat_if_present(candidate)
+        if st is None:
+            missing_tail.append(part)
+            continue
+        if stat.S_ISLNK(st.st_mode) or candidate.is_junction():
+            if queue or follow_final:
+                links_followed += 1
+                if links_followed > _MAX_ENTRY_SYMLINKS:
+                    return None
+                try:
+                    raw_target = os.readlink(candidate)
+                except PermissionError:
+                    raise
+                except (FileNotFoundError, NotADirectoryError):
+                    missing_tail.append(part)
+                    continue
+                if not queue and follow_final and raw_target.endswith(("/", "\\", "/.", "\\.")):
+                    return None
+                link_target = Path(raw_target)
+                if link_target.is_absolute():
+                    target_anchor = link_target.anchor
+                    if not target_anchor:
+                        return None
+                    cur = Path(target_anchor)
+                    target_parts = [p for p in link_target.parts[1:] if p not in ("", ".")]
+                else:
+                    target_parts = [p for p in link_target.parts if p not in ("", ".")]
+                if not target_parts:
+                    if not queue:
+                        return None
+                    continue
+                queue.extendleft(reversed(target_parts))
+                continue
+            canon_name = _canonical_existing_name(cur, part, st)
+            return _ResolvedEntry(cur, (canon_name,), exists=True)
+        if stat.S_ISDIR(st.st_mode):
+            canon_name = _canonical_existing_name(cur, part, st)
+            if not queue:
+                if follow_final:
+                    return None
+                return _ResolvedEntry(cur, (canon_name,), exists=True)
+            cur = cur / canon_name
+            continue
+        if stat.S_ISREG(st.st_mode):
+            if queue:
+                return None
+            canon_name = _canonical_existing_name(cur, part, st)
+            return _ResolvedEntry(cur, (canon_name,), exists=True)
+        return None
+
+    if missing_tail:
+        return _ResolvedEntry(cur, tuple(missing_tail), exists=False)
+    if follow_final:
+        return None
+    if cur == cur.parent:
+        return None
+    return _ResolvedEntry(cur.parent, (cur.name,), exists=True)
+
+
+def _same_resolved_entry(a: Path, b: Path) -> bool:
+    """Whether *a* and *b* address the same directory entry on disk (or to be created)."""
+    entry_a = _resolve_entry(a, follow_final=True)
+    entry_b = _resolve_entry(b, follow_final=True)
+    if entry_a is None or entry_b is None:
+        return False
+    if len(entry_a.tail) != len(entry_b.tail) or not entry_a.tail:
+        return False
+    if not _same_directory(entry_a.directory, entry_b.directory):
+        return False
+    if not _same_entry_name_in_dir(entry_a.directory, entry_a.tail[0], entry_b.tail[0]):
+        return False
+    if len(entry_a.tail) == 1:
+        return True
+    case_insensitive = _directory_is_case_insensitive(entry_a.directory)
+    folds_unicode = _sqlite_helpers.FOLDS_UNICODE_FORMS
+    for p1, p2 in zip(entry_a.tail[1:], entry_b.tail[1:]):
+        if p1 == p2:
+            continue
+        if case_insensitive and p1.casefold() == p2.casefold():
+            continue
+        if folds_unicode and _same_unicode_form(p1, p2):
+            continue
+        return False
+    return True
+
+
+def _resolve_existing_dir(path: Path) -> Path | None:
+    """Resolve existing directory *path* through symlinks without failing on loops."""
+    raw = path if path.is_absolute() else Path(os.path.abspath(path))
+    anchor = raw.anchor
+    if not anchor:
+        return None
+    cur = Path(anchor)
+    root_stat = _lstat_if_present(cur)
+    if root_stat is None or not stat.S_ISDIR(root_stat.st_mode):
+        return None
+    queue = deque(p for p in raw.parts[1:] if p not in ("", "."))
+    links_followed = 0
+    while queue:
+        part = queue.popleft()
+        if not part or part == ".":
+            continue
+        if part == "..":
+            cur = cur.parent
+            continue
+        candidate = cur / part
+        st = _lstat_if_present(candidate)
+        if st is None:
+            return None
+        if stat.S_ISLNK(st.st_mode) or candidate.is_junction():
+            links_followed += 1
+            if links_followed > _MAX_ENTRY_SYMLINKS:
+                return None
+            try:
+                raw_target = os.readlink(candidate)
+            except PermissionError:
+                raise
+            except (FileNotFoundError, NotADirectoryError):
+                return None
+            link_target = Path(raw_target)
+            if link_target.is_absolute():
+                target_anchor = link_target.anchor
+                if not target_anchor:
+                    return None
+                cur = Path(target_anchor)
+                target_parts = [p for p in link_target.parts[1:] if p not in ("", ".")]
+            else:
+                target_parts = [p for p in link_target.parts if p not in ("", ".")]
+            queue.extendleft(reversed(target_parts))
+            continue
+        if not stat.S_ISDIR(st.st_mode):
+            return None
+        cur = cur / _canonical_existing_name(cur, part, st)
+    return cur
+
+
+def _same_resolved_directory(a: Path, b: Path) -> bool:
+    dir_a = _resolve_existing_dir(a)
+    dir_b = _resolve_existing_dir(b)
+    if dir_a is None or dir_b is None:
+        return False
+    return _same_directory(dir_a, dir_b)
+
+
+def _canonical_lock_path(path: Path) -> Path:
+    """Sidecar lock path normalized across directory spellings, parent links, and case."""
+    resolved = _resolve_entry(path, follow_final=False)
+    if resolved is None:
+        return _lock_path_for(path)
+    directory = resolved.directory
+    if resolved.exists and len(resolved.tail) == 1:
+        return _lock_path_for(directory / resolved.tail[0])
+    case_insensitive = _directory_is_case_insensitive(directory)
+    for part in resolved.tail[:-1]:
+        directory = directory / (_fold_lock_part(part) if case_insensitive else part)
+    leaf = _fold_lock_part(resolved.tail[-1]) if case_insensitive else resolved.tail[-1]
+    return _lock_path_for(directory / leaf)
 
 
 def check_settings_alias(path: Path, write_path: Path, project_root: Path, role: str) -> None:
     """Refuse a write whose file is another settings file of the project.
 
-    *role* is what *path* is configured as: ``"canonical"`` or a tier scope.
-    *write_path* (its destination) is compared, by ``os.path.realpath``, with
-    the project's other settings files — the canonical and the two project
-    tiers, each followed through its own link — and
-    :class:`SettingsAliasError` is raised on a match. One rule for every
-    pairing, checked before the first write and again under the locks.
+    *role* is what *path* is configured as: ``"canonical"``, a tier scope, or
+    another runtime name. *write_path* (its destination) is resolved to the
+    directory entry its rename replaces (or would create), through every parent
+    symlink and under the destination directory's case rules, and compared
+    against the project's other settings files — the canonical and the two
+    project tiers. :class:`SettingsAliasError` is raised on a match. One rule
+    for every pairing, checked before the first write and again under the
+    locks.
 
     The user tier is not among the files compared against: a project-side
     file linked to it lands outside the project, which the host-write gates
@@ -1713,21 +2078,29 @@ def check_settings_alias(path: Path, write_path: Path, project_root: Path, role:
     worker thread running it reads no ambient home (#2211). A user tier
     linked to a project file is still refused, as *path*.
 
-    An entry configured at the very same path is not an alias: with the
-    project rooted at HOME, the user and project_shared tiers are one entry
-    (however HOME is spelled), and writing it was never a link's doing.
+    When the project is rooted at ``HOME`` (however either is spelled,
+    including symlinked ancestors or case differences on a case-insensitive
+    volume), the ``user`` and ``project_shared`` tiers name the same
+    configured ``.claude/settings.json`` slot rather than a link alias, so that
+    pair alone is exempt.
     """
-    mine = os.path.realpath(write_path)
-    entry = _settings_entry(path)
+    target_entry = _resolve_entry(write_path, follow_final=True)
+    if target_entry is None:
+        return
     others = {
         "canonical": project_root / CANONICAL_SETTINGS_FILE,
         "project_shared": resolve_scope_path(project_root, "project_shared"),
         "project_local": resolve_scope_path(project_root, "project_local"),
     }
+    user_at_project_root = role == "user" and _same_resolved_directory(
+        path.parent.parent, project_root
+    )
     for other, other_path in others.items():
-        if other == role or _settings_entry(other_path) == entry:
+        if other == role:
             continue
-        if os.path.realpath(other_path) == mine:
+        if user_at_project_root and other == "project_shared":
+            continue
+        if _same_resolved_entry(write_path, other_path):
             raise SettingsAliasError(path, other)
 
 
@@ -1738,12 +2111,13 @@ def settings_lock_paths(*legs: tuple[Path, Path]) -> list[Path]:
     sidecar is the key every writer of that path takes; a symlinked leg also
     takes its destination's, which is the key a writer configured with the
     destination takes, so two paths aliasing one file exclude each other.
-    Sorted by their text and de-duplicated, the order
-    :func:`generate_all_settings` takes its pair in: every holder acquires in
-    one global order, so no wait cycle can form between them.
+    Keys are normalized across directory spellings, parent-directory symlinks,
+    and destination-directory case rules, then sorted and de-duplicated so
+    every holder acquires in one global order with no self-deadlock or wait
+    cycle.
     """
     return sorted(
-        {_lock_path_for(path) for leg in legs for path in leg},
+        {_canonical_lock_path(path) for leg in legs for path in leg},
         key=str,
     )
 
@@ -1929,10 +2303,13 @@ def generate_all_settings(
         # destination of a symlink at it (#3021). The gate judges it, and its
         # sidecar is locked beside the target's. A link that cannot be written
         # through falls back to the target here and is reported under the lock.
+        role = scope if name == "claude_settings" else name
+        link_valid = True
         try:
             planned_path = _settings_write_destination(target_path)
         except _SettingsLinkError:
             planned_path = target_path
+            link_valid = False
         if not allow_host_writes and not _is_under_project_root(planned_path, project_root):
             results[name] = SettingsSyncResult(
                 status="needs_confirmation",
@@ -1943,6 +2320,16 @@ def generate_all_settings(
                 target=target_path,
             )
             continue
+        if link_valid:
+            try:
+                check_settings_alias(target_path, planned_path, project_root, role)
+            except SettingsAliasError as exc:
+                results[name] = SettingsSyncResult(
+                    status="error",
+                    reason=str(exc),
+                    reason_code="settings_link_aliases_settings",
+                )
+                continue
 
         # Gate A preflight, once, on the first target that gets this far: every
         # earlier target took an early exit above, so raising here leaves every
@@ -1981,7 +2368,7 @@ def generate_all_settings(
         # the next target. The ``st_mtime_ns`` recheck is KEPT as a second
         # layer: it still catches a non-gateway direct disk edit that bypasses
         # the sidecar lock entirely.
-        lock_paths = sorted({_lock_path_for(target_path), _lock_path_for(planned_path)}, key=str)
+        lock_paths = settings_lock_paths((target_path, planned_path))
         try:
             # Every acquire waits only the time left on the shared budget (not
             # a fresh bound per target or per lock). A 0.0 means the budget is
@@ -2062,6 +2449,15 @@ def generate_all_settings(
                         reason=f"{target_path} was repointed while this sync waited "
                         f"for its lock; nothing was written. Re-run "
                         f"`mm context sync --include=settings` to retry.",
+                    )
+                    continue
+                try:
+                    check_settings_alias(target_path, write_path, project_root, role)
+                except SettingsAliasError as exc:
+                    results[name] = SettingsSyncResult(
+                        status="error",
+                        reason=str(exc),
+                        reason_code="settings_link_aliases_settings",
                     )
                     continue
 
