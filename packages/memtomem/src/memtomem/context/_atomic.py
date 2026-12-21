@@ -56,6 +56,7 @@ __all__ = [
     "async_existing_memory_file_lock",
     "async_file_lock",
     "async_memory_file_lock",
+    "async_noncreating_file_lock",
     "async_writable_memory_file_lock",
     "atomic_write_bytes",
     "atomic_write_text",
