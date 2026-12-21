@@ -172,15 +172,19 @@ async def test_expiry_keeps_a_preview_written_after_the_read(components, monkeyp
         _KEY, json.dumps({"preview_id": "old", "groups": []}), expires_at=past
     )
     newer_value = json.dumps({"preview_id": "new", "groups": []})
+    ctx = _fake_ctx(components)
+    lock = ctx.request_context.lifespan_context.get_scratch_key_lock(_KEY)
     real_get = storage.scratch_get
 
     async def read_then_replaced(key):
         entry = await real_get(key)
-        await storage.scratch_set(_KEY, newer_value)
+        # Replace after the locked read (between that read and the expiry drop).
+        if lock.locked():
+            await storage.scratch_set(_KEY, newer_value)
         return entry
 
     monkeypatch.setattr(storage, "scratch_get", read_then_replaced)
-    out = await mem_consolidate_apply(group_id=0, summary="x", ctx=_fake_ctx(components))
+    out = await mem_consolidate_apply(group_id=0, summary="x", ctx=ctx)
     monkeypatch.undo()
 
     assert "stale" in out

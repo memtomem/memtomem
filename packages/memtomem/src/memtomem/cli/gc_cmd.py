@@ -28,7 +28,22 @@ if TYPE_CHECKING:
     from memtomem.storage.orphan_gc import OrphanProjectReport
 
 
-@click.group("gc")
+# Click's raw-paragraph marker preserves one copyable example per line.
+GC_EPILOG = """\
+Examples:
+
+Both commands only preview until you add --apply; --yes skips the prompts and needs --apply.
+
+\b
+  mm gc orphan-sources
+  mm gc orphan-sources --under ~/notes/archive
+  mm gc orphan-sources --apply --under ~/notes/archive
+  mm gc orphan-projects
+  mm gc orphan-projects --apply
+"""
+
+
+@click.group("gc", epilog=GC_EPILOG)
 def gc() -> None:
     """Storage maintenance: garbage-collect stale rows in the user-local DB."""
 
