@@ -644,7 +644,8 @@ def _open_same_file(
     narrows the window without closing it: a link put in place after the
     first resolution and taken away before the second is not seen.
     (:func:`open_written` takes :func:`_open_bound_written` instead, which
-    binds the open itself.)
+    binds the open itself where the platform can, and keeps these two
+    resolutions where it cannot.)
 
     Raises :class:`SourceRemovedError` or :class:`SourceReplacedError`.
     """
@@ -695,9 +696,25 @@ def _open_bound_written(file_path: Path) -> IO[bytes]:
     Uses :func:`open_bound_descriptor` so a symlink placed on ``file_path`` or a
     parent directory — even only while the open runs — raises
     :class:`SourcePathChangedError` (a :class:`SourceReplacedError`) instead of
-    reading the link target. Where the platform can neither walk nor name a
-    descriptor, the open remains unbound as in :func:`open_bound_descriptor`.
+    reading the link target.
+
+    Where the platform can neither walk nor name a descriptor, that open is not
+    bound (:func:`open_bound_descriptor`), and the path is instead required to
+    resolve to itself before the open and after it, as :func:`_open_same_file`
+    does for a file with no identity: the first sees a link put in place before
+    the open and taken away right after it, the second one left in place. The
+    first resolution's refusal waits until the open shows whether the descriptor
+    could be named, since only an unbound open needs it.
+
+    ``ENXIO`` (a socket at the path, or a device with nothing behind it) is a
+    replacement, as :func:`_open_existing` answers it.
     """
+    refused_before: SourceReplacedError | None = None
+    if not _WALKS:
+        try:
+            _require_resolves_to(file_path, file_path, _REINDEX)
+        except SourceReplacedError as exc:
+            refused_before = exc
     try:
         fd = open_bound_descriptor(file_path)
     except FileNotFoundError as exc:
@@ -712,12 +729,22 @@ def _open_bound_written(file_path: Path) -> IO[bytes]:
                 f"{file_path} is a directory, not {_REINDEX.file}; {_REINDEX.replaced}"
             ) from exc
         raise
+    except OSError as exc:
+        if exc.errno == errno.ENXIO:
+            raise SourceReplacedError(
+                f"{file_path} is no longer a regular file; {_REINDEX.replaced}"
+            ) from exc
+        raise
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
             raise SourceReplacedError(
                 f"{file_path} is no longer {_REINDEX.file}; {_REINDEX.replaced}"
             )
+        if not _WALKS and _descriptor_path(fd) is None:
+            if refused_before is not None:
+                raise refused_before
+            _require_resolves_to(file_path, file_path, _REINDEX)
         raw = io.FileIO(fd, "rb", closefd=True)
     except BaseException:
         os.close(fd)

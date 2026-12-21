@@ -793,3 +793,129 @@ def test_open_written_without_identity_refuses_a_dangling_link(tmp_path, binding
     key = Path(os.path.realpath(tmp_path)) / "a.md"
     with pytest.raises(writer_mod.SourcePathChangedError):
         writer_mod.open_written(writer_mod.WrittenSource(key, None))
+
+
+# ---- where the open cannot be bound: the two resolutions stand in ---------------------
+
+
+@pytest.fixture
+def unbound(monkeypatch):
+    """No walk and no name for a descriptor: the open by path is not bound."""
+    monkeypatch.setattr(writer_mod, "_WALKS", False)
+    monkeypatch.setattr(writer_mod, "_descriptor_path", lambda fd: None)
+
+
+@pytest.mark.requires_symlinks
+@pytest.mark.parametrize("where", ["leaf", "parent"])
+def test_unbound_open_written_refuses_a_link_taken_away_after_the_open(
+    tmp_path, monkeypatch, unbound, where
+):
+    """In place before the open and gone right after it: only the first resolution sees it."""
+    a, _b, swap, target, _component = _prepare_link_swap(tmp_path, where, _B, initial_text=_A)
+    key = Path(os.path.realpath(a))
+    link = _temporary_link(swap, target)
+    link.__enter__()
+    real_open = os.open
+    taken_away: list[str] = []
+
+    def opener(path, *args, **kwargs):
+        descriptor = real_open(path, *args, **kwargs)
+        if not taken_away and os.fsdecode(path) == str(key):
+            taken_away.append(str(path))
+            link.__exit__(None, None, None)
+        return descriptor
+
+    monkeypatch.setattr(os, "open", opener)
+    try:
+        with pytest.raises(writer_mod.SourceReplacedError):
+            writer_mod.open_written(writer_mod.WrittenSource(key, None))
+    finally:
+        if not taken_away:
+            link.__exit__(None, None, None)
+
+    assert len(taken_away) == 1
+    assert not swap.is_symlink()
+    assert a.read_text(encoding="utf-8") == _A
+
+
+@pytest.mark.requires_symlinks
+@pytest.mark.parametrize("where", ["leaf", "parent"])
+def test_unbound_open_written_refuses_a_link_left_in_place(tmp_path, unbound, where):
+    a, _b, swap, target, _component = _prepare_link_swap(tmp_path, where, _B, initial_text=_A)
+    key = Path(os.path.realpath(a))
+
+    with _temporary_link(swap, target):
+        with pytest.raises(writer_mod.SourceReplacedError):
+            writer_mod.open_written(writer_mod.WrittenSource(key, None))
+
+
+def _open_answering_enxio(monkeypatch) -> None:
+    def refusing(key):
+        raise OSError(errno.ENXIO, os.strerror(errno.ENXIO), str(key))
+
+    monkeypatch.setattr(writer_mod, "open_bound_descriptor", refusing)
+
+
+def test_open_written_without_identity_maps_enxio_to_replaced(tmp_path, monkeypatch):
+    a = tmp_path / "a.md"
+    a.write_text(_A, encoding="utf-8")
+    _open_answering_enxio(monkeypatch)
+
+    with pytest.raises(writer_mod.SourceReplacedError) as raised:
+        writer_mod.open_written(writer_mod.WrittenSource(Path(os.path.realpath(a)), None))
+
+    assert type(raised.value) is writer_mod.SourceReplacedError
+    assert raised.value.__cause__.errno == errno.ENXIO
+
+
+async def test_written_source_reindex_holds_enxio_as_relinked(
+    components, engine, memory_dir, monkeypatch
+):
+    """``relinked_files`` is what ``mem_add`` reads to mark its provenance incomplete."""
+    storage = components.storage
+    a = memory_dir / "a.md"
+    await _indexed(engine, a, _A)
+    key = norm_path(a)
+    before = _contents_under(storage, key)
+    _open_answering_enxio(monkeypatch)
+
+    stats = await engine.index_file(
+        a,
+        force=True,
+        lock_held=True,
+        written_source=writer_mod.WrittenSource(Path(os.path.realpath(a)), None),
+    )
+
+    assert stats.relinked_files == 1
+    assert stats.indexed_chunks == 0
+    assert _contents_under(storage, key) == before
+    assert _reason_under(storage, key) == RELINKED_HOLD
+
+
+@pytest.mark.requires_symlinks
+@pytest.mark.parametrize("where", ["leaf", "parent"])
+def test_unbound_open_written_refuses_a_link_put_in_place_at_the_open(
+    tmp_path, monkeypatch, unbound, where
+):
+    """After the first resolution and left there: only the second resolution sees it."""
+    a, _b, swap, target, _component = _prepare_link_swap(tmp_path, where, _B, initial_text=_A)
+    key = Path(os.path.realpath(a))
+    link = _temporary_link(swap, target)
+    real_open = os.open
+    put: list[str] = []
+
+    def opener(path, *args, **kwargs):
+        if not put and os.fsdecode(path) == str(key):
+            put.append(str(path))
+            link.__enter__()
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", opener)
+    try:
+        with pytest.raises(writer_mod.SourceReplacedError):
+            writer_mod.open_written(writer_mod.WrittenSource(key, None))
+    finally:
+        if put:
+            link.__exit__(None, None, None)
+
+    assert len(put) == 1
