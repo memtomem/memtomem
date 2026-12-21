@@ -19,11 +19,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
     `0 0 13 * fri#2` were 2026-01-09, 02-13, 03-13 and 04-10 under 7 and are 2026-02-13,
     03-13, 11-13 and 2027-08-13 under 8. Those of `0 0 */5 * 0-6` were 2026-01-06, 01-11, 01-16
     and 01-21 and are 2026-01-02, 01-03, 01-04 and 01-05. `mm schedule list` does not show the
-    next slot and does not flag either. Check an expression that combines a day of month with
-    a day of week or `#` before the upgraded dispatcher runs it, by asking croniter in
-    memtomem's environment, for example
-    `python -c "from datetime import datetime; from croniter import croniter;
-    print(croniter('0 0 13 * fri#2', datetime.now()).get_next(datetime))"`.
+    next slot and does not flag either. Before the upgraded dispatcher runs a schedule that
+    combines a day of month with a day of week or `#`, compute its next slot with the croniter
+    in memtomem's own environment, from the schedule's `last_run_at` (or `created_at` before its
+    first run) in UTC, which is where the dispatcher counts from.
 
 - **`memtomem[onnx]` now needs `huggingface-hub` 1.20 or later (#3369).** The `onnx` extra
   declares `huggingface-hub>=1.20,<2` instead of `>=0.20,<2`, so an environment that cannot
