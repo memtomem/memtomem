@@ -1238,14 +1238,13 @@ class TestConcurrentUpdateDuringResetPrompt:
         assert store.search_hits(QUERY_GATEWAY) == 1
         assert store.search_hits(QUERY_HEARD) == 0
 
-    def test_config_error_after_prompt_aborts_rebuild_safely(
+    def test_unreadable_config_after_prompt_aborts_rebuild_safely(
         self,
         home: Path,
         monkeypatch: pytest.MonkeyPatch,
         onnx_extra: None,
     ) -> None:
         from memtomem import config_signature
-        from memtomem.errors import ConfigError
 
         monkeypatch.setattr("memtomem.cli.init_cmd._isatty", lambda: True)
         store = _minimal_store_with_notes(home)
@@ -1261,7 +1260,7 @@ class TestConcurrentUpdateDuringResetPrompt:
             # Fail only the post-prompt re-read; later readers in init stay real.
             if fail_next[0]:
                 fail_next[0] = False
-                raise ConfigError("simulated post-prompt config failure")
+                raise PermissionError("simulated post-prompt config failure")
             return real_build(**kwargs)
 
         monkeypatch.setattr(config_signature, "build_fresh_config", _build_or_fail)
@@ -1276,7 +1275,7 @@ class TestConcurrentUpdateDuringResetPrompt:
         )
 
         assert result.exit_code == 0, result.output
-        assert "Could not verify the saved index settings (ConfigError)" in result.output
+        assert "Could not verify the saved index settings (PermissionError)" in result.output
         assert REBUILT not in result.output
         assert store.fts_terms() == before_terms
 
@@ -1336,25 +1335,112 @@ class TestConcurrentUpdateDuringResetPrompt:
             input=f"{store.memory_dir}\n3\nn\n",
         )
 
+        reason = {
+            "malformed": "JSONDecodeError",
+            "deleted": "config.json is missing",
+        }.get(change, "the database path changed while init was waiting")
         assert result.exit_code == 0, result.output
-        assert (
-            "Could not verify the saved index settings "
-            "(the database path changed while init was waiting)"
-        ) in result.output
+        assert f"Could not verify the saved index settings ({reason})" in result.output
         assert REBUILT not in result.output
         assert default.fts_terms() == default_terms
         assert store.fts_terms() == store_terms
 
-    @pytest.mark.parametrize("content", ["[]", "null"])
+    @pytest.mark.parametrize("change", ["malformed", "deleted"])
+    def test_unreadable_config_under_prompt_keeps_the_default_database(
+        self,
+        home: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        onnx_extra: None,
+        change: str,
+    ) -> None:
+        """When init's database *is* the default path, the path pin cannot tell
+        a config.json left unreadable from one that really reverted to
+        defaults: its unicode61 default must not replace the kiwipiepy index."""
+        monkeypatch.setattr("memtomem.cli.init_cmd._isatty", lambda: True)
+        store = _minimal_store_with_notes(home, home / ".memtomem" / "memtomem.db")
+        assert store.init("--preset", "english").exit_code == 0
+        assert _mm("embedding-reset", "--mode", "apply-current", "--yes").exit_code == 0
+        assert _mm("config", "set", "search.tokenizer", "kiwipiepy").exit_code == 0
+        store_terms = store.fts_terms()
+        assert "게이트웨이 는" in " ".join(store_terms.values())
+
+        config_file = home / ".memtomem" / "config.json"
+
+        def _change() -> None:
+            if change == "malformed":
+                config_file.write_text("{not json", encoding="utf-8")
+            else:
+                config_file.unlink()
+
+        _run_during_reset_prompt(monkeypatch, _change)
+
+        result = store.init(
+            "--preset",
+            "minimal",
+            "--tokenizer",
+            "kiwipiepy",
+            input=f"{store.memory_dir}\n3\nn\n",
+        )
+
+        reason = "JSONDecodeError" if change == "malformed" else "config.json is missing"
+        assert result.exit_code == 0, result.output
+        assert f"Could not verify the saved index settings ({reason})" in result.output
+        assert REBUILT not in result.output
+        assert store.fts_terms() == store_terms
+
+    def test_rejected_unrelated_section_under_prompt_still_rebuilds(
+        self,
+        home: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        onnx_extra: None,
+    ) -> None:
+        """A section rejected by validation is tolerated, as before the prompt:
+        it says nothing about the tokenizer or the database, so the rebuild
+        init owes the requested tokenizer still runs."""
+        monkeypatch.setattr("memtomem.cli.init_cmd._isatty", lambda: True)
+        store = _minimal_store_with_notes(home)
+        assert store.init("--preset", "english").exit_code == 0
+        assert _mm("embedding-reset", "--mode", "apply-current", "--yes").exit_code == 0
+        assert _mm("config", "set", "search.tokenizer", "unicode61").exit_code == 0
+
+        config_file = home / ".memtomem" / "config.json"
+
+        def _reject_embedding_section() -> None:
+            data = json.loads(config_file.read_text(encoding="utf-8"))
+            # E5 caps max_sequence_tokens at 512, so the section is rejected.
+            data["embedding"] = {
+                "provider": "onnx",
+                "model": "multilingual-e5-small",
+                "dimension": 384,
+                "max_sequence_tokens": 2048,
+            }
+            config_file.write_text(json.dumps(data), encoding="utf-8")
+
+        _run_during_reset_prompt(monkeypatch, _reject_embedding_section)
+
+        result = store.init(
+            "--preset",
+            "minimal",
+            "--tokenizer",
+            "kiwipiepy",
+            input=f"{store.memory_dir}\n3\nn\n",
+        )
+
+        assert result.exit_code == 0, result.output
+        assert "Could not verify the saved index settings" not in result.output
+        assert f"{REBUILT} kiwipiepy ({len(NOTES)} chunks)." in result.output
+        assert "게이트웨이 는" in " ".join(store.fts_terms().values())
+
+    @pytest.mark.parametrize("content", [b"[]", b"null", b"\xff\xfe{}"])
     def test_non_object_config_under_prompt_keeps_the_summary(
         self,
         home: Path,
         monkeypatch: pytest.MonkeyPatch,
         onnx_extra: None,
-        content: str,
+        content: bytes,
     ) -> None:
-        """A ``config.json`` replaced by a JSON array or ``null`` during the
-        prompt must not crash the completion summary."""
+        """A ``config.json`` replaced by a JSON array, ``null`` or bytes that
+        are not UTF-8 during the prompt must not crash the completion summary."""
         monkeypatch.setattr("memtomem.cli.init_cmd._isatty", lambda: True)
         store = _minimal_store_with_notes(home)
         assert store.init("--preset", "english").exit_code == 0
@@ -1363,9 +1449,7 @@ class TestConcurrentUpdateDuringResetPrompt:
         store_terms = store.fts_terms()
 
         config_file = home / ".memtomem" / "config.json"
-        _run_during_reset_prompt(
-            monkeypatch, lambda: config_file.write_text(content, encoding="utf-8")
-        )
+        _run_during_reset_prompt(monkeypatch, lambda: config_file.write_bytes(content))
 
         result = store.init(
             "--preset",

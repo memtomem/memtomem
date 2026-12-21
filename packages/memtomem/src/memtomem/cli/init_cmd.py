@@ -2229,6 +2229,8 @@ def _same_database(a: Path, b: Path) -> bool:
 def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
     """Reconcile vectors first, then rebuild the keyword index search will read."""
     from memtomem.cli.config_cmd import _fresh_effective_config, _rebuild_fts
+    from memtomem.config import _override_path
+    from memtomem.config_signature import build_fresh_config
     from memtomem.errors import ConfigError, EmbeddingDimensionMismatchError
 
     def _cannot_verify(reason: str) -> None:
@@ -2247,9 +2249,32 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
             _cannot_verify(type(exc).__name__)
             return None
 
+    def _load_after_prompt():
+        # The tokenizer is taken from this read, so a config.json left
+        # unreadable (or removed) must not count as "every setting is default":
+        # strict for the file itself, tolerant like the read above for a
+        # rejected section.
+        try:
+            try:
+                loaded = build_fresh_config(
+                    migrate=False, strict_overrides=True, quiet=True, validate_profile=False
+                )
+            except ConfigError:
+                loaded = _fresh_effective_config()
+            path = loaded.storage.sqlite_path.expanduser()
+        except (ConfigError, OSError, RuntimeError, ValueError) as exc:
+            _cannot_verify(type(exc).__name__)
+            return None
+        if config_was_present and not config_file.exists():
+            _cannot_verify(f"{config_file.name} is missing")
+            return None
+        return loaded, path, path.exists()
+
+    config_file = _override_path()
     initial = _load_effective()
     if initial is None:
         return
+    config_was_present = config_file.exists()
     cfg, db_path, exists = initial
     before_prompt_tokenizer = cfg.search.tokenizer
 
@@ -2269,10 +2294,10 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
     # may have updated config.json and rebuilt the keyword index while the prompt was
     # open, so reusing the pre-prompt snapshot would overwrite it (#4117).
     # It only supplies the tokenizer: the database stays the one chosen before
-    # the prompt. A config.json deleted, malformed or stripped of its storage
-    # section reads as defaults, which would otherwise aim the rebuild at
-    # ``~/.memtomem/memtomem.db``; a genuine path change is not init's to follow.
-    refreshed = _load_effective()
+    # the prompt. A storage section nulled out reads as defaults, which would
+    # otherwise aim the rebuild at ``~/.memtomem/memtomem.db``; a genuine path
+    # change is not init's to follow.
+    refreshed = _load_after_prompt()
     if refreshed is None:
         return
     pinned_path = db_path
@@ -3597,7 +3622,7 @@ def _write_config_and_summary(
         # from the Web UI's full-config dump.
         try:
             written = json.loads(config_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, ValueError):
             written = existing
         # Another process can rewrite the file before this read (#4117).
         if not isinstance(written, dict):
