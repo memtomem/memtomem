@@ -11,13 +11,14 @@ import stat
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
-from watchdog.observers.polling import PollingObserver
+from watchdog.observers.api import BaseObserver
+from watchdog.observers.polling import PollingEmitter, PollingObserver
 
 from memtomem._runtime_paths import _hint_quote
 from memtomem._settlement import settle_shielded_result
@@ -35,7 +36,7 @@ from memtomem.storage.sqlite_helpers import (
 )
 
 if TYPE_CHECKING:
-    from watchdog.observers.api import BaseObserver, ObservedWatch
+    from watchdog.observers.api import ObservedWatch
 
     from memtomem.indexing.engine import IndexEngine
     from memtomem.models import IndexingStats
@@ -215,9 +216,59 @@ def _stop_observer(observer: BaseObserver) -> None:
         observer.join()
 
 
+def _is_lock_sidecar_name(name: str) -> bool:
+    """Return whether *name* has the ``.{name}.lock`` sidecar shape."""
+    return name.startswith(".") and name.endswith(".lock")
+
+
+def _entry_suffix_lower(name: str) -> str:
+    """Return ``Path(name).suffix.lower()`` without constructing a ``Path``."""
+    dot = name.rfind(".")
+    return name[dot:].lower() if 0 < dot < len(name) - 1 else ""
+
+
+class _FilteredPollingObserver(PollingObserver):
+    """PollingObserver whose snapshots skip lock sidecars and unsupported files (#3833)."""
+
+    def __init__(self, config: IndexingConfig) -> None:
+        self._supported: frozenset[str] = (
+            frozenset(ext.lower() for ext in config.supported_extensions) - NEVER_INDEX_EXTENSIONS
+        )
+        BaseObserver.__init__(
+            self,
+            PollingEmitter,
+            timeout=config.watcher_poll_interval_ms / 1000.0,
+            stat=os.stat,
+            listdir=self._listdir,
+        )
+
+    def set_supported_extensions(self, extensions: frozenset[str]) -> None:
+        self._supported = extensions
+
+    def _listdir(self, root: str | None) -> Iterator[os.DirEntry[str]]:
+        supported = self._supported
+        entries: list[os.DirEntry[str]] = []
+        with os.scandir(root) as it:
+            for entry in it:
+                try:
+                    if entry.is_dir():
+                        entries.append(entry)
+                        continue
+                except OSError:
+                    # Match DirectorySnapshot.walk, which suppresses stat errors
+                    # such as a looping symlink.
+                    continue
+                name = entry.name
+                if _is_lock_sidecar_name(name):
+                    continue
+                if _entry_suffix_lower(name) in supported:
+                    entries.append(entry)
+        return iter(entries)
+
+
 def _create_observer(config: IndexingConfig) -> BaseObserver:
     if effective_watcher_backend(config) == "polling":
-        return PollingObserver(timeout=config.watcher_poll_interval_ms / 1000.0)
+        return _FilteredPollingObserver(config)
     return Observer()
 
 
@@ -720,6 +771,8 @@ class FileWatcher:
         watches: dict[str, ObservedWatch] = {}
         try:
             observer = _create_observer(self._config)
+            if isinstance(observer, _FilteredPollingObserver):
+                observer.set_supported_extensions(handler._supported)
             for root in roots:
                 watches[str(root)] = observer.schedule(handler, str(root), recursive=True)
                 logger.info("Watching %s for changes", root)
@@ -1272,7 +1325,10 @@ class FileWatcher:
                 # Watchdog cannot change an Observer's implementation in place.
                 # Build and start the replacement first so a construction or
                 # scheduling failure leaves the old observer fully operational.
+                active_extensions = self._active_extensions(config)
                 replacement = _create_observer(config)
+                if isinstance(replacement, _FilteredPollingObserver):
+                    replacement.set_supported_extensions(active_extensions)
                 replacement_watches: dict[str, ObservedWatch] = {}
                 try:
                     for path in sorted(desired):
@@ -1316,7 +1372,7 @@ class FileWatcher:
                 self._watch_root_ids = root_ids
                 for path in recovered:
                     self._rescan_due.setdefault(Path(path), 0)
-                handler._supported = self._active_extensions(config)
+                handler._supported = active_extensions
                 self._config = config
                 self._recheck_wakeup.set()
                 logger.info("File watcher backend changed to: %s", desired_backend)
@@ -1357,6 +1413,8 @@ class FileWatcher:
                     self._rescan_due.setdefault(Path(path), 0)
             self._watch_root_ids = root_ids
             handler._supported = self._active_extensions(config)
+            if isinstance(observer, _FilteredPollingObserver):
+                observer.set_supported_extensions(handler._supported)
             self._config = config
             self._recheck_wakeup.set()
 
