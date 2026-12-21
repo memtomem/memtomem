@@ -2088,66 +2088,72 @@ def _warn_embedding_reset_skipped(state: dict, target: _EmbeddingResetTarget) ->
     click.echo("  then run 'mm embedding-reset --mode status'.")
 
 
-def _config_file_has_valid_storage(raw: bytes) -> bool:
-    """Return True when raw bytes decode as a JSON object with a valid storage shape."""
-    try:
-        parsed = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
-        return False
-    if not isinstance(parsed, dict):
-        return False
-    if "storage" in parsed and not isinstance(parsed["storage"], dict):
-        return False
-    return True
+def _recheck_active_db(checked_db: Path) -> tuple[bool, Path | None]:
+    """Read the active database path again after a reset prompt.
 
-
-def _recheck_active_db(
-    checked_db: Path, config_before: bytes | object | None
-) -> tuple[bool, Path | None]:
-    """Re-read the active database path after a reset prompt.
-
-    Returns ``(matches_checked, active_db)``. ``active_db`` is ``None`` when
-    the configuration cannot be verified (e.g. unreadable, deleted, or
-    invalid JSON/storage section).
+    Returns ``(matches_checked, active_db)``. config.json is read once and the
+    effective config is built from that read (``_override_snapshot``), so the
+    path checked is the one the file named, not whatever a second, tolerant
+    read of it fell back to. ``active_db`` is ``None`` when it cannot be
+    verified: config.json absent or unreadable, not a JSON object, a
+    ``storage`` value that is not an object, a ``storage`` section the loader
+    rejected in config.json or a ``config.d`` fragment (it then falls back to
+    another path), a target that is not a file path, or a path that cannot be
+    expanded.
     """
-    from memtomem.cli.config_cmd import _fresh_effective_config
-    from memtomem.config import _override_path
+    from memtomem._store_identity import is_non_file_target
+    from memtomem.config import _ConfigFileSnapshot, _override_path
+    from memtomem.config_signature import _build_config
     from memtomem.errors import ConfigError
 
-    config_after = _config_file_bytes(_override_path)
-    if _UNREADABLE in (config_before, config_after):
+    raw = _config_file_bytes(_override_path)
+    if not isinstance(raw, bytes):
         return False, None
     try:
-        cfg = _fresh_effective_config()
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return False, None
+    if not isinstance(data, dict) or not isinstance(data.get("storage", {}), dict):
+        return False, None
+    try:
+        cfg = _build_config(
+            quiet=True,
+            validate_profile=False,
+            _override_snapshot=_ConfigFileSnapshot(_override_path(), data=data),
+        )
+        active_db = cfg.storage.sqlite_path.expanduser()
     except (ConfigError, OSError, RuntimeError, ValueError):
         return False, None
-    if config_after != config_before:
-        if config_after is None:
-            return False, None
-        if not isinstance(config_after, bytes) or not _config_file_has_valid_storage(config_after):
-            return False, None
-        if any(d.section == "storage" and d.layer == "config.json" for d in cfg.load_diagnostics):
-            return False, None
-    active_db = cfg.storage.sqlite_path.expanduser()
-    return str(active_db) == str(checked_db), active_db
+    if any(d.section == "storage" for d in cfg.load_diagnostics) or is_non_file_target(active_db):
+        return False, None
+    return str(active_db.absolute()) == str(checked_db.absolute()), active_db
+
+
+def _shown_db_path(path: Path) -> str:
+    """*path* as reset advice prints it: absolute, through :func:`scrub_text`."""
+    return scrub_text(str(path.absolute()))
 
 
 def _echo_reset_followup(
     state: dict,
     *,
     checked_db: Path,
-    config_before: bytes | object | None,
     reset_summary: str | None,
 ) -> None:
     """Print post-prompt reset or skip advice bound to the verified active store."""
-    matches_active, active_db = _recheck_active_db(checked_db, config_before)
+    matches_active, active_db = _recheck_active_db(checked_db)
+    # Absolute, so the advice names one file whichever directory it is read
+    # from (a relative storage.sqlite_path resolves against each command's own
+    # working directory), and scrubbed, since config.json supplies the text.
+    shown_checked = _shown_db_path(checked_db)
+    shown_active = _shown_db_path(active_db) if active_db is not None else None
     if matches_active:
         if reset_summary is not None:
             force_cmd = _cli_command(state, "index --force <path>")
             plain_cmd = _cli_command(state, "index")
             click.secho(
-                f"  Vector index reset to {reset_summary} for {checked_db}. "
-                f"Run '{force_cmd}' while {checked_db} is the active database to "
+                f"  Vector index reset to {reset_summary} for {shown_checked}. "
+                f"Run '{force_cmd}' while {shown_checked} is the active database to "
                 f"re-embed — a plain '{plain_cmd}' matches the surviving chunks by "
                 "content hash and writes no vectors.",
                 fg="green",
@@ -2155,7 +2161,7 @@ def _echo_reset_followup(
             return
         apply_cmd = _cli_command(state, "embedding-reset --mode apply-current")
         click.secho(
-            f"  Skipped. Run '{apply_cmd}' while {checked_db} is the active "
+            f"  Skipped. Run '{apply_cmd}' while {shown_checked} is the active "
             "database to resolve it later.",
             fg="yellow",
         )
@@ -2165,48 +2171,47 @@ def _echo_reset_followup(
     if reset_summary is not None:
         if active_db is not None:
             click.secho(
-                f"  Vector index reset to {reset_summary} for {checked_db}, but the "
-                f"active database changed to {active_db} while waiting.",
+                f"  Vector index reset to {reset_summary} for {shown_checked}, but the "
+                f"active database changed to {shown_active} while waiting.",
                 fg="yellow",
             )
             click.secho(
-                f"  Re-indexing now would target {active_db} instead of {checked_db}. "
-                f"Run '{status_cmd}' to check {active_db}, or point "
-                f"storage.sqlite_path back to {checked_db} before re-embedding it.",
+                f"  Re-indexing now would target {shown_active} instead of {shown_checked}. "
+                f"Run '{status_cmd}' to check {shown_active}, or point "
+                f"storage.sqlite_path back to {shown_checked} before re-embedding it.",
                 fg="yellow",
             )
             return
         click.secho(
-            f"  Vector index reset to {reset_summary} for {checked_db}, but the "
-            "configuration changed while waiting and the active database could not "
-            "be verified.",
+            f"  Vector index reset to {reset_summary} for {shown_checked}, but the "
+            "active database could not be verified from the current configuration.",
             fg="yellow",
         )
         click.secho(
             f"  Run '{status_cmd}' after checking your configuration before "
-            f"re-embedding {checked_db}.",
+            f"re-embedding {shown_checked}.",
             fg="yellow",
         )
         return
 
     if active_db is not None:
         click.secho(
-            f"  Skipped. Checked {checked_db}, but the active database changed to "
-            f"{active_db} while waiting. Run '{status_cmd}' to check {active_db} "
+            f"  Skipped. Checked {shown_checked}, but the active database changed to "
+            f"{shown_active} while waiting. Run '{status_cmd}' to check {shown_active} "
             "instead of resetting it.",
             fg="yellow",
         )
         return
     click.secho(
-        f"  Skipped. Checked {checked_db}, but the configuration changed while "
-        "waiting and the active database could not be verified. "
+        f"  Skipped. Checked {shown_checked}, but the active database could not be "
+        "verified from the current configuration. "
         f"Run '{status_cmd}' after checking your configuration.",
         fg="yellow",
     )
 
 
 async def _check_embedding_mismatch(state: dict, *, interactive: bool) -> None:
-    from memtomem.config import StorageConfig, _override_path, embedding_policy_fingerprint
+    from memtomem.config import StorageConfig, embedding_policy_fingerprint
     from memtomem.embedding.identity import (
         embedding_reset_cost,
         embedding_reset_counts,
@@ -2282,13 +2287,12 @@ async def _check_embedding_mismatch(state: dict, *, interactive: bool) -> None:
         if not interactive:
             apply_cmd = _cli_command(state, "embedding-reset --mode apply-current")
             click.secho(
-                f"  Run '{apply_cmd}' while {checked_db} is the active database to "
-                "recreate its vector index with the new dimension.",
+                f"  Run '{apply_cmd}' while {_shown_db_path(checked_db)} is the active "
+                "database to recreate its vector index with the new dimension.",
                 fg="yellow",
             )
             return
 
-        config_before = _config_file_bytes(_override_path)
         click.echo()
         if click.confirm(
             "  Reset the vector index now?"
@@ -2309,14 +2313,12 @@ async def _check_embedding_mismatch(state: dict, *, interactive: bool) -> None:
             _echo_reset_followup(
                 state,
                 checked_db=checked_db,
-                config_before=config_before,
                 reset_summary=f"{embedding.provider}/{embedding.model} ({embedding.dimension}d)",
             )
         else:
             _echo_reset_followup(
                 state,
                 checked_db=checked_db,
-                config_before=config_before,
                 reset_summary=None,
             )
     finally:
