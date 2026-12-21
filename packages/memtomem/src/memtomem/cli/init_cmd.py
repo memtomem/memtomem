@@ -2088,8 +2088,125 @@ def _warn_embedding_reset_skipped(state: dict, target: _EmbeddingResetTarget) ->
     click.echo("  then run 'mm embedding-reset --mode status'.")
 
 
+def _config_file_has_valid_storage(raw: bytes) -> bool:
+    """Return True when raw bytes decode as a JSON object with a valid storage shape."""
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return False
+    if not isinstance(parsed, dict):
+        return False
+    if "storage" in parsed and not isinstance(parsed["storage"], dict):
+        return False
+    return True
+
+
+def _recheck_active_db(
+    checked_db: Path, config_before: bytes | object | None
+) -> tuple[bool, Path | None]:
+    """Re-read the active database path after a reset prompt.
+
+    Returns ``(matches_checked, active_db)``. ``active_db`` is ``None`` when
+    the configuration cannot be verified (e.g. unreadable, deleted, or
+    invalid JSON/storage section).
+    """
+    from memtomem.cli.config_cmd import _fresh_effective_config
+    from memtomem.config import _override_path
+    from memtomem.errors import ConfigError
+
+    config_after = _config_file_bytes(_override_path)
+    if _UNREADABLE in (config_before, config_after):
+        return False, None
+    try:
+        cfg = _fresh_effective_config()
+    except (ConfigError, OSError, RuntimeError, ValueError):
+        return False, None
+    if config_after != config_before:
+        if config_after is None:
+            return False, None
+        if not isinstance(config_after, bytes) or not _config_file_has_valid_storage(config_after):
+            return False, None
+        if any(d.section == "storage" and d.layer == "config.json" for d in cfg.load_diagnostics):
+            return False, None
+    active_db = cfg.storage.sqlite_path.expanduser()
+    return str(active_db) == str(checked_db), active_db
+
+
+def _echo_reset_followup(
+    state: dict,
+    *,
+    checked_db: Path,
+    config_before: bytes | object | None,
+    reset_summary: str | None,
+) -> None:
+    """Print post-prompt reset or skip advice bound to the verified active store."""
+    matches_active, active_db = _recheck_active_db(checked_db, config_before)
+    if matches_active:
+        if reset_summary is not None:
+            force_cmd = _cli_command(state, "index --force <path>")
+            plain_cmd = _cli_command(state, "index")
+            click.secho(
+                f"  Vector index reset to {reset_summary} for {checked_db}. "
+                f"Run '{force_cmd}' while {checked_db} is the active database to "
+                f"re-embed — a plain '{plain_cmd}' matches the surviving chunks by "
+                "content hash and writes no vectors.",
+                fg="green",
+            )
+            return
+        apply_cmd = _cli_command(state, "embedding-reset --mode apply-current")
+        click.secho(
+            f"  Skipped. Run '{apply_cmd}' while {checked_db} is the active "
+            "database to resolve it later.",
+            fg="yellow",
+        )
+        return
+
+    status_cmd = _cli_command(state, "embedding-reset --mode status")
+    if reset_summary is not None:
+        if active_db is not None:
+            click.secho(
+                f"  Vector index reset to {reset_summary} for {checked_db}, but the "
+                f"active database changed to {active_db} while waiting.",
+                fg="yellow",
+            )
+            click.secho(
+                f"  Re-indexing now would target {active_db} instead of {checked_db}. "
+                f"Run '{status_cmd}' to check {active_db}, or point "
+                f"storage.sqlite_path back to {checked_db} before re-embedding it.",
+                fg="yellow",
+            )
+            return
+        click.secho(
+            f"  Vector index reset to {reset_summary} for {checked_db}, but the "
+            "configuration changed while waiting and the active database could not "
+            "be verified.",
+            fg="yellow",
+        )
+        click.secho(
+            f"  Run '{status_cmd}' after checking your configuration before "
+            f"re-embedding {checked_db}.",
+            fg="yellow",
+        )
+        return
+
+    if active_db is not None:
+        click.secho(
+            f"  Skipped. Checked {checked_db}, but the active database changed to "
+            f"{active_db} while waiting. Run '{status_cmd}' to check {active_db} "
+            "instead of resetting it.",
+            fg="yellow",
+        )
+        return
+    click.secho(
+        f"  Skipped. Checked {checked_db}, but the configuration changed while "
+        "waiting and the active database could not be verified. "
+        f"Run '{status_cmd}' after checking your configuration.",
+        fg="yellow",
+    )
+
+
 async def _check_embedding_mismatch(state: dict, *, interactive: bool) -> None:
-    from memtomem.config import StorageConfig, embedding_policy_fingerprint
+    from memtomem.config import StorageConfig, _override_path, embedding_policy_fingerprint
     from memtomem.embedding.identity import (
         embedding_reset_cost,
         embedding_reset_counts,
@@ -2103,7 +2220,8 @@ async def _check_embedding_mismatch(state: dict, *, interactive: bool) -> None:
         return
     embedding = target.embedding
     policy_fingerprint = embedding_policy_fingerprint(embedding)
-    storage_cfg = StorageConfig(sqlite_path=Path(state["db_path"]).expanduser())
+    checked_db = Path(state["db_path"]).expanduser()
+    storage_cfg = StorageConfig(sqlite_path=checked_db)
     # Opened *without* the configured policy on purpose: ``create_tables``
     # backfills a missing policy row from a configured fingerprint (#2619), and
     # this pass only diagnoses. Writing the new policy into the old store before
@@ -2162,13 +2280,15 @@ async def _check_embedding_mismatch(state: dict, *, interactive: bool) -> None:
             click.echo(f"  {embedding_reset_cost(chunks, vectors)}")
 
         if not interactive:
+            apply_cmd = _cli_command(state, "embedding-reset --mode apply-current")
             click.secho(
-                "  Run 'mm embedding-reset --mode apply-current' to recreate the "
-                "vector index with the new dimension.",
+                f"  Run '{apply_cmd}' while {checked_db} is the active database to "
+                "recreate its vector index with the new dimension.",
                 fg="yellow",
             )
             return
 
+        config_before = _config_file_bytes(_override_path)
         click.echo()
         if click.confirm(
             "  Reset the vector index now?"
@@ -2186,17 +2306,18 @@ async def _check_embedding_mismatch(state: dict, *, interactive: bool) -> None:
                 policy_fingerprint=policy_fingerprint,
                 max_sequence_tokens=embedding.max_sequence_tokens,
             )
-            click.secho(
-                f"  Vector index reset to {embedding.provider}/{embedding.model} "
-                f"({embedding.dimension}d). Run 'mm index --force <path>' to "
-                "re-embed — a plain 'mm index' matches the surviving chunks by "
-                "content hash and writes no vectors.",
-                fg="green",
+            _echo_reset_followup(
+                state,
+                checked_db=checked_db,
+                config_before=config_before,
+                reset_summary=f"{embedding.provider}/{embedding.model} ({embedding.dimension}d)",
             )
         else:
-            click.secho(
-                "  Skipped. Run 'mm embedding-reset --mode apply-current' to resolve it later.",
-                fg="yellow",
+            _echo_reset_followup(
+                state,
+                checked_db=checked_db,
+                config_before=config_before,
+                reset_summary=None,
             )
     finally:
         await storage.close()
