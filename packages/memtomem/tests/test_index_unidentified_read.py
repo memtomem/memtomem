@@ -938,3 +938,75 @@ async def test_written_source_reindex_holds_enxio_as_relinked(
     assert stats.indexed_chunks == 0
     assert _contents_under(storage, key) == before
     assert _reason_under(storage, key) == RELINKED_HOLD
+
+
+# ---- a parent replaced on the walk route: removed if a plain file, changed if a link ----
+
+
+def _parent_replaced_by_a_file(base: Path) -> Path:
+    a = base / "sub" / "a.md"
+    a.parent.mkdir(exist_ok=True)
+    a.write_text(_A, encoding="utf-8")
+    a.parent.rename(base / "sub.aside")
+    a.parent.write_text("not a directory", encoding="utf-8")
+    return a
+
+
+def test_open_written_says_removed_when_a_parent_is_now_a_plain_file(tmp_path, walks):
+    """As the open by path on main answers it (``ENOTDIR``), not as a relink."""
+    a = _parent_replaced_by_a_file(tmp_path)
+
+    with pytest.raises(writer_mod.SourceRemovedError, match="before it was re-indexed"):
+        writer_mod.open_written(writer_mod.WrittenSource(Path(os.path.realpath(a)), None))
+
+
+@pytest.mark.requires_symlinks
+def test_open_written_still_refuses_a_parent_now_a_link(tmp_path, walks):
+    a = tmp_path / "sub" / "a.md"
+    a.parent.mkdir()
+    a.write_text(_A, encoding="utf-8")
+    key = Path(os.path.realpath(a))
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "a.md").write_text(_B, encoding="utf-8")
+    a.parent.rename(tmp_path / "sub.aside")
+    a.parent.symlink_to(other, target_is_directory=True)
+
+    with pytest.raises(writer_mod.SourcePathChangedError):
+        writer_mod.open_written(writer_mod.WrittenSource(key, None))
+
+
+def test_open_written_refuses_a_plain_parent_it_cannot_confirm(tmp_path, monkeypatch, walks):
+    """Only a confirmed answer is taken: a failed look stays a changed path."""
+    a = _parent_replaced_by_a_file(tmp_path)
+    key = Path(os.path.realpath(a))
+    monkeypatch.setattr(writer_mod, "_plain_non_directory", lambda dir_fd, name: False)
+
+    with pytest.raises(writer_mod.SourcePathChangedError):
+        writer_mod.open_written(writer_mod.WrittenSource(key, None))
+
+
+@pytest.mark.parametrize("retained", [False, True], ids=["held", "retained"])
+async def test_written_source_reindex_keeps_a_source_whose_parent_is_now_a_file(
+    components, engine, memory_dir, walks, retained
+):
+    """Missing-source retention, not a ``source_relinked`` hold that hides the chunks."""
+    storage = components.storage
+    a = memory_dir / "sub" / "a.md"
+    await _indexed(engine, a, _A)
+    key = norm_path(a)
+    written = writer_mod.WrittenSource(Path(os.path.realpath(a)), None)
+    before = _contents_under(storage, key)
+    if retained:
+        components.config.indexing.retain_missing_dirs = [memory_dir]
+    a.parent.rename(memory_dir / "sub.aside")
+    a.parent.write_text("not a directory", encoding="utf-8")
+
+    stats = await engine.index_file(a, force=True, lock_held=True, written_source=written)
+
+    assert stats.relinked_files == 0
+    assert (stats.indexed_chunks, stats.deleted_chunks) == (0, 0)
+    assert _contents_under(storage, key) == before
+    assert _reason_under(storage, key) == (None if retained else _SOURCE_MISSING)
+    hits, _ = await components.search_pipeline.search("falcon")
+    assert bool(hits) is retained

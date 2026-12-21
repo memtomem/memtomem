@@ -701,10 +701,17 @@ def _open_bound_written(file_path: Path) -> IO[bytes]:
     reading the link target.
 
     ``ENXIO`` (a socket at the path, or a device with nothing behind it) is a
-    replacement, as :func:`_open_existing` answers it.
+    replacement, and a parent that is now a plain file, not a link, is a
+    removal, as :func:`_open_existing` answers both: the engine then keeps the
+    source's chunks as a missing source (under ``retain_missing_dirs``, shown)
+    rather than holding them as relinked.
     """
     try:
-        fd = _open_walked_leaf(file_path)
+        fd = _open_walked_leaf(file_path, plain_parent_is_removed=True)
+    except NotADirectoryError as exc:
+        raise SourceRemovedError(
+            f"{file_path} was removed before {_REINDEX.before}; {_REINDEX.removed}"
+        ) from exc
     except FileNotFoundError as exc:
         if _has_link_on_path(file_path):
             raise SourcePathChangedError(_CHANGED_PATH.format(key=file_path)) from exc
@@ -1964,7 +1971,7 @@ def _windows_handle_path(fd: int) -> str | None:
     return buf.value
 
 
-def _open_walked_leaf(key: Path) -> int:
+def _open_walked_leaf(key: Path, *, plain_parent_is_removed: bool = False) -> int:
     """A read-only descriptor for ``key``'s leaf, reached by a walk that follows no link.
 
     The walk starts at the root and opens one component at a time by descriptor,
@@ -1976,6 +1983,15 @@ def _open_walked_leaf(key: Path) -> int:
     ``FileNotFoundError``. The leaf is opened ``O_NONBLOCK``, so a pipe there
     does not wait for a writer, and what it is — a directory included — is for
     the caller to judge. The caller closes the descriptor.
+
+    ``plain_parent_is_removed`` (:func:`_open_bound_written` only): a parent
+    step that answers ``ENOTDIR`` is ambiguous, since macOS answers a link
+    there with it too. With the flag, the name is looked at under the walked
+    directory's descriptor without following it (:func:`_plain_non_directory`)
+    and, if it is neither a link nor a directory, ``NotADirectoryError`` is
+    raised: the directory the file was in is gone, as an open by path would
+    answer. A link, or an answer that cannot be had, stays a
+    :class:`SourcePathChangedError`. Without it every caller keeps the refusal.
     """
     try:
         dir_fd = os.open(key.anchor, _O_WALK | _O_DIRECTORY)
@@ -1988,6 +2004,14 @@ def _open_walked_leaf(key: Path) -> int:
             try:
                 opened = _walk_open(dir_fd, name)
             except OSError as exc:
+                if (
+                    plain_parent_is_removed
+                    and exc.errno == errno.ENOTDIR
+                    and _plain_non_directory(dir_fd, name)
+                ):
+                    raise NotADirectoryError(
+                        errno.ENOTDIR, os.strerror(errno.ENOTDIR), os.fspath(key)
+                    ) from exc
                 _refuse_changed_path(key, exc)
                 raise
             child = _only_directory(opened)
@@ -2012,6 +2036,18 @@ def _open_walked_leaf(key: Path) -> int:
             if leaf >= 0:
                 os.close(leaf)
             raise
+
+
+def _plain_non_directory(dir_fd: int, name: str) -> bool:
+    """Whether ``name`` under ``dir_fd`` is, unfollowed, neither a link nor a directory.
+
+    ``False`` when the look fails: only a confirmed answer is taken.
+    """
+    try:
+        mode = os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode
+    except OSError:
+        return False
+    return not stat.S_ISLNK(mode) and not stat.S_ISDIR(mode)
 
 
 def open_bound_descriptor(key: Path) -> int:
