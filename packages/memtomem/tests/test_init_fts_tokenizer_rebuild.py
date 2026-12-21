@@ -26,6 +26,8 @@ import asyncio
 import importlib.util
 import json
 import os
+import re
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -1454,6 +1456,11 @@ def _assert_override_note(
     assert expected_cmd in normalized
 
 
+def _emitted_args(cmd: str) -> list[str]:
+    """Arguments after the program name of a command copied from init's output."""
+    return shlex.split(cmd)[1:]
+
+
 class TestTokenizerOverrideRecoveryHints:
     """When ``MEMTOMEM_SEARCH__TOKENIZER`` overrides the saved tokenizer, the
     three recovery messages in ``mm init`` must name the command that keeps
@@ -1497,17 +1504,24 @@ class TestTokenizerOverrideRecoveryHints:
         assert fallback.exit_code == 0, fallback.output
         assert f"warning: FTS index rebuilt with unicode61 ({len(NOTES)} chunks)" in plain
         expected_cmd = "mm config set search.tokenizer unicode61"
+        emitted = [
+            cmd
+            for cmd in re.findall(r"Run '([^']*)'", " ".join(plain.split()))
+            if "search.tokenizer" in cmd
+        ]
+        assert emitted == [expected_cmd]
         assert "config set search.tokenizer kiwipiepy" not in plain
         _assert_override_note(
             plain, saved="unicode61", effective="kiwipiepy", expected_cmd=expected_cmd
         )
+        emitted_args = _emitted_args(emitted[0])
 
         # Simulate installing kiwipiepy.
         monkeypatch.setattr(fts_tokenizer, "_kiwi_unavailable", False)
         monkeypatch.setattr(fts_tokenizer, "_kiwi_instance", None)
 
         # 1) With the override still set: builds kiwipiepy, keeps saved unicode61.
-        with_override = _mm(*expected_cmd.split()[1:])
+        with_override = _mm(*emitted_args)
         assert with_override.exit_code == 0, with_override.output
         assert f"{REBUILT} kiwipiepy ({len(NOTES)} chunks)" in with_override.output
         assert store.search_hits(QUERY_HEARD) == 1
@@ -1517,7 +1531,7 @@ class TestTokenizerOverrideRecoveryHints:
         assert _saved_effective_tokenizer() == "unicode61"
 
         # 2) Without the override: builds unicode61 and keeps saved unicode61.
-        without_override = _mm(*expected_cmd.split()[1:])
+        without_override = _mm(*emitted_args)
         assert without_override.exit_code == 0, without_override.output
         assert f"{REBUILT} unicode61 ({len(NOTES)} chunks)" in without_override.output
         assert store.search_hits(QUERY_GATEWAY) == 1
@@ -1580,9 +1594,14 @@ class TestTokenizerOverrideRecoveryHints:
         if unchanged_target:
             assert REBUILT not in plain
         expected_cmd = 'uvx --python 3.12 --from "memtomem[all]" memtomem config set search.tokenizer unicode61'
-        assert [line for line in plain.splitlines() if line.startswith("      → ")] == [
-            f"      → {expected_cmd}"
-        ]
+        lines = plain.splitlines()
+        hint_rows = [i for i, line in enumerate(lines) if line.startswith("      → ")]
+        assert [lines[i] for i in hint_rows] == [f"      → {expected_cmd}"]
+        # The override note explains this hint, so it is the line right after it.
+        assert lines[hint_rows[0] + 1].startswith(
+            "      Saved search.tokenizer is unicode61, overridden by effective kiwipiepy. "
+            "The command above keeps unicode61;"
+        )
         assert "config set search.tokenizer kiwipiepy" not in plain
         assert '"memtomem[all]" memtomem init' not in plain
         _assert_override_note(
@@ -1594,7 +1613,8 @@ class TestTokenizerOverrideRecoveryHints:
         monkeypatch.setattr(fts_tokenizer, "_kiwi_instance", None)
 
         # Extract the ``config set search.tokenizer <tok>`` subcommand from the hint.
-        subcommand = expected_cmd.split("memtomem ", 1)[1].split()
+        emitted_cmd = lines[hint_rows[0]].removeprefix("      → ")
+        subcommand = shlex.split(emitted_cmd.split(" memtomem ", 1)[1])
 
         # 1) With the override still set: builds kiwipiepy, keeps saved unicode61.
         with_override = _mm(*subcommand)
@@ -1652,21 +1672,28 @@ class TestTokenizerOverrideRecoveryHints:
         assert PENDING in plain
         step1_cmd = "mm embedding-reset --mode apply-current"
         step2_cmd = f"mm config set search.tokenizer {saved_tok}"
-        assert f"1. {step1_cmd}" in plain
-        assert f"2. {step2_cmd}" in plain
-        assert f"2. mm config set search.tokenizer {env_tok}" not in plain
+        # Whole numbered lines of the reset recovery, so a malformed command fails.
+        steps = [
+            line.strip()
+            for line in plain.splitlines()
+            if re.match(r"\s+[12]\. ", line)
+            and ("embedding-reset" in line or "search.tokenizer" in line)
+        ]
+        assert steps == [f"1. {step1_cmd}", f"2. {step2_cmd}"]
+        step1_args = _emitted_args(steps[0].removeprefix("1. "))
+        step2_args = _emitted_args(steps[1].removeprefix("2. "))
         _assert_override_note(plain, saved=saved_tok, effective=env_tok, expected_cmd=step2_cmd)
 
         # Before step 1: the store refuses the tokenizer rebuild.
-        refused = _mm(*step2_cmd.split()[1:])
+        refused = _mm(*step2_args)
         assert refused.exit_code == 1
 
         # Step 1 resolves the embedding dimension mismatch.
-        reset = _mm(*step1_cmd.split()[1:], "--yes")
+        reset = _mm(*step1_args, "--yes")
         assert reset.exit_code == 0, reset.output
 
         # 1) Step 2 with the override still set: builds env_tok, keeps saved_tok.
-        with_override = _mm(*step2_cmd.split()[1:])
+        with_override = _mm(*step2_args)
         assert with_override.exit_code == 0, with_override.output
         assert f"{REBUILT} {env_tok} ({len(NOTES)} chunks)" in with_override.output
         if env_tok == "kiwipiepy":
@@ -1680,7 +1707,7 @@ class TestTokenizerOverrideRecoveryHints:
         assert _saved_effective_tokenizer() == saved_tok
 
         # 2) Step 2 without the override: builds saved_tok and keeps saved_tok.
-        without_override = _mm(*step2_cmd.split()[1:])
+        without_override = _mm(*step2_args)
         assert without_override.exit_code == 0, without_override.output
         assert f"{REBUILT} {saved_tok} ({len(NOTES)} chunks)" in without_override.output
         if saved_tok == "kiwipiepy":
