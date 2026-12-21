@@ -353,7 +353,7 @@ async def test_a_relinked_leaf_never_takes_its_target_sidecar(
     def refuse(*args, **kwargs):
         raise AssertionError("sidecar taken for a relinked leaf")
 
-    monkeypatch.setattr(atomic, "async_file_lock", refuse)
+    monkeypatch.setattr(atomic, "async_noncreating_file_lock", refuse)
     stats = await comp.index_engine.index_file(written, hold_if_relinked=True)
 
     assert stats.relinked_files == 1
@@ -416,7 +416,7 @@ async def test_a_leaf_relinked_before_its_sidecar_is_taken_raises_and_indexes_no
         raise PermissionError("target directory is not writable")
 
     monkeypatch.setattr(atomic, "memory_lock_path", relink_then_key)
-    monkeypatch.setattr(atomic, "async_file_lock", refuse)
+    monkeypatch.setattr(atomic, "async_noncreating_file_lock", refuse)
     with pytest.raises(PermissionError):
         await comp.index_engine.index_file(written, namespace="ns", hold_if_relinked=True)
 
@@ -433,7 +433,7 @@ async def test_a_sidecar_failure_on_a_regular_file_still_raises(bm25_only_compon
     def refuse(*args, **kwargs):
         raise PermissionError("sidecar")
 
-    monkeypatch.setattr(atomic, "async_file_lock", refuse)
+    monkeypatch.setattr(atomic, "async_noncreating_file_lock", refuse)
     with pytest.raises(PermissionError):
         await comp.index_engine.index_file(path, hold_if_relinked=True)
 

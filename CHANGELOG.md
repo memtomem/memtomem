@@ -42,6 +42,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   no `O_NOFOLLOW`, a link already at the name is refused, but a link put there between that
   check and the open can still be followed.
 
+- **Indexing a file, and renaming or reassigning a namespace, no longer recreates a directory
+  removed while it ran (part of #4037).** Both checked that the file's directory existed and
+  then took its lock, and the lock created the directory if it was gone by then, leaving an
+  empty directory holding only `.<name>.lock`. The lock now never creates the directory.
+  Indexing whose directory is gone at that point treats the file as it treats any vanished
+  file. If the directory comes back after the lock found it gone and before indexing checks
+  again, the file fails with a timeout instead of being indexed without its lock: the watcher
+  retries it, and `mm index` lists it as retryable and exits with status 1, so run it again. A
+  directory back even sooner, while the lock is still confirming it is gone, fails as before
+  with the open's own error. A namespace change that loses a file's directory this way applies
+  nothing on that attempt: it releases its locks and, if another attempt is still allowed,
+  reloads the affected entries and locks again; otherwise it reports busy, as for a held lock.
+
 ## [0.8.0] — 2026-12-19
 
 ### Upgrading

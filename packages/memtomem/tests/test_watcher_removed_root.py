@@ -127,7 +127,7 @@ async def test_indexing_in_flight_at_remove_writes_after_the_sweep(
         async with _atomic.async_file_lock(lock_path, timeout=5):
             # Installed after the test holds the sidecar, so only the indexer's
             # acquire can trip it.
-            real_lock = _atomic.async_file_lock
+            real_lock = _atomic.async_noncreating_file_lock
             waiting = asyncio.Event()
 
             def _spy(path, *, timeout):
@@ -135,7 +135,7 @@ async def test_indexing_in_flight_at_remove_writes_after_the_sweep(
                     waiting.set()
                 return real_lock(path, timeout=timeout)
 
-            monkeypatch.setattr(_atomic, "async_file_lock", _spy)
+            monkeypatch.setattr(_atomic, "async_noncreating_file_lock", _spy)
             task = asyncio.create_task(comp.index_engine.index_file(gone))
             await asyncio.wait_for(waiting.wait(), timeout=5)
             for _ in range(5):

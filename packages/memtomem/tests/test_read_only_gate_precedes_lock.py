@@ -45,6 +45,7 @@ SRC = Path(__file__).resolve().parents[1] / "src" / "memtomem"
 #: the two taken for a source outside every managed directory.
 _ACQUIRE_NAMES = {
     "async_file_lock",
+    "async_noncreating_file_lock",
     "async_memory_file_lock",
     "async_writable_memory_file_lock",
     "async_detached_source_lock",
