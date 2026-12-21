@@ -2324,10 +2324,22 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
             f"      1. {_cli_command(state, 'embedding-reset --mode apply-current')}",
             fg="yellow",
         )
+        saved = state["tokenizer"]
         click.secho(
-            f"      2. {_cli_command(state, f'config set search.tokenizer {effective}')}",
+            f"      2. {_cli_command(state, f'config set search.tokenizer {saved}')}",
             fg="yellow",
         )
+        if saved != effective:
+            click.secho(
+                "      "
+                + _tokenizer_override_note(
+                    saved,
+                    effective,
+                    is_uvx=_extra_hint_target(state) == "uvx",
+                    action="Step 2",
+                ),
+                fg="yellow",
+            )
 
 
 # Canonical hint prefix. ``_extra_hint_target`` picks the environment and
@@ -2582,10 +2594,37 @@ def _cli_command(state: dict | None, subcommand: str) -> str:
     return f"mm {subcommand}"
 
 
+def _tokenizer_override_note(
+    saved: str,
+    effective: str,
+    *,
+    is_uvx: bool,
+    action: str,
+) -> str:
+    """Explain an active tokenizer override alongside a recovery command."""
+    korean_note = (
+        "a kiwipiepy result also needs the korean extra installed (included by this uvx command)."
+        if is_uvx
+        else "a kiwipiepy result also needs the korean extra installed."
+    )
+    return (
+        f"Saved search.tokenizer is {saved}, overridden by effective {effective}. "
+        f"{action} keeps {saved}; the index rebuilt follows whichever value is in effect "
+        f"when it runs (the override {effective} if still set, otherwise {saved}), and "
+        f"{korean_note}"
+    )
+
+
 def _fts_fallback_recovery_step(state: dict | None, effective: str) -> str:
     """Actionable follow-up printed when an init-time FTS rebuild falls back."""
+    is_uvx = _extra_hint_target(state) == "uvx"
+    saved = (state or {}).get("tokenizer") or effective
+    if saved != effective:
+        cmd = _cli_command(state, f"config set search.tokenizer {saved}")
+        note = _tokenizer_override_note(saved, effective, is_uvx=is_uvx, action="This command")
+        return f"Run '{cmd}'. {note}"
     cmd = _cli_command(state, f"config set search.tokenizer {effective}")
-    if _extra_hint_target(state) == "uvx":
+    if is_uvx:
         return f"Run '{cmd}' for a {effective} index."
     return f"Install it and run '{cmd}' for a {effective} index."
 
@@ -2641,7 +2680,8 @@ def _extra_install_hint(extras: list[str], state: dict | None = None) -> str:
     if target == "uvx":
         active_tok = (state or {}).get("_active_db_tokenizer")
         if active_tok and active_tok != "unicode61" and "korean" in extras:
-            return _cli_command(state, f"config set search.tokenizer {active_tok}")
+            saved = (state or {}).get("tokenizer") or active_tok
+            return _cli_command(state, f"config set search.tokenizer {saved}")
         rerun = " --non-interactive <same options>" if (state or {}).get("non_interactive") else ""
         return f"{_uvx_extra_prefix()} memtomem init{rerun}"
     if target in ("workspace", "project"):
@@ -3303,6 +3343,20 @@ def _emit_missing_extras_warning(
     elif "web" in missing:
         click.echo("      'mm web' will fail to start while it is missing.")
     click.echo(f"      → {_extra_install_hint(missing, state)}")
+    if _extra_hint_target(state) == "uvx" and "korean" in missing:
+        active_tok = state.get("_active_db_tokenizer")
+        saved = state.get("tokenizer")
+        if active_tok and active_tok != "unicode61" and saved and saved != active_tok:
+            click.secho(
+                "      "
+                + _tokenizer_override_note(
+                    saved,
+                    active_tok,
+                    is_uvx=True,
+                    action="The command above",
+                ),
+                fg="yellow",
+            )
 
 
 def _emit_remote_inference_summary(config_path: Path, *, to_stderr: bool) -> None:
