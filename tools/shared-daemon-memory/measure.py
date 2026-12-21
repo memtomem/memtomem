@@ -105,6 +105,7 @@ class Scratch:
     store: Path
     search_corpus: Path
     reindex_corpus: Path
+    search_files: int = 0
     reindex_manifest: list[dict[str, Any]] = field(default_factory=list)
 
 
@@ -189,7 +190,7 @@ def make_scratch(base: Path) -> Scratch:
         (scratch.home / ".memtomem").mkdir(parents=True)
         scratch.memories.mkdir()
         scratch.store.parent.mkdir()
-        shutil.copytree(SEARCH_CORPUS, scratch.search_corpus)
+        scratch.search_files = stage_search_corpus(scratch.search_corpus)
         scratch.reindex_manifest = stage_reindex_corpus(scratch.reindex_corpus)
         config = {
             "embedding": EMBEDDING,
@@ -207,12 +208,40 @@ def make_scratch(base: Path) -> Scratch:
     return scratch
 
 
+def tracked_files(directory: Path) -> list[Path]:
+    """The files git tracks under ``directory``, sorted.
+
+    A checkout also holds files nobody committed (``.DS_Store``, ``__pycache__``); the
+    indexer skips some of them, so copying them would break the file-count check.
+    """
+    out = subprocess.run(
+        ["git", "-C", str(REPO), "ls-files", "-z", "--", str(directory.relative_to(REPO))],
+        capture_output=True,
+        check=True,
+        timeout=60,
+    ).stdout
+    files = sorted(REPO / name for name in out.decode("utf-8").split("\0") if name)
+    if not files:
+        raise RunFailed(f"git tracks no file under {directory.relative_to(REPO)}")
+    return files
+
+
+def stage_search_corpus(target: Path) -> int:
+    """Copy the tracked files of the Slateharbor sample project; return how many."""
+    files = tracked_files(SEARCH_CORPUS)
+    for source in files:
+        destination = target / source.relative_to(SEARCH_CORPUS)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, destination)
+    return len(files)
+
+
 def stage_reindex_corpus(target: Path) -> list[dict[str, Any]]:
-    """Copy the repo's ``docs/*.md`` that the redaction guard would not block."""
+    """Copy the repo's tracked ``docs/**/*.md`` that the redaction guard would not block."""
     from memtomem.privacy import scan_with_escape_views
 
     manifest = []
-    for source in sorted(REINDEX_CORPUS.rglob("*.md")):
+    for source in (f for f in tracked_files(REINDEX_CORPUS) if f.suffix == ".md"):
         data = source.read_bytes()
         if scan_with_escape_views(data.decode("utf-8")):
             continue
@@ -767,7 +796,7 @@ async def measure(
             raise RunFailed(f"setup index of {corpus.name} not accepted: {stats}")
         return {"corpus": corpus.name, **stats}
 
-    search_files = sum(1 for p in scratch.search_corpus.rglob("*") if p.is_file())
+    search_files = scratch.search_files
     reindex_files = len(scratch.reindex_manifest)
     # The warm-up's expected hit is in the search corpus; it runs before the re-index
     # corpus joins the store, so that corpus cannot outrank it.
@@ -848,8 +877,18 @@ async def main_async(options: argparse.Namespace) -> int:
                 problems.append(f"{mode} x{n}: {message}")
                 continue
             results["runs"].append(run)
-            if not run["contention"]["measured"]:
+            contention = run["contention"]
+            if not contention["measured"]:
                 problems.append(f"{mode} x{n}: contention not measured")
+            # Enough valid pairs can still hide searches that never returned a result.
+            for trial in ("idle_outcomes", "contended_outcomes"):
+                outcome = contention[trial]
+                lost = outcome["invalid"] + outcome["failed"] + outcome["timed_out"]
+                if lost:
+                    problems.append(
+                        f"{mode} x{n}: {lost} of {outcome['attempted']} {trial} searches "
+                        f"were invalid, failed or timed out: {outcome}"
+                    )
             if not run.get("daemon_stop", {"confirmed": True})["confirmed"]:
                 problems.append(f"{mode} x{n}: daemon {run['daemon_name']} not confirmed stopped")
     digests = {r["reindex_corpus"]["manifest_sha256"] for r in results["runs"] if "failed" not in r}

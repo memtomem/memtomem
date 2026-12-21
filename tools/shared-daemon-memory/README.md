@@ -11,7 +11,9 @@ session force re-indexes a corpus.
 
 One run, `mac-arm64-results.json`: Apple M3 Ultra, 256 GiB, macOS 27.2.1, uv and uvx
 0.12.17, plugin pin `memtomem[onnx]==0.8.0`, embedder `onnx` / `multilingual-e5-small`
-(384), reranker off (every session's runtime profile is checked and recorded). Memory is
+(384), reranker off (every session's runtime profile is checked and recorded), and the
+search result cache off (`search.cache_ttl` 0, default 30 s), so a repeated query is
+searched again rather than answered from the cache. Memory is
 one snapshot taken after every session's dense-only search found its expected hit, both
 corpora were indexed with every chunk embedded, and 15 s of settling, before the latency
 trials. Sums cover the servers, the bridges and the daemon; the `uv` launchers (31–34 MiB
@@ -54,10 +56,11 @@ already in their caches: uv and the Hugging Face hub run offline, and a missing
 interpreter, package or model stops the run instead of downloading. A full run takes
 about 30 minutes (`wall_time_s` in the JSON).
 
-The search corpus is the Slateharbor sample project. The re-index corpus is the
-checkout's own `docs/**/*.md`, less the files the redaction guard would block, so it
-changes as the docs change; each run records its file count, size and manifest digest,
-and the runs of one invocation must have the same digest.
+Both corpora are copied from the files git tracks, so local files such as `.DS_Store`
+are never staged. The search corpus is the Slateharbor sample project. The re-index
+corpus is the checkout's own `docs/**/*.md`, less the files the redaction guard would
+block, so it changes as the docs change; each run records its file count, size and
+manifest digest, and the runs of one invocation must have the same digest.
 
 ## What it does not show
 

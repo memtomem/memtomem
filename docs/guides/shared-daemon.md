@@ -26,10 +26,11 @@ way the Claude Code plugin launches them held 5.35 GiB RSS as four standalone se
 and 1.77 GiB sharing one daemon, where each session's own process is a bridge of 42 MiB.
 The cost is latency while indexing: with the other sessions idle a search took 13 ms
 through the daemon, and while another session re-indexed through the same daemon, about
-1 s; four standalone servers took 17 ms either way. These are medians from one Mac, with
-the `multilingual-e5-small` embedder, no reranker and a synthetic MCP client rather than
-a real one; [`tools/shared-daemon-memory`](../../tools/shared-daemon-memory/README.md)
-has the method and every run ([#4307](https://github.com/memtomem/memtomem/issues/4307)).
+1 s; four standalone servers took 17 ms either way. The search times are medians and the
+memory figures one settled snapshot, all from one Mac, with the `multilingual-e5-small`
+embedder, no reranker and a synthetic MCP client rather than a real one;
+[`tools/shared-daemon-memory`](../../tools/shared-daemon-memory/README.md) has the
+method and every run ([#4307](https://github.com/memtomem/memtomem/issues/4307)).
 
 If the daemon stops or crashes, every session that shares it
 ends.
