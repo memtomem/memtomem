@@ -30,7 +30,22 @@ _LEGACY_PREFIX = "agent/"
 _CURRENT_PREFIX = AGENT_NAMESPACE_PREFIX
 
 
-@click.group()
+AGENT_EPILOG = """\
+Examples:
+
+share takes a chunk_id from mm agent search QUERY -a AGENT --format json.
+--no-include-shared needs an agent, from -a or an agent-bound session; without one the search is refused.
+
+\b
+  mm agent register planner --description "Breaks work into steps"
+  mm agent list
+  mm agent search "release freeze" -a planner
+  mm agent search "uv" -a coder --no-include-shared
+  mm agent share CHUNK_ID --target agent-runtime:coder
+"""
+
+
+@click.group(epilog=AGENT_EPILOG)
 def agent() -> None:
     """Multi-agent memory management commands."""
 
