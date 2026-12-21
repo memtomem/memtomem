@@ -947,7 +947,7 @@ class TestActiveRunsCounter:
 
         The exclusion moved in #2105: ``index_path`` no longer holds
         ``_index_lock`` for its run, so what parks the stream here is the
-        file's L2 sidecar — specifically ``async_file_lock``'s layer-1
+        file's L2 sidecar — specifically ``async_noncreating_file_lock``'s layer-1
         in-process guard on ``.notes.md.lock``, which the bulk run now takes
         per file. The pinned property is unchanged: no two indexers work one
         file at the same time.
@@ -3072,14 +3072,17 @@ class TestIndexFile:
 
         attempted = asyncio.Event()
         sidecar = atomic_mod.async_file_lock
+        engine_acquire = atomic_mod.async_noncreating_file_lock
 
         @contextlib.asynccontextmanager
         async def observe_sidecar(key, *, timeout):
+            # The engine's first adjacent acquire comes after the observed L3
+            # wait: the fast path took L3 because the directory was missing.
             attempted.set()
-            async with sidecar(key, timeout=timeout):
-                yield
+            async with engine_acquire(key, timeout=timeout) as held:
+                yield held
 
-        monkeypatch.setattr(atomic_mod, "async_file_lock", observe_sidecar)
+        monkeypatch.setattr(atomic_mod, "async_noncreating_file_lock", observe_sidecar)
         async with contextlib.AsyncExitStack() as writer:
             async with engine._index_lock:
                 monkeypatch.setattr(engine._index_lock, "acquire", signal_wait)
@@ -4031,14 +4034,14 @@ class TestBulkSymlinkedLeaf:
 
         lock_paths: list[Path] = []
         detached_for: list[Path] = []
-        real = atomic_mod.async_file_lock
+        real = atomic_mod.async_noncreating_file_lock
         real_detached = atomic_mod.async_detached_source_lock
 
         @contextlib.asynccontextmanager
         async def spy(lock_path, *, timeout):
             lock_paths.append(Path(lock_path))
-            async with real(lock_path, timeout=timeout):
-                yield
+            async with real(lock_path, timeout=timeout) as held:
+                yield held
 
         @contextlib.asynccontextmanager
         async def spy_detached(data_path, *, timeout):
@@ -4046,7 +4049,7 @@ class TestBulkSymlinkedLeaf:
             async with real_detached(data_path, timeout=timeout):
                 yield
 
-        monkeypatch.setattr(atomic_mod, "async_file_lock", spy)
+        monkeypatch.setattr(atomic_mod, "async_noncreating_file_lock", spy)
         monkeypatch.setattr(atomic_mod, "async_detached_source_lock", spy_detached)
         stats = await engine.index_path(memory_dir, recursive=True)
 
