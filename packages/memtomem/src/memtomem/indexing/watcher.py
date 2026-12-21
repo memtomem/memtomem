@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import contextvars
 import functools
 import logging
@@ -21,7 +20,6 @@ from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
 from watchdog.observers.api import BaseObserver
 from watchdog.observers.polling import PollingEmitter, PollingObserver
-from watchdog.utils.dirsnapshot import DirectorySnapshot
 
 from memtomem._runtime_paths import _hint_quote
 from memtomem._settlement import settle_shielded_result
@@ -219,11 +217,6 @@ def _stop_observer(observer: BaseObserver) -> None:
         observer.join()
 
 
-def _is_lock_sidecar_name(name: str) -> bool:
-    """Return whether *name* has the ``.{name}.lock`` sidecar shape."""
-    return name.startswith(".") and name.endswith(".lock")
-
-
 def _entry_suffix_lower(name: str) -> str:
     """Return the suffix the event handler tests for a file called *name*.
 
@@ -234,145 +227,45 @@ def _entry_suffix_lower(name: str) -> str:
     return Path(name).suffix.lower()
 
 
-class _SnapshotEntry:
-    """The part of ``os.DirEntry`` that ``DirectorySnapshot.walk`` reads."""
+def _polling_listdir(root: str | None) -> Iterator[os.DirEntry[str]]:
+    """List *root* for a polling snapshot, without files no config can index.
 
-    __slots__ = ("name",)
-
-    def __init__(self, name: str) -> None:
-        self.name = name
-
-
-def _snapshot_from_entries(
-    root: str, recursive: bool, entries: dict[str, os.stat_result]
-) -> DirectorySnapshot:
-    """Build a ``DirectorySnapshot`` of *entries* without reading the disk."""
-    children: dict[str, list[_SnapshotEntry]] = {}
-    for path in entries:
-        if path != root:
-            parent = os.path.normpath(os.path.dirname(path))
-            children.setdefault(parent, []).append(_SnapshotEntry(os.path.basename(path)))
-
-    def recorded_stat(path: str) -> os.stat_result:
-        try:
-            return entries[path]
-        except KeyError:
-            raise FileNotFoundError(path) from None
-
-    def recorded_listdir(path: str | None) -> Iterator[os.DirEntry[str]]:
-        found = children.get(os.path.normpath(path or "."), [])
-        return iter(cast("list[os.DirEntry[str]]", found))
-
-    return DirectorySnapshot(
-        root, recursive=recursive, stat=recorded_stat, listdir=recorded_listdir
-    )
+    Skips ``NEVER_INDEX_EXTENSIONS`` files, lock sidecars among them, which dominate
+    large stores (#3833 counted 5,168 sidecars against 149 other unsupported
+    files), so each poll neither stats nor diffs them. The rule ignores the
+    configured ``supported_extensions`` on purpose: a filter that follows it
+    would report every untouched file of a newly added extension as created.
+    """
+    entries: list[os.DirEntry[str]] = []
+    with os.scandir(root) as it:
+        for entry in it:
+            try:
+                if entry.is_dir():
+                    entries.append(entry)
+                    continue
+            except OSError:
+                # Match DirectorySnapshot.walk, which suppresses stat errors
+                # such as a looping symlink.
+                continue
+            # ``.lock`` is never indexed, which covers every ``.{name}.lock`` sidecar.
+            if _entry_suffix_lower(entry.name) not in NEVER_INDEX_EXTENSIONS:
+                entries.append(entry)
+    return iter(entries)
 
 
 class _FilteredPollingObserver(PollingObserver):
-    """PollingObserver whose snapshots skip lock sidecars and unsupported files (#3833)."""
+    """PollingObserver whose snapshots skip files no config can index (#3833)."""
 
-    def __init__(self, config: IndexingConfig) -> None:
-        self._supported: frozenset[str] = (
-            frozenset(ext.lower() for ext in config.supported_extensions) - NEVER_INDEX_EXTENSIONS
-        )
+    def __init__(self, *, timeout: float) -> None:
         # BaseObserver passes no keyword arguments to its emitter class before
         # watchdog 7, so bind them here, as watchdog's own PollingObserverVFS does.
-        emitter_class = functools.partial(PollingEmitter, stat=os.stat, listdir=self._listdir)
-        BaseObserver.__init__(
-            self,
-            cast("type[PollingEmitter]", emitter_class),
-            timeout=config.watcher_poll_interval_ms / 1000.0,
-        )
-
-    def set_supported_extensions(self, extensions: frozenset[str]) -> None:
-        """Change the filter without reporting files it newly admits or retires.
-
-        A file whose extension becomes supported was present, unwatched, before
-        the change; a native observer reports it only once it is next touched.
-        Each emitter's last snapshot is therefore re-based to include such files
-        as they stand now (and to drop retired ones), so the next poll does not
-        report every one of them as created. Changes to files the old filter
-        already covered stay pending for that poll.
-        """
-        with self._lock, contextlib.ExitStack() as held:
-            emitters = [e for e in self.emitters if isinstance(e, PollingEmitter)]
-            # Hold each emitter's poll lock so no poll sees the new filter
-            # against a snapshot taken with the old one.
-            for emitter in emitters:
-                held.enter_context(emitter._lock)
-            previous = self._supported
-            self._supported = extensions
-            admitted = extensions - previous
-            retired = previous - extensions
-            if not admitted and not retired:
-                return
-            for emitter in emitters:
-                self._rebase_snapshot(emitter, admitted, retired)
-
-    def _rebase_snapshot(
-        self, emitter: PollingEmitter, admitted: frozenset[str], retired: frozenset[str]
-    ) -> None:
-        root = emitter.watch.path
-        recursive = emitter.watch.is_recursive
-        previous = emitter._snapshot
-        if root not in previous.paths:
-            # Not started yet: its first snapshot will use the new filter.
-            return
-        try:
-            current = DirectorySnapshot(root, recursive=recursive, listdir=self._listdir)
-        except OSError:
-            # The next poll reports the failure (watchdog treats it as deletion).
-            return
-
-        entries: dict[str, os.stat_result] = {}
-        for raw_path in previous.paths:
-            st = previous.stat_info(raw_path)
-            path = os.fsdecode(raw_path)  # str already: the watch path is str
-            if (
-                stat.S_ISDIR(st.st_mode)
-                or _entry_suffix_lower(os.path.basename(path)) not in retired
-            ):
-                entries[path] = st
-        known_dirs = {os.path.normpath(p) for p, st in entries.items() if stat.S_ISDIR(st.st_mode)}
-        known_inodes = {(st.st_ino, st.st_dev) for st in entries.values()}
-        for raw_path in current.paths - previous.paths:
-            st = current.stat_info(raw_path)
-            path = os.fsdecode(raw_path)
-            if (
-                not stat.S_ISDIR(st.st_mode)
-                and _entry_suffix_lower(os.path.basename(path)) in admitted
-                # A file in a directory the last poll did not see, or one whose
-                # inode it saw under another name, is a pending create or move.
-                and os.path.normpath(os.path.dirname(path)) in known_dirs
-                and (st.st_ino, st.st_dev) not in known_inodes
-            ):
-                entries[path] = st
-        emitter._snapshot = _snapshot_from_entries(root, recursive, entries)
-
-    def _listdir(self, root: str | None) -> Iterator[os.DirEntry[str]]:
-        supported = self._supported
-        entries: list[os.DirEntry[str]] = []
-        with os.scandir(root) as it:
-            for entry in it:
-                try:
-                    if entry.is_dir():
-                        entries.append(entry)
-                        continue
-                except OSError:
-                    # Match DirectorySnapshot.walk, which suppresses stat errors
-                    # such as a looping symlink.
-                    continue
-                name = entry.name
-                if _is_lock_sidecar_name(name):
-                    continue
-                if _entry_suffix_lower(name) in supported:
-                    entries.append(entry)
-        return iter(entries)
+        emitter_class = functools.partial(PollingEmitter, stat=os.stat, listdir=_polling_listdir)
+        BaseObserver.__init__(self, cast("type[PollingEmitter]", emitter_class), timeout=timeout)
 
 
 def _create_observer(config: IndexingConfig) -> BaseObserver:
     if effective_watcher_backend(config) == "polling":
-        return _FilteredPollingObserver(config)
+        return _FilteredPollingObserver(timeout=config.watcher_poll_interval_ms / 1000.0)
     return Observer()
 
 
@@ -875,8 +768,6 @@ class FileWatcher:
         watches: dict[str, ObservedWatch] = {}
         try:
             observer = _create_observer(self._config)
-            if isinstance(observer, _FilteredPollingObserver):
-                observer.set_supported_extensions(handler._supported)
             for root in roots:
                 watches[str(root)] = observer.schedule(handler, str(root), recursive=True)
                 logger.info("Watching %s for changes", root)
@@ -1429,10 +1320,7 @@ class FileWatcher:
                 # Watchdog cannot change an Observer's implementation in place.
                 # Build and start the replacement first so a construction or
                 # scheduling failure leaves the old observer fully operational.
-                active_extensions = self._active_extensions(config)
                 replacement = _create_observer(config)
-                if isinstance(replacement, _FilteredPollingObserver):
-                    replacement.set_supported_extensions(active_extensions)
                 replacement_watches: dict[str, ObservedWatch] = {}
                 try:
                     for path in sorted(desired):
@@ -1476,7 +1364,7 @@ class FileWatcher:
                 self._watch_root_ids = root_ids
                 for path in recovered:
                     self._rescan_due.setdefault(Path(path), 0)
-                handler._supported = active_extensions
+                handler._supported = self._active_extensions(config)
                 self._config = config
                 self._recheck_wakeup.set()
                 logger.info("File watcher backend changed to: %s", desired_backend)
@@ -1517,8 +1405,6 @@ class FileWatcher:
                     self._rescan_due.setdefault(Path(path), 0)
             self._watch_root_ids = root_ids
             handler._supported = self._active_extensions(config)
-            if isinstance(observer, _FilteredPollingObserver):
-                observer.set_supported_extensions(handler._supported)
             self._config = config
             self._recheck_wakeup.set()
 
