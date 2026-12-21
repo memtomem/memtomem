@@ -2247,6 +2247,7 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
         db_path = cfg.storage.sqlite_path.expanduser()
         exists = db_path.exists()
     except (ConfigError, OSError, RuntimeError, ValueError) as exc:
+        state.pop("_active_db_tokenizer", None)
         click.secho(
             f"  Could not verify the saved index settings ({type(exc).__name__}). "
             "Check the configuration before rebuilding the keyword index.",
@@ -2267,13 +2268,23 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
         )
 
     effective = cfg.search.tokenizer
-    if exists:
-        state["_active_db_tokenizer"] = effective
-    if not exists or before == (str(db_path), effective):
+    if not exists:
+        state.pop("_active_db_tokenizer", None)
         return
 
     config_after = _config_file_bytes(_override_path)
-    if _UNREADABLE in (config_before, config_after) or config_after != config_before:
+    config_changed = _UNREADABLE in (config_before, config_after) or config_after != config_before
+    if config_changed:
+        # Another process changed or broke config.json while init waited, so do
+        # not emit a ``config set search.tokenizer`` uvx hint that would
+        # overwrite it; fall back to the plain reinstall hint (#4305).
+        state.pop("_active_db_tokenizer", None)
+    else:
+        state["_active_db_tokenizer"] = effective
+    if before == (str(db_path), effective):
+        return
+
+    if config_changed:
         retry = _cli_command(state, f"config set search.tokenizer {state['tokenizer']}")
         show = _cli_command(state, "config show")
         click.secho(
