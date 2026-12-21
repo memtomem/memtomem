@@ -102,10 +102,10 @@ generated heading and timestamp. A leading `## ` in the submission supplies
 the title just as it does when writing the entry.
 
 For a matching opening chunk below the cutoff, inspect the next indexed
-chunk in the same source. The fallback accepts the end of the file or a
-distinct level-one or level-two heading. It skips a continuation under
-the same heading or a subsection such as `### Exceptions`. This conservative
-rule can miss consecutive entries with the same title. Only candidates
+chunk in the same source. The fallback accepts the end of the indexed
+source or a new `## ` entry with the writer's `> created:` timestamp.
+A heading inside the body can start another chunk at any level. Without
+the timestamp, that chunk counts as a continuation. Only candidates
 already returned for the write are eligible. The reported score remains
 the actual SQLite score.
 

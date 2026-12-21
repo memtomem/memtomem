@@ -108,12 +108,15 @@ _DUPLICATE_DENSE_MIN = 0.85
 _DUPLICATE_PROBES = 8
 
 
+# Bounded chunking can move the heading into retrieval_context.
+_UNTAGGED_ENTRY_HEADER = re.compile(
+    r"(?:## [^\n]+\n\n)?> created: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+00:00\n\n"
+)
+
+
 def _matches_entry_body(stored: str, body: str) -> bool:
     """Match one stored chunk after the generated untagged entry header."""
-    # Bounded chunking can move the heading into retrieval_context.
-    header = re.match(
-        r"(?:## [^\n]+\n\n)?> created: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+00:00\n\n", stored
-    )
+    header = _UNTAGGED_ENTRY_HEADER.match(stored)
     return header is not None and stored[header.end() :] == body
 
 
@@ -122,9 +125,8 @@ async def _is_repost(storage: StorageBackend, chunk: Chunk, body: str) -> bool:
     if not body or not _matches_entry_body(chunk.content, body):
         return False
 
-    # A subsection or a split paragraph may continue the same entry. Inspect
-    # only the physical successor's heading, never expose it or use the
-    # visibility counts. An anchor lost to reindexing is inconclusive.
+    # Only inspect the physical successor for an entry boundary. An anchor
+    # lost to reindexing is inconclusive.
     windows = await storage.get_context_windows(
         chunk.metadata.source_file,
         [chunk.id],
@@ -141,11 +143,14 @@ async def _is_repost(storage: StorageBackend, chunk: Chunk, body: str) -> bool:
         return False
     if not window.after:
         return True
-    following = window.after[0].metadata.heading_hierarchy
+    # Even a new H1 or H2 can be part of the same submission. Look for
+    # the writer's timestamp at the start of the next entry.
+    following = window.after[0]
+    headings = following.metadata.heading_hierarchy
     return (
-        bool(following)
-        and following != chunk.metadata.heading_hierarchy
-        and following[-1].startswith(("# ", "## "))
+        bool(headings)
+        and headings[-1].startswith("## ")
+        and _UNTAGGED_ENTRY_HEADER.match(following.content) is not None
     )
 
 

@@ -202,23 +202,29 @@ class TestRealNeighboursAreReported:
         assert "(dense 0.80)" in warning
 
     @pytest.mark.asyncio
-    async def test_opening_section_alone_is_not_a_repost(self, stack):
+    @pytest.mark.parametrize(
+        "heading", ["# Exceptions", "## Exceptions", "### Exceptions", "## vecmarkALPHA"]
+    )
+    async def test_opening_section_alone_is_not_a_repost(self, stack, heading):
         comp, mem_dir = stack
-        # Keep the subheading in its own chunk even for this short fixture.
+        # Keep the internal heading in its own chunk even for this short fixture.
         comp.config.indexing.min_chunk_tokens = 0
         body = "Deploys bake five minutes before the next rollout."
-        longer = body + "\n\n### Exceptions\n\nEmergency fixes can go out immediately."
+        longer = body + f"\n\n{heading}\n\nEmergency fixes can go out immediately."
         await _add(comp, longer, title="vecmarkALPHA", file="first.md")
         assert await comp.storage.count_chunks_by_source(mem_dir / "first.md") == 2
         result = await _add(comp, body, title="vecmarkFAR", file="second.md")
         assert not _warned(result), result
 
     @pytest.mark.asyncio
-    async def test_next_entry_in_same_file_does_not_hide_a_repost(self, stack):
-        comp, _ = stack
+    @pytest.mark.parametrize("next_title", ["Stock", "vecmarkALPHA"])
+    async def test_next_entry_in_same_file_does_not_hide_a_repost(self, stack, next_title):
+        comp, mem_dir = stack
+        comp.config.indexing.min_chunk_tokens = 0
         body = "Deploys bake five minutes before the next rollout."
         await _add(comp, body, title="vecmarkALPHA", file="day.md")
-        await _add(comp, "Inventory is checked every Monday.", title="Stock", file="day.md")
+        await _add(comp, "Inventory is checked every Monday.", title=next_title, file="day.md")
+        assert await comp.storage.count_chunks_by_source(mem_dir / "day.md") == 2
         result = await _add(comp, body, title="vecmarkFAR", file="second.md")
         (warning,) = _warned(result)
         assert "(dense 0.80)" in warning
