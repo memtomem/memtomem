@@ -2216,67 +2216,43 @@ def _previous_fts_target() -> tuple[str, str] | None:
         return None
 
 
-def _same_database(a: Path, b: Path) -> bool:
-    """Whether two configured database paths name the same file."""
-    if str(a) == str(b):
-        return True
+#: ``_config_file_bytes`` result for a config file that exists but cannot be read.
+_UNREADABLE = object()
+
+
+def _config_file_bytes(path_of: Callable[[], Path]) -> bytes | object | None:
+    """config.json's raw bytes, ``None`` when absent, :data:`_UNREADABLE` on error."""
     try:
-        return a.exists() and b.exists() and os.path.samefile(a, b)
-    except OSError:
-        return False
+        return path_of().read_bytes()
+    except FileNotFoundError:
+        return None
+    except (OSError, RuntimeError):
+        return _UNREADABLE
 
 
 def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
     """Reconcile vectors first, then rebuild the keyword index search will read."""
     from memtomem.cli.config_cmd import _fresh_effective_config, _rebuild_fts
     from memtomem.config import _override_path
-    from memtomem.config_signature import build_fresh_config
     from memtomem.errors import ConfigError, EmbeddingDimensionMismatchError
 
-    def _cannot_verify(reason: str) -> None:
+    # The rebuild below acts on this snapshot after the vector-reset prompt,
+    # which can stay open indefinitely. Another process (``mm config set``, the
+    # web UI) may save config.json meanwhile and rebuild the index itself, so
+    # the file's bytes are captured before the snapshot is taken and compared
+    # before the rebuild (#4117).
+    config_before = _config_file_bytes(_override_path)
+    try:
+        cfg = _fresh_effective_config()
+        db_path = cfg.storage.sqlite_path.expanduser()
+        exists = db_path.exists()
+    except (ConfigError, OSError, RuntimeError, ValueError) as exc:
         click.secho(
-            f"  Could not verify the saved index settings ({reason}). "
+            f"  Could not verify the saved index settings ({type(exc).__name__}). "
             "Check the configuration before rebuilding the keyword index.",
             fg="yellow",
         )
-
-    def _load_effective():
-        try:
-            loaded = _fresh_effective_config()
-            path = loaded.storage.sqlite_path.expanduser()
-            return loaded, path, path.exists()
-        except (ConfigError, OSError, RuntimeError, ValueError) as exc:
-            _cannot_verify(type(exc).__name__)
-            return None
-
-    def _load_after_prompt():
-        # The tokenizer is taken from this read, so a config.json left
-        # unreadable (or removed) must not count as "every setting is default":
-        # strict for the file itself, tolerant like the read above for a
-        # rejected section.
-        try:
-            try:
-                loaded = build_fresh_config(
-                    migrate=False, strict_overrides=True, quiet=True, validate_profile=False
-                )
-            except ConfigError:
-                loaded = _fresh_effective_config()
-            path = loaded.storage.sqlite_path.expanduser()
-        except (ConfigError, OSError, RuntimeError, ValueError) as exc:
-            _cannot_verify(type(exc).__name__)
-            return None
-        if config_was_present and not config_file.exists():
-            _cannot_verify(f"{config_file.name} is missing")
-            return None
-        return loaded, path, path.exists()
-
-    config_file = _override_path()
-    initial = _load_effective()
-    if initial is None:
         return
-    config_was_present = config_file.exists()
-    cfg, db_path, exists = initial
-    before_prompt_tokenizer = cfg.search.tokenizer
 
     # An environment override can select a different store. Never offer to
     # reset one database and print recovery commands that would reset another.
@@ -2290,31 +2266,28 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
             fg="yellow",
         )
 
-    # Re-read after the prompt: another process (e.g. ``mm config set search.tokenizer``)
-    # may have updated config.json and rebuilt the keyword index while the prompt was
-    # open, so reusing the pre-prompt snapshot would overwrite it (#4117).
-    # It only supplies the tokenizer: the database stays the one chosen before
-    # the prompt. A storage section nulled out reads as defaults, which would
-    # otherwise aim the rebuild at ``~/.memtomem/memtomem.db``; a genuine path
-    # change is not init's to follow.
-    refreshed = _load_after_prompt()
-    if refreshed is None:
-        return
-    pinned_path = db_path
-    cfg, db_path, exists = refreshed
-    if not _same_database(pinned_path, db_path):
-        _cannot_verify("the database path changed while init was waiting")
-        return
-
     effective = cfg.search.tokenizer
-    if effective != before_prompt_tokenizer:
-        state["_reconciled_tokenizer"] = effective
     if exists:
         state["_active_db_tokenizer"] = effective
     if not exists or before == (str(db_path), effective):
         return
 
-    requested = effective if effective != before_prompt_tokenizer else state["tokenizer"]
+    config_after = _config_file_bytes(_override_path)
+    if _UNREADABLE in (config_before, config_after) or config_after != config_before:
+        retry = _cli_command(state, f"config set search.tokenizer {state['tokenizer']}")
+        show = _cli_command(state, "config show")
+        click.secho(
+            "  The configuration changed while init was waiting, so the keyword (FTS) "
+            "index was not rebuilt. Keyword search may miss notes until it is.",
+            fg="yellow",
+        )
+        click.secho(
+            f"  To rebuild it for the tokenizer this run selected, run '{retry}'. "
+            f"To keep a tokenizer saved meanwhile instead, use the value '{show}' reports.",
+            fg="yellow",
+        )
+        return
+
     if before is None:
         click.echo(
             f"  Search tokenizer: unknown (the previous config was unreadable) -> {effective}."
@@ -2323,10 +2296,10 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
     try:
         _rebuild_fts(
             cfg,
-            requested=requested,
+            requested=state["tokenizer"],
             effective=effective,
             during_init=True,
-            retry_command=_cli_command(state, f"config set search.tokenizer {requested}"),
+            retry_command=_cli_command(state, f"config set search.tokenizer {state['tokenizer']}"),
             fallback_step=_fts_fallback_recovery_step(state, effective),
         )
     except EmbeddingDimensionMismatchError:
@@ -3712,10 +3685,7 @@ def _write_config_and_summary(
         click.echo(f"  Providers:  {len(provider_dirs)} folder(s) added")
     ns_label = "auto" if state["enable_auto_ns"] else "manual"
     click.echo(f"  Namespace:  {ns_label} (default: {state['default_ns']})")
-    # A concurrent ``mm config set`` during the reset prompt can leave a different
-    # tokenizer in effect (#4117); report the one the index was reconciled to.
-    shown_tokenizer = state.get("_reconciled_tokenizer", state["tokenizer"])
-    click.echo(f"  Search:     top_k={state['top_k']}, tokenizer={shown_tokenizer}")
+    click.echo(f"  Search:     top_k={state['top_k']}, tokenizer={state['tokenizer']}")
     click.echo(f"  Decay:      {'on' if state['decay_enabled'] else 'off'}")
     # Install-line label is derived from the profile so the uvx case is
     # visible in the summary instead of being lumped into the generic

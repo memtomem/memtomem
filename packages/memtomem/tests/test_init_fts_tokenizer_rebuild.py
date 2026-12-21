@@ -1093,32 +1093,38 @@ def test_uvx_missing_korean_without_existing_db_keeps_init_hint(
 
 
 # ---------------------------------------------------------------------------
-# 7. Concurrent tokenizer update while the embedding-reset prompt is open (#4117)
+# 7. config.json changed while the embedding-reset prompt is open (#4117)
 # ---------------------------------------------------------------------------
 
+CHANGED_WHILE_WAITING = "The configuration changed while init was waiting"
 
-def _run_during_reset_prompt(monkeypatch: pytest.MonkeyPatch, action) -> None:
-    """Invoke ``action`` once when the interactive vector-reset prompt opens."""
+
+def _run_during_reset_prompt(monkeypatch: pytest.MonkeyPatch, action) -> list[bool]:
+    """Invoke ``action`` once when the interactive vector-reset prompt opens.
+
+    Returns a list that holds ``True`` once ``action`` has returned: the
+    prompt's caller turns any exception into a warning, so a test must check
+    that the action really completed.
+    """
     import click
 
     real_confirm = click.confirm
-    fired: list[bool] = []
+    started: list[bool] = []
+    completed: list[bool] = []
 
     def _confirm(text: str, *args, **kwargs):
-        if "vector index now?" in text and not fired:
-            fired.append(True)
+        if "vector index now?" in text and not started:
+            started.append(True)
             action()
+            completed.append(True)
         return real_confirm(text, *args, **kwargs)
 
     monkeypatch.setattr(click, "confirm", _confirm)
+    return completed
 
 
 def _run_mm_subprocess(home: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    """Run ``mm`` in a separate process with ``home``'s isolated environment.
-
-    Returns the result instead of asserting on it: this runs inside the reset
-    prompt, whose exception handler would turn a failed assertion into a warning.
-    """
+    """Run ``mm`` in a separate process with ``home``'s isolated environment."""
     env = dict(os.environ)
     env["HOME"] = str(home)
     env["USERPROFILE"] = str(home)
@@ -1132,10 +1138,10 @@ def _run_mm_subprocess(home: Path, *args: str) -> subprocess.CompletedProcess[st
     )
 
 
-def _assert_ran_once(runs: list[subprocess.CompletedProcess[str]]) -> None:
-    assert len(runs) == 1
-    res = runs[0]
-    assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+def _saved_effective_tokenizer() -> str:
+    from memtomem.cli.config_cmd import _fresh_effective_config
+
+    return _fresh_effective_config().search.tokenizer
 
 
 def _summary_search_line(output: str) -> str:
@@ -1145,154 +1151,103 @@ def _summary_search_line(output: str) -> str:
     return rows[0]
 
 
-def _saved_effective_tokenizer() -> str:
-    from memtomem.cli.config_cmd import _fresh_effective_config
+def _onnx_store(home: Path, db: Path | None = None, *, tokenizer: str) -> Store:
+    """A store stamped ``onnx/384`` whose index is built with ``tokenizer``.
 
-    return _fresh_effective_config().search.tokenizer
+    ``mm init --preset minimal`` over it then asks whether to reset the
+    vector index — the prompt these tests act under."""
+    store = _minimal_store_with_notes(home, db)
+    assert store.init("--preset", "english").exit_code == 0
+    assert _mm("embedding-reset", "--mode", "apply-current", "--yes").exit_code == 0
+    assert store.stored_dimension() == 384
+    assert _mm("config", "set", "search.tokenizer", tokenizer).exit_code == 0
+    return store
 
 
-class TestConcurrentUpdateDuringResetPrompt:
-    """Another process changing ``search.tokenizer`` while ``mm init`` waits on
-    the vector-reset prompt must not be overwritten by a stale pre-prompt
-    config snapshot (#4117)."""
+def _init_minimal_kiwipiepy(store: Store):
+    """``mm init`` writing kiwipiepy; the user declines the vector reset."""
+    return store.init(
+        "--preset",
+        "minimal",
+        "--tokenizer",
+        "kiwipiepy",
+        input=f"{store.memory_dir}\n3\nn\n",
+    )
 
-    def test_concurrent_config_set_back_to_previous_skips_stale_rebuild(
-        self,
-        home: Path,
-        monkeypatch: pytest.MonkeyPatch,
-        onnx_extra: None,
+
+class TestConfigChangedDuringResetPrompt:
+    """``mm init`` rebuilds the keyword index after the vector-reset prompt.
+    If config.json changed while that prompt was open, the configuration the
+    rebuild was planned from is stale: init must not rebuild, and must say how
+    to rebuild (#4117)."""
+
+    def test_unchanged_config_rebuilds_the_index(
+        self, home: Path, monkeypatch: pytest.MonkeyPatch, onnx_extra: None
     ) -> None:
         monkeypatch.setattr("memtomem.cli.init_cmd._isatty", lambda: True)
-        store = _minimal_store_with_notes(home)
-        assert store.init("--preset", "english").exit_code == 0
-        assert _mm("embedding-reset", "--mode", "apply-current", "--yes").exit_code == 0
-        assert store.stored_dimension() == 384
-        assert _mm("config", "set", "search.tokenizer", "unicode61").exit_code == 0
-        assert _bm25_hits(QUERY_GATEWAY) == 1
+        store = _onnx_store(home, tokenizer="unicode61")
+        completed = _run_during_reset_prompt(monkeypatch, lambda: None)
 
-        runs: list[subprocess.CompletedProcess[str]] = []
-        _run_during_reset_prompt(
-            monkeypatch,
-            lambda: runs.append(
-                _run_mm_subprocess(home, "config", "set", "search.tokenizer", "unicode61")
-            ),
-        )
+        result = _init_minimal_kiwipiepy(store)
 
-        # Init writes kiwipiepy, prompts for 384d -> 0d reset, and user declines.
-        result = store.init(
-            "--preset",
-            "minimal",
-            "--tokenizer",
-            "kiwipiepy",
-            input=f"{store.memory_dir}\n3\nn\n",
-        )
-
-        _assert_ran_once(runs)
+        assert completed == [True]
         assert result.exit_code == 0, result.output
-        assert _saved_effective_tokenizer() == "unicode61"
-        assert _summary_search_line(result.output) == "Search:     top_k=10, tokenizer=unicode61"
-        assert REBUILT not in result.output
-        assert store.search_hits(QUERY_GATEWAY) == 1
-        assert store.search_hits(QUERY_HEARD) == 0
-
-    def test_concurrent_config_set_to_another_tokenizer_rebuilds_current_config(
-        self,
-        home: Path,
-        monkeypatch: pytest.MonkeyPatch,
-        onnx_extra: None,
-    ) -> None:
-        monkeypatch.setattr("memtomem.cli.init_cmd._isatty", lambda: True)
-        store = _minimal_store_with_notes(home)
-        assert store.init("--preset", "korean").exit_code == 0
-        assert _mm("embedding-reset", "--mode", "apply-current", "--yes").exit_code == 0
-        assert store.stored_dimension() == 384
-        assert _mm("config", "set", "search.tokenizer", "kiwipiepy").exit_code == 0
+        assert CHANGED_WHILE_WAITING not in result.output
+        assert f"{REBUILT} kiwipiepy ({len(NOTES)} chunks)." in result.output
         assert _bm25_hits(QUERY_HEARD) == 1
 
-        # Point config.json at a separate database so ``before`` differs from ``store.db``.
-        other = Store(home, home / "data" / "other.db")
-        assert other.init("--preset", "minimal").exit_code == 0
+    def test_concurrent_config_set_survives_and_the_printed_command_rebuilds(
+        self, home: Path, monkeypatch: pytest.MonkeyPatch, onnx_extra: None
+    ) -> None:
+        """The issue's case: ``mm config set search.tokenizer`` in another
+        process while init waits. Its tokenizer and its rebuild stand; init
+        prints a command that rebuilds for the tokenizer init selected."""
+        import click
 
+        monkeypatch.setattr("memtomem.cli.init_cmd._isatty", lambda: True)
+        store = _onnx_store(home, tokenizer="unicode61")
         runs: list[subprocess.CompletedProcess[str]] = []
-        _run_during_reset_prompt(
+        completed = _run_during_reset_prompt(
             monkeypatch,
             lambda: runs.append(
                 _run_mm_subprocess(home, "config", "set", "search.tokenizer", "unicode61")
             ),
         )
 
-        result = store.init(
-            "--preset",
-            "minimal",
-            "--tokenizer",
-            "kiwipiepy",
-            input=f"{store.memory_dir}\n3\nn\n",
-        )
+        result = _init_minimal_kiwipiepy(store)
 
-        _assert_ran_once(runs)
+        assert completed == [True]
+        assert len(runs) == 1
+        assert runs[0].returncode == 0, f"stdout:\n{runs[0].stdout}\nstderr:\n{runs[0].stderr}"
+        assert f"{REBUILT} unicode61" in runs[0].stdout
         assert result.exit_code == 0, result.output
-        assert _saved_effective_tokenizer() == "unicode61"
-        assert _summary_search_line(result.output) == "Search:     top_k=10, tokenizer=unicode61"
-        assert f"{REBUILT} unicode61 ({len(NOTES)} chunks)." in result.output
-        assert "not the requested" not in result.output
-        assert store.search_hits(QUERY_GATEWAY) == 1
-        assert store.search_hits(QUERY_HEARD) == 0
-
-    def test_unreadable_config_after_prompt_aborts_rebuild_safely(
-        self,
-        home: Path,
-        monkeypatch: pytest.MonkeyPatch,
-        onnx_extra: None,
-    ) -> None:
-        from memtomem import config_signature
-
-        monkeypatch.setattr("memtomem.cli.init_cmd._isatty", lambda: True)
-        store = _minimal_store_with_notes(home)
-        assert store.init("--preset", "english").exit_code == 0
-        assert _mm("embedding-reset", "--mode", "apply-current", "--yes").exit_code == 0
-        assert _mm("config", "set", "search.tokenizer", "unicode61").exit_code == 0
-        before_terms = store.fts_terms()
-
-        real_build = config_signature.build_fresh_config
-        fail_next = [False]
-
-        def _build_or_fail(**kwargs):
-            # Fail only the post-prompt re-read; later readers in init stay real.
-            if fail_next[0]:
-                fail_next[0] = False
-                raise PermissionError("simulated post-prompt config failure")
-            return real_build(**kwargs)
-
-        monkeypatch.setattr(config_signature, "build_fresh_config", _build_or_fail)
-        _run_during_reset_prompt(monkeypatch, lambda: fail_next.__setitem__(0, True))
-
-        result = store.init(
-            "--preset",
-            "minimal",
-            "--tokenizer",
-            "kiwipiepy",
-            input=f"{store.memory_dir}\n3\nn\n",
-        )
-
-        assert result.exit_code == 0, result.output
-        assert "Could not verify the saved index settings (PermissionError)" in result.output
+        assert CHANGED_WHILE_WAITING in result.output
         assert REBUILT not in result.output
-        assert store.fts_terms() == before_terms
+        assert _saved_effective_tokenizer() == "unicode61"
+        assert _bm25_hits(QUERY_GATEWAY) == 1
+        assert _bm25_hits(QUERY_HEARD) == 0
+
+        plain = " ".join(click.unstyle(result.output).split())
+        retry = "mm config set search.tokenizer kiwipiepy"
+        assert f"To rebuild it for the tokenizer this run selected, run '{retry}'." in plain
+        assert "use the value 'mm config show' reports." in plain
+        assert _mm("config", "show").exit_code == 0
+        rerun = _mm(*retry.split()[1:])
+        assert rerun.exit_code == 0, rerun.output
+        assert f"{REBUILT} kiwipiepy ({len(NOTES)} chunks)." in rerun.output
+        assert _bm25_hits(QUERY_HEARD) == 1
 
     @pytest.mark.parametrize("change", ["malformed", "deleted", "null_storage", "path_switch"])
-    def test_config_changed_under_prompt_rebuilds_neither_database(
+    def test_changed_config_rebuilds_neither_database(
         self,
         home: Path,
         monkeypatch: pytest.MonkeyPatch,
         onnx_extra: None,
         change: str,
     ) -> None:
-        """The rebuild stays pinned to the database chosen before the prompt.
-
-        A ``config.json`` deleted, malformed or stripped of its storage section
-        reads as defaults, and a genuine path switch names another store: each
-        would aim the rebuild at the default ``~/.memtomem/memtomem.db`` instead
-        of the database init configured. Neither may be rebuilt."""
+        """A config.json deleted, malformed or stripped of its storage section
+        reads as defaults, and a path switch names another store: each would
+        aim a re-read rebuild at the default ``~/.memtomem/memtomem.db``."""
         monkeypatch.setattr("memtomem.cli.init_cmd._isatty", lambda: True)
         store = _minimal_store_with_notes(home)
         # A kiwipiepy-built database at the default path: a unicode61 rebuild
@@ -1325,44 +1280,34 @@ class TestConcurrentUpdateDuringResetPrompt:
                     data["search"]["tokenizer"] = "unicode61"
                 config_file.write_text(json.dumps(data), encoding="utf-8")
 
-        _run_during_reset_prompt(monkeypatch, _change)
+        completed = _run_during_reset_prompt(monkeypatch, _change)
 
-        result = store.init(
-            "--preset",
-            "minimal",
-            "--tokenizer",
-            "kiwipiepy",
-            input=f"{store.memory_dir}\n3\nn\n",
-        )
+        result = _init_minimal_kiwipiepy(store)
 
-        reason = {
-            "malformed": "JSONDecodeError",
-            "deleted": "config.json is missing",
-        }.get(change, "the database path changed while init was waiting")
+        assert completed == [True]
         assert result.exit_code == 0, result.output
-        assert f"Could not verify the saved index settings ({reason})" in result.output
+        assert CHANGED_WHILE_WAITING in result.output
         assert REBUILT not in result.output
         assert default.fts_terms() == default_terms
         assert store.fts_terms() == store_terms
 
     @pytest.mark.parametrize("change", ["malformed", "deleted"])
-    def test_unreadable_config_under_prompt_keeps_the_default_database(
+    @pytest.mark.parametrize("built_with", ["kiwipiepy", "unicode61"])
+    def test_changed_config_keeps_the_default_database(
         self,
         home: Path,
         monkeypatch: pytest.MonkeyPatch,
         onnx_extra: None,
         change: str,
+        built_with: str,
     ) -> None:
-        """When init's database *is* the default path, the path pin cannot tell
-        a config.json left unreadable from one that really reverted to
-        defaults: its unicode61 default must not replace the kiwipiepy index."""
+        """Init's database *is* the default path, so a re-read falling back to
+        defaults would name the same file: a kiwipiepy index would be rebuilt
+        with the default unicode61. Built with unicode61, the rebuild init
+        planned (to kiwipiepy) is the one skipped."""
         monkeypatch.setattr("memtomem.cli.init_cmd._isatty", lambda: True)
-        store = _minimal_store_with_notes(home, home / ".memtomem" / "memtomem.db")
-        assert store.init("--preset", "english").exit_code == 0
-        assert _mm("embedding-reset", "--mode", "apply-current", "--yes").exit_code == 0
-        assert _mm("config", "set", "search.tokenizer", "kiwipiepy").exit_code == 0
+        store = _onnx_store(home, home / ".memtomem" / "memtomem.db", tokenizer=built_with)
         store_terms = store.fts_terms()
-        assert "게이트웨이 는" in " ".join(store_terms.values())
 
         config_file = home / ".memtomem" / "config.json"
 
@@ -1372,95 +1317,71 @@ class TestConcurrentUpdateDuringResetPrompt:
             else:
                 config_file.unlink()
 
-        _run_during_reset_prompt(monkeypatch, _change)
+        completed = _run_during_reset_prompt(monkeypatch, _change)
 
-        result = store.init(
-            "--preset",
-            "minimal",
-            "--tokenizer",
-            "kiwipiepy",
-            input=f"{store.memory_dir}\n3\nn\n",
-        )
+        result = _init_minimal_kiwipiepy(store)
 
-        reason = "JSONDecodeError" if change == "malformed" else "config.json is missing"
+        assert completed == [True]
         assert result.exit_code == 0, result.output
-        assert f"Could not verify the saved index settings ({reason})" in result.output
+        # Nothing to rebuild when init kept the tokenizer, so nothing to report.
+        assert (CHANGED_WHILE_WAITING in result.output) == (built_with == "unicode61")
         assert REBUILT not in result.output
         assert store.fts_terms() == store_terms
 
-    def test_rejected_unrelated_section_under_prompt_still_rebuilds(
-        self,
-        home: Path,
-        monkeypatch: pytest.MonkeyPatch,
-        onnx_extra: None,
+    @pytest.mark.skipif(
+        sys.platform == "win32" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+        reason="needs POSIX permissions that bind the current user",
+    )
+    def test_unreadable_config_after_prompt_does_not_rebuild(
+        self, home: Path, monkeypatch: pytest.MonkeyPatch, onnx_extra: None
     ) -> None:
-        """A section rejected by validation is tolerated, as before the prompt:
-        it says nothing about the tokenizer or the database, so the rebuild
-        init owes the requested tokenizer still runs."""
         monkeypatch.setattr("memtomem.cli.init_cmd._isatty", lambda: True)
-        store = _minimal_store_with_notes(home)
-        assert store.init("--preset", "english").exit_code == 0
-        assert _mm("embedding-reset", "--mode", "apply-current", "--yes").exit_code == 0
-        assert _mm("config", "set", "search.tokenizer", "unicode61").exit_code == 0
-
+        store = _onnx_store(home, tokenizer="unicode61")
+        store_terms = store.fts_terms()
         config_file = home / ".memtomem" / "config.json"
+        real_bytes = []
 
-        def _reject_embedding_section() -> None:
-            data = json.loads(config_file.read_text(encoding="utf-8"))
-            # E5 caps max_sequence_tokens at 512, so the section is rejected.
-            data["embedding"] = {
-                "provider": "onnx",
-                "model": "multilingual-e5-small",
-                "dimension": 384,
-                "max_sequence_tokens": 2048,
-            }
-            config_file.write_text(json.dumps(data), encoding="utf-8")
+        def _make_unreadable() -> None:
+            real_bytes.append(config_file.read_bytes())
+            config_file.chmod(0)
 
-        _run_during_reset_prompt(monkeypatch, _reject_embedding_section)
+        completed = _run_during_reset_prompt(monkeypatch, _make_unreadable)
 
-        result = store.init(
-            "--preset",
-            "minimal",
-            "--tokenizer",
-            "kiwipiepy",
-            input=f"{store.memory_dir}\n3\nn\n",
-        )
+        try:
+            result = _init_minimal_kiwipiepy(store)
+        finally:
+            config_file.chmod(0o600)
 
+        assert completed == [True]
+        assert config_file.read_bytes() == real_bytes[0]
         assert result.exit_code == 0, result.output
-        assert "Could not verify the saved index settings" not in result.output
-        assert f"{REBUILT} kiwipiepy ({len(NOTES)} chunks)." in result.output
-        assert "게이트웨이 는" in " ".join(store.fts_terms().values())
+        assert CHANGED_WHILE_WAITING in result.output
+        assert REBUILT not in result.output
+        assert store.fts_terms() == store_terms
 
     @pytest.mark.parametrize("content", [b"[]", b"null", b"\xff\xfe{}"])
-    def test_non_object_config_under_prompt_keeps_the_summary(
+    def test_non_object_config_keeps_the_summary(
         self,
         home: Path,
         monkeypatch: pytest.MonkeyPatch,
         onnx_extra: None,
         content: bytes,
     ) -> None:
-        """A ``config.json`` replaced by a JSON array, ``null`` or bytes that
-        are not UTF-8 during the prompt must not crash the completion summary."""
+        """A config.json replaced by a JSON array, ``null`` or bytes that are
+        not UTF-8 during the prompt must not crash the completion summary."""
         monkeypatch.setattr("memtomem.cli.init_cmd._isatty", lambda: True)
-        store = _minimal_store_with_notes(home)
-        assert store.init("--preset", "english").exit_code == 0
-        assert _mm("embedding-reset", "--mode", "apply-current", "--yes").exit_code == 0
-        assert _mm("config", "set", "search.tokenizer", "unicode61").exit_code == 0
+        store = _onnx_store(home, tokenizer="unicode61")
         store_terms = store.fts_terms()
 
         config_file = home / ".memtomem" / "config.json"
-        _run_during_reset_prompt(monkeypatch, lambda: config_file.write_bytes(content))
+        completed = _run_during_reset_prompt(monkeypatch, lambda: config_file.write_bytes(content))
 
-        result = store.init(
-            "--preset",
-            "minimal",
-            "--tokenizer",
-            "kiwipiepy",
-            input=f"{store.memory_dir}\n3\nn\n",
-        )
+        result = _init_minimal_kiwipiepy(store)
 
+        assert completed == [True]
         assert result.exit_code == 0, result.output
         assert result.exception is None
         assert _summary_search_line(result.output) == "Search:     top_k=10, tokenizer=kiwipiepy"
+        assert CHANGED_WHILE_WAITING in result.output
         assert REBUILT not in result.output
         assert store.fts_terms() == store_terms
