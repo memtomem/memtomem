@@ -2089,12 +2089,13 @@ class FileWatcher:
                 return file_path
         except TimeoutError as exc:
             # #1587: a CRUD span or ``memory-migrate`` held this file's sidecar
-            # past the bounded acquire budget; #4296/#4299: an unlocked
-            # missing-parent pass saw the source reappear or failed to stat it.
-            # The change is NOT lost — return the path so ``_process_events``
-            # retries it next debounce window (the debounce interval is the
-            # natural backoff). Warn, not error: this is expected contention
-            # or a transient refusal, not a permanent failure.
+            # past the bounded acquire budget, (#4037) its directory was removed
+            # and recreated while the lock was being taken, or (#4296/#4299) an
+            # unlocked missing-parent pass saw the source reappear or failed to
+            # stat it. The change is NOT lost — return the path so
+            # ``_process_events`` schedules a retry with exponential backoff and
+            # jitter. Warn, not error: this is expected contention or a
+            # transient refusal, not a permanent failure.
             detail = str(exc)
             if detail and exc.__cause__ is not None:
                 detail = f"{detail} ({exc.__cause__})"
