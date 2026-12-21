@@ -45,9 +45,70 @@ Private module — not part of the public API surface.
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import functools
 import logging
+import threading
+from collections.abc import Callable, Coroutine
+from dataclasses import dataclass
+from typing import Any, Generic, ParamSpec, TypeVar, cast
+
+import anyio
 
 logger = logging.getLogger(__name__)
+
+_P = ParamSpec("_P")
+_T = TypeVar("_T")
+_ABANDONED = object()
+
+
+@dataclass(frozen=True, slots=True)
+class SettledOutcome(Generic[_T]):
+    """Outcome of settling an async call under cancellation shield."""
+
+    value: _T | None
+    error: BaseException | None
+    cancelled: asyncio.CancelledError | None
+
+    @property
+    def ok(self) -> bool:
+        return self.error is None
+
+
+async def settle_async_outcome(
+    what: str,
+    coro: Coroutine[Any, Any, _T],
+) -> SettledOutcome[_T]:
+    """Run *coro* in a shielded child task so neither anyio nor Task.cancel() aborts it.
+
+    Captures any worker failure alongside the first caught
+    :class:`asyncio.CancelledError`, rather than letting cancellation discard the
+    error, so callers that must record fallback state when compensation fails can
+    still observe ``outcome.error`` before propagating cancellation.
+    """
+    cancelled: asyncio.CancelledError | None = None
+    with anyio.CancelScope(shield=True):
+        task = asyncio.create_task(coro)
+        while True:
+            try:
+                await asyncio.shield(task)
+                break
+            except asyncio.CancelledError as exc:
+                if cancelled is None:
+                    cancelled = exc
+                if task.done():
+                    break
+            except BaseException:
+                # Task settled with a failure — read via task.exception() below.
+                break
+    if task.cancelled():
+        err: BaseException = cancelled if cancelled is not None else asyncio.CancelledError()
+        return SettledOutcome(value=None, error=err, cancelled=cancelled)
+    error = task.exception()
+    if error is not None:
+        logger.debug("%s failed while settling", what, exc_info=error)
+        return SettledOutcome(value=None, error=error, cancelled=cancelled)
+    return SettledOutcome(value=task.result(), error=None, cancelled=cancelled)
 
 
 async def settle_shielded_result(
@@ -162,3 +223,73 @@ async def settle_shielded(future: asyncio.Future, *, what: str) -> None:
                 "%s failed while settling a cancellation — cancellation wins", what, exc_info=True
             )
         raise cancelled
+
+
+async def _run_thread_settled(
+    what: str,
+    fn: Callable[_P, _T],
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    *,
+    drop_if_queued: bool,
+) -> tuple[_T, asyncio.CancelledError | None]:
+    """Run *fn* in the default executor and shield a running call from cancellation (#4038).
+
+    A worker thread cannot be interrupted: cancelling ``asyncio.to_thread``
+    unwinds the caller's lock span immediately while the thread is still writing.
+    This helper keeps awaiting the executor future inside a shielded ``anyio``
+    scope (suppressing repeated loop-cycle cancellations) until the thread exits,
+    then returns ``(result, first_cancellation)`` so the caller can perform
+    post-write bookkeeping inside the lock before propagating cancellation.
+
+    When *drop_if_queued* is true, a call cancelled before the worker enters
+    *fn* is dropped and ``CancelledError`` propagates once the queued task
+    reaches a thread. When *fn* fails while settling a cancellation, the
+    failure is logged and ``CancelledError`` propagates.
+    """
+    abandoned = threading.Event() if drop_if_queued else None
+
+    def run() -> tuple[_T] | object:
+        if abandoned is not None and abandoned.is_set():
+            return _ABANDONED
+        return (fn(*args, **kwargs),)
+
+    # ``asyncio.to_thread`` carries the caller's contextvars; keep that.
+    ctx = contextvars.copy_context()
+    future = asyncio.get_running_loop().run_in_executor(None, functools.partial(ctx.run, run))
+    try:
+        outcome = await asyncio.shield(future)
+    except asyncio.CancelledError as exc:
+        if abandoned is not None:
+            abandoned.set()
+        # The MCP runtime cancels through an anyio scope, which repeats the
+        # cancel on every loop cycle; shielding here prevents spinning.
+        with anyio.CancelScope(shield=True):
+            settled, _repeat = await settle_shielded_result(future, what=what)
+        if settled is None or settled is _ABANDONED:
+            raise
+        return cast(tuple[_T], settled)[0], exc
+    return cast(tuple[_T], outcome)[0], None
+
+
+async def settle_thread_write(
+    what: str, fn: Callable[_P, _T], /, *args: _P.args, **kwargs: _P.kwargs
+) -> tuple[_T, asyncio.CancelledError | None]:
+    """Run a locked forward write on a thread; cancel waits if already running (#4038, #4066).
+
+    Drops work that is still queued in the executor when cancelled. Returns
+    ``(result, cancelled)`` when *fn* completed (even if *fn* returned ``None``).
+    """
+    return await _run_thread_settled(what, fn, args, kwargs, drop_if_queued=True)
+
+
+async def drain_thread_write(
+    what: str, fn: Callable[_P, _T], /, *args: _P.args, **kwargs: _P.kwargs
+) -> tuple[_T, asyncio.CancelledError | None]:
+    """Run a locked rollback write on a thread, draining even if queued (#4038).
+
+    Unlike :func:`settle_thread_write`, a queued rollback is never dropped on
+    cancellation so an already-landed forward write is still undone before the
+    lock is released.
+    """
+    return await _run_thread_settled(what, fn, args, kwargs, drop_if_queued=False)

@@ -643,6 +643,16 @@ async def import_chunks(
     matches = _scoped_matches(
         parsed, initial_rows, trust_ids=is_self_export, duplicate=on_conflict == "duplicate"
     )
+    existing_preserved_ids: set[UUID] = set()
+    if preserve_ids and on_conflict != "duplicate":
+        missing_candidates = [
+            UUID(bid)
+            for (_, bid), match in zip(parsed, matches)
+            if match is None and bid and UUID(bid) not in initial_chunks
+        ]
+        if missing_candidates:
+            existing_preserved_ids = set(await storage.get_chunks_batch(missing_candidates))
+        existing_preserved_ids.update(initial_chunks)
     to_upsert, newly_imported = [], []
     landed: dict[str, UUID] = {}
     updated = conflict_skipped = 0
@@ -676,7 +686,7 @@ async def import_chunks(
         else:
             if preserve_ids and bid and on_conflict != "duplicate":
                 candidate = UUID(bid)
-                if candidate not in written_ids and not await storage.get_chunks_batch([candidate]):
+                if candidate not in written_ids and candidate not in existing_preserved_ids:
                     chunk.id = candidate
             newly_imported.append(chunk)
         if chunk.id in written_ids:

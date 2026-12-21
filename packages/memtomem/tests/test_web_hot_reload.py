@@ -357,6 +357,58 @@ async def test_patch_supported_extensions_reaches_the_watcher(
     assert watcher._queue.get_nowait() == home / new_file
 
 
+async def test_patch_to_an_empty_fragment_list_removes_the_extension_override(
+    home: Path, app, client: AsyncClient
+):
+    """Reset on a field whose fragment value is ``[]`` sends that ``[]`` (#4110)."""
+    _write_fragment(home, "extensions.json", {"indexing": {"supported_extensions": []}})
+    cfg = _write_config(
+        home, {"indexing": {"supported_extensions": [".md"], "max_chunk_tokens": 700}}
+    )
+    app.state.config = _hot_reload._build_fresh_config()
+    app.state.config_signature = _hot_reload.current_signature()
+    defaults = (await client.get("/api/config/defaults")).json()["indexing"]
+    assert defaults["supported_extensions"] == []
+
+    resp = await client.patch(
+        "/api/config?persist=true",
+        json={"indexing": {"supported_extensions": defaults["supported_extensions"]}},
+    )
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["rejected"] == []
+    saved = json.loads(cfg.read_text(encoding="utf-8"))["indexing"]
+    assert "supported_extensions" not in saved
+    assert saved["max_chunk_tokens"] == 700
+    assert app.state.config.indexing.supported_extensions == frozenset()
+
+
+@pytest.mark.parametrize(
+    ("fragment", "persist"),
+    [([".go"], "true"), (None, "true"), ([], "false")],
+    ids=["other fragment value", "no fragment", "not saved"],
+)
+async def test_patch_still_rejects_a_new_empty_extension_list(
+    home: Path, app, client: AsyncClient, fragment: list[str] | None, persist: str
+):
+    if fragment is not None:
+        _write_fragment(home, "extensions.json", {"indexing": {"supported_extensions": fragment}})
+    cfg = _write_config(home, {"indexing": {"supported_extensions": [".md"]}})
+    app.state.config = _hot_reload._build_fresh_config()
+    app.state.config_signature = _hot_reload.current_signature()
+
+    resp = await client.patch(
+        f"/api/config?persist={persist}", json={"indexing": {"supported_extensions": []}}
+    )
+
+    assert resp.json()["rejected"] == [
+        "indexing.supported_extensions: at least one extension is required"
+    ]
+    saved = json.loads(cfg.read_text(encoding="utf-8"))["indexing"]
+    assert saved["supported_extensions"] == [".md"]
+    assert app.state.config.indexing.supported_extensions == {".md"}
+
+
 async def test_patch_keeps_the_watcher_on_a_config_reloaded_during_the_rebuild(
     home: Path, app, client: AsyncClient
 ):
@@ -2149,6 +2201,184 @@ def test_system_module_exposes_renamed_lock():
     # The old name is intentionally removed — fail loudly if someone
     # re-adds an alias pointing at the same lock (splits guarantees).
     assert not hasattr(system, "_config_patch_lock")
+
+
+# ---------------------------------------------------------------------------
+# Issue #3994 — PATCH rerank validation vs concurrent GET /api/config reload
+# ---------------------------------------------------------------------------
+
+
+def _make_fake_reranker_factory():
+    """Return a ``(factory, created)`` pair tracking closed reranker stubs."""
+    created: list[SimpleNamespace] = []
+
+    def fake_create_reranker(_cfg):
+        inst = SimpleNamespace(closed=False)
+
+        async def _close():
+            inst.closed = True
+
+        inst.close = _close
+        created.append(inst)
+        return inst
+
+    return fake_create_reranker, created
+
+
+async def test_patch_rerank_retries_when_get_reloads_config_during_validation(
+    home: Path, app, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+):
+    """A GET /api/config reload during reranker validation must not leave
+    PATCH mutating, reporting, and saving the stale pre-reload config object.
+    """
+    import memtomem.web.routes.system as _sys_routes
+
+    _write_config(home, {"search": {"default_top_k": 10}, "rerank": {"enabled": False}})
+    app.state.config = _hot_reload._build_fresh_config()
+    app.state.config_signature = _hot_reload.current_signature()
+
+    fake_create_reranker, created = _make_fake_reranker_factory()
+    calls = 0
+
+    async def fake_validate(_reranker):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            _write_config(home, {"search": {"default_top_k": 42}, "rerank": {"enabled": False}})
+            get_resp = await client.get("/api/config")
+            assert get_resp.status_code == 200
+
+    monkeypatch.setattr(_sys_routes, "create_reranker", fake_create_reranker)
+    monkeypatch.setattr(_sys_routes, "_validate_reranker_ready", fake_validate)
+
+    resp = await client.patch("/api/config?persist=true", json={"rerank": {"enabled": True}})
+    assert resp.status_code == 200, resp.text
+
+    assert calls == 2
+    assert len(created) == 2
+    assert created[0].closed is True
+    assert created[1].closed is False
+
+    assert app.state.config.search.default_top_k == 42
+    assert app.state.config.rerank.enabled is True
+    on_disk = json.loads((home / ".memtomem" / "config.json").read_text(encoding="utf-8"))
+    assert on_disk["search"]["default_top_k"] == 42
+    assert on_disk["rerank"]["enabled"] is True
+
+    app.state.search_pipeline.swap_reranker.assert_awaited_once()
+    swapped_reranker = app.state.search_pipeline.swap_reranker.call_args.args[0]
+    assert swapped_reranker is created[1]
+
+
+async def test_patch_rerank_refuses_when_disk_breaks_during_validation(
+    home: Path, app, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+):
+    """If a concurrent GET records a reload error while PATCH is awaiting
+    reranker validation, PATCH must refuse with 409 rather than overwrite the
+    broken file on disk.
+    """
+    import memtomem.web.routes.system as _sys_routes
+
+    cfg_path = _write_config(home, {"search": {"default_top_k": 10}, "rerank": {"enabled": False}})
+    app.state.config = _hot_reload._build_fresh_config()
+    app.state.config_signature = _hot_reload.current_signature()
+
+    fake_create_reranker, created = _make_fake_reranker_factory()
+
+    async def fake_validate(_reranker):
+        write_new_revision(cfg_path, '{"search":')
+        get_resp = await client.get("/api/config")
+        assert get_resp.status_code == 200
+        assert get_resp.json()["config_reload_error"] is not None
+
+    monkeypatch.setattr(_sys_routes, "create_reranker", fake_create_reranker)
+    monkeypatch.setattr(_sys_routes, "_validate_reranker_ready", fake_validate)
+
+    resp = await client.patch("/api/config?persist=true", json={"rerank": {"enabled": True}})
+    assert resp.status_code == 409, resp.text
+    assert len(created) == 1
+    assert created[0].closed is True
+    assert cfg_path.read_text(encoding="utf-8") == '{"search":'
+    assert app.state.config.rerank.enabled is False
+
+
+async def test_patch_rerank_retries_after_validation_failure_when_config_reloaded(
+    home: Path, app, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+):
+    """If rerank validation fails after a concurrent GET swapped app.state.config,
+    PATCH retries on the live config instead of applying remaining sections to
+    the stale object.
+    """
+    import memtomem.web.routes.system as _sys_routes
+
+    _write_config(home, {"search": {"default_top_k": 10}, "rerank": {"enabled": False}})
+    app.state.config = _hot_reload._build_fresh_config()
+    app.state.config_signature = _hot_reload.current_signature()
+
+    fake_create_reranker, created = _make_fake_reranker_factory()
+    calls = 0
+
+    async def fake_validate(_reranker):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            _write_config(home, {"search": {"default_top_k": 77}, "rerank": {"enabled": False}})
+            assert (await client.get("/api/config")).status_code == 200
+            raise RuntimeError("transient load failure")
+
+    monkeypatch.setattr(_sys_routes, "create_reranker", fake_create_reranker)
+    monkeypatch.setattr(_sys_routes, "_validate_reranker_ready", fake_validate)
+
+    resp = await client.patch(
+        "/api/config?persist=true",
+        json={"rerank": {"enabled": True}, "search": {"default_top_k": 25}},
+    )
+    assert resp.status_code == 200, resp.text
+
+    assert calls == 2
+    assert created[0].closed is True
+    assert created[1].closed is False
+
+    applied_by_field = {item["field"]: item for item in resp.json()["applied"]}
+    assert applied_by_field["search.default_top_k"]["old_value"] == "77"
+    assert applied_by_field["search.default_top_k"]["new_value"] == "25"
+    assert app.state.config.search.default_top_k == 25
+    assert app.state.config.rerank.enabled is True
+
+
+async def test_patch_rerank_returns_409_when_config_keeps_reloading_past_retry_limit(
+    home: Path, app, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+):
+    """Bounded retries prevent spinning forever if disk keeps reloading."""
+    import memtomem.web.routes.system as _sys_routes
+    from memtomem.web.routes.system_config import _MAX_PATCH_RELOAD_ATTEMPTS
+
+    _write_config(home, {"search": {"default_top_k": 10}, "rerank": {"enabled": False}})
+    app.state.config = _hot_reload._build_fresh_config()
+    app.state.config_signature = _hot_reload.current_signature()
+
+    fake_create_reranker, created = _make_fake_reranker_factory()
+    calls = 0
+
+    async def fake_validate(_reranker):
+        nonlocal calls
+        calls += 1
+        _write_config(
+            home,
+            {"search": {"default_top_k": 10 + calls}, "rerank": {"enabled": False}},
+        )
+        assert (await client.get("/api/config")).status_code == 200
+
+    monkeypatch.setattr(_sys_routes, "create_reranker", fake_create_reranker)
+    monkeypatch.setattr(_sys_routes, "_validate_reranker_ready", fake_validate)
+
+    resp = await client.patch("/api/config?persist=true", json={"rerank": {"enabled": True}})
+    assert resp.status_code == 409, resp.text
+    assert calls == _MAX_PATCH_RELOAD_ATTEMPTS
+    assert len(created) == _MAX_PATCH_RELOAD_ATTEMPTS
+    assert all(inst.closed for inst in created)
+    assert app.state.config.search.default_top_k == 10 + _MAX_PATCH_RELOAD_ATTEMPTS
+    assert app.state.config.rerank.enabled is False
 
 
 # Silence "imported but unused" for ``time`` and ``pytest`` on trimmed runs.

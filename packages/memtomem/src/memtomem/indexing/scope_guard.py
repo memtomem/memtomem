@@ -235,7 +235,7 @@ def twin_detail(key: str, twin: str, *, op: str, surface: RemedySurface = "neutr
         f"{what}; removing lines through one would leave the other's rows serving them, "
         f"and nothing was written. If {tab} lists either spelling, delete the stale one's "
         "rows there, which removes index rows only and does not change the file, then retry; "
-        "if it lists neither, re-index the file to reconcile both spellings."
+        "if it lists neither, edit the file directly instead."
     )
 
 

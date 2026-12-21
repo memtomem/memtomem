@@ -77,7 +77,9 @@ from memtomem.storage.orphan_gc import (
 from memtomem.storage.legacy_source_keys import (
     SourceKeyLookup,
     StoredSpelling,
+    probe_legacy_source_keys,
     rekey_legacy_source_keys,
+    use_preprobed_legacy_keys,
 )
 from memtomem.storage.sqlite_meta import MetaManager
 from memtomem.storage.sqlite_namespace import NamespaceOps
@@ -107,6 +109,7 @@ from memtomem.storage.sqlite_visibility import (
 )
 from memtomem.storage.mixins import (
     AnalyticsMixin,
+    DeferredReindexMixin,
     EntityMixin,
     EvalCaseMixin,
     FormationMixin,
@@ -315,6 +318,7 @@ class SqliteBackend(
     MaintenanceRunMixin,
     UpdateCoverageMixin,
     HermesMirrorMixin,
+    DeferredReindexMixin,
 ):
     def __init__(
         self,
@@ -574,7 +578,9 @@ class SqliteBackend(
             # Every open, not once: keys written unfolded later (by a build
             # from before folding, or on a platform that does not fold) are
             # moved the next time this one opens the store (#2926).
-            rekey_legacy_source_keys(self._db)
+            preprobed = await probe_legacy_source_keys(self._db)
+            with use_preprobed_legacy_keys(preprobed):
+                rekey_legacy_source_keys(self._db)
             self._source_keys = SourceKeyLookup(self._db)
         except (EmbeddingDimensionMismatchError, SchemaDowngradeError):
             self._discard_partial_connections()
@@ -3435,6 +3441,10 @@ class SqliteBackend(
                 return SourceKeyLookup().snapshot(reader, source)
         # No await between the ownership check and the cached lookup.
         return self._source_keys.snapshot(self._get_db(), source)
+
+    def legacy_keys_for_hold(self, source: str) -> list[str]:
+        """Discover keys on the writer after acquiring the privacy hold transaction."""
+        return self._source_keys.legacy_keys(self._get_db(), source)
 
     def check_source_aliases(self, source: str, snapshot: dict[str, StoredSpelling]) -> None:
         """Recheck even an empty snapshot under the writer lock (#3409)."""

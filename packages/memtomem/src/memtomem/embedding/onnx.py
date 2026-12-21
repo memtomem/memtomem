@@ -18,6 +18,7 @@ from memtomem.embedding.aliases import resolve_embedder_id
 from memtomem.embedding.fastembed_cache import resolve_fastembed_cache_dir
 from memtomem.embedding.hub_locks import prepare_hub_locks
 from memtomem.embedding.hub_telemetry import hub_telemetry_off
+from memtomem.embedding.ort_telemetry import disable_ort_telemetry
 from memtomem.errors import EmbeddingError, Mem2MemError, SearchDeadlineExceeded
 from memtomem.embedding.profiles import E5_MODEL, e5_contract_error, is_e5, is_minilm
 
@@ -494,6 +495,7 @@ class OnnxEmbedder:
 
                     model_options["specific_model_path"] = str(minilm_snapshot())
                 # A cache miss downloads from the Hub inside this constructor (#2552).
+                disable_ort_telemetry()
                 with hub_telemetry_off():
                     model = TextEmbedding(
                         model_name=model_id,

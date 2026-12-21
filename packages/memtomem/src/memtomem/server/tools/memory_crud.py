@@ -8,9 +8,12 @@ import os
 import stat
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path, PurePath
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, ParamSpec, TypeVar, cast
 from uuid import UUID
 
+import anyio
+
+from memtomem._settlement import drain_thread_write, settle_thread_write
 from memtomem.config import TargetScope
 from memtomem.constants import writable_namespace_arg
 from memtomem.errors import IndexingError, RetryableError, StorageError
@@ -68,6 +71,17 @@ from memtomem.tools.memory_writer import (
     restore_pre_image_quietly,
     valid_base_hash,
 )
+
+
+_P = ParamSpec("_P")
+_T = TypeVar("_T")
+
+
+async def _append_settled(
+    append: Callable[_P, _T], *args: _P.args, **kwargs: _P.kwargs
+) -> tuple[_T, asyncio.CancelledError | None]:
+    """Run an append on a thread; a cancel waits for a running one (#4066)."""
+    return await settle_thread_write("memory append", append, *args, **kwargs)
 
 
 def edit_base_mismatch_message(exc: EditBaseMismatchError) -> str:
@@ -168,6 +182,13 @@ def _rollback_error(
         return (
             f"Error: {op} failed and the rollback failed too; {source_file} may still hold "
             f"the partial {op} (see the server log): {exc}"
+        )
+    if outcome is RestoreOutcome.restored_unverified:
+        return (
+            f"Error: {op} failed and wrote the pre-image back to {source_file}, but file "
+            "identity was unavailable so which file was restored could not be verified "
+            f"(if another process replaced it, the moved file may still hold the partial {op}): "
+            f"{exc}"
         )
     return f"Error: {op} failed and rolled back: {exc}"
 
@@ -805,8 +826,16 @@ async def _mutate_file_and_reindex(
             raise AssertionError("explain_read_only_span returned")
         mutation_completed = False
         try:
-            written = await asyncio.to_thread(mutate, pre_image)
+            written, cancelled = await settle_thread_write("memory rewrite", mutate, pre_image)
             mutation_completed = True
+            if cancelled is not None:
+                # The rewrite already landed on disk without re-indexing: drop
+                # warmed results and mark the session incomplete while still
+                # holding the file locks (#4038).
+                app.search_pipeline.invalidate_cache()
+                with anyio.CancelScope(shield=True):
+                    await flag_untracked_write(app, provenance_session_id)
+                raise cancelled
             # The valve covers this edit only: bound to the judged file plus the
             # edit, and not forwarded when the rewrite read something else.
             valve_text = rewrite_valve_text(pre_image.data, written) if force_unsafe else None
@@ -866,7 +895,14 @@ async def _mutate_file_and_reindex(
                 # mutation that already landed and must still be rolled back.
                 outcome = exc.outcome
             else:
-                outcome = await asyncio.to_thread(restore_pre_image_quietly, source_file, pre_image)
+                outcome, restore_cancelled = await drain_thread_write(
+                    "memory rewrite rollback", restore_pre_image_quietly, source_file, pre_image
+                )
+                if restore_cancelled is not None:
+                    app.search_pipeline.invalidate_cache()
+                    with anyio.CancelScope(shield=True):
+                        await flag_untracked_write(app, provenance_session_id)
+                    raise restore_cancelled
             # Past the refusals above, this span's write may have landed and been
             # partly indexed, and every arm below answers with a reply rather than
             # a raise: flag before the reply hides the failure from the span (#3895).
@@ -931,11 +967,12 @@ async def _mutate_file_and_reindex(
                 # store failure was a permanent one, and a retry is exactly the
                 # right response to it.
                 #
-                # Gated on the outcome (#2347): "retryable" is a claim that the
-                # pre-state is back. Where the source was removed, replaced, or the
-                # restore failed, a retry answers something unrelated — "not found",
-                # or #2346's degraded refusal — and the caller never learns what
-                # actually happened to its file. Those say so in the result string.
+                # Gated on the outcome (#2347, #4057): "retryable" is a claim that the
+                # pre-state is back. Where the source was removed, replaced, restored
+                # without identity verification, or the restore failed, a retry answers
+                # something unrelated — "not found", or #2346's degraded refusal — and
+                # the caller never learns what actually happened to its file. Those say
+                # so in the result string.
                 raise
             return None, _rollback_error(
                 op, source_file, exc, outcome, reconciled=reconciled, held=held
@@ -989,43 +1026,6 @@ def _same_spelling(spelled: PurePath, resolved: PurePath) -> bool:
         and spelled.root == resolved.root
         and rest(spelled) == rest(resolved)
     )
-
-
-def _stored_delete_path(key: Path, roots: list[Path]) -> tuple[Path, tuple[int, int]] | None:
-    """Validate an alternate spelling for an exact, index-only delete (#3409).
-
-    Windows resolves case variants to the on-disk name. macOS can retain
-    a different case even for the configured root. Require the root entry
-    and file to agree on disk and never accept a link or junction.
-    """
-    from memtomem.storage.sqlite_helpers import (
-        _source_identity,
-        norm_path,
-        source_twins,
-        twin_candidates,
-    )
-
-    if not key.is_absolute() or ".." in key.parts:
-        return None
-    if any(entry_is_link(entry) for entry in (key, *key.parents[:-1])):
-        return None
-    for root in roots:
-        base = Path(root).expanduser().resolve()
-        if len(key.parts) <= len(base.parts):
-            continue
-        prefix = key.parents[len(key.parts) - len(base.parts) - 1]
-        if str(prefix) != str(base) and not source_twins(str(base), [str(prefix)]):
-            continue
-        candidate = base.joinpath(*key.parts[len(base.parts) :])
-        resolved = norm_path(candidate)
-        identity = _source_identity(str(key))
-        if (
-            twin_candidates(str(key), [resolved])
-            and identity is not None
-            and identity == _source_identity(resolved)
-        ):
-            return Path(resolved), identity
-    return None
 
 
 def _validate_path(
@@ -1702,7 +1702,7 @@ async def _mem_add_core(
                         try:
                             if before_append is not None:
                                 await before_append()
-                            appended = await asyncio.to_thread(
+                            appended, cancelled = await _append_settled(
                                 append_entry, target, content, title=title, tags=tags, judged=judged
                             )
                         except SourceChangedError:
@@ -1726,6 +1726,8 @@ async def _mem_add_core(
                         appended_durable = True
                         if on_appended is not None:
                             on_appended(appended.text)
+                        if cancelled is not None:
+                            raise cancelled
                         # Re-index the whole file via the standard pipeline so the watcher
                         # (which also calls index_file) produces identical hashes → no dups.
                         # The append is already durable, so a failure from here on
@@ -2508,32 +2510,19 @@ async def mem_delete(
                 if stored_key is None:
                     base = await asyncio.to_thread(norm_path, configured)
                     stored_key = await app.storage.find_source_key(str(Path(base) / raw))
-            moved = stored_key is not None and await asyncio.to_thread(
+            if stored_key is not None and await asyncio.to_thread(
                 stored_key_moved, str(stored_key)
+            ):
+                return (
+                    f"Error: {source_file} now resolves to another file (it became a symlink "
+                    "after it was indexed), so its rows cannot be deleted by path here. "
+                    "Delete it from the Sources tab of the web UI (mm web)."
+                )
+            sf_path, sf_err = _validate_path(
+                str(stored_key) if stored_key is not None else source_file,
+                app.config.indexing.memory_dirs,
+                app.config.indexing.project_memory_dirs,
             )
-            if moved:
-                sf_path, sf_err = None, None
-            else:
-                sf_path, sf_err = _validate_path(
-                    str(stored_key) if stored_key is not None else source_file,
-                    app.config.indexing.memory_dirs,
-                    app.config.indexing.project_memory_dirs,
-                )
-            alternate = None
-            if stored_key is not None and (moved or sf_err):
-                alternate = await asyncio.to_thread(
-                    _stored_delete_path,
-                    stored_key,
-                    [*user_dirs, *app.config.indexing.project_memory_dirs],
-                )
-                if alternate is not None:
-                    sf_path, sf_err = alternate[0], None
-                elif moved:
-                    return (
-                        f"Error: {source_file} now resolves to another file (it became a symlink "
-                        "after it was indexed), so its rows cannot be deleted by path here. "
-                        "Delete it from the Sources tab of the web UI (mm web)."
-                    )
             if sf_err:
                 return sf_err
             assert sf_path is not None
@@ -2585,20 +2574,6 @@ async def mem_delete(
                                 "pass confirm_project_shared=True to proceed. Bulk source deletes are "
                                 "all-or-nothing; use chunk_id for per-chunk control."
                             )
-                        # Repeat the root, link and inode checks under both file locks
-                        # and the writer lock. No suspension before the exact-key delete.
-                        if (
-                            alternate is not None
-                            and _stored_delete_path(
-                                stored_key,
-                                [
-                                    *app.config.indexing.memory_dirs,
-                                    *app.config.indexing.project_memory_dirs,
-                                ],
-                            )
-                            != alternate
-                        ):
-                            return "Error: source identity changed while waiting to delete; retry."
                         # Same predicate as the gate — a source holding no
                         # project_shared chunks needed no consent.
                         if "project_shared" in scopes:
@@ -3118,7 +3093,7 @@ async def mem_batch_add(
                         # as ``_mem_add_core``); once the single append lands the claim is
                         # never released, so a keyed retry can't duplicate the batch.
                         try:
-                            skipped, appended = await asyncio.to_thread(
+                            (skipped, appended), cancelled = await _append_settled(
                                 _append_entries, target, judged
                             )
                         except SourceChangedError:
@@ -3143,6 +3118,8 @@ async def mem_batch_add(
                             raise
                         # A batch of only empty entries returns here having written nothing.
                         appended_durable = bool(appended.text)
+                        if cancelled is not None:
+                            raise cancelled
                         # The append is already durable, so a failure from here on
                         # leaves content on disk that this session created but has
                         # no provenance event for — the watcher or ``mm index`` will

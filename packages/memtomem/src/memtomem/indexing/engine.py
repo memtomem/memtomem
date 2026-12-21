@@ -13,7 +13,6 @@ import sqlite3
 import stat as stat_module
 import time
 from collections.abc import (
-    Awaitable,
     Callable,
     Iterable,
     Iterator,
@@ -22,7 +21,7 @@ from collections.abc import (
 )
 from pathlib import Path
 from uuid import UUID
-from typing import IO, TYPE_CHECKING, Any, Literal, TypedDict, cast
+from typing import IO, TYPE_CHECKING, Any, Literal, Protocol, TypedDict, cast
 
 import pathspec
 
@@ -67,9 +66,11 @@ from memtomem.storage.sqlite_helpers import resolve_path
 from memtomem.storage.orphan_detect import RetainRule
 from memtomem.tools.entity_sync import sync_entities_for_chunks
 from memtomem.tools.memory_writer import (
+    SourcePathChangedError,
     SourceRemovedError,
     SourceReplacedError,
     WrittenSource,
+    open_bound_descriptor,
     open_written,
 )
 from memtomem.indexing.dir_stats import (  # noqa: F401
@@ -251,9 +252,29 @@ def _exclude_match_keys(
 class SourceRelinkedError(RetryableError):
     """The path being indexed names another source than the one its content was read from (#3180).
 
-    Raised between the read and a write, never for a path that was already a
-    link when it was read: that one is indexed through the link, as before.
+    Raised between the read and a write, or before any byte is read when a
+    source with no inode cannot be opened under the path the pass judged
+    (#4206). A path that was already a link when it was judged is indexed
+    through the link, as before; a change to its resolution that the pass
+    sees is refused like any other relink.
     """
+
+
+def _present_without_file_lock(file_path: Path) -> TimeoutError:
+    """Refusal for a pass entered without the adjacent flock that finds the source (#4296)."""
+    return TimeoutError(
+        f"Source became present while indexing without file lock; retry: {file_path}"
+    )
+
+
+def _unverified_missing_without_file_lock(file_path: Path) -> TimeoutError:
+    """Refusal for a pass entered without the adjacent flock whose ``stat`` fails
+    other than "missing", so absence cannot be confirmed (#4296)."""
+    return TimeoutError(f"Source could not be verified missing without file lock: {file_path}")
+
+
+class _LockedIndexRun(Protocol):
+    async def __call__(self, *, missing_only: bool = False) -> tuple[IndexFileResult, float]: ...
 
 
 def _walk_leaf_key(path: Path, roots: IndexRoots | None) -> str:
@@ -279,6 +300,16 @@ def _decision_path(file_path: Path) -> Path:
         return file_path
 
 
+def _same_resolution(first: Path, second: Path) -> bool:
+    """Whether two resolutions of a source name the same path, letter case included.
+
+    ``PureWindowsPath`` equality ignores case, but a case-sensitive Windows
+    directory holds ``a.md`` and ``A.md`` as two files (#4251). Comparing the
+    parts keeps case there and is ``Path`` equality on POSIX.
+    """
+    return first.parts == second.parts
+
+
 def _require_same_source(
     file_path: Path, source_key: str, *, expected: os.stat_result | None = None
 ) -> None:
@@ -294,7 +325,11 @@ def _require_same_source(
     # the inode checked against the opened descriptor before reading.
     if expected is not None:
         try:
-            if os.path.samestat(expected, file_path.stat()):
+            if (
+                expected.st_ino
+                and os.path.samestat(expected, file_path.stat())
+                and os.path.samestat(expected, os.lstat(source_key))
+            ):
                 return
         except OSError as exc:
             raise SourceRelinkedError("Source identity unavailable during re-index; retry") from exc
@@ -358,18 +393,61 @@ def _read_regular_descriptor(
     return data, info
 
 
-def _read_source_bytes(path: str | Path, *, expected: os.stat_result | None = None) -> bytes:
+def _read_source_bytes(
+    path: str | Path,
+    *,
+    expected: os.stat_result | None = None,
+    bound_to: Path | None = None,
+) -> bytes:
     """Read the source at ``path`` without waiting on a pipe, no further than the limit.
 
     A symlink is followed. With ``expected``, a different file raises
     :class:`SourceRelinkedError` before the read. Raises ``OSError`` where the path does not open or
     read, :class:`_SourceNotRegular` or :class:`_SourceTooLarge`.
+
+    ``expected`` is compared by ``os.path.samestat``, which says nothing where a
+    filesystem reports no inode (``st_ino == 0``): any two files on the device
+    are the same file to it (#4206). There, when ``bound_to`` is given, the file
+    is opened by :func:`open_bound_descriptor` under that path, the resolution
+    the pass judged, so that a link standing on the path only while it is opened
+    is refused (:class:`SourceRelinkedError`) instead of read. Where the platform
+    can neither walk nor name a descriptor that open is the one by path, and
+    that exposure remains. ``samestat`` still runs on the descriptor.
     """
-    descriptor = os.open(path, _SOURCE_READ_FLAGS)
+    if expected is None or expected.st_ino != 0 or bound_to is None:
+        descriptor = os.open(path, _SOURCE_READ_FLAGS)
+        try:
+            return _read_regular_descriptor(descriptor, expected=expected)[0]
+        finally:
+            os.close(descriptor)
+    return _read_bound_source_bytes(path, expected, bound_to)
+
+
+def _read_bound_source_bytes(path: str | Path, expected: os.stat_result, bound_to: Path) -> bytes:
+    """:func:`_read_source_bytes` for a source with no inode: the open is bound to ``bound_to``.
+
+    Whatever else goes wrong with the open or the read is read in the light of
+    the path: when ``path`` no longer resolves to ``bound_to``, the failure (a
+    missing file, a directory, a refused read) belongs to the path the pass
+    judged, which the source no longer names. That is a relink, not a property
+    of the source, so no absence or read-error hold is put on a source that is
+    there. When it still resolves to ``bound_to`` the failure is raised as it is.
+    """
     try:
-        return _read_regular_descriptor(descriptor, expected=expected)[0]
-    finally:
-        os.close(descriptor)
+        try:
+            descriptor = open_bound_descriptor(bound_to)
+        except SourcePathChangedError as exc:
+            raise SourceRelinkedError("Source path changed while it was opened; retry") from exc
+        try:
+            return _read_regular_descriptor(descriptor, expected=expected)[0]
+        finally:
+            os.close(descriptor)
+    except SourceRelinkedError:
+        raise
+    except (OSError, _SourceNotRegular, _SourceTooLarge) as exc:
+        if not _same_resolution(_decision_path(Path(path)), bound_to):
+            raise SourceRelinkedError("Source path changed while it was read; retry") from exc
+        raise
 
 
 def _source_still_holds(path: Path, content: str) -> bool:
@@ -377,6 +455,12 @@ def _source_still_holds(path: Path, content: str) -> bool:
 
     A path that opens as something other than a regular file, or as a file past
     the limit, does not. Blocking, but not on a pipe; ``OSError`` propagates.
+
+    A comparison, not the read that produces what a pass stores: it opens by
+    ``path`` with no ``expected``, unbound on every filesystem. Two callers:
+    the receipt-hit validation (through ``IndexEngine._source_unchanged``, off
+    the event loop) and the check inside the write transaction right before a
+    receipt is recorded.
     """
     try:
         data = _read_source_bytes(path)
@@ -1485,7 +1569,7 @@ class IndexEngine:
         self-deadlocking.
         """
 
-        async def _run() -> tuple[IndexFileResult, float]:
+        async def _run(*, missing_only: bool = False) -> tuple[IndexFileResult, float]:
             start = time.monotonic()
             # A new watcher delete may arrive while this file is being read.
             # Release only visibility rows that preceded this indexing pass.
@@ -1573,9 +1657,10 @@ class IndexEngine:
                     read_key=hold_key,
                     aliases=aliases,
                     on_mutation=on_mutation,
+                    missing_only=missing_only,
                 )
             except PrivacyRejection as exc:
-                await self._hold_blocked_source(path, exc, aliases=aliases)
+                await self._hold_blocked_source(path, exc)
                 raise
             except SourceRelinkedError:
                 # The pass rolled back its writes. A caller that wrote the
@@ -1667,7 +1752,7 @@ class IndexEngine:
         *,
         lock_held: bool,
         engine_serialized: bool,
-        run: Callable[[], Awaitable[tuple[IndexFileResult, float]]],
+        run: _LockedIndexRun,
         index_roots: IndexRoots | None = None,
     ) -> tuple[IndexFileResult, float]:
         """L2 → L3 half of :meth:`_index_file_locked`, slot already held.
@@ -1720,7 +1805,7 @@ class IndexEngine:
                     # An adjacent-only writer may have created the directory
                     # while we waited (#3345). Drop L3 before taking its L2.
                     if not lock_path.parent.is_dir():
-                        return await run()
+                        return await run(missing_only=True)
             remaining = max(_MEMORY_SIDECAR_LOCK_BUDGET_S - (time.monotonic() - lock_started), 0.0)
             if self.can_create_source_sidecar(lock_path.parent, index_roots):
                 await held.enter_async_context(async_file_lock(lock_path, timeout=remaining))
@@ -2221,8 +2306,17 @@ class IndexEngine:
 
     async def _hold_stored_keys(self, keys: Iterable[str], reason: str) -> bool:
         """Hide every captured spelling together under the same writer wait."""
+        from memtomem.storage.sqlite_backend import SqliteBackend
+
         held = False
         async with self._storage.transaction(wait=WRITER_WAIT_S):
+            if reason == REDACTION_BLOCKED_HOLD and isinstance(self._storage, SqliteBackend):
+                # An import can add a legacy key while we wait for the writer.
+                keys = {
+                    spelling
+                    for source in keys
+                    for spelling in (source, *self._storage.legacy_keys_for_hold(source))
+                }
             for key in keys:
                 if await self._storage.hold_source(Path(key), reason, as_stored=True):
                     held = True
@@ -2312,6 +2406,10 @@ class IndexEngine:
         ``storage.transaction()`` — that span is owned by a single task and
         yielding inside it lets another task find the connection taken. The
         in-transaction supersede check therefore reads synchronously on purpose.
+
+        The reread is by path with no ``expected`` stat, unbound on every
+        filesystem (:func:`_source_still_holds`): a content comparison, not the
+        read that produced ``content``.
         """
         return await asyncio.to_thread(_source_still_holds, file_path, content)
 
@@ -2704,9 +2802,7 @@ class IndexEngine:
         """
         return self._containing_index_root(path) is not None
 
-    async def _hold_blocked_source(
-        self, path: Path, exc: PrivacyRejection, *, aliases: dict[str, StoredSpelling] | None = None
-    ) -> None:
+    async def _hold_blocked_source(self, path: Path, exc: PrivacyRejection) -> None:
         """Hide the chunks a now-refused file already had (#2629).
 
         The guard refuses the file's current content, so its stored chunks
@@ -2718,20 +2814,8 @@ class IndexEngine:
         A failed hold must not mask the refusal, so it is recorded on *exc*
         for the caller to retry rather than raised.
         """
-        from memtomem.storage.sqlite_backend import SqliteBackend
-
         try:
-            # A mutation preflight has no indexing pass to supply the keys.
-            if (
-                aliases is None
-                and exc.source_key is not None
-                and isinstance(self._storage, SqliteBackend)
-            ):
-                aliases = await self._storage.source_alias_snapshot(exc.source_key)
-            if aliases and exc.source_key in aliases:
-                held = await self._hold_stored_keys(aliases, REDACTION_BLOCKED_HOLD)
-            else:
-                held = await self._hold_waiting(path, REDACTION_BLOCKED_HOLD, key=exc.source_key)
+            held = await self._hold_waiting(path, REDACTION_BLOCKED_HOLD, key=exc.source_key)
         except Exception as hold_exc:
             exc.mark_unheld()
             logger.error(
@@ -2954,6 +3038,7 @@ class IndexEngine:
         read_key: str | None = None,
         aliases: dict[str, StoredSpelling] | None = None,
         on_mutation: Callable[[], None] | None = None,
+        missing_only: bool = False,
     ) -> IndexFileResult:
         # ``read_key`` is the source's key as ``_index_file_locked`` took it,
         # before the ``stat`` below: where ``stat`` or the read cannot open the
@@ -3004,6 +3089,8 @@ class IndexEngine:
             # stale chunks instead of a silent no-op.
             return await self._delete_missing_source(file_path, path_scope=path_scope, key=hold_key)
         except OSError as exc:
+            if missing_only:
+                raise _unverified_missing_without_file_lock(file_path) from exc
             held = await self._hold_waiting(file_path, f"stat_error:{exc.errno}", key=hold_key)
             return {
                 "total": 0,
@@ -3013,6 +3100,12 @@ class IndexEngine:
                 "errors": [],
                 "mutated": held,
             }
+
+        if missing_only:
+            # Entered without the adjacent flock because the parent directory
+            # was gone; a concurrent writer recreated it before stat ran, so
+            # refuse and let the caller retry under L2 (#4296).
+            raise _present_without_file_lock(file_path)
 
         mismatch = getattr(self._storage, "embedding_mismatch", None)
         if isinstance(mismatch, dict):
@@ -3076,8 +3169,8 @@ class IndexEngine:
             file_path, guard_roots, user_spec, walk_root=walk_root, decision_path=guard_path
         ):
             _require_same_source(file_path, fold_path_form(str(guard_path)))
-            logger.debug("Skipping excluded file %s", file_path)
             if purge_key is None:
+                logger.debug("Skipping excluded file %s", file_path)
                 return {
                     "total": 0,
                     "indexed": 0,
@@ -3086,6 +3179,7 @@ class IndexEngine:
                     "errors": [],
                     "excluded": True,
                 }
+            logger.debug("Skipping excluded file %s", file_path)
             # The caller replaced this file, so its stored chunks describe bytes
             # that are gone (#3158). Delete by the key captured before the locks:
             # ``file_path`` may have become a link since, and a delete without
@@ -3093,6 +3187,13 @@ class IndexEngine:
             # write, it waits out another task's write transaction instead of
             # being refused at once and leaving those chunks searchable (#3171).
             async with self._storage.transaction(wait=WRITER_WAIT_S):
+                if written_source is None:
+                    # ``purge_key`` was captured before ``work_path`` resolved
+                    # ``file_path``, and the leaf can be restored while this
+                    # waits for the writer. If it was linked to an excluded
+                    # target, the verdict above judged that target rather than
+                    # ``purge_key`` (#4181), so check right before the delete.
+                    _require_same_source(Path(purge_key), fold_path_form(str(guard_path)))
                 deleted = await self._storage.delete_by_source(Path(purge_key), as_stored=True)
             return {
                 "total": 0,
@@ -3124,7 +3225,8 @@ class IndexEngine:
         try:
             if opened is None:
                 content = _decoded_source(
-                    _read_source_bytes(file_path, expected=stat_result), file_path.name
+                    _read_source_bytes(file_path, expected=stat_result, bound_to=guard_path),
+                    file_path.name,
                 )
             else:
                 content = _opened_text(opened, file_path.name)
@@ -3168,7 +3270,12 @@ class IndexEngine:
             _decision_path(file_path) if written_source is None else written_source.source_path
         )
         source_key = fold_path_form(str(decision_path))
-        if decision_path != guard_path:
+        # A form-preserving mount can have distinct NFD and NFC files even
+        # on a folding platform. Bind both names to the descriptor we read.
+        expected_read = stat_result if aliases or source_key != str(decision_path) else None
+        if expected_read is not None:
+            _require_same_source(file_path, source_key, expected=expected_read)
+        if not _same_resolution(decision_path, guard_path):
             raise SourceRelinkedError("Source path changed after exclusion check; retry")
         # Reuse the roots resolved by exclusion. A root relinked while we
         # await the namespace lookup must not turn its name into a namespace.
@@ -3540,8 +3647,8 @@ class IndexEngine:
             # collapse, and refusing here would strand its rows as
             # permanently searchable content for a file with no content.
             async with self._storage.transaction(wait=WRITER_WAIT_S):
-                if aliases:
-                    _require_same_source(file_path, source_key, expected=stat_result)
+                if expected_read is not None:
+                    _require_same_source(file_path, source_key, expected=expected_read)
                 if isinstance(self._storage, SqliteBackend):
                     self._storage.check_source_aliases(source_key, aliases or {})
                 deleted = 0
@@ -3778,8 +3885,8 @@ class IndexEngine:
             # during the embedding or the writer wait as their own refusal.
             _require_same_source(file_path, source_key)
             await self._validate_source_commit(file_path)
-            if aliases:
-                _require_same_source(file_path, source_key, expected=stat_result)
+            if expected_read is not None:
+                _require_same_source(file_path, source_key, expected=expected_read)
             if isinstance(self._storage, SqliteBackend):
                 self._storage.check_source_aliases(source_key, aliases or {})
             carried_sources = await self._summary_coverage_to_carry(
@@ -3867,7 +3974,7 @@ class IndexEngine:
             await self._record_source_commit(file_path)
             # Refuse a lasting relink after the transaction's last await,
             # before comparing content (#3180).
-            _require_same_source(file_path, source_key, expected=stat_result if aliases else None)
+            _require_same_source(file_path, source_key, expected=expected_read)
             if receipt_policy and receipt_storage is not None:
                 from memtomem.indexing.source_receipt import record
 

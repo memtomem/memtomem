@@ -134,13 +134,14 @@ def _read_web_metadata(pid_file: Path | None = None) -> _WebMetadata:
     """
     from memtomem.cli._liveness import _read_bounded_regular_file
 
+    info_file = (pid_file or _web_pid_file()).with_name(_WEB_INFO_NAME)
+    raw = _read_bounded_regular_file(info_file)
+    if raw is None:
+        return _WebMetadata()
     try:
-        info_file = (pid_file or _web_pid_file()).with_name(_WEB_INFO_NAME)
-        raw = _read_bounded_regular_file(info_file)
-        if raw is None:
-            return _WebMetadata()
         data = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        # ``json.JSONDecodeError`` is a ``ValueError``; deep nesting raises ``RecursionError``.
         return _WebMetadata()
     if not isinstance(data, dict):
         return _WebMetadata()
@@ -196,8 +197,10 @@ def _identity_eligible(state: ServerState) -> bool:
 def _web_identity_from(state: ServerState, metadata: _WebMetadata) -> tuple[int, str] | None:
     """:func:`verified_web_identity` for a ``web.json`` record the caller already read.
 
-    ``mm web stop`` reads the sidecar once and takes both the identity and the start
-    token from that one record, so they cannot come from two different writers.
+    ``mm web stop`` takes both the identity and the start token from that one record,
+    so they cannot come from two different writers. It reads the sidecar again only to
+    check that the record still stands (:func:`_record_still_names`), never to take a
+    pid or token from it.
     """
     if not _identity_eligible(state):
         return None
@@ -753,6 +756,73 @@ def _stop_reads_pid_from_sidecar() -> bool:
     return os.name == "nt"
 
 
+def _web_info_file(state: ServerState) -> Path:
+    return (state.pid_file or _web_pid_file()).with_name(_WEB_INFO_NAME)
+
+
+def _record_still_names(pid_file: Path | None, record: _WebMetadata) -> bool:
+    """Whether ``web.json`` still carries *record*, the one ``mm web stop`` targeted (#3927).
+
+    A Web UI deletes its record while it still holds ``web.pid`` (:func:`_cleanup_web_files`)
+    and a replacement writes its own only after locking, so while the pinned target is
+    alive an unchanged record means it has not begun to give the lock up. A record that
+    is gone, replaced, or unreadable does not match. A record that outlived its writer's
+    lock (a delete that failed, a Web UI killed without cleanup) still matches: there the
+    stop behaves as it did before this check.
+    """
+    current = _read_web_metadata(pid_file)
+    # ``type() is int``, as in :func:`_web_identity_from`: JSON ``true`` equals ``1``.
+    if type(current.pid) is not int:
+        return False
+    return (current.pid, current.procid, current.birth) == (
+        record.pid,
+        record.procid,
+        record.birth,
+    )
+
+
+def _pid_file_still_names(pid_file: Path | None, pid: int, birth: str | None) -> bool:
+    """Whether *pid_file* is still held and still names ``(pid, birth)`` (#4235).
+
+    On POSIX ``mm web stop`` takes its target from ``web.pid``. While it pins the
+    pid, the holder can exit (emptying and unlinking ``web.pid``) and a replacement
+    can lock a new ``web.pid``; re-probing confirms that *pid_file* is still locked
+    with the same pid and start token, with no probe error or mid-probe change. It
+    does not say who holds the lock: a replacement that has locked the file but not
+    yet rewritten it still shows the old payload.
+    """
+    from memtomem.cli._liveness import probe_pid_file
+
+    if pid_file is None:
+        return False
+    reprobe = probe_pid_file(pid_file)
+    return (
+        reprobe.alive
+        and reprobe.probe_error is None
+        and not reprobe.payload_changed
+        and type(reprobe.pid) is int
+        and reprobe.pid == pid
+        and reprobe.birth == birth
+    )
+
+
+def _unconfirmed_source_detail(
+    state: ServerState, record: _WebMetadata | None, *, after_pin: bool
+) -> tuple[str, str]:
+    """Return ``(source, reason)`` for an unconfirmed ``mm web stop`` holder."""
+    if record is not None:
+        detail = (
+            "the record it was taken from is gone, changed, or could not be read"
+            if after_pin
+            else "the record is gone, changed, or could not be read"
+        )
+        return _shown(_web_info_file(state)), detail
+    return (
+        _shown(state.pid_file or _web_pid_file()),
+        "the pid file is gone, unlocked, changed, or could not be read",
+    )
+
+
 def _registry_confirms(identity: tuple[int, str], snapshot: RegistrySnapshot) -> bool:
     """Whether a live registry sentinel carries this ``(pid, procid)``."""
     live = {(info.pid, info.procid) for info in (*snapshot.instances, *snapshot.presence)}
@@ -768,7 +838,8 @@ def _sidecar_target(state: ServerState, metadata: _WebMetadata) -> tuple[int, st
     it is used only when a live registry sentinel carries the same
     ``(pid, procid)``, the proof :func:`verified_web_identity` asks for. That
     proof is not enough on its own (a concurrent registry scan can make a dead
-    sentinel read as live, #3490), so the caller still checks the start token.
+    sentinel read as live, #3490), so the caller still checks the start token, and once
+    the pid is pinned, that the record still stands (:func:`_record_still_names`).
     """
     from memtomem._instance_registry import snapshot_all_instances
 
@@ -853,24 +924,42 @@ def _web_stop() -> None:
             "readable pid. No signal was sent; retry in a moment."
         )
     pid, birth = state.pid, state.birth
+    # The sidecar record the target was taken from, or ``None`` when the probe read the
+    # pid from ``web.pid`` itself.
+    record: _WebMetadata | None = None
     if pid is None:
         # Windows cannot read a locked pid file, so the pid comes from the
-        # sidecar, which may be a predecessor's: require registry proof. It is
-        # read only here, once: a stale one is never parsed by a stop that
-        # does not need it.
-        metadata = _read_web_metadata(state.pid_file)
-        if metadata.pid is None:
+        # sidecar, which may be a predecessor's: require registry proof. The
+        # target is taken from this one read; a stale sidecar is never parsed by
+        # a stop that does not need it.
+        record = _read_web_metadata(state.pid_file)
+        if record.pid is None:
             raise click.ClickException(
                 "Web UI appears to be running, but the pid is unreadable. "
                 f"Inspect {_web_pid_file()}."
             )
-        pid, birth = _sidecar_target(state, metadata)
+        pid, birth = _sidecar_target(state, record)
+
+    def still_holder() -> bool:
+        # Checked right before each signal: the start token (and, for a sidecar
+        # target, the registry) says which Web UI wrote the source, not that it
+        # still holds ``web.pid``; it may be exiting while a replacement locks
+        # the file (#3927 for ``web.json``, #4235 for ``web.pid``). It can still
+        # begin to exit between this check and the signal.
+        if record is not None:
+            return _record_still_names(state.pid_file, record)
+        return _pid_file_still_names(state.pid_file, pid, birth)
+
+    # Set when an escalation was withheld because the source could not be confirmed.
+    handed_off = False
 
     from memtomem import _process_birth
 
     # Whichever file supplied the pid, it is signalled only while the OS still
     # reports the start token its writer recorded (#3490): a held lock does not
-    # say the recorded pid is the holder's.
+    # say the recorded pid is the holder's. Once the pid is pinned, and again
+    # before escalating, the source (``web.json`` on Windows, ``web.pid`` on
+    # POSIX) is re-checked to confirm it still names the same holder.
     with _process_birth.pinned_process(pid, birth) as target:
         if target is None:
             raise click.ClickException(
@@ -880,6 +969,12 @@ def _web_stop() -> None:
                 "memtomem wrote the file). No signal was sent; retry in a moment, or "
                 "stop it through your operating system's process tools."
             )
+        if not still_holder():
+            source, detail = _unconfirmed_source_detail(state, record, after_pin=True)
+            raise click.ClickException(
+                f"Could not confirm pid {pid} against {source} after pinning it: {detail}. "
+                "No signal was sent; retry in a moment."
+            )
         if os.name == "nt":
             try:
                 os.kill(pid, signal.CTRL_BREAK_EVENT)  # type: ignore[attr-defined]
@@ -887,12 +982,27 @@ def _web_stop() -> None:
                 pass
             # The handle ``pinned_process`` holds keeps the pid from being reused
             # until the block ends, and ``still_recorded`` asks that same handle.
+            # ``taskkill /T`` also needs the pid to still be the holder.
             if not _wait_for_pid_file_release(10) and target.still_recorded():
-                subprocess.run(["taskkill", "/F", "/PID", str(pid), "/T"], check=False)
-                _wait_for_pid_file_release(2)
+                if still_holder():
+                    subprocess.run(["taskkill", "/F", "/PID", str(pid), "/T"], check=False)
+                    _wait_for_pid_file_release(2)
+                else:
+                    handed_off = True
         else:
-            # On Linux the signals go through the pidfd ``pinned_process`` opened before
-            # its check (#3926); elsewhere to the number.
+            # On Linux, when a pidfd is available, the signals go through the one
+            # ``pinned_process`` opened before its check (#3926); otherwise to the
+            # number. The re-probe above takes time, so the generation is checked
+            # again after it, right before each send: signalled by number, a pid that
+            # died and was reused during the re-probe would otherwise be another
+            # process.
+            if not target.still_recorded():
+                raise click.ClickException(
+                    f"pid {pid} could no longer be verified as the process that recorded "
+                    f"{_shown(state.pid_file or _web_pid_file())} after it was checked (it "
+                    "may have exited, or its start token could not be read). "
+                    "No signal was sent; run `mm web status`, then `mm web stop` again."
+                )
             try:
                 target.send_signal(signal.SIGTERM)
             except ProcessLookupError:
@@ -909,16 +1019,19 @@ def _web_stop() -> None:
                 and probe_pid(pid) == "alive"
                 and target.still_recorded()
             ):
-                try:
-                    target.send_signal(signal.SIGKILL)
-                except ProcessLookupError:
-                    pass  # exited since the check; the liveness re-check below decides
-                except OSError as exc:
-                    raise click.ClickException(
-                        f"pid {pid} did not exit after SIGTERM, and SIGKILL could not be "
-                        f"sent: {exc}"
-                    ) from exc
-                _wait_for_pid_file_release(2)
+                if not still_holder():
+                    handed_off = True
+                elif target.still_recorded():
+                    try:
+                        target.send_signal(signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass  # exited since the check; the liveness re-check below decides
+                    except OSError as exc:
+                        raise click.ClickException(
+                            f"pid {pid} did not exit after SIGTERM, and SIGKILL could not be "
+                            f"sent: {exc}"
+                        ) from exc
+                    _wait_for_pid_file_release(2)
 
     final_state = check_web_liveness()
     if not final_state.alive:
@@ -940,6 +1053,19 @@ def _web_stop() -> None:
                         f"{_shown(state.pid_file)} changed after the stop; left in place.", err=True
                     )
         return
+    if handed_off:
+        # A source that could not be confirmed does not prove pid ``pid`` let the lock
+        # go, so this reports what was observed and nothing about who holds it.
+        if final_state.probe_error is not None:
+            lock = f"The pid file could not be checked: {_shown(final_state.probe_error)}."
+        else:
+            lock = f"{_shown(final_state.pid_file)} was locked when checked again."
+        source, detail = _unconfirmed_source_detail(state, record, after_pin=False)
+        raise click.ClickException(
+            f"Could not confirm that pid {pid} stopped. Before forcing it to stop, pid {pid} "
+            f"could not be confirmed against {source} ({detail}), so it was not forced to stop. "
+            f"{lock} Run `mm web status`, then `mm web stop` again."
+        )
     raise click.ClickException(f"failed to stop pid {pid}")
 
 

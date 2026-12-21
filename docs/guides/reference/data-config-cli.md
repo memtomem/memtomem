@@ -194,18 +194,31 @@ and require workspace results. Connections exposing legacy mixed-source search
 return `unsupported_scope`. Expiring credentials refresh in the OS store.
 On a workspace-owned connection with AI search, `notion-search` also searches
 connected sources and reports `ai_search`, unless the call passes an exact filter.
-Every query therefore carries a creation date filter that matches all pages, which
-keeps it on workspace search without changing the ordering. Notion does not define
-which filters count as exact, so results are also checked after Notion answers. The
-connection check refuses a connection that reports `ai_search` before any query of
-yours is sent. If the filter fails on a connection that later gains AI
-search, that query reaches those sources before memtomem returns
-`unsupported_scope`; memtomem then
-blocks the connection, so later searches return `unsupported_scope` without
+Every query therefore carries a creation date filter that matches all pages, as a
+precaution that keeps the ordering. Notion does not define which filters count as
+exact, and the filter's effect on AI search has not been verified, so what memtomem
+relies on is the check of each result after Notion answers. The connection check
+refuses a connection that reports `ai_search` before any query of yours is sent. If a
+connection later gains AI search and the filter does not keep it on workspace search,
+that query reaches those sources before memtomem returns `unsupported_scope`; memtomem
+then blocks the connection, so later searches return `unsupported_scope` without
 contacting Notion, and `mm collection list` shows that status until you reconnect.
-The block is best effort: searches already running at the same time, from the CLI
-and MCP for example, can each reach those sources, and if the block cannot be
-saved (an unusable runtime directory or credential store) the next search is sent too.
+Notion searches run one at a time across the CLI and MCP processes of the same OS user
+(they meet in memtomem's runtime directory), so a search waiting for another reads the
+block before anything is sent; a search that waits more than 30
+seconds returns `busy`. Before each query is sent, memtomem records the search in its
+runtime directory, and if that record cannot be made the query is not sent
+(`runtime_unavailable`). The record is removed once Notion's answer has been checked,
+or when no answer arrived (a timeout, a provider error, a cancelled search). It stays
+when the answer came from outside Notion, and also when the process ended before the
+answer was checked; either way later searches on that connection return
+`unsupported_scope` until you reconnect. A record that cannot be removed refuses later
+searches the same way, even after a search that stayed inside Notion. Limits: if the
+credential store cannot save the block, the record still refuses searches but
+`mm collection list` may show the connection as `connected`, and a reboot or a cleanup
+of the runtime directory that removes the record lets the next search be sent. A search whose answer never arrived
+cannot be judged, and Notion may still have run it. Processes started before an
+upgrade do not take part, so restart running MCP servers after upgrading.
 [Notion search tools](https://developers.notion.com/guides/mcp/tools-search-reference) ·
 [Notion OAuth](https://developers.notion.com/guides/mcp/build-mcp-client)
 
@@ -458,7 +471,7 @@ all modes initialize storage and may create or initialize the database.
 
 ## CLI Reference
 
-The complete v0.7.18 top-level command catalog is grouped below. Run `mm
+The complete v0.8.0 top-level command catalog is grouped below. Run `mm
 <command> --help` for its subcommands and flags.
 
 | Area | Top-level commands |
@@ -563,7 +576,7 @@ mm reset --backup                      # snapshot the DB to <db>.pre-reset-<ts>.
 mm reset --force                       # bypass only the stale pid/web/DB-lock heuristics (not registry or barrier evidence)
 mm reset --json                        # emit a machine-readable ack instead of prose (also on mm add / mm purge)
 mm upgrade                             # uv-tool installs: on POSIX stop every MCP server and Web UI, reinstall, then recycle respawns
-mm upgrade --version 0.7.18 --dry-run  # preview an exact uv-tool reinstall (also: --grace, --extras, -y/--yes, --json)
+mm upgrade --version 0.8.0 --dry-run  # preview an exact uv-tool reinstall (also: --grace, --extras, -y/--yes, --json)
 # upgrade re-passes the extras in uv's tool receipt; if it is missing or unreadable, --dry-run shows "Extras: none detected" — pass --extras (e.g. all or onnx,web)
 # upgrade --json: dry runs add inventory_complete/warnings; a post-install partial failure adds cleanup_complete:false
 # when the first inventory refuses, a dry run's JSON would_kill/would_remove are empty; on macOS and Linux the text plan lists detected server and Web UI locks as not stopped

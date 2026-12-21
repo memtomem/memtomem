@@ -10,6 +10,7 @@ from typing import get_args
 
 import click
 
+from memtomem._settlement import settle_thread_write
 from memtomem.cli._errors import exit_json_failure, raise_cli_error
 from memtomem.cli._prompts import confirm as _confirm
 from memtomem.config import TargetScope
@@ -467,9 +468,17 @@ async def _add(
                     if refusal is not None:
                         raise click.ClickException(refusal.removeprefix("Error: "))
                     try:
-                        appended = await asyncio.to_thread(
-                            append_entry, target, content, title=title, tags=tags, judged=judged
+                        appended, cancelled = await settle_thread_write(
+                            "memory append",
+                            append_entry,
+                            target,
+                            content,
+                            title=title,
+                            tags=tags,
+                            judged=judged,
                         )
+                        if cancelled is not None:
+                            raise cancelled
                     except SourceChangedError as exc:
                         refusal = await refuse_changed_append(
                             comp.index_engine, target, judged, op="mm add"

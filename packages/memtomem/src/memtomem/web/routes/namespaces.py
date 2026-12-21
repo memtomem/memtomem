@@ -14,10 +14,16 @@ Tier split (after ADR-0007):
 
 from __future__ import annotations
 
+import logging
+
 from fastapi import APIRouter, Depends, HTTPException
 
 from memtomem.constants import InvalidNameError, validate_namespace
-from memtomem.errors import NamespaceConflictError, NamespaceMutationBusyError
+from memtomem.errors import (
+    NamespaceConflictError,
+    NamespaceMutationBusyError,
+    NamespaceMutationLockError,
+)
 from memtomem.services import namespace_management
 from memtomem.web.deps import get_index_engine, get_storage
 from memtomem.web.routes._writer_wait import (
@@ -34,6 +40,8 @@ from memtomem.web.schemas import (
     NamespacesListResponse,
     RenameRequest,
 )
+
+logger = logging.getLogger(__name__)
 
 admin_router = APIRouter(prefix="/namespaces", tags=["namespaces"])
 
@@ -166,6 +174,20 @@ async def rename_namespace(
             detail=(
                 "Namespace sources changed or remained locked; nothing was changed. "
                 "Retry the rename."
+            ),
+        ) from exc
+    except NamespaceMutationLockError as exc:
+        logger.warning(
+            "Namespace rename %s -> %s lock failed: %s",
+            namespace,
+            body.new_name,
+            exc,
+        )
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "A source lock or path could not be established; nothing was changed. "
+                "Check the server log for the affected path and permissions."
             ),
         ) from exc
     except NamespaceConflictError as exc:

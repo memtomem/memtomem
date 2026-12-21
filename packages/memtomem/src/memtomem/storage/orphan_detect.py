@@ -9,6 +9,7 @@ remains for diagnostics and compatibility, never as an automatic delete gate.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 from dataclasses import dataclass, field
 from collections.abc import Iterable, Iterator
@@ -282,12 +283,23 @@ async def hold_orphans(
             missing.extend(key for key in retained if key in linked)
             retained = [key for key in retained if key not in linked]
     changed = False
-    for sf in retained:
-        changed |= await storage.release_absence_hold(str(sf))
-    for sf in missing:
-        changed |= await storage.hold_source(sf, "scan_missing", as_stored=True)
-    for sf in result.unavailable_sources:
-        changed |= await storage.hold_source(sf, "scan_unavailable", as_stored=True)
+    if retained or missing or result.unavailable_sources:
+        # One transaction for the batch only where the backend says the current
+        # task owns none (SQLite's ``_in_transaction``). Another task owning the
+        # writer still refuses the entry (``TransactionOwnedError``), as it
+        # refuses each ``hold_source`` call. A backend that cannot say gets the
+        # per-call writes, outside any transaction of this function's own: its
+        # caller may hold one, and whether ``transaction()`` nests is not part of
+        # the backend contract.
+        use_txn = getattr(storage, "_in_transaction", None) is False
+        txn = storage.transaction() if use_txn else contextlib.nullcontext()
+        async with txn:
+            for sf in retained:
+                changed |= await storage.release_absence_hold(str(sf))
+            for sf in missing:
+                changed |= await storage.hold_source(sf, "scan_missing", as_stored=True)
+            for sf in result.unavailable_sources:
+                changed |= await storage.hold_source(sf, "scan_unavailable", as_stored=True)
     return OrphanHoldOutcome(
         changed=changed,
         missing_held=len(missing),

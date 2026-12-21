@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
+from memtomem._settlement import settle_async_outcome
 from memtomem.config import TargetScope
 from memtomem.server import mcp
-from memtomem.server.context import CtxType, _get_app_initialized
+from memtomem.server.context import AppContext, CtxType, _get_app_initialized
 from memtomem.server.error_handler import tool_handler
 from memtomem.server.tool_registry import register
 from memtomem.storage.base import WRITER_WAIT_S
@@ -57,6 +59,13 @@ class _ApplyOutcome:
     invalidate_cache: bool = False
 
 
+_UNCERTAIN_PREVIEW_REFUSAL = (
+    "Error: the consolidation summary may already have been written, and the preview "
+    "could not be discarded because the database writer stayed busy; nothing was written. "
+    "Inspect the memory directory and run mem_consolidate again before applying."
+)
+
+
 async def _drop_preview(app: Any, entry: dict) -> bool:
     """Delete the consolidation preview if it still holds ``entry``'s value.
 
@@ -64,6 +73,49 @@ async def _drop_preview(app: Any, entry: dict) -> bool:
     preview, which this apply never read and must not delete (#2798).
     """
     return await app.storage.scratch_delete("consolidation_groups", expected_value=entry["value"])
+
+
+async def _finish_run_settled(
+    app: AppContext,
+    run_id: int,
+    *,
+    status: str,
+    affected_count: int = 0,
+    namespaces: list[str],
+    summary: dict,
+    error: str | None = None,
+) -> tuple[bool, asyncio.CancelledError | None]:
+    """Finalize ``maintenance_runs`` under settlement so cancellation waits."""
+    outcome = await settle_async_outcome(
+        f"finalize maintenance run {run_id}",
+        app.storage.maintenance_run_finish(
+            run_id,
+            status=status,
+            affected_count=affected_count,
+            namespaces=namespaces,
+            summary=summary,
+            error=error,
+        ),
+    )
+    if not outcome.ok:
+        logger.warning("could not finalize maintenance run %s", run_id, exc_info=outcome.error)
+        return False, outcome.cancelled
+    return True, outcome.cancelled
+
+
+async def _drop_preview_settled(
+    app: AppContext, entry: dict
+) -> tuple[bool, bool, BaseException | None, asyncio.CancelledError | None]:
+    """Drop the preview under settlement; mark it uncertain if the drop fails (#4275)."""
+    outcome = await settle_async_outcome(
+        "drop consolidation preview",
+        _drop_preview(app, entry),
+    )
+    if not outcome.ok:
+        logger.warning("could not drop the consolidation preview", exc_info=outcome.error)
+        app.mark_scratch_uncertain("consolidation_groups", entry["value"])
+        return False, False, outcome.error, outcome.cancelled
+    return True, bool(outcome.value), None, outcome.cancelled
 
 
 @mcp.tool()
@@ -179,6 +231,7 @@ async def mem_consolidate(
         json.dumps({"preview_id": uuid4().hex, "groups": groups}, default=str),
         expires_at=expires,
     )
+    app.clear_scratch_uncertain("consolidation_groups")
 
     return "\n".join(lines)
 
@@ -230,6 +283,77 @@ async def mem_consolidate_apply(
             directory; the explicit confirm prevents silent commits to
             shared trust tier.
     """
+    app = await _get_app_initialized(ctx)
+
+    entry = await app.storage.scratch_get("consolidation_groups")
+    if not entry:
+        return "Error: run mem_consolidate first to identify groups."
+    if app.is_scratch_value_uncertain("consolidation_groups", entry["value"]):
+        return _UNCERTAIN_PREVIEW_REFUSAL
+
+    # Held from the read under it to the last drop of the preview (#4259): a
+    # second apply waits here, then reads what this one left, rather than writing
+    # a second summary while this one's append is still running. The lock is
+    # referenced here for as long as it is held (the registry keeps weak
+    # references). Expiry is checked and dropped only inside this lock so an
+    # expiring preview cannot be dropped outside the boundary (#4275).
+    lock = app.get_scratch_key_lock("consolidation_groups")
+    async with lock:
+        if app.is_scratch_value_uncertain("consolidation_groups", entry["value"]):
+            return _UNCERTAIN_PREVIEW_REFUSAL
+        current = await app.storage.scratch_get("consolidation_groups")
+        if not current:
+            return "Error: run mem_consolidate first to identify groups."
+        if current["value"] != entry["value"]:
+            # Another scan replaced the preview while this call waited. Group ids
+            # restart at 0 in every scan, so this group id may name other originals.
+            return (
+                "Error: the consolidation preview changed while this call waited; "
+                "run mem_consolidate again."
+            )
+        if app.is_scratch_value_uncertain("consolidation_groups", current["value"]):
+            return _UNCERTAIN_PREVIEW_REFUSAL
+        # It can have expired while this call waited.
+        stale = await _refuse_if_expired(app, current)
+        if stale is not None:
+            return stale
+        return await _consolidate_apply_held(
+            app,
+            current,
+            group_id=group_id,
+            summary=summary,
+            keep_originals=keep_originals,
+            confirm_project_shared=confirm_project_shared,
+            ctx=ctx,
+        )
+
+
+async def _refuse_if_expired(app: AppContext, entry: dict) -> str | None:
+    """Drop an expired preview and say so, or ``None`` while it is live.
+
+    ``scratch_get`` does not filter expired entries.
+    """
+    from datetime import datetime, timezone
+
+    if entry.get("expires_at"):
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        if entry["expires_at"] < now:
+            await _drop_preview(app, entry)
+            return "Error: consolidation groups are stale (>1 hour). Run mem_consolidate again."
+    return None
+
+
+async def _consolidate_apply_held(
+    app: AppContext,
+    entry: dict,
+    *,
+    group_id: int,
+    summary: str,
+    keep_originals: bool,
+    confirm_project_shared: bool,
+    ctx: CtxType,
+) -> str:
+    """Apply group ``group_id`` of preview ``entry``; the caller holds the preview's lock."""
     import json
     from datetime import datetime, timezone
     from uuid import UUID
@@ -239,19 +363,6 @@ async def mem_consolidate_apply(
         DECAY_FLOOR,
         link_consolidation_relations,
     )
-
-    app = await _get_app_initialized(ctx)
-
-    entry = await app.storage.scratch_get("consolidation_groups")
-    if not entry:
-        return "Error: run mem_consolidate first to identify groups."
-
-    # Check expiration (scratch_get does not filter expired entries)
-    if entry.get("expires_at"):
-        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        if entry["expires_at"] < now:
-            await _drop_preview(app, entry)
-            return "Error: consolidation groups are stale (>1 hour). Run mem_consolidate again."
 
     preview = json.loads(entry["value"])
     # A bare list is the shape before ``preview_id``.
@@ -585,6 +696,7 @@ async def mem_consolidate_apply(
             invalidate_cache=True,
         )
 
+    appended: list[str] = []
     try:
         if await app.storage.is_source_hidden(Path(group["source"])):
             # Held since the checks above, with the row already open: nothing
@@ -619,6 +731,7 @@ async def mem_consolidate_apply(
                     date_str=datetime.now(timezone.utc).strftime("%Y-%m-%d"),
                 ),
                 new_file_only=True,
+                on_appended=appended.append,
             )
             if stats is None:
                 # The core refused before writing anything (an excluded target
@@ -631,57 +744,60 @@ async def mem_consolidate_apply(
                 )
             else:
                 outcome = await link_published(add_result, stats)
-    except Exception as exc:
+    except (Exception, asyncio.CancelledError) as exc:
         # The mutation may have partly landed — ``_mem_add_core`` can have
         # appended and indexed the summary before the failure — so the row
-        # keeps the provenance known at this point.
-        try:
-            await app.storage.maintenance_run_finish(
-                run_id,
-                status="error",
-                namespaces=run_namespaces,
-                summary=run_summary,
-                error=f"{type(exc).__name__}: {exc}",
-            )
-        except Exception:
-            # Best-effort: the original failure is the one worth raising.
-            logger.warning("could not finalize maintenance run %s", run_id, exc_info=True)
+        # keeps the provenance known at this point. Settled through
+        # ``_settlement`` so neither MCP's repeating cancel scope nor repeated
+        # Task.cancel() interrupts finalizing the run or dropping the preview.
+        _, finish_cancel = await _finish_run_settled(
+            app,
+            run_id,
+            status="error",
+            namespaces=run_namespaces,
+            summary=run_summary,
+            error=f"{type(exc).__name__}: {exc}",
+        )
         from memtomem.indexing.engine import PrivacyRejection
 
         if isinstance(exc, PrivacyRejection) and exc.mutation_outcome == "appended":
             # The summary is in the file but its result may not be indexed;
             # say so rather than surfacing an internal error. The preview goes:
             # applying it again would append a second summary.
-            try:
-                dropped = await _drop_preview(app, entry)
-            except Exception:
-                logger.warning("could not drop the consolidation preview", exc_info=True)
+            drop_ok, dropped, _drop_err, drop_cancel = await _drop_preview_settled(app, entry)
+            cancelled = finish_cancel or drop_cancel
+            if cancelled is not None:
+                raise cancelled
+            if not drop_ok:
                 after = (
                     " The preview could not be discarded; do not apply it again, or the "
                     "summary is appended a second time."
                 )
+            elif dropped:
+                after = (
+                    " The preview was discarded; run mem_consolidate again once the file is clean."
+                )
             else:
-                if dropped:
-                    after = (
-                        " The preview was discarded; run mem_consolidate again once the file "
-                        "is clean."
-                    )
-                else:
-                    after = (
-                        " The preview had been replaced or removed meanwhile; if a newer "
-                        "mem_consolidate preview lists this group, do not apply it, or the "
-                        "summary is appended a second time."
-                    )
+                after = (
+                    " The preview had been replaced or removed meanwhile; if a newer "
+                    "mem_consolidate preview lists this group, do not apply it, or the "
+                    "summary is appended a second time."
+                )
             return (
                 exc.mutation_detail("mem_consolidate_apply", outcome="appended", surface="mcp")
                 + after
             )
+        if appended:
+            # The summary file already landed on disk; drop the preview so a
+            # retry cannot write a second summary file.
+            await _drop_preview_settled(app, entry)
         raise
 
     # The one place a returned outcome finishes the row, outside the handler
     # above and before the cleanup below: the row records what happened to
     # memory, so a cleanup that fails must not rewrite it as an error.
-    await app.storage.maintenance_run_finish(
+    finish_ok, finish_cancel = await _finish_run_settled(
+        app,
         run_id,
         status=outcome.status,
         affected_count=outcome.affected_count,
@@ -691,6 +807,27 @@ async def mem_consolidate_apply(
     )
     if outcome.invalidate_cache:
         app.search_pipeline.invalidate_cache()
+    drop_err: BaseException | None = None
+    drop_cancel_final: asyncio.CancelledError | None = None
     if outcome.drop_preview:
-        await _drop_preview(app, entry)
+        _, _, drop_err, drop_cancel_final = await _drop_preview_settled(app, entry)
+    cancelled = finish_cancel or drop_cancel_final
+    if cancelled is not None:
+        raise cancelled
+    if drop_err is not None:
+        from memtomem.errors import TransactionOwnedError
+
+        if isinstance(drop_err, TransactionOwnedError):
+            return (
+                f"{outcome.reply}\n"
+                "- Warning: the consolidation preview could not be discarded because the "
+                "database writer stayed busy; do not apply it again."
+            )
+        raise drop_err
+    if not finish_ok and outcome.drop_preview:
+        return (
+            f"{outcome.reply}\n"
+            "- Warning: could not finalize the maintenance run record because the "
+            "database writer stayed busy."
+        )
     return outcome.reply

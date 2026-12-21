@@ -18,7 +18,7 @@ from memtomem.web.deps import (
     get_search_pipeline,
     get_storage,
 )
-from memtomem.web.source_visibility import load_source_visibility
+from memtomem.web.source_visibility import load_source_visibility, stat_file_sizes
 from memtomem.web.routes._confirm import needs_confirmation_envelope
 from memtomem.web.routes._writer_wait import writer_transaction
 from memtomem.web.schemas.core import DeleteResponse
@@ -104,15 +104,6 @@ async def list_sources(
     # Held/pending and the tier filter, the same rule the per-root counts in
     # ``/api/memory-dirs/status`` apply (#2567).
     visibility = await load_source_visibility(storage, config)
-    # Heuristic preview (first heading + first chunk body), populated for
-    # every source so the UI has a readable fallback when no LLM summary
-    # is cached yet.
-    summaries = await storage.get_source_summaries()
-    # Cached LLM summaries (path → record dict). Empty dict when the
-    # ``auto_summarize`` flag has never produced a row. Both reads drop hidden
-    # sources themselves: a hold committed after ``visibility`` was read
-    # leaves that row without an excerpt rather than quoting it.
-    ai_summaries = await storage.get_all_ai_summaries(exclude_hidden=True)
 
     # Pre-compute (prefix, dir_path, kind) once per request so the
     # per-source classification stays O(D × startswith) instead of
@@ -144,7 +135,11 @@ async def list_sources(
         key=lambda t: -len(t[0]),
     )
 
-    all_sources: list[SourceOut] = []
+    visible_rows: list[
+        tuple[
+            Path, int, str | None, str | None, int, int, int, str | None, MemoryDirKind | None, str
+        ]
+    ] = []
     for p, cnt, last_indexed_iso, ns_csv, avg_tok, min_tok, max_tok in sorted(rows):
         # Grouped by the stored key, the rule the remove sweep and the status
         # counts use, not by where a since-relinked path points (#2878).
@@ -195,6 +190,54 @@ async def list_sources(
         if hidden_reasons:
             continue
 
+        visible_rows.append(
+            (
+                p,
+                cnt,
+                last_indexed_iso,
+                ns_csv,
+                avg_tok,
+                min_tok,
+                max_tok,
+                memory_dir_str,
+                source_kind,
+                source_scope,
+            )
+        )
+
+    total = len(visible_rows)
+    page_rows = visible_rows[offset : offset + limit]
+
+    # Heuristic preview (first heading + first chunk body), fetched only for
+    # the paginated slice (#3112), and stat() offloaded from the event loop.
+    if page_rows:
+        page_paths = [str(row[0]) for row in page_rows]
+        summaries = await storage.get_source_summaries(paths=page_paths)
+        file_sizes = await asyncio.to_thread(stat_file_sizes, [row[0] for row in page_rows])
+    else:
+        summaries = {}
+        file_sizes = []
+
+    # Cached LLM summaries (path → record dict). Empty dict when the
+    # ``auto_summarize`` flag has never produced a row. Like the heuristic
+    # preview above, it drops sources hidden when it reads: each read sees the
+    # holds committed before it, so a hold committed between the two (during
+    # the stat) drops the cached summary but not the preview already read.
+    ai_summaries = await storage.get_all_ai_summaries(exclude_hidden=True)
+
+    page: list[SourceOut] = []
+    for (
+        p,
+        cnt,
+        last_indexed_iso,
+        ns_csv,
+        avg_tok,
+        min_tok,
+        max_tok,
+        memory_dir_str,
+        source_kind,
+        source_scope,
+    ), file_size in zip(page_rows, file_sizes):
         last_indexed_at: datetime | None = None
         if last_indexed_iso:
             try:
@@ -203,12 +246,6 @@ async def list_sources(
                     last_indexed_at = last_indexed_at.replace(tzinfo=timezone.utc)
             except (ValueError, TypeError):
                 pass
-
-        file_size: int | None = None
-        try:
-            file_size = p.stat().st_size
-        except OSError:
-            pass
 
         namespaces = ns_csv.split(",") if ns_csv else ["default"]
 
@@ -220,7 +257,7 @@ async def list_sources(
         ai_summary_text = ai_record.get("summary") or None
         ai_summary_lang = ai_record.get("language") or None
 
-        all_sources.append(
+        page.append(
             SourceOut(
                 path=path_str,
                 chunk_count=cnt,
@@ -239,8 +276,6 @@ async def list_sources(
                 ai_summary_language=ai_summary_lang,
             )
         )
-    total = len(all_sources)
-    page = all_sources[offset : offset + limit]
 
     # Language-drift summary — count cached AI summaries whose language
     # tag differs from the current ``summary_language`` setting. Only

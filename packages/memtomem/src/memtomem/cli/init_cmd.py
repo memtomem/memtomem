@@ -2216,11 +2216,32 @@ def _previous_fts_target() -> tuple[str, str] | None:
         return None
 
 
+#: ``_config_file_bytes`` result for a config file that exists but cannot be read.
+_UNREADABLE = object()
+
+
+def _config_file_bytes(path_of: Callable[[], Path]) -> bytes | object | None:
+    """config.json's raw bytes, ``None`` when absent, :data:`_UNREADABLE` on error."""
+    try:
+        return path_of().read_bytes()
+    except FileNotFoundError:
+        return None
+    except (OSError, RuntimeError):
+        return _UNREADABLE
+
+
 def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
     """Reconcile vectors first, then rebuild the keyword index search will read."""
     from memtomem.cli.config_cmd import _fresh_effective_config, _rebuild_fts
+    from memtomem.config import _override_path
     from memtomem.errors import ConfigError, EmbeddingDimensionMismatchError
 
+    # The rebuild below acts on this snapshot after the vector-reset prompt,
+    # which can stay open indefinitely. Another process (``mm config set``, the
+    # web UI) may save config.json meanwhile and rebuild the index itself, so
+    # the file's bytes are captured before the snapshot is taken and compared
+    # before the rebuild (#4117).
+    config_before = _config_file_bytes(_override_path)
     try:
         cfg = _fresh_effective_config()
         db_path = cfg.storage.sqlite_path.expanduser()
@@ -2251,6 +2272,31 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
     if not exists or before == (str(db_path), effective):
         return
 
+    config_after = _config_file_bytes(_override_path)
+    if _UNREADABLE in (config_before, config_after) or config_after != config_before:
+        retry = _cli_command(state, f"config set search.tokenizer {state['tokenizer']}")
+        show = _cli_command(state, "config show")
+        click.secho(
+            "  The configuration changed while init was waiting, so the keyword (FTS) "
+            "index was not rebuilt. Keyword search may miss notes until it is.",
+            fg="yellow",
+        )
+        # The retry loads config.json tolerantly and rebuilds the store it names:
+        # after a deleted or damaged file that is the default database, which
+        # this skip just protected. Have the user check the file first.
+        click.secho(
+            f"  Before rebuilding, run '{show}' and check that storage.sqlite_path "
+            f"still names {db_path}. If config.json was deleted or damaged meanwhile, "
+            "restore it first: the rebuild acts on whichever database it names.",
+            fg="yellow",
+        )
+        click.secho(
+            f"  Then run '{retry}' to rebuild it for the tokenizer this run selected, "
+            f"or the same command with the tokenizer '{show}' reports to keep that one.",
+            fg="yellow",
+        )
+        return
+
     if before is None:
         click.echo(
             f"  Search tokenizer: unknown (the previous config was unreadable) -> {effective}."
@@ -2278,10 +2324,22 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
             f"      1. {_cli_command(state, 'embedding-reset --mode apply-current')}",
             fg="yellow",
         )
+        saved = state["tokenizer"]
         click.secho(
-            f"      2. {_cli_command(state, f'config set search.tokenizer {effective}')}",
+            f"      2. {_cli_command(state, f'config set search.tokenizer {saved}')}",
             fg="yellow",
         )
+        if saved != effective:
+            click.secho(
+                "      "
+                + _tokenizer_override_note(
+                    saved,
+                    effective,
+                    is_uvx=_extra_hint_target(state) == "uvx",
+                    action="Step 2",
+                ),
+                fg="yellow",
+            )
 
 
 # Canonical hint prefix. ``_extra_hint_target`` picks the environment and
@@ -2536,10 +2594,37 @@ def _cli_command(state: dict | None, subcommand: str) -> str:
     return f"mm {subcommand}"
 
 
+def _tokenizer_override_note(
+    saved: str,
+    effective: str,
+    *,
+    is_uvx: bool,
+    action: str,
+) -> str:
+    """Explain an active tokenizer override alongside a recovery command."""
+    korean_note = (
+        "a kiwipiepy result also needs the korean extra installed (included by this uvx command)."
+        if is_uvx
+        else "a kiwipiepy result also needs the korean extra installed."
+    )
+    return (
+        f"Saved search.tokenizer is {saved}, overridden by effective {effective}. "
+        f"{action} keeps {saved}; the index rebuilt follows whichever value is in effect "
+        f"when it runs (the override {effective} if still set, otherwise {saved}), and "
+        f"{korean_note}"
+    )
+
+
 def _fts_fallback_recovery_step(state: dict | None, effective: str) -> str:
     """Actionable follow-up printed when an init-time FTS rebuild falls back."""
+    is_uvx = _extra_hint_target(state) == "uvx"
+    saved = (state or {}).get("tokenizer") or effective
+    if saved != effective:
+        cmd = _cli_command(state, f"config set search.tokenizer {saved}")
+        note = _tokenizer_override_note(saved, effective, is_uvx=is_uvx, action="This command")
+        return f"Run '{cmd}'. {note}"
     cmd = _cli_command(state, f"config set search.tokenizer {effective}")
-    if _extra_hint_target(state) == "uvx":
+    if is_uvx:
         return f"Run '{cmd}' for a {effective} index."
     return f"Install it and run '{cmd}' for a {effective} index."
 
@@ -2595,7 +2680,8 @@ def _extra_install_hint(extras: list[str], state: dict | None = None) -> str:
     if target == "uvx":
         active_tok = (state or {}).get("_active_db_tokenizer")
         if active_tok and active_tok != "unicode61" and "korean" in extras:
-            return _cli_command(state, f"config set search.tokenizer {active_tok}")
+            saved = (state or {}).get("tokenizer") or active_tok
+            return _cli_command(state, f"config set search.tokenizer {saved}")
         rerun = " --non-interactive <same options>" if (state or {}).get("non_interactive") else ""
         return f"{_uvx_extra_prefix()} memtomem init{rerun}"
     if target in ("workspace", "project"):
@@ -3257,6 +3343,20 @@ def _emit_missing_extras_warning(
     elif "web" in missing:
         click.echo("      'mm web' will fail to start while it is missing.")
     click.echo(f"      → {_extra_install_hint(missing, state)}")
+    if _extra_hint_target(state) == "uvx" and "korean" in missing:
+        active_tok = state.get("_active_db_tokenizer")
+        saved = state.get("tokenizer")
+        if active_tok and active_tok != "unicode61" and saved and saved != active_tok:
+            click.secho(
+                "      "
+                + _tokenizer_override_note(
+                    saved,
+                    active_tok,
+                    is_uvx=True,
+                    action="The command above",
+                ),
+                fg="yellow",
+            )
 
 
 def _emit_remote_inference_summary(config_path: Path, *, to_stderr: bool) -> None:
@@ -3558,8 +3658,11 @@ def _write_config_and_summary(
         # from the Web UI's full-config dump.
         try:
             written = json.loads(config_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            written = existing  # unreachable in practice; stay safe
+        except (OSError, ValueError):
+            written = existing
+        # Another process can rewrite the file before this read (#4117).
+        if not isinstance(written, dict):
+            written = existing
         _emit_preserved_block(existing_before, written, wizard_touched_keys)
 
     # Reuse the selected install environment so optional extras configured by

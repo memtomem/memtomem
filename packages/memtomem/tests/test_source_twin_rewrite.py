@@ -348,7 +348,7 @@ async def test_a_project_local_twin_is_refused_and_told_the_way_out(
     local.mkdir(parents=True)
     comp.config.indexing.project_memory_dirs = [local]
     target = local / "a.md"
-    second = _respelled(target)
+    second = str(local / target.name.upper())
     await _twinned(comp, target, second)
     before = target.read_bytes()
     # A project_local row is visible by id only inside its project.
@@ -359,14 +359,9 @@ async def test_a_project_local_twin_is_refused_and_told_the_way_out(
 
     assert "under two spellings of its path" in result
     assert "If the Sources tab of the web UI (mm web) lists either spelling" in result
-    assert "if it lists neither, re-index the file to reconcile both spellings" in result
+    assert "if it lists neither, edit the file directly instead" in result
     assert target.read_bytes() == before
     assert _counts(comp) == {str(target): 2, second: 2}
-
-    deleted = await mem_delete(source_file=second, ctx=ctx)
-    assert "Removed 2 chunks" in deleted, deleted
-    assert target.read_bytes() == before
-    assert _counts(comp) == {str(target): 2}
 
 
 @pytest.mark.asyncio
@@ -460,39 +455,21 @@ async def test_the_key_list_is_read_before_the_gate_suspends(
 
 
 @pytest.mark.asyncio
-async def test_index_reconciles_case_alias_and_keeps_distinct_files(bm25_only_components):
-    comp, root = bm25_only_components
-    target = root / "note.md"
-    other = root / "NOTE.md"
-    target.write_text(_NOTE, encoding="utf-8")
-    insensitive = other.exists()
-    if not insensitive:
-        os.link(target, other)
-    assert not (await comp.index_engine.index_file(target)).errors
-    other.write_text("## New\n\nreplacement text\n", encoding="utf-8")
-    assert not (await comp.index_engine.index_file(other)).errors
-    assert _counts(comp) == {sqlite_helpers.norm_path(other): 1}
-    if not insensitive:
-        other.unlink()
-        other.write_text("## Different\n\nunrelated\n", encoding="utf-8")
-        assert not (await comp.index_engine.index_file(target)).errors
-        assert _counts(comp) == {str(other): 1, str(target): 1}
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("empty", [False, True])
-async def test_reindex_collapses_existing_identical_twins(bm25_only_components, empty):
+async def test_reindex_leaves_other_case_rows_untouched(bm25_only_components, monkeypatch, empty):
+    monkeypatch.setattr(sqlite_helpers, "FOLDS_UNICODE_FORMS", True)
     comp, root = bm25_only_components
-    target = root / "note.md"
-    other = root / "NOTE.md"
+    target, other = root / "note.md", root / "NOTE.md"
     await _twinned(comp, target, str(other))
     if not other.exists():
         os.link(target, other)
-    if empty:
-        target.write_text("", encoding="utf-8")
+    original = _chunk_id(comp, str(other))
+    target.write_text("" if empty else "## Changed\n\nfresh text\n", encoding="utf-8")
     stats = await comp.index_engine.index_file(target)
-    assert not stats.errors, stats.errors
-    assert _counts(comp) == ({} if empty else {str(target): 2})
+    assert not stats.errors, stats
+    assert _chunk_id(comp, str(other)) == original
+    assert _counts(comp) == {str(other): 2, **({} if empty else {str(target): 1})}
+    assert not await comp.storage.get_held_sources()
 
 
 @pytest.mark.asyncio
@@ -500,9 +477,10 @@ async def test_reindex_collapses_existing_identical_twins(bm25_only_components, 
 async def test_alias_change_while_diffing_retries(bm25_only_components, monkeypatch, existing):
     from memtomem.errors import RetryableError
 
+    monkeypatch.setattr(sqlite_helpers, "FOLDS_UNICODE_FORMS", True)
     comp, root = bm25_only_components
-    target = root / "note.md"
-    other = root / "NOTE.md"
+    target = root / "café.md"
+    other = Path(unicodedata.normalize("NFD", str(target)))
     await _twinned(comp, target, str(other))
     if not other.exists():
         os.link(target, other)
@@ -549,15 +527,29 @@ async def test_import_refuses_an_alternate_source_spelling(bm25_only_components,
 
 
 @pytest.mark.asyncio
-async def test_redaction_block_hides_both_spellings_until_clean_reindex(bm25_only_components):
+async def test_redaction_block_hides_both_spellings_until_clean_reindex(
+    bm25_only_components, monkeypatch
+):
     from memtomem.indexing.engine import PrivacyRejection
 
+    monkeypatch.setattr(sqlite_helpers, "FOLDS_UNICODE_FORMS", True)
     comp, root = bm25_only_components
-    target = root / "note.md"
-    other = root / "NOTE.md"
+    target = root / "café.md"
+    other = Path(unicodedata.normalize("NFD", str(target)))
     await _twinned(comp, target, str(other))
     if not other.exists():
         os.link(target, other)
+    db = comp.storage._get_db()
+    db.execute("UPDATE chunks SET source_file='staged' WHERE source_file=?", (str(other),))
+    db.commit()
+    hold = comp.index_engine._hold_waiting
+
+    async def late_import(*args, **kwargs):
+        db.execute("UPDATE chunks SET source_file=? WHERE source_file='staged'", (str(other),))
+        db.commit()
+        return await hold(*args, **kwargs)
+
+    monkeypatch.setattr(comp.index_engine, "_hold_waiting", late_import)
     secret = "AKIA" + "IOSFODNN7EXAMPLE"
     target.write_text(f"## Credentials\n\naws key {secret}\n", encoding="utf-8")
     with pytest.raises(PrivacyRejection):
@@ -570,7 +562,9 @@ async def test_redaction_block_hides_both_spellings_until_clean_reindex(bm25_onl
 
 
 @pytest.mark.asyncio
-async def test_batch_cannot_create_both_spellings_together(bm25_only_components, tmp_path):
+async def test_batch_cannot_create_both_spellings_together(
+    bm25_only_components, tmp_path, monkeypatch
+):
     from memtomem.tools.export_import import import_chunks
     from test_import_provenance_gate import _record, _write_bundle
 
@@ -581,6 +575,7 @@ async def test_batch_cannot_create_both_spellings_together(bm25_only_components,
         os.link(target, other)
     if sqlite_helpers.norm_path(target) == sqlite_helpers.norm_path(other):
         pytest.skip("both inputs normalize to one key")
+    monkeypatch.setattr(sqlite_helpers, "FOLDS_UNICODE_FORMS", True)
     # Warm an empty lookup so only the insert triggers can teach it either key.
     assert not await comp.storage.source_alias_snapshot(str(target))
     bundle = _write_bundle(
@@ -611,9 +606,11 @@ async def test_metadata_write_on_existing_twins_is_not_an_import(bm25_only_compo
 
 
 @pytest.mark.asyncio
-async def test_empty_file_cannot_delete_a_project_alias(bm25_only_components):
+async def test_empty_file_cannot_delete_a_project_alias(bm25_only_components, monkeypatch):
+    monkeypatch.setattr(sqlite_helpers, "FOLDS_UNICODE_FORMS", True)
     comp, root = bm25_only_components
-    target, other = root / "note.md", root / "NOTE.md"
+    target = root / "café.md"
+    other = Path(unicodedata.normalize("NFD", str(target)))
     await _twinned(comp, target, str(other))
     if not other.exists():
         os.link(target, other)
@@ -633,8 +630,10 @@ async def test_empty_file_cannot_delete_a_project_alias(bm25_only_components):
 async def test_reconciliation_rechecks_the_inode_read(bm25_only_components, monkeypatch):
     from memtomem.errors import RetryableError
 
+    monkeypatch.setattr(sqlite_helpers, "FOLDS_UNICODE_FORMS", True)
     comp, root = bm25_only_components
-    target, other = root / "note.md", root / "NOTE.md"
+    target = root / "café.md"
+    other = Path(unicodedata.normalize("NFD", str(target)))
     await _twinned(comp, target, str(other))
     if not other.exists():
         os.link(target, other)
@@ -658,9 +657,11 @@ async def test_reconciliation_rechecks_the_inode_read(bm25_only_components, monk
 
 
 @pytest.mark.asyncio
-async def test_refused_mutation_holds_rows_only_under_an_alias(bm25_only_components):
+async def test_refused_mutation_holds_rows_only_under_an_alias(bm25_only_components, monkeypatch):
+    monkeypatch.setattr(sqlite_helpers, "FOLDS_UNICODE_FORMS", True)
     comp, root = bm25_only_components
-    target, other = root / "note.md", root / "NOTE.md"
+    target = root / "café.md"
+    other = Path(unicodedata.normalize("NFD", str(target)))
     await _twinned(comp, target, str(other))
     if not other.exists():
         os.link(target, other)
@@ -673,36 +674,3 @@ async def test_refused_mutation_holds_rows_only_under_an_alias(bm25_only_compone
     assert preflight.rejection is not None
     await comp.index_engine.refuse_mutation(target, preflight)
     assert not await comp.storage.bm25_search("heron")
-
-
-@pytest.mark.asyncio
-async def test_alternate_delete_rechecks_identity_under_the_writer_lock(
-    bm25_only_components, monkeypatch
-):
-    comp, root = bm25_only_components
-    target, alternate = root / "note.md", root / "NOTE.md"
-    await _twinned(comp, target, str(alternate))
-    if not alternate.exists():
-        os.link(target, alternate)
-    # Model a filesystem resolving both spellings to the same name.
-    original = sqlite_helpers.norm_path
-    monkeypatch.setattr(
-        sqlite_helpers,
-        "norm_path",
-        lambda p: str(target) if str(p) == str(alternate) else original(p),
-    )
-    scopes = comp.storage.list_scopes_by_source
-
-    async def replace_during_scope_check(*args, **kwargs):
-        result = await scopes(*args, **kwargs)
-        new = root / "new.md"
-        new.write_text(_NOTE, encoding="utf-8")
-        new.replace(alternate)
-        return result
-
-    monkeypatch.setattr(comp.storage, "list_scopes_by_source", replace_during_scope_check)
-    result = await mem_delete(
-        source_file=str(alternate), ctx=StubCtx(AppContext.from_components(comp))
-    )
-    assert result.startswith("Error:"), result
-    assert _counts(comp) == {str(target): 2, str(alternate): 2}

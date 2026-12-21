@@ -30,6 +30,7 @@ EXPECTED_USER_TABLES = frozenset(
         "source_index_receipts",
         "held_sources",
         "pending_source_checks",
+        "deferred_reindexes",
         "source_visibility_generations",
         "access_log",
         "assertion_edges",

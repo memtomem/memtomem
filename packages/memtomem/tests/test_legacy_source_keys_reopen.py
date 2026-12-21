@@ -15,16 +15,20 @@ opens it again. Folding is forced on, so the tests run on every platform.
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import os
 import sqlite3
+import threading
 import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
 
-from helpers import isolate_memtomem_env
+from helpers import filesystem_keeps_unicode_forms_apart, isolate_memtomem_env
 from memtomem.config import Mem2MemConfig
 from memtomem.errors import StorageStartupError
 from memtomem.models import CONSOLIDATED_SUFFIX, ORIGIN_CONSOLIDATION_POLICY
@@ -888,6 +892,181 @@ async def test_a_move_the_visibility_check_undoes_costs_a_few_reads(config, monk
 
 
 @pytest.mark.asyncio
+async def test_two_distinct_files_under_both_spellings_stay_unmoved_on_form_preserving_fs(
+    config, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    if not filesystem_keeps_unicode_forms_apart(tmp_path):
+        pytest.skip("filesystem folds NFC and NFD spellings together")
+    comp = await _open(config)
+    try:
+        nfd_path = config.indexing.memory_dirs[0] / "work" / unicodedata.normalize("NFD", "café.md")
+        nfc_path = config.indexing.memory_dirs[0] / "work" / unicodedata.normalize("NFC", "café.md")
+        nfd_path.parent.mkdir(parents=True, exist_ok=True)
+        nfd_path.write_text("## Note\n\nnfdheron lives here\n", encoding="utf-8")
+        nfc_path.write_text("## Note\n\nnfcheron lives here\n", encoding="utf-8")
+        # Index under NFD directly as a pre-folding key, leaving the NFC file distinct on disk.
+        sqlite_helpers.FOLDS_UNICODE_FORMS = False
+        try:
+            legacy = await _indexed(comp, nfd_path)
+        finally:
+            sqlite_helpers.FOLDS_UNICODE_FORMS = True
+        key = sqlite_helpers.fold_path_form(legacy)
+        assert legacy != key
+    finally:
+        await close_components(comp)
+
+    with caplog.at_level(logging.WARNING):
+        comp = await _open(config)
+    try:
+        assert _keys(comp, key, legacy) == {legacy}
+        assert "1 source(s) stored under a legacy key" in caplog.text
+        assert await _found(comp, "nfdheron")
+        assert not await _found(comp, "nfcheron")
+    finally:
+        await close_components(comp)
+
+
+@pytest.mark.asyncio
+async def test_a_legacy_file_without_its_folded_spelling_stays_unmoved_on_form_preserving_fs(
+    config, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    if not filesystem_keeps_unicode_forms_apart(tmp_path):
+        pytest.skip("filesystem folds NFC and NFD spellings together")
+    comp = await _open(config)
+    try:
+        nfd_path = config.indexing.memory_dirs[0] / "work" / unicodedata.normalize("NFD", "café.md")
+        nfd_path.parent.mkdir(parents=True, exist_ok=True)
+        nfd_path.write_text("## Note\n\nonlynfdheron lives here\n", encoding="utf-8")
+        sqlite_helpers.FOLDS_UNICODE_FORMS = False
+        try:
+            legacy = await _indexed(comp, nfd_path)
+        finally:
+            sqlite_helpers.FOLDS_UNICODE_FORMS = True
+        key = sqlite_helpers.fold_path_form(legacy)
+        assert not Path(key).exists()
+    finally:
+        await close_components(comp)
+
+    with caplog.at_level(logging.WARNING):
+        comp = await _open(config)
+    try:
+        assert _keys(comp, key, legacy) == {legacy}
+        assert "1 source(s) stored under a legacy key" in caplog.text
+        assert await _found(comp, "onlynfdheron")
+    finally:
+        await close_components(comp)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("folded_missing", [False, True])
+async def test_reopen_skips_legacy_key_when_lstat_probe_rejects_match(
+    config, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, folded_missing: bool
+) -> None:
+    from memtomem.storage import legacy_source_keys
+
+    comp = await _open(config)
+    key = await _indexed(comp, _note(config, "café.md", "distinctheron"))
+    legacy = _nfd(key)
+    _move_key(comp, key, legacy)
+    plain = await _indexed(comp, _note(config, "naïve.md", "movableheron"))
+    plain_legacy = _nfd(plain)
+    _move_key(comp, plain, plain_legacy)
+    await close_components(comp)
+
+    real_lstat = os.lstat
+
+    def fake_lstat(path: str | bytes | os.PathLike[str], *args, **kwargs):
+        if str(path) == legacy:
+            return SimpleNamespace(st_dev=1, st_ino=101)
+        if str(path) == key:
+            if folded_missing:
+                raise FileNotFoundError(path)
+            return SimpleNamespace(st_dev=1, st_ino=202)
+        if str(path) in (plain_legacy, plain):
+            return SimpleNamespace(st_dev=1, st_ino=303)
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(legacy_source_keys.os, "lstat", fake_lstat)
+    with caplog.at_level(logging.WARNING):
+        comp = await _open(config)
+    try:
+        assert _keys(comp, key, legacy) == {legacy}
+        assert _keys(comp, plain, plain_legacy) == {plain}
+        assert "1 source(s) stored under a legacy key" in caplog.text
+        assert await _found(comp, "distinctheron")
+        assert await _found(comp, "movableheron")
+    finally:
+        await close_components(comp)
+
+
+@pytest.mark.asyncio
+async def test_a_stalled_mount_probe_does_not_block_event_loop_or_other_sources(
+    config, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from memtomem.storage import legacy_source_keys
+
+    comp = await _open(config)
+    key = await _indexed(comp, _note(config, "café.md", "stalledheron"))
+    legacy = _nfd(key)
+    _move_key(comp, key, legacy)
+    plain = await _indexed(comp, _note(config, "naïve.md", "healthyheron"))
+    plain_legacy = _nfd(plain)
+    _move_key(comp, plain, plain_legacy)
+    await close_components(comp)
+
+    entered = threading.Event()
+    release = threading.Event()
+    monkeypatch.setattr(legacy_source_keys, "_PROBE_TIMEOUT_S", 0.15)
+    real_lstat = os.lstat
+
+    def stalling_lstat(path: str | bytes | os.PathLike[str], *args, **kwargs):
+        if str(path) == legacy and threading.current_thread().name == "memtomem-legacy-key-probe":
+            entered.set()
+            release.wait(10)
+            return SimpleNamespace(st_dev=1, st_ino=101)
+        if str(path) in (plain_legacy, plain):
+            return SimpleNamespace(st_dev=1, st_ino=303)
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(legacy_source_keys.os, "lstat", stalling_lstat)
+
+    ticks = 0
+
+    async def ticker() -> None:
+        nonlocal ticks
+        while not entered.is_set():
+            await asyncio.sleep(0.01)
+        for _ in range(5):
+            ticks += 1
+            await asyncio.sleep(0.02)
+
+    tick_task = asyncio.create_task(ticker())
+    try:
+        with caplog.at_level(logging.WARNING):
+            comp = await _open(config)
+        await tick_task
+        assert ticks >= 2
+        assert _keys(comp, key, legacy) == {legacy}
+        assert _keys(comp, plain, plain_legacy) == {plain}
+        assert "timed out" in caplog.text
+        assert "1 source(s) stored under a legacy key" in caplog.text
+        assert await _found(comp, "stalledheron")
+        assert await _found(comp, "healthyheron")
+    finally:
+        if not tick_task.done():
+            tick_task.cancel()
+        release.set()
+        if "comp" in locals():
+            await close_components(comp)
+        with legacy_source_keys._stalled_probes_lock:
+            threads = list(legacy_source_keys._stalled_probes)
+        for t in threads:
+            t.join(timeout=2)
+        with legacy_source_keys._stalled_probes_lock:
+            legacy_source_keys._prune_stalled_probes_locked()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("reason", [None, RELINKED_HOLD, SCAN_MISSING_HOLD])
 async def test_live_reindex_replaces_legacy_rows(config, reason) -> None:
     comp = await _open(config)
@@ -1163,20 +1342,46 @@ async def test_existing_nfd_entry_must_be_the_same_file(config, link) -> None:
 
 
 @pytest.mark.asyncio
-async def test_uppercase_destination_cannot_detach_a_held_policy_summary(config) -> None:
+async def test_nfd_read_cannot_replace_a_distinct_nfc_file(config, tmp_path) -> None:
+    from memtomem.errors import RetryableError
+
+    if not filesystem_keeps_unicode_forms_apart(tmp_path):
+        pytest.skip("filesystem folds NFC and NFD spellings together")
     comp = await _open(config)
     try:
-        parent = norm_path(_note(config, "a.md", "originalheron"))
-        summary = parent + CONSOLIDATED_SUFFIX
-        key = await _indexed(comp, _note(config, "staged.md", "hiddenheron"))
-        _move_key(comp, key, summary, origin=ORIGIN_CONSOLIDATION_POLICY)
+        path = _note(config, "café.md", "nfcheron")
+        key = await _indexed(comp, path)
+        alternate = path.with_name("CAFÉ.md")
+        if not alternate.exists():
+            alternate.hardlink_to(path)
+        _move_key(comp, key, str(alternate))
+        nfd = Path(_nfd(key))
+        nfd.write_text("## Other\n\nnfdheron\n", encoding="utf-8")
+        with pytest.raises(RetryableError):
+            await comp.index_engine.index_file(nfd, force=True)
+        assert _keys(comp, key, str(alternate)) == {str(alternate)}
+        assert await _found(comp, "nfcheron")
+        assert not await _found(comp, "nfdheron")
+    finally:
+        await close_components(comp)
+
+
+@pytest.mark.asyncio
+async def test_policy_parent_without_chunks_in_a_third_unicode_form(config) -> None:
+    comp = await _open(config)
+    try:
+        path = _note(config, "café.md", "oldheron", folder="résumé")
+        key = await _indexed(comp, path)
+        legacy = _nfd(key)
+        parent = str(Path(key).with_name("cafe\u0301.md"))
+        assert parent not in (key, legacy)
+        summary = await _indexed(comp, _note(config, "summary.md", "hiddenheron"))
+        _move_key(comp, key, legacy)
+        _move_key(comp, summary, parent + CONSOLIDATED_SUFFIX, origin=ORIGIN_CONSOLIDATION_POLICY)
         _hold(comp, parent, REDACTION_BLOCKED_HOLD)
-        target = _note(config, "A.md.CONSOLIDATED.md", "newheron")
-        if not Path(summary).exists():
-            Path(summary).hardlink_to(target)
         with pytest.raises(ValueError, match="policy summary"):
-            await comp.index_engine.index_file(target)
+            await comp.index_engine.index_file(path)
+        assert _keys(comp, key, legacy, parent) == {legacy}
         assert not await _found(comp, "hiddenheron")
-        assert _keys(comp, summary, norm_path(target)) == {summary}
     finally:
         await close_components(comp)

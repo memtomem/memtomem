@@ -16,7 +16,11 @@ from memtomem.constants import (
     validate_agent_id,
     validate_namespace,
 )
-from memtomem.errors import NamespaceConflictError, NamespaceMutationBusyError
+from memtomem.errors import (
+    NamespaceConflictError,
+    NamespaceMutationBusyError,
+    NamespaceMutationLockError,
+)
 from memtomem.services import namespace_management
 
 _LEGACY_PREFIX = "agent/"
@@ -136,6 +140,12 @@ async def _run_migrate(dry_run: bool, assume_yes: bool = False) -> None:
                     f"Migration stopped after {completed} namespace(s). "
                     f"The current pair {old} -> {new} was not changed. {exc} "
                     "Earlier reported renames remain applied; re-run to continue."
+                ) from exc
+            except NamespaceMutationLockError as exc:
+                raise click.ClickException(
+                    f"Migration stopped after {completed} namespace(s). "
+                    f"The current pair {old} -> {new} was not changed. {exc} "
+                    "Earlier reported renames remain applied."
                 ) from exc
             except NamespaceConflictError:
                 skipped.append(old)
