@@ -82,7 +82,8 @@ DAEMON_APPEAR_WAIT_S = 15.0
 SHARED_LINE = re.compile(r"^Shared daemon:\s+(\S+) \(pid (\d+), (\d+) connection\(s\)\)$", re.M)
 NOT_JOINED_LINE = re.compile(r"^Shared daemon:\s+(\S+) not joined \((.*)\)$", re.M)
 DENSE_COUNT = re.compile(r"(?:^| )Dense:(\d+)")
-RESULT_PATH = re.compile(r"^\*\*\[\d+\]\*\* score=[^|]+\| id=[^|]+\| (\S+)", re.M)
+# The source field runs to the next `` | `` (a path may contain spaces).
+RESULT_PATH = re.compile(r"^\*\*\[\d+\]\*\* score=[^|]+\| id=[^|]+\| (.+?)(?: \| |$)", re.M)
 
 
 class RunFailed(Exception):
@@ -841,7 +842,26 @@ def machine_info(entry: dict[str, Any], machine: Machine) -> dict[str, Any]:
     }
 
 
+E5_CACHE_DIR = "models--intfloat--multilingual-e5-small"
+
+
+def check_model_cache(cache: Path) -> None:
+    """Refuse to run unless the E5 model is already in ``cache``.
+
+    Every child gets ``FASTEMBED_CACHE_PATH``, and a server creates a missing directory
+    named that way with the umask default, where memtomem creates its own default cache
+    owner-only. Checking first means the harness never creates the user's cache.
+    """
+    snapshots = cache / E5_CACHE_DIR / "snapshots"
+    if not cache.is_dir() or not any(snapshots.glob("*/onnx/model.onnx")):
+        raise RunFailed(
+            f"the E5 model is not in the model cache ({E5_CACHE_DIR} under it); run "
+            "memtomem once with the onnx embedder to download it, then rerun"
+        )
+
+
 def preflight(entry: dict[str, Any], machine: Machine, base: Path) -> None:
+    check_model_cache(machine.model_cache)
     probe_home = Path(tempfile.mkdtemp(prefix="m4307-preflight-", dir=base))
     try:
         env = child_env(entry, machine, probe_home)

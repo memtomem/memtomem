@@ -79,7 +79,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   them held 5.35 GiB RSS as standalone servers and 1.77 GiB sharing one daemon with
   `--shared`, where each session's own process is a 42 MiB bridge. The median search took
   13 ms through the daemon with the other sessions idle and about 1 s while another session
-  re-indexed through it; standalone servers took 17 ms either way. The measurement used the
+  re-indexed through it; standalone servers took 17 ms either way. Those are 36 searches at the
+  start of a three-minute re-index, not across it. The measurement used the
   `multilingual-e5-small` embedder, no reranker and a synthetic MCP client;
   `tools/shared-daemon-memory/` holds the script and its results. ADR-0045 keeps behaviour
   inside a real client session as not measured, and `--shared` stays opt-in.
