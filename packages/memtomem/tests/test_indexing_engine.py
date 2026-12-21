@@ -3128,6 +3128,15 @@ class TestIndexFile:
 
         monkeypatch.setattr(components.storage, "source_hold_snapshot", blocking_snapshot)
 
+        reads: list[Path] = []
+        real_read = engine_mod._read_source_bytes
+
+        def counting_read(source, *args, **kwargs):
+            reads.append(Path(source))
+            return real_read(source, *args, **kwargs)
+
+        monkeypatch.setattr(engine_mod, "_read_source_bytes", counting_read)
+
         task = asyncio.create_task(engine.index_file(path))
         await asyncio.wait_for(entered_snapshot.wait(), 5)
 
@@ -3145,6 +3154,7 @@ class TestIndexFile:
             # The match tells the engine's refusal from ``wait_for``'s own timeout.
             with pytest.raises(TimeoutError, match="became present while indexing without"):
                 await asyncio.wait_for(task, 5)
+            assert reads == []
             assert await components.storage.list_chunks_by_source(path) == []
 
         # Retrying once the writer releases the sidecar indexes the file under L2.
