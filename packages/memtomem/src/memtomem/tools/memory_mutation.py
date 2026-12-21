@@ -184,6 +184,8 @@ async def mutate_source_and_reindex(
     *,
     force_unsafe: bool = False,
     stored: ChunkMetadata | None = None,
+    op: str = "edit",
+    surface: RemedySurface = "web",
 ) -> IndexingStats:
     """Backup-read → ``mutate`` (in a worker thread) → incremental re-index with
     ``lock_held=True``, restoring the pre-image and re-raising on failure.
@@ -262,7 +264,7 @@ async def mutate_source_and_reindex(
     # that now names another file (#2923). Asked before the pre-image is read:
     # through a relinked key the read, the privacy preflight and its hold would
     # all act on the other file.
-    refusal = await index_engine.rewrite_refusal(str(source_file), op="edit", surface="web")
+    refusal = await index_engine.rewrite_refusal(str(source_file), op=op, surface=surface)
     if refusal is not None:
         raise MutationBlockedError(refusal)
     try:
@@ -275,7 +277,7 @@ async def mutate_source_and_reindex(
         # checked it: nothing it led to is judged or held (#3806).
         from memtomem.indexing.scope_guard import path_changed_detail
 
-        raise MutationBlockedError(path_changed_detail(source_file.name, op="edit")) from exc
+        raise MutationBlockedError(path_changed_detail(source_file.name, op=op)) from exc
     except OSError as exc:
         # A chunk stored read-only whose source cannot be read keeps the
         # read-only refusal (#3793); a write still raises the error, among them
@@ -293,7 +295,7 @@ async def mutate_source_and_reindex(
         raise rejection
     if preflight.relinked:
         await index_engine.hold_relinked_mutation(source_file, preflight)
-    blocker = preflight.blocker("edit", source_file.name, needs_valve=force_unsafe)
+    blocker = preflight.blocker(op, source_file.name, needs_valve=force_unsafe)
     if blocker is not None:
         raise MutationBlockedError(blocker)
     if mutate is None:
