@@ -2669,9 +2669,11 @@ def _extra_install_hint(extras: list[str], state: dict | None = None) -> str:
     - ``uvx`` run → ``uvx --python 3.12 --from "memtomem[all]" memtomem
       init`` (see :func:`_uvx_extra_prefix`), with ``--non-interactive
       <same options>`` when ``state["non_interactive"]`` is set so a scripted
-      caller is not sent into the wizard. When ``korean`` is missing and the
-      active database already exists under a non-``unicode61`` tokenizer, the
-      hint returns ``uvx --python 3.12 --from "memtomem[all]" memtomem config
+      caller is not sent into the wizard. When ``korean`` is missing, the
+      active database already exists under a non-``unicode61`` tokenizer, and
+      the config.json snapshots before and after the optional reset check match
+      and neither is ``_UNREADABLE`` (the reconcile pass sets
+      ``state["_active_db_tokenizer"]`` only then), the hint returns ``uvx --python 3.12 --from "memtomem[all]" memtomem config
       set search.tokenizer <tokenizer>`` instead (``config set`` rebuilds on
       every run even when the saved value is unchanged, and ``[all]`` brings
       any other missing extras along). The run's own arguments are not echoed;
