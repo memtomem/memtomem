@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import sys
 from pathlib import Path
 
 from watchdog.events import FileSystemEventHandler
@@ -70,11 +71,10 @@ def test_polling_observer_snapshot_skips_lock_sidecars_and_never_indexed_files(
             "raw.jsonl",
             "note.md.tmp",
             "note.md.bak",
-            "NOTE.MD.BAK",
+            "OTHER.MD.BAK",
             "image.png",
             "noext",
             ".md",
-            "trailing.",
         )
     ] + [
         sub / "nested.md",
@@ -82,6 +82,9 @@ def test_polling_observer_snapshot_skips_lock_sidecars_and_never_indexed_files(
         sub / "other.log",
         lock_named_dir / "inside.md",
     ]
+    if sys.platform != "win32":
+        # Windows strips a trailing period when it creates the file.
+        files.append(root / "trailing.")
     for path in files:
         path.write_text("x", encoding="utf-8")
     expected_files = {path for path in files if _kept(path.name)}
@@ -95,7 +98,7 @@ def test_polling_observer_snapshot_skips_lock_sidecars_and_never_indexed_files(
         root / ".note.md.lock",
         root / "plain.lock",
         root / "note.md.tmp",
-        root / "NOTE.MD.BAK",
+        root / "OTHER.MD.BAK",
         sub / ".nested.md.lock",
     } <= skipped_files
 
@@ -202,18 +205,20 @@ async def test_polling_watcher_added_extension_indexes_untouched_file_only_once_
     config.startup_backfill = False
     config.supported_extensions = frozenset({".md"})
 
+    txt = root / "notes.txt"
+    txt.write_text("# Plain\n\nReconfiguredtxt body.\n", encoding="utf-8")
     watcher = FileWatcher(comp.index_engine, config, debounce_ms=30)
     await watcher.start()
     try:
-        txt = root / "notes.txt"
-        txt.write_text("# Plain\n\nReconfiguredtxt body.\n", encoding="utf-8")
-        await asyncio.sleep(0.25)
-        assert await comp.storage.list_chunks_by_source(txt) == []
-
         config.supported_extensions = frozenset({".md", ".txt"})
         await watcher.reconfigure(config)
-        # Admitting .txt must not index the untouched file on the next polls.
-        await asyncio.sleep(0.35)
+        # Two edits made after the reconfigure, each indexed in turn, prove the
+        # polls that followed it ran and their events were processed. Admitting
+        # .txt must not have indexed the untouched file in them.
+        for n in (1, 2):
+            sentinel = root / f"sentinel{n}.md"
+            sentinel.write_text(f"# Sentinel\n\nSentinelpoll{n} body.\n", encoding="utf-8")
+            assert await _wait_for_chunks(comp, sentinel, f"Sentinelpoll{n} body.")
         assert await comp.storage.list_chunks_by_source(txt) == []
 
         txt.write_text("# Plain\n\nReconfiguredtxt updated body.\n", encoding="utf-8")

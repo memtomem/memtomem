@@ -239,17 +239,18 @@ def _polling_listdir(root: str | None) -> Iterator[os.DirEntry[str]]:
     entries: list[os.DirEntry[str]] = []
     with os.scandir(root) as it:
         for entry in it:
-            try:
-                if entry.is_dir():
-                    entries.append(entry)
-                    continue
-            except OSError:
-                # Match DirectorySnapshot.walk, which suppresses stat errors
-                # such as a looping symlink.
-                continue
             # ``.lock`` is never indexed, which covers every ``.{name}.lock`` sidecar.
             if _entry_suffix_lower(entry.name) not in NEVER_INDEX_EXTENSIONS:
                 entries.append(entry)
+                continue
+            # Directories are walked whatever their name, e.g. ``x.lock``.
+            try:
+                if entry.is_dir():
+                    entries.append(entry)
+            except OSError:
+                # Match DirectorySnapshot.walk, which suppresses stat errors
+                # such as a looping symlink.
+                pass
     return iter(entries)
 
 
