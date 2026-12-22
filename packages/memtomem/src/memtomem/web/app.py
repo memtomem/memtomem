@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import logging
 import os
 import secrets
@@ -579,6 +580,9 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             raise
 
         comp = await create_components()
+        # Which embedder class was built. The sync below can change the
+        # config's provider, but not the class of an embedder that exists.
+        built_provider = comp.config.embedding.provider
 
         # Advertise this process in the instance registry once storage is open
         # (#2574), as the MCP server does (#1935). Without it a newer release
@@ -592,7 +596,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             raise registration_cancelled
 
         from memtomem.context.scope_resolver import find_project_root
-        from memtomem.embedding.identity import same_embedding_model
+        from memtomem.embedding.identity import EmbeddingIdentity, same_embedding_model
         from memtomem.search.dedup import DedupScanner
 
         project_root = find_project_root()
@@ -624,6 +628,14 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 if stored_info.get("provider"):
                     cfg.provider = stored_info["provider"]
                 comp.storage.clear_embedding_mismatch()
+
+        # What the live embedder embeds with, for ``POST /api/embedding-reset``
+        # to compare with a config hot reload may have replaced (#4326). Taken
+        # after the sync, because the embedder reads its model from the config
+        # object the sync edits. Before anything is published: it can raise.
+        live_embedding = copy.copy(comp.config.embedding)
+        live_embedding.provider = built_provider
+        live_embedding_identity = EmbeddingIdentity.from_config(live_embedding)
 
         # Ensure memory_dirs exist
         for d in comp.config.indexing.memory_dirs:
@@ -677,6 +689,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.config = comp.config
         app.state.storage = comp.storage
         app.state.embedder = comp.embedder
+        app.state.live_embedding_identity = live_embedding_identity
         app.state.search_pipeline = comp.search_pipeline
         app.state.index_engine = comp.index_engine
         app.state.dedup_scanner = DedupScanner(comp.storage)
@@ -791,6 +804,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 "config",
                 "storage",
                 "embedder",
+                "live_embedding_identity",
                 "search_pipeline",
                 "index_engine",
                 "dedup_scanner",

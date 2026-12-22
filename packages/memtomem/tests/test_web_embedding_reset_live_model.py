@@ -1,0 +1,392 @@
+"""``POST /api/embedding-reset`` refuses when the config is not what embeds (#4326).
+
+Hot reload replaces ``app.state.config`` but keeps the embedder built at
+startup. A reset that stamped the reloaded config would record a model the
+server is not using, and every later re-index would store the old model's
+vectors under the new model's name with no mismatch reported.
+
+These run the real lifespan, store, hot reload and routes over HTTP. Only the
+embedder is faked (each model gives its own vector, nothing is downloaded), and
+the file watcher is stubbed.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import struct
+from contextlib import asynccontextmanager
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+
+import memtomem.web.app as web_app
+from helpers import isolate_config_paths, set_home
+from memtomem.config import StorageConfig
+from memtomem.embedding.factory import create_embedder as real_create_embedder
+from memtomem.embedding.identity import EmbeddingIdentity
+from memtomem.storage.sqlite_backend import SqliteBackend
+from memtomem.web import hot_reload
+from memtomem.web.app import create_app
+from memtomem.web.deps import require_configured
+
+from ._writer_overlap import CEILING_S, until_queued
+
+DIM = 8
+OLLAMA_A = {"provider": "ollama", "model": "model-a", "dimension": DIM}
+OLLAMA_B = {"provider": "ollama", "model": "model-b", "dimension": DIM}
+ONNX = {"provider": "onnx", "model": "bge-m3", "dimension": DIM}
+
+
+def _vector(model: str, dimension: int) -> list[float]:
+    """A unit vector whose axis is the model's: one axis per model name."""
+    vector = [0.0] * dimension
+    vector[sum(model.encode()) % dimension] = 1.0
+    return vector
+
+
+def _stored_vector(model: str) -> bytes:
+    return struct.pack(f"<{DIM}f", *_vector(model, DIM))
+
+
+class _FakeEmbedder:
+    """Reads the model from the config it was built with, as the real ones do."""
+
+    def __init__(self, config) -> None:
+        self._config = config
+
+    @property
+    def dimension(self) -> int:
+        return self._config.dimension
+
+    @property
+    def model_name(self) -> str:
+        return self._config.model
+
+    async def embed_texts(self, texts, *, on_progress=None):
+        return [_vector(self._config.model, self._config.dimension) for _ in texts]
+
+    async def embed_query(self, query):
+        return _vector(self._config.model, self._config.dimension)
+
+    async def close(self) -> None:
+        pass
+
+
+def _create_embedder(config):
+    if config.provider.lower() == "none":
+        return real_create_embedder(config)
+    return _FakeEmbedder(config)
+
+
+class _Site:
+    """One isolated install: its config file, store and notes."""
+
+    def __init__(self, tmp_path, config_home) -> None:
+        self.db = tmp_path / "store.db"
+        self.notes = tmp_path / "notes"
+        self.notes.mkdir()
+        self.note = self.notes / "note.md"
+        self.note.write_text("## Alpha\n\nalpha falcon body\n", encoding="utf-8")
+        self._config = config_home / "config.json"
+        self._writes = 0
+
+    def configure(self, embedding: dict, **sections) -> None:
+        body = {
+            "storage": {"sqlite_path": str(self.db)},
+            "indexing": {"memory_dirs": [str(self.notes)]},
+            "embedding": embedding,
+            **sections,
+        }
+        self._config.write_text(json.dumps(body), encoding="utf-8")
+        # Two writes inside one clock tick must still look like an edit.
+        self._writes += 1
+        stamp = 1_700_000_000_000_000_000 + self._writes * 1_000_000_000
+        os.utime(self._config, ns=(stamp, stamp))
+
+    @asynccontextmanager
+    async def serve(self):
+        app = create_app(lifespan=None, mode="dev")
+        app.dependency_overrides[require_configured] = lambda: None
+        async with web_app._lifespan(app):
+            transport = ASGITransport(app=app, raise_app_exceptions=False)
+            headers = {"X-Memtomem-CSRF": app.state.csrf_token}
+            async with AsyncClient(
+                transport=transport, base_url="http://127.0.0.1", headers=headers
+            ) as client:
+                yield SimpleNamespace(app=app, client=client, storage=app.state.storage)
+
+
+@pytest.fixture
+def site(tmp_path, tmp_path_factory, monkeypatch):
+    home = tmp_path_factory.mktemp("home")
+    set_home(monkeypatch, home)
+    config_home = isolate_config_paths(monkeypatch, home / ".memtomem")
+    monkeypatch.setattr("memtomem.runtime.components.create_embedder", _create_embedder)
+    watcher = MagicMock(observer_error=None)
+    watcher.start, watcher.stop, watcher.reconfigure = AsyncMock(), AsyncMock(), AsyncMock()
+    monkeypatch.setattr("memtomem.indexing.watcher.FileWatcher", lambda *_a, **_kw: watcher)
+    return _Site(tmp_path, config_home)
+
+
+async def _index(server, site) -> None:
+    stats = await server.app.state.index_engine.index_file(site.note, force=True)
+    assert not stats.errors
+
+
+def _vectors(server) -> list[bytes]:
+    db = server.storage._get_db()
+    return [row[0] for row in db.execute("SELECT embedding FROM chunks_vec")]
+
+
+def _stamp(server) -> tuple[str, str, int, str]:
+    info = server.storage.stored_embedding_info
+    return info["provider"], info["model"], info["dimension"], info["policy_fingerprint"]
+
+
+async def _reload(server) -> None:
+    """Reload as the UI does, and check that the edit was installed."""
+    before = server.app.state.config
+    resp = await server.client.get("/api/config")
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["config_reload_error"] is None
+    assert server.app.state.config is not before
+
+
+async def _assert_refused(server, *, stamp, vectors) -> str:
+    resp = await server.client.post("/api/embedding-reset")
+    assert (resp.status_code, _stamp(server), _vectors(server)) == (409, stamp, vectors), resp.text
+    detail = resp.json()["detail"]
+    assert "nothing was changed" in detail
+    assert "Restart `mm web`" in detail
+    return detail
+
+
+async def test_a_reset_after_a_live_model_change_is_refused_until_the_restart(site) -> None:
+    site.configure(OLLAMA_A)
+    async with site.serve() as server:
+        await _index(server, site)
+        old_vectors, old_stamp = _vectors(server), _stamp(server)
+        assert old_vectors and set(old_vectors) == {_stored_vector("model-a")}
+        assert old_stamp[:3] == ("ollama", "model-a", DIM)
+
+        site.configure(OLLAMA_B)
+        await _reload(server)
+        assert server.app.state.config.embedding.model == "model-b"
+        assert server.app.state.embedder.model_name == "model-a"
+
+        detail = await _assert_refused(server, stamp=old_stamp, vectors=old_vectors)
+        assert "now selects ollama/model-b (8d)" in detail
+        assert "still embeds with ollama/model-a (8d)" in detail
+
+    # The remedy the refusal names: the restarted server embeds with the new
+    # model, reports the mismatch, and its reset is accepted.
+    async with site.serve() as server:
+        status = (await server.client.get("/api/embedding-status")).json()
+        assert status["has_mismatch"] is True
+        resp = await server.client.post("/api/embedding-reset")
+        assert resp.status_code == 200, resp.text
+        assert _vectors(server) == []
+        await _index(server, site)
+        assert _stamp(server)[:3] == ("ollama", "model-b", DIM)
+        assert _vectors(server) == [_stored_vector("model-b")] * len(old_vectors)
+
+
+@pytest.mark.parametrize(
+    ("start", "edited", "names"),
+    [
+        (OLLAMA_A, {**OLLAMA_A, "provider": "openai"}, "openai/model-a (8d)"),
+        (OLLAMA_A, {**OLLAMA_A, "dimension": 16}, "ollama/model-a (16d)"),
+        (
+            {**ONNX, "max_sequence_tokens": 1024},
+            {**ONNX, "max_sequence_tokens": 512},
+            "different embedding settings (such as max_sequence_tokens)",
+        ),
+    ],
+    ids=["provider", "dimension", "policy"],
+)
+async def test_each_part_of_the_identity_is_compared(site, start, edited, names) -> None:
+    site.configure(start)
+    async with site.serve() as server:
+        await _index(server, site)
+        stamp, vectors = _stamp(server), _vectors(server)
+        assert vectors
+        site.configure(edited)
+        await _reload(server)
+        assert names in await _assert_refused(server, stamp=stamp, vectors=vectors)
+
+
+@pytest.mark.parametrize(
+    "edited",
+    [
+        {**ONNX, "model": "BAAI/bge-m3"},
+        {**ONNX, "provider": "ONNX"},
+        {**ONNX, "onnx_batch_size": 2},
+    ],
+    ids=["alias", "provider-case", "batch-size"],
+)
+async def test_an_edit_that_keeps_the_vector_space_can_be_reset(site, edited) -> None:
+    site.configure(ONNX)
+    async with site.serve() as server:
+        await _index(server, site)
+        site.configure(edited)
+        await _reload(server)
+        embedding = server.app.state.config.embedding
+        assert {key: getattr(embedding, key) for key in edited} == edited
+        resp = await server.client.post("/api/embedding-reset")
+        assert resp.status_code == 200, resp.text
+        assert _vectors(server) == []
+        assert _stamp(server)[:3] == (edited["provider"], edited["model"], DIM)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("provider", "openai"), ("model", "b"), ("dimension", 16), ("policy_fingerprint", "q")],
+)
+def test_one_differing_field_is_enough(field, value) -> None:
+    """Over HTTP a provider change also changes the policy, which hides one check."""
+    live = EmbeddingIdentity("ollama", "a", DIM, "p")
+    assert live.same_vectors_as(replace(live))
+    assert not replace(live, **{field: value}).same_vectors_as(live)
+
+
+async def test_leaving_bm25_only_mode_needs_the_restart_too(site) -> None:
+    site.configure({"provider": "none", "model": "", "dimension": 0})
+    async with site.serve() as server:
+        await _index(server, site)
+        stamp = _stamp(server)
+        site.configure(OLLAMA_A)
+        await _reload(server)
+        resp = await server.client.post("/api/embedding-reset")
+        assert resp.status_code == 409, resp.text
+        assert _stamp(server) == stamp
+        assert (
+            "now selects ollama/model-a (8d), but this server still embeds with none (BM25-only)."
+        ) in resp.json()["detail"]
+
+
+async def test_a_reload_during_the_writer_wait_is_seen(site) -> None:
+    """The config compared is the one installed when the reset would run."""
+    site.configure(OLLAMA_A)
+    async with site.serve() as server:
+        await _index(server, site)
+        stamp, vectors = _stamp(server), _vectors(server)
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def _own() -> None:
+            async with server.storage.transaction():
+                entered.set()
+                await release.wait()
+
+        owner = SimpleNamespace(task=asyncio.create_task(_own()), entered=entered)
+        try:
+            await asyncio.wait_for(entered.wait(), CEILING_S)
+            reset = asyncio.create_task(_assert_refused(server, stamp=stamp, vectors=vectors))
+            queued = await until_queued(server.storage, owner, reset)
+            site.configure(OLLAMA_B)
+            assert await hot_reload.reload_if_stale(server.app)
+        finally:
+            release.set()
+            await owner.task
+        assert queued
+        await asyncio.wait_for(reset, CEILING_S)
+
+
+async def test_a_provider_adopted_from_the_store_is_not_the_embedders(site, monkeypatch) -> None:
+    """Startup copies the store's identity into the config the embedder reads.
+
+    That moves the model the embedder uses, but not its class: another process
+    that resets the store to another provider while this server starts leaves an
+    Ollama embedder behind a config that says OpenAI.
+    """
+    site.configure(OLLAMA_A)
+    async with site.serve() as server:
+        await _index(server, site)
+
+    real_register = web_app._acquire_instance_registration_settled
+
+    async def _reset_elsewhere_first(comp):
+        other = SqliteBackend(
+            StorageConfig(sqlite_path=site.db),
+            dimension=DIM,
+            embedding_provider="openai",
+            embedding_model="model-b",
+        )
+        await other.initialize()
+        await other.reset_embedding_meta(
+            dimension=DIM, provider="openai", model="model-b", policy_fingerprint="openai:v1"
+        )
+        await other.close()
+        return await real_register(comp)
+
+    monkeypatch.setattr(web_app, "_acquire_instance_registration_settled", _reset_elsewhere_first)
+    async with site.serve() as server:
+        assert server.app.state.config.embedding.provider == "openai"
+        assert server.app.state.embedder.model_name == "model-b"
+        detail = await _assert_refused(
+            server, stamp=("openai", "model-b", DIM, "openai:v1"), vectors=[]
+        )
+        assert "still embeds with ollama/model-b (8d)" in detail
+
+        # The config now names what the embedder really runs.
+        site.configure(OLLAMA_B)
+        await _reload(server)
+        resp = await server.client.post("/api/embedding-reset")
+        assert resp.status_code == 200, resp.text
+        assert _stamp(server) == ("ollama", "model-b", DIM, "ollama:v1")
+
+
+async def test_a_bm25_only_server_is_not_refused_over_a_leftover_model_name(site) -> None:
+    """Resetting to ``none`` keeps the old model row, and startup copies it.
+
+    A reload then restores the configured empty name. Neither names anything
+    that embeds, and a restart would copy the leftover again.
+    """
+    site.configure(OLLAMA_A)
+    async with site.serve() as server:
+        await _index(server, site)
+
+    none = {"provider": "none", "model": "", "dimension": 0}
+    site.configure(none)
+    async with site.serve() as server:
+        resp = await server.client.post("/api/embedding-reset")
+        assert resp.status_code == 200, resp.text
+
+    async with site.serve() as server:
+        assert server.app.state.config.embedding.model == "model-a"
+        site.configure(none, search={"default_top_k": 7})
+        await _reload(server)
+        assert server.app.state.config.search.default_top_k == 7
+        assert server.app.state.config.embedding.model == ""
+        resp = await server.client.post("/api/embedding-reset")
+        assert resp.status_code == 200, resp.text
+
+
+async def test_a_server_that_published_no_live_identity_does_not_reset(site) -> None:
+    site.configure(OLLAMA_A)
+    async with site.serve() as server:
+        await _index(server, site)
+        stamp, vectors = _stamp(server), _vectors(server)
+        del server.app.state.live_embedding_identity
+        resp = await server.client.post("/api/embedding-reset")
+        assert resp.status_code == 503, resp.text
+        assert (_stamp(server), _vectors(server)) == (stamp, vectors)
+
+
+async def test_a_failed_identity_read_publishes_no_component(site, monkeypatch) -> None:
+    def _unreadable(_config):
+        raise ValueError("ONNX artifact manifest is unreadable")
+
+    monkeypatch.setattr(EmbeddingIdentity, "from_config", _unreadable)
+    site.configure(OLLAMA_A)
+    app = create_app(lifespan=None, mode="dev")
+    with pytest.raises(ValueError, match="manifest is unreadable"):
+        async with web_app._lifespan(app):
+            pytest.fail("the lifespan must not start")
+    assert app.state.startup_state == "failed"
+    for name in ("config", "storage", "embedder", "index_engine", "live_embedding_identity"):
+        assert not hasattr(app.state, name), name

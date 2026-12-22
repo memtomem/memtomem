@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from memtomem.embedding.aliases import resolve_embedder_id
+
+if TYPE_CHECKING:
+    from memtomem.config import EmbeddingConfig
 
 logger = logging.getLogger(__name__)
 
@@ -104,6 +109,57 @@ def embedding_identity_label(provider: str | None, model: str | None) -> str:
     """Display an unknown field explicitly, preserving ``none``'s empty model."""
     model_label = model or ("" if (provider or "").lower() == "none" else "unknown")
     return f"{provider or 'unknown'}/{model_label}"
+
+
+@dataclass(frozen=True)
+class EmbeddingIdentity:
+    """The embedding settings a store records, read from a config at one moment.
+
+    A value, not a view: the config it came from can be edited in place or
+    replaced afterwards without changing it.
+    """
+
+    provider: str
+    model: str
+    dimension: int
+    policy_fingerprint: str
+
+    @classmethod
+    def from_config(cls, config: EmbeddingConfig) -> EmbeddingIdentity:
+        """Raises ``ValueError`` when a quantized artifact's manifest is unreadable."""
+        from memtomem.config import embedding_policy_fingerprint
+
+        return cls(
+            provider=config.provider,
+            model=config.model,
+            dimension=config.dimension,
+            policy_fingerprint=embedding_policy_fingerprint(config),
+        )
+
+    def same_vectors_as(self, other: EmbeddingIdentity) -> bool:
+        """Whether both identities embed into one vector space.
+
+        The provider's case is ignored, as ``create_embedder`` ignores it. Two
+        ``none`` identities always match: neither embeds anything, and a store
+        reset to ``none`` keeps the previous model's name, which ``mm web``
+        copies into its config at startup.
+        """
+        provider = self.provider.lower()
+        if provider != other.provider.lower():
+            return False
+        if provider == "none":
+            return True
+        return (
+            same_embedding_model(self.provider, self.model, other.provider, other.model)
+            and self.dimension == other.dimension
+            and self.policy_fingerprint == other.policy_fingerprint
+        )
+
+    def __str__(self) -> str:
+        if self.provider.lower() == "none":
+            # Its model may be a leftover name (see ``same_vectors_as``).
+            return "none (BM25-only)"
+        return f"{embedding_identity_label(self.provider, self.model)} ({self.dimension}d)"
 
 
 async def embedding_reset_counts(storage: object) -> tuple[int | None, int | None]:

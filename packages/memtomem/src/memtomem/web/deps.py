@@ -19,6 +19,7 @@ from fastapi import HTTPException, Request
 if TYPE_CHECKING:
     from memtomem.config import Mem2MemConfig
     from memtomem.embedding.base import EmbeddingProvider
+    from memtomem.embedding.identity import EmbeddingIdentity
     from memtomem.indexing.engine import IndexEngine
     from memtomem.search.pipeline import SearchPipeline
     from memtomem.storage.sqlite_backend import SqliteBackend
@@ -51,6 +52,11 @@ def get_index_engine(request: Request) -> IndexEngine:
 
 def get_embedder(request: Request) -> EmbeddingProvider:
     return _require_app_state(request, "embedder")
+
+
+def get_live_embedding_identity(request: Request) -> EmbeddingIdentity:
+    """What ``app.state.embedder`` embeds with, which a config reload does not change."""
+    return _require_app_state(request, "live_embedding_identity")
 
 
 def get_config(request: Request) -> Mem2MemConfig:
