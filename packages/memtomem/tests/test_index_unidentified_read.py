@@ -21,7 +21,7 @@ import errno
 import os
 import stat as stat_module
 import sys
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -891,6 +891,46 @@ def test_non_walking_open_written_refuses_a_link_put_in_place_at_the_open(
     assert a.read_text(encoding="utf-8") == _A
 
 
+def test_require_resolves_to_distinguishes_case_only_windows_siblings(monkeypatch):
+    """``PureWindowsPath`` equality ignores case, so ``parts`` must be compared (#4300)."""
+    source = PureWindowsPath(r"C:\vault\a.md")
+    sibling = PureWindowsPath(r"C:\vault\A.md")
+    monkeypatch.setattr(writer_mod, "resolve_path", lambda _path: sibling)
+
+    with pytest.raises(writer_mod.SourceReplacedError):
+        writer_mod._require_resolves_to(source, source, writer_mod._REINDEX)
+
+
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_non_walking_open_written_refuses_a_case_only_sibling_resolution(
+    tmp_path, monkeypatch, non_walking, when
+):
+    """On a case-sensitive Windows dir, resolving ``a.md`` to ``A.md`` is a replacement (#4300)."""
+    a = tmp_path / "a.md"
+    a.write_text(_A, encoding="utf-8")
+    key = Path(os.path.realpath(a))
+    sibling = key.with_name("A.md")
+    real_resolve = writer_mod.resolve_path
+    calls = 0
+    target_call = 1 if when == "before" else 2
+
+    def resolve(path):
+        nonlocal calls
+        if Path(path) == key:
+            calls += 1
+            if calls == target_call:
+                return sibling
+        return real_resolve(path)
+
+    monkeypatch.setattr(writer_mod, "resolve_path", resolve)
+
+    with pytest.raises(writer_mod.SourceReplacedError):
+        writer_mod.open_written(writer_mod.WrittenSource(key, None))
+
+    assert calls == target_call
+    assert a.read_text(encoding="utf-8") == _A
+
+
 # ---- ENXIO is a replacement on either route --------------------------------------------
 
 
@@ -980,10 +1020,21 @@ def test_open_written_refuses_a_plain_parent_it_cannot_confirm(tmp_path, monkeyp
     """Only a confirmed answer is taken: a failed look stays a changed path."""
     a = _parent_replaced_by_a_file(tmp_path)
     key = Path(os.path.realpath(a))
-    monkeypatch.setattr(writer_mod, "_plain_non_directory", lambda dir_fd, name: False)
+    real_stat = os.stat
+    injected = False
+
+    def failing_stat(path, *args, **kwargs):
+        nonlocal injected
+        if kwargs.get("dir_fd") is not None and kwargs.get("follow_symlinks") is False:
+            injected = True
+            raise PermissionError(errno.EACCES, "denied", str(path))
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(writer_mod.os, "stat", failing_stat)
 
     with pytest.raises(writer_mod.SourcePathChangedError):
         writer_mod.open_written(writer_mod.WrittenSource(key, None))
+    assert injected
 
 
 @pytest.mark.parametrize("retained", [False, True], ids=["held", "retained"])

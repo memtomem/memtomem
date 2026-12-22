@@ -7,11 +7,36 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Upgrading
 
+- **The lockfile moves croniter to 8.0.0, which reads some cron expressions differently
+  (#4294).** memtomem declares `croniter>=2.0`, so an installation without other constraints may
+  already use 8.0.0. Measured from 2026-01-01 UTC, comparing 7.0.0 with 8.0.0:
+  - `mm schedule add` and `schedule_register` refuse `0 0 * * 5,5#3`, which croniter 7 read as
+    the third Friday of the month (`0 0 * * 5#3` still does), and a reversed year range such as
+    `0 0 1 1 * 0 2030-2027`. A schedule already stored with either is listed
+    `automatic runs blocked: cron not accepted`; replace it as
+    [the automation guide](docs/guides/reference/automation.md) describes.
+  - Two expressions still parse but match other dates. The next four slots of
+    `0 0 13 * fri#2` were 2026-01-09, 02-13, 03-13 and 04-10 under 7 and are 2026-02-13,
+    03-13, 11-13 and 2027-08-13 under 8. Those of `0 0 */5 * 0-6` were 2026-01-06, 01-11, 01-16
+    and 01-21 and are 2026-01-02, 01-03, 01-04 and 01-05. `mm schedule list` does not show the
+    next slot and does not flag either. Before the upgraded dispatcher runs a schedule that
+    combines a day of month with a day of week or `#`, compute its next slot with the croniter
+    in memtomem's own environment, from the schedule's `last_run_at` (or `created_at` before its
+    first run) in UTC, which is where the dispatcher counts from.
+
 - **`memtomem[onnx]` now needs `huggingface-hub` 1.20 or later (#3369).** The `onnx` extra
   declares `huggingface-hub>=1.20,<2` instead of `>=0.20,<2`, so an environment that cannot
   resolve `huggingface-hub` 1.20 or later can no longer install `memtomem[onnx]`. 1.20.0 is the
   first release that honours `HF_HUB_DISABLE_IMPLICIT_TOKEN` before it opens a saved Hugging
   Face login.
+
+### Added
+
+- **`embeddinggemma-2` can be selected as a local ONNX embedding model.** It is multilingual,
+  Apache-2.0 licensed and a ~1.1 GB download, about half of `bge-m3`; it uses about 2 GB of
+  memory while loaded. Choose it in `mm init` or set `embedding.model=embeddinggemma-2`
+  (768 dimensions). The default stays `multilingual-e5-small`. An existing index has to be
+  reset, which deletes its vectors, and then force re-indexed.
 
 ### Changed
 
@@ -25,12 +50,56 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **The Web UI's embedding reset no longer records a model the server is not using (#4326).**
+  When `mm web` reloads embedding settings edited in `config.json`, it keeps the embedder it
+  started with. A reset after such a reload recorded the new model, and the forced re-index then stored
+  the old model's vectors under it, with no mismatch reported. `POST /api/embedding-reset` now
+  answers 409 before deleting anything when the provider, model, dimension or embedding policy
+  differs from what the server embeds with, and says to restart `mm web`. A store already in this
+  state cannot be told apart by its metadata: if you reset from the Web UI after such an edit,
+  restart `mm web` and run `mm index --force <memory_dir>`.
+
+- **An embedding reset no longer deletes every vector when the `embedding` section of the config
+  was rejected (#4325).** With a section that fails validation, such as an E5 model with
+  `dimension: 1024`, the section is ignored and the settings left without it stay in effect, often
+  provider `none`. `mm embedding-reset --mode apply-current`,
+  `mem_embedding_reset(mode="apply_current")` and the Web UI reset treated those settings as the
+  requested ones and dropped all vectors. When the configuration they would apply was loaded
+  without the section, they now refuse, delete nothing, and name the file and the reason, `--yes`
+  included. A rejected `config.d` fragment refuses too, even when `config.json` supplies a valid
+  section. The status modes keep working, and their output reports the rejected section and leaves
+  out the reset suggestion. In the Web UI, the warning about a rejected `embedding` section now
+  stays until the config is reloaded or `mm web` restarts, instead of clearing when a save
+  re-reads the files.
+
+- **`mm context memory-migrate` updates the moved note's rows even when a link appears at its old
+  name (#4320).** The command moves the file and then updates its index rows, and the update
+  resolved the old path again. If another process had created a link there by then, pointing at a
+  second indexed note, that note's rows were given the moved note's new path, the moved note's own
+  rows kept the old one, and the command reported success. The update now uses the paths resolved
+  before the move. `mm context migrate memory` runs the same code.
+
 - **An index pass on Windows no longer treats `a.md` and `A.md` as one path when it checks
   for a relink (#4251).** `PureWindowsPath` equality ignores case, but a case-sensitive Windows
   directory holds the two as different files. On such a directory, on a filesystem that reports
   no inode, a path swapped to its case sibling while the pass judged it could put a
   missing-source hold on the live file, or store the sibling's text under it. Both checks now
   compare the path with its case kept, and the pass retries as a relink.
+
+- **Moving a memory between tiers no longer replaces a file or follows a link at the
+  destination (#4037).** `mm context memory-migrate` and `mm context migrate memory` checked the
+  destination before they waited for their locks, and only for a file that exists. A file created
+  there during the wait was replaced, and a dangling symbolic link was followed, so the note could
+  land inside an `indexing.read_only_memory_dirs` root. If the database update then failed, putting
+  the note back replaced a file created at its old name. Both moves now fail when the name is
+  taken, and the plan is checked again after the confirmation prompt, once the locks are held, and
+  before each file. A batch that no longer passes once the locks are held moves nothing. Also:
+  - A note under a read-only root, or a move into one, is refused. It used to be moved.
+  - A source deleted or replaced by a link during the wait, and a lock that cannot be taken, end in
+    a message instead of a traceback or a moved link.
+  - After a move between two volumes, an entry left behind by the clean-up is named.
+  - A move from or to a volume with no rename that refuses to replace a file is refused. ExFAT and
+    FAT32 on macOS are such volumes; the move used to work there.
 
 - **A lock file that is a symbolic link is refused instead of followed (part of #4037).** When
   memtomem created a lock file it was about to take (the `.<name>.lock` beside a memory file,
@@ -41,6 +110,52 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   way, with `EINVAL` or the open's own error. Remove the link and retry. On Windows, which has
   no `O_NOFOLLOW`, a link already at the name is refused, but a link put there between that
   check and the open can still be followed.
+
+- **Indexing a file, and renaming or reassigning a namespace, no longer recreates a directory
+  removed while it ran (part of #4037).** Both checked that the file's directory existed and
+  then took its lock, and the lock created the directory if it was gone by then, leaving an
+  empty directory holding only `.<name>.lock`. The lock now never creates the directory.
+  Indexing whose directory is gone at that point treats the file as it treats any vanished
+  file. If the directory comes back after the lock found it gone and before indexing checks
+  again, the file fails with a timeout instead of being indexed without its lock: the watcher
+  retries it, and `mm index` lists it as retryable and exits with status 1, so run it again. A
+  directory back even sooner, while the lock is still confirming it is gone, fails as before
+  with the open's own error. A namespace change that loses a file's directory this way applies
+  nothing on that attempt: it releases its locks and, if another attempt is still allowed,
+  reloads the affected entries and locks again; otherwise it reports busy, as for a held lock.
+
+- **`mm mem init --scope project_local` no longer registers the tier on another work tree's
+  ignore rule (#3889).** Init registers the tier only once Git reports
+  `.memtomem/memories.local` as ignored, but it did not check which work tree answered. An
+  empty `.git` directory in a project inside another repository made Git answer for that
+  repository, and `core.worktree` made it answer for the tree it names. The tier was then
+  registered while the project's own `.gitignore` did not ignore it, and its notes could be
+  staged once the Git setup was corrected. Init now also requires Git's top-level directory to
+  be the project root itself, compared as the same directory rather than by spelling, and
+  otherwise refuses before registering. A linked worktree, whose `.git` is a file, still
+  registers.
+
+### Security
+
+- Recorded one OSV exception, until 2027-01-20, for pillow 13.0.0
+  ([GHSA-rr9w-vmjp-9cg9](https://osv.dev/vulnerability/GHSA-rr9w-vmjp-9cg9)), which the `onnx`
+  and `all` extras install. An `ImageMath` integer divide or modulo by `-1` on a crafted image
+  can crash the process. 13.0.0 is the latest release and no fixed one is out. memtomem embeds
+  text only, and neither it nor `fastembed` calls `ImageMath`. The exception is removed when a
+  fixed pillow is released.
+
+### Documentation
+
+- **The shared-daemon guide now gives memory and search latency with the ONNX embedder
+  loaded (#4307).** On one Mac, four sessions launched the way the Claude Code plugin launches
+  them held 5.35 GiB RSS as standalone servers and 1.77 GiB sharing one daemon with
+  `--shared`, where each session's own process is a 42 MiB bridge. The median search took
+  13 ms through the daemon with the other sessions idle and about 1 s while another session
+  re-indexed through it; standalone servers took 17 ms either way. Those are 36 searches at the
+  start of a three-minute re-index, not across it. The measurement used the
+  `multilingual-e5-small` embedder, no reranker and a synthetic MCP client;
+  `tools/shared-daemon-memory/` holds the script and its results. ADR-0045 keeps behaviour
+  inside a real client session as not measured, and `--shared` stays opt-in.
 
 ## [0.8.0] — 2026-12-19
 
