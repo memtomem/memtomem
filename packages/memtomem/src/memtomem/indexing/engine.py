@@ -62,7 +62,7 @@ from memtomem.source_provenance import UPLOAD_DIR
 from memtomem.storage.sqlite_helpers import is_under_any_root as _is_under_any_root
 from memtomem.storage.sqlite_helpers import leaf_names_own_key, norm_path, own_leaf_key
 from memtomem.storage.sqlite_helpers import resolves_under_any_root as _resolves_under_any_root
-from memtomem.storage.sqlite_helpers import resolve_path
+from memtomem.storage.sqlite_helpers import resolve_path, root_relative_path
 from memtomem.storage.sqlite_helpers import same_resolution as _same_resolution
 from memtomem.storage.orphan_detect import RetainRule
 from memtomem.tools.entity_sync import sync_entities_for_chunks
