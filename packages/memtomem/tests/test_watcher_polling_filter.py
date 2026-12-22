@@ -102,10 +102,13 @@ def test_polling_observer_snapshot_skips_lock_sidecars_and_never_indexed_files(
         sub / ".nested.md.lock",
     } <= skipped_files
 
-    # A looping symlink inside a watched directory must not abort the walk.
-    loop_link = root / "loop"
+    # A looping symlink with a skipped suffix must reach and survive the
+    # filter's own OSError handler without aborting the walk.
+    loop_link = root / "loop.lock"
+    loop_created = False
     try:
         loop_link.symlink_to(loop_link)
+        loop_created = True
     except (OSError, NotImplementedError):
         pass
 
@@ -116,9 +119,37 @@ def test_polling_observer_snapshot_skips_lock_sidecars_and_never_indexed_files(
         stat_calls.append(Path(path))
         return real_stat(path, *args, **kwargs)
 
+    is_dir_calls: list[Path] = []
+    real_scandir = os.scandir
+
+    class _RecordingEntry:
+        def __init__(self, entry: os.DirEntry[str]) -> None:
+            self._entry = entry
+            self.name = entry.name
+            self.path = entry.path
+
+        def is_dir(self, *, follow_symlinks: bool = True) -> bool:
+            is_dir_calls.append(Path(self._entry.path))
+            return self._entry.is_dir(follow_symlinks=follow_symlinks)
+
+        def __getattr__(self, attr: str):
+            return getattr(self._entry, attr)
+
+    class _RecordingScandir:
+        def __init__(self, path: str | os.PathLike[str] | None = None) -> None:
+            self._cm = real_scandir(path)
+
+        def __enter__(self):
+            it = self._cm.__enter__()
+            return (_RecordingEntry(entry) for entry in it)
+
+        def __exit__(self, exc_type, exc, tb):
+            return self._cm.__exit__(exc_type, exc, tb)
+
     config = IndexingConfig(watcher_backend="polling", supported_extensions=frozenset({".md"}))
     with monkeypatch.context() as patch:
         patch.setattr(os, "stat", recording_stat)
+        patch.setattr(os, "scandir", _RecordingScandir)
         observer = watcher_mod._create_observer(config)
         paths = _snapshot_paths(observer, root)
 
@@ -128,6 +159,12 @@ def test_polling_observer_snapshot_skips_lock_sidecars_and_never_indexed_files(
     assert {root, sub, lock_named_dir, root / "note.md", root / "image.png"} <= set(stat_calls)
     # Skipped files are never stat'ed, which is the point of filtering in listdir.
     assert not (set(stat_calls) & skipped_files)
+    # is_dir() is queried only for entries whose suffix is never indexed.
+    expected_is_dir = {lock_named_dir, *skipped_files}
+    if loop_created:
+        expected_is_dir.add(loop_link)
+    assert set(is_dir_calls) == expected_is_dir
+    assert not (set(is_dir_calls) & {sub, *expected_files})
 
 
 def test_polling_snapshot_filter_ignores_configured_extensions(tmp_path: Path) -> None:

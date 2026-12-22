@@ -528,19 +528,19 @@ async def test_the_rename_waits_for_a_writer_taken_while_it_locked_its_sources(e
     wait for it; nothing suspends between that reload and the write.
     """
     owner = _Owner(env.storage)
-    real_lock = ns_mgmt_mod.async_file_lock
+    real_lock = ns_mgmt_mod.async_noncreating_file_lock
 
     def lock_then_own(lock_path, *, timeout):
         @asynccontextmanager
         async def wrapped():
-            async with real_lock(lock_path, timeout=timeout):
+            async with real_lock(lock_path, timeout=timeout) as held:
                 if owner.task is None:
                     await owner.start()
-                yield
+                yield held
 
         return wrapped()
 
-    monkeypatch.setattr(ns_mgmt_mod, "async_file_lock", lock_then_own)
+    monkeypatch.setattr(ns_mgmt_mod, "async_noncreating_file_lock", lock_then_own)
     task = asyncio.ensure_future(
         env.client.post("/api/namespaces/default/rename", json={"new_name": "renamed"})
     )
@@ -642,19 +642,19 @@ async def test_get_search_feedback_waits_for_the_writer(env):
 async def test_a_rename_whose_locked_reload_times_out_is_the_busy_503(env, short_wait, monkeypatch):
     """The owner takes the writer while the rename locks its sources and keeps it."""
     owner = _Owner(env.storage)
-    real_lock = ns_mgmt_mod.async_file_lock
+    real_lock = ns_mgmt_mod.async_noncreating_file_lock
 
     def lock_then_own(lock_path, *, timeout):
         @asynccontextmanager
         async def wrapped():
-            async with real_lock(lock_path, timeout=timeout):
+            async with real_lock(lock_path, timeout=timeout) as held:
                 if owner.task is None:
                     await owner.start()
-                yield
+                yield held
 
         return wrapped()
 
-    monkeypatch.setattr(ns_mgmt_mod, "async_file_lock", lock_then_own)
+    monkeypatch.setattr(ns_mgmt_mod, "async_noncreating_file_lock", lock_then_own)
     try:
         resp = await asyncio.wait_for(
             env.client.post("/api/namespaces/default/rename", json={"new_name": "renamed"}), 10

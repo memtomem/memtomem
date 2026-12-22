@@ -449,36 +449,36 @@ async def test_engine_index_file_acquires_sidecar_lock_for_watcher_cooperation(
     migrate's ``shutil.move`` and the DB UPDATE still produces
     duplicate chunks at the destination.
 
-    Spy on ``memtomem.context._atomic.async_file_lock`` to confirm
+    Spy on ``memtomem.context._atomic.async_noncreating_file_lock`` to confirm
     ``index_file`` enters the lock for the resolved file path. #1587 hoisted
     the sidecar acquire above ``_index_lock`` and switched it to the async,
-    bounded ``async_file_lock`` primitive; the presence assertion is still
-    sufficient — the lock primitive itself is exercised by
-    ``test_memory_migrate_compensation_*`` and the sidecar lockfile pattern's
-    own pin in ``test_atomic_lockfile.py`` (#548 line of work).
+    bounded primitive (since #4037 one that never creates the parent,
+    ``async_noncreating_file_lock``); the presence assertion is still
+    sufficient — the primitive itself is exercised by
+    ``test_context_atomic.py::TestAsyncNoncreatingFileLock``.
     """
     comp, mem_dir = bm25_only_components
 
     src = mem_dir / "rule.md"
     src.write_text("## Rule\n\nbody.\n", encoding="utf-8")
 
-    # Capture every lock_path entering ``async_file_lock``.
+    # Capture every lock_path entering the engine's sidecar acquire.
     from contextlib import asynccontextmanager
 
     from memtomem.context import _atomic as atomic_mod
 
-    real_async_file_lock = atomic_mod.async_file_lock
+    real_acquire = atomic_mod.async_noncreating_file_lock
     lock_calls: list[Path] = []
 
     @asynccontextmanager
-    async def _spy_async_file_lock(lock_path, *, timeout):
+    async def _spy_acquire(lock_path, *, timeout):
         lock_calls.append(lock_path)
-        async with real_async_file_lock(lock_path, timeout=timeout):
-            yield
+        async with real_acquire(lock_path, timeout=timeout) as held:
+            yield held
 
     # The engine imports lazily inside ``index_file`` so patching the module
     # attribute is enough (that lazy import reads it back off the module).
-    monkeypatch.setattr(atomic_mod, "async_file_lock", _spy_async_file_lock)
+    monkeypatch.setattr(atomic_mod, "async_noncreating_file_lock", _spy_acquire)
 
     # ``index_file`` is the canonical entry the watcher uses
     # (``watcher.py:230`` calls ``self._engine.index_file(file_path)``).

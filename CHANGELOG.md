@@ -7,6 +7,23 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Upgrading
 
+- **The lockfile moves croniter to 8.0.0, which reads some cron expressions differently
+  (#4294).** memtomem declares `croniter>=2.0`, so an installation without other constraints may
+  already use 8.0.0. Measured from 2026-01-01 UTC, comparing 7.0.0 with 8.0.0:
+  - `mm schedule add` and `schedule_register` refuse `0 0 * * 5,5#3`, which croniter 7 read as
+    the third Friday of the month (`0 0 * * 5#3` still does), and a reversed year range such as
+    `0 0 1 1 * 0 2030-2027`. A schedule already stored with either is listed
+    `automatic runs blocked: cron not accepted`; replace it as
+    [the automation guide](docs/guides/reference/automation.md) describes.
+  - Two expressions still parse but match other dates. The next four slots of
+    `0 0 13 * fri#2` were 2026-01-09, 02-13, 03-13 and 04-10 under 7 and are 2026-02-13,
+    03-13, 11-13 and 2027-08-13 under 8. Those of `0 0 */5 * 0-6` were 2026-01-06, 01-11, 01-16
+    and 01-21 and are 2026-01-02, 01-03, 01-04 and 01-05. `mm schedule list` does not show the
+    next slot and does not flag either. Before the upgraded dispatcher runs a schedule that
+    combines a day of month with a day of week or `#`, compute its next slot with the croniter
+    in memtomem's own environment, from the schedule's `last_run_at` (or `created_at` before its
+    first run) in UTC, which is where the dispatcher counts from.
+
 - **`memtomem[onnx]` now needs `huggingface-hub` 1.20 or later (#3369).** The `onnx` extra
   declares `huggingface-hub>=1.20,<2` instead of `>=0.20,<2`, so an environment that cannot
   resolve `huggingface-hub` 1.20 or later can no longer install `memtomem[onnx]`. 1.20.0 is the
@@ -41,6 +58,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   way, with `EINVAL` or the open's own error. Remove the link and retry. On Windows, which has
   no `O_NOFOLLOW`, a link already at the name is refused, but a link put there between that
   check and the open can still be followed.
+
+- **Indexing a file, and renaming or reassigning a namespace, no longer recreates a directory
+  removed while it ran (part of #4037).** Both checked that the file's directory existed and
+  then took its lock, and the lock created the directory if it was gone by then, leaving an
+  empty directory holding only `.<name>.lock`. The lock now never creates the directory.
+  Indexing whose directory is gone at that point treats the file as it treats any vanished
+  file. If the directory comes back after the lock found it gone and before indexing checks
+  again, the file fails with a timeout instead of being indexed without its lock: the watcher
+  retries it, and `mm index` lists it as retryable and exits with status 1, so run it again. A
+  directory back even sooner, while the lock is still confirming it is gone, fails as before
+  with the open's own error. A namespace change that loses a file's directory this way applies
+  nothing on that attempt: it releases its locks and, if another attempt is still allowed,
+  reloads the affected entries and locks again; otherwise it reports busy, as for a held lock.
 
 ## [0.8.0] — 2026-12-19
 
