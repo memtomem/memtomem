@@ -19,7 +19,12 @@ from types import SimpleNamespace
 import pytest
 
 from memtomem.config import EmbeddingConfig, StorageConfig, embedding_policy_fingerprint
-from memtomem.embedding.identity import canonical_embedding_model, same_embedding_model
+from memtomem.embedding.identity import (
+    canonical_embedding_model,
+    embedding_identity_label,
+    require_complete_embedding_identity,
+    same_embedding_model,
+)
 from memtomem.server.helpers import _check_embedding_mismatch
 from memtomem.storage.sqlite_backend import SqliteBackend
 
@@ -262,3 +267,13 @@ def test_model_mismatch_for_stamp_flags_real_provider_with_empty_model() -> None
     # ``none`` retains leftover model names and empty caller pairs skip comparison.
     assert model_mismatch_for_stamp("none", "model-a", "none", "") is None
     assert model_mismatch_for_stamp("openai", "model-a", "", "") is None
+
+
+def test_whitespace_only_identity_fields_are_named_as_unknown() -> None:
+    with pytest.raises(ValueError, match="settings: provider, model is unknown"):
+        require_complete_embedding_identity(" ", "  ")
+    with pytest.raises(ValueError, match="settings: model is unknown"):
+        require_complete_embedding_identity("openai", " ")
+    assert embedding_identity_label(" ", " ") == "unknown/unknown"
+    assert embedding_identity_label("openai", " ") == "openai/unknown"
+    assert embedding_identity_label("none", "") == "none/"

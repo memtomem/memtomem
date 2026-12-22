@@ -2404,7 +2404,9 @@ def embedding_reset_refusal(config: object, *, after_fix: str) -> str | None:
         )
         return (
             f"Embedding reset refused; no vectors were deleted. {incomplete} "
-            f"Set {missing_key}, then {after_fix}."
+            f"Set {missing_key}, then {after_fix}. Before you reset, check that the "
+            "embedding-reset status still reports a mismatch: restoring the stored model "
+            "needs no reset."
         )
     return None
 

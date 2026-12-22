@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
+from typing import Any
 
 from memtomem.config import Mem2MemConfig
 
@@ -114,6 +116,21 @@ def _parse_recall_date(s: str, *, end_of_period: bool = False):
         ) from exc
 
 
+def _embedding_mismatch_config_fix(mismatch: Mapping[str, Any]) -> str | None:
+    """What to fix first when the reset would be refused, else ``None``.
+
+    ``apply_current`` rejects a real provider with no model (#4335), so the
+    degraded-mode hints must not recommend it there.
+    """
+    from memtomem.embedding.identity import missing_identity_setting
+
+    configured = mismatch["configured"]
+    key = missing_identity_setting(configured["provider"], configured["model"])
+    if key is None:
+        return None
+    return f"set {key} in your configuration, then restart the MCP server"
+
+
 def _check_embedding_mismatch(app: object) -> str | None:
     """Return an error message if embedding config mismatches DB, else None.
 
@@ -124,12 +141,18 @@ def _check_embedding_mismatch(app: object) -> str | None:
         return None
     stored = mismatch["stored"]
     configured = mismatch["configured"]
+    config_fix = _embedding_mismatch_config_fix(mismatch)
+    fix = (
+        f"To fix it, {config_fix}.\n"
+        if config_fix
+        else "Run 'mm embedding-reset --mode apply-current' (CLI) "
+        'or mem_embedding_reset(mode="apply_current") (MCP) to reset DB.\n'
+    )
     return (
         f"Embedding mismatch detected — indexing blocked.\n"
         f"  DB stored:  {stored['provider']}/{stored['model']} ({stored['dimension']}d)\n"
         f"  Config:     {configured['provider']}/{configured['model']} ({configured['dimension']}d)\n"
-        f"Run 'mm embedding-reset --mode apply-current' (CLI) "
-        f'or mem_embedding_reset(mode="apply_current") (MCP) to reset DB.\n'
+        f"{fix}"
         f"See docs/guides/configuration.md#reset-flow for the full flow."
     )
 
@@ -146,12 +169,16 @@ def _dim_mismatch_hint(app: object) -> str | None:
         return None
     stored = mismatch["stored"]
     configured = mismatch["configured"]
+    fix = (
+        _embedding_mismatch_config_fix(mismatch)
+        or "`uv run mm embedding-reset --mode apply-current`"
+    )
     return (
         f"Note: embedding dimension mismatch — DB stored "
         f"{stored['provider']}/{stored['model']} ({stored['dimension']}d), "
         f"config uses {configured['provider']}/{configured['model']} "
         f"({configured['dimension']}d). Semantic search falls back to BM25 "
-        f"until resolved. Fix: `uv run mm embedding-reset --mode apply-current` "
+        f"until resolved. Fix: {fix} "
         f"(see docs/guides/configuration.md#reset-flow)."
     )
 

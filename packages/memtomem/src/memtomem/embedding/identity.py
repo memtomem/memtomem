@@ -56,6 +56,13 @@ def embedding_identity_complete(provider: str | None, model: str | None) -> bool
     return has_provider and (is_none or has_model)
 
 
+def missing_identity_setting(provider: str | None, model: str | None) -> str | None:
+    """The config key an incomplete identity lacks, or ``None`` when it is complete."""
+    if embedding_identity_complete(provider, model):
+        return None
+    return "embedding.model" if (provider or "").strip() else "embedding.provider"
+
+
 def model_mismatch_for_stamp(
     stored_provider: str | None,
     stored_model: str | None,
@@ -102,7 +109,9 @@ def require_complete_embedding_identity(provider: str | None, model: str | None)
     """Refuse recovery to an identity whose missing half cannot be inferred."""
     if not embedding_identity_complete(provider, model):
         missing = ", ".join(
-            name for name, value in (("provider", provider), ("model", model)) if not value
+            name
+            for name, value in (("provider", provider), ("model", model))
+            if not (value or "").strip()
         )
         raise ValueError(
             f"Cannot revert to stored embedding settings: {missing} is unknown. "
@@ -115,8 +124,10 @@ def require_complete_embedding_identity(provider: str | None, model: str | None)
 
 def embedding_identity_label(provider: str | None, model: str | None) -> str:
     """Display an unknown field explicitly, preserving ``none``'s empty model."""
-    model_label = model or ("" if (provider or "").lower() == "none" else "unknown")
-    return f"{provider or 'unknown'}/{model_label}"
+    shown_provider = provider if (provider or "").strip() else "unknown"
+    shown_model = model if (model or "").strip() else None
+    model_label = shown_model or ("" if (provider or "").lower() == "none" else "unknown")
+    return f"{shown_provider}/{model_label}"
 
 
 @dataclass(frozen=True)

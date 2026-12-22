@@ -409,7 +409,7 @@ async def test_a_failed_identity_read_publishes_no_component(site, monkeypatch) 
         assert not hasattr(app.state, name), name
 
 
-@pytest.mark.parametrize("provider", ["openai", "ollama"])
+@pytest.mark.parametrize("provider", ["openai", "ollama"], ids=["other-provider", "same-provider"])
 async def test_a_real_provider_without_a_model_is_refused(site, provider: str) -> None:
     """``POST /api/embedding-reset`` refuses a real provider with empty model (#4335)."""
     site.configure(OLLAMA_A)

@@ -37,7 +37,11 @@ from memtomem.server.context import CtxType, _get_app_initialized
 from memtomem.server.background import track_task
 from memtomem.server.error_handler import tool_handler
 from memtomem.server.tool_registry import register
-from memtomem.server.helpers import _set_config_key, mcp_saved_fields
+from memtomem.server.helpers import (
+    _embedding_mismatch_config_fix,
+    _set_config_key,
+    mcp_saved_fields,
+)
 from memtomem.secret_masking import is_secret_key, mask_secrets
 from memtomem.storage.orphan_detect import RetainRule, orphan_candidate_sources, source_state
 
@@ -178,13 +182,19 @@ async def mem_stats(
     if mismatch is not None:
         stored = mismatch["stored"]
         cfg = mismatch["configured"]
+        config_fix = _embedding_mismatch_config_fix(mismatch)
+        fix = (
+            f"To repair, {config_fix}."
+            if config_fix
+            else 'Run mem_embedding_reset(mode="apply_current") to repair.'
+        )
         out += (
             "\n- Embedding: DEGRADED — "
             f"stored {scrub_text(str(stored['provider']))}/{scrub_text(str(stored['model']))} "
             f"({stored['dimension']}d) "
             f"vs configured {scrub_text(str(cfg['provider']))}/{scrub_text(str(cfg['model']))} "
             f"({cfg['dimension']}d). "
-            'Run mem_embedding_reset(mode="apply_current") to repair.'
+            f"{fix}"
         )
 
     return out
@@ -665,7 +675,8 @@ async def collect_status_report(app: AppContext) -> dict:
                 "chunks": chunks,
                 "vectors": vectors,
                 "detail": detail,
-                "fix": "uv run mm embedding-reset --mode apply-current",
+                "fix": _embedding_mismatch_config_fix(mismatch)
+                or "uv run mm embedding-reset --mode apply-current",
                 "doc": "docs/guides/configuration.md#reset-flow",
             }
         )

@@ -33,7 +33,8 @@ from memtomem.config import Mem2MemConfig
 from memtomem.server.component_factory import close_components, create_components
 from memtomem.server.context import AppContext
 from memtomem.server.tools.memory_crud import _mem_add_core
-from memtomem.server.tools.status_config import mem_embedding_reset, mem_stats
+from memtomem.server.helpers import _check_embedding_mismatch, _dim_mismatch_hint
+from memtomem.server.tools.status_config import mem_embedding_reset, mem_stats, mem_status
 
 
 class _FakeEmbedder:
@@ -2462,7 +2463,7 @@ async def test_an_unusable_config_file_refuses_and_is_named(rejected_embedding_a
 # ── #4335: an incomplete configured identity is not a reset target ──────────
 
 
-@pytest.mark.parametrize("provider", ["openai", "ollama"])
+@pytest.mark.parametrize("provider", ["openai", "ollama"], ids=["other-provider", "same-provider"])
 async def test_mem_embedding_reset_refuses_real_provider_without_model(
     tmp_path, monkeypatch, provider: str
 ) -> None:
@@ -2520,5 +2521,13 @@ async def test_mem_embedding_reset_refuses_real_provider_without_model(
         assert "embedding.model" in status_out
         assert "apply_current" not in status_out
         assert "in sync" not in status_out
+
+        # The degraded-mode hints must not recommend the reset refused above.
+        stats, report = await mem_stats(ctx=ctx), await mem_status(ctx=ctx)  # type: ignore[arg-type]
+        blocked, hint = _check_embedding_mismatch(app), _dim_mismatch_hint(app)
+        for text in (stats, report, blocked, hint):
+            assert text is not None
+            assert "set embedding.model in your configuration" in text
+            assert "apply_current" not in text and "apply-current" not in text
     finally:
         await close_components(comp)
