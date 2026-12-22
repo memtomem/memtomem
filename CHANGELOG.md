@@ -42,6 +42,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **`mm context memory-migrate` updates the moved note's rows even when a link appears at its old
+  name (#4320).** The command moves the file and then updates its index rows, and the update
+  resolved the old path again. If another process had created a link there by then, pointing at a
+  second indexed note, that note's rows were given the moved note's new path, the moved note's own
+  rows kept the old one, and the command reported success. The update now uses the paths resolved
+  before the move. `mm context migrate memory` runs the same code.
+
 - **An index pass on Windows no longer treats `a.md` and `A.md` as one path when it checks
   for a relink (#4251).** `PureWindowsPath` equality ignores case, but a case-sensitive Windows
   directory holds the two as different files. On such a directory, on a filesystem that reports

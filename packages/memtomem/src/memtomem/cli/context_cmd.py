@@ -2783,6 +2783,8 @@ async def _memory_migrate_run(
                         tgt,
                         to_scope,
                         project_root if to_scope != "user" else None,
+                        # Resolved before the move; the old name may be a link now.
+                        resolved=True,
                     )
                 except Exception as exc:
                     # Compensation: SQLite TX cannot roll back the FS
