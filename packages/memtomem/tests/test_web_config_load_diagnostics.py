@@ -21,6 +21,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from httpx import ASGITransport, AsyncClient
 
+from memtomem.embedding.identity import EmbeddingIdentity
 from memtomem.web import hot_reload as _hot_reload
 from memtomem.web.app import create_app
 
@@ -68,6 +69,9 @@ def app(home: Path):
     application.state.dedup_scanner = AsyncMock()
 
     application.state.config = _hot_reload._build_fresh_config()
+    application.state.live_embedding_identity = EmbeddingIdentity.from_config(
+        application.state.config.embedding
+    )
     application.state.config_signature = _hot_reload.current_signature()
     application.state.last_reload_error = None
     return application
