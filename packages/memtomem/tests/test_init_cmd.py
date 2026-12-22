@@ -13844,7 +13844,7 @@ class TestRetainedModelSettingsValidation:
         assert "hard_max_chunk_tokens" not in saved["indexing"]
 
     def test_embedding_reset_target_refuses_incompatible_chunk_budget(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
     ) -> None:
         """Direct ``_maybe_offer_embedding_reset`` also refuses an invalid chunk budget."""
         from memtomem.cli.init_cmd import _maybe_offer_embedding_reset
@@ -13854,7 +13854,7 @@ class TestRetainedModelSettingsValidation:
             "embedding": {"provider": "onnx", "model": "bge-m3", "dimension": 1024},
             "indexing": {"hard_max_chunk_tokens": 384, "chunk_tokenizer_path": E5_TOKENIZER},
         }
-        home, _ = self._setup_home(monkeypatch, tmp_path, prior)
+        home, config_path = self._setup_home(monkeypatch, tmp_path, prior)
         db_path = home / ".memtomem" / "memtomem.db"
         self._seed_db(db_path)
 
@@ -13868,6 +13868,16 @@ class TestRetainedModelSettingsValidation:
         _maybe_offer_embedding_reset(state, interactive=True)
 
         assert prompts == []
+        out = capsys.readouterr().out
+        assert "Existing DB left untouched" in out
+        assert "chunk_model_tokens exceeds ONNX max_sequence_tokens" in out
+
+        # Control: the same store does reach the prompt once the budget fits.
+        prior["indexing"]["chunk_model_tokens"] = 1024
+        config_path.write_text(json.dumps(prior), encoding="utf-8")
+        monkeypatch.setattr(click, "confirm", lambda msg, **kw: prompts.append(msg) or False)
+        _maybe_offer_embedding_reset(state, interactive=True)
+        assert len(prompts) == 1
 
     def _init(self, monkeypatch: pytest.MonkeyPatch, home: Path, model: str, *extra: str) -> Result:
         from click.testing import CliRunner
@@ -13930,6 +13940,8 @@ class TestRetainedModelSettingsValidation:
         assert result.exit_code == 0, result.output
         saved = json.loads(config_path.read_text(encoding="utf-8"))
         assert saved["embedding"]["model"] == "all-MiniLM-L6-v2"
+        assert saved["embedding"]["onnx_variant"] == "int8-arm64"
+        assert saved["embedding"]["onnx_artifact_path"] == artifact
 
     @pytest.mark.parametrize("layer", ["env", "config.d"])
     def test_conflict_from_outside_config_json_names_its_source(
@@ -14040,12 +14052,17 @@ class TestRetainedModelSettingsValidation:
         assert result.exit_code == 0, result.output
         saved = json.loads(config_path.read_text(encoding="utf-8"))
         assert "max_sequence_tokens" not in saved["embedding"]
+        assert "max_sequence_tokens: 1024 removed; the model's own default" in result.output
         (backup,) = config_path.parent.glob("config.json.bak-*")
         assert json.loads(backup.read_text(encoding="utf-8")) == prior
 
     @pytest.mark.parametrize(
         "indexing",
-        [{"read_only_memory_dirs": "/vault"}, {"min_chunk_tokens": 200, "max_chunk_tokens": 128}],
+        [
+            {"read_only_memory_dirs": "/vault"},
+            {"min_chunk_tokens": 200, "max_chunk_tokens": 128},
+            {"watcher_debounce_ms": "oops"},
+        ],
     )
     def test_env_identity_does_not_hide_a_refused_indexing_section(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, indexing: dict
@@ -14122,6 +14139,132 @@ class TestRetainedModelSettingsValidation:
             real(self, *args, **kwargs)
 
         return mkdir
+
+    def test_env_alias_of_the_chosen_model_is_not_a_replacement(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The full id names the same model, so the kept cap is still the conflict."""
+        prior = {
+            "embedding": {
+                "provider": "onnx",
+                "model": "bge-m3",
+                "dimension": 1024,
+                "max_sequence_tokens": 1024,
+            }
+        }
+        home, config_path = self._setup_home(monkeypatch, tmp_path, prior)
+        monkeypatch.setenv("MEMTOMEM_EMBEDDING__MODEL", "intfloat/multilingual-e5-small")
+
+        result = self._init(monkeypatch, home, "multilingual-e5-small")
+
+        assert result.exit_code == 1
+        assert "    - embedding.max_sequence_tokens = 1024" in result.output.splitlines()
+        assert json.loads(config_path.read_text(encoding="utf-8")) == prior
+
+    def test_protection_refusal_does_not_offer_fresh(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """--fresh would drop the protection, not the model setting listed beside it."""
+        protected = str(tmp_path / "home" / "memories")
+        prior = {
+            "embedding": {"threads": 2},
+            "indexing": {
+                "memory_dirs": [str(tmp_path / "old")],
+                "read_only_memory_dirs": [protected],
+            },
+        }
+        home, config_path = self._setup_home(monkeypatch, tmp_path, prior)
+
+        result = self._init(monkeypatch, home, "bge-m3")
+
+        assert result.exit_code == 1
+        assert "read_only_memory_dirs" in result.output
+        assert "--fresh" not in result.output
+        assert json.loads(config_path.read_text(encoding="utf-8")) == prior
+
+    def test_fresh_keeps_a_default_pin_that_overrides_config_d(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The pins that make the file valid are not dropped when nothing is wrong."""
+        prior = {
+            "embedding": {
+                "provider": "onnx",
+                "model": "all-MiniLM-L6-v2",
+                "dimension": 384,
+                "onnx_variant": "fp32",
+                "onnx_artifact_path": "",
+            }
+        }
+        home, config_path = self._setup_home(monkeypatch, tmp_path, prior)
+        (config_path.parent / "config.d").mkdir()
+        lower = {"provider": "onnx", "model": "bge-m3", "dimension": 1024}
+        lower |= {"onnx_variant": "int8-arm64", "onnx_artifact_path": str(tmp_path / "int8")}
+        (config_path.parent / "config.d" / "a.json").write_text(
+            json.dumps({"embedding": lower}), encoding="utf-8"
+        )
+
+        result = self._init(monkeypatch, home, "all-MiniLM-L6-v2", "--fresh")
+
+        assert result.exit_code == 0, result.output
+        saved = json.loads(config_path.read_text(encoding="utf-8"))["embedding"]
+        assert (saved["onnx_variant"], saved["onnx_artifact_path"]) == ("fp32", "")
+
+    def test_enrichment_is_listed_with_the_budget_it_needs(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        prior = {
+            "embedding": self._E5,
+            "indexing": {"enrich_chunk_context": True, "hard_max_chunk_tokens": 384},
+        }
+        home, _ = self._setup_home(monkeypatch, tmp_path, prior)
+
+        result = self._init(monkeypatch, home, "bge-m3")
+
+        assert result.exit_code == 1
+        lines = result.output.splitlines()
+        assert "    - indexing.hard_max_chunk_tokens = 384" in lines
+        assert "    - indexing.enrich_chunk_context = true" in lines
+        assert "--fresh" in result.output
+
+    def test_unreadable_fragment_is_refused_without_a_traceback(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        prior = {"embedding": self._E5}
+        home, config_path = self._setup_home(monkeypatch, tmp_path, prior)
+        directory = config_path.parent / "config.d"
+        directory.mkdir()
+        (directory / "a.json").write_bytes(b"\xff\xfe{")
+
+        result = self._init(monkeypatch, home, "bge-m3")
+
+        assert isinstance(result.exception, SystemExit)
+        assert result.exit_code == 1
+        assert f"    - a file in {directory} that cannot be read" in result.output.splitlines()
+        assert json.loads(config_path.read_text(encoding="utf-8")) == prior
+
+    def test_only_the_fragment_in_effect_is_named(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """config.json wins over config.d, and the last fragment over earlier ones."""
+        prior = {"embedding": self._E5, "indexing": {"chunk_input_prefix": "bad"}}
+        home, config_path = self._setup_home(monkeypatch, tmp_path, prior)
+        directory = config_path.parent / "config.d"
+        directory.mkdir()
+        for name in ("a.json", "b.json"):
+            (directory / name).write_text(
+                json.dumps(
+                    {"indexing": {"chunk_input_prefix": "passage: ", "chunk_context_tokens": 96}}
+                ),
+                encoding="utf-8",
+            )
+
+        result = self._init(monkeypatch, home, "multilingual-e5-small")
+
+        assert result.exit_code == 1
+        lines = result.output.splitlines()
+        assert "    - indexing.chunk_input_prefix = bad" in lines
+        named = [line for line in lines if str(directory) in line]
+        assert named == [f"    - indexing.chunk_context_tokens from {directory / 'b.json'}"]
 
 
 class TestResetAdviceStoreVerification:

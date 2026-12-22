@@ -1810,15 +1810,12 @@ def _compute_fresh_drops(
       - NOT in :data:`_FRESH_PRESERVE_KEYS` — credentials, endpoints,
         user-curated data are never auto-dropped;
       - current value differs from the built-in default — already-default
-        values are no-ops on disk after merge. A key whose default depends on
-        the model (:func:`_model_coupled_fields`) is dropped even then: pinned,
-        the generic default overrides the new model's own (#4328).
+        values are no-ops on disk after merge.
     """
     from memtomem.config import Mem2MemConfig
 
     defaults_flat = _flatten_config(Mem2MemConfig().model_dump(mode="json"))
     existing_flat = _flatten_config(existing)
-    model_coupled = {f"{s}.{k}" for s, keys in _model_coupled_fields().items() for k in keys}
     drops: list[tuple[str, object, object]] = []
     for key, value in existing_flat.items():
         if key not in defaults_flat:
@@ -1828,7 +1825,7 @@ def _compute_fresh_drops(
         if key in _FRESH_PRESERVE_KEYS:
             continue
         default_val = defaults_flat[key]
-        if default_val == value and key not in model_coupled:
+        if default_val == value:
             continue
         drops.append((key, value, default_val))
     return drops
@@ -1856,6 +1853,10 @@ def _drop_flat_keys(existing: dict, drops: list[tuple[str, object, object]]) -> 
                     break
 
 
+# Stands in for the default of a key whose default depends on the embedding model.
+_MODEL_OWN_DEFAULT = object()
+
+
 def _emit_reset_block(
     drops: list[tuple[str, object, object]],
     backup_path: Path | None,
@@ -1878,7 +1879,13 @@ def _emit_reset_block(
         "  Reset to default (--fresh dropped wizard-untouched leftovers):",
         fg="cyan",
     )
-    for key, value, default_val in sorted(drops):
+    for key, value, default_val in sorted(drops, key=lambda drop: drop[0]):
+        if default_val is _MODEL_OWN_DEFAULT:
+            click.secho(
+                f"    [-] {key}: {_fmt_config_value(value)} removed; the model's own default applies",
+                fg="cyan",
+            )
+            continue
         click.secho(
             f"    [-] {key}: {_fmt_config_value(value)} → "
             f"{_fmt_config_value(default_val)} (default)",
@@ -3636,20 +3643,26 @@ def _model_coupled_fields() -> dict[str, tuple[str, ...]]:
             "threads",
             "onnx_batch_size",
         ),
-        "indexing": PROFILE_INDEXING_FIELDS,
+        # Not a profile field, but valid only with a hard token budget.
+        "indexing": (*PROFILE_INDEXING_FIELDS, "enrich_chunk_context"),
     }
 
 
 def _env_replaces_identity(init_data: dict) -> bool:
     """Whether an environment variable overrides the model this run chose."""
     from memtomem.config import Mem2MemConfig, env_var_owning
+    from memtomem.embedding.identity import same_embedding_model
 
     chosen = init_data["embedding"]
     from_env = Mem2MemConfig().embedding
-    return any(
-        str(getattr(from_env, key)).lower() != str(chosen[key]).lower()
+    provider, model, dimension = (
+        getattr(from_env, key) if env_var_owning("embedding", key) else chosen[key]
         for key in ("provider", "model", "dimension")
-        if env_var_owning("embedding", key)
+    )
+    return (
+        provider.lower() != chosen["provider"].lower()
+        or dimension != chosen["dimension"]
+        or not same_embedding_model(provider, model, chosen["provider"], chosen["model"])
     )
 
 
@@ -3670,20 +3683,23 @@ def _validate_init_candidate(config_path: Path, existing: dict, init_data: dict)
     for section in _model_coupled_fields():
         kept = existing.get(section) if isinstance(existing, dict) else None
         sections[section] = {**(kept if isinstance(kept, dict) else {}), **init_data[section]}
-    snapshot = _ConfigFileSnapshot(config_path, data=sections)
+
+    def build(data: dict[str, object]) -> Mem2MemConfig:
+        return _build_config(
+            quiet=True,
+            strict_overrides=True,
+            _override_snapshot=_ConfigFileSnapshot(config_path, data=data),
+        )
+
     try:
-        cfg = _build_config(quiet=True, strict_overrides=True, _override_snapshot=snapshot)
+        cfg = build(sections)
     except ConfigError:
         if not _env_replaces_identity(init_data):
             raise
         # The variable and the chosen model disagree whatever the file keeps;
-        # the reset check after the save reports that. Judge the rest.
-        cfg = _build_config(quiet=True, _override_snapshot=snapshot)
-        for entry in cfg.load_diagnostics:
-            if entry.section == "indexing" and entry.layer == "config.json":
-                raise ConfigError(
-                    f"Invalid config section [indexing] in {config_path}: {entry.error}"
-                ) from None
+        # the reset check after the save reports that. Judge the rest, as the
+        # server does once it has set a rejected embedding section aside.
+        cfg = build({"indexing": sections["indexing"]})
     _validate_runtime_embedding_and_budget(cfg)
 
 
@@ -3705,55 +3721,118 @@ def _config_error_text(exc: BaseException) -> str:
     return f"{text} ({', '.join(fields)})" if fields else text
 
 
-def _model_settings_outside_config_json() -> list[str]:
-    """Name the model-coupled settings that env vars or ``config.d`` supply."""
+def _kept_model_settings(existing: dict) -> list[tuple[str, object]]:
+    """The model-coupled ``(section.key, value)`` pairs *existing* holds."""
+    return [
+        (f"{section}.{key}", existing[section][key])
+        for section, keys in _model_coupled_fields().items()
+        for key in keys
+        if isinstance(existing.get(section), dict) and key in existing[section]
+    ]
+
+
+def _model_settings_outside_config_json(kept: set[str]) -> list[str]:
+    """Name the model-coupled settings that env vars or ``config.d`` supply.
+
+    Only values in effect: *kept* are the keys ``config.json`` holds, which win
+    over ``config.d``, and there the last file wins.
+    """
     from memtomem.config import _config_d_path, _read_config_fragments, env_var_owning
 
+    directory = _config_d_path()
+    unreadable = False
+    try:
+        fragments = list(_read_config_fragments(directory))
+    except (OSError, ValueError):
+        # Possibly the failure being reported; it must not replace the report.
+        fragments, unreadable = [], True
     found: list[str] = []
-    fragments = list(_read_config_fragments(_config_d_path()))
     for section, keys in _model_coupled_fields().items():
         for key in keys:
             env_var = env_var_owning(section, key)
             if env_var is not None:
                 found.append(f"{section}.{key} from {env_var}")
                 continue
-            for fragment in fragments:
+            if f"{section}.{key}" in kept:
+                continue
+            for fragment in reversed(fragments):
                 values = fragment.data.get(section) if isinstance(fragment.data, dict) else None
                 if isinstance(values, dict) and key in values:
                     found.append(f"{section}.{key} from {fragment.path}")
+                    break
+    if unreadable:
+        found.append(f"a file in {directory} that cannot be read")
     return found
 
 
-def _refuse_init_candidate(config_path: Path, existing: dict, exc: Exception) -> NoReturn:
+def _refuse_init_candidate(
+    config_path: Path, existing: dict, exc: Exception, *, removal_helps: bool
+) -> NoReturn:
     """Stop before the save, listing every setting that depends on the model.
 
     All of them, not a computed culprit: which ones to drop is the user's
     choice, and a value can be wrong only together with another layer's.
+    ``--fresh`` is offered only when removing them is enough. It also drops
+    settings outside this list, such as ``indexing.read_only_memory_dirs``, so
+    for any other failure it could "fix" the config by removing a protection.
     """
     lines = [
         f"The new configuration cannot be used, so {config_path} was not changed: "
         f"{_config_error_text(exc)}"
     ]
-    kept = [
-        f"{section}.{key}"
-        for section, keys in _model_coupled_fields().items()
-        for key in keys
-        if isinstance(existing.get(section), dict) and key in existing[section]
-    ]
+    kept = _kept_model_settings(existing)
     if kept:
         lines.append("  Kept from the existing config.json, and dependent on the embedding model:")
-        for name in kept:
-            section, key = name.split(".")
-            lines.append(f"    - {name} = {_fmt_config_value(existing[section][key])}")
+        lines.extend(f"    - {name} = {_fmt_config_value(value)}" for name, value in kept)
+    if removal_helps:
         # Not `mm config unset`: it accepts only fields that can change at runtime.
         lines.append("  Correct or remove the ones that do not fit the new model in that file, or")
         lines.append("  re-run with --fresh, which resets them and every other setting init does")
         lines.append("  not ask about, after a backup.")
-    outside = _model_settings_outside_config_json()
+    outside = _model_settings_outside_config_json({name for name, _ in kept})
     if outside:
         lines.append("  Set outside config.json, so change them there:")
         lines.extend(f"    - {item}" for item in outside)
     raise click.ClickException("\n".join(scrub_text(line) for line in lines)) from None
+
+
+def _check_init_candidate(
+    config_path: Path,
+    existing: dict,
+    init_data: dict,
+    fresh_drops: list[tuple[str, object, object]],
+    *,
+    fresh: bool,
+) -> list[tuple[str, object, object]]:
+    """Refuse a config the server could not use, before anything is written.
+
+    Returns the drops to apply: *fresh_drops*, plus, when those are not enough
+    under ``--fresh``, the kept model settings equal to the generic default.
+    E5 needs its own ``max_sequence_tokens``, so a pinned 1024 is not a no-op.
+    """
+    from memtomem.errors import ConfigError
+
+    refusals = (ConfigError, OSError, RuntimeError, ValueError)
+    retained = copy.deepcopy(existing)
+    _drop_flat_keys(retained, fresh_drops)
+    try:
+        _validate_init_candidate(config_path, retained, init_data)
+        return fresh_drops
+    except refusals as exc:
+        refusal = exc
+    pins = [(name, value, _MODEL_OWN_DEFAULT) for name, value in _kept_model_settings(retained)]
+    removal_helps = False
+    if pins:
+        trial = copy.deepcopy(retained)
+        _drop_flat_keys(trial, pins)
+        try:
+            _validate_init_candidate(config_path, trial, init_data)
+            removal_helps = True
+        except refusals:
+            pass
+    if removal_helps and fresh:
+        return [*fresh_drops, *pins]
+    _refuse_init_candidate(config_path, retained, refusal, removal_helps=removal_helps)
 
 
 def _create_scripted_memory_dir(state: dict) -> None:
@@ -3818,7 +3897,6 @@ def _write_config_and_summary(
         _config_write_lock,
         _relativize_config_paths_in_place,
     )
-    from memtomem.errors import ConfigError
 
     # Hold the sidecar lock across the whole read→merge→write below so a
     # concurrent config writer (Web UI PATCH, another `mm` invocation) can't
@@ -3909,12 +3987,9 @@ def _write_config_and_summary(
             if fresh:
                 fresh_drops = _compute_fresh_drops(existing, wizard_touched_keys)
             # Before the backup, the memory directory and the save (#4328).
-            retained = copy.deepcopy(existing)
-            _drop_flat_keys(retained, fresh_drops)
-            try:
-                _validate_init_candidate(config_path, retained, init_data)
-            except (ConfigError, OSError, RuntimeError, ValueError) as exc:
-                _refuse_init_candidate(config_path, retained, exc)
+            fresh_drops = _check_init_candidate(
+                config_path, existing, init_data, fresh_drops, fresh=fresh
+            )
             _create_scripted_memory_dir(state)
             if fresh:
                 if fresh_drops and config_path.exists():
