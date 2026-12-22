@@ -22,6 +22,7 @@ import os
 import shutil
 import subprocess
 import sys
+import unicodedata
 from pathlib import Path
 
 import pytest
@@ -35,7 +36,7 @@ from memtomem.config import (
     load_config_overrides,
     register_project_memory_dir,
 )
-from memtomem.memory_scope import is_project_tier_registered
+from memtomem.memory_scope import is_project_tier_registered, project_tier_dir
 
 from .helpers import init_git_repo, set_home
 
@@ -346,6 +347,7 @@ def _write_gitignore(root: Path, *lines: str) -> None:
 _NOT_IGNORED = "Git does not report"
 _UNANSWERED = "could not ask Git"
 _OTHER_WORKTREE = "not for the project root"
+_ALIASED_IN_INDEX = "Git already tracks"
 
 
 def _assert_refused_before_registration(result, reason: str) -> None:
@@ -362,7 +364,13 @@ def _git(root: Path, *args: str) -> bytes:
 
 
 def _fake_git(
-    monkeypatch: pytest.MonkeyPatch, *, returncode=0, stderr="", raises=None, toplevel=None
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    returncode=0,
+    stderr="",
+    raises=None,
+    toplevel=None,
+    ls_files=None,
 ):
     """Replace ``subprocess.run`` and return the ``(args, kwargs)`` of each call.
 
@@ -381,6 +389,8 @@ def _fake_git(
                 return toplevel
             out = os.fsencode(args[2]) + b"\n" if toplevel is None else toplevel
             return subprocess.CompletedProcess(args, 0, out, b"")
+        if "ls-files" in args and ls_files is not None:
+            return ls_files
         return subprocess.CompletedProcess(args, returncode, b"", stderr.encode("utf-8"))
 
     monkeypatch.setattr(
@@ -525,6 +535,7 @@ def test_init_drops_the_four_repository_variables_and_keeps_the_rest_of_the_envi
     assert [args[3:] for args, _ in calls] == [
         ["check-ignore", "--quiet", "--", ".memtomem/memories.local"],
         ["rev-parse", "--show-toplevel"],
+        ["--icase-pathspecs", "ls-files", "-z", "--", ".memtomem"],
     ]
     for _, kwargs in calls:
         env = kwargs["env"]
@@ -606,7 +617,7 @@ def test_init_runs_the_git_that_which_found_and_hands_the_root_to_git_not_to_cwd
     result = _invoke(["init"])
 
     assert result.exit_code == 0, result.output
-    assert len(calls) == 2
+    assert len(calls) == 3
     for args, kwargs in calls:
         assert args[:2] == [found, "-C"]
         assert Path(args[2]).resolve() == project.resolve()
@@ -712,6 +723,263 @@ def test_init_preserves_trailing_whitespace_in_the_worktree_path(
     result = _invoke(["init"])
 
     assert result.exit_code == 0, result.output
+
+
+# ---------------------------------------------------------------------------
+# project_local: the index may spell the tier differently (#3888)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("spelling", "note"),
+    [
+        (".memtomem/MEMORIES.LOCAL", "note.md"),
+        (".MEMTOMEM/memories.local", "nested/note.md"),
+        (".MemToMem/Memories.Local", "note.md"),
+        (".memtomem/memorie\u017f.local", "note.md"),
+        (".memtomem/memories", "note.md"),
+        (".memtomem/memories.local.bak", "note.md"),
+    ],
+)
+def test_init_checks_which_directory_the_index_spelling_names(
+    home: Path, git_project: Path, spelling: str, note: str
+) -> None:
+    """Create the lowercase name first. A different spelling in Git may be the same tier."""
+    root = git_project
+    _write_gitignore(root, *_BLOCK)
+    tier = root / ".memtomem" / "memories.local"
+    tier.mkdir(parents=True)
+    other = root / spelling
+    path = other / note
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("x\n", encoding="utf-8")
+    # Pin the index spelling independently of the filesystem and core.ignorecase.
+    indexed = f"{spelling}/{note}"
+    blob = _git(root, "hash-object", "-w", "--", indexed).decode().strip()
+    _git(root, "update-index", "--add", "--cacheinfo", f"100644,{blob},{indexed}")
+    before = _git(root, "ls-files", "-z")
+    assert before == os.fsencode(indexed) + b"\0"
+    if "/" in note:
+        path.unlink()  # The entry in the index outlives the file.
+    _git(root, "check-ignore", "--quiet", "--", ".memtomem/memories.local")
+
+    result = _invoke(["init"])
+
+    if other.samefile(tier):
+        _assert_refused_before_registration(result, _ALIASED_IN_INDEX)
+        assert "git --icase-pathspecs ls-files -- .memtomem" in result.output
+        assert "GIT_DIR" not in result.output
+        assert "note.md" not in result.output
+    else:
+        assert result.exit_code == 0, result.output
+        assert is_project_tier_registered(tier, _loaded_config().indexing.project_memory_dirs)
+    assert _git(root, "ls-files", "-z") == before
+
+
+def test_init_allows_tracked_file_directly_under_memtomem(home: Path, git_project: Path) -> None:
+    """Listing tracked files under ``.memtomem`` must ignore top-level files there."""
+    root = git_project
+    _write_gitignore(root, *_BLOCK)
+    meta = root / ".memtomem" / "README.md"
+    meta.parent.mkdir(parents=True, exist_ok=True)
+    meta.write_text("docs\n", encoding="utf-8")
+    _git(root, "add", "-f", "--", ".memtomem/README.md")
+
+    result = _invoke(["init"])
+
+    assert result.exit_code == 0, result.output
+    tier = root / ".memtomem" / "memories.local"
+    assert is_project_tier_registered(tier, _loaded_config().indexing.project_memory_dirs)
+
+
+@pytest.mark.parametrize(
+    ("env_vars", "expected_names"),
+    [
+        pytest.param({}, (), id="none"),
+        pytest.param(
+            {"GIT_DIR": "/other/.git", "GIT_INDEX_FILE": "/other/index"},
+            ("GIT_DIR", "GIT_INDEX_FILE"),
+            id="subset",
+        ),
+        pytest.param(
+            {
+                "GIT_DIR": "/other/.git",
+                "GIT_WORK_TREE": "/other",
+                "GIT_COMMON_DIR": "/other/.git",
+                "GIT_INDEX_FILE": "/other/index",
+            },
+            ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"),
+            id="all",
+        ),
+    ],
+)
+def test_init_alias_refusal_names_inherited_git_variables(
+    home: Path,
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    env_vars: dict[str, str],
+    expected_names: tuple[str, ...],
+) -> None:
+    """The alias refusal names any inherited Git repository variables to unset."""
+    all_vars = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE")
+    for name in all_vars:
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env_vars.items():
+        monkeypatch.setenv(name, value)
+    _fake_git(
+        monkeypatch,
+        ls_files=subprocess.CompletedProcess([], 0, b".memtomem/memories.local/note.md\0", b""),
+    )
+
+    result = _invoke(["init"])
+
+    _assert_refused_before_registration(result, _ALIASED_IN_INDEX)
+    assert "git --icase-pathspecs ls-files -- .memtomem" in result.output
+    if expected_names:
+        expected_note = (
+            f"Run it with {', '.join(expected_names)} unset: the check above was made without them."
+        )
+        assert expected_note in result.output
+    else:
+        assert "unset" not in result.output
+    for name in all_vars:
+        assert (name in result.output) == (name in env_vars)
+
+
+@pytest.mark.requires_symlinks
+@pytest.mark.parametrize("parent", [True, False])
+def test_init_does_not_follow_a_distinct_index_spelling_through_a_symlink(
+    home: Path, git_project: Path, parent: bool
+) -> None:
+    root = git_project
+    _write_gitignore(root, *_BLOCK)
+    tier = root / ".memtomem" / "memories.local"
+    tier.mkdir(parents=True)
+    other = root / (".MEMTOMEM/memories.local" if parent else ".memtomem/MEMORIES.LOCAL")
+    if other.exists():
+        pytest.skip("the two spellings already name the same directory")
+    other.mkdir(parents=True)
+    note = other / "note.md"
+    note.write_text("x\n", encoding="utf-8")
+    _git(root, "add", "-f", "--", note.relative_to(root).as_posix())
+    note.unlink()
+    other.rmdir()
+    if parent:
+        other.parent.rmdir()
+        other.parent.symlink_to(tier.parent, target_is_directory=True)
+    else:
+        other.symlink_to(tier, target_is_directory=True)
+
+    result = _invoke(["init"])
+
+    assert result.exit_code == 0, result.output
+    assert is_project_tier_registered(tier, _loaded_config().indexing.project_memory_dirs)
+
+
+def test_init_refuses_when_git_cannot_list_the_index(
+    home: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No answer about the index is a refusal, not an assumption that the index is clean."""
+    _fake_git(
+        monkeypatch,
+        ls_files=subprocess.CompletedProcess([], 128, b"", b"fatal: index file corrupt\n"),
+    )
+
+    result = _invoke(["init"])
+
+    _assert_refused_before_registration(result, _UNANSWERED)
+    assert "fatal: index file corrupt" in result.output
+
+
+def test_indexed_tier_alias_skips_short_entries_and_deduplicates_prefixes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Direct unit contract for ``_indexed_tier_alias`` edge cases and prefix deduplication."""
+    from memtomem.cli.mem_cmd import _indexed_tier_alias
+
+    tier = ".memtomem/memories.local"
+    (tmp_path / ".memtomem" / "memories.local").mkdir(parents=True)
+    (tmp_path / ".memtomem" / "memories").mkdir(parents=True)
+
+    assert _indexed_tier_alias(tmp_path, tier, b"") is False
+    assert (
+        _indexed_tier_alias(
+            tmp_path, tier, b".memtomem\0.memtomem/README.md\0.memtomem/memories.local\0"
+        )
+        is False
+    )
+    assert _indexed_tier_alias(tmp_path, tier, b".memtomem/deleted/note.md\0") is False
+
+    real_samestat = os.path.samestat
+    calls = 0
+
+    def counting_samestat(s1: os.stat_result, s2: os.stat_result) -> bool:
+        nonlocal calls
+        calls += 1
+        return real_samestat(s1, s2)
+
+    monkeypatch.setattr(os.path, "samestat", counting_samestat)
+    repeated = b".memtomem/memories/a.md\0.memtomem/memories/b.md\0.memtomem/memories/sub/c.md\0"
+    assert _indexed_tier_alias(tmp_path, tier, repeated) is False
+    assert calls == 2
+
+    mixed = b".memtomem/memories/a.md\0.memtomem/memories.local/nested/note.md\0"
+    assert _indexed_tier_alias(tmp_path, tier, mixed) is True
+
+
+def test_indexed_tier_alias_skips_unsafe_components_without_touching_filesystem(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Index components that are not a single relative native filename (such as a POSIX
+    entry with backslashes like ``\\\\server\\share`` on Windows, drive-prefixed names,
+    ``..``, or ``.``) are treated as non-matching without calling ``lstat``."""
+    from memtomem.cli.mem_cmd import _indexed_tier_alias
+
+    tier = ".memtomem/memories.local"
+    (tmp_path / ".memtomem" / "memories.local").mkdir(parents=True)
+
+    unsafe_entries = [
+        b".memtomem/../note.md",
+        b"../memories.local/note.md",
+        b".memtomem/./note.md",
+        b".memtomem//note.md",
+    ]
+    if os.name == "nt":
+        unsafe_entries.extend(
+            [
+                b".memtomem/\\\\server\\share/note.md",
+                b"\\\\server\\share/memories.local/note.md",
+                b".memtomem/sub\\dir/note.md",
+                b".memtomem/C:memories.local/note.md",
+                b".memtomem/C:/note.md",
+            ]
+        )
+
+    def fail_lstat(self: Path) -> os.stat_result:
+        raise AssertionError(f"unexpected filesystem lstat on {self!r}")
+
+    monkeypatch.setattr(Path, "lstat", fail_lstat)
+    for entry in unsafe_entries:
+        assert _indexed_tier_alias(tmp_path, tier, entry + b"\0") is False
+
+
+def test_local_tier_parent_has_no_non_ascii_case_aliases(tmp_path: Path) -> None:
+    """Pin the invariant behind ``git --icase-pathspecs ls-files -z -- .memtomem``:
+    Git's ASCII-only pathspec covers the parent directory only while none of its
+    characters has a non-ASCII Unicode case alias or NFD decomposition."""
+    parent = project_tier_dir("project_local", tmp_path).parent.relative_to(tmp_path).as_posix()
+    assert parent.isascii()
+    assert unicodedata.normalize("NFD", parent) == parent
+    lower_chars = {ch.lower() for ch in parent}
+    upper_chars = {ch.upper() for ch in parent}
+    aliases = [
+        ch
+        for cp in range(0x80, 0x110000)
+        if (ch := chr(cp)).casefold() in lower_chars
+        or ch.lower() in lower_chars
+        or ch.upper() in upper_chars
+    ]
+    assert aliases == []
 
 
 # ---------------------------------------------------------------------------

@@ -220,11 +220,13 @@ function _renderReloadBanner(data) {
   const loadWarnings = Array.isArray(data.config_load_warnings) ? data.config_load_warnings : [];
   if (loadWarnings.length > 0) {
     const first = loadWarnings[0];
-    el.textContent = t('settings.config.load_rejected', {
-      section: first.section,
-      path: first.path,
-      error: first.error,
-    });
+    el.textContent = first.section === null
+      ? t('settings.config.load_file_unusable', { path: first.path, error: first.error })
+      : t('settings.config.load_rejected', {
+        section: first.section,
+        path: first.path,
+        error: first.error,
+      });
     el.className = 'config-reload-banner warn';
     show(el);
     if (typeof data.config_mtime_ns === 'number') _lastConfigMtimeNs = data.config_mtime_ns;

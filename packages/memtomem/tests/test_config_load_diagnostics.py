@@ -23,7 +23,7 @@ from pydantic import ValidationError
 from memtomem import config as _cfg
 from memtomem import config_signature as _sig
 from memtomem.config import Mem2MemConfig, load_config_d, load_config_overrides
-from memtomem.errors import ConfigError
+from memtomem.errors import ConfigError, ConfigFragmentError
 
 AUTO_SELECTED_E5 = (
     "multilingual-e5-small requires dimension=384 (embedding.model is empty, "
@@ -445,7 +445,7 @@ class TestResetHappensBeforeEveryEarlyReturn:
 
         assert cfg.load_diagnostics == ()
 
-    def test_malformed_json_clears_the_previous_entry(
+    def test_malformed_json_replaces_the_previous_entry(
         self, override_path: Path, config_d_dir: Path
     ) -> None:
         cfg = self._rejected_once(override_path)
@@ -453,9 +453,11 @@ class TestResetHappensBeforeEveryEarlyReturn:
 
         load_config_overrides(cfg, migrate=False)
 
-        assert cfg.load_diagnostics == ()
+        (entry,) = cfg.load_diagnostics
+        assert entry.section is None
+        assert "not valid JSON" in entry.error
 
-    def test_a_non_object_root_clears_the_previous_entry(
+    def test_a_non_object_root_replaces_the_previous_entry(
         self, override_path: Path, config_d_dir: Path
     ) -> None:
         cfg = self._rejected_once(override_path)
@@ -463,7 +465,9 @@ class TestResetHappensBeforeEveryEarlyReturn:
 
         load_config_overrides(cfg, migrate=False)
 
-        assert cfg.load_diagnostics == ()
+        (entry,) = cfg.load_diagnostics
+        assert entry.section is None
+        assert "not a JSON object" in entry.error
 
     def test_a_removed_config_d_directory_clears_its_entries(
         self, override_path: Path, config_d_dir: Path, monkeypatch: pytest.MonkeyPatch
@@ -479,3 +483,148 @@ class TestResetHappensBeforeEveryEarlyReturn:
         load_config_d(cfg)
 
         assert cfg.load_diagnostics == ()
+
+
+UNUSABLE = {
+    "syntax": ('{"embedding": {},}', None, "not valid JSON: "),
+    "empty": ("", None, "not valid JSON: "),
+    "bom": ("\ufeff{}", None, "not valid JSON: "),
+    "root-list": ("[]", None, "not a JSON object"),
+    "section-string": ('{"embedding": "onnx"}', "embedding", "not a JSON object"),
+    "section-null": ('{"embedding": null}', "embedding", "not a JSON object"),
+}
+
+
+class TestUnusableFilesAreRecorded:
+    """A file or section the loaders cannot read is reported like a rejected one (#4336)."""
+
+    @staticmethod
+    def _path(layer: str, override_path: Path, config_d_dir: Path) -> Path:
+        return override_path if layer == "config.json" else config_d_dir / "10-bad.json"
+
+    @pytest.mark.parametrize("layer", ["config.json", "config.d"])
+    @pytest.mark.parametrize("shape", UNUSABLE)
+    def test_one_entry_names_the_file_and_the_reason(
+        self, override_path: Path, config_d_dir: Path, layer: str, shape: str
+    ) -> None:
+        text, section, reason = UNUSABLE[shape]
+        path = self._path(layer, override_path, config_d_dir)
+        path.write_text(text, encoding="utf-8")
+
+        cfg = _sig.build_fresh_config(migrate=False, strict_overrides=False)
+
+        (entry,) = cfg.load_diagnostics
+        assert (entry.section, entry.path, entry.layer) == (section, str(path), layer)
+        assert entry.error.startswith(reason)
+        assert cfg.embedding.provider == "none"
+
+        path.write_text("{}", encoding="utf-8")
+        load_config_d(cfg)
+        load_config_overrides(cfg, migrate=False)
+        assert cfg.load_diagnostics == ()
+
+    @pytest.mark.parametrize("layer", ["config.json", "config.d"])
+    @pytest.mark.parametrize(
+        ("error", "reason"),
+        [
+            (PermissionError(13, "Permission denied", "/secret/dir/x.json"), "Permission denied"),
+            (PermissionError("no errno"), "PermissionError"),
+        ],
+    )
+    def test_a_read_error_is_named_without_its_directory(
+        self,
+        override_path: Path,
+        config_d_dir: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        layer: str,
+        error: OSError,
+        reason: str,
+    ) -> None:
+        path = self._path(layer, override_path, config_d_dir)
+        path.write_text("{}", encoding="utf-8")
+        real = Path.read_text
+
+        def _read(target: Path, *args, **kwargs):
+            if target == path:
+                raise error
+            return real(target, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", _read)
+
+        cfg = _sig.build_fresh_config(migrate=False, strict_overrides=False)
+
+        (entry,) = cfg.load_diagnostics
+        assert (entry.section, entry.error) == (None, f"could not be read: {reason}")
+
+    @pytest.mark.parametrize("shape", UNUSABLE)
+    def test_a_strict_fragment_load_records_before_it_raises(
+        self, override_path: Path, config_d_dir: Path, shape: str
+    ) -> None:
+        text, section, _ = UNUSABLE[shape]
+        (config_d_dir / "10-bad.json").write_text(text, encoding="utf-8")
+        cfg = Mem2MemConfig()
+
+        with pytest.raises(ConfigFragmentError):
+            load_config_d(cfg, strict=True)
+
+        assert [d.section for d in cfg.load_diagnostics] == [section]
+
+    @pytest.mark.parametrize("shape", UNUSABLE)
+    def test_a_projection_records_nothing(
+        self, override_path: Path, config_d_dir: Path, shape: str
+    ) -> None:
+        override_path.write_text(UNUSABLE[shape][0], encoding="utf-8")
+        snapshot = _cfg._read_config_file(override_path)
+        cfg = Mem2MemConfig()
+
+        _cfg._apply_config_fragments(cfg, [snapshot], report=False)
+        _cfg._apply_override_snapshot(cfg, snapshot, report=False)
+
+        assert cfg.load_diagnostics == ()
+
+    def test_a_missing_file_is_not_an_error(self, override_path: Path, config_d_dir: Path) -> None:
+        cfg = _sig.build_fresh_config(migrate=False, strict_overrides=False)
+
+        assert cfg.load_diagnostics == ()
+        assert _cfg.embedding_reset_refusal(cfg, after_fix="retry") is None
+
+    def test_other_sections_of_the_file_still_apply(
+        self, override_path: Path, config_d_dir: Path
+    ) -> None:
+        override_path.write_text('{"embedding": "onnx", "search": {"default_top_k": 7}}')
+
+        cfg = _sig.build_fresh_config(migrate=False, strict_overrides=False)
+
+        assert cfg.search.default_top_k == 7
+
+    def test_only_an_unknown_or_embedding_failure_refuses_the_reset(
+        self, override_path: Path, config_d_dir: Path
+    ) -> None:
+        override_path.write_text('{"search": "x"}')
+        cfg = _sig.build_fresh_config(migrate=False, strict_overrides=False)
+        assert [d.section for d in cfg.load_diagnostics] == ["search"]
+        assert _cfg.embedding_reset_refusal(cfg, after_fix="retry") is None
+
+        (config_d_dir / "10-a.json").write_text("{")
+        override_path.write_text('{"embedding": "onnx"}')
+        cfg = _sig.build_fresh_config(migrate=False, strict_overrides=False)
+        refusal = _cfg.embedding_reset_refusal(cfg, after_fix="retry")
+
+        assert refusal is not None
+        assert "config.d/10-a.json: not valid JSON: " in refusal
+        assert "; [embedding] in config.json: not a JSON object." in refusal
+        assert "Fix each file named here, then retry." in refusal
+        assert str(config_d_dir) not in refusal
+
+    def test_the_status_warning_for_a_whole_file(
+        self, override_path: Path, config_d_dir: Path
+    ) -> None:
+        override_path.write_text("[]")
+        cfg = _sig.build_fresh_config(migrate=False, strict_overrides=False)
+
+        assert cfg.load_diagnostics[0].as_status_warning() == {
+            "kind": "config_file_unusable",
+            "path": str(override_path),
+            "error": "not a JSON object",
+            "fix": f"fix or remove {override_path}: not a JSON object (the whole file is ignored)",
+        }

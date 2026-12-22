@@ -7,10 +7,10 @@ process, the **shared daemon**, and each client's `memtomem-server` becomes a sm
 **bridge** that passes messages to it.
 
 > **Opt-in, POSIX only.** Nothing is shared unless a client passes `--shared`. The option
-> is not a recommended default: search latency while another session runs a long index in
-> the same process, memory with an embedding model loaded, and behaviour inside a real
-> client session have not been measured. On Windows the option is accepted and the
-> session is served standalone. The design record is
+> is not a recommended default: in the measurements below, searches slowed from under
+> 20 ms to between 0.4 and 1 s at the median while another session ran a long index in the
+> same process, and sustained daily use has not been evaluated. On Windows the option is
+> accepted and the session is served standalone. The design record is
 > [ADR-0045](../adr/0045-shared-daemon-and-stdio-bridge.md).
 
 ## When it helps
@@ -20,6 +20,29 @@ about 1.8 GB between them, 8 of them on the same store, while the busiest averag
 0.4 % CPU ([#3381](https://github.com/memtomem/memtomem/issues/3381)). It also removes
 the friction of several writers on one store, such as the
 [`concurrent_server_writers`](mcp-clients.md#one-server-at-a-time) warning.
+
+With the ONNX embedder loaded the difference is per session. Four sessions launched the
+way the Claude Code plugin launches them held 5.35 GiB RSS as four standalone servers,
+and 1.77 GiB sharing one daemon, where each session's own process is a bridge of 42 MiB.
+The cost is latency while indexing: with the other sessions idle a search took 13 ms
+through the daemon, and while another session re-indexed through the same daemon, about
+1 s; four standalone servers took 17 ms either way. Each figure while indexing is the
+median of 36 searches started as a three-minute re-index began: the standalone ones all
+finished within its first second and the shared ones within its first 32 s, so neither
+says how searches fare later in a long index. The memory figures are one settled
+snapshot. All of it comes from one Mac, with the `multilingual-e5-small` embedder, no
+reranker and a synthetic MCP client rather than a real one;
+[`tools/shared-daemon-memory`](../../tools/shared-daemon-memory/README.md) has the
+method and every run ([#4307](https://github.com/memtomem/memtomem/issues/4307)).
+
+Two real Claude Code sessions (2.1.354) on one Mac, one run per mode, gave a similar
+picture: 1.34 GiB RSS shared against 2.50 GiB standalone. Through the daemon a search took
+18 ms with the other session idle. With searches spread over a whole three-minute re-index
+the median was 0.42 s and the longest about 1.3 s, and none failed; standalone the median
+was 18 ms and the longest 63 ms. Sessions started from a login shell, tmux, herdr and a
+Claude Code shell joined one daemon, and two projects sharing it kept their
+`project_local` memories apart
+([results](https://github.com/memtomem/memtomem/issues/4307#issuecomment-7946624940)).
 
 If the daemon stops or crashes, every session that shares it
 ends.
@@ -144,6 +167,13 @@ mm daemon stop        # every running daemon
 `memtomem-server` exits with status 1. Whether a new server starts by itself or needs a
 reconnect or a restart is up to the client. A session that was served standalone is not
 affected.
+
+In Claude Code 2.1.354 an idle interactive session showed no visible notice when its daemon
+was stopped, and its next request reported that the server had disconnected; a call in
+flight ended with `Connection closed`. Open `/mcp`, choose the server and select
+**Reconnect**, once in each session; in the measured run both sessions then joined one new
+daemon. In a separate one-off check, `claude -p` sessions reconnected by themselves on
+their next tool call.
 
 The stop is a signal: SIGTERM, then SIGKILL after `--grace` seconds (default 5) if the
 process is still there. The daemon does not drain its sessions or close the store first,

@@ -1,0 +1,5102 @@
+{
+  "machine": {
+    "os": "macOS 27.2.1",
+    "arch": "arm64",
+    "cpu": "Apple M3 Ultra",
+    "memory_bytes": 274877906944,
+    "uv": "uv 0.12.17 (635500036 2026-09-18 aarch64-apple-darwin)",
+    "uvx": "uvx 0.12.17 (635500036 2026-09-18 aarch64-apple-darwin)",
+    "harness_python": "3.13.9",
+    "plugin_command": [
+      "uvx",
+      "--python",
+      "3.12",
+      "--from",
+      "memtomem[onnx]==0.8.0",
+      "memtomem-server"
+    ],
+    "plugin_env": {
+      "MEMTOMEM_TOOL_MODE": "core",
+      "MEMTOMEM_EXTRA_TOOLS": "mem_update_coverage",
+      "ORT_DISABLE_TELEMETRY": "1"
+    },
+    "model_cache_is_default": true
+  },
+  "runs": [
+    {
+      "mode": "standalone",
+      "sessions": 2,
+      "daemon_name": null,
+      "load_average_at_start": [
+        15.5146484375,
+        13.69140625,
+        11.20361328125
+      ],
+      "version": "0.8.0",
+      "runtime_profiles": [
+        {
+          "version": "0.8.0",
+          "embedding": {
+            "provider": "onnx",
+            "model": "multilingual-e5-small",
+            "dimension": 384
+          },
+          "rerank_enabled": false
+        },
+        {
+          "version": "0.8.0",
+          "embedding": {
+            "provider": "onnx",
+            "model": "multilingual-e5-small",
+            "dimension": 384
+          },
+          "rerank_enabled": false
+        }
+      ],
+      "joins": [
+        {
+          "state": "absent"
+        },
+        {
+          "state": "absent"
+        }
+      ],
+      "snapshots": [
+        {
+          "phase": "after_connect",
+          "taken_at_monotonic_s": 739147.033888625,
+          "processes": [
+            {
+              "role": "launcher",
+              "pid": 18399,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 54099968,
+              "phys_footprint_bytes": 37995120
+            },
+            {
+              "role": "launcher",
+              "pid": 18691,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 51953664,
+              "phys_footprint_bytes": 35865176
+            },
+            {
+              "role": "server",
+              "pid": 18692,
+              "ppid": 18691,
+              "exe": "python",
+              "rss_bytes": 520830976,
+              "phys_footprint_bytes": 442827808
+            },
+            {
+              "role": "server",
+              "pid": 18470,
+              "ppid": 18399,
+              "exe": "python",
+              "rss_bytes": 521519104,
+              "phys_footprint_bytes": 445744136
+            }
+          ],
+          "summed_rss_bytes": 1042350080,
+          "summed_phys_footprint_bytes": 888571944,
+          "summed_rss_bytes_with_launchers": 1148403712,
+          "summed_phys_footprint_bytes_with_launchers": 962432240
+        },
+        {
+          "phase": "after_index",
+          "taken_at_monotonic_s": 739205.157846166,
+          "processes": [
+            {
+              "role": "launcher",
+              "pid": 18399,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 35192832,
+              "phys_footprint_bytes": 19071600
+            },
+            {
+              "role": "launcher",
+              "pid": 18691,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 33226752,
+              "phys_footprint_bytes": 17121880
+            },
+            {
+              "role": "server",
+              "pid": 18692,
+              "ppid": 18691,
+              "exe": "python",
+              "rss_bytes": 520929280,
+              "phys_footprint_bytes": 442926112
+            },
+            {
+              "role": "server",
+              "pid": 18470,
+              "ppid": 18399,
+              "exe": "python",
+              "rss_bytes": 1843314688,
+              "phys_footprint_bytes": 1652000952
+            }
+          ],
+          "summed_rss_bytes": 2364243968,
+          "summed_phys_footprint_bytes": 2094927064,
+          "summed_rss_bytes_with_launchers": 2432663552,
+          "summed_phys_footprint_bytes_with_launchers": 2131120544
+        },
+        {
+          "phase": "after_warmup",
+          "taken_at_monotonic_s": 739206.067250041,
+          "processes": [
+            {
+              "role": "launcher",
+              "pid": 18399,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 35192832,
+              "phys_footprint_bytes": 19071600
+            },
+            {
+              "role": "launcher",
+              "pid": 18691,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 33226752,
+              "phys_footprint_bytes": 17121880
+            },
+            {
+              "role": "server",
+              "pid": 18692,
+              "ppid": 18691,
+              "exe": "python",
+              "rss_bytes": 1371996160,
+              "phys_footprint_bytes": 1210173192
+            },
+            {
+              "role": "server",
+              "pid": 18470,
+              "ppid": 18399,
+              "exe": "python",
+              "rss_bytes": 1845198848,
+              "phys_footprint_bytes": 1653868728
+            }
+          ],
+          "summed_rss_bytes": 3217195008,
+          "summed_phys_footprint_bytes": 2864041920,
+          "summed_rss_bytes_with_launchers": 3285614592,
+          "summed_phys_footprint_bytes_with_launchers": 2900235400
+        },
+        {
+          "phase": "warm",
+          "taken_at_monotonic_s": 739395.398375916,
+          "processes": [
+            {
+              "role": "launcher",
+              "pid": 18399,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 35192832,
+              "phys_footprint_bytes": 19071600
+            },
+            {
+              "role": "launcher",
+              "pid": 18691,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 33226752,
+              "phys_footprint_bytes": 17121880
+            },
+            {
+              "role": "server",
+              "pid": 18692,
+              "ppid": 18691,
+              "exe": "python",
+              "rss_bytes": 1373503488,
+              "phys_footprint_bytes": 1211680520
+            },
+            {
+              "role": "server",
+              "pid": 18470,
+              "ppid": 18399,
+              "exe": "python",
+              "rss_bytes": 1612234752,
+              "phys_footprint_bytes": 1412630568
+            }
+          ],
+          "summed_rss_bytes": 2985738240,
+          "summed_phys_footprint_bytes": 2624311088,
+          "summed_rss_bytes_with_launchers": 3054157824,
+          "summed_phys_footprint_bytes_with_launchers": 2660504568
+        },
+        {
+          "phase": "warm",
+          "taken_at_monotonic_s": 739400.581761791,
+          "processes": [
+            {
+              "role": "launcher",
+              "pid": 18399,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 35192832,
+              "phys_footprint_bytes": 19071600
+            },
+            {
+              "role": "launcher",
+              "pid": 18691,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 33226752,
+              "phys_footprint_bytes": 17121880
+            },
+            {
+              "role": "server",
+              "pid": 18692,
+              "ppid": 18691,
+              "exe": "python",
+              "rss_bytes": 1373503488,
+              "phys_footprint_bytes": 1211680520
+            },
+            {
+              "role": "server",
+              "pid": 18470,
+              "ppid": 18399,
+              "exe": "python",
+              "rss_bytes": 1612234752,
+              "phys_footprint_bytes": 1412630568
+            }
+          ],
+          "summed_rss_bytes": 2985738240,
+          "summed_phys_footprint_bytes": 2624311088,
+          "summed_rss_bytes_with_launchers": 3054157824,
+          "summed_phys_footprint_bytes_with_launchers": 2660504568
+        },
+        {
+          "phase": "warm",
+          "taken_at_monotonic_s": 739405.766031458,
+          "processes": [
+            {
+              "role": "launcher",
+              "pid": 18399,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 35192832,
+              "phys_footprint_bytes": 19071600
+            },
+            {
+              "role": "launcher",
+              "pid": 18691,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 33226752,
+              "phys_footprint_bytes": 17121880
+            },
+            {
+              "role": "server",
+              "pid": 18692,
+              "ppid": 18691,
+              "exe": "python",
+              "rss_bytes": 1373503488,
+              "phys_footprint_bytes": 1211680520
+            },
+            {
+              "role": "server",
+              "pid": 18470,
+              "ppid": 18399,
+              "exe": "python",
+              "rss_bytes": 1612234752,
+              "phys_footprint_bytes": 1412630568
+            }
+          ],
+          "summed_rss_bytes": 2985738240,
+          "summed_phys_footprint_bytes": 2624311088,
+          "summed_rss_bytes_with_launchers": 3054157824,
+          "summed_phys_footprint_bytes_with_launchers": 2660504568
+        }
+      ],
+      "setup_index": [
+        {
+          "corpus": "search",
+          "files": 150,
+          "chunks": 568,
+          "indexed": 568,
+          "blocked": 0,
+          "server_duration_ms": 57930,
+          "errors": false,
+          "missing_vectors": false,
+          "accepted": true
+        },
+        {
+          "corpus": "reindex",
+          "files": 73,
+          "chunks": 1449,
+          "indexed": 1449,
+          "blocked": 0,
+          "server_duration_ms": 184123,
+          "errors": false,
+          "missing_vectors": false,
+          "accepted": true
+        }
+      ],
+      "warmups": [
+        {
+          "elapsed_s": 0.013721417053602636,
+          "dense_candidates": 50,
+          "expected_hit": "/billing/docs/proposals/next.md"
+        },
+        {
+          "elapsed_s": 0.7098971250234172,
+          "dense_candidates": 50,
+          "expected_hit": "/billing/docs/proposals/next.md"
+        }
+      ],
+      "dense_coverage": [
+        {
+          "vectors": 2017,
+          "chunks": 2017
+        },
+        {
+          "vectors": 2017,
+          "chunks": 2017
+        }
+      ],
+      "headline": {
+        "phase": "warm",
+        "taken_at_monotonic_s": 739405.766031458,
+        "processes": [
+          {
+            "role": "launcher",
+            "pid": 18399,
+            "ppid": 18221,
+            "exe": "uv",
+            "rss_bytes": 35192832,
+            "phys_footprint_bytes": 19071600
+          },
+          {
+            "role": "launcher",
+            "pid": 18691,
+            "ppid": 18221,
+            "exe": "uv",
+            "rss_bytes": 33226752,
+            "phys_footprint_bytes": 17121880
+          },
+          {
+            "role": "server",
+            "pid": 18692,
+            "ppid": 18691,
+            "exe": "python",
+            "rss_bytes": 1373503488,
+            "phys_footprint_bytes": 1211680520
+          },
+          {
+            "role": "server",
+            "pid": 18470,
+            "ppid": 18399,
+            "exe": "python",
+            "rss_bytes": 1612234752,
+            "phys_footprint_bytes": 1412630568
+          }
+        ],
+        "summed_rss_bytes": 2985738240,
+        "summed_phys_footprint_bytes": 2624311088,
+        "summed_rss_bytes_with_launchers": 3054157824,
+        "summed_phys_footprint_bytes_with_launchers": 2660504568
+      },
+      "contention": {
+        "measured": true,
+        "index": {
+          "files": 73,
+          "chunks": 1449,
+          "indexed": 1449,
+          "blocked": 0,
+          "server_duration_ms": 185705,
+          "errors": false,
+          "missing_vectors": false,
+          "accepted": true,
+          "elapsed_s": 185.74478737509344
+        },
+        "search_timeout_s": 120.0,
+        "idle_outcomes": {
+          "attempted": 36,
+          "valid": 36,
+          "invalid": 0,
+          "failed": 0,
+          "timed_out": 0
+        },
+        "contended_outcomes": {
+          "attempted": 36,
+          "valid": 36,
+          "invalid": 0,
+          "failed": 0,
+          "timed_out": 0
+        },
+        "excluded_pairs": {
+          "not_contended": 0,
+          "invalid": 0
+        },
+        "pairs": [
+          {
+            "occurrence": [
+              0,
+              0
+            ],
+            "query": "refund eligibility after settlement closed",
+            "idle_s": 0.016908416990190744,
+            "contended_s": 0.013784999959170818,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              0,
+              1
+            ],
+            "query": "환불 가능 기간 조정",
+            "idle_s": 0.013425957993604243,
+            "contended_s": 0.013346832944080234,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              0,
+              2
+            ],
+            "query": "recovery codes reissue",
+            "idle_s": 0.013082250021398067,
+            "contended_s": 0.014170958078466356,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              0,
+              3
+            ],
+            "query": "로그인 시도 제한 정책",
+            "idle_s": 0.013102083001285791,
+            "contended_s": 0.014016957953572273,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              0,
+              4
+            ],
+            "query": "notification retry backoff",
+            "idle_s": 0.013503417023457587,
+            "contended_s": 0.016701666987501085,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              0,
+              5
+            ],
+            "query": "작업 큐 재시도 한도",
+            "idle_s": 0.014999917009845376,
+            "contended_s": 0.015740416012704372,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              0,
+              6
+            ],
+            "query": "file upload size limit",
+            "idle_s": 0.0149156249826774,
+            "contended_s": 0.016036665998399258,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              0,
+              7
+            ],
+            "query": "결제 장애 회고",
+            "idle_s": 0.01245020900387317,
+            "contended_s": 0.013007916044443846,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              0,
+              8
+            ],
+            "query": "session timeout policy",
+            "idle_s": 0.013800250017084181,
+            "contended_s": 0.01476462499704212,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              0,
+              9
+            ],
+            "query": "운영 설정과 staging 값 비교",
+            "idle_s": 0.015207707998342812,
+            "contended_s": 0.015147375059314072,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              0,
+              10
+            ],
+            "query": "rate limit for password reset",
+            "idle_s": 0.016617208952084184,
+            "contended_s": 0.01564070791937411,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              0,
+              11
+            ],
+            "query": "배운 점과 채택 결정",
+            "idle_s": 0.013740624999627471,
+            "contended_s": 0.013481875066645443,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              1,
+              0
+            ],
+            "query": "refund eligibility after settlement closed",
+            "idle_s": 0.014392332988791168,
+            "contended_s": 0.014814832946285605,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              1,
+              1
+            ],
+            "query": "환불 가능 기간 조정",
+            "idle_s": 0.013356583076529205,
+            "contended_s": 0.014354250044561923,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              1,
+              2
+            ],
+            "query": "recovery codes reissue",
+            "idle_s": 0.012723374995402992,
+            "contended_s": 0.014758041012100875,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              1,
+              3
+            ],
+            "query": "로그인 시도 제한 정책",
+            "idle_s": 0.014131458010524511,
+            "contended_s": 0.013133290922269225,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              1,
+              4
+            ],
+            "query": "notification retry backoff",
+            "idle_s": 0.013237540959380567,
+            "contended_s": 0.013066833023913205,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              1,
+              5
+            ],
+            "query": "작업 큐 재시도 한도",
+            "idle_s": 0.014987875008955598,
+            "contended_s": 0.013739915913902223,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              1,
+              6
+            ],
+            "query": "file upload size limit",
+            "idle_s": 0.01681733306031674,
+            "contended_s": 0.015795417013578117,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              1,
+              7
+            ],
+            "query": "결제 장애 회고",
+            "idle_s": 0.013332917005755007,
+            "contended_s": 0.01378512498922646,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              1,
+              8
+            ],
+            "query": "session timeout policy",
+            "idle_s": 0.014075957937166095,
+            "contended_s": 0.015136500005610287,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              1,
+              9
+            ],
+            "query": "운영 설정과 staging 값 비교",
+            "idle_s": 0.01434366696048528,
+            "contended_s": 0.015076749958097935,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              1,
+              10
+            ],
+            "query": "rate limit for password reset",
+            "idle_s": 0.014766499982215464,
+            "contended_s": 0.01653583301231265,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              1,
+              11
+            ],
+            "query": "배운 점과 채택 결정",
+            "idle_s": 0.01394533400889486,
+            "contended_s": 0.014458166086114943,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              2,
+              0
+            ],
+            "query": "refund eligibility after settlement closed",
+            "idle_s": 0.015413624932989478,
+            "contended_s": 0.014352040947414935,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              2,
+              1
+            ],
+            "query": "환불 가능 기간 조정",
+            "idle_s": 0.013614083058200777,
+            "contended_s": 0.015425083925947547,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              2,
+              2
+            ],
+            "query": "recovery codes reissue",
+            "idle_s": 0.012983541935682297,
+            "contended_s": 0.013295665965415537,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              2,
+              3
+            ],
+            "query": "로그인 시도 제한 정책",
+            "idle_s": 0.013417124981060624,
+            "contended_s": 0.01323045906610787,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              2,
+              4
+            ],
+            "query": "notification retry backoff",
+            "idle_s": 0.019618500024080276,
+            "contended_s": 0.012614749954082072,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              2,
+              5
+            ],
+            "query": "작업 큐 재시도 한도",
+            "idle_s": 0.015017415978945792,
+            "contended_s": 0.014080583001486957,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              2,
+              6
+            ],
+            "query": "file upload size limit",
+            "idle_s": 0.015055916970595717,
+            "contended_s": 0.015269791008904576,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              2,
+              7
+            ],
+            "query": "결제 장애 회고",
+            "idle_s": 0.012506832950748503,
+            "contended_s": 0.013557833037339151,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              2,
+              8
+            ],
+            "query": "session timeout policy",
+            "idle_s": 0.01404220808763057,
+            "contended_s": 0.014227333012968302,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              2,
+              9
+            ],
+            "query": "운영 설정과 staging 값 비교",
+            "idle_s": 0.015274457982741296,
+            "contended_s": 0.014304958051070571,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              2,
+              10
+            ],
+            "query": "rate limit for password reset",
+            "idle_s": 0.01535712496843189,
+            "contended_s": 0.016140792053192854,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              2,
+              11
+            ],
+            "query": "배운 점과 채택 결정",
+            "idle_s": 0.013713875086978078,
+            "contended_s": 0.014053457998670638,
+            "crossed_index_end": false
+          }
+        ],
+        "contended_timeline": [
+          {
+            "occurrence": [
+              0,
+              0
+            ],
+            "start_offset_s": 8.366710972040892e-05,
+            "end_offset_s": 0.013868667068891227
+          },
+          {
+            "occurrence": [
+              0,
+              1
+            ],
+            "start_offset_s": 0.01389533409383148,
+            "end_offset_s": 0.027242167037911713
+          },
+          {
+            "occurrence": [
+              0,
+              2
+            ],
+            "start_offset_s": 0.027271667029708624,
+            "end_offset_s": 0.04144262510817498
+          },
+          {
+            "occurrence": [
+              0,
+              3
+            ],
+            "start_offset_s": 0.04146945907268673,
+            "end_offset_s": 0.055486417026259005
+          },
+          {
+            "occurrence": [
+              0,
+              4
+            ],
+            "start_offset_s": 0.05552091705612838,
+            "end_offset_s": 0.07222258404362947
+          },
+          {
+            "occurrence": [
+              0,
+              5
+            ],
+            "start_offset_s": 0.07225458405446261,
+            "end_offset_s": 0.08799500006716698
+          },
+          {
+            "occurrence": [
+              0,
+              6
+            ],
+            "start_offset_s": 0.08802333404310048,
+            "end_offset_s": 0.10406000004149973
+          },
+          {
+            "occurrence": [
+              0,
+              7
+            ],
+            "start_offset_s": 0.10408795904368162,
+            "end_offset_s": 0.11709587508812547
+          },
+          {
+            "occurrence": [
+              0,
+              8
+            ],
+            "start_offset_s": 0.11713295907247812,
+            "end_offset_s": 0.13189758406952024
+          },
+          {
+            "occurrence": [
+              0,
+              9
+            ],
+            "start_offset_s": 0.1319325000513345,
+            "end_offset_s": 0.14707987511064857
+          },
+          {
+            "occurrence": [
+              0,
+              10
+            ],
+            "start_offset_s": 0.14711079210974276,
+            "end_offset_s": 0.16275150002911687
+          },
+          {
+            "occurrence": [
+              0,
+              11
+            ],
+            "start_offset_s": 0.1627789590274915,
+            "end_offset_s": 0.17626083409413695
+          },
+          {
+            "occurrence": [
+              1,
+              0
+            ],
+            "start_offset_s": 0.1762879170710221,
+            "end_offset_s": 0.1911027500173077
+          },
+          {
+            "occurrence": [
+              1,
+              1
+            ],
+            "start_offset_s": 0.19113358401227742,
+            "end_offset_s": 0.20548783405683935
+          },
+          {
+            "occurrence": [
+              1,
+              2
+            ],
+            "start_offset_s": 0.20555095910094678,
+            "end_offset_s": 0.22030900011304766
+          },
+          {
+            "occurrence": [
+              1,
+              3
+            ],
+            "start_offset_s": 0.2203388341004029,
+            "end_offset_s": 0.23347212502267212
+          },
+          {
+            "occurrence": [
+              1,
+              4
+            ],
+            "start_offset_s": 0.23350308404769748,
+            "end_offset_s": 0.2465699170716107
+          },
+          {
+            "occurrence": [
+              1,
+              5
+            ],
+            "start_offset_s": 0.24660045909695327,
+            "end_offset_s": 0.2603403750108555
+          },
+          {
+            "occurrence": [
+              1,
+              6
+            ],
+            "start_offset_s": 0.26036629208829254,
+            "end_offset_s": 0.27616170910187066
+          },
+          {
+            "occurrence": [
+              1,
+              7
+            ],
+            "start_offset_s": 0.2761941250646487,
+            "end_offset_s": 0.28997925005387515
+          },
+          {
+            "occurrence": [
+              1,
+              8
+            ],
+            "start_offset_s": 0.29000970907509327,
+            "end_offset_s": 0.30514620908070356
+          },
+          {
+            "occurrence": [
+              1,
+              9
+            ],
+            "start_offset_s": 0.3051830840995535,
+            "end_offset_s": 0.32025983405765146
+          },
+          {
+            "occurrence": [
+              1,
+              10
+            ],
+            "start_offset_s": 0.32028995908331126,
+            "end_offset_s": 0.3368257920956239
+          },
+          {
+            "occurrence": [
+              1,
+              11
+            ],
+            "start_offset_s": 0.33685733401216567,
+            "end_offset_s": 0.3513155000982806
+          },
+          {
+            "occurrence": [
+              2,
+              0
+            ],
+            "start_offset_s": 0.3513472090708092,
+            "end_offset_s": 0.3656992500182241
+          },
+          {
+            "occurrence": [
+              2,
+              1
+            ],
+            "start_offset_s": 0.3657266250811517,
+            "end_offset_s": 0.38115170900709927
+          },
+          {
+            "occurrence": [
+              2,
+              2
+            ],
+            "start_offset_s": 0.3811829590704292,
+            "end_offset_s": 0.39447862503584474
+          },
+          {
+            "occurrence": [
+              2,
+              3
+            ],
+            "start_offset_s": 0.39450912503525615,
+            "end_offset_s": 0.407739584101364
+          },
+          {
+            "occurrence": [
+              2,
+              4
+            ],
+            "start_offset_s": 0.4077691250713542,
+            "end_offset_s": 0.4203838750254363
+          },
+          {
+            "occurrence": [
+              2,
+              5
+            ],
+            "start_offset_s": 0.42041054205037653,
+            "end_offset_s": 0.4344911250518635
+          },
+          {
+            "occurrence": [
+              2,
+              6
+            ],
+            "start_offset_s": 0.43452070909552276,
+            "end_offset_s": 0.44979050010442734
+          },
+          {
+            "occurrence": [
+              2,
+              7
+            ],
+            "start_offset_s": 0.4498196670319885,
+            "end_offset_s": 0.46337750006932765
+          },
+          {
+            "occurrence": [
+              2,
+              8
+            ],
+            "start_offset_s": 0.46340683405287564,
+            "end_offset_s": 0.47763416706584394
+          },
+          {
+            "occurrence": [
+              2,
+              9
+            ],
+            "start_offset_s": 0.47766408405732363,
+            "end_offset_s": 0.4919690421083942
+          },
+          {
+            "occurrence": [
+              2,
+              10
+            ],
+            "start_offset_s": 0.4919957920210436,
+            "end_offset_s": 0.5081365840742365
+          },
+          {
+            "occurrence": [
+              2,
+              11
+            ],
+            "start_offset_s": 0.5081680420553312,
+            "end_offset_s": 0.5222215000540018
+          }
+        ],
+        "idle": {
+          "count": 36,
+          "p50_s": 0.01404220808763057,
+          "p95_s": 0.016908416990190744,
+          "max_s": 0.019618500024080276
+        },
+        "contended": {
+          "count": 36,
+          "p50_s": 0.014304958051070571,
+          "p95_s": 0.01653583301231265,
+          "max_s": 0.016701666987501085
+        }
+      },
+      "joins_after": [
+        {
+          "state": "absent"
+        },
+        {
+          "state": "absent"
+        }
+      ],
+      "reindex_corpus": {
+        "files": 73,
+        "bytes": 1225718,
+        "manifest_sha256": "08b328c31cf8a55dfe3ccb52ba6e774f9fa9f81ef7da989604d6b6bbb2b087ff"
+      }
+    },
+    {
+      "mode": "shared",
+      "sessions": 2,
+      "daemon_name": "m4307-16717e2e6c2ab0ec",
+      "load_average_at_start": [
+        19.42333984375,
+        12.94921875,
+        11.376953125
+      ],
+      "version": "0.8.0",
+      "runtime_profiles": [
+        {
+          "version": "0.8.0",
+          "embedding": {
+            "provider": "onnx",
+            "model": "multilingual-e5-small",
+            "dimension": 384
+          },
+          "rerank_enabled": false
+        },
+        {
+          "version": "0.8.0",
+          "embedding": {
+            "provider": "onnx",
+            "model": "multilingual-e5-small",
+            "dimension": 384
+          },
+          "rerank_enabled": false
+        }
+      ],
+      "joins": [
+        {
+          "state": "joined",
+          "name": "m4307-16717e2e6c2ab0ec",
+          "daemon_pid": 29599,
+          "connections": 2
+        },
+        {
+          "state": "joined",
+          "name": "m4307-16717e2e6c2ab0ec",
+          "daemon_pid": 29599,
+          "connections": 2
+        }
+      ],
+      "snapshots": [
+        {
+          "phase": "after_connect",
+          "taken_at_monotonic_s": 739595.3147685,
+          "processes": [
+            {
+              "role": "launcher",
+              "pid": 29585,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 52297728,
+              "phys_footprint_bytes": 36192856
+            },
+            {
+              "role": "launcher",
+              "pid": 29627,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 51970048,
+              "phys_footprint_bytes": 35848768
+            },
+            {
+              "role": "server",
+              "pid": 29631,
+              "ppid": 29627,
+              "exe": "python",
+              "rss_bytes": 43859968,
+              "phys_footprint_bytes": 30835240
+            },
+            {
+              "role": "server",
+              "pid": 29587,
+              "ppid": 29585,
+              "exe": "python",
+              "rss_bytes": 43925504,
+              "phys_footprint_bytes": 30917184
+            },
+            {
+              "role": "daemon",
+              "pid": 29599,
+              "ppid": 1,
+              "exe": "python",
+              "rss_bytes": 521322496,
+              "phys_footprint_bytes": 444204016
+            }
+          ],
+          "summed_rss_bytes": 609107968,
+          "summed_phys_footprint_bytes": 505956440,
+          "summed_rss_bytes_with_launchers": 713375744,
+          "summed_phys_footprint_bytes_with_launchers": 577998064
+        },
+        {
+          "phase": "after_index",
+          "taken_at_monotonic_s": 739653.095417791,
+          "processes": [
+            {
+              "role": "launcher",
+              "pid": 29585,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 33472512,
+              "phys_footprint_bytes": 17351256
+            },
+            {
+              "role": "launcher",
+              "pid": 29627,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 33144832,
+              "phys_footprint_bytes": 17007168
+            },
+            {
+              "role": "server",
+              "pid": 29631,
+              "ppid": 29627,
+              "exe": "python",
+              "rss_bytes": 43859968,
+              "phys_footprint_bytes": 30835240
+            },
+            {
+              "role": "server",
+              "pid": 29587,
+              "ppid": 29585,
+              "exe": "python",
+              "rss_bytes": 43925504,
+              "phys_footprint_bytes": 30917184
+            },
+            {
+              "role": "daemon",
+              "pid": 29599,
+              "ppid": 1,
+              "exe": "python",
+              "rss_bytes": 1676165120,
+              "phys_footprint_bytes": 1517930560
+            }
+          ],
+          "summed_rss_bytes": 1763950592,
+          "summed_phys_footprint_bytes": 1579682984,
+          "summed_rss_bytes_with_launchers": 1830567936,
+          "summed_phys_footprint_bytes_with_launchers": 1614041408
+        },
+        {
+          "phase": "after_warmup",
+          "taken_at_monotonic_s": 739653.309872666,
+          "processes": [
+            {
+              "role": "launcher",
+              "pid": 29585,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 33472512,
+              "phys_footprint_bytes": 17351256
+            },
+            {
+              "role": "launcher",
+              "pid": 29627,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 33144832,
+              "phys_footprint_bytes": 17007168
+            },
+            {
+              "role": "server",
+              "pid": 29631,
+              "ppid": 29627,
+              "exe": "python",
+              "rss_bytes": 43859968,
+              "phys_footprint_bytes": 30835240
+            },
+            {
+              "role": "server",
+              "pid": 29587,
+              "ppid": 29585,
+              "exe": "python",
+              "rss_bytes": 43925504,
+              "phys_footprint_bytes": 30917184
+            },
+            {
+              "role": "daemon",
+              "pid": 29599,
+              "ppid": 1,
+              "exe": "python",
+              "rss_bytes": 1678180352,
+              "phys_footprint_bytes": 1519929408
+            }
+          ],
+          "summed_rss_bytes": 1765965824,
+          "summed_phys_footprint_bytes": 1581681832,
+          "summed_rss_bytes_with_launchers": 1832583168,
+          "summed_phys_footprint_bytes_with_launchers": 1616040256
+        },
+        {
+          "phase": "warm",
+          "taken_at_monotonic_s": 739840.676546833,
+          "processes": [
+            {
+              "role": "launcher",
+              "pid": 29585,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 33472512,
+              "phys_footprint_bytes": 17351256
+            },
+            {
+              "role": "launcher",
+              "pid": 29627,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 33144832,
+              "phys_footprint_bytes": 17007168
+            },
+            {
+              "role": "server",
+              "pid": 29631,
+              "ppid": 29627,
+              "exe": "python",
+              "rss_bytes": 43859968,
+              "phys_footprint_bytes": 30573096
+            },
+            {
+              "role": "server",
+              "pid": 29587,
+              "ppid": 29585,
+              "exe": "python",
+              "rss_bytes": 43925504,
+              "phys_footprint_bytes": 30605888
+            },
+            {
+              "role": "daemon",
+              "pid": 29599,
+              "ppid": 1,
+              "exe": "python",
+              "rss_bytes": 1774534656,
+              "phys_footprint_bytes": 1600669832
+            }
+          ],
+          "summed_rss_bytes": 1862320128,
+          "summed_phys_footprint_bytes": 1661848816,
+          "summed_rss_bytes_with_launchers": 1928937472,
+          "summed_phys_footprint_bytes_with_launchers": 1696207240
+        },
+        {
+          "phase": "warm",
+          "taken_at_monotonic_s": 739845.8852095,
+          "processes": [
+            {
+              "role": "launcher",
+              "pid": 29585,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 33472512,
+              "phys_footprint_bytes": 17351256
+            },
+            {
+              "role": "launcher",
+              "pid": 29627,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 33144832,
+              "phys_footprint_bytes": 17007168
+            },
+            {
+              "role": "server",
+              "pid": 29631,
+              "ppid": 29627,
+              "exe": "python",
+              "rss_bytes": 43859968,
+              "phys_footprint_bytes": 30573096
+            },
+            {
+              "role": "server",
+              "pid": 29587,
+              "ppid": 29585,
+              "exe": "python",
+              "rss_bytes": 43925504,
+              "phys_footprint_bytes": 30605888
+            },
+            {
+              "role": "daemon",
+              "pid": 29599,
+              "ppid": 1,
+              "exe": "python",
+              "rss_bytes": 1774534656,
+              "phys_footprint_bytes": 1600669832
+            }
+          ],
+          "summed_rss_bytes": 1862320128,
+          "summed_phys_footprint_bytes": 1661848816,
+          "summed_rss_bytes_with_launchers": 1928937472,
+          "summed_phys_footprint_bytes_with_launchers": 1696207240
+        },
+        {
+          "phase": "warm",
+          "taken_at_monotonic_s": 739851.088401916,
+          "processes": [
+            {
+              "role": "launcher",
+              "pid": 29585,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 33472512,
+              "phys_footprint_bytes": 17351256
+            },
+            {
+              "role": "launcher",
+              "pid": 29627,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 33144832,
+              "phys_footprint_bytes": 17007168
+            },
+            {
+              "role": "server",
+              "pid": 29631,
+              "ppid": 29627,
+              "exe": "python",
+              "rss_bytes": 43859968,
+              "phys_footprint_bytes": 30573096
+            },
+            {
+              "role": "server",
+              "pid": 29587,
+              "ppid": 29585,
+              "exe": "python",
+              "rss_bytes": 43925504,
+              "phys_footprint_bytes": 30605888
+            },
+            {
+              "role": "daemon",
+              "pid": 29599,
+              "ppid": 1,
+              "exe": "python",
+              "rss_bytes": 1774534656,
+              "phys_footprint_bytes": 1600669832
+            }
+          ],
+          "summed_rss_bytes": 1862320128,
+          "summed_phys_footprint_bytes": 1661848816,
+          "summed_rss_bytes_with_launchers": 1928937472,
+          "summed_phys_footprint_bytes_with_launchers": 1696207240
+        }
+      ],
+      "setup_index": [
+        {
+          "corpus": "search",
+          "files": 150,
+          "chunks": 568,
+          "indexed": 568,
+          "blocked": 0,
+          "server_duration_ms": 57580,
+          "errors": false,
+          "missing_vectors": false,
+          "accepted": true
+        },
+        {
+          "corpus": "reindex",
+          "files": 73,
+          "chunks": 1449,
+          "indexed": 1449,
+          "blocked": 0,
+          "server_duration_ms": 182139,
+          "errors": false,
+          "missing_vectors": false,
+          "accepted": true
+        }
+      ],
+      "warmups": [
+        {
+          "elapsed_s": 0.01328399998601526,
+          "dense_candidates": 50,
+          "expected_hit": "/billing/docs/proposals/next.md"
+        },
+        {
+          "elapsed_s": 0.012183875078335404,
+          "dense_candidates": 50,
+          "expected_hit": "/billing/docs/proposals/next.md"
+        }
+      ],
+      "dense_coverage": [
+        {
+          "vectors": 2017,
+          "chunks": 2017
+        },
+        {
+          "vectors": 2017,
+          "chunks": 2017
+        }
+      ],
+      "headline": {
+        "phase": "warm",
+        "taken_at_monotonic_s": 739851.088401916,
+        "processes": [
+          {
+            "role": "launcher",
+            "pid": 29585,
+            "ppid": 18221,
+            "exe": "uv",
+            "rss_bytes": 33472512,
+            "phys_footprint_bytes": 17351256
+          },
+          {
+            "role": "launcher",
+            "pid": 29627,
+            "ppid": 18221,
+            "exe": "uv",
+            "rss_bytes": 33144832,
+            "phys_footprint_bytes": 17007168
+          },
+          {
+            "role": "server",
+            "pid": 29631,
+            "ppid": 29627,
+            "exe": "python",
+            "rss_bytes": 43859968,
+            "phys_footprint_bytes": 30573096
+          },
+          {
+            "role": "server",
+            "pid": 29587,
+            "ppid": 29585,
+            "exe": "python",
+            "rss_bytes": 43925504,
+            "phys_footprint_bytes": 30605888
+          },
+          {
+            "role": "daemon",
+            "pid": 29599,
+            "ppid": 1,
+            "exe": "python",
+            "rss_bytes": 1774534656,
+            "phys_footprint_bytes": 1600669832
+          }
+        ],
+        "summed_rss_bytes": 1862320128,
+        "summed_phys_footprint_bytes": 1661848816,
+        "summed_rss_bytes_with_launchers": 1928937472,
+        "summed_phys_footprint_bytes_with_launchers": 1696207240
+      },
+      "contention": {
+        "measured": true,
+        "index": {
+          "files": 73,
+          "chunks": 1449,
+          "indexed": 1449,
+          "blocked": 0,
+          "server_duration_ms": 182949,
+          "errors": false,
+          "missing_vectors": false,
+          "accepted": true,
+          "elapsed_s": 182.98955241695512
+        },
+        "search_timeout_s": 120.0,
+        "idle_outcomes": {
+          "attempted": 36,
+          "valid": 36,
+          "invalid": 0,
+          "failed": 0,
+          "timed_out": 0
+        },
+        "contended_outcomes": {
+          "attempted": 36,
+          "valid": 36,
+          "invalid": 0,
+          "failed": 0,
+          "timed_out": 0
+        },
+        "excluded_pairs": {
+          "not_contended": 0,
+          "invalid": 0
+        },
+        "pairs": [
+          {
+            "occurrence": [
+              0,
+              0
+            ],
+            "query": "refund eligibility after settlement closed",
+            "idle_s": 0.016318958019837737,
+            "contended_s": 0.31924420897848904,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              0,
+              1
+            ],
+            "query": "환불 가능 기간 조정",
+            "idle_s": 0.014674958074465394,
+            "contended_s": 0.7152780410833657,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              0,
+              2
+            ],
+            "query": "recovery codes reissue",
+            "idle_s": 0.013136875000782311,
+            "contended_s": 0.5569725419627503,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              0,
+              3
+            ],
+            "query": "로그인 시도 제한 정책",
+            "idle_s": 0.012886540964245796,
+            "contended_s": 1.1514691660413519,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              0,
+              4
+            ],
+            "query": "notification retry backoff",
+            "idle_s": 0.013118915958330035,
+            "contended_s": 1.0680569580290467,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              0,
+              5
+            ],
+            "query": "작업 큐 재시도 한도",
+            "idle_s": 0.01439562498126179,
+            "contended_s": 0.8405084169935435,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              0,
+              6
+            ],
+            "query": "file upload size limit",
+            "idle_s": 0.01455620804335922,
+            "contended_s": 1.0243755000410601,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              0,
+              7
+            ],
+            "query": "결제 장애 회고",
+            "idle_s": 0.012793457950465381,
+            "contended_s": 0.3170207089278847,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              0,
+              8
+            ],
+            "query": "session timeout policy",
+            "idle_s": 0.013050333014689386,
+            "contended_s": 0.9829007079824805,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              0,
+              9
+            ],
+            "query": "운영 설정과 staging 값 비교",
+            "idle_s": 0.01404183404520154,
+            "contended_s": 1.0531622919952497,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              0,
+              10
+            ],
+            "query": "rate limit for password reset",
+            "idle_s": 0.015109416912309825,
+            "contended_s": 1.0002827079733834,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              0,
+              11
+            ],
+            "query": "배운 점과 채택 결정",
+            "idle_s": 0.013702416094020009,
+            "contended_s": 1.0682960420381278,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              1,
+              0
+            ],
+            "query": "refund eligibility after settlement closed",
+            "idle_s": 0.013850791030563414,
+            "contended_s": 1.1025777079630643,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              1,
+              1
+            ],
+            "query": "환불 가능 기간 조정",
+            "idle_s": 0.01342441700398922,
+            "contended_s": 1.046939832973294,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              1,
+              2
+            ],
+            "query": "recovery codes reissue",
+            "idle_s": 0.012692500022239983,
+            "contended_s": 1.1274858749238774,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              1,
+              3
+            ],
+            "query": "로그인 시도 제한 정책",
+            "idle_s": 0.013403124990873039,
+            "contended_s": 1.0129121660720557,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              1,
+              4
+            ],
+            "query": "notification retry backoff",
+            "idle_s": 0.013031541020609438,
+            "contended_s": 1.0119601669721305,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              1,
+              5
+            ],
+            "query": "작업 큐 재시도 한도",
+            "idle_s": 0.013553957920521498,
+            "contended_s": 1.0159904159372672,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              1,
+              6
+            ],
+            "query": "file upload size limit",
+            "idle_s": 0.014621167094446719,
+            "contended_s": 1.0069884170079604,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              1,
+              7
+            ],
+            "query": "결제 장애 회고",
+            "idle_s": 0.012429292080923915,
+            "contended_s": 0.5267420839518309,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              1,
+              8
+            ],
+            "query": "session timeout policy",
+            "idle_s": 0.013508999953046441,
+            "contended_s": 0.9572096659103408,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              1,
+              9
+            ],
+            "query": "운영 설정과 staging 값 비교",
+            "idle_s": 0.014517584000714123,
+            "contended_s": 1.014068084070459,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              1,
+              10
+            ],
+            "query": "rate limit for password reset",
+            "idle_s": 0.014118957915343344,
+            "contended_s": 0.07642995903734118,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              1,
+              11
+            ],
+            "query": "배운 점과 채택 결정",
+            "idle_s": 0.01253687497228384,
+            "contended_s": 0.961925333016552,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              2,
+              0
+            ],
+            "query": "refund eligibility after settlement closed",
+            "idle_s": 0.014076083083637059,
+            "contended_s": 0.989215457928367,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              2,
+              1
+            ],
+            "query": "환불 가능 기간 조정",
+            "idle_s": 0.01291395805310458,
+            "contended_s": 0.9686529589816928,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              2,
+              2
+            ],
+            "query": "recovery codes reissue",
+            "idle_s": 0.012957083061337471,
+            "contended_s": 0.1783920000307262,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              2,
+              3
+            ],
+            "query": "로그인 시도 제한 정책",
+            "idle_s": 0.012786541949026287,
+            "contended_s": 1.0495609170757234,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              2,
+              4
+            ],
+            "query": "notification retry backoff",
+            "idle_s": 0.014273040927946568,
+            "contended_s": 1.025956750032492,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              2,
+              5
+            ],
+            "query": "작업 큐 재시도 한도",
+            "idle_s": 0.014749082969501615,
+            "contended_s": 0.31390862504485995,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              2,
+              6
+            ],
+            "query": "file upload size limit",
+            "idle_s": 0.020097541972063482,
+            "contended_s": 1.0319749159971252,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              2,
+              7
+            ],
+            "query": "결제 장애 회고",
+            "idle_s": 0.011943125049583614,
+            "contended_s": 0.9724829170154408,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              2,
+              8
+            ],
+            "query": "session timeout policy",
+            "idle_s": 0.0132447499781847,
+            "contended_s": 0.4450369590194896,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              2,
+              9
+            ],
+            "query": "운영 설정과 staging 값 비교",
+            "idle_s": 0.013696458074264228,
+            "contended_s": 1.0307300840504467,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              2,
+              10
+            ],
+            "query": "rate limit for password reset",
+            "idle_s": 0.01429904205724597,
+            "contended_s": 1.0719581249868497,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              2,
+              11
+            ],
+            "query": "배운 점과 채택 결정",
+            "idle_s": 0.012466083047911525,
+            "contended_s": 1.093618500046432,
+            "crossed_index_end": false
+          }
+        ],
+        "contended_timeline": [
+          {
+            "occurrence": [
+              0,
+              0
+            ],
+            "start_offset_s": 7.950002327561378e-05,
+            "end_offset_s": 0.31932370900176466
+          },
+          {
+            "occurrence": [
+              0,
+              1
+            ],
+            "start_offset_s": 0.3193515839520842,
+            "end_offset_s": 1.0346296250354499
+          },
+          {
+            "occurrence": [
+              0,
+              2
+            ],
+            "start_offset_s": 1.0346566250082105,
+            "end_offset_s": 1.5916291669709608
+          },
+          {
+            "occurrence": [
+              0,
+              3
+            ],
+            "start_offset_s": 1.5916557089658454,
+            "end_offset_s": 2.7431248750071973
+          },
+          {
+            "occurrence": [
+              0,
+              4
+            ],
+            "start_offset_s": 2.7431846669642255,
+            "end_offset_s": 3.811241624993272
+          },
+          {
+            "occurrence": [
+              0,
+              5
+            ],
+            "start_offset_s": 3.8112696249736473,
+            "end_offset_s": 4.651778041967191
+          },
+          {
+            "occurrence": [
+              0,
+              6
+            ],
+            "start_offset_s": 4.651805458939634,
+            "end_offset_s": 5.676180958980694
+          },
+          {
+            "occurrence": [
+              0,
+              7
+            ],
+            "start_offset_s": 5.6762088750256225,
+            "end_offset_s": 5.993229583953507
+          },
+          {
+            "occurrence": [
+              0,
+              8
+            ],
+            "start_offset_s": 5.99325829197187,
+            "end_offset_s": 6.97615899995435
+          },
+          {
+            "occurrence": [
+              0,
+              9
+            ],
+            "start_offset_s": 6.976188499946147,
+            "end_offset_s": 8.029350791941397
+          },
+          {
+            "occurrence": [
+              0,
+              10
+            ],
+            "start_offset_s": 8.029379792045802,
+            "end_offset_s": 9.029662500019185
+          },
+          {
+            "occurrence": [
+              0,
+              11
+            ],
+            "start_offset_s": 9.029691917006858,
+            "end_offset_s": 10.097987959044985
+          },
+          {
+            "occurrence": [
+              1,
+              0
+            ],
+            "start_offset_s": 10.098014959017746,
+            "end_offset_s": 11.20059266698081
+          },
+          {
+            "occurrence": [
+              1,
+              1
+            ],
+            "start_offset_s": 11.200627458980307,
+            "end_offset_s": 12.247567291953601
+          },
+          {
+            "occurrence": [
+              1,
+              2
+            ],
+            "start_offset_s": 12.247594167012721,
+            "end_offset_s": 13.375080041936599
+          },
+          {
+            "occurrence": [
+              1,
+              3
+            ],
+            "start_offset_s": 13.375107583939098,
+            "end_offset_s": 14.388019750011154
+          },
+          {
+            "occurrence": [
+              1,
+              4
+            ],
+            "start_offset_s": 14.38804925000295,
+            "end_offset_s": 15.400009416975081
+          },
+          {
+            "occurrence": [
+              1,
+              5
+            ],
+            "start_offset_s": 15.40004045900423,
+            "end_offset_s": 16.416030874941498
+          },
+          {
+            "occurrence": [
+              1,
+              6
+            ],
+            "start_offset_s": 16.416059667011723,
+            "end_offset_s": 17.423048084019683
+          },
+          {
+            "occurrence": [
+              1,
+              7
+            ],
+            "start_offset_s": 17.423080750042573,
+            "end_offset_s": 17.949822833994403
+          },
+          {
+            "occurrence": [
+              1,
+              8
+            ],
+            "start_offset_s": 17.94985108403489,
+            "end_offset_s": 18.90706074994523
+          },
+          {
+            "occurrence": [
+              1,
+              9
+            ],
+            "start_offset_s": 18.907090249937028,
+            "end_offset_s": 19.921158334007487
+          },
+          {
+            "occurrence": [
+              1,
+              10
+            ],
+            "start_offset_s": 19.921186374966055,
+            "end_offset_s": 19.997616334003396
+          },
+          {
+            "occurrence": [
+              1,
+              11
+            ],
+            "start_offset_s": 19.997646917006932,
+            "end_offset_s": 20.959572250023484
+          },
+          {
+            "occurrence": [
+              2,
+              0
+            ],
+            "start_offset_s": 20.959598709014244,
+            "end_offset_s": 21.94881416694261
+          },
+          {
+            "occurrence": [
+              2,
+              1
+            ],
+            "start_offset_s": 21.94884337496478,
+            "end_offset_s": 22.917496333946474
+          },
+          {
+            "occurrence": [
+              2,
+              2
+            ],
+            "start_offset_s": 22.917527916957624,
+            "end_offset_s": 23.09591991698835
+          },
+          {
+            "occurrence": [
+              2,
+              3
+            ],
+            "start_offset_s": 23.095946791931055,
+            "end_offset_s": 24.14550770900678
+          },
+          {
+            "occurrence": [
+              2,
+              4
+            ],
+            "start_offset_s": 24.145537875010632,
+            "end_offset_s": 25.171494625043124
+          },
+          {
+            "occurrence": [
+              2,
+              5
+            ],
+            "start_offset_s": 25.171524666948244,
+            "end_offset_s": 25.485433291993104
+          },
+          {
+            "occurrence": [
+              2,
+              6
+            ],
+            "start_offset_s": 25.485461834003218,
+            "end_offset_s": 26.517436750000343
+          },
+          {
+            "occurrence": [
+              2,
+              7
+            ],
+            "start_offset_s": 26.517466999939643,
+            "end_offset_s": 27.489949916955084
+          },
+          {
+            "occurrence": [
+              2,
+              8
+            ],
+            "start_offset_s": 27.48998162499629,
+            "end_offset_s": 27.93501858401578
+          },
+          {
+            "occurrence": [
+              2,
+              9
+            ],
+            "start_offset_s": 27.935049499967135,
+            "end_offset_s": 28.965779584017582
+          },
+          {
+            "occurrence": [
+              2,
+              10
+            ],
+            "start_offset_s": 28.965806041960604,
+            "end_offset_s": 30.037764166947454
+          },
+          {
+            "occurrence": [
+              2,
+              11
+            ],
+            "start_offset_s": 30.037798166973516,
+            "end_offset_s": 31.13141666701995
+          }
+        ],
+        "idle": {
+          "count": 36,
+          "p50_s": 0.013508999953046441,
+          "p95_s": 0.016318958019837737,
+          "max_s": 0.020097541972063482
+        },
+        "contended": {
+          "count": 36,
+          "p50_s": 1.0069884170079604,
+          "p95_s": 1.1274858749238774,
+          "max_s": 1.1514691660413519
+        }
+      },
+      "joins_after": [
+        {
+          "state": "joined",
+          "name": "m4307-16717e2e6c2ab0ec",
+          "daemon_pid": 29599,
+          "connections": 2
+        },
+        {
+          "state": "joined",
+          "name": "m4307-16717e2e6c2ab0ec",
+          "daemon_pid": 29599,
+          "connections": 2
+        }
+      ],
+      "daemon_stop": {
+        "present": true,
+        "stop_exit": 0,
+        "stop_output": "stopped m4307-16717e2e6c2ab0ec pid=29599",
+        "status_exit_after": 3,
+        "confirmed": true,
+        "survivor": null
+      },
+      "reindex_corpus": {
+        "files": 73,
+        "bytes": 1225718,
+        "manifest_sha256": "08b328c31cf8a55dfe3ccb52ba6e774f9fa9f81ef7da989604d6b6bbb2b087ff"
+      }
+    },
+    {
+      "mode": "standalone",
+      "sessions": 4,
+      "daemon_name": null,
+      "load_average_at_start": [
+        9.0537109375,
+        10.2734375,
+        10.703125
+      ],
+      "version": "0.8.0",
+      "runtime_profiles": [
+        {
+          "version": "0.8.0",
+          "embedding": {
+            "provider": "onnx",
+            "model": "multilingual-e5-small",
+            "dimension": 384
+          },
+          "rerank_enabled": false
+        },
+        {
+          "version": "0.8.0",
+          "embedding": {
+            "provider": "onnx",
+            "model": "multilingual-e5-small",
+            "dimension": 384
+          },
+          "rerank_enabled": false
+        },
+        {
+          "version": "0.8.0",
+          "embedding": {
+            "provider": "onnx",
+            "model": "multilingual-e5-small",
+            "dimension": 384
+          },
+          "rerank_enabled": false
+        },
+        {
+          "version": "0.8.0",
+          "embedding": {
+            "provider": "onnx",
+            "model": "multilingual-e5-small",
+            "dimension": 384
+          },
+          "rerank_enabled": false
+        }
+      ],
+      "joins": [
+        {
+          "state": "absent"
+        },
+        {
+          "state": "absent"
+        },
+        {
+          "state": "absent"
+        },
+        {
+          "state": "absent"
+        }
+      ],
+      "snapshots": [
+        {
+          "phase": "after_connect",
+          "taken_at_monotonic_s": 740041.618328083,
+          "processes": [
+            {
+              "role": "launcher",
+              "pid": 33213,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 51904512,
+              "phys_footprint_bytes": 35783256
+            },
+            {
+              "role": "launcher",
+              "pid": 33219,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 52117504,
+              "phys_footprint_bytes": 36029016
+            },
+            {
+              "role": "launcher",
+              "pid": 33229,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 52035584,
+              "phys_footprint_bytes": 35947096
+            },
+            {
+              "role": "launcher",
+              "pid": 33246,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 52396032,
+              "phys_footprint_bytes": 36307544
+            },
+            {
+              "role": "server",
+              "pid": 33249,
+              "ppid": 33246,
+              "exe": "python",
+              "rss_bytes": 518471680,
+              "phys_footprint_bytes": 442762224
+            },
+            {
+              "role": "server",
+              "pid": 33230,
+              "ppid": 33229,
+              "exe": "python",
+              "rss_bytes": 520093696,
+              "phys_footprint_bytes": 444531720
+            },
+            {
+              "role": "server",
+              "pid": 33220,
+              "ppid": 33219,
+              "exe": "python",
+              "rss_bytes": 518651904,
+              "phys_footprint_bytes": 443221000
+            },
+            {
+              "role": "server",
+              "pid": 33214,
+              "ppid": 33213,
+              "exe": "python",
+              "rss_bytes": 520536064,
+              "phys_footprint_bytes": 443925512
+            }
+          ],
+          "summed_rss_bytes": 2077753344,
+          "summed_phys_footprint_bytes": 1774440456,
+          "summed_rss_bytes_with_launchers": 2286206976,
+          "summed_phys_footprint_bytes_with_launchers": 1918507368
+        },
+        {
+          "phase": "after_index",
+          "taken_at_monotonic_s": 740098.74185475,
+          "processes": [
+            {
+              "role": "launcher",
+              "pid": 33213,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 33062912,
+              "phys_footprint_bytes": 16925272
+            },
+            {
+              "role": "launcher",
+              "pid": 33219,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 33325056,
+              "phys_footprint_bytes": 17220184
+            },
+            {
+              "role": "launcher",
+              "pid": 33229,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 33144832,
+              "phys_footprint_bytes": 17039960
+            },
+            {
+              "role": "launcher",
+              "pid": 33246,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 33603584,
+              "phys_footprint_bytes": 17498712
+            },
+            {
+              "role": "server",
+              "pid": 33249,
+              "ppid": 33246,
+              "exe": "python",
+              "rss_bytes": 518569984,
+              "phys_footprint_bytes": 442876936
+            },
+            {
+              "role": "server",
+              "pid": 33230,
+              "ppid": 33229,
+              "exe": "python",
+              "rss_bytes": 520142848,
+              "phys_footprint_bytes": 444580872
+            },
+            {
+              "role": "server",
+              "pid": 33220,
+              "ppid": 33219,
+              "exe": "python",
+              "rss_bytes": 518701056,
+              "phys_footprint_bytes": 443270152
+            },
+            {
+              "role": "server",
+              "pid": 33214,
+              "ppid": 33213,
+              "exe": "python",
+              "rss_bytes": 1666187264,
+              "phys_footprint_bytes": 1493534856
+            }
+          ],
+          "summed_rss_bytes": 3223601152,
+          "summed_phys_footprint_bytes": 2824262816,
+          "summed_rss_bytes_with_launchers": 3356737536,
+          "summed_phys_footprint_bytes_with_launchers": 2892946944
+        },
+        {
+          "phase": "after_warmup",
+          "taken_at_monotonic_s": 740101.222945125,
+          "processes": [
+            {
+              "role": "launcher",
+              "pid": 33213,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 33062912,
+              "phys_footprint_bytes": 16925272
+            },
+            {
+              "role": "launcher",
+              "pid": 33219,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 33325056,
+              "phys_footprint_bytes": 17220184
+            },
+            {
+              "role": "launcher",
+              "pid": 33229,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 33144832,
+              "phys_footprint_bytes": 17039960
+            },
+            {
+              "role": "launcher",
+              "pid": 33246,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 33603584,
+              "phys_footprint_bytes": 17498712
+            },
+            {
+              "role": "server",
+              "pid": 33249,
+              "ppid": 33246,
+              "exe": "python",
+              "rss_bytes": 1355186176,
+              "phys_footprint_bytes": 1209845536
+            },
+            {
+              "role": "server",
+              "pid": 33230,
+              "ppid": 33229,
+              "exe": "python",
+              "rss_bytes": 1342291968,
+              "phys_footprint_bytes": 1210730248
+            },
+            {
+              "role": "server",
+              "pid": 33220,
+              "ppid": 33219,
+              "exe": "python",
+              "rss_bytes": 1355874304,
+              "phys_footprint_bytes": 1208895240
+            },
+            {
+              "role": "server",
+              "pid": 33214,
+              "ppid": 33213,
+              "exe": "python",
+              "rss_bytes": 1668153344,
+              "phys_footprint_bytes": 1495484552
+            }
+          ],
+          "summed_rss_bytes": 5721505792,
+          "summed_phys_footprint_bytes": 5124955576,
+          "summed_rss_bytes_with_launchers": 5854642176,
+          "summed_phys_footprint_bytes_with_launchers": 5193639704
+        },
+        {
+          "phase": "warm",
+          "taken_at_monotonic_s": 740292.536595083,
+          "processes": [
+            {
+              "role": "launcher",
+              "pid": 33213,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 33062912,
+              "phys_footprint_bytes": 16925272
+            },
+            {
+              "role": "launcher",
+              "pid": 33219,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 33325056,
+              "phys_footprint_bytes": 17220184
+            },
+            {
+              "role": "launcher",
+              "pid": 33229,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 33144832,
+              "phys_footprint_bytes": 17039960
+            },
+            {
+              "role": "launcher",
+              "pid": 33246,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 33603584,
+              "phys_footprint_bytes": 17498712
+            },
+            {
+              "role": "server",
+              "pid": 33249,
+              "ppid": 33246,
+              "exe": "python",
+              "rss_bytes": 1356742656,
+              "phys_footprint_bytes": 1211402016
+            },
+            {
+              "role": "server",
+              "pid": 33230,
+              "ppid": 33229,
+              "exe": "python",
+              "rss_bytes": 1343864832,
+              "phys_footprint_bytes": 1212303112
+            },
+            {
+              "role": "server",
+              "pid": 33220,
+              "ppid": 33219,
+              "exe": "python",
+              "rss_bytes": 1357398016,
+              "phys_footprint_bytes": 1210418952
+            },
+            {
+              "role": "server",
+              "pid": 33214,
+              "ppid": 33213,
+              "exe": "python",
+              "rss_bytes": 1688813568,
+              "phys_footprint_bytes": 1504577672
+            }
+          ],
+          "summed_rss_bytes": 5746819072,
+          "summed_phys_footprint_bytes": 5138701752,
+          "summed_rss_bytes_with_launchers": 5879955456,
+          "summed_phys_footprint_bytes_with_launchers": 5207385880
+        },
+        {
+          "phase": "warm",
+          "taken_at_monotonic_s": 740297.857806458,
+          "processes": [
+            {
+              "role": "launcher",
+              "pid": 33213,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 33062912,
+              "phys_footprint_bytes": 16925272
+            },
+            {
+              "role": "launcher",
+              "pid": 33219,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 33325056,
+              "phys_footprint_bytes": 17220184
+            },
+            {
+              "role": "launcher",
+              "pid": 33229,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 33144832,
+              "phys_footprint_bytes": 17039960
+            },
+            {
+              "role": "launcher",
+              "pid": 33246,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 33603584,
+              "phys_footprint_bytes": 17498712
+            },
+            {
+              "role": "server",
+              "pid": 33249,
+              "ppid": 33246,
+              "exe": "python",
+              "rss_bytes": 1356742656,
+              "phys_footprint_bytes": 1211402016
+            },
+            {
+              "role": "server",
+              "pid": 33230,
+              "ppid": 33229,
+              "exe": "python",
+              "rss_bytes": 1343864832,
+              "phys_footprint_bytes": 1212303112
+            },
+            {
+              "role": "server",
+              "pid": 33220,
+              "ppid": 33219,
+              "exe": "python",
+              "rss_bytes": 1357398016,
+              "phys_footprint_bytes": 1210418952
+            },
+            {
+              "role": "server",
+              "pid": 33214,
+              "ppid": 33213,
+              "exe": "python",
+              "rss_bytes": 1688813568,
+              "phys_footprint_bytes": 1504577672
+            }
+          ],
+          "summed_rss_bytes": 5746819072,
+          "summed_phys_footprint_bytes": 5138701752,
+          "summed_rss_bytes_with_launchers": 5879955456,
+          "summed_phys_footprint_bytes_with_launchers": 5207385880
+        },
+        {
+          "phase": "warm",
+          "taken_at_monotonic_s": 740303.192625791,
+          "processes": [
+            {
+              "role": "launcher",
+              "pid": 33213,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 33062912,
+              "phys_footprint_bytes": 16925272
+            },
+            {
+              "role": "launcher",
+              "pid": 33219,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 33325056,
+              "phys_footprint_bytes": 17220184
+            },
+            {
+              "role": "launcher",
+              "pid": 33229,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 33144832,
+              "phys_footprint_bytes": 17039960
+            },
+            {
+              "role": "launcher",
+              "pid": 33246,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 33603584,
+              "phys_footprint_bytes": 17498712
+            },
+            {
+              "role": "server",
+              "pid": 33249,
+              "ppid": 33246,
+              "exe": "python",
+              "rss_bytes": 1356742656,
+              "phys_footprint_bytes": 1211402016
+            },
+            {
+              "role": "server",
+              "pid": 33230,
+              "ppid": 33229,
+              "exe": "python",
+              "rss_bytes": 1343864832,
+              "phys_footprint_bytes": 1212303112
+            },
+            {
+              "role": "server",
+              "pid": 33220,
+              "ppid": 33219,
+              "exe": "python",
+              "rss_bytes": 1357398016,
+              "phys_footprint_bytes": 1210418952
+            },
+            {
+              "role": "server",
+              "pid": 33214,
+              "ppid": 33213,
+              "exe": "python",
+              "rss_bytes": 1688813568,
+              "phys_footprint_bytes": 1504577672
+            }
+          ],
+          "summed_rss_bytes": 5746819072,
+          "summed_phys_footprint_bytes": 5138701752,
+          "summed_rss_bytes_with_launchers": 5879955456,
+          "summed_phys_footprint_bytes_with_launchers": 5207385880
+        }
+      ],
+      "setup_index": [
+        {
+          "corpus": "search",
+          "files": 150,
+          "chunks": 568,
+          "indexed": 568,
+          "blocked": 0,
+          "server_duration_ms": 56819,
+          "errors": false,
+          "missing_vectors": false,
+          "accepted": true
+        },
+        {
+          "corpus": "reindex",
+          "files": 73,
+          "chunks": 1449,
+          "indexed": 1449,
+          "blocked": 0,
+          "server_duration_ms": 185905,
+          "errors": false,
+          "missing_vectors": false,
+          "accepted": true
+        }
+      ],
+      "warmups": [
+        {
+          "elapsed_s": 0.014372124918736517,
+          "dense_candidates": 50,
+          "expected_hit": "/billing/docs/proposals/next.md"
+        },
+        {
+          "elapsed_s": 0.7137753749266267,
+          "dense_candidates": 50,
+          "expected_hit": "/billing/docs/proposals/next.md"
+        },
+        {
+          "elapsed_s": 0.7192180419806391,
+          "dense_candidates": 50,
+          "expected_hit": "/billing/docs/proposals/next.md"
+        },
+        {
+          "elapsed_s": 0.7465915830107406,
+          "dense_candidates": 50,
+          "expected_hit": "/billing/docs/proposals/next.md"
+        }
+      ],
+      "dense_coverage": [
+        {
+          "vectors": 2017,
+          "chunks": 2017
+        },
+        {
+          "vectors": 2017,
+          "chunks": 2017
+        },
+        {
+          "vectors": 2017,
+          "chunks": 2017
+        },
+        {
+          "vectors": 2017,
+          "chunks": 2017
+        }
+      ],
+      "headline": {
+        "phase": "warm",
+        "taken_at_monotonic_s": 740303.192625791,
+        "processes": [
+          {
+            "role": "launcher",
+            "pid": 33213,
+            "ppid": 18221,
+            "exe": "uv",
+            "rss_bytes": 33062912,
+            "phys_footprint_bytes": 16925272
+          },
+          {
+            "role": "launcher",
+            "pid": 33219,
+            "ppid": 18221,
+            "exe": "uv",
+            "rss_bytes": 33325056,
+            "phys_footprint_bytes": 17220184
+          },
+          {
+            "role": "launcher",
+            "pid": 33229,
+            "ppid": 18221,
+            "exe": "uv",
+            "rss_bytes": 33144832,
+            "phys_footprint_bytes": 17039960
+          },
+          {
+            "role": "launcher",
+            "pid": 33246,
+            "ppid": 18221,
+            "exe": "uv",
+            "rss_bytes": 33603584,
+            "phys_footprint_bytes": 17498712
+          },
+          {
+            "role": "server",
+            "pid": 33249,
+            "ppid": 33246,
+            "exe": "python",
+            "rss_bytes": 1356742656,
+            "phys_footprint_bytes": 1211402016
+          },
+          {
+            "role": "server",
+            "pid": 33230,
+            "ppid": 33229,
+            "exe": "python",
+            "rss_bytes": 1343864832,
+            "phys_footprint_bytes": 1212303112
+          },
+          {
+            "role": "server",
+            "pid": 33220,
+            "ppid": 33219,
+            "exe": "python",
+            "rss_bytes": 1357398016,
+            "phys_footprint_bytes": 1210418952
+          },
+          {
+            "role": "server",
+            "pid": 33214,
+            "ppid": 33213,
+            "exe": "python",
+            "rss_bytes": 1688813568,
+            "phys_footprint_bytes": 1504577672
+          }
+        ],
+        "summed_rss_bytes": 5746819072,
+        "summed_phys_footprint_bytes": 5138701752,
+        "summed_rss_bytes_with_launchers": 5879955456,
+        "summed_phys_footprint_bytes_with_launchers": 5207385880
+      },
+      "contention": {
+        "measured": true,
+        "index": {
+          "files": 73,
+          "chunks": 1449,
+          "indexed": 1449,
+          "blocked": 0,
+          "server_duration_ms": 183071,
+          "errors": false,
+          "missing_vectors": false,
+          "accepted": true,
+          "elapsed_s": 183.11224749998655
+        },
+        "search_timeout_s": 120.0,
+        "idle_outcomes": {
+          "attempted": 36,
+          "valid": 36,
+          "invalid": 0,
+          "failed": 0,
+          "timed_out": 0
+        },
+        "contended_outcomes": {
+          "attempted": 36,
+          "valid": 36,
+          "invalid": 0,
+          "failed": 0,
+          "timed_out": 0
+        },
+        "excluded_pairs": {
+          "not_contended": 0,
+          "invalid": 0
+        },
+        "pairs": [
+          {
+            "occurrence": [
+              0,
+              0
+            ],
+            "query": "refund eligibility after settlement closed",
+            "idle_s": 0.019804875017143786,
+            "contended_s": 0.021307457936927676,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              0,
+              1
+            ],
+            "query": "환불 가능 기간 조정",
+            "idle_s": 0.01701554108876735,
+            "contended_s": 0.016674833022989333,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              0,
+              2
+            ],
+            "query": "recovery codes reissue",
+            "idle_s": 0.01688991696573794,
+            "contended_s": 0.016037542023696005,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              0,
+              3
+            ],
+            "query": "로그인 시도 제한 정책",
+            "idle_s": 0.01853200001642108,
+            "contended_s": 0.016598874935880303,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              0,
+              4
+            ],
+            "query": "notification retry backoff",
+            "idle_s": 0.01605841692071408,
+            "contended_s": 0.01605299999937415,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              0,
+              5
+            ],
+            "query": "작업 큐 재시도 한도",
+            "idle_s": 0.017634875024668872,
+            "contended_s": 0.017039457918144763,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              0,
+              6
+            ],
+            "query": "file upload size limit",
+            "idle_s": 0.018528291955590248,
+            "contended_s": 0.019487707992084324,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              0,
+              7
+            ],
+            "query": "결제 장애 회고",
+            "idle_s": 0.015202290960587561,
+            "contended_s": 0.015484750038012862,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              0,
+              8
+            ],
+            "query": "session timeout policy",
+            "idle_s": 0.015640500001609325,
+            "contended_s": 0.017111249966546893,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              0,
+              9
+            ],
+            "query": "운영 설정과 staging 값 비교",
+            "idle_s": 0.017374082934111357,
+            "contended_s": 0.017786291078664362,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              0,
+              10
+            ],
+            "query": "rate limit for password reset",
+            "idle_s": 0.01712204096838832,
+            "contended_s": 0.018438459024764597,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              0,
+              11
+            ],
+            "query": "배운 점과 채택 결정",
+            "idle_s": 0.01801433297805488,
+            "contended_s": 0.02207687497138977,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              1,
+              0
+            ],
+            "query": "refund eligibility after settlement closed",
+            "idle_s": 0.018265333026647568,
+            "contended_s": 0.01994929206557572,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              1,
+              1
+            ],
+            "query": "환불 가능 기간 조정",
+            "idle_s": 0.015555249992758036,
+            "contended_s": 0.015201625064946711,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              1,
+              2
+            ],
+            "query": "recovery codes reissue",
+            "idle_s": 0.01472479198127985,
+            "contended_s": 0.015477749984711409,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              1,
+              3
+            ],
+            "query": "로그인 시도 제한 정책",
+            "idle_s": 0.016179915983229876,
+            "contended_s": 0.015561457956209779,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              1,
+              4
+            ],
+            "query": "notification retry backoff",
+            "idle_s": 0.01492404192686081,
+            "contended_s": 0.01481804100330919,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              1,
+              5
+            ],
+            "query": "작업 큐 재시도 한도",
+            "idle_s": 0.01632537494879216,
+            "contended_s": 0.017270209034904838,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              1,
+              6
+            ],
+            "query": "file upload size limit",
+            "idle_s": 0.017614958924241364,
+            "contended_s": 0.019279208034276962,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              1,
+              7
+            ],
+            "query": "결제 장애 회고",
+            "idle_s": 0.01527695800177753,
+            "contended_s": 0.01726362493354827,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              1,
+              8
+            ],
+            "query": "session timeout policy",
+            "idle_s": 0.0174405830912292,
+            "contended_s": 0.018611958948895335,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              1,
+              9
+            ],
+            "query": "운영 설정과 staging 값 비교",
+            "idle_s": 0.017445750068873167,
+            "contended_s": 0.0191084579564631,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              1,
+              10
+            ],
+            "query": "rate limit for password reset",
+            "idle_s": 0.018140750005841255,
+            "contended_s": 0.01933200005441904,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              1,
+              11
+            ],
+            "query": "배운 점과 채택 결정",
+            "idle_s": 0.016543957986868918,
+            "contended_s": 0.015883583924733102,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              2,
+              0
+            ],
+            "query": "refund eligibility after settlement closed",
+            "idle_s": 0.018430333002470434,
+            "contended_s": 0.01904591592028737,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              2,
+              1
+            ],
+            "query": "환불 가능 기간 조정",
+            "idle_s": 0.01673512498382479,
+            "contended_s": 0.01618054194841534,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              2,
+              2
+            ],
+            "query": "recovery codes reissue",
+            "idle_s": 0.01734720799140632,
+            "contended_s": 0.016521082958206534,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              2,
+              3
+            ],
+            "query": "로그인 시도 제한 정책",
+            "idle_s": 0.015639749937690794,
+            "contended_s": 0.016110625001601875,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              2,
+              4
+            ],
+            "query": "notification retry backoff",
+            "idle_s": 0.013873750111088157,
+            "contended_s": 0.01444408402312547,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              2,
+              5
+            ],
+            "query": "작업 큐 재시도 한도",
+            "idle_s": 0.024630209081806242,
+            "contended_s": 0.018480124999769032,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              2,
+              6
+            ],
+            "query": "file upload size limit",
+            "idle_s": 0.016749666072428226,
+            "contended_s": 0.018873166060075164,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              2,
+              7
+            ],
+            "query": "결제 장애 회고",
+            "idle_s": 0.01387016603257507,
+            "contended_s": 0.015279458952136338,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              2,
+              8
+            ],
+            "query": "session timeout policy",
+            "idle_s": 0.014693832956254482,
+            "contended_s": 0.014967583934776485,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              2,
+              9
+            ],
+            "query": "운영 설정과 staging 값 비교",
+            "idle_s": 0.016052625025622547,
+            "contended_s": 0.017533000092953444,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              2,
+              10
+            ],
+            "query": "rate limit for password reset",
+            "idle_s": 0.017189959064126015,
+            "contended_s": 0.017081334022805095,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              2,
+              11
+            ],
+            "query": "배운 점과 채택 결정",
+            "idle_s": 0.016982957953587174,
+            "contended_s": 0.017137125018052757,
+            "crossed_index_end": false
+          }
+        ],
+        "contended_timeline": [
+          {
+            "occurrence": [
+              0,
+              0
+            ],
+            "start_offset_s": 0.00014670903328806162,
+            "end_offset_s": 0.021454166970215738
+          },
+          {
+            "occurrence": [
+              0,
+              1
+            ],
+            "start_offset_s": 0.021486917044967413,
+            "end_offset_s": 0.038161750067956746
+          },
+          {
+            "occurrence": [
+              0,
+              2
+            ],
+            "start_offset_s": 0.038194417022168636,
+            "end_offset_s": 0.05423195904586464
+          },
+          {
+            "occurrence": [
+              0,
+              3
+            ],
+            "start_offset_s": 0.05426312505733222,
+            "end_offset_s": 0.07086199999321252
+          },
+          {
+            "occurrence": [
+              0,
+              4
+            ],
+            "start_offset_s": 0.07089416706003249,
+            "end_offset_s": 0.08694716705940664
+          },
+          {
+            "occurrence": [
+              0,
+              5
+            ],
+            "start_offset_s": 0.08698583405930549,
+            "end_offset_s": 0.10402529197745025
+          },
+          {
+            "occurrence": [
+              0,
+              6
+            ],
+            "start_offset_s": 0.10406020900700241,
+            "end_offset_s": 0.12354791699908674
+          },
+          {
+            "occurrence": [
+              0,
+              7
+            ],
+            "start_offset_s": 0.12358412495814264,
+            "end_offset_s": 0.1390688749961555
+          },
+          {
+            "occurrence": [
+              0,
+              8
+            ],
+            "start_offset_s": 0.13909654202871025,
+            "end_offset_s": 0.15620779199525714
+          },
+          {
+            "occurrence": [
+              0,
+              9
+            ],
+            "start_offset_s": 0.15624058397952467,
+            "end_offset_s": 0.17402687505818903
+          },
+          {
+            "occurrence": [
+              0,
+              10
+            ],
+            "start_offset_s": 0.17406012502033263,
+            "end_offset_s": 0.19249858404509723
+          },
+          {
+            "occurrence": [
+              0,
+              11
+            ],
+            "start_offset_s": 0.19253829203080386,
+            "end_offset_s": 0.21461516700219363
+          },
+          {
+            "occurrence": [
+              1,
+              0
+            ],
+            "start_offset_s": 0.21464754198677838,
+            "end_offset_s": 0.2345968340523541
+          },
+          {
+            "occurrence": [
+              1,
+              1
+            ],
+            "start_offset_s": 0.23462708399165422,
+            "end_offset_s": 0.24982870905660093
+          },
+          {
+            "occurrence": [
+              1,
+              2
+            ],
+            "start_offset_s": 0.24985487502999604,
+            "end_offset_s": 0.26533262501470745
+          },
+          {
+            "occurrence": [
+              1,
+              3
+            ],
+            "start_offset_s": 0.26536179205868393,
+            "end_offset_s": 0.2809232500148937
+          },
+          {
+            "occurrence": [
+              1,
+              4
+            ],
+            "start_offset_s": 0.28095245896838605,
+            "end_offset_s": 0.29577049997169524
+          },
+          {
+            "occurrence": [
+              1,
+              5
+            ],
+            "start_offset_s": 0.29580287495628,
+            "end_offset_s": 0.31307308399118483
+          },
+          {
+            "occurrence": [
+              1,
+              6
+            ],
+            "start_offset_s": 0.3131046670023352,
+            "end_offset_s": 0.33238387503661215
+          },
+          {
+            "occurrence": [
+              1,
+              7
+            ],
+            "start_offset_s": 0.3324371670605615,
+            "end_offset_s": 0.34970079199410975
+          },
+          {
+            "occurrence": [
+              1,
+              8
+            ],
+            "start_offset_s": 0.3497422500513494,
+            "end_offset_s": 0.36835420900024474
+          },
+          {
+            "occurrence": [
+              1,
+              9
+            ],
+            "start_offset_s": 0.3683887090301141,
+            "end_offset_s": 0.3874971669865772
+          },
+          {
+            "occurrence": [
+              1,
+              10
+            ],
+            "start_offset_s": 0.38753529195673764,
+            "end_offset_s": 0.4068672920111567
+          },
+          {
+            "occurrence": [
+              1,
+              11
+            ],
+            "start_offset_s": 0.40690575004555285,
+            "end_offset_s": 0.42278933397028595
+          },
+          {
+            "occurrence": [
+              2,
+              0
+            ],
+            "start_offset_s": 0.4228230840526521,
+            "end_offset_s": 0.4418689999729395
+          },
+          {
+            "occurrence": [
+              2,
+              1
+            ],
+            "start_offset_s": 0.4419032500591129,
+            "end_offset_s": 0.45808379200752825
+          },
+          {
+            "occurrence": [
+              2,
+              2
+            ],
+            "start_offset_s": 0.4581177920335904,
+            "end_offset_s": 0.4746388749917969
+          },
+          {
+            "occurrence": [
+              2,
+              3
+            ],
+            "start_offset_s": 0.4746682089753449,
+            "end_offset_s": 0.49077883397694677
+          },
+          {
+            "occurrence": [
+              2,
+              4
+            ],
+            "start_offset_s": 0.49080999998841435,
+            "end_offset_s": 0.5052540840115398
+          },
+          {
+            "occurrence": [
+              2,
+              5
+            ],
+            "start_offset_s": 0.5052868339698762,
+            "end_offset_s": 0.5237669589696452
+          },
+          {
+            "occurrence": [
+              2,
+              6
+            ],
+            "start_offset_s": 0.5237999589880928,
+            "end_offset_s": 0.542673125048168
+          },
+          {
+            "occurrence": [
+              2,
+              7
+            ],
+            "start_offset_s": 0.54270600003656,
+            "end_offset_s": 0.5579854589886963
+          },
+          {
+            "occurrence": [
+              2,
+              8
+            ],
+            "start_offset_s": 0.5580172500340268,
+            "end_offset_s": 0.5729848339688033
+          },
+          {
+            "occurrence": [
+              2,
+              9
+            ],
+            "start_offset_s": 0.5730134999612346,
+            "end_offset_s": 0.5905465000541881
+          },
+          {
+            "occurrence": [
+              2,
+              10
+            ],
+            "start_offset_s": 0.590579624986276,
+            "end_offset_s": 0.6076609590090811
+          },
+          {
+            "occurrence": [
+              2,
+              11
+            ],
+            "start_offset_s": 0.6076972919981927,
+            "end_offset_s": 0.6248344170162454
+          }
+        ],
+        "idle": {
+          "count": 36,
+          "p50_s": 0.01688991696573794,
+          "p95_s": 0.019804875017143786,
+          "max_s": 0.024630209081806242
+        },
+        "contended": {
+          "count": 36,
+          "p50_s": 0.017081334022805095,
+          "p95_s": 0.021307457936927676,
+          "max_s": 0.02207687497138977
+        }
+      },
+      "joins_after": [
+        {
+          "state": "absent"
+        },
+        {
+          "state": "absent"
+        },
+        {
+          "state": "absent"
+        },
+        {
+          "state": "absent"
+        }
+      ],
+      "reindex_corpus": {
+        "files": 73,
+        "bytes": 1225718,
+        "manifest_sha256": "08b328c31cf8a55dfe3ccb52ba6e774f9fa9f81ef7da989604d6b6bbb2b087ff"
+      }
+    },
+    {
+      "mode": "shared",
+      "sessions": 4,
+      "daemon_name": "m4307-ae2edb489a26f370",
+      "load_average_at_start": [
+        8.59765625,
+        9.794921875,
+        10.25244140625
+      ],
+      "version": "0.8.0",
+      "runtime_profiles": [
+        {
+          "version": "0.8.0",
+          "embedding": {
+            "provider": "onnx",
+            "model": "multilingual-e5-small",
+            "dimension": 384
+          },
+          "rerank_enabled": false
+        },
+        {
+          "version": "0.8.0",
+          "embedding": {
+            "provider": "onnx",
+            "model": "multilingual-e5-small",
+            "dimension": 384
+          },
+          "rerank_enabled": false
+        },
+        {
+          "version": "0.8.0",
+          "embedding": {
+            "provider": "onnx",
+            "model": "multilingual-e5-small",
+            "dimension": 384
+          },
+          "rerank_enabled": false
+        },
+        {
+          "version": "0.8.0",
+          "embedding": {
+            "provider": "onnx",
+            "model": "multilingual-e5-small",
+            "dimension": 384
+          },
+          "rerank_enabled": false
+        }
+      ],
+      "joins": [
+        {
+          "state": "joined",
+          "name": "m4307-ae2edb489a26f370",
+          "daemon_pid": 42217,
+          "connections": 4
+        },
+        {
+          "state": "joined",
+          "name": "m4307-ae2edb489a26f370",
+          "daemon_pid": 42217,
+          "connections": 4
+        },
+        {
+          "state": "joined",
+          "name": "m4307-ae2edb489a26f370",
+          "daemon_pid": 42217,
+          "connections": 4
+        },
+        {
+          "state": "joined",
+          "name": "m4307-ae2edb489a26f370",
+          "daemon_pid": 42217,
+          "connections": 4
+        }
+      ],
+      "snapshots": [
+        {
+          "phase": "after_connect",
+          "taken_at_monotonic_s": 740491.145312958,
+          "processes": [
+            {
+              "role": "launcher",
+              "pid": 42210,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 51560448,
+              "phys_footprint_bytes": 35439168
+            },
+            {
+              "role": "launcher",
+              "pid": 42220,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 52789248,
+              "phys_footprint_bytes": 36700784
+            },
+            {
+              "role": "launcher",
+              "pid": 42227,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 52477952,
+              "phys_footprint_bytes": 36356696
+            },
+            {
+              "role": "launcher",
+              "pid": 42232,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 52215808,
+              "phys_footprint_bytes": 36094528
+            },
+            {
+              "role": "server",
+              "pid": 42234,
+              "ppid": 42232,
+              "exe": "python",
+              "rss_bytes": 43778048,
+              "phys_footprint_bytes": 30753320
+            },
+            {
+              "role": "server",
+              "pid": 42228,
+              "ppid": 42227,
+              "exe": "python",
+              "rss_bytes": 43909120,
+              "phys_footprint_bytes": 30884392
+            },
+            {
+              "role": "server",
+              "pid": 42221,
+              "ppid": 42220,
+              "exe": "python",
+              "rss_bytes": 44072960,
+              "phys_footprint_bytes": 31048232
+            },
+            {
+              "role": "server",
+              "pid": 42211,
+              "ppid": 42210,
+              "exe": "python",
+              "rss_bytes": 44072960,
+              "phys_footprint_bytes": 31064640
+            },
+            {
+              "role": "daemon",
+              "pid": 42217,
+              "ppid": 1,
+              "exe": "python",
+              "rss_bytes": 520814592,
+              "phys_footprint_bytes": 444302344
+            }
+          ],
+          "summed_rss_bytes": 696647680,
+          "summed_phys_footprint_bytes": 568052928,
+          "summed_rss_bytes_with_launchers": 905691136,
+          "summed_phys_footprint_bytes_with_launchers": 712644104
+        },
+        {
+          "phase": "after_index",
+          "taken_at_monotonic_s": 740547.706554791,
+          "processes": [
+            {
+              "role": "launcher",
+              "pid": 42210,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 32718848,
+              "phys_footprint_bytes": 16581184
+            },
+            {
+              "role": "launcher",
+              "pid": 42220,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 34029568,
+              "phys_footprint_bytes": 17924720
+            },
+            {
+              "role": "launcher",
+              "pid": 42227,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 33587200,
+              "phys_footprint_bytes": 17449560
+            },
+            {
+              "role": "launcher",
+              "pid": 42232,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 33423360,
+              "phys_footprint_bytes": 17285696
+            },
+            {
+              "role": "server",
+              "pid": 42234,
+              "ppid": 42232,
+              "exe": "python",
+              "rss_bytes": 43778048,
+              "phys_footprint_bytes": 30753320
+            },
+            {
+              "role": "server",
+              "pid": 42228,
+              "ppid": 42227,
+              "exe": "python",
+              "rss_bytes": 43909120,
+              "phys_footprint_bytes": 30884392
+            },
+            {
+              "role": "server",
+              "pid": 42221,
+              "ppid": 42220,
+              "exe": "python",
+              "rss_bytes": 44072960,
+              "phys_footprint_bytes": 31048232
+            },
+            {
+              "role": "server",
+              "pid": 42211,
+              "ppid": 42210,
+              "exe": "python",
+              "rss_bytes": 44072960,
+              "phys_footprint_bytes": 31064640
+            },
+            {
+              "role": "daemon",
+              "pid": 42217,
+              "ppid": 1,
+              "exe": "python",
+              "rss_bytes": 1833156608,
+              "phys_footprint_bytes": 1641154696
+            }
+          ],
+          "summed_rss_bytes": 2008989696,
+          "summed_phys_footprint_bytes": 1764905280,
+          "summed_rss_bytes_with_launchers": 2142748672,
+          "summed_phys_footprint_bytes_with_launchers": 1834146440
+        },
+        {
+          "phase": "after_warmup",
+          "taken_at_monotonic_s": 740548.022257833,
+          "processes": [
+            {
+              "role": "launcher",
+              "pid": 42210,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 32718848,
+              "phys_footprint_bytes": 16581184
+            },
+            {
+              "role": "launcher",
+              "pid": 42220,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 34029568,
+              "phys_footprint_bytes": 17924720
+            },
+            {
+              "role": "launcher",
+              "pid": 42227,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 33587200,
+              "phys_footprint_bytes": 17449560
+            },
+            {
+              "role": "launcher",
+              "pid": 42232,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 33423360,
+              "phys_footprint_bytes": 17285696
+            },
+            {
+              "role": "server",
+              "pid": 42234,
+              "ppid": 42232,
+              "exe": "python",
+              "rss_bytes": 43778048,
+              "phys_footprint_bytes": 30753320
+            },
+            {
+              "role": "server",
+              "pid": 42228,
+              "ppid": 42227,
+              "exe": "python",
+              "rss_bytes": 43909120,
+              "phys_footprint_bytes": 30884392
+            },
+            {
+              "role": "server",
+              "pid": 42221,
+              "ppid": 42220,
+              "exe": "python",
+              "rss_bytes": 44072960,
+              "phys_footprint_bytes": 31048232
+            },
+            {
+              "role": "server",
+              "pid": 42211,
+              "ppid": 42210,
+              "exe": "python",
+              "rss_bytes": 44072960,
+              "phys_footprint_bytes": 31064640
+            },
+            {
+              "role": "daemon",
+              "pid": 42217,
+              "ppid": 1,
+              "exe": "python",
+              "rss_bytes": 1835171840,
+              "phys_footprint_bytes": 1643153544
+            }
+          ],
+          "summed_rss_bytes": 2011004928,
+          "summed_phys_footprint_bytes": 1766904128,
+          "summed_rss_bytes_with_launchers": 2144763904,
+          "summed_phys_footprint_bytes_with_launchers": 1836145288
+        },
+        {
+          "phase": "warm",
+          "taken_at_monotonic_s": 740735.044446125,
+          "processes": [
+            {
+              "role": "launcher",
+              "pid": 42210,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 32718848,
+              "phys_footprint_bytes": 16581184
+            },
+            {
+              "role": "launcher",
+              "pid": 42220,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 34029568,
+              "phys_footprint_bytes": 17924720
+            },
+            {
+              "role": "launcher",
+              "pid": 42227,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 33587200,
+              "phys_footprint_bytes": 17449560
+            },
+            {
+              "role": "launcher",
+              "pid": 42232,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 33423360,
+              "phys_footprint_bytes": 17285696
+            },
+            {
+              "role": "server",
+              "pid": 42234,
+              "ppid": 42232,
+              "exe": "python",
+              "rss_bytes": 43778048,
+              "phys_footprint_bytes": 30573096
+            },
+            {
+              "role": "server",
+              "pid": 42228,
+              "ppid": 42227,
+              "exe": "python",
+              "rss_bytes": 43925504,
+              "phys_footprint_bytes": 30589480
+            },
+            {
+              "role": "server",
+              "pid": 42221,
+              "ppid": 42220,
+              "exe": "python",
+              "rss_bytes": 44072960,
+              "phys_footprint_bytes": 30605864
+            },
+            {
+              "role": "server",
+              "pid": 42211,
+              "ppid": 42210,
+              "exe": "python",
+              "rss_bytes": 44072960,
+              "phys_footprint_bytes": 30720576
+            },
+            {
+              "role": "daemon",
+              "pid": 42217,
+              "ppid": 1,
+              "exe": "python",
+              "rss_bytes": 1729134592,
+              "phys_footprint_bytes": 1529858112
+            }
+          ],
+          "summed_rss_bytes": 1904984064,
+          "summed_phys_footprint_bytes": 1652347128,
+          "summed_rss_bytes_with_launchers": 2038743040,
+          "summed_phys_footprint_bytes_with_launchers": 1721588288
+        },
+        {
+          "phase": "warm",
+          "taken_at_monotonic_s": 740740.332866958,
+          "processes": [
+            {
+              "role": "launcher",
+              "pid": 42210,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 32718848,
+              "phys_footprint_bytes": 16581184
+            },
+            {
+              "role": "launcher",
+              "pid": 42220,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 34029568,
+              "phys_footprint_bytes": 17924720
+            },
+            {
+              "role": "launcher",
+              "pid": 42227,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 33587200,
+              "phys_footprint_bytes": 17449560
+            },
+            {
+              "role": "launcher",
+              "pid": 42232,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 33423360,
+              "phys_footprint_bytes": 17285696
+            },
+            {
+              "role": "server",
+              "pid": 42234,
+              "ppid": 42232,
+              "exe": "python",
+              "rss_bytes": 43778048,
+              "phys_footprint_bytes": 30573096
+            },
+            {
+              "role": "server",
+              "pid": 42228,
+              "ppid": 42227,
+              "exe": "python",
+              "rss_bytes": 43925504,
+              "phys_footprint_bytes": 30589480
+            },
+            {
+              "role": "server",
+              "pid": 42221,
+              "ppid": 42220,
+              "exe": "python",
+              "rss_bytes": 44072960,
+              "phys_footprint_bytes": 30605864
+            },
+            {
+              "role": "server",
+              "pid": 42211,
+              "ppid": 42210,
+              "exe": "python",
+              "rss_bytes": 44072960,
+              "phys_footprint_bytes": 30720576
+            },
+            {
+              "role": "daemon",
+              "pid": 42217,
+              "ppid": 1,
+              "exe": "python",
+              "rss_bytes": 1729134592,
+              "phys_footprint_bytes": 1529858112
+            }
+          ],
+          "summed_rss_bytes": 1904984064,
+          "summed_phys_footprint_bytes": 1652347128,
+          "summed_rss_bytes_with_launchers": 2038743040,
+          "summed_phys_footprint_bytes_with_launchers": 1721588288
+        },
+        {
+          "phase": "warm",
+          "taken_at_monotonic_s": 740745.625611,
+          "processes": [
+            {
+              "role": "launcher",
+              "pid": 42210,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 32718848,
+              "phys_footprint_bytes": 16581184
+            },
+            {
+              "role": "launcher",
+              "pid": 42220,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 34029568,
+              "phys_footprint_bytes": 17924720
+            },
+            {
+              "role": "launcher",
+              "pid": 42227,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 33587200,
+              "phys_footprint_bytes": 17449560
+            },
+            {
+              "role": "launcher",
+              "pid": 42232,
+              "ppid": 18221,
+              "exe": "uv",
+              "rss_bytes": 33423360,
+              "phys_footprint_bytes": 17285696
+            },
+            {
+              "role": "server",
+              "pid": 42234,
+              "ppid": 42232,
+              "exe": "python",
+              "rss_bytes": 43778048,
+              "phys_footprint_bytes": 30573096
+            },
+            {
+              "role": "server",
+              "pid": 42228,
+              "ppid": 42227,
+              "exe": "python",
+              "rss_bytes": 43925504,
+              "phys_footprint_bytes": 30589480
+            },
+            {
+              "role": "server",
+              "pid": 42221,
+              "ppid": 42220,
+              "exe": "python",
+              "rss_bytes": 44072960,
+              "phys_footprint_bytes": 30605864
+            },
+            {
+              "role": "server",
+              "pid": 42211,
+              "ppid": 42210,
+              "exe": "python",
+              "rss_bytes": 44072960,
+              "phys_footprint_bytes": 30720576
+            },
+            {
+              "role": "daemon",
+              "pid": 42217,
+              "ppid": 1,
+              "exe": "python",
+              "rss_bytes": 1729134592,
+              "phys_footprint_bytes": 1529858112
+            }
+          ],
+          "summed_rss_bytes": 1904984064,
+          "summed_phys_footprint_bytes": 1652347128,
+          "summed_rss_bytes_with_launchers": 2038743040,
+          "summed_phys_footprint_bytes_with_launchers": 1721588288
+        }
+      ],
+      "setup_index": [
+        {
+          "corpus": "search",
+          "files": 150,
+          "chunks": 568,
+          "indexed": 568,
+          "blocked": 0,
+          "server_duration_ms": 56293,
+          "errors": false,
+          "missing_vectors": false,
+          "accepted": true
+        },
+        {
+          "corpus": "reindex",
+          "files": 73,
+          "chunks": 1449,
+          "indexed": 1449,
+          "blocked": 0,
+          "server_duration_ms": 181706,
+          "errors": false,
+          "missing_vectors": false,
+          "accepted": true
+        }
+      ],
+      "warmups": [
+        {
+          "elapsed_s": 0.013414332992397249,
+          "dense_candidates": 50,
+          "expected_hit": "/billing/docs/proposals/next.md"
+        },
+        {
+          "elapsed_s": 0.012087333016097546,
+          "dense_candidates": 50,
+          "expected_hit": "/billing/docs/proposals/next.md"
+        },
+        {
+          "elapsed_s": 0.012045874958857894,
+          "dense_candidates": 50,
+          "expected_hit": "/billing/docs/proposals/next.md"
+        },
+        {
+          "elapsed_s": 0.011562916915863752,
+          "dense_candidates": 50,
+          "expected_hit": "/billing/docs/proposals/next.md"
+        }
+      ],
+      "dense_coverage": [
+        {
+          "vectors": 2017,
+          "chunks": 2017
+        },
+        {
+          "vectors": 2017,
+          "chunks": 2017
+        },
+        {
+          "vectors": 2017,
+          "chunks": 2017
+        },
+        {
+          "vectors": 2017,
+          "chunks": 2017
+        }
+      ],
+      "headline": {
+        "phase": "warm",
+        "taken_at_monotonic_s": 740745.625611,
+        "processes": [
+          {
+            "role": "launcher",
+            "pid": 42210,
+            "ppid": 18221,
+            "exe": "uv",
+            "rss_bytes": 32718848,
+            "phys_footprint_bytes": 16581184
+          },
+          {
+            "role": "launcher",
+            "pid": 42220,
+            "ppid": 18221,
+            "exe": "uv",
+            "rss_bytes": 34029568,
+            "phys_footprint_bytes": 17924720
+          },
+          {
+            "role": "launcher",
+            "pid": 42227,
+            "ppid": 18221,
+            "exe": "uv",
+            "rss_bytes": 33587200,
+            "phys_footprint_bytes": 17449560
+          },
+          {
+            "role": "launcher",
+            "pid": 42232,
+            "ppid": 18221,
+            "exe": "uv",
+            "rss_bytes": 33423360,
+            "phys_footprint_bytes": 17285696
+          },
+          {
+            "role": "server",
+            "pid": 42234,
+            "ppid": 42232,
+            "exe": "python",
+            "rss_bytes": 43778048,
+            "phys_footprint_bytes": 30573096
+          },
+          {
+            "role": "server",
+            "pid": 42228,
+            "ppid": 42227,
+            "exe": "python",
+            "rss_bytes": 43925504,
+            "phys_footprint_bytes": 30589480
+          },
+          {
+            "role": "server",
+            "pid": 42221,
+            "ppid": 42220,
+            "exe": "python",
+            "rss_bytes": 44072960,
+            "phys_footprint_bytes": 30605864
+          },
+          {
+            "role": "server",
+            "pid": 42211,
+            "ppid": 42210,
+            "exe": "python",
+            "rss_bytes": 44072960,
+            "phys_footprint_bytes": 30720576
+          },
+          {
+            "role": "daemon",
+            "pid": 42217,
+            "ppid": 1,
+            "exe": "python",
+            "rss_bytes": 1729134592,
+            "phys_footprint_bytes": 1529858112
+          }
+        ],
+        "summed_rss_bytes": 1904984064,
+        "summed_phys_footprint_bytes": 1652347128,
+        "summed_rss_bytes_with_launchers": 2038743040,
+        "summed_phys_footprint_bytes_with_launchers": 1721588288
+      },
+      "contention": {
+        "measured": true,
+        "index": {
+          "files": 73,
+          "chunks": 1449,
+          "indexed": 1449,
+          "blocked": 0,
+          "server_duration_ms": 180888,
+          "errors": false,
+          "missing_vectors": false,
+          "accepted": true,
+          "elapsed_s": 180.92856433300767
+        },
+        "search_timeout_s": 120.0,
+        "idle_outcomes": {
+          "attempted": 36,
+          "valid": 36,
+          "invalid": 0,
+          "failed": 0,
+          "timed_out": 0
+        },
+        "contended_outcomes": {
+          "attempted": 36,
+          "valid": 36,
+          "invalid": 0,
+          "failed": 0,
+          "timed_out": 0
+        },
+        "excluded_pairs": {
+          "not_contended": 0,
+          "invalid": 0
+        },
+        "pairs": [
+          {
+            "occurrence": [
+              0,
+              0
+            ],
+            "query": "refund eligibility after settlement closed",
+            "idle_s": 0.01665366708766669,
+            "contended_s": 0.312401375034824,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              0,
+              1
+            ],
+            "query": "환불 가능 기간 조정",
+            "idle_s": 0.012691583950072527,
+            "contended_s": 0.7146623749285936,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              0,
+              2
+            ],
+            "query": "recovery codes reissue",
+            "idle_s": 0.014120207983069122,
+            "contended_s": 0.5514231669949368,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              0,
+              3
+            ],
+            "query": "로그인 시도 제한 정책",
+            "idle_s": 0.013111624983139336,
+            "contended_s": 1.0034642081009224,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              0,
+              4
+            ],
+            "query": "notification retry backoff",
+            "idle_s": 0.012513000052422285,
+            "contended_s": 0.9258359159575775,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              0,
+              5
+            ],
+            "query": "작업 큐 재시도 한도",
+            "idle_s": 0.014404874993488193,
+            "contended_s": 0.8254435000708327,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              0,
+              6
+            ],
+            "query": "file upload size limit",
+            "idle_s": 0.014117707964032888,
+            "contended_s": 1.0151959999930114,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              0,
+              7
+            ],
+            "query": "결제 장애 회고",
+            "idle_s": 0.011640832992270589,
+            "contended_s": 0.3086464579682797,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              0,
+              8
+            ],
+            "query": "session timeout policy",
+            "idle_s": 0.012691040989011526,
+            "contended_s": 0.9754483749857172,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              0,
+              9
+            ],
+            "query": "운영 설정과 staging 값 비교",
+            "idle_s": 0.013450457947328687,
+            "contended_s": 0.9998575419886038,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              0,
+              10
+            ],
+            "query": "rate limit for password reset",
+            "idle_s": 0.01349820801988244,
+            "contended_s": 0.9903047500411049,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              0,
+              11
+            ],
+            "query": "배운 점과 채택 결정",
+            "idle_s": 0.012269000057131052,
+            "contended_s": 1.0660346250515431,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              1,
+              0
+            ],
+            "query": "refund eligibility after settlement closed",
+            "idle_s": 0.013593917014077306,
+            "contended_s": 1.094433999969624,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              1,
+              1
+            ],
+            "query": "환불 가능 기간 조정",
+            "idle_s": 0.013435208005830646,
+            "contended_s": 1.0520525000756606,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              1,
+              2
+            ],
+            "query": "recovery codes reissue",
+            "idle_s": 0.013816916034556925,
+            "contended_s": 1.1136717499466613,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              1,
+              3
+            ],
+            "query": "로그인 시도 제한 정책",
+            "idle_s": 0.01199425000231713,
+            "contended_s": 1.0086863749893382,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              1,
+              4
+            ],
+            "query": "notification retry backoff",
+            "idle_s": 0.011743500013835728,
+            "contended_s": 1.0135005420306697,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              1,
+              5
+            ],
+            "query": "작업 큐 재시도 한도",
+            "idle_s": 0.013027916895225644,
+            "contended_s": 1.0172896248986945,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              1,
+              6
+            ],
+            "query": "file upload size limit",
+            "idle_s": 0.013808207935653627,
+            "contended_s": 1.002287833020091,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              1,
+              7
+            ],
+            "query": "결제 장애 회고",
+            "idle_s": 0.01128041697666049,
+            "contended_s": 0.5200079170754179,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              1,
+              8
+            ],
+            "query": "session timeout policy",
+            "idle_s": 0.012401250074617565,
+            "contended_s": 0.9678980830358341,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              1,
+              9
+            ],
+            "query": "운영 설정과 staging 값 비교",
+            "idle_s": 0.013452125014737248,
+            "contended_s": 1.015859332983382,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              1,
+              10
+            ],
+            "query": "rate limit for password reset",
+            "idle_s": 0.01382362493313849,
+            "contended_s": 0.07758899999316782,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              1,
+              11
+            ],
+            "query": "배운 점과 채택 결정",
+            "idle_s": 0.012341958936303854,
+            "contended_s": 0.969100666930899,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              2,
+              0
+            ],
+            "query": "refund eligibility after settlement closed",
+            "idle_s": 0.013148916070349514,
+            "contended_s": 0.9924454159336165,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              2,
+              1
+            ],
+            "query": "환불 가능 기간 조정",
+            "idle_s": 0.011652874993160367,
+            "contended_s": 0.9904592499369755,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              2,
+              2
+            ],
+            "query": "recovery codes reissue",
+            "idle_s": 0.011957209091633558,
+            "contended_s": 0.1363807909656316,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              2,
+              3
+            ],
+            "query": "로그인 시도 제한 정책",
+            "idle_s": 0.011583625106140971,
+            "contended_s": 1.0761814590077847,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              2,
+              4
+            ],
+            "query": "notification retry backoff",
+            "idle_s": 0.01693220902234316,
+            "contended_s": 1.028220499982126,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              2,
+              5
+            ],
+            "query": "작업 큐 재시도 한도",
+            "idle_s": 0.012901791953481734,
+            "contended_s": 0.296705957967788,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              2,
+              6
+            ],
+            "query": "file upload size limit",
+            "idle_s": 0.013864791020751,
+            "contended_s": 1.0305256249848753,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              2,
+              7
+            ],
+            "query": "결제 장애 회고",
+            "idle_s": 0.012722208048216999,
+            "contended_s": 0.977257875027135,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              2,
+              8
+            ],
+            "query": "session timeout policy",
+            "idle_s": 0.01299058401491493,
+            "contended_s": 0.43840624997392297,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              2,
+              9
+            ],
+            "query": "운영 설정과 staging 값 비교",
+            "idle_s": 0.014442167012020946,
+            "contended_s": 1.0320340830367059,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              2,
+              10
+            ],
+            "query": "rate limit for password reset",
+            "idle_s": 0.014161666971631348,
+            "contended_s": 1.0724517080234364,
+            "crossed_index_end": false
+          },
+          {
+            "occurrence": [
+              2,
+              11
+            ],
+            "query": "배운 점과 채택 결정",
+            "idle_s": 0.012239916948601604,
+            "contended_s": 1.0889457080047578,
+            "crossed_index_end": false
+          }
+        ],
+        "contended_timeline": [
+          {
+            "occurrence": [
+              0,
+              0
+            ],
+            "start_offset_s": 6.683298852294683e-05,
+            "end_offset_s": 0.31246820802334696
+          },
+          {
+            "occurrence": [
+              0,
+              1
+            ],
+            "start_offset_s": 0.3125035000266507,
+            "end_offset_s": 1.0271658749552444
+          },
+          {
+            "occurrence": [
+              0,
+              2
+            ],
+            "start_offset_s": 1.0271970829926431,
+            "end_offset_s": 1.5786202499875799
+          },
+          {
+            "occurrence": [
+              0,
+              3
+            ],
+            "start_offset_s": 1.5786467499565333,
+            "end_offset_s": 2.5821109580574557
+          },
+          {
+            "occurrence": [
+              0,
+              4
+            ],
+            "start_offset_s": 2.5821397500112653,
+            "end_offset_s": 3.507975665968843
+          },
+          {
+            "occurrence": [
+              0,
+              5
+            ],
+            "start_offset_s": 3.508004624978639,
+            "end_offset_s": 4.333448125049472
+          },
+          {
+            "occurrence": [
+              0,
+              6
+            ],
+            "start_offset_s": 4.333474665996619,
+            "end_offset_s": 5.34867066598963
+          },
+          {
+            "occurrence": [
+              0,
+              7
+            ],
+            "start_offset_s": 5.34870408300776,
+            "end_offset_s": 5.65735054097604
+          },
+          {
+            "occurrence": [
+              0,
+              8
+            ],
+            "start_offset_s": 5.657379582989961,
+            "end_offset_s": 6.632827957975678
+          },
+          {
+            "occurrence": [
+              0,
+              9
+            ],
+            "start_offset_s": 6.632859666016884,
+            "end_offset_s": 7.632717208005488
+          },
+          {
+            "occurrence": [
+              0,
+              10
+            ],
+            "start_offset_s": 7.632747874944471,
+            "end_offset_s": 8.623052624985576
+          },
+          {
+            "occurrence": [
+              0,
+              11
+            ],
+            "start_offset_s": 8.62308520800434,
+            "end_offset_s": 9.689119833055884
+          },
+          {
+            "occurrence": [
+              1,
+              0
+            ],
+            "start_offset_s": 9.689145958051085,
+            "end_offset_s": 10.78357995802071
+          },
+          {
+            "occurrence": [
+              1,
+              1
+            ],
+            "start_offset_s": 10.783604957978241,
+            "end_offset_s": 11.835657458053902
+          },
+          {
+            "occurrence": [
+              1,
+              2
+            ],
+            "start_offset_s": 11.83568495803047,
+            "end_offset_s": 12.949356707977131
+          },
+          {
+            "occurrence": [
+              1,
+              3
+            ],
+            "start_offset_s": 12.94938424997963,
+            "end_offset_s": 13.958070624968968
+          },
+          {
+            "occurrence": [
+              1,
+              4
+            ],
+            "start_offset_s": 13.958102207980119,
+            "end_offset_s": 14.971602750010788
+          },
+          {
+            "occurrence": [
+              1,
+              5
+            ],
+            "start_offset_s": 14.971631000051275,
+            "end_offset_s": 15.98892062494997
+          },
+          {
+            "occurrence": [
+              1,
+              6
+            ],
+            "start_offset_s": 15.988946749945171,
+            "end_offset_s": 16.991234582965262
+          },
+          {
+            "occurrence": [
+              1,
+              7
+            ],
+            "start_offset_s": 16.991263665957376,
+            "end_offset_s": 17.511271583032794
+          },
+          {
+            "occurrence": [
+              1,
+              8
+            ],
+            "start_offset_s": 17.51129824994132,
+            "end_offset_s": 18.479196332977153
+          },
+          {
+            "occurrence": [
+              1,
+              9
+            ],
+            "start_offset_s": 18.479223957983777,
+            "end_offset_s": 19.49508329096716
+          },
+          {
+            "occurrence": [
+              1,
+              10
+            ],
+            "start_offset_s": 19.495111374999397,
+            "end_offset_s": 19.572700374992564
+          },
+          {
+            "occurrence": [
+              1,
+              11
+            ],
+            "start_offset_s": 19.572729583014734,
+            "end_offset_s": 20.541830249945633
+          },
+          {
+            "occurrence": [
+              2,
+              0
+            ],
+            "start_offset_s": 20.54185637505725,
+            "end_offset_s": 21.534301790990867
+          },
+          {
+            "occurrence": [
+              2,
+              1
+            ],
+            "start_offset_s": 21.53433054103516,
+            "end_offset_s": 22.524789790972136
+          },
+          {
+            "occurrence": [
+              2,
+              2
+            ],
+            "start_offset_s": 22.524819375015795,
+            "end_offset_s": 22.661200165981427
+          },
+          {
+            "occurrence": [
+              2,
+              3
+            ],
+            "start_offset_s": 22.661227041040547,
+            "end_offset_s": 23.737408500048332
+          },
+          {
+            "occurrence": [
+              2,
+              4
+            ],
+            "start_offset_s": 23.737435708055273,
+            "end_offset_s": 24.7656562080374
+          },
+          {
+            "occurrence": [
+              2,
+              5
+            ],
+            "start_offset_s": 24.765685708029196,
+            "end_offset_s": 25.062391665996984
+          },
+          {
+            "occurrence": [
+              2,
+              6
+            ],
+            "start_offset_s": 25.062419791007414,
+            "end_offset_s": 26.09294541599229
+          },
+          {
+            "occurrence": [
+              2,
+              7
+            ],
+            "start_offset_s": 26.092974541010335,
+            "end_offset_s": 27.07023241603747
+          },
+          {
+            "occurrence": [
+              2,
+              8
+            ],
+            "start_offset_s": 27.070260207983665,
+            "end_offset_s": 27.508666457957588
+          },
+          {
+            "occurrence": [
+              2,
+              9
+            ],
+            "start_offset_s": 27.50869549997151,
+            "end_offset_s": 28.540729583008215
+          },
+          {
+            "occurrence": [
+              2,
+              10
+            ],
+            "start_offset_s": 28.540755957947113,
+            "end_offset_s": 29.61320766597055
+          },
+          {
+            "occurrence": [
+              2,
+              11
+            ],
+            "start_offset_s": 29.613240333041176,
+            "end_offset_s": 30.702186041045934
+          }
+        ],
+        "idle": {
+          "count": 36,
+          "p50_s": 0.013027916895225644,
+          "p95_s": 0.01665366708766669,
+          "max_s": 0.01693220902234316
+        },
+        "contended": {
+          "count": 36,
+          "p50_s": 0.9924454159336165,
+          "p95_s": 1.094433999969624,
+          "max_s": 1.1136717499466613
+        }
+      },
+      "joins_after": [
+        {
+          "state": "joined",
+          "name": "m4307-ae2edb489a26f370",
+          "daemon_pid": 42217,
+          "connections": 4
+        },
+        {
+          "state": "joined",
+          "name": "m4307-ae2edb489a26f370",
+          "daemon_pid": 42217,
+          "connections": 4
+        },
+        {
+          "state": "joined",
+          "name": "m4307-ae2edb489a26f370",
+          "daemon_pid": 42217,
+          "connections": 4
+        },
+        {
+          "state": "joined",
+          "name": "m4307-ae2edb489a26f370",
+          "daemon_pid": 42217,
+          "connections": 4
+        }
+      ],
+      "daemon_stop": {
+        "present": true,
+        "stop_exit": 0,
+        "stop_output": "stopped m4307-ae2edb489a26f370 pid=42217",
+        "status_exit_after": 3,
+        "confirmed": true,
+        "survivor": null
+      },
+      "reindex_corpus": {
+        "files": 73,
+        "bytes": 1225718,
+        "manifest_sha256": "08b328c31cf8a55dfe3ccb52ba6e774f9fa9f81ef7da989604d6b6bbb2b087ff"
+      }
+    }
+  ],
+  "reindex_corpus_identical_across_runs": true,
+  "wall_time_s": 1784.6423888750141,
+  "problems": []
+}

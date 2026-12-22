@@ -2139,11 +2139,11 @@ async def mem_embedding_reset(
         lines.append(f"  Config max sequence tokens: {config.embedding.max_sequence_tokens}")
         rejected = rejected_embedding_sections(config)
         if rejected:
-            lines.append("\nWarning: Config section rejected!")
+            lines.append("\nWarning: Part of the config could not be used!")
             lines.extend(f"  {line}" for line in rejected)
             lines.append(
-                "  The Config lines above are the settings in effect without it. The reset is "
-                "refused until it is fixed and the MCP server restarted."
+                "  The Config lines above are the settings in effect without what is listed here. "
+                "The reset is refused until every file named is fixed and the MCP server restarted."
             )
         if mismatch is None:
             if not rejected:
