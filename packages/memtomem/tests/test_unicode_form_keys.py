@@ -153,18 +153,13 @@ class TestFormsKeptApart:
         and a re-index keys the file correctly."""
         _require_distinct_forms(tmp_path)
         comp, mem_dir = bm25_only_components
-        # Seed the pre-#2544 state without asking today's indexer to
-        # trust a folded destination it cannot verify on this volume.
-        original = mem_dir / CAFE_NFC / "note.md"
-        original.parent.mkdir()
-        original.write_text("# Legacy\n\nnumbat indexed before the fix\n")
-        legacy_key = unicodedata.normalize("NFC", str(original.resolve()))
+        note = mem_dir / CAFE_NFD / "note.md"
+        note.parent.mkdir()
+        note.write_text("# Legacy\n\nnumbat indexed before the fix\n")
+        legacy_key = unicodedata.normalize("NFC", str(note.resolve()))
 
         monkeypatch.setattr(helpers_mod, "FOLDS_UNICODE_FORMS", True)
-        await comp.index_engine.index_file(original)
-        note = mem_dir / CAFE_NFD / "note.md"
-        original.parent.rename(note.parent)
-        assert not original.exists() and note.is_file()
+        await comp.index_engine.index_file(note)
         assert await _source_keys(comp.storage) == {legacy_key}
 
         monkeypatch.setattr(helpers_mod, "FOLDS_UNICODE_FORMS", False)

@@ -301,7 +301,9 @@ def _decision_path(file_path: Path) -> Path:
         return file_path
 
 
-def _require_same_source(file_path: Path, source_key: str) -> None:
+def _require_same_source(
+    file_path: Path, source_key: str, *, expected: os.stat_result | None = None
+) -> None:
     """Stop a pass whose path names another source than the one it read (#3173, #3180).
 
     Lookups use the stored key even if a link comes and goes during one
@@ -314,15 +316,24 @@ def _require_same_source(file_path: Path, source_key: str) -> None:
     # the inode checked against the opened descriptor before reading.
     if expected is not None:
         try:
-            if (
-                expected.st_ino
-                and os.path.samestat(expected, file_path.stat())
-                and os.path.samestat(expected, os.lstat(source_key))
-            ):
+            if expected.st_ino and os.path.samestat(expected, file_path.stat()):
                 return
         except OSError as exc:
             raise SourceRelinkedError("Source identity unavailable during re-index; retry") from exc
         raise SourceRelinkedError("Source replaced during re-index; retry")
+
+
+def _check_fold_collision(source_key: str, expected: os.stat_result) -> None:
+    """A folded key need not exist on disk, but must not name a different file."""
+    try:
+        dest = os.lstat(source_key)
+    except FileNotFoundError:
+        # A form-preserving mount may have only the original NFD entry.
+        return
+    except OSError as exc:
+        raise SourceRelinkedError("Cannot check folded source for a collision; retry") from exc
+    if not os.path.samestat(expected, dest):
+        raise SourceRelinkedError("Folded source path names a different file; retry")
 
 
 def _sqlite_busy(exc: BaseException) -> bool:
@@ -3280,11 +3291,16 @@ class IndexEngine:
             _decision_path(file_path) if written_source is None else written_source.source_path
         )
         source_key = fold_path_form(str(decision_path))
-        # A form-preserving mount can have distinct NFD and NFC files even
-        # on a folding platform. Bind both names to the descriptor we read.
-        expected_read = stat_result if aliases or source_key != str(decision_path) else None
-        if expected_read is not None:
+        folded = source_key != str(decision_path)
+        expected_read = stat_result if aliases or folded else None
+
+        def check_read_source() -> None:
             _require_same_source(file_path, source_key, expected=expected_read)
+            if folded:
+                _check_fold_collision(source_key, stat_result)
+
+        if expected_read is not None:
+            check_read_source()
         if not _same_resolution(decision_path, guard_path):
             raise SourceRelinkedError("Source path changed after exclusion check; retry")
         # Reuse the roots resolved by exclusion. A root relinked while we
@@ -3658,7 +3674,7 @@ class IndexEngine:
             # permanently searchable content for a file with no content.
             async with self._storage.transaction(wait=WRITER_WAIT_S):
                 if expected_read is not None:
-                    _require_same_source(file_path, source_key, expected=expected_read)
+                    check_read_source()
                 if isinstance(self._storage, SqliteBackend):
                     self._storage.check_source_aliases(source_key, aliases or {})
                 deleted = 0
@@ -3896,7 +3912,7 @@ class IndexEngine:
             _require_same_source(file_path, source_key)
             await self._validate_source_commit(file_path)
             if expected_read is not None:
-                _require_same_source(file_path, source_key, expected=expected_read)
+                check_read_source()
             if isinstance(self._storage, SqliteBackend):
                 self._storage.check_source_aliases(source_key, aliases or {})
             carried_sources = await self._summary_coverage_to_carry(
@@ -3984,7 +4000,7 @@ class IndexEngine:
             await self._record_source_commit(file_path)
             # Refuse a lasting relink after the transaction's last await,
             # before comparing content (#3180).
-            _require_same_source(file_path, source_key, expected=expected_read)
+            check_read_source()
             if receipt_policy and receipt_storage is not None:
                 from memtomem.indexing.source_receipt import record
 
