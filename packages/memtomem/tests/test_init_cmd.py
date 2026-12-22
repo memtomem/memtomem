@@ -23,6 +23,7 @@ from typing import Literal
 import pytest
 
 import click
+from click.testing import Result
 
 from memtomem.cli.init_cmd import (
     MmBinaryOrigin,
@@ -3968,9 +3969,10 @@ class TestProjectInstallE2E:
     ) -> None:
         """A config the loader refuses, whatever it raises, leaves the extras check on
         the wizard's selections, and the run still fails at the remote-endpoint check
-        after it, as before: a fail-closed protection setting (``ConfigError``, from
-        real config data) and an error that is not one of the loader's own
-        (``RecursionError``, raised by the loader stub: how deep a JSON nesting must
+        after it, as before: the loader's own refusal (``ConfigError``) and an error
+        that is not one of the loader's own (``RecursionError``). Both come from the
+        loader stub: a refusal already in the file stops the run before it writes
+        (#4328), and how deep a JSON nesting must
         be to raise it depends on the interpreter, measured as 100 000 levels on
         CPython 3.13.9 and between 100 000 and 1 000 000 on 3.14.10)."""
         from click import unstyle
@@ -3980,17 +3982,12 @@ class TestProjectInstallE2E:
         from memtomem.errors import ConfigError
 
         set_home(monkeypatch, tmp_path)
-        expected: type[BaseException]
-        if refusal == "config-error":
-            self._write_prior_config(tmp_path, {"indexing": {"read_only_memory_dirs": "/vault"}})
-            expected = ConfigError
-        else:
+        expected: type[Exception] = ConfigError if refusal == "config-error" else RecursionError
 
-            def too_deep(**_: object) -> None:
-                raise RecursionError("maximum recursion depth exceeded")
+        def refused(**_: object) -> None:
+            raise expected("refused by the loader")
 
-            monkeypatch.setattr(config_signature, "build_fresh_config", too_deep)
-            expected = RecursionError
+        monkeypatch.setattr(config_signature, "build_fresh_config", refused)
         state = self._present_env_state(tmp_path, monkeypatch, "tool", have_web=False)
 
         with pytest.raises(expected):
@@ -13910,6 +13907,154 @@ class TestRetainedModelSettingsValidation:
         _maybe_offer_embedding_reset(state, interactive=True)
 
         assert prompts == []
+
+    def _init(self, monkeypatch: pytest.MonkeyPatch, home: Path, model: str, *extra: str) -> Result:
+        from click.testing import CliRunner
+
+        from memtomem.cli import cli, init_cmd
+
+        monkeypatch.setattr(init_cmd, "_check_extras", lambda state, needed=None: ([], None))
+        monkeypatch.setattr(init_cmd, "_workspace_needs_sync", lambda state: False)
+        args = ["init", "--non-interactive", "--provider", "onnx", "--model", model]
+        args += ["--memory-dir", str(home / "memories"), "--mcp", "skip", *extra]
+        return CliRunner().invoke(cli, args)
+
+    _E5 = {"provider": "onnx", "model": "multilingual-e5-small", "dimension": 384}
+
+    @staticmethod
+    def _e5_budget() -> dict:
+        from memtomem.embedding.profiles import E5_TOKENIZER
+
+        return {"hard_max_chunk_tokens": 384, "chunk_tokenizer_path": E5_TOKENIZER}
+
+    @pytest.mark.parametrize("layer", ["env", "config.d"])
+    def test_budget_repaired_outside_config_json_is_written(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, layer: str
+    ) -> None:
+        """The server reads every layer, so a budget that is valid there is not refused."""
+        prior = {"embedding": self._E5, "indexing": self._e5_budget()}
+        home, config_path = self._setup_home(monkeypatch, tmp_path, prior)
+        if layer == "env":
+            monkeypatch.setenv("MEMTOMEM_INDEXING__CHUNK_MODEL_TOKENS", "1024")
+        else:
+            (config_path.parent / "config.d").mkdir()
+            (config_path.parent / "config.d" / "a.json").write_text(
+                json.dumps({"indexing": {"chunk_model_tokens": 1024}}), encoding="utf-8"
+            )
+
+        result = self._init(monkeypatch, home, "bge-m3")
+
+        assert result.exit_code == 0, result.output
+        saved = json.loads(config_path.read_text(encoding="utf-8"))
+        assert saved["embedding"]["model"] == "bge-m3"
+        assert saved["indexing"]["hard_max_chunk_tokens"] == 384
+
+    def test_variant_repaired_by_env_is_written(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        artifact = str(tmp_path / "e5-int8")
+        prior = {
+            "embedding": {
+                **self._E5,
+                "onnx_variant": "int8-arm64",
+                "onnx_artifact_path": artifact,
+            }
+        }
+        home, config_path = self._setup_home(monkeypatch, tmp_path, prior)
+        monkeypatch.setenv("MEMTOMEM_EMBEDDING__ONNX_VARIANT", "fp32")
+        monkeypatch.setenv("MEMTOMEM_EMBEDDING__ONNX_ARTIFACT_PATH", "")
+
+        result = self._init(monkeypatch, home, "all-MiniLM-L6-v2")
+
+        assert result.exit_code == 0, result.output
+        saved = json.loads(config_path.read_text(encoding="utf-8"))
+        assert saved["embedding"]["model"] == "all-MiniLM-L6-v2"
+
+    @pytest.mark.parametrize("layer", ["env", "config.d"])
+    def test_conflict_from_outside_config_json_names_its_source(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, layer: str
+    ) -> None:
+        """Clearing config.json cannot fix it, so the refusal says where to look."""
+        prior = {"embedding": self._E5}
+        home, config_path = self._setup_home(monkeypatch, tmp_path, prior)
+        if layer == "env":
+            for key, value in self._e5_budget().items():
+                monkeypatch.setenv(f"MEMTOMEM_INDEXING__{key.upper()}", str(value))
+            source = "MEMTOMEM_INDEXING__HARD_MAX_CHUNK_TOKENS"
+        else:
+            fragment = config_path.parent / "config.d" / "a.json"
+            fragment.parent.mkdir()
+            fragment.write_text(json.dumps({"indexing": self._e5_budget()}), encoding="utf-8")
+            source = str(fragment)
+
+        result = self._init(monkeypatch, home, "bge-m3")
+
+        assert result.exit_code == 1
+        assert "chunk_model_tokens exceeds ONNX max_sequence_tokens" in result.output
+        assert f"    - indexing.hard_max_chunk_tokens from {source}" in result.output.splitlines()
+        assert "--fresh" not in result.output
+        assert json.loads(config_path.read_text(encoding="utf-8")) == prior
+        assert not (home / "memories").exists()
+
+    def test_malformed_manifest_is_refused_without_a_traceback(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        artifact = tmp_path / "artifact"
+        artifact.mkdir()
+        (artifact / "manifest.json").write_text("[]", encoding="utf-8")
+        prior = {
+            "embedding": {
+                **self._E5,
+                "onnx_variant": "int8-arm64",
+                "onnx_artifact_path": str(artifact),
+            }
+        }
+        home, config_path = self._setup_home(monkeypatch, tmp_path, prior)
+
+        result = self._init(monkeypatch, home, "bge-m3")
+
+        assert isinstance(result.exception, SystemExit)
+        assert result.exit_code == 1
+        assert "ONNX artifact manifest must be a JSON object" in result.output
+        assert "embedding.onnx_variant" in result.output
+        assert json.loads(config_path.read_text(encoding="utf-8")) == prior
+
+    def test_malformed_tokenizer_is_refused_without_a_traceback(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        pytest.importorskip("tokenizers")
+        tokenizer = tmp_path / "tokenizer.json"
+        tokenizer.write_text("{}", encoding="utf-8")
+        prior = {
+            "embedding": self._E5,
+            "indexing": {
+                "hard_max_chunk_tokens": 384,
+                "chunk_model_tokens": 1024,
+                "chunk_tokenizer_path": str(tokenizer),
+            },
+        }
+        home, config_path = self._setup_home(monkeypatch, tmp_path, prior)
+
+        result = self._init(monkeypatch, home, "bge-m3")
+
+        assert isinstance(result.exception, SystemExit)
+        assert result.exit_code == 1
+        assert "chunk_tokenizer_path is not a usable tokenizer" in result.output
+        assert json.loads(config_path.read_text(encoding="utf-8")) == prior
+
+    def test_refused_section_names_the_field(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A fail-closed setting stops the run before the write, not after it."""
+        prior = {"indexing": {"read_only_memory_dirs": "/vault"}}
+        home, config_path = self._setup_home(monkeypatch, tmp_path, prior)
+
+        result = self._init(monkeypatch, home, "bge-m3")
+
+        assert isinstance(result.exception, SystemExit)
+        assert result.exit_code == 1
+        assert "Input should be a valid list (read_only_memory_dirs)" in result.output
+        assert json.loads(config_path.read_text(encoding="utf-8")) == prior
 
 
 class TestResetAdviceStoreVerification:

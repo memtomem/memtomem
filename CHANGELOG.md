@@ -50,6 +50,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **`mm init` no longer saves a configuration the server cannot use when the embedding model
+  changes (#4328).** Settings that only fit the previous model, such as an int8 `onnx_variant` or
+  an E5 chunk budget, stayed in `config.json`: init reported success, and the server then ignored
+  the `embedding` section or refused to start. Init now checks the result, with environment
+  variables and `config.d` applied as the server applies them, before it writes the file, creates
+  the memory directory or offers an embedding reset. An interactive run names the settings and
+  asks to clear them, after a backup. A non-interactive run names them, changes nothing and exits
+  1; `--fresh` clears them. When the conflict comes from an environment variable or a `config.d`
+  file, init names that source instead.
+
 - **The Web UI's embedding reset no longer records a model the server is not using (#4326).**
   When `mm web` reloads embedding settings edited in `config.json`, it keeps the embedder it
   started with. A reset after such a reload recorded the new model, and the forced re-index then stored

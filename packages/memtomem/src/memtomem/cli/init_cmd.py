@@ -3606,113 +3606,94 @@ def _validate_runtime_embedding_and_budget(cfg: Mem2MemConfig) -> None:
         if importlib.util.find_spec("tokenizers") is not None:
             from memtomem.chunking.bounded import TokenBudget
 
-            TokenBudget(cfg.indexing)
-
-
-def _coerce_section_dict(section_name: str, section_cls: type, raw: dict) -> dict[str, object]:
-    """Filter unknown keys and coerce known constraints, matching config.json loading."""
-    from memtomem.config import FIELD_CONSTRAINTS, coerce_and_validate
-
-    payload: dict[str, object] = {}
-    for key, value in raw.items():
-        if key not in section_cls.model_fields:
-            continue
-        constraint = FIELD_CONSTRAINTS.get(f"{section_name}.{key}")
-        if constraint:
             try:
-                value = coerce_and_validate(value, constraint, for_write=False)
-            except ValueError:
-                continue
-        payload[key] = value
-    return payload
+                TokenBudget(cfg.indexing)
+            except (ImportError, OSError, ValueError):
+                raise
+            except Exception as exc:
+                # ``tokenizers`` raises a bare ``Exception`` for a malformed file.
+                raise ValueError(
+                    f"chunk_tokenizer_path is not a usable tokenizer: {tok_path} ({exc})"
+                ) from exc
 
 
-def _validate_init_candidate(
-    config_path: Path,
-    candidate: dict,
-    *,
-    config_dir: Path | None = None,
-) -> Mem2MemConfig:
-    """Validate the merged config.json embedding and indexing configuration."""
-    from memtomem.config import (
-        ContextGatewayConfig,
-        EmbeddingConfig,
-        IndexingConfig,
-        Mem2MemConfig,
-        SessionTraceConfig,
-        StorageConfig,
-        _validate_loaded_section,
-        check_relative_config_paths,
+_MODEL_SECTIONS = ("embedding", "indexing")
+
+
+def _validate_init_candidate(config_path: Path, candidate: dict) -> None:
+    """Raise when the config a server would load after this write cannot run.
+
+    Builds through the canonical loader, with *candidate* standing in for
+    ``config.json``, so environment variables and ``config.d`` count exactly as
+    they do at startup: they can repair a value kept in the file, or break the
+    new model on their own. Only the model sections are passed in; a rejection
+    elsewhere in the file is not about the embedding model.
+    """
+    from memtomem.config import _ConfigFileSnapshot
+    from memtomem.config_signature import _build_config
+
+    sections = {key: candidate[key] for key in _MODEL_SECTIONS if key in candidate}
+    cfg = _build_config(
+        quiet=True,
+        strict_overrides=True,
+        _override_snapshot=_ConfigFileSnapshot(config_path, data=sections),
     )
-    from memtomem.embedding.profiles import apply_e5_defaults
-
-    emb_raw = candidate.get("embedding")
-    if emb_raw is None:
-        emb_raw = {}
-    if not isinstance(emb_raw, dict):
-        raise ValueError(
-            f"Invalid config section [embedding] in {config_path}: must be a JSON object"
-        )
-    idx_raw = candidate.get("indexing")
-    if idx_raw is None:
-        idx_raw = {}
-    if not isinstance(idx_raw, dict):
-        raise ValueError(
-            f"Invalid config section [indexing] in {config_path}: must be a JSON object"
-        )
-
-    emb_payload = _coerce_section_dict("embedding", EmbeddingConfig, emb_raw)
-    idx_payload = _coerce_section_dict("indexing", IndexingConfig, idx_raw)
-    if "read_only_memory_dirs" in idx_payload and not isinstance(
-        idx_payload["read_only_memory_dirs"], list
-    ):
-        idx_payload.pop("read_only_memory_dirs", None)
-
-    embedding = EmbeddingConfig.model_validate(emb_payload)
-    cfg = Mem2MemConfig.model_construct(embedding=embedding, indexing=IndexingConfig())
-    indexing = _validate_loaded_section(
-        cfg,
-        "indexing",
-        IndexingConfig,
-        idx_payload,
-        {**IndexingConfig().model_dump(), **idx_payload},
-        indexing_profile_context=embedding,
-    )
-    cfg = Mem2MemConfig.model_construct(
-        embedding=embedding,
-        indexing=indexing,
-        storage=StorageConfig(),
-        context_gateway=ContextGatewayConfig(),
-        session_trace=SessionTraceConfig(),
-    )
-    apply_e5_defaults(cfg)
-    check_relative_config_paths(cfg)
     _validate_runtime_embedding_and_budget(cfg)
-    return cfg
 
 
-def _retained_model_candidates(
-    existing: dict, wizard_touched_keys: set[str]
-) -> list[tuple[str, object]]:
-    """Return model-coupled keys retained from *existing* in minimization order."""
+def _config_error_text(exc: BaseException) -> str:
+    """*exc* on one line, naming the fields a pydantic report rejects.
+
+    The loader's ``ConfigError`` keeps only the messages; "Input should be a
+    valid list" alone does not say which setting to correct.
+    """
+    from pydantic import ValidationError
+
+    from memtomem.config import validation_error_message
+
+    report = exc if isinstance(exc, ValidationError) else exc.__cause__
+    if not isinstance(report, ValidationError):
+        return str(exc)
+    text = validation_error_message(report) if report is exc else str(exc)
+    fields = dict.fromkeys(".".join(map(str, e["loc"])) for e in report.errors() if e["loc"])
+    return f"{text} ({', '.join(fields)})" if fields else text
+
+
+def _model_settings_outside_config_json() -> list[str]:
+    """Name the model-coupled settings that env vars or ``config.d`` supply."""
+    from memtomem.config import _config_d_path, _read_config_fragments, env_var_owning
+
+    found: list[str] = []
+    fragments = list(_read_config_fragments(_config_d_path()))
+    for section, keys in _model_coupled_fields().items():
+        for key in keys:
+            env_var = env_var_owning(section, key)
+            if env_var is not None:
+                found.append(f"{section}.{key} from {env_var}")
+                continue
+            for fragment in fragments:
+                values = fragment.data.get(section) if isinstance(fragment.data, dict) else None
+                if isinstance(values, dict) and key in values:
+                    found.append(f"{section}.{key} from {fragment.path}")
+    return found
+
+
+def _model_coupled_fields() -> dict[str, tuple[str, ...]]:
+    """The settings whose valid values depend on the model, in minimization order."""
     from memtomem.embedding.profiles import PROFILE_INDEXING_FIELDS
 
-    # Order puts ``hard_max_chunk_tokens`` before ``enrich_chunk_context`` and
-    # ``chunk_tokenizer_path`` so greedy minimization keeps ``hard_max_chunk_tokens``
-    # (and ``enrich_chunk_context``) when only ``chunk_tokenizer_path`` fails.
-    seen_indexing = set()
-    indexing_order: list[str] = []
-    for key in (
-        "hard_max_chunk_tokens",
-        "enrich_chunk_context",
-        "chunk_tokenizer_path",
-        *PROFILE_INDEXING_FIELDS,
-    ):
-        if key not in seen_indexing:
-            seen_indexing.add(key)
-            indexing_order.append(key)
-
-    model_fields: dict[str, tuple[str, ...]] = {
+    # ``hard_max_chunk_tokens`` comes before ``enrich_chunk_context`` and
+    # ``chunk_tokenizer_path`` so greedy minimization keeps it (and
+    # ``enrich_chunk_context``) when only ``chunk_tokenizer_path`` fails.
+    indexing = dict.fromkeys(
+        (
+            "hard_max_chunk_tokens",
+            "enrich_chunk_context",
+            "chunk_tokenizer_path",
+            *PROFILE_INDEXING_FIELDS,
+        )
+    )
+    return {
         "embedding": (
             "onnx_variant",
             "onnx_artifact_path",
@@ -3720,10 +3701,16 @@ def _retained_model_candidates(
             "threads",
             "onnx_batch_size",
         ),
-        "indexing": tuple(indexing_order),
+        "indexing": tuple(indexing),
     }
+
+
+def _retained_model_candidates(
+    existing: dict, wizard_touched_keys: set[str]
+) -> list[tuple[str, object]]:
+    """Return model-coupled keys retained from *existing* in minimization order."""
     candidates: list[tuple[str, object]] = []
-    for section, keys in model_fields.items():
+    for section, keys in _model_coupled_fields().items():
         sec_dict = existing.get(section)
         if not isinstance(sec_dict, dict):
             continue
@@ -3753,6 +3740,8 @@ def _build_merged_config(
         raw_rules = existing_ns.get("rules")
         existing_rules: list[dict] = raw_rules if isinstance(raw_rules, list) else []
 
+        # Replace superseded legacy presets instead of appending after them:
+        # rules are first-match-wins, so an old catch-all would hide the new ones.
         proposed_cats = {cat for cat, _ in proposed_rules}
         replaced: list[tuple[str, dict]] = []
         if existing_rules:
@@ -3773,6 +3762,8 @@ def _build_merged_config(
             else:
                 to_append.append((cat, rule))
 
+        # A kept user rule that already covers a proposal's tree would make it
+        # unreachable; report it as shadowed rather than as added.
         existing_globs = [
             r["path_glob"] for r in existing_rules if isinstance(r.get("path_glob"), str)
         ]
@@ -3812,7 +3803,6 @@ def _drops_validate(
     init_data: dict,
     state: dict,
     config_path: Path,
-    config_dir: Path,
 ) -> bool:
     from memtomem.errors import ConfigError
 
@@ -3820,7 +3810,7 @@ def _drops_validate(
     _drop_flat_keys(trial, [(k, None, None) for k in drop_keys])
     merged, _ = _build_merged_config(trial, init_data, state, set())
     try:
-        _validate_init_candidate(config_path, merged, config_dir=config_dir)
+        _validate_init_candidate(config_path, merged)
     except (ConfigError, OSError, ValueError):
         return False
     return True
@@ -3831,7 +3821,6 @@ def _find_incompatible_retained_keys(
     init_data: dict,
     state: dict,
     config_path: Path,
-    config_dir: Path,
     wizard_touched_keys: set[str],
 ) -> list[tuple[str, object]]:
     """Return a minimal list of retained ``(flat_key, value)`` pairs causing rejection."""
@@ -3839,7 +3828,7 @@ def _find_incompatible_retained_keys(
     if not candidates:
         return []
     drop_set = {k for k, _ in candidates}
-    if not _drops_validate(existing_base, drop_set, init_data, state, config_path, config_dir):
+    if not _drops_validate(existing_base, drop_set, init_data, state, config_path):
         return []
     for flat_key, _ in candidates:
         if (
@@ -3848,9 +3837,42 @@ def _find_incompatible_retained_keys(
         ):
             continue
         reduced = drop_set - {flat_key}
-        if _drops_validate(existing_base, reduced, init_data, state, config_path, config_dir):
+        if _drops_validate(existing_base, reduced, init_data, state, config_path):
             drop_set = reduced
     return [(k, v) for k, v in candidates if k in drop_set]
+
+
+def _init_candidate_conflict(
+    candidate: dict,
+    existing_base: dict,
+    init_data: dict,
+    state: dict,
+    config_path: Path,
+    wizard_touched_keys: set[str],
+) -> tuple[Exception, list[tuple[str, object]]] | None:
+    """Why *candidate* must not be written, with the retained keys to clear.
+
+    ``None`` when it can be written. The keys are empty when clearing settings
+    kept in ``config.json`` would not help. That still refuses the write,
+    except when an environment variable replaces the identity the wizard
+    chose: the two then disagree whatever the file keeps, and the reset check
+    after the write reports it (:func:`_embedding_reset_target`).
+    """
+    from memtomem.config import env_var_owning
+    from memtomem.errors import ConfigError
+
+    try:
+        _validate_init_candidate(config_path, candidate)
+    except (ConfigError, OSError, ValueError) as exc:
+        incompatible = _find_incompatible_retained_keys(
+            existing_base, init_data, state, config_path, wizard_touched_keys
+        )
+        if not incompatible and any(
+            env_var_owning("embedding", key) for key in ("provider", "model", "dimension")
+        ):
+            return None
+        return exc, incompatible
+    return None
 
 
 def _format_incompatible_config_error(
@@ -3859,7 +3881,8 @@ def _format_incompatible_config_error(
     incompatible: list[tuple[str, object]],
 ) -> str:
     lines = [
-        f"New configuration is invalid and was not written to {config_path}: {exc}",
+        f"New configuration is invalid, so {config_path} was not changed: "
+        f"{_config_error_text(exc)}",
     ]
     if incompatible:
         lines.append("  Incompatible retained settings from existing config:")
@@ -3869,6 +3892,13 @@ def _format_incompatible_config_error(
             "  Re-run with `--fresh` to drop wizard-untouched leftovers, or remove these "
             "keys from config.json."
         )
+    else:
+        # Dropping every setting kept in config.json does not help, so clearing
+        # or --fresh cannot fix this; the value comes from another layer.
+        outside = _model_settings_outside_config_json()
+        if outside:
+            lines.append("  Settings that come from outside config.json; change them there:")
+            lines.extend(f"    - {item}" for item in outside)
     return "\n".join(lines)
 
 
@@ -3916,9 +3946,10 @@ def _write_config_and_summary(
         _atomic_write_json,
         _config_write_lock,
     )
-    from memtomem.errors import ConfigError
 
     def _build_init_data() -> tuple[dict, set[str]]:
+        # ``memory_dirs`` combines the primary directory with any provider
+        # folders accepted in the wizard, deduped with the primary first.
         provider_dirs = state.get("provider_dirs", []) or []
         combined_dirs: list[str] = []
         seen: set[str] = set()
@@ -3930,6 +3961,7 @@ def _write_config_and_summary(
             combined_dirs.append(entry)
 
         indexing_block: dict = {"memory_dirs": combined_dirs, "auto_discover": False}
+        # Only emitted on explicit opt-in; unset keeps the ``False`` default (#295).
         if state.get("startup_backfill"):
             indexing_block["startup_backfill"] = True
 
@@ -3984,6 +4016,7 @@ def _write_config_and_summary(
         return existing, copy.deepcopy(existing)
 
     def _backup_for_drops() -> Path | None:
+        # Dropping settings is destructive; refuse without a recovery path.
         if not config_path.exists():
             return None
         backup_path = config_path.with_suffix(f".json.bak-{int(time.time())}")
@@ -4044,17 +4077,15 @@ def _write_config_and_summary(
                 candidate,
                 rules_banner_args,
             ) = _prepare_candidate()
-            try:
-                _validate_init_candidate(config_path, candidate, config_dir=config_dir)
-            except (ConfigError, OSError, ValueError) as exc:
-                incompatible = _find_incompatible_retained_keys(
-                    working, init_data, state, config_path, config_dir, wizard_touched_keys
-                )
-                if not incompatible or state.get("non_interactive") or not _isatty():
+            conflict = _init_candidate_conflict(
+                candidate, working, init_data, state, config_path, wizard_touched_keys
+            )
+            if conflict is not None:
+                if not conflict[1] or state.get("non_interactive") or not _isatty():
                     raise click.ClickException(
-                        _format_incompatible_config_error(config_path, exc, incompatible)
-                    ) from None
-                pending_confirm = (exc, incompatible)
+                        _format_incompatible_config_error(config_path, *conflict)
+                    )
+                pending_confirm = conflict
             else:
                 if fresh and fresh_drops:
                     fresh_backup_path = _backup_for_drops()
@@ -4071,7 +4102,7 @@ def _write_config_and_summary(
                 fg="yellow",
                 bold=True,
             )
-            click.echo(f"    {conflict_exc}")
+            click.echo(f"    {_config_error_text(conflict_exc)}")
             for key, value in incompatible:
                 click.secho(f"    - {key} = {_fmt_config_value(value)}", fg="yellow")
             click.echo()
@@ -4090,19 +4121,21 @@ def _write_config_and_summary(
             with _config_write_lock(config_path):
                 (
                     existing_before,
-                    _,
-                    _,
+                    init_data,
+                    working,
                     wizard_touched_keys,
                     fresh_drops,
                     candidate,
                     rules_banner_args,
                 ) = _prepare_candidate(incompatible)
-                try:
-                    _validate_init_candidate(config_path, candidate, config_dir=config_dir)
-                except (ConfigError, OSError, ValueError) as re_exc:
+                # config.json may have changed while the prompt was open.
+                conflict = _init_candidate_conflict(
+                    candidate, working, init_data, state, config_path, wizard_touched_keys
+                )
+                if conflict is not None:
                     raise click.ClickException(
-                        _format_incompatible_config_error(config_path, re_exc, incompatible)
-                    ) from None
+                        _format_incompatible_config_error(config_path, *conflict)
+                    )
                 if fresh and fresh_drops:
                     fresh_backup_path = _backup_for_drops()
                 else:

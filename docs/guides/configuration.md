@@ -322,6 +322,12 @@ unconditionally; user-added keys outside the canonical
 (`config.json.bak-<unix-ts>`) is written before any drop so the
 previous state is recoverable.
 
+Without `--fresh`, changing the embedding model can leave settings that
+only fit the previous one, such as `embedding.onnx_variant` or
+`indexing.hard_max_chunk_tokens`. `mm init` then names them before it
+writes anything: an interactive run asks to clear them, and
+`--non-interactive` exits 1 with `config.json` unchanged.
+
 If the web UI is running, restart it after `--fresh` so its
 in-memory cache doesn't re-pin the dropped values on the next save.
 
