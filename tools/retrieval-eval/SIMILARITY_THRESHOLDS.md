@@ -101,13 +101,20 @@ the visible neighbours has exactly the submitted body after removing the
 generated heading and timestamp. A leading `## ` in the submission supplies
 the title just as it does when writing the entry.
 
-For a matching opening chunk below the cutoff, inspect the next indexed
-chunk in the same source. The fallback accepts the end of the indexed
-source or a new `## ` entry with the writer's `> created:` timestamp.
-A heading inside the body can start another chunk at any level. Without
-the timestamp, that chunk counts as a continuation. Only candidates
-already returned for the write are eligible. The reported score remains
-the actual SQLite score.
+For a matching opening chunk below the cutoff, the fallback accepts the
+end of the indexed source. Otherwise it uses a heuristic on the next
+indexed chunk. Its last heading must be an H2 (`## `) and either
+
+- its text starts with an optional H2 and the writer's `> created:`
+  timestamp followed by a blank line or the end of the chunk, or
+- its metadata includes a tag absent from the opening chunk. The chunker
+  strips the timestamp and tags together for tagged entries.
+
+An internal H2 that repeats the title alone counts as a continuation.
+Body text that imitates the header can trigger a warning, and a successor
+whose tags are all shared with the opening chunk can be missed. Only
+candidates already returned for the write are eligible. The reported
+score remains the actual SQLite score.
 
 Run `uv run --frozen python tools/retrieval-eval/measure_mem_add.py` with
 both ONNX models cached or network access available. The runner uses the

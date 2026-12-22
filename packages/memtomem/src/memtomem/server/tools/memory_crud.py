@@ -124,7 +124,7 @@ _DUPLICATE_PROBES = 8
 
 # Bounded chunking can move the heading into retrieval_context.
 _UNTAGGED_ENTRY_HEADER = re.compile(
-    r"(?:## [^\n]+\n\n)?> created: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+00:00\n\n"
+    r"(?:## [^\n]+\n\n)?> created: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+00:00(?:\n\n|\Z)"
 )
 
 
@@ -157,15 +157,17 @@ async def _is_repost(storage: StorageBackend, chunk: Chunk, body: str) -> bool:
         return False
     if not window.after:
         return True
-    # Even a new H1 or H2 can be part of the same submission. Look for
-    # the writer's timestamp at the start of the next entry.
+    # A heading alone can be part of the same submission, even when it
+    # repeats the title. A heading-only entry can end at the timestamp.
     following = window.after[0]
     headings = following.metadata.heading_hierarchy
-    return (
-        bool(headings)
-        and headings[-1].startswith("## ")
-        and _UNTAGGED_ENTRY_HEADER.match(following.content) is not None
-    )
+    if not headings or not headings[-1].startswith("## "):
+        return False
+    if _UNTAGGED_ENTRY_HEADER.match(following.content):
+        return True
+    # The chunker strips a tagged entry's entire header. Look for a tag
+    # introduced at this H2, ignoring tags shared through file frontmatter.
+    return bool(set(following.metadata.tags).difference(chunk.metadata.tags))
 
 
 def _degraded_source_error(chunk_id: str) -> str:

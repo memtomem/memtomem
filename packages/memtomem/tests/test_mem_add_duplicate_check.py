@@ -203,28 +203,85 @@ class TestRealNeighboursAreReported:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "heading", ["# Exceptions", "## Exceptions", "### Exceptions", "## vecmarkALPHA"]
+        ("heading", "inline_title"),
+        [
+            ("# Exceptions", False),
+            ("## Exceptions", False),
+            ("### Exceptions", False),
+            pytest.param("## vecmarkALPHA", False, id="repeated-title"),
+            pytest.param("## vecmarkALPHA", True, id="repeated-inline-title"),
+        ],
     )
-    async def test_opening_section_alone_is_not_a_repost(self, stack, heading):
+    async def test_opening_section_alone_is_not_a_repost(self, stack, heading, inline_title):
         comp, mem_dir = stack
         # Keep the internal heading in its own chunk even for this short fixture.
         comp.config.indexing.min_chunk_tokens = 0
         body = "Deploys bake five minutes before the next rollout."
         longer = body + f"\n\n{heading}\n\nEmergency fixes can go out immediately."
-        await _add(comp, longer, title="vecmarkALPHA", file="first.md")
+        if inline_title:
+            await _add(comp, f"## vecmarkALPHA\n\n{longer}", file="first.md")
+        else:
+            await _add(comp, longer, title="vecmarkALPHA", file="first.md")
         assert await comp.storage.count_chunks_by_source(mem_dir / "first.md") == 2
         result = await _add(comp, body, title="vecmarkFAR", file="second.md")
         assert not _warned(result), result
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("next_title", ["Stock", "vecmarkALPHA"])
-    async def test_next_entry_in_same_file_does_not_hide_a_repost(self, stack, next_title):
+    @pytest.mark.parametrize(
+        ("successor", "kwargs", "chunks"),
+        [
+            ("Inventory is checked every Monday.", {"title": "Stock"}, 2),
+            ("Inventory is checked every Monday.", {"title": "vecmarkALPHA"}, 2),
+            pytest.param("## Stock", {}, 2, id="heading-only"),
+            pytest.param(
+                "### Inventory\n\nCheck every Monday.", {"title": "Stock"}, 3, id="split-body"
+            ),
+            pytest.param(
+                "Check every Monday.", {"title": "Stock", "tags": ["ops"]}, 2, id="tagged"
+            ),
+        ],
+    )
+    async def test_next_entry_in_same_file_does_not_hide_a_repost(
+        self, stack, successor, kwargs, chunks
+    ):
         comp, mem_dir = stack
         comp.config.indexing.min_chunk_tokens = 0
         body = "Deploys bake five minutes before the next rollout."
         await _add(comp, body, title="vecmarkALPHA", file="day.md")
-        await _add(comp, "Inventory is checked every Monday.", title=next_title, file="day.md")
-        assert await comp.storage.count_chunks_by_source(mem_dir / "day.md") == 2
+        await _add(comp, successor, file="day.md", **kwargs)
+        assert await comp.storage.count_chunks_by_source(mem_dir / "day.md") == chunks
+        result = await _add(comp, body, title="vecmarkFAR", file="second.md")
+        (warning,) = _warned(result)
+        assert "(dense 0.80)" in warning
+
+    @pytest.mark.asyncio
+    async def test_file_tags_do_not_turn_an_internal_h2_into_a_successor(self, stack):
+        comp, mem_dir = stack
+        comp.config.indexing.min_chunk_tokens = 0
+        path = mem_dir / "first.md"
+        path.write_text("---\ntags: [ops]\n---\n", encoding="utf-8")
+        body = "Deploys bake five minutes before the next rollout."
+        await _add(
+            comp,
+            body + "\n\n## Exceptions\n\nSkip emergencies.",
+            title="vecmarkALPHA",
+            file=path.name,
+        )
+        chunks = await comp.storage.list_chunks_by_source(path)
+        assert [c.metadata.tags for c in chunks[-2:]] == [("ops",), ("ops",)]
+        result = await _add(comp, body, title="vecmarkFAR", file="second.md")
+        assert not _warned(result), result
+
+    @pytest.mark.asyncio
+    async def test_internal_heading_with_writer_timestamp_looks_like_an_entry(self, stack):
+        comp, mem_dir = stack
+        comp.config.indexing.min_chunk_tokens = 0
+        body = "Deploys bake five minutes before the next rollout."
+        longer = (
+            body + "\n\n## Exceptions\n\n> created: 2026-01-01T00:00:00+00:00\n\nSkip emergencies."
+        )
+        await _add(comp, longer, title="vecmarkALPHA", file="first.md")
+        assert await comp.storage.count_chunks_by_source(mem_dir / "first.md") == 2
         result = await _add(comp, body, title="vecmarkFAR", file="second.md")
         (warning,) = _warned(result)
         assert "(dense 0.80)" in warning
