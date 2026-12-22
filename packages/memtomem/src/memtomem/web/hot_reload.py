@@ -173,8 +173,8 @@ def _refresh_load_diagnostics(app: FastAPI) -> None:
     owns the ``MUTABLE_FIELDS`` allowlist, and a ``config.d`` fragment is
     never touched by a save at all. Only a fresh read knows which.
 
-    A rejected ``embedding`` section is the exception and stays listed until a
-    reload replaces the config. Its values take effect only then or at a
+    A rejected ``embedding`` section, or a file unusable as a whole, is the
+    exception and stays listed until a reload replaces the config. Its values take effect only then or at a
     restart, so the running process is still without them whatever this read
     finds, and the embedding reset relies on the record to refuse (#4325).
 
@@ -199,11 +199,14 @@ def _refresh_load_diagnostics(app: FastAPI) -> None:
             exc_info=True,
         )
         return
-    kept = [entry for entry in diagnostics if entry.section == "embedding"]
-    # By file, not by equality: the same section can fail for another reason now.
-    listed = {(entry.section, entry.path) for entry in kept}
+    blocks_reset = (None, "embedding")
+    kept = [entry for entry in diagnostics if entry.section in blocks_reset]
+    # By file, not by equality: the same file can fail in another way now.
+    listed = {entry.path for entry in kept}
     diagnostics[:] = kept + [
-        entry for entry in fresh.load_diagnostics if (entry.section, entry.path) not in listed
+        entry
+        for entry in fresh.load_diagnostics
+        if entry.section not in blocks_reset or entry.path not in listed
     ]
 
 
