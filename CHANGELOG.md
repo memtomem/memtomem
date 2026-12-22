@@ -30,6 +30,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   first release that honours `HF_HUB_DISABLE_IMPLICIT_TOKEN` before it opens a saved Hugging
   Face login.
 
+### Added
+
+- **`embeddinggemma-2` can be selected as a local ONNX embedding model.** It is multilingual,
+  Apache-2.0 licensed and a ~1.1 GB download, about half of `bge-m3`; it uses about 2 GB of
+  memory while loaded. Choose it in `mm init` or set `embedding.model=embeddinggemma-2`
+  (768 dimensions). The default stays `multilingual-e5-small`. An existing index has to be
+  reset, which deletes its vectors, and then force re-indexed.
+
 ### Changed
 
 - **`mm collection --help` ends with examples, and `mm collection search --help` describes
@@ -41,6 +49,26 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   "Search one collection for QUERY and show links to the original results."
 
 ### Fixed
+
+- **An embedding reset no longer deletes every vector when the `embedding` section of the config
+  was rejected (#4325).** With a section that fails validation, such as an E5 model with
+  `dimension: 1024`, the section is ignored and the settings left without it stay in effect, often
+  provider `none`. `mm embedding-reset --mode apply-current`,
+  `mem_embedding_reset(mode="apply_current")` and the Web UI reset treated those settings as the
+  requested ones and dropped all vectors. When the configuration they would apply was loaded
+  without the section, they now refuse, delete nothing, and name the file and the reason, `--yes`
+  included. A rejected `config.d` fragment refuses too, even when `config.json` supplies a valid
+  section. The status modes keep working, and their output reports the rejected section and leaves
+  out the reset suggestion. In the Web UI, the warning about a rejected `embedding` section now
+  stays until the config is reloaded or `mm web` restarts, instead of clearing when a save
+  re-reads the files.
+
+- **`mm context memory-migrate` updates the moved note's rows even when a link appears at its old
+  name (#4320).** The command moves the file and then updates its index rows, and the update
+  resolved the old path again. If another process had created a link there by then, pointing at a
+  second indexed note, that note's rows were given the moved note's new path, the moved note's own
+  rows kept the old one, and the command reported success. The update now uses the paths resolved
+  before the move. `mm context migrate memory` runs the same code.
 
 - **An index pass on Windows no longer treats `a.md` and `A.md` as one path when it checks
   for a relink (#4251).** `PureWindowsPath` equality ignores case, but a case-sensitive Windows
@@ -86,6 +114,26 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   with the open's own error. A namespace change that loses a file's directory this way applies
   nothing on that attempt: it releases its locks and, if another attempt is still allowed,
   reloads the affected entries and locks again; otherwise it reports busy, as for a held lock.
+
+- **`mm mem init --scope project_local` no longer registers the tier on another work tree's
+  ignore rule (#3889).** Init registers the tier only once Git reports
+  `.memtomem/memories.local` as ignored, but it did not check which work tree answered. An
+  empty `.git` directory in a project inside another repository made Git answer for that
+  repository, and `core.worktree` made it answer for the tree it names. The tier was then
+  registered while the project's own `.gitignore` did not ignore it, and its notes could be
+  staged once the Git setup was corrected. Init now also requires Git's top-level directory to
+  be the project root itself, compared as the same directory rather than by spelling, and
+  otherwise refuses before registering. A linked worktree, whose `.git` is a file, still
+  registers.
+
+### Security
+
+- Recorded one OSV exception, until 2027-01-20, for pillow 13.0.0
+  ([GHSA-rr9w-vmjp-9cg9](https://osv.dev/vulnerability/GHSA-rr9w-vmjp-9cg9)), which the `onnx`
+  and `all` extras install. An `ImageMath` integer divide or modulo by `-1` on a crafted image
+  can crash the process. 13.0.0 is the latest release and no fixed one is out. memtomem embeds
+  text only, and neither it nor `fastembed` calls `ImageMath`. The exception is removed when a
+  fixed pillow is released.
 
 ### Documentation
 

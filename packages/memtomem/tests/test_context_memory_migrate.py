@@ -25,7 +25,7 @@ from click.testing import CliRunner
 
 from memtomem import privacy
 from memtomem.models import Chunk, ChunkMetadata
-from memtomem.storage.sqlite_helpers import fts_source_text, norm_path
+from memtomem.storage.sqlite_helpers import fold_path_form, fts_source_text, norm_path
 
 
 _SECRET = "api_key=AKIA1234567890ABCDEF"
@@ -1817,3 +1817,113 @@ async def test_a_failed_summary_move_rolls_the_source_move_back(bm25_only_compon
     assert _summary_rows(storage, tgt) == []
     assert [r[0] for r in _summary_rows(storage, _summary_path(src))] == [summary_id]
     assert not storage._get_db().in_transaction
+
+
+# ---------------------------------------------------------------------------
+# A link at a moved path must not redirect the row update (#4320)
+# ---------------------------------------------------------------------------
+
+
+async def _index_note(storage, path: Path, content: str):
+    """Write *path* and store one chunk for it; return the chunk's id."""
+    path.write_text(content + "\n", encoding="utf-8")
+    chunk = Chunk(
+        content=content,
+        metadata=ChunkMetadata(source_file=path, start_line=1, end_line=1),
+        embedding=[0.1] * 1024,
+    )
+    await storage.upsert_chunks([chunk])
+    return chunk.id
+
+
+def _rows_by_id(storage) -> dict[str, tuple]:
+    rows = storage._get_db().execute(
+        "SELECT id, source_file, scope, project_root, content, updated_at FROM chunks"
+    )
+    return {row[0]: tuple(row[1:]) for row in rows}
+
+
+@pytest.mark.requires_symlinks
+async def test_a_link_at_the_old_name_does_not_redirect_the_row_update(
+    bm25_only_components, monkeypatch, tmp_path
+):
+    """The old name is free once the file has moved, so another process can put
+    a link to a second note there before the rows are updated."""
+    from memtomem.cli.context_cmd import _memory_migrate_run
+
+    comp, mem_dir = bm25_only_components
+    storage = comp.storage
+    project_root = tmp_path / "proj_link"
+    proj_local = project_root / ".memtomem" / "memories.local"
+    proj_local.mkdir(parents=True)
+    (project_root / ".git").mkdir()
+    comp.config.indexing.project_memory_dirs = [proj_local]
+
+    moved, other = mem_dir / "a.md", mem_dir / "b.md"
+    moved_id = str(await _index_note(storage, moved, "alpha text"))
+    other_id = str(await _index_note(storage, other, "beta text"))
+    other_row = _rows_by_id(storage)[other_id]
+    real_update = storage.update_chunks_scope_for_source
+
+    async def _link_then_update(*args, **kwargs):
+        moved.symlink_to(other)
+        return await real_update(*args, **kwargs)
+
+    monkeypatch.setattr(storage, "update_chunks_scope_for_source", _link_then_update)
+    _patch_cli_components(monkeypatch, comp)
+    monkeypatch.chdir(project_root)
+
+    await _memory_migrate_run(
+        [moved.resolve()],
+        from_scope="user",
+        to_scope="project_local",
+        apply_=True,
+        yes=True,
+        confirm_project_shared=False,
+    )
+
+    assert moved.is_symlink(), "the link was not in place during the update"
+    rows = _rows_by_id(storage)
+    assert rows[other_id] == other_row
+    assert rows[moved_id][:4] == (
+        norm_path(proj_local / "a.md"),
+        "project_local",
+        str(project_root),
+        "alpha text",
+    )
+
+
+@pytest.mark.requires_symlinks
+async def test_a_link_at_the_new_name_does_not_redirect_the_row_update(bm25_only_components):
+    comp, mem_dir = bm25_only_components
+    storage = comp.storage
+    src, other = mem_dir / "a.md", mem_dir / "b.md"
+    moved_id = str(await _index_note(storage, src, "alpha text"))
+    other_id = str(await _index_note(storage, other, "beta text"))
+    other_row = _rows_by_id(storage)[other_id]
+    old, new = src.resolve(), mem_dir.resolve() / "moved.md"
+    old.unlink()
+    new.symlink_to(other)
+
+    updated = await storage.update_chunks_scope_for_source(old, new, "user", None, resolved=True)
+
+    assert updated == 1
+    rows = _rows_by_id(storage)
+    assert rows[moved_id][0] == fold_path_form(str(new))
+    assert rows[other_id] == other_row
+
+
+@pytest.mark.usefixtures("folds_unicode_forms")
+async def test_resolved_paths_are_still_folded_to_the_stored_form(bm25_only_components):
+    comp, mem_dir = bm25_only_components
+    storage = comp.storage
+    root = mem_dir.resolve()
+    stored_root = Path(fold_path_form(str(root)))
+    old, new = root / "cafe\u0301.md", root / "re\u0301sume\u0301.md"
+    moved_id = str(await _index_note(storage, old, "alpha text"))
+    assert _rows_by_id(storage)[moved_id][0] == str(stored_root / "caf\u00e9.md")
+
+    updated = await storage.update_chunks_scope_for_source(old, new, "user", None, resolved=True)
+
+    assert updated == 1
+    assert _rows_by_id(storage)[moved_id][0] == str(stored_root / "r\u00e9sum\u00e9.md")
