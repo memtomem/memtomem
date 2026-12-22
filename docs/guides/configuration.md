@@ -419,6 +419,13 @@ tool surface advertises the fix via a `fix` hint, and `mem_status` reports the
 mismatch under `warnings[]` (see below). Pre-fingerprint ONNX databases are
 treated as using the native model limit (`max_sequence_tokens=0`).
 
+If a file's `embedding` section was rejected (`mm config show` warns about it), fix that file
+first. The reset below refuses and deletes nothing when the configuration it would apply was
+loaded without that section, on the CLI (with `--yes` too), over MCP and in the Web UI, because
+those settings may not be the ones you wrote. A server still running on a valid configuration it
+loaded before the file broke applies that one. Restart the MCP server and `mm web` after fixing
+the file. `mm embedding-reset --mode status` keeps working and names the file and the reason.
+
 To resolve it, pick **one** of:
 
 - **Re-index from scratch (destructive, recommended when you really are

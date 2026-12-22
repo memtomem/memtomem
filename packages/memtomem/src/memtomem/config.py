@@ -2330,6 +2330,40 @@ class ConfigLoadDiagnostic:
         }
 
 
+def rejected_embedding_sections(config: object) -> list[str]:
+    """One ``[embedding] in <file>: <reason>`` per rejected embedding section.
+
+    The file is named without its directory, because the Web UI must not
+    show one; the loader's own warning and ``mm config show`` print the full path.
+    """
+    lines = []
+    for entry in getattr(config, "load_diagnostics", ()):
+        if entry.section == "embedding":
+            name = Path(entry.path).name
+            label = f"config.d/{name}" if entry.layer == "config.d" else name
+            lines.append(scrub_text(f"[embedding] in {label}: {entry.error}"))
+    return lines
+
+
+def embedding_reset_refusal(config: object, *, after_fix: str) -> str | None:
+    """Why an embedding reset to *config* must not run, or ``None`` when it may.
+
+    A reset deletes every vector and records the config's embedding identity.
+    When a file's embedding section was rejected, that identity is whatever was
+    left without it (often provider ``none``), not what the user wrote (#4325).
+    Any rejected layer refuses, even when a later one supplied a valid section:
+    there is nothing here to compare the effective values with.
+    """
+    rejected = rejected_embedding_sections(config)
+    if not rejected:
+        return None
+    return (
+        "Embedding reset refused; no vectors were deleted. A config section was rejected, "
+        f"so the embedding settings in effect may not be yours: {'; '.join(rejected)}. "
+        f"Fix it, then {after_fix}."
+    )
+
+
 def _record_load_diagnostic(
     config: object,
     *,

@@ -2343,3 +2343,86 @@ async def test_revert_from_an_unset_provider_reaches_the_stored_embedding(
         assert app.storage.embedding_mismatch is None
     finally:
         await close_components(comp)
+
+
+# ── #4325: a rejected [embedding] section is not a reset target ──────────────
+
+
+@pytest.fixture
+async def rejected_embedding_app(request, tmp_path, monkeypatch):
+    """A server started by the real loaders on a config.json whose E5 section is rejected.
+
+    ``request.param`` says whether the store holds E5 vectors (a mismatch with
+    the ``none`` provider left in effect) or was never stamped (no mismatch).
+    """
+    import json
+    import os
+
+    from memtomem.config import StorageConfig
+    from memtomem.storage.sqlite_backend import SqliteBackend
+
+    from .helpers import make_chunk, set_home
+
+    for name in [k for k in os.environ if k.startswith("MEMTOMEM_")]:
+        monkeypatch.delenv(name, raising=False)
+    set_home(monkeypatch, tmp_path)
+    root = tmp_path / ".memtomem"
+    root.mkdir()
+    db_path = root / "memtomem.db"
+    e5 = {"provider": "onnx", "model": "intfloat/multilingual-e5-small"}
+    if request.param:
+        seed = SqliteBackend(
+            StorageConfig(sqlite_path=db_path),
+            dimension=384,
+            embedding_provider=e5["provider"],
+            embedding_model=e5["model"],
+        )
+        await seed.initialize()
+        await seed.upsert_chunks([make_chunk("kept vector", embedding=[0.1] * 384)])
+        await seed.close()
+    (root / "config.json").write_text(
+        json.dumps({"embedding": {**e5, "dimension": 1024}}), encoding="utf-8"
+    )
+
+    comp = await create_components()
+    try:
+        # What makes the reset dangerous: the section is gone, not applied.
+        assert [d.section for d in comp.config.load_diagnostics] == ["embedding"]
+        assert comp.config.embedding.provider == "none"
+        assert (comp.storage.embedding_mismatch is not None) is request.param
+        yield _make_app(comp)
+    finally:
+        await close_components(comp)
+
+
+@pytest.mark.parametrize("rejected_embedding_app", [True], indirect=True)
+async def test_apply_current_refuses_a_rejected_embedding_section(rejected_embedding_app):
+    app = rejected_embedding_app
+    before = await app.storage.read_embedding_stamp_fresh()
+    assert before["vectors"] == 1
+
+    out = await mem_embedding_reset(mode="apply_current", ctx=_StubCtx(app))  # type: ignore[arg-type]
+
+    assert out.startswith("Error: ")
+    assert "[embedding] in config.json" in out
+    assert "dimension=384" in out
+    assert "restart the MCP server" in out
+    assert await app.storage.read_embedding_stamp_fresh() == before
+
+
+@pytest.mark.parametrize(
+    "rejected_embedding_app", [True, False], indirect=True, ids=["mismatch", "no-mismatch"]
+)
+async def test_reset_status_reports_a_rejected_section_and_offers_no_reset(rejected_embedding_app):
+    app = rejected_embedding_app
+    mismatch = app.storage.embedding_mismatch is not None
+
+    out = await mem_embedding_reset(mode="status", ctx=_StubCtx(app))  # type: ignore[arg-type]
+
+    assert out.startswith("Embedding Status")
+    assert ("Mismatch detected" in out) is mismatch
+    assert "[embedding] in config.json" in out
+    assert "dimension=384" in out
+    assert "apply_current" not in out
+    assert "in sync" not in out
+    assert ('"revert_to_stored"' in out) is mismatch
