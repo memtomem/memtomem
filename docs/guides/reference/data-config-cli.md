@@ -401,7 +401,7 @@ uptime probes and dashboards can pattern-match on the keys:
 
 | Key | Description |
 |-----|-------------|
-| `kind` | Open enum; current values include `embedding_dim_mismatch`, `config_section_rejected` (a `config.json` or `config.d/` section that failed validation and was ignored; see [External edits](../configuration.md#external-edits-while-the-web-ui-is-running)), `tokenizer_fallback` (a `kiwipiepy` backend tokenizing, or about to tokenize, as `unicode61`) and `tokenizer_switch_pending` (`search.tokenizer` differs from the tokenizer the server's backend is set to). Consumers must tolerate unknown kinds. |
+| `kind` | Open enum; current values include `embedding_dim_mismatch`, `config_section_rejected` (a `config.json` or `config.d/` section that failed validation and was ignored; see [External edits](../configuration.md#external-edits-while-the-web-ui-is-running)), `config_file_unusable` (a whole file that could not be read or is not a JSON object), `tokenizer_fallback` (a `kiwipiepy` backend tokenizing, or about to tokenize, as `unicode61`) and `tokenizer_switch_pending` (`search.tokenizer` differs from the tokenizer the server's backend is set to). Consumers must tolerate unknown kinds. |
 | `stored` / `configured` | Present for embedding-mismatch entries; echoes the DB vs runtime provider/model/dimension. |
 | `chunks` | Present for embedding-mismatch entries; chunk rows in the store. |
 | `configured` / `active` | On tokenizer entries: `search.tokenizer`, and the backend's effective tokenizer when the report was collected — the tokenizer it is set to, except `unicode61` once a `kiwipiepy` backend has fallen back in that process. |
@@ -545,7 +545,7 @@ it on, the reasons a session does not join, and stopping a daemon.
 ```bash
 # Setup
 mm init                                # preset picker; `--advanced` opens the full 10-step wizard (b: back, q: quit)
-mm mem init                            # opt this project into project-tier memory: creates .memtomem/memories.local/ and registers it (run from the project root; needs a .git, and refuses unless Git reports the directory as ignored)
+mm mem init                            # opt this project into project-tier memory: creates .memtomem/memories.local/ and registers it (run from the project root; needs a .git, and refuses unless Git ignores the directory and tracks no filesystem alias of it under .memtomem)
 mm mem init --scope project_shared --confirm-project-shared   # same for the shared tier, which needs .git or pyproject.toml (memories written there land in git-tracked files)
 mm mem init --dry-run                  # report the root, tier, registration and .gitignore state without writing (--json for one object)
 mm mem rescan --scope user             # read-only privacy re-scan of stored user-scope chunks (exit 1 on findings)
@@ -828,12 +828,16 @@ fragments and environment variables give. `ready` means the tier directory, the 
 and the registration are already in place. It does not check that the rest of the configuration is valid, or that the
 server uses the tier: `MEMTOMEM_INDEXING__PROJECT_MEMORY_DIRS` replaces the saved list there, so
 confirm with `mem_status`. `gitignore` set to `present` means the file contains the marker text, not
-that Git ignores the tier. A run for `project_local` asks Git that before it registers (`git
-check-ignore` on the tier directory) and stops unless Git reports it ignored, whatever the
-`.gitignore` holds, including when Git cannot answer; the dry run does not ask, so it can report
-`ready` for a project where a run stops for that reason. A real run that gets as far as
-registration takes the config lock, so it creates `~/.memtomem/` and
-`~/.memtomem/.config.json.lock` when absent, even when the report said `ready`.
+that Git ignores the tier. A run for `project_local` runs two Git checks before it registers:
+it asks `git check-ignore` whether the tier directory is ignored (verifying Git's working tree
+is the project root), and checks the Git index (`git --icase-pathspecs ls-files` under
+`.memtomem`) for tracked files under another spelling that aliases the tier directory on the
+filesystem. It stops if either check fails — including when `git check-ignore` succeeds on a
+case-insensitive filesystem while a tracked alias exists, or when Git cannot answer; `--dry-run`
+runs neither Git check, so it can report `ready` for a project where a run stops for either
+reason. A real run that gets as far as registration takes the config lock, so it creates
+`~/.memtomem/` and `~/.memtomem/.config.json.lock` when absent, even when the report said
+`ready`.
 
 Quality replay reports include additive `evaluation.status` and sorted
 `evaluation.reasons` (stable reason codes with affected-case counts). Reasons
