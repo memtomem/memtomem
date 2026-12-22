@@ -1966,6 +1966,7 @@ def _maybe_offer_embedding_reset(state: dict, *, interactive: bool) -> None:
     try:
         asyncio.run(_check_embedding_mismatch(state, interactive=interactive))
     except Exception as exc:
+        state["_active_db_status"] = _ActiveDbStatus("unverified", db_path, None)
         click.secho(
             f"  Warning: could not check DB embedding state ({exc.__class__.__name__}: {exc}). "
             f"Run 'mm embedding-reset --mode status' to verify manually.",
@@ -2099,6 +2100,15 @@ def _warn_embedding_reset_skipped(state: dict, target: _EmbeddingResetTarget) ->
     click.echo("  then run 'mm embedding-reset --mode status'.")
 
 
+@dataclass(frozen=True)
+class _ActiveDbStatus:
+    """Whether the active database still matches the store ``mm init`` checked."""
+
+    status: Literal["checked", "changed", "unverified"]
+    checked_db: Path
+    active_db: Path | None = None
+
+
 def _recheck_active_db(checked_db: Path) -> tuple[bool, Path | None]:
     """Read the active database path again after a reset prompt.
 
@@ -2107,10 +2117,10 @@ def _recheck_active_db(checked_db: Path) -> tuple[bool, Path | None]:
     path checked is the one the file named, not whatever a second, tolerant
     read of it fell back to. ``active_db`` is ``None`` when it cannot be
     verified: config.json absent or unreadable, not a JSON object, a
-    ``storage`` value that is not an object, a ``storage`` section the loader
-    rejected in config.json or a ``config.d`` fragment (it then falls back to
-    another path), a target that is not a file path, or a path that cannot be
-    expanded.
+    ``storage`` value that is not an object, a ``storage`` section or whole
+    file (section ``None``) the loader rejected in config.json or a
+    ``config.d`` fragment (it then falls back to another path), a target that
+    is not a file path, or a path that cannot be expanded.
     """
     from memtomem._store_identity import is_non_file_target
     from memtomem.config import _ConfigFileSnapshot, _override_path
@@ -2135,9 +2145,21 @@ def _recheck_active_db(checked_db: Path) -> tuple[bool, Path | None]:
         active_db = cfg.storage.sqlite_path.expanduser()
     except (ConfigError, OSError, RuntimeError, ValueError):
         return False, None
-    if any(d.section == "storage" for d in cfg.load_diagnostics) or is_non_file_target(active_db):
+    if any(d.section in (None, "storage") for d in cfg.load_diagnostics) or is_non_file_target(
+        active_db
+    ):
         return False, None
     return str(active_db.absolute()) == str(checked_db.absolute()), active_db
+
+
+def _active_db_status(checked_db: Path) -> _ActiveDbStatus:
+    """Classify the current active database relative to *checked_db*."""
+    matches_active, active_db = _recheck_active_db(checked_db)
+    if matches_active:
+        return _ActiveDbStatus("checked", checked_db, active_db)
+    if active_db is not None:
+        return _ActiveDbStatus("changed", checked_db, active_db)
+    return _ActiveDbStatus("unverified", checked_db, None)
 
 
 def _shown_db_path(path: Path) -> str:
@@ -2145,20 +2167,21 @@ def _shown_db_path(path: Path) -> str:
     return scrub_text(str(path.absolute()))
 
 
-def _echo_reset_followup(
+def _emit_reset_followup_advice(
     state: dict,
     *,
-    checked_db: Path,
+    result: _ActiveDbStatus,
     reset_summary: str | None,
 ) -> None:
-    """Print post-prompt reset or skip advice bound to the verified active store."""
-    matches_active, active_db = _recheck_active_db(checked_db)
+    """Print post-prompt reset or skip advice for *result*."""
+    checked_db = result.checked_db
+    active_db = result.active_db
     # Absolute, so the advice names one file whichever directory it is read
     # from (a relative storage.sqlite_path resolves against each command's own
     # working directory), and scrubbed, since config.json supplies the text.
     shown_checked = _shown_db_path(checked_db)
     shown_active = _shown_db_path(active_db) if active_db is not None else None
-    if matches_active:
+    if result.status == "checked":
         if reset_summary is not None:
             force_cmd = _cli_command(state, "index --force <path>")
             plain_cmd = _cli_command(state, "index")
@@ -2219,6 +2242,19 @@ def _echo_reset_followup(
         f"Run '{status_cmd}' after checking your configuration.",
         fg="yellow",
     )
+
+
+def _echo_reset_followup(
+    state: dict,
+    *,
+    checked_db: Path,
+    reset_summary: str | None,
+) -> _ActiveDbStatus:
+    """Verify the active database once after a prompt, record it, and print advice."""
+    result = _active_db_status(checked_db)
+    state["_active_db_status"] = result
+    _emit_reset_followup_advice(state, result=result, reset_summary=reset_summary)
+    return result
 
 
 async def _check_embedding_mismatch(state: dict, *, interactive: bool) -> None:
@@ -2364,8 +2400,27 @@ def _config_file_bytes(path_of: Callable[[], Path]) -> bytes | object | None:
         return _UNREADABLE
 
 
+def _echo_rebuild_after_check(state: dict) -> None:
+    """Name the command that rebuilds a skipped keyword index, after the checks.
+
+    Running init again does not: once the tokenizer is saved, it sees no change.
+    ``config show`` comes first because the status command opens the database,
+    and creates it if it is missing.
+    """
+    show = _cli_command(state, "config show")
+    status_cmd = _cli_command(state, "embedding-reset --mode status")
+    retry = _cli_command(state, f"config set search.tokenizer {state['tokenizer']}")
+    click.secho(
+        f"  Run '{show}' first. When storage.sqlite_path names the intended database, run "
+        f"'{status_cmd}'. If that reports no mismatch, run '{retry}' to rebuild its keyword "
+        "index.",
+        fg="yellow",
+    )
+
+
 def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
     """Reconcile vectors first, then rebuild the keyword index search will read."""
+    from memtomem._store_identity import is_non_file_target
     from memtomem.cli.config_cmd import _fresh_effective_config, _rebuild_fts
     from memtomem.config import _override_path
     from memtomem.errors import ConfigError, EmbeddingDimensionMismatchError
@@ -2375,13 +2430,17 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
     # web UI) may save config.json meanwhile and rebuild the index itself, so
     # the file's bytes are captured before the snapshot is taken and compared
     # before the rebuild (#4117).
+    checked_db = Path(state["db_path"])
     config_before = _config_file_bytes(_override_path)
     try:
+        # Raises RuntimeError for a ``~user`` that does not exist.
+        checked_db = checked_db.expanduser()
         cfg = _fresh_effective_config()
         db_path = cfg.storage.sqlite_path.expanduser()
         exists = db_path.exists()
     except (ConfigError, OSError, RuntimeError, ValueError) as exc:
         state.pop("_active_db_tokenizer", None)
+        state["_active_db_status"] = _ActiveDbStatus("unverified", checked_db, None)
         click.secho(
             f"  Could not verify the saved index settings ({type(exc).__name__}). "
             "Check the configuration before rebuilding the keyword index.",
@@ -2389,11 +2448,28 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
         )
         return
 
+    if any(d.section in (None, "storage") for d in cfg.load_diagnostics) or is_non_file_target(
+        db_path
+    ):
+        state.pop("_active_db_tokenizer", None)
+        state["_active_db_status"] = _ActiveDbStatus("unverified", checked_db, None)
+        click.secho(
+            "  Could not verify the active database from the current configuration. "
+            "Fix the configuration before rebuilding the keyword index.",
+            fg="yellow",
+        )
+        if before != (str(checked_db), state["tokenizer"]):
+            _echo_rebuild_after_check(state)
+        return
+
     # An environment override can select a different store. Never offer to
     # reset one database and print recovery commands that would reset another.
-    if str(db_path) == str(Path(state["db_path"]).expanduser()):
+    checked_wizard_db = str(db_path.absolute()) == str(checked_db.absolute())
+    if checked_wizard_db:
+        state["_active_db_status"] = _ActiveDbStatus("checked", checked_db, db_path)
         _maybe_offer_embedding_reset(state, interactive=not state["non_interactive"])
     else:
+        state["_active_db_status"] = _ActiveDbStatus("changed", checked_db, db_path)
         status_cmd = _cli_command(state, "embedding-reset --mode status")
         click.secho(
             "  The active database differs from the saved path. Skipping the wizard's "
@@ -2401,6 +2477,7 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
             fg="yellow",
         )
 
+    active_status: _ActiveDbStatus = state["_active_db_status"]
     effective = cfg.search.tokenizer
     if not exists:
         state.pop("_active_db_tokenizer", None)
@@ -2408,7 +2485,13 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
 
     config_after = _config_file_bytes(_override_path)
     config_changed = _UNREADABLE in (config_before, config_after) or config_after != config_before
-    if config_changed:
+    # Also catch config.d edits/breakage or reset-check failures while waiting:
+    # config_changed only inspects config.json, so an unusable or redirected
+    # config.d fragment leaves config_changed False even though cfg is stale.
+    active_db_lost = active_status.status == "unverified" or (
+        checked_wizard_db and active_status.status != "checked"
+    )
+    if config_changed or active_db_lost:
         # Another process changed or broke config.json while init waited, so do
         # not emit a ``config set search.tokenizer`` uvx hint that would
         # overwrite it; fall back to the plain reinstall hint (#4305).
@@ -2440,6 +2523,24 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
             f"or the same command with the tokenizer '{show}' reports to keep that one.",
             fg="yellow",
         )
+        return
+
+    if active_db_lost:
+        if active_status.status == "changed" and active_status.active_db is not None:
+            shown_active = _shown_db_path(active_status.active_db)
+            click.secho(
+                f"  The active database changed to {shown_active} while waiting, so the "
+                "keyword (FTS) index was not rebuilt. Keyword search may miss notes until it is.",
+                fg="yellow",
+            )
+        else:
+            click.secho(
+                "  The active database could not be verified from the current configuration, so "
+                "the keyword (FTS) index was not rebuilt. Keyword search may miss notes until it "
+                "is. Fix the configuration first.",
+                fg="yellow",
+            )
+        _echo_rebuild_after_check(state)
         return
 
     if before is None:
@@ -3888,7 +3989,16 @@ def _write_config_and_summary(
         click.echo(f"  Provider:   {state['provider']}/{state['model']} ({state['dimension']}d)")
     if state.get("rerank_enabled"):
         click.echo(f"  Reranker:   fastembed/{state['rerank_model']}")
-    click.echo(f"  Storage:    {state['db_path']}")
+    active_status: _ActiveDbStatus | None = state.get("_active_db_status")
+    storage_line = f"  Storage:    {state['db_path']}"
+    if active_status is not None:
+        if active_status.status == "changed" and active_status.active_db is not None:
+            storage_line += (
+                f" (saved; active database is {_shown_db_path(active_status.active_db)})"
+            )
+        elif active_status.status == "unverified":
+            storage_line += " (saved; active database could not be verified)"
+    click.echo(storage_line)
     click.echo(f"  Memory:     {state['memory_dir']}")
     provider_dirs = state.get("provider_dirs", []) or []
     if provider_dirs:
@@ -4049,9 +4159,12 @@ def _write_config_and_summary(
             continue
         seen_seed_keys.add(key)
         seed_paths.append(p)
-    seeded = _maybe_seed_initial_index(seed_paths, state)
-    if seeded:
-        _maybe_offer_startup_backfill(state)
+    if active_status is not None and active_status.status != "checked":
+        seeded = False
+    else:
+        seeded = _maybe_seed_initial_index(seed_paths, state)
+        if seeded:
+            _maybe_offer_startup_backfill(state)
 
     click.echo()
     click.secho("  Next steps:", fg="cyan")
@@ -4070,21 +4183,42 @@ def _write_config_and_summary(
     # ("mm web (browse...)") is folded in as a trailing clause to avoid
     # printing the same command on two lines (UX cleanup, 2026-04-29).
     multi_dir_unseeded = (not seeded) and len(seed_paths) > 1
-    if seeded:
+    if active_status is not None and active_status.status != "checked":
+        status_cmd = _cli_command(state, "embedding-reset --mode status")
+        show_cmd = _cli_command(state, "config show")
+        if active_status.status == "changed" and active_status.active_db is not None:
+            shown_active = _shown_db_path(active_status.active_db)
+            shown_checked = _shown_db_path(active_status.checked_db)
+            click.echo(
+                f"    1. {show_cmd}  "
+                f"(active database is {shown_active}, not {shown_checked} — "
+                f"verify it and run '{status_cmd}' before indexing)"
+            )
+        else:
+            click.echo(
+                f"    1. {show_cmd}  "
+                "(active database could not be verified — "
+                f"fix configuration and run '{status_cmd}' before indexing)"
+            )
+        click.echo(f"    2. {run_prefix}mm search 'your first query'")
+        click.echo(f"    3. {run_prefix}mm web  (browse & manage your memories)")
+    elif seeded:
         click.echo(
             f"    1. {run_prefix}mm index {state['memory_dir']}"
             "  (already seeded — re-run only if you add files)"
         )
+        click.echo(f"    2. {run_prefix}mm search 'your first query'")
+        click.echo(f"    3. {run_prefix}mm web  (browse & manage your memories)")
     elif multi_dir_unseeded:
         click.echo(
             f"    1. {run_prefix}mm web  "
             f"(Sources → Reindex All to index {len(seed_paths)} memory_dirs, "
             "then browse & manage your memories)"
         )
+        click.echo(f"    2. {run_prefix}mm search 'your first query'")
     else:
         click.echo(f"    1. {run_prefix}mm index {state['memory_dir']}")
-    click.echo(f"    2. {run_prefix}mm search 'your first query'")
-    if not multi_dir_unseeded:
+        click.echo(f"    2. {run_prefix}mm search 'your first query'")
         click.echo(f"    3. {run_prefix}mm web  (browse & manage your memories)")
     if profile.mm_binary_origin == "uvx":
         # uvx envs are destroyed when the process exits — the next `mm web`
