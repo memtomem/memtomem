@@ -191,6 +191,22 @@ def _git_unanswered_message(tier: str, cause: str) -> str:
     )
 
 
+def _is_single_native_filename(component: str) -> bool:
+    """Is *component* a single relative filename on the current platform?
+
+    An index written on POSIX can hold literal backslashes (such as ``\\\\server\\share``)
+    or drive-prefixed names that Windows ``Path`` resolves as a UNC or drive-relative
+    path when joined to *parent*. Reject anything that is not one plain relative component
+    before touching the filesystem.
+    """
+    if not component or component in (".", "..") or "\0" in component:
+        return False
+    if os.sep in component or (os.altsep is not None and os.altsep in component):
+        return False
+    candidate = Path(component)
+    return not candidate.drive and not candidate.anchor and candidate.parts == (component,)
+
+
 def _indexed_tier_alias(root: Path, tier: str, listing: bytes) -> bool:
     """Does a tracked path use another spelling of the same tier directory?"""
     parts = tier.split("/")
@@ -202,15 +218,18 @@ def _indexed_tier_alias(root: Path, tier: str, listing: bytes) -> bool:
         if len(spelling) != len(parts) or spelling in seen:
             continue
         seen.add(spelling)
+        decoded = tuple(os.fsdecode(raw) for raw in spelling)
+        if not all(_is_single_native_filename(component) for component in decoded):
+            continue
         # Check each component without following links. A distinct directory
         # replaced by a symlink is a different index entry, even if it now
         # points to the tier. Git does not traverse that link when staging.
         parent = root
-        for name, raw in zip(parts, spelling, strict=True):
+        for name, component in zip(parts, decoded, strict=True):
             directory = parent / name
             expected = directory.lstat()
             try:
-                actual = (parent / os.fsdecode(raw)).lstat()
+                actual = (parent / component).lstat()
             except FileNotFoundError:
                 break
             if not os.path.samestat(expected, actual):
@@ -495,7 +514,8 @@ def _run_init_dry_run(scope: TargetScope, *, needs_confirmation: bool, as_json: 
     default=False,
     help=(
         "Report the project root, tier, configuration and .gitignore state and "
-        "write nothing. Exits 0 when a report is printed, a refusal included."
+        "write nothing. Runs neither Git check. Exits 0 when a report is printed, "
+        "a refusal included."
     ),
 )
 @click.option(
@@ -526,16 +546,21 @@ def init_cmd(scope: str, confirm_project_shared: bool, dry_run: bool, as_json: b
     directory is ignored, and a run where it is not aborts before
     registration too, whatever the ``.gitignore`` says (a marker comment
     without its patterns, a ``!`` rule, a file of the tier already tracked).
-    Git's working tree must also be the project root itself.
-    Deliberately CLI-only: exposing registration over MCP
-    would let the same principal the gate blocks self-authorize (#1700).
+    Git's working tree must also be the project root itself, and the Git
+    index is checked for tracked files under another spelling of the tier
+    directory that aliases it on the filesystem (such as a different case on
+    a case-insensitive filesystem); a match aborts even when
+    ``git check-ignore`` reports the tier as ignored. Deliberately CLI-only:
+    exposing registration over MCP would let the same principal the gate
+    blocks self-authorize (#1700).
 
     ``--dry-run`` reports the current state and writes nothing. A later run
     checks everything again; one that reaches registration takes the config
     lock, so it creates ``~/.memtomem/.config.json.lock`` when absent, even
     when the report says ready. The ``.gitignore`` line says whether the marker text is in the
-    file, not whether Git ignores the tier, and the dry run does not ask Git: it can report
-    ready for a project where a run refuses for that reason.
+    file, not whether Git ignores the tier, and the dry run runs neither Git check (neither
+    ``git check-ignore`` nor the index filesystem-alias check): it can report ready for a
+    project where a run refuses for either reason.
     """
     if as_json and not dry_run:
         raise click.UsageError("--json requires --dry-run.")

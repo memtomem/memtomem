@@ -793,14 +793,32 @@ def test_init_allows_tracked_file_directly_under_memtomem(home: Path, git_projec
 
 
 @pytest.mark.parametrize(
-    "env_vars",
+    ("env_vars", "expected_names"),
     [
-        pytest.param({}, id="none"),
-        pytest.param({"GIT_DIR": "/other/.git", "GIT_INDEX_FILE": "/other/index"}, id="subset"),
+        pytest.param({}, (), id="none"),
+        pytest.param(
+            {"GIT_DIR": "/other/.git", "GIT_INDEX_FILE": "/other/index"},
+            ("GIT_DIR", "GIT_INDEX_FILE"),
+            id="subset",
+        ),
+        pytest.param(
+            {
+                "GIT_DIR": "/other/.git",
+                "GIT_WORK_TREE": "/other",
+                "GIT_COMMON_DIR": "/other/.git",
+                "GIT_INDEX_FILE": "/other/index",
+            },
+            ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"),
+            id="all",
+        ),
     ],
 )
 def test_init_alias_refusal_names_inherited_git_variables(
-    home: Path, project: Path, monkeypatch: pytest.MonkeyPatch, env_vars: dict[str, str]
+    home: Path,
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    env_vars: dict[str, str],
+    expected_names: tuple[str, ...],
 ) -> None:
     """The alias refusal names any inherited Git repository variables to unset."""
     all_vars = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE")
@@ -817,7 +835,13 @@ def test_init_alias_refusal_names_inherited_git_variables(
 
     _assert_refused_before_registration(result, _ALIASED_IN_INDEX)
     assert "git --icase-pathspecs ls-files -- .memtomem" in result.output
-    assert ("unset" in result.output) == bool(env_vars)
+    if expected_names:
+        expected_note = (
+            f"Run it with {', '.join(expected_names)} unset: the check above was made without them."
+        )
+        assert expected_note in result.output
+    else:
+        assert "unset" not in result.output
     for name in all_vars:
         assert (name in result.output) == (name in env_vars)
 
@@ -901,6 +925,42 @@ def test_indexed_tier_alias_skips_short_entries_and_deduplicates_prefixes(
 
     mixed = b".memtomem/memories/a.md\0.memtomem/memories.local/nested/note.md\0"
     assert _indexed_tier_alias(tmp_path, tier, mixed) is True
+
+
+def test_indexed_tier_alias_skips_unsafe_components_without_touching_filesystem(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Index components that are not a single relative native filename (such as a POSIX
+    entry with backslashes like ``\\\\server\\share`` on Windows, drive-prefixed names,
+    ``..``, or ``.``) are treated as non-matching without calling ``lstat``."""
+    from memtomem.cli.mem_cmd import _indexed_tier_alias
+
+    tier = ".memtomem/memories.local"
+    (tmp_path / ".memtomem" / "memories.local").mkdir(parents=True)
+
+    unsafe_entries = [
+        b".memtomem/../note.md",
+        b"../memories.local/note.md",
+        b".memtomem/./note.md",
+        b".memtomem//note.md",
+    ]
+    if os.name == "nt":
+        unsafe_entries.extend(
+            [
+                b".memtomem/\\\\server\\share/note.md",
+                b"\\\\server\\share/memories.local/note.md",
+                b".memtomem/sub\\dir/note.md",
+                b".memtomem/C:memories.local/note.md",
+                b".memtomem/C:/note.md",
+            ]
+        )
+
+    def fail_lstat(self: Path) -> os.stat_result:
+        raise AssertionError(f"unexpected filesystem lstat on {self!r}")
+
+    monkeypatch.setattr(Path, "lstat", fail_lstat)
+    for entry in unsafe_entries:
+        assert _indexed_tier_alias(tmp_path, tier, entry + b"\0") is False
 
 
 def test_local_tier_parent_has_no_non_ascii_case_aliases(tmp_path: Path) -> None:
