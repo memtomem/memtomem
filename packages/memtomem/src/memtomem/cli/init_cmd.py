@@ -842,6 +842,7 @@ def _step_embedding(state: dict) -> None:
         _bge_small_size = format_size(ONNX_EMBEDDER_MODELS["bge-small-en-v1.5"][2])
         _bge_m3_size = format_size(ONNX_EMBEDDER_MODELS["bge-m3"][2])
         _e5_small_size = format_size(ONNX_EMBEDDER_MODELS["multilingual-e5-small"][2])
+        _gemma2_size = format_size(ONNX_EMBEDDER_MODELS["embeddinggemma-2"][2])
 
         click.echo("  Available models:")
         click.echo(f"    [1] all-MiniLM-L6-v2 — English, fast, tiny (~{_all_minilm_size}, 384d)")
@@ -852,13 +853,17 @@ def _step_embedding(state: dict) -> None:
         click.echo(
             f"    [4] multilingual-e5-small — multilingual CPU default (~{_e5_small_size}, 384d)"
         )
-        model_choice = nav_prompt("  Select", type=click.IntRange(1, 4), default=4)
+        click.echo(
+            f"    [5] embeddinggemma-2 — multilingual, 100+ languages (~{_gemma2_size}, 768d)"
+        )
+        model_choice = nav_prompt("  Select", type=click.IntRange(1, 5), default=4)
 
         models = {
             1: ("all-MiniLM-L6-v2", 384),
             2: ("bge-small-en-v1.5", 384),
             3: ("bge-m3", 1024),
             4: ("multilingual-e5-small", 384),
+            5: ("embeddinggemma-2", 768),
         }
         model, dimension = models[model_choice]
 
@@ -866,6 +871,12 @@ def _step_embedding(state: dict) -> None:
             click.secho(
                 f"  Note: bge-m3 is ~{_bge_m3_size} (substantial download). "
                 "For lightweight EN-only search, choose option 1 or 2.",
+                fg="yellow",
+            )
+        elif model_choice == 5:
+            click.secho(
+                f"  Note: embeddinggemma-2 is ~{_gemma2_size} and uses about 2 GB of memory "
+                "while loaded.",
                 fg="yellow",
             )
 
@@ -2247,6 +2258,7 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
         db_path = cfg.storage.sqlite_path.expanduser()
         exists = db_path.exists()
     except (ConfigError, OSError, RuntimeError, ValueError) as exc:
+        state.pop("_active_db_tokenizer", None)
         click.secho(
             f"  Could not verify the saved index settings ({type(exc).__name__}). "
             "Check the configuration before rebuilding the keyword index.",
@@ -2267,13 +2279,23 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
         )
 
     effective = cfg.search.tokenizer
-    if exists:
-        state["_active_db_tokenizer"] = effective
-    if not exists or before == (str(db_path), effective):
+    if not exists:
+        state.pop("_active_db_tokenizer", None)
         return
 
     config_after = _config_file_bytes(_override_path)
-    if _UNREADABLE in (config_before, config_after) or config_after != config_before:
+    config_changed = _UNREADABLE in (config_before, config_after) or config_after != config_before
+    if config_changed:
+        # Another process changed or broke config.json while init waited, so do
+        # not emit a ``config set search.tokenizer`` uvx hint that would
+        # overwrite it; fall back to the plain reinstall hint (#4305).
+        state.pop("_active_db_tokenizer", None)
+    else:
+        state["_active_db_tokenizer"] = effective
+    if before == (str(db_path), effective):
+        return
+
+    if config_changed:
         retry = _cli_command(state, f"config set search.tokenizer {state['tokenizer']}")
         show = _cli_command(state, "config show")
         click.secho(
@@ -2658,9 +2680,11 @@ def _extra_install_hint(extras: list[str], state: dict | None = None) -> str:
     - ``uvx`` run → ``uvx --python 3.12 --from "memtomem[all]" memtomem
       init`` (see :func:`_uvx_extra_prefix`), with ``--non-interactive
       <same options>`` when ``state["non_interactive"]`` is set so a scripted
-      caller is not sent into the wizard. When ``korean`` is missing and the
-      active database already exists under a non-``unicode61`` tokenizer, the
-      hint returns ``uvx --python 3.12 --from "memtomem[all]" memtomem config
+      caller is not sent into the wizard. When ``korean`` is missing, the
+      active database already exists under a non-``unicode61`` tokenizer, and
+      the config.json snapshots before and after the optional reset check match
+      and neither is ``_UNREADABLE`` (the reconcile pass sets
+      ``state["_active_db_tokenizer"]`` only then), the hint returns ``uvx --python 3.12 --from "memtomem[all]" memtomem config
       set search.tokenizer <tokenizer>`` instead (``config set`` rebuilds on
       every run even when the saved value is unchanged, and ``[all]`` brings
       any other missing extras along). The run's own arguments are not echoed;

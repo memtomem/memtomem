@@ -30,6 +30,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   first release that honours `HF_HUB_DISABLE_IMPLICIT_TOKEN` before it opens a saved Hugging
   Face login.
 
+### Added
+
+- **`embeddinggemma-2` can be selected as a local ONNX embedding model.** It is multilingual,
+  Apache-2.0 licensed and a ~1.1 GB download, about half of `bge-m3`; it uses about 2 GB of
+  memory while loaded. Choose it in `mm init` or set `embedding.model=embeddinggemma-2`
+  (768 dimensions). The default stays `multilingual-e5-small`. An existing index has to be
+  reset, which deletes its vectors, and then force re-indexed.
+
 ### Changed
 
 - **`mm collection --help` ends with examples, and `mm collection search --help` describes
@@ -42,12 +50,47 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **An embedding reset no longer deletes every vector when the `embedding` section of the config
+  was rejected (#4325).** With a section that fails validation, such as an E5 model with
+  `dimension: 1024`, the section is ignored and the settings left without it stay in effect, often
+  provider `none`. `mm embedding-reset --mode apply-current`,
+  `mem_embedding_reset(mode="apply_current")` and the Web UI reset treated those settings as the
+  requested ones and dropped all vectors. When the configuration they would apply was loaded
+  without the section, they now refuse, delete nothing, and name the file and the reason, `--yes`
+  included. A rejected `config.d` fragment refuses too, even when `config.json` supplies a valid
+  section. The status modes keep working, and their output reports the rejected section and leaves
+  out the reset suggestion. In the Web UI, the warning about a rejected `embedding` section now
+  stays until the config is reloaded or `mm web` restarts, instead of clearing when a save
+  re-reads the files.
+
+- **`mm context memory-migrate` updates the moved note's rows even when a link appears at its old
+  name (#4320).** The command moves the file and then updates its index rows, and the update
+  resolved the old path again. If another process had created a link there by then, pointing at a
+  second indexed note, that note's rows were given the moved note's new path, the moved note's own
+  rows kept the old one, and the command reported success. The update now uses the paths resolved
+  before the move. `mm context migrate memory` runs the same code.
+
 - **An index pass on Windows no longer treats `a.md` and `A.md` as one path when it checks
   for a relink (#4251).** `PureWindowsPath` equality ignores case, but a case-sensitive Windows
   directory holds the two as different files. On such a directory, on a filesystem that reports
   no inode, a path swapped to its case sibling while the pass judged it could put a
   missing-source hold on the live file, or store the sibling's text under it. Both checks now
   compare the path with its case kept, and the pass retries as a relink.
+
+- **Moving a memory between tiers no longer replaces a file or follows a link at the
+  destination (#4037).** `mm context memory-migrate` and `mm context migrate memory` checked the
+  destination before they waited for their locks, and only for a file that exists. A file created
+  there during the wait was replaced, and a dangling symbolic link was followed, so the note could
+  land inside an `indexing.read_only_memory_dirs` root. If the database update then failed, putting
+  the note back replaced a file created at its old name. Both moves now fail when the name is
+  taken, and the plan is checked again after the confirmation prompt, once the locks are held, and
+  before each file. A batch that no longer passes once the locks are held moves nothing. Also:
+  - A note under a read-only root, or a move into one, is refused. It used to be moved.
+  - A source deleted or replaced by a link during the wait, and a lock that cannot be taken, end in
+    a message instead of a traceback or a moved link.
+  - After a move between two volumes, an entry left behind by the clean-up is named.
+  - A move from or to a volume with no rename that refuses to replace a file is refused. ExFAT and
+    FAT32 on macOS are such volumes; the move used to work there.
 
 - **A lock file that is a symbolic link is refused instead of followed (part of #4037).** When
   memtomem created a lock file it was about to take (the `.<name>.lock` beside a memory file,
@@ -82,6 +125,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   be the project root itself, compared as the same directory rather than by spelling, and
   otherwise refuses before registering. A linked worktree, whose `.git` is a file, still
   registers.
+
+### Security
+
+- Recorded one OSV exception, until 2027-01-20, for pillow 13.0.0
+  ([GHSA-rr9w-vmjp-9cg9](https://osv.dev/vulnerability/GHSA-rr9w-vmjp-9cg9)), which the `onnx`
+  and `all` extras install. An `ImageMath` integer divide or modulo by `-1` on a crafted image
+  can crash the process. 13.0.0 is the latest release and no fixed one is out. memtomem embeds
+  text only, and neither it nor `fastembed` calls `ImageMath`. The exception is removed when a
+  fixed pillow is released.
 
 ## [0.8.0] — 2026-12-19
 
