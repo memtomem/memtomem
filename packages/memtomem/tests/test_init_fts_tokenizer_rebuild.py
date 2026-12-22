@@ -1871,3 +1871,270 @@ class TestTokenizerOverrideRecoveryHints:
         hint_rows = [line for line in plain.splitlines() if line.startswith("      → ")]
         assert hint_rows == [f"      → {expected_cmd}"]
         assert "config set search.tokenizer" not in "\n".join(hint_rows)
+
+
+# ---------------------------------------------------------------------------
+# 9. config.json missing or unreadable right after init's save (#4315)
+# ---------------------------------------------------------------------------
+
+
+def _run_before_reconcile(monkeypatch: pytest.MonkeyPatch, action) -> list[bool]:
+    """Run ``action`` right after ``_write_config_and_summary`` saves config.json
+    and before ``_reconcile_indexes`` takes its first snapshot."""
+    from memtomem.cli import init_cmd
+
+    real_reconcile = init_cmd._reconcile_indexes
+    ran: list[bool] = []
+
+    def _wrapped(state: dict, before: tuple[str, str] | None) -> None:
+        action()
+        ran.append(True)
+        return real_reconcile(state, before)
+
+    monkeypatch.setattr(init_cmd, "_reconcile_indexes", _wrapped)
+    return ran
+
+
+def _break_config(config_file: Path, mode: str) -> None:
+    if mode == "deleted":
+        config_file.unlink()
+    elif mode == "unreadable":
+        config_file.chmod(0)
+    else:
+        raise ValueError(f"unexpected mode: {mode!r}")
+
+
+def _skip_if_unreadable_unsupported(mode: str) -> None:
+    if mode == "unreadable" and (
+        sys.platform == "win32" or (hasattr(os, "geteuid") and os.geteuid() == 0)
+    ):
+        pytest.skip("needs POSIX permissions that bind the current user")
+
+
+class TestConfigMissingOrUnreadableBeforeReconcile:
+    """When another process deletes or chmods config.json in the window between
+    ``mm init`` saving it and ``_reconcile_indexes`` reading its first snapshot,
+    reconcile must not fall back to the default database (#4315)."""
+
+    @pytest.mark.parametrize("mode", ["deleted", "unreadable"])
+    def test_uvx_missing_korean_falls_back_to_reinstall(
+        self,
+        home: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        mode: str,
+    ) -> None:
+        """Populated default database + ``MEMTOMEM_SEARCH__TOKENIZER`` set under
+        ``uvx``: ``config_before == config_after == None`` (or ``_UNREADABLE``)
+        must not emit ``config set search.tokenizer``."""
+        import click
+
+        from memtomem.cli import init_cmd
+        from memtomem.cli.init_cmd import RuntimeProfile
+        from memtomem.storage import fts_tokenizer
+
+        _skip_if_unreadable_unsupported(mode)
+        default = _minimal_store_with_notes(home, home / ".memtomem" / "memtomem.db")
+        assert _mm("config", "set", "search.tokenizer", "kiwipiepy").exit_code == 0
+        default_terms = default.fts_terms()
+        assert "게이트웨이 는" in " ".join(default_terms.values())
+
+        custom = Store(home, home / "data" / "custom.db")
+        monkeypatch.setenv("MEMTOMEM_SEARCH__TOKENIZER", "kiwipiepy")
+
+        profile = RuntimeProfile(
+            cwd_install_type="pypi",
+            cwd_install_dir=None,
+            runtime_interpreter=Path(sys.executable),
+            workspace_venv_path=None,
+            mm_binary_origin="uvx",
+            runtime_matches_workspace=False,
+        )
+        config_file = home / ".memtomem" / "config.json"
+
+        with monkeypatch.context() as patch:
+            patch.setattr(init_cmd, "_runtime_profile", lambda: profile)
+            patch.setattr(
+                init_cmd,
+                "_check_extras",
+                lambda _state, needed=None: (
+                    [x for x in (needed or []) if x == "korean"],
+                    None,
+                ),
+            )
+            patch.setitem(sys.modules, "kiwipiepy", None)
+            patch.setattr(fts_tokenizer, "_kiwi_instance", None)
+            patch.setattr(fts_tokenizer, "_kiwi_unavailable", False)
+            ran = _run_before_reconcile(patch, lambda: _break_config(config_file, mode))
+            try:
+                result = custom.init("--preset", "minimal", "--tokenizer", "unicode61")
+            finally:
+                if config_file.exists():
+                    config_file.chmod(0o600)
+
+        plain = click.unstyle(result.output)
+        assert ran == [True]
+        assert result.exit_code == 0, result.output
+        assert default.fts_terms() == default_terms
+        expected_cmd = 'uvx --python 3.12 --from "memtomem[all]" memtomem init --non-interactive <same options>'
+        hint_rows = [line for line in plain.splitlines() if line.startswith("      → ")]
+        assert hint_rows == [f"      → {expected_cmd}"]
+        assert "config set search.tokenizer" not in "\n".join(hint_rows)
+
+    @pytest.mark.parametrize("mode", ["deleted", "unreadable"])
+    @pytest.mark.parametrize(
+        "scenario",
+        ["default_absent", "default_populated", "before_matches_fallback"],
+    )
+    def test_recovery_warning_names_saved_db_and_skips_fallback_early_returns(
+        self,
+        home: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        mode: str,
+        scenario: str,
+    ) -> None:
+        """All three fallback traps on a missing/unreadable first read:
+        1) default DB absent must not suppress the warning for ``state["db_path"]``;
+        2) populated default DB must not be named in the warning or rebuilt;
+        3) ``before`` equal to ``(default_db, fallback_tokenizer)`` must not
+           suppress the warning when init saved a different ``state["db_path"]``."""
+        import click
+
+        _skip_if_unreadable_unsupported(mode)
+        default_path = home / ".memtomem" / "memtomem.db"
+        custom = _minimal_store_with_notes(home, home / "data" / "custom.db")
+        custom_terms = custom.fts_terms()
+
+        default_store: Store | None = None
+        default_terms: dict[int, str] | None = None
+        if scenario in ("default_populated", "before_matches_fallback"):
+            default_store = Store(home, default_path)
+            default_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(custom.db, default_path)
+            if scenario == "default_populated":
+                # Keep config pointing at custom after seeding default_store.
+                assert (
+                    default_store.init("--preset", "minimal", "--tokenizer", "kiwipiepy").exit_code
+                    == 0
+                )
+                default_terms = default_store.fts_terms()
+                assert custom.init("--preset", "minimal", "--tokenizer", "unicode61").exit_code == 0
+            else:
+                # Active config before this init points at default_path with unicode61
+                # — identical to the fallback config.
+                assert (
+                    default_store.init("--preset", "minimal", "--tokenizer", "unicode61").exit_code
+                    == 0
+                )
+                default_terms = default_store.fts_terms()
+        else:
+            assert not default_path.exists()
+
+        config_file = home / ".memtomem" / "config.json"
+        with monkeypatch.context() as patch:
+            ran = _run_before_reconcile(patch, lambda: _break_config(config_file, mode))
+            try:
+                result = custom.init("--preset", "minimal", "--tokenizer", "kiwipiepy")
+            finally:
+                if config_file.exists():
+                    config_file.chmod(0o600)
+
+        plain = " ".join(click.unstyle(result.output).split())
+        assert ran == [True]
+        assert result.exit_code == 0, result.output
+        assert CHANGED_WHILE_WAITING in plain
+        assert REBUILT not in plain
+        assert "The active database differs from the saved path" not in plain
+        assert f"check that storage.sqlite_path still names {custom.db}." in plain
+        assert str(default_path) not in plain
+        assert custom.fts_terms() == custom_terms
+        if default_store is not None and default_terms is not None:
+            assert default_store.fts_terms() == default_terms
+
+    @pytest.mark.parametrize("mode", ["deleted", "unreadable"])
+    @pytest.mark.parametrize("use_default_db", [False, True])
+    def test_skips_vector_reset_prompt_when_config_missing_or_unreadable(
+        self,
+        home: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        onnx_extra: None,
+        mode: str,
+        use_default_db: bool,
+    ) -> None:
+        """With an embedding mismatch on the saved DB, a missing/unreadable first
+        read must skip ``_maybe_offer_embedding_reset`` rather than prompting or
+        deciding against the tolerant fallback config."""
+        import click
+
+        _skip_if_unreadable_unsupported(mode)
+        monkeypatch.setattr("memtomem.cli.init_cmd._isatty", lambda: True)
+        target_db = (
+            (home / ".memtomem" / "memtomem.db")
+            if use_default_db
+            else (home / "data" / "custom.db")
+        )
+        store = _onnx_store(home, target_db, tokenizer="unicode61")
+        config_file = home / ".memtomem" / "config.json"
+
+        def _forbid_reset_prompt(text: str, *args, **kwargs):
+            if "vector index now?" in text:
+                raise AssertionError(
+                    "vector-reset prompt must not open when config.json is missing/unreadable"
+                )
+            return False
+
+        with monkeypatch.context() as patch:
+            patch.setattr(click, "confirm", _forbid_reset_prompt)
+            ran = _run_before_reconcile(patch, lambda: _break_config(config_file, mode))
+            try:
+                result = store.init(
+                    "--preset",
+                    "minimal",
+                    "--tokenizer",
+                    "kiwipiepy",
+                    input=f"{store.memory_dir}\n3\n",
+                )
+            finally:
+                if config_file.exists():
+                    config_file.chmod(0o600)
+
+        plain = " ".join(click.unstyle(result.output).split())
+        assert ran == [True]
+        assert result.exit_code == 0, result.output
+        assert store.stored_dimension() == 384
+        assert "The active database differs from the saved path" not in plain
+        assert CHANGED_WHILE_WAITING in plain
+        assert f"check that storage.sqlite_path still names {store.db}." in plain
+
+    @pytest.mark.parametrize("mode", ["deleted", "unreadable"])
+    def test_unchanged_fts_target_warns_without_claiming_fts_was_skipped(
+        self,
+        home: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        mode: str,
+    ) -> None:
+        """When ``before == (saved_db, state['tokenizer'])`` and config.json is
+        missing/unreadable before the first snapshot, warn to check ``saved_db``
+        and the store without falsely claiming an FTS rebuild was skipped."""
+        import click
+
+        _skip_if_unreadable_unsupported(mode)
+        store = _minimal_store_with_notes(home, home / "data" / "custom.db")
+        config_file = home / ".memtomem" / "config.json"
+
+        with monkeypatch.context() as patch:
+            ran = _run_before_reconcile(patch, lambda: _break_config(config_file, mode))
+            try:
+                result = store.init("--preset", "minimal")
+            finally:
+                if config_file.exists():
+                    config_file.chmod(0o600)
+
+        plain = " ".join(click.unstyle(result.output).split())
+        assert ran == [True]
+        assert result.exit_code == 0, result.output
+        assert CHANGED_WHILE_WAITING not in plain
+        assert (
+            "Could not verify the saved index settings (config.json is missing or unreadable)."
+            in plain
+        )
+        assert f"storage.sqlite_path still names {store.db}" in plain

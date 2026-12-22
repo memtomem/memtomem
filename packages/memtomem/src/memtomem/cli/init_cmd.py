@@ -2241,18 +2241,73 @@ def _config_file_bytes(path_of: Callable[[], Path]) -> bytes | object | None:
         return _UNREADABLE
 
 
+def _emit_config_changed_while_waiting(state: dict, db_path: Path) -> None:
+    """Warn that config.json changed or became unreadable and point at ``db_path``."""
+    retry = _cli_command(state, f"config set search.tokenizer {state['tokenizer']}")
+    show = _cli_command(state, "config show")
+    click.secho(
+        "  The configuration changed while init was waiting, so the keyword (FTS) "
+        "index was not rebuilt. Keyword search may miss notes until it is.",
+        fg="yellow",
+    )
+    # The retry loads config.json tolerantly and rebuilds the store it names:
+    # after a deleted or damaged file that is the default database, which
+    # this skip just protected. Have the user check the file first.
+    click.secho(
+        f"  Before rebuilding, run '{show}' and check that storage.sqlite_path "
+        f"still names {db_path}. If config.json was deleted or damaged meanwhile, "
+        "restore it first: the rebuild acts on whichever database it names.",
+        fg="yellow",
+    )
+    click.secho(
+        f"  Then run '{retry}' to rebuild it for the tokenizer this run selected, "
+        f"or the same command with the tokenizer '{show}' reports to keep that one.",
+        fg="yellow",
+    )
+
+
 def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
     """Reconcile vectors first, then rebuild the keyword index search will read."""
     from memtomem.cli.config_cmd import _fresh_effective_config, _rebuild_fts
     from memtomem.config import _override_path
     from memtomem.errors import ConfigError, EmbeddingDimensionMismatchError
 
+    saved_db = Path(state["db_path"]).expanduser()
     # The rebuild below acts on this snapshot after the vector-reset prompt,
     # which can stay open indefinitely. Another process (``mm config set``, the
     # web UI) may save config.json meanwhile and rebuild the index itself, so
     # the file's bytes are captured before the snapshot is taken and compared
     # before the rebuild (#4117).
     config_before = _config_file_bytes(_override_path)
+    if config_before is None or config_before is _UNREADABLE:
+        # config.json vanished or became unreadable right after init saved it
+        # (#4315). Skip the tolerant fallback load and vector-reset check so no
+        # step acts on or names the default database instead of state["db_path"].
+        state.pop("_active_db_tokenizer", None)
+        try:
+            exists = saved_db.exists()
+        except (OSError, RuntimeError, ValueError) as exc:
+            click.secho(
+                f"  Could not verify the saved index settings ({type(exc).__name__}). "
+                "Check the configuration before rebuilding the keyword index.",
+                fg="yellow",
+            )
+            return
+        if not exists:
+            return
+        if before != (str(saved_db), state["tokenizer"]):
+            _emit_config_changed_while_waiting(state, saved_db)
+        else:
+            status_cmd = _cli_command(state, "embedding-reset --mode status")
+            show = _cli_command(state, "config show")
+            click.secho(
+                "  Could not verify the saved index settings (config.json is missing or "
+                f"unreadable). Run '{show}' to check that storage.sqlite_path still names "
+                f"{saved_db}, and run '{status_cmd}' to check the active store.",
+                fg="yellow",
+            )
+        return
+
     try:
         cfg = _fresh_effective_config()
         db_path = cfg.storage.sqlite_path.expanduser()
@@ -2268,7 +2323,7 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
 
     # An environment override can select a different store. Never offer to
     # reset one database and print recovery commands that would reset another.
-    if str(db_path) == str(Path(state["db_path"]).expanduser()):
+    if str(db_path) == str(saved_db):
         _maybe_offer_embedding_reset(state, interactive=not state["non_interactive"])
     else:
         status_cmd = _cli_command(state, "embedding-reset --mode status")
@@ -2296,27 +2351,7 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
         return
 
     if config_changed:
-        retry = _cli_command(state, f"config set search.tokenizer {state['tokenizer']}")
-        show = _cli_command(state, "config show")
-        click.secho(
-            "  The configuration changed while init was waiting, so the keyword (FTS) "
-            "index was not rebuilt. Keyword search may miss notes until it is.",
-            fg="yellow",
-        )
-        # The retry loads config.json tolerantly and rebuilds the store it names:
-        # after a deleted or damaged file that is the default database, which
-        # this skip just protected. Have the user check the file first.
-        click.secho(
-            f"  Before rebuilding, run '{show}' and check that storage.sqlite_path "
-            f"still names {db_path}. If config.json was deleted or damaged meanwhile, "
-            "restore it first: the rebuild acts on whichever database it names.",
-            fg="yellow",
-        )
-        click.secho(
-            f"  Then run '{retry}' to rebuild it for the tokenizer this run selected, "
-            f"or the same command with the tokenizer '{show}' reports to keep that one.",
-            fg="yellow",
-        )
+        _emit_config_changed_while_waiting(state, db_path)
         return
 
     if before is None:
@@ -2683,7 +2718,7 @@ def _extra_install_hint(extras: list[str], state: dict | None = None) -> str:
       caller is not sent into the wizard. When ``korean`` is missing, the
       active database already exists under a non-``unicode61`` tokenizer, and
       the config.json snapshots before and after the optional reset check match
-      and neither is ``_UNREADABLE`` (the reconcile pass sets
+      and neither is ``None`` or ``_UNREADABLE`` (the reconcile pass sets
       ``state["_active_db_tokenizer"]`` only then), the hint returns ``uvx --python 3.12 --from "memtomem[all]" memtomem config
       set search.tokenizer <tokenizer>`` instead (``config set`` rebuilds on
       every run even when the saved value is unchanged, and ``[all]`` brings
