@@ -947,7 +947,7 @@ class TestActiveRunsCounter:
 
         The exclusion moved in #2105: ``index_path`` no longer holds
         ``_index_lock`` for its run, so what parks the stream here is the
-        file's L2 sidecar — specifically ``async_file_lock``'s layer-1
+        file's L2 sidecar — specifically ``async_noncreating_file_lock``'s layer-1
         in-process guard on ``.notes.md.lock``, which the bulk run now takes
         per file. The pinned property is unchanged: no two indexers work one
         file at the same time.
@@ -3072,14 +3072,17 @@ class TestIndexFile:
 
         attempted = asyncio.Event()
         sidecar = atomic_mod.async_file_lock
+        engine_acquire = atomic_mod.async_noncreating_file_lock
 
         @contextlib.asynccontextmanager
         async def observe_sidecar(key, *, timeout):
+            # The engine's first adjacent acquire comes after the observed L3
+            # wait: the fast path took L3 because the directory was missing.
             attempted.set()
-            async with sidecar(key, timeout=timeout):
-                yield
+            async with engine_acquire(key, timeout=timeout) as held:
+                yield held
 
-        monkeypatch.setattr(atomic_mod, "async_file_lock", observe_sidecar)
+        monkeypatch.setattr(atomic_mod, "async_noncreating_file_lock", observe_sidecar)
         async with contextlib.AsyncExitStack() as writer:
             async with engine._index_lock:
                 monkeypatch.setattr(engine._index_lock, "acquire", signal_wait)
@@ -3128,6 +3131,15 @@ class TestIndexFile:
 
         monkeypatch.setattr(components.storage, "source_hold_snapshot", blocking_snapshot)
 
+        reads: list[Path] = []
+        real_read = engine_mod._read_source_bytes
+
+        def counting_read(source, *args, **kwargs):
+            reads.append(Path(source))
+            return real_read(source, *args, **kwargs)
+
+        monkeypatch.setattr(engine_mod, "_read_source_bytes", counting_read)
+
         task = asyncio.create_task(engine.index_file(path))
         await asyncio.wait_for(entered_snapshot.wait(), 5)
 
@@ -3145,6 +3157,7 @@ class TestIndexFile:
             # The match tells the engine's refusal from ``wait_for``'s own timeout.
             with pytest.raises(TimeoutError, match="became present while indexing without"):
                 await asyncio.wait_for(task, 5)
+            assert reads == []
             assert await components.storage.list_chunks_by_source(path) == []
 
         # Retrying once the writer releases the sidecar indexes the file under L2.
@@ -4031,14 +4044,14 @@ class TestBulkSymlinkedLeaf:
 
         lock_paths: list[Path] = []
         detached_for: list[Path] = []
-        real = atomic_mod.async_file_lock
+        real = atomic_mod.async_noncreating_file_lock
         real_detached = atomic_mod.async_detached_source_lock
 
         @contextlib.asynccontextmanager
         async def spy(lock_path, *, timeout):
             lock_paths.append(Path(lock_path))
-            async with real(lock_path, timeout=timeout):
-                yield
+            async with real(lock_path, timeout=timeout) as held:
+                yield held
 
         @contextlib.asynccontextmanager
         async def spy_detached(data_path, *, timeout):
@@ -4046,7 +4059,7 @@ class TestBulkSymlinkedLeaf:
             async with real_detached(data_path, timeout=timeout):
                 yield
 
-        monkeypatch.setattr(atomic_mod, "async_file_lock", spy)
+        monkeypatch.setattr(atomic_mod, "async_noncreating_file_lock", spy)
         monkeypatch.setattr(atomic_mod, "async_detached_source_lock", spy_detached)
         stats = await engine.index_path(memory_dir, recursive=True)
 

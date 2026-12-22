@@ -13,6 +13,7 @@ one draw of a random field).
 from __future__ import annotations
 
 import asyncio
+import importlib.metadata
 import json
 import logging
 import sys
@@ -154,14 +155,27 @@ class TestBlocked:
 
 
 class TestUnchecked:
-    def test_a_date_that_never_comes_is_unchecked(self, wired):
+    def test_a_date_that_never_comes_is_unchecked(self, wired, caplog):
         sid = _insert(wired, NEVER)
 
         got = _error(wired, sid)
 
         assert got.startswith("unchecked: CroniterBadDateError: "), got
-        due = asyncio.run(wired.schedule_list_due(BASE + timedelta(days=1)))
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger=schedules_mod.__name__):
+            due = asyncio.run(wired.schedule_list_due(BASE + timedelta(days=1)))
         assert sid not in [d["id"] for d in due]
+        # The expression parses, so the skip is logged as no next slot, never as
+        # an invalid expression, and without the traceback of the catch-all.
+        records = [r for r in caplog.records if r.name == schedules_mod.__name__]
+        assert len(records) == 1, [r.getMessage() for r in records]
+        assert (
+            records[0]
+            .getMessage()
+            .startswith(f"schedule {sid}: no next slot for '{NEVER}' from last_run_at ")
+        ), records[0].getMessage()
+        assert records[0].levelno == logging.WARNING
+        assert records[0].exc_info is None
 
     @pytest.mark.parametrize("expr", [RANDOM, RARE])
     def test_a_random_field_is_never_reported_blocked(self, wired, expr):
@@ -187,10 +201,11 @@ class TestUnchecked:
         assert calls["n"] == 1
 
     def test_a_date_out_of_range_is_unchecked_and_skips_only_its_row(self, wired, caplog):
-        # The timestamp parses; croniter's next slot does not fit a datetime,
-        # and neither of the due scan's named catches covers what it raises
-        # (#3440): OverflowError on macOS and Linux, OSError (errno 22) on
-        # Windows, where datetime.fromtimestamp fails that way.
+        # The timestamp parses; croniter's next slot does not fit a datetime
+        # (#3440). On Windows datetime.fromtimestamp fails with OSError (errno
+        # 22). Elsewhere croniter 8 reports the exhausted search as
+        # CroniterBadDateError; earlier versions let OverflowError through.
+        # Either way the row is unchecked and the due scan logs no next slot.
         sid = _insert(wired, VALID)
         _set_last_run_at(wired, sid, "9999-12-31T23:59:30+00:00")
         good = _insert(wired, VALID)
@@ -199,7 +214,13 @@ class TestUnchecked:
         with caplog.at_level(logging.WARNING, logger="memtomem.storage.mixins.schedules"):
             due = asyncio.run(wired.schedule_list_due(BASE + timedelta(days=1)))
 
-        expected = "OSError" if sys.platform == "win32" else "OverflowError"
+        croniter_major = int(importlib.metadata.version("croniter").split(".")[0])
+        if sys.platform == "win32":
+            expected = "OSError"
+        elif croniter_major >= 8:
+            expected = "CroniterBadDateError"
+        else:
+            expected = "OverflowError"
         assert got.startswith(f"unchecked: {expected}: "), got
         assert [d["id"] for d in due] == [good]
         assert [r.getMessage() for r in caplog.records] == [

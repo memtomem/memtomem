@@ -2370,6 +2370,7 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
         db_path = cfg.storage.sqlite_path.expanduser()
         exists = db_path.exists()
     except (ConfigError, OSError, RuntimeError, ValueError) as exc:
+        state.pop("_active_db_tokenizer", None)
         click.secho(
             f"  Could not verify the saved index settings ({type(exc).__name__}). "
             "Check the configuration before rebuilding the keyword index.",
@@ -2390,13 +2391,23 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
         )
 
     effective = cfg.search.tokenizer
-    if exists:
-        state["_active_db_tokenizer"] = effective
-    if not exists or before == (str(db_path), effective):
+    if not exists:
+        state.pop("_active_db_tokenizer", None)
         return
 
     config_after = _config_file_bytes(_override_path)
-    if _UNREADABLE in (config_before, config_after) or config_after != config_before:
+    config_changed = _UNREADABLE in (config_before, config_after) or config_after != config_before
+    if config_changed:
+        # Another process changed or broke config.json while init waited, so do
+        # not emit a ``config set search.tokenizer`` uvx hint that would
+        # overwrite it; fall back to the plain reinstall hint (#4305).
+        state.pop("_active_db_tokenizer", None)
+    else:
+        state["_active_db_tokenizer"] = effective
+    if before == (str(db_path), effective):
+        return
+
+    if config_changed:
         retry = _cli_command(state, f"config set search.tokenizer {state['tokenizer']}")
         show = _cli_command(state, "config show")
         click.secho(
@@ -2447,10 +2458,22 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
             f"      1. {_cli_command(state, 'embedding-reset --mode apply-current')}",
             fg="yellow",
         )
+        saved = state["tokenizer"]
         click.secho(
-            f"      2. {_cli_command(state, f'config set search.tokenizer {effective}')}",
+            f"      2. {_cli_command(state, f'config set search.tokenizer {saved}')}",
             fg="yellow",
         )
+        if saved != effective:
+            click.secho(
+                "      "
+                + _tokenizer_override_note(
+                    saved,
+                    effective,
+                    is_uvx=_extra_hint_target(state) == "uvx",
+                    action="Step 2",
+                ),
+                fg="yellow",
+            )
 
 
 # Canonical hint prefix. ``_extra_hint_target`` picks the environment and
@@ -2705,10 +2728,37 @@ def _cli_command(state: dict | None, subcommand: str) -> str:
     return f"mm {subcommand}"
 
 
+def _tokenizer_override_note(
+    saved: str,
+    effective: str,
+    *,
+    is_uvx: bool,
+    action: str,
+) -> str:
+    """Explain an active tokenizer override alongside a recovery command."""
+    korean_note = (
+        "a kiwipiepy result also needs the korean extra installed (included by this uvx command)."
+        if is_uvx
+        else "a kiwipiepy result also needs the korean extra installed."
+    )
+    return (
+        f"Saved search.tokenizer is {saved}, overridden by effective {effective}. "
+        f"{action} keeps {saved}; the index rebuilt follows whichever value is in effect "
+        f"when it runs (the override {effective} if still set, otherwise {saved}), and "
+        f"{korean_note}"
+    )
+
+
 def _fts_fallback_recovery_step(state: dict | None, effective: str) -> str:
     """Actionable follow-up printed when an init-time FTS rebuild falls back."""
+    is_uvx = _extra_hint_target(state) == "uvx"
+    saved = (state or {}).get("tokenizer") or effective
+    if saved != effective:
+        cmd = _cli_command(state, f"config set search.tokenizer {saved}")
+        note = _tokenizer_override_note(saved, effective, is_uvx=is_uvx, action="This command")
+        return f"Run '{cmd}'. {note}"
     cmd = _cli_command(state, f"config set search.tokenizer {effective}")
-    if _extra_hint_target(state) == "uvx":
+    if is_uvx:
         return f"Run '{cmd}' for a {effective} index."
     return f"Install it and run '{cmd}' for a {effective} index."
 
@@ -2742,9 +2792,11 @@ def _extra_install_hint(extras: list[str], state: dict | None = None) -> str:
     - ``uvx`` run → ``uvx --python 3.12 --from "memtomem[all]" memtomem
       init`` (see :func:`_uvx_extra_prefix`), with ``--non-interactive
       <same options>`` when ``state["non_interactive"]`` is set so a scripted
-      caller is not sent into the wizard. When ``korean`` is missing and the
-      active database already exists under a non-``unicode61`` tokenizer, the
-      hint returns ``uvx --python 3.12 --from "memtomem[all]" memtomem config
+      caller is not sent into the wizard. When ``korean`` is missing, the
+      active database already exists under a non-``unicode61`` tokenizer, and
+      the config.json snapshots before and after the optional reset check match
+      and neither is ``_UNREADABLE`` (the reconcile pass sets
+      ``state["_active_db_tokenizer"]`` only then), the hint returns ``uvx --python 3.12 --from "memtomem[all]" memtomem config
       set search.tokenizer <tokenizer>`` instead (``config set`` rebuilds on
       every run even when the saved value is unchanged, and ``[all]`` brings
       any other missing extras along). The run's own arguments are not echoed;
@@ -2764,7 +2816,8 @@ def _extra_install_hint(extras: list[str], state: dict | None = None) -> str:
     if target == "uvx":
         active_tok = (state or {}).get("_active_db_tokenizer")
         if active_tok and active_tok != "unicode61" and "korean" in extras:
-            return _cli_command(state, f"config set search.tokenizer {active_tok}")
+            saved = (state or {}).get("tokenizer") or active_tok
+            return _cli_command(state, f"config set search.tokenizer {saved}")
         rerun = " --non-interactive <same options>" if (state or {}).get("non_interactive") else ""
         return f"{_uvx_extra_prefix()} memtomem init{rerun}"
     if target in ("workspace", "project"):
@@ -3426,6 +3479,20 @@ def _emit_missing_extras_warning(
     elif "web" in missing:
         click.echo("      'mm web' will fail to start while it is missing.")
     click.echo(f"      → {_extra_install_hint(missing, state)}")
+    if _extra_hint_target(state) == "uvx" and "korean" in missing:
+        active_tok = state.get("_active_db_tokenizer")
+        saved = state.get("tokenizer")
+        if active_tok and active_tok != "unicode61" and saved and saved != active_tok:
+            click.secho(
+                "      "
+                + _tokenizer_override_note(
+                    saved,
+                    active_tok,
+                    is_uvx=True,
+                    action="The command above",
+                ),
+                fg="yellow",
+            )
 
 
 def _emit_remote_inference_summary(config_path: Path, *, to_stderr: bool) -> None:

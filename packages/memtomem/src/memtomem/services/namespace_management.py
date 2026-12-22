@@ -24,7 +24,7 @@ from memtomem._runtime_paths import RuntimeDirValidationError
 from memtomem.context._atomic import (
     async_detached_source_lock,
     async_existing_memory_file_lock,
-    async_file_lock,
+    async_noncreating_file_lock,
     ordered_detached_sources,
     memory_lock_path,
 )
@@ -167,6 +167,7 @@ async def _coordinated_mutation(
             break
         planned_sources = _lockable_sources(candidates)
         retarget = False
+        degraded = False
 
         try:
             async with AsyncExitStack() as stack:
@@ -192,10 +193,16 @@ async def _coordinated_mutation(
                             await stack.enter_async_context(
                                 async_existing_memory_file_lock(src, timeout=remaining)
                             )
-                        else:
-                            await stack.enter_async_context(
-                                async_file_lock(memory_lock_path(src), timeout=remaining)
-                            )
+                        elif not await stack.enter_async_context(
+                            async_noncreating_file_lock(memory_lock_path(src), timeout=remaining)
+                        ):
+                            # Its directory went away after ``_lockable_sources``
+                            # looked (#4037). Nothing is applied under an
+                            # incomplete lock set: release it and re-plan from
+                            # reloaded candidates, which may include this source
+                            # again if its directory is back.
+                            degraded = True
+                            break
                 except TimeoutError as exc:
                     raise _busy_error() from exc
                 except OSError as exc:
@@ -206,23 +213,36 @@ async def _coordinated_mutation(
                     )
                     raise _lock_error(exc, fallback) from exc
 
-                # This is the authoritative snapshot. Candidate changes on
-                # already-held sources are safe; a newly seen source requires
-                # releasing and acquiring the expanded sorted lock set.
-                current = await load_candidates()
-                candidates = current
-                if not _lockable_sources(current).issubset(planned_sources):
-                    retarget = True
-                else:
-                    try:
-                        return await apply(current)
-                    except NamespaceMutationBusyError:
-                        # An uncoordinated/raw SQL writer may have changed the
-                        # rows between the service snapshot and storage CAS.
-                        # The raw transaction rolled back, so re-snapshot.
+                if not degraded:
+                    # This is the authoritative snapshot. Candidate changes on
+                    # already-held sources are safe; a newly seen source requires
+                    # releasing and acquiring the expanded sorted lock set.
+                    current = await load_candidates()
+                    candidates = current
+                    if not _lockable_sources(current).issubset(planned_sources):
                         retarget = True
+                    else:
+                        try:
+                            return await apply(current)
+                        except NamespaceMutationBusyError:
+                            # An uncoordinated/raw SQL writer may have changed the
+                            # rows between the service snapshot and storage CAS.
+                            # The raw transaction rolled back, so re-snapshot.
+                            retarget = True
         except (TimeoutError, TransactionOwnedError) as exc:
             raise _busy_error() from exc
+
+        if degraded:
+            # The stack is left, so no lock is held. Re-plan only when another
+            # attempt may start: the reload waits on storage, and a busy answer
+            # already settled should not wait for it.
+            if attempt + 1 >= _MAX_RETARGET_ATTEMPTS or deadline - time.monotonic() <= 0:
+                break
+            try:
+                candidates = await load_candidates()
+            except TransactionOwnedError as exc:
+                raise _busy_error() from exc
+            continue
 
         if retarget:
             continue

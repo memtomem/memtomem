@@ -673,6 +673,27 @@ async def test_a_store_that_cannot_record_still_retries_in_memory(stack, caplog)
     assert "Could not record 1 deferred edit(s)" in caplog.text
 
 
+async def test_stat_error_timeout_is_not_logged_as_lock_contention(stack, caplog):
+    comp, mem_dir = stack
+    note = mem_dir / "note.md"
+    err = engine_module._unverified_missing_without_file_lock(note)
+    err.__cause__ = PermissionError(errno.EACCES, "denied", str(note))
+
+    watcher = _watcher(comp)
+    with (
+        caplog.at_level(logging.WARNING, logger="memtomem.indexing.watcher"),
+        mock.patch.object(comp.index_engine, "index_file", side_effect=err),
+    ):
+        await watcher.start()
+        _edit(watcher, note, "new-marker")
+        await _deferred(watcher, note)
+        await watcher.stop()
+
+    assert "file locked by another writer" not in caplog.text
+    assert "Source could not be verified missing without file lock" in caplog.text
+    assert "denied" in caplog.text
+
+
 async def test_each_replay_runs_when_the_other_cannot(stack):
     comp, mem_dir = stack
     deferred, checked = mem_dir / "deferred.md", mem_dir / "checked.md"
