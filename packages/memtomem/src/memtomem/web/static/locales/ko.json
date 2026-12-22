@@ -1826,7 +1826,7 @@
   "settings.config.guide.embedding.item.provider.label": "제공자",
   "settings.config.guide.embedding.item.provider.text": "none은 모델 없이 BM25 키워드 검색만 사용합니다. onnx는 이 컴퓨터에서 실행하며 기본 모델은 multilingual-e5-small입니다. ollama(기본 로컬 서버, 무료)와 openai(클라우드, 유료)는 메모 본문과 검색어를 Base URL로 지정한 서버에 보냅니다. openai의 기본 전송 대상은 OpenAI API(api.openai.com)입니다.",
   "settings.config.guide.embedding.item.model.label": "모델",
-  "settings.config.guide.embedding.item.model.text": "multilingual-e5-small(384차원, 다국어, ONNX 기본값), bge-m3(1024차원, 다국어), nomic-embed-text(768차원, 영어 최적화) 등. 제공자와 일치해야 합니다.",
+  "settings.config.guide.embedding.item.model.text": "multilingual-e5-small(384차원, 다국어, ONNX 기본값), bge-m3(1024차원, 다국어), embeddinggemma-2(768차원, 다국어, ONNX), nomic-embed-text(768차원, 영어 최적화) 등. 제공자와 일치해야 합니다.",
   "settings.config.guide.embedding.item.dimension.label": "차원",
   "settings.config.guide.embedding.item.dimension.text": "벡터 차원은 모델의 출력 차원과 같아야 합니다. 값을 바꾸면 전체 데이터를 다시 색인해야 합니다.",
   "settings.config.guide.embedding.item.base_url.label": "기본 URL",

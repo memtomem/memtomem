@@ -499,7 +499,9 @@ To resolve it, pick **one** of:
   Revert keeps `embedding.onnx_variant` and `embedding.onnx_artifact_path`
   from the running config. When the database holds vectors, revert refuses
   without changing the runtime unless the stored policy records that same
-  variant and artifact. A policy with no variant recorded counts as `fp32`. To
+  variant and artifact. A policy with no variant recorded counts as `fp32`.
+  For `embeddinggemma-2` the whole recorded policy must match: model revision,
+  tokenizer, prompts and token cap. To
   proceed, set `onnx_variant` (and its artifact path) to what the store was
   built with, or reset with `apply_current` and re-index. An empty database
   instead records the policy the revert runs. Revert also refuses when another
@@ -1851,6 +1853,11 @@ oversized query-side input, such as a search query, is truncated with a warning.
 The E5 defaults are 384 body tokens, 96 description tokens, soft target 320,
 minimum 96, overlap 0, two inference threads, batch four, and CPU arena off.
 Changing from BGE-M3 requires a separate 384-dimensional index and reindexing.
+
+`embeddinggemma-2` is an opt-in alternative (768 dimensions, `fp32` only). It is
+also loaded from a pinned, checksummed revision. Queries get the prefix
+`task: search result | query: ` and documents `title: none | text: `. Input over
+`max_sequence_tokens` is truncated with a warning.
 
 ONNX model names are matched without regard to case, and a short alias and its
 full id (`multilingual-e5-small` and `intfloat/multilingual-e5-small`, `bge-m3`

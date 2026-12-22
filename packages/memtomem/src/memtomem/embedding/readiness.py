@@ -75,6 +75,12 @@ from typing import NamedTuple
 # Re-exported for backwards compatibility with the readiness endpoint
 # import site. Source of truth is ``embedding/aliases.py``.
 from memtomem.embedding.aliases import approx_size_mb as approx_size_mb
+from memtomem.embedding.embeddinggemma import (
+    EMBEDDINGGEMMA2_MODEL,
+    EMBEDDINGGEMMA2_REVISION,
+    EMBEDDINGGEMMA2_SHA256,
+    is_embeddinggemma2,
+)
 from memtomem.embedding.fastembed_cache import fastembed_offline
 from memtomem.embedding.gte_reranker import GTE_MULTILINGUAL_RERANKER, GTE_REVISION, GTE_SHA256
 
@@ -148,6 +154,13 @@ def _pinned_spec(model_id: str) -> _CacheSpec | None:
         return _CacheSpec(
             MINILM_REPO, MINILM_REVISION, ("model.onnx",), markers=_PINNED_MARKER_FILES
         )
+    if is_embeddinggemma2(model_id):
+        return _CacheSpec(
+            EMBEDDINGGEMMA2_MODEL,
+            EMBEDDINGGEMMA2_REVISION,
+            tuple(EMBEDDINGGEMMA2_SHA256),
+            markers=(),
+        )
     if model_id.lower() == GTE_MULTILINGUAL_RERANKER:
         return _CacheSpec(GTE_MULTILINGUAL_RERANKER, GTE_REVISION, tuple(GTE_SHA256), markers=())
     return None
@@ -218,7 +231,7 @@ def model_snapshot_present(cache_dir: Path, model_id: str) -> bool:
     """Return True iff a complete fastembed snapshot for ``model_id`` exists.
 
     Resolves the repository, revision and model files the loader will use:
-    the pinned ones for E5, MiniLM and the multilingual GTE reranker, else
+    the pinned ones for E5, MiniLM, EmbeddingGemma 2 and the GTE reranker, else
     fastembed's catalog entry (``sources.hf``, ``model_file``,
     ``additional_files``), else the model id with a flat or nested
     ``model.onnx``. With ``HF_HUB_OFFLINE`` set, a catalog model is also
