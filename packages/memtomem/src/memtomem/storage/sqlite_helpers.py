@@ -90,6 +90,16 @@ def resolve_path(p: Path) -> Path:
         return Path(os.path.realpath(p))
 
 
+def same_resolution(first: PurePath, second: PurePath) -> bool:
+    """Whether two resolutions of a path name the same entry, letter case included.
+
+    ``PureWindowsPath`` equality ignores case, but a case-sensitive Windows
+    directory holds ``a.md`` and ``A.md`` as two files (#4251, #4300). Comparing
+    ``parts`` keeps case there and agrees with ``Path`` equality on POSIX.
+    """
+    return first.parts == second.parts
+
+
 def open_storage_db_path(
     storage: object | None,
     configured_path: str | Path,

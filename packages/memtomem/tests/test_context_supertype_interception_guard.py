@@ -936,6 +936,41 @@ INTERCEPT_SITES: dict[tuple[str, str, tuple[str, ...], int], _Row] = {
         "Broad OSError after the SwapRecoveryError arm in the same try.",
     ),
     ("cli/context_settings_cmd.py", "_is_within", ("OSError",), 0): (_U, "no_recovery_callee", _RO),
+    ("cli/context_cmd.py", "_memory_migrate_run._refuse_unmovable", ("OSError",), 0): (
+        _U,
+        "no_recovery_callee",
+        "Path check of a memory file, reported as a CLI error; " + _NONSKILL,
+    ),
+    ("cli/context_cmd.py", "_memory_migrate_run", ("OSError",), 0): (
+        _U,
+        "no_recovery_callee",
+        "Preflight read of a memory file, reported as a CLI error; " + _NONSKILL,
+    ),
+    ("cli/context_cmd.py", "_memory_migrate_run", ("OSError",), 1): (
+        _U,
+        "no_recovery_callee",
+        "Creation of the memory tier directory, reported as a CLI error; " + _NONSKILL,
+    ),
+    ("cli/context_cmd.py", "_memory_migrate_run", ("OSError",), 2): (
+        _U,
+        "no_recovery_callee",
+        "Memory lock acquisition, reported as a CLI error; " + _NONSKILL,
+    ),
+    ("cli/context_cmd.py", "_memory_migrate_run", ("ClickException",), 0): (
+        _U,
+        "no_recovery_callee",
+        "Prints the batch state and re-raises; " + _NONSKILL,
+    ),
+    ("cli/context_cmd.py", "_memory_migrate_run", ("OSError",), 3): (
+        _U,
+        "no_recovery_callee",
+        "Read of a memory file, reported as a CLI error; " + _NONSKILL,
+    ),
+    ("cli/context_cmd.py", "_memory_migrate_run", ("OSError",), 4): (
+        _U,
+        "no_recovery_callee",
+        "No-replace move of a memory file, reported as a CLI error; " + _NONSKILL,
+    ),
     ("cli/context_cmd.py", "_memory_migrate_run", ("Exception",), 0): (
         _U,
         "no_recovery_callee",
@@ -944,7 +979,7 @@ INTERCEPT_SITES: dict[tuple[str, str, tuple[str, ...], int], _Row] = {
     ("cli/context_cmd.py", "_memory_migrate_run", ("Exception",), 1): (
         _U,
         "no_recovery_callee",
-        "Compensating shutil.move revert of the memory migrate; " + _NONSKILL,
+        "Compensating no-replace move back of the memory migrate; " + _NONSKILL,
     ),
     ("cli/context_cmd.py", "rescan_cmd", ("OSError",), 0): (_U, "no_recovery_callee", _RO),
     ("cli/context_cmd.py", "seed_validation_cmd", ("SwapRecoveryError",), 0): (
@@ -1364,6 +1399,16 @@ INTERCEPT_SITES: dict[tuple[str, str, tuple[str, ...], int], _Row] = {
     ),
     # ── context/migrate.py (flat→dir migrate; migrate_scope's transfer is a
     #    different function, not these tries) ─────────────────────────────
+    ("context/migrate.py", "move_file_no_replace", ("OSError",), 0): (
+        _U,
+        "no_recovery_callee",
+        "Errno of one rename: occupied, cross-device, or re-raised; " + _NONSKILL,
+    ),
+    ("context/migrate.py", "move_file_no_replace", ("BaseException",), 0): (
+        _U,
+        "no_recovery_callee",
+        "Puts the source back after a failed promote and re-raises; " + _NONSKILL,
+    ),
     ("context/migrate.py", "migrate_one", ("OSError",), 0): (
         _U,
         "no_recovery_callee",

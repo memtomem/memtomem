@@ -62,7 +62,8 @@ from memtomem.source_provenance import UPLOAD_DIR
 from memtomem.storage.sqlite_helpers import is_under_any_root as _is_under_any_root
 from memtomem.storage.sqlite_helpers import leaf_names_own_key, norm_path, own_leaf_key
 from memtomem.storage.sqlite_helpers import resolves_under_any_root as _resolves_under_any_root
-from memtomem.storage.sqlite_helpers import resolve_path, root_relative_path
+from memtomem.storage.sqlite_helpers import resolve_path
+from memtomem.storage.sqlite_helpers import same_resolution as _same_resolution
 from memtomem.storage.orphan_detect import RetainRule
 from memtomem.tools.entity_sync import sync_entities_for_chunks
 from memtomem.tools.memory_writer import (
@@ -299,16 +300,6 @@ def _decision_path(file_path: Path) -> Path:
         return resolve_path(file_path)
     except OSError:
         return file_path
-
-
-def _same_resolution(first: Path, second: Path) -> bool:
-    """Whether two resolutions of a source name the same path, letter case included.
-
-    ``PureWindowsPath`` equality ignores case, but a case-sensitive Windows
-    directory holds ``a.md`` and ``A.md`` as two files (#4251). Comparing the
-    parts keeps case there and is ``Path`` equality on POSIX.
-    """
-    return first.parts == second.parts
 
 
 def _require_same_source(file_path: Path, source_key: str) -> None:

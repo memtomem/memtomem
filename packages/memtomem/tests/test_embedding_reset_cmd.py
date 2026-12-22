@@ -468,3 +468,122 @@ def test_a_file_uri_store_is_refused_without_a_traceback(home, runner: CliRunner
     assert FILE_URI_STORE_REFUSAL in result.output
     assert "Hint: check the active configuration with `mm config show`" in result.output
     assert not (home / "file:literal.db").exists()
+
+
+# ── #4325: a rejected [embedding] section is not a reset target ──────────────
+
+
+def _reject_embedding(home, layer: str, **config: object) -> str:
+    """Make *layer* carry an E5 section with the wrong dimension; return its label."""
+    bad = {"embedding": {"provider": "onnx", "model": _E5, "dimension": 1024}}
+    root = home / ".memtomem"
+    root.mkdir(parents=True, exist_ok=True)
+    if layer == "config.json":
+        (root / "config.json").write_text(json.dumps({**config, **bad}), encoding="utf-8")
+        return "config.json"
+    (root / "config.d").mkdir()
+    (root / "config.d" / "10-embedding.json").write_text(json.dumps(bad), encoding="utf-8")
+    good = {"embedding": {**bad["embedding"], "dimension": 384}}
+    (root / "config.json").write_text(json.dumps({**config, **good}), encoding="utf-8")
+    return "config.d/10-embedding.json"
+
+
+def _meta(db_path) -> list[tuple[str, str]]:
+    with sqlite3.connect(db_path) as db:
+        return db.execute("SELECT * FROM _memtomem_meta ORDER BY key").fetchall()
+
+
+@pytest.mark.parametrize("layer", ["config.json", "config.d"])
+def test_apply_current_refuses_a_rejected_embedding_section(
+    home, runner: CliRunner, layer: str
+) -> None:
+    """``--yes`` used to reset to what was left without the section, vectors included.
+
+    The ``config.d`` case has a valid ``config.json`` on top: a destructive
+    reset has nothing to compare the effective values with, so any rejected
+    embedding layer stops it.
+    """
+    db_path = home / ".memtomem" / "memtomem.db"
+    db_path.parent.mkdir(parents=True)
+    _stamp_1024(db_path, content="chunk")
+    label = _reject_embedding(home, layer)
+    before = _meta(db_path)
+    assert _counts(db_path) == (1, 1)
+
+    result = runner.invoke(cli, ["embedding-reset", "--mode", "apply-current", "--yes"])
+
+    assert result.exit_code == 1, result.output
+    assert f"[embedding] in {label}" in result.stderr
+    assert "dimension=384" in result.stderr
+    assert "no vectors were deleted" in result.stderr
+    # The generic ConfigError hint names config.json and ``mm init``; neither
+    # repairs a fragment.
+    assert "Hint:" not in result.stderr
+    assert "DB reset to" not in result.output
+    assert _counts(db_path) == (1, 1)
+    assert _meta(db_path) == before
+
+
+def test_apply_current_refuses_before_opening_the_store(home, runner: CliRunner) -> None:
+    _reject_embedding(home, "config.json")
+
+    result = runner.invoke(cli, ["embedding-reset", "--mode", "apply-current", "--yes"])
+
+    assert result.exit_code == 1, result.output
+    assert not (home / ".memtomem" / "memtomem.db").exists()
+
+
+def test_apply_current_works_again_once_the_section_is_fixed(home, runner: CliRunner) -> None:
+    db_path = home / ".memtomem" / "memtomem.db"
+    db_path.parent.mkdir(parents=True)
+    _stamp_1024(db_path, content="chunk")
+    _reject_embedding(home, "config.json")
+    apply = ["embedding-reset", "--mode", "apply-current", "--yes"]
+    assert runner.invoke(cli, apply).exit_code == 1
+    _switch_config(home, db_path)
+
+    result = runner.invoke(cli, apply)
+
+    assert result.exit_code == 0, result.output
+    assert f"DB reset to onnx/{_E5} (384d)" in result.output
+
+
+def test_another_rejected_section_does_not_block_the_reset(home, runner: CliRunner) -> None:
+    from memtomem.config_signature import build_fresh_config
+
+    db_path = home / ".memtomem" / "memtomem.db"
+    db_path.parent.mkdir(parents=True)
+    _stamp_1024(db_path, content="chunk")
+    _switch_config(home, db_path)
+    path = home / ".memtomem" / "config.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    path.write_text(json.dumps({**data, "search": {"cache_ttl": "invalid"}}), encoding="utf-8")
+    cfg = build_fresh_config(migrate=False, strict_overrides=False)
+    assert [entry.section for entry in cfg.load_diagnostics] == ["search"]
+
+    result = runner.invoke(cli, ["embedding-reset", "--mode", "apply-current", "--yes"])
+
+    assert result.exit_code == 0, result.output
+    assert f"DB reset to onnx/{_E5} (384d)" in result.output
+
+
+@pytest.mark.parametrize("mismatch", [True, False], ids=["mismatch", "no-mismatch"])
+def test_status_reports_the_rejected_section_and_offers_no_reset(
+    home, runner: CliRunner, mismatch: bool
+) -> None:
+    db_path = home / ".memtomem" / "memtomem.db"
+    if mismatch:
+        db_path.parent.mkdir(parents=True)
+        _stamp_1024(db_path, content="chunk")
+    label = _reject_embedding(home, "config.json")
+
+    result = runner.invoke(cli, ["embedding-reset"])
+
+    assert result.exit_code == 0, result.output
+    assert "Embedding Status" in result.stdout
+    assert ("Mismatch detected!" in result.stdout) is mismatch
+    assert f"[embedding] in {label}" in result.stdout
+    assert "dimension=384" in result.stdout
+    assert "--mode apply-current" not in result.stdout
+    assert "in sync" not in result.stdout
+    assert ("--mode revert-to-stored" in result.stdout) is mismatch

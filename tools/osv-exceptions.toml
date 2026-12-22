@@ -93,3 +93,15 @@ id = "PYSEC-2026-4406"
 owner = "memtomem"
 reason = "orjson 3.11.9 (PyPI) has no fixed release yet (3.13.0, the latest, is still affected); pulled transitively only by optional langgraph extra (langchain-memtomem -> langgraph-sdk / langsmith); core memtomem and memtomem[web] neither install nor import orjson; remove when patched orjson releases"
 ignoreUntil = 2027-01-20
+
+# pillow 13.0.0 in uv.lock (onnx/all extras, directly and through fastembed). Published
+# 2026-12-22: an ImageMath integer divide or modulo of INT32_MIN by -1 can crash the
+# process. OSV lists 13.0.0, the latest release, as last_affected.
+# The fix is merged upstream (python-pillow/Pillow#10641) but not released. Remove when
+# uv.lock moves to a pillow release that has it.
+
+[[exceptions]]
+id = "GHSA-rr9w-vmjp-9cg9"
+owner = "memtomem"
+reason = "pillow 13.0.0 (PyPI), the latest release, has no fixed release yet; the flaw is reached only through an ImageMath integer divide or modulo, which neither memtomem nor fastembed calls; memtomem embeds text only; remove when a patched pillow releases"
+ignoreUntil = 2027-01-20

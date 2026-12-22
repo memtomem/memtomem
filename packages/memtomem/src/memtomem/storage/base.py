@@ -304,6 +304,8 @@ class StorageBackend(Protocol):
         new_path: Path,
         new_scope: str,
         new_project_root: Path | None,
+        *,
+        resolved: bool = False,
     ) -> int: ...
 
     # Search
