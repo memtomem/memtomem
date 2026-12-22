@@ -545,7 +545,7 @@ it on, the reasons a session does not join, and stopping a daemon.
 ```bash
 # Setup
 mm init                                # preset picker; `--advanced` opens the full 10-step wizard (b: back, q: quit)
-mm mem init                            # opt this project into project-tier memory: creates .memtomem/memories.local/ and registers it (run from the project root; needs a .git, and refuses unless Git ignores the directory and tracks no filesystem alias of it under .memtomem)
+mm mem init                            # opt this project into project-tier memory: creates .memtomem/memories.local/ and registers it (run from the project root; needs a .git, and refuses unless Git ignores the directory and tracks no spelling alias of it under .memtomem)
 mm mem init --scope project_shared --confirm-project-shared   # same for the shared tier, which needs .git or pyproject.toml (memories written there land in git-tracked files)
 mm mem init --dry-run                  # report the root, tier, registration and .gitignore state without writing (--json for one object)
 mm mem rescan --scope user             # read-only privacy re-scan of stored user-scope chunks (exit 1 on findings)
@@ -833,7 +833,9 @@ that Git ignores the tier. A run for `project_local` runs two Git checks before 
 it asks `git check-ignore` whether the tier directory is ignored (verifying Git's working tree
 is the project root), and checks the Git index (`git --icase-pathspecs ls-files` under
 `.memtomem`) for tracked files under another spelling that aliases the tier directory on the
-filesystem. It stops if either check fails — including when `git check-ignore` succeeds on a
+filesystem (without following links, so Windows 8.3 short names such as
+`MEMTOM~1/memories.local/...` and NTFS junctions pointing to the tier are not covered). It
+stops if either check fails — including when `git check-ignore` succeeds on a
 case-insensitive filesystem while a tracked alias exists, or when Git cannot answer; `--dry-run`
 runs neither Git check, so it can report `ready` for a project where a run stops for either
 reason. A real run that gets as far as registration takes the config lock, so it creates
