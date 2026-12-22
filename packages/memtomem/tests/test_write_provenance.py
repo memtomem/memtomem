@@ -1007,8 +1007,7 @@ class TestImpreciseWritesFlagTheSession:
     async def test_an_append_that_rechunks_earlier_content_marks_the_session(
         self, bm25_only_components
     ):
-        """Appending under a heading a previous session already wrote to
-        merges the two into one chunk with a new id.
+        """Packing sibling sections from two sessions produces a new chunk id.
 
         That id lands in this session's provenance, so its record names
         content it did not author. Attributing precisely would mean
@@ -1020,12 +1019,13 @@ class TestImpreciseWritesFlagTheSession:
         from memtomem.server.tools.memory_crud import mem_add
         from memtomem.server.tools.session import mem_session_end, mem_session_start
 
-        comp, _ = bm25_only_components
+        comp, directory = bm25_only_components
+        (directory / "shared.md").write_text("# Entries\n", encoding="utf-8")
         app = AppContext.from_components(comp)
         ctx = _StubCtx(app)
 
         await mem_session_start(agent_id="alpha", ctx=ctx)  # type: ignore[arg-type]
-        await mem_add(content="ALPHAMARKER", title="Shared", file="shared.md", ctx=ctx)  # type: ignore[arg-type]
+        await mem_add(content="ALPHAMARKER", title="Alpha", file="shared.md", ctx=ctx)  # type: ignore[arg-type]
         await mem_session_end(ctx=ctx)  # type: ignore[arg-type]
 
         await mem_session_start(agent_id="beta", ctx=ctx)  # type: ignore[arg-type]
@@ -1037,7 +1037,7 @@ class TestImpreciseWritesFlagTheSession:
         # the flag matters for same-namespace merges just as much.
         await mem_add(  # type: ignore[arg-type]
             content="BETAMARKER",
-            title="Shared",
+            title="Beta",
             file="shared.md",
             allow_namespace_mix=True,
             ctx=ctx,

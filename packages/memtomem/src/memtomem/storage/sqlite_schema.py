@@ -393,6 +393,14 @@ def create_tables(
         if "duplicate column" not in str(e).lower():
             raise
 
+    # A split chunk may start partway through a section. Leave existing rows
+    # NULL until indexing can read the actual boundaries.
+    try:
+        db.execute("ALTER TABLE chunks ADD COLUMN section_start_line INTEGER")
+    except sqlite3.OperationalError as e:
+        if "duplicate column" not in str(e).lower():
+            raise
+
     db.execute("""
         CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts
         USING fts5(content, source_file, tokenize='unicode61')

@@ -15,6 +15,7 @@ class ChunkOut(BaseModel):
     content: str
     source_file: str
     chunk_type: str
+    section_start_line: int | None = None
     start_line: int
     end_line: int
     heading_hierarchy: list[str]
@@ -90,6 +91,7 @@ def chunk_to_out(chunk) -> ChunkOut:
         redaction_count=meta.redaction_count,
         source_file=str(meta.source_file),
         chunk_type=meta.chunk_type,
+        section_start_line=meta.section_start_line,
         start_line=meta.start_line,
         end_line=meta.end_line,
         heading_hierarchy=list(meta.heading_hierarchy),

@@ -102,6 +102,9 @@ class ChunkMetadata:
     # run. Lives here rather than on ``Chunk`` because merging and splitting
     # rebuild ``Chunk`` objects but carry metadata through ``dataclasses.replace``.
     entry_created_at: datetime | None = None
+    # One-based Markdown section start within source_file, shared by all splits.
+    # None is unknown (including pre-migration rows), never a grouping key.
+    section_start_line: int | None = None
 
 
 def _like_glob_matches(pattern: str, value: str) -> bool:

@@ -12,6 +12,7 @@ import os
 import sqlite3
 import stat as stat_module
 import time
+from collections import Counter
 from collections.abc import (
     Callable,
     Iterable,
@@ -3413,7 +3414,7 @@ class IndexEngine:
         ):
             receipt_policy = digest(
                 {
-                    "version": 2,  # Stored state pins content_hash in place of the chunk body.
+                    "version": 3,  # Re-chunk to populate Markdown section coordinates.
                     # Code identity. Without it a receipt hit returns before
                     # ``chunk_content`` ever runs, so a chunker fix shipped in
                     # a new release would never reach an unchanged source —
@@ -5099,6 +5100,12 @@ def _merge_pair(current: Chunk, nxt: Chunk) -> Chunk:
     new_meta = dataclasses.replace(
         current.metadata,
         heading_hierarchy=hierarchy,
+        # Packing distinct sections gives the result no single occurrence.
+        section_start_line=(
+            current.metadata.section_start_line
+            if current.metadata.section_start_line == nxt.metadata.section_start_line
+            else None
+        ),
         end_line=nxt.metadata.end_line,
         tags=tuple(set(current.metadata.tags) | set(nxt.metadata.tags)),
         # A merged chunk was written when its earliest entry was (ADR-0043 §5).
@@ -5163,6 +5170,24 @@ def _merge_short_chunks(
     if max_tokens <= min_tokens:
         max_tokens = max(min_tokens * 4, 512)
 
+    # A path with multiple pieces can be one split section or repeated
+    # occurrences. Protect both from packing with a neighbour, including a
+    # sibling or preamble that would otherwise swallow the first piece.
+    path_counts = Counter(
+        (c.metadata.source_file, c.metadata.heading_hierarchy)
+        for c in chunks
+        if c.metadata.section_start_line is not None
+    )
+
+    def can_pack(left: Chunk, right: Chunk, *, current_is_short: bool = False) -> bool:
+        a, b = left.metadata, right.metadata
+        if a.section_start_line != b.section_start_line and (
+            path_counts[a.source_file, a.heading_hierarchy] > 1
+            or path_counts[b.source_file, b.heading_hierarchy] > 1
+        ):
+            return False
+        return _can_merge(left, right, current_is_short=current_is_short)
+
     # ---- Pass 1: min enforcement (hierarchy-agnostic) ----
     pass1: list[Chunk] = []
     i = 0
@@ -5172,7 +5197,7 @@ def _merge_short_chunks(
         while (
             cur_tokens < min_tokens
             and i + 1 < len(chunks)
-            and _can_merge(c, chunks[i + 1], current_is_short=True)
+            and can_pack(c, chunks[i + 1], current_is_short=True)
         ):
             nxt = chunks[i + 1]
             nxt_tokens = _estimate_tokens(nxt.content)
@@ -5198,7 +5223,7 @@ def _merge_short_chunks(
         while i < len(pass1):
             c = pass1[i]
             cur_tokens = _estimate_tokens(c.content)
-            while cur_tokens < target_tokens and i + 1 < len(pass1) and _can_merge(c, pass1[i + 1]):
+            while cur_tokens < target_tokens and i + 1 < len(pass1) and can_pack(c, pass1[i + 1]):
                 nxt = pass1[i + 1]
                 merged_tokens = cur_tokens + _estimate_tokens(nxt.content) + 1
                 if merged_tokens > max_tokens:
@@ -5222,7 +5247,7 @@ def _merge_short_chunks(
             # Broken-ceiling rescue (same rationale as Pass 1): if prev was
             # already above max, absorbing the tail orphan is fine.
             within_ceiling = combined <= max_tokens or prev_tokens > max_tokens
-            if within_ceiling and _can_merge(prev, last, current_is_short=True):
+            if within_ceiling and can_pack(prev, last, current_is_short=True):
                 pass2[-2] = _merge_pair(prev, last)
                 pass2.pop()
 
