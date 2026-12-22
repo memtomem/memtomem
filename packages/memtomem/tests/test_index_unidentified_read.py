@@ -1020,10 +1020,21 @@ def test_open_written_refuses_a_plain_parent_it_cannot_confirm(tmp_path, monkeyp
     """Only a confirmed answer is taken: a failed look stays a changed path."""
     a = _parent_replaced_by_a_file(tmp_path)
     key = Path(os.path.realpath(a))
-    monkeypatch.setattr(writer_mod, "_plain_non_directory", lambda dir_fd, name: False)
+    real_stat = os.stat
+    injected = False
+
+    def failing_stat(path, *args, **kwargs):
+        nonlocal injected
+        if kwargs.get("dir_fd") is not None and kwargs.get("follow_symlinks") is False:
+            injected = True
+            raise PermissionError(errno.EACCES, "denied", str(path))
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(writer_mod.os, "stat", failing_stat)
 
     with pytest.raises(writer_mod.SourcePathChangedError):
         writer_mod.open_written(writer_mod.WrittenSource(key, None))
+    assert injected
 
 
 @pytest.mark.parametrize("retained", [False, True], ids=["held", "retained"])
