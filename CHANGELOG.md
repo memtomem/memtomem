@@ -56,6 +56,21 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   missing-source hold on the live file, or store the sibling's text under it. Both checks now
   compare the path with its case kept, and the pass retries as a relink.
 
+- **Moving a memory between tiers no longer replaces a file or follows a link at the
+  destination (#4037).** `mm context memory-migrate` and `mm context migrate memory` checked the
+  destination before they waited for their locks, and only for a file that exists. A file created
+  there during the wait was replaced, and a dangling symbolic link was followed, so the note could
+  land inside an `indexing.read_only_memory_dirs` root. If the database update then failed, putting
+  the note back replaced a file created at its old name. Both moves now fail when the name is
+  taken, and the plan is checked again after the confirmation prompt, once the locks are held, and
+  before each file. A batch that no longer passes once the locks are held moves nothing. Also:
+  - A note under a read-only root, or a move into one, is refused. It used to be moved.
+  - A source deleted or replaced by a link during the wait, and a lock that cannot be taken, end in
+    a message instead of a traceback or a moved link.
+  - After a move between two volumes, an entry left behind by the clean-up is named.
+  - A move from or to a volume with no rename that refuses to replace a file is refused. ExFAT and
+    FAT32 on macOS are such volumes; the move used to work there.
+
 - **A lock file that is a symbolic link is refused instead of followed (part of #4037).** When
   memtomem created a lock file it was about to take (the `.<name>.lock` beside a memory file,
   for example) and a symbolic link was already at that name, it followed the link: it created
