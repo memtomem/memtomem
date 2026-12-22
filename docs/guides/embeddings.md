@@ -2,7 +2,7 @@
 
 By default, memtomem uses **BM25-only mode** (provider `none`) for keyword search. To search by meaning as well, enable embeddings. Hybrid search combines **dense** semantic matches with BM25 results.
 
-Choose **ONNX** to run locally without a server, **Ollama** for a local server, or **OpenAI** for a cloud service. Set the provider, model, and vector dimension together. The dimension is **not auto-detected**, and a mismatch causes indexing errors. The ONNX default is the exception. Setting `provider=onnx` without a model selects `multilingual-e5-small` and sets the dimension to 384.
+Choose **ONNX** to run locally without a server, **Ollama** for a local server, or **OpenAI** for a cloud service. Set the provider, model, and vector dimension together. The dimension is **not auto-detected**, and a mismatch causes indexing errors. Two ONNX models are exceptions. Setting `provider=onnx` without a model selects `multilingual-e5-small` and sets the dimension to 384, and selecting `embeddinggemma-2` without a dimension sets it to 768. An explicit dimension that does not match the model is refused.
 
 ## Which provider should I choose?
 
@@ -13,7 +13,7 @@ By default, memtomem uses keyword search without an embedding model or server. T
 - **Want the smallest English-only download?** → **ONNX** with `all-MiniLM-L6-v2` (~90 MB) or `bge-small-en-v1.5` (~67 MB).
 - **Already run an Ollama server?** → **Ollama** with `nomic-embed-text`, to reuse that daemon instead of embedding in-process.
 - **Want cloud accuracy with no local compute?** → **OpenAI** with `text-embedding-3-small` (needs an API key; text is sent to OpenAI).
-- **Multilingual with a larger model?** → **`bge-m3`** on ONNX or Ollama (1024-dim; ~2.3 GB on ONNX).
+- **Multilingual with a larger model?** → **`bge-m3`** on ONNX or Ollama (1024-dim; ~2.3 GB on ONNX), or **`embeddinggemma-2`** on ONNX (768-dim; ~1.1 GB).
 
 BM25 first looks for chunks that match every term in your query. If it finds any, it excludes partial matches. You might miss an older decision if the newer note uses different wording. Try fewer terms that appear in both notes, or enable embeddings to search by meaning.
 
@@ -27,6 +27,7 @@ Switch any time with `mm init` (interactive) or `mm embedding-reset` (handles th
 | `all-MiniLM-L6-v2` | ONNX | 384 | Quick local English dense search, tiny (~90 MB) |
 | `bge-small-en-v1.5` | ONNX | 384 | Better English accuracy (~67 MB) |
 | `bge-m3` | ONNX / Ollama | 1024 | Multilingual (KR/EN/JP/CN), highest accuracy |
+| `embeddinggemma-2` | ONNX | 768 | Multilingual (100+ languages); about half the download of `bge-m3` (~1.1 GB) |
 | `nomic-embed-text` | Ollama | 768 | General English, lightweight, no GPU |
 | `text-embedding-3-small` | OpenAI | 1536 | Cloud-based, no GPU needed |
 | `text-embedding-3-large` | OpenAI | 3072 | Best accuracy |
@@ -122,6 +123,25 @@ export MEMTOMEM_EMBEDDING__DIMENSION=1024
 ```
 
 > **Note:** `bge-m3` is ~2.3 GB on disk — a substantial download, and much larger than the Ollama models below. For lightweight English-only search, use `all-MiniLM-L6-v2` or `bge-small-en-v1.5`.
+
+[EmbeddingGemma 2](https://huggingface.co/google/embeddinggemma-2) is a smaller
+download than `bge-m3`:
+
+```bash
+export MEMTOMEM_EMBEDDING__MODEL=embeddinggemma-2
+export MEMTOMEM_EMBEDDING__DIMENSION=768
+```
+
+- The weights are Apache-2.0 licensed. memtomem downloads a pinned, checksummed
+  revision of the `onnx-community/embeddinggemma-2-ONNX` export (~1.1 GB) on first use.
+- It uses about 2 GB of memory while loaded, close to `bge-m3`.
+- Only text input and the `fp32` variant are supported.
+- memtomem adds the model's retrieval prompts to queries and documents. They count
+  toward the sequence cap below. If you set exact chunk budgets with
+  `hard_max_chunk_tokens`, also set `chunk_input_prefix` to `"title: none | text: "`.
+- The Ollama model of the same name is not the same setup: with Ollama, memtomem sends
+  text without these prompts.
+- Switching an existing index to it deletes the stored vectors and needs a forced re-index.
 
 For models other than `multilingual-e5-small`, local ONNX inference uses these
 memory-safe batching, sequence, and allocator defaults:

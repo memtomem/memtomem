@@ -1845,6 +1845,11 @@ The E5 defaults are 384 body tokens, 96 description tokens, soft target 320,
 minimum 96, overlap 0, two inference threads, batch four, and CPU arena off.
 Changing from BGE-M3 requires a separate 384-dimensional index and reindexing.
 
+`embeddinggemma-2` is an opt-in alternative (768 dimensions, `fp32` only). It is
+also loaded from a pinned, checksummed revision. Queries get the prefix
+`task: search result | query: ` and documents `title: none | text: `. Input over
+`max_sequence_tokens` is truncated with a warning.
+
 ONNX model names are matched without regard to case, and a short alias and its
 full id (`multilingual-e5-small` and `intfloat/multilingual-e5-small`, `bge-m3`
 and `BAAI/bge-m3`) name one model. Changing only the spelling therefore keeps

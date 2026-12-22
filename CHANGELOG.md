@@ -210,6 +210,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   `mem_do(action="entity_graph")` in `core` mode; `full` mode now has 96 tools. See
   ADR-0048. (#4180)
 
+- **`embeddinggemma-2` can be selected as a local ONNX embedding model.** It is multilingual,
+  Apache-2.0 licensed and a ~1.1 GB download, about half of `bge-m3`; it uses about 2 GB of
+  memory while loaded. Choose it in `mm init` or set `embedding.model=embeddinggemma-2`
+  (768 dimensions). The default stays `multilingual-e5-small`. Switching an existing index
+  deletes its vectors and needs a forced re-index.
+
 ### Changed
 
 - **Browser errors in the Web UI now reach the `mm web` log.** Uncaught script errors,
