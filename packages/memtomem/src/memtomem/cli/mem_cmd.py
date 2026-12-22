@@ -201,10 +201,10 @@ _WIN_RESERVED_NAMES = frozenset(
     | {f"LPT{c}" for c in "123456789\xb9\xb2\xb3"}
 )
 
-# No spelling of the tier comes near this length, so a longer name is no match.
-# Measured on the name, because ENAMETOOLONG can also mean that the whole path is
-# too long, which says nothing about the name.
-_MAX_COMPONENT_BYTES = 255
+# The longest name NTFS, APFS and HFS+ hold, in UTF-16 units; Linux limits are
+# lower. Measured on the name, because ENAMETOOLONG can also mean that the whole
+# path is too long, which says nothing about the name.
+_MAX_COMPONENT_UTF16_UNITS = 255
 _ERROR_INVALID_NAME = 123
 
 
@@ -233,7 +233,7 @@ def _is_single_native_filename(component: str) -> bool:
         return False
     # Win32 strips trailing dots and spaces, so they do not count as length.
     name = component.rstrip(". ") if os.name == "nt" else component
-    if len(os.fsencode(name)) > _MAX_COMPONENT_BYTES:
+    if len(name.encode("utf-16-le", "surrogatepass")) // 2 > _MAX_COMPONENT_UTF16_UNITS:
         return False
     if os.name == "nt" and _is_windows_reserved_filename(component):
         return False

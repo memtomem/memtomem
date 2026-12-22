@@ -945,7 +945,6 @@ def test_indexed_tier_alias_skips_unsafe_components_without_touching_filesystem(
         b".memtomem/./note.md",
         b".memtomem//note.md",
         b".memtomem/" + b"x" * 256 + b"/note.md",
-        b".memtomem/" + "\u3131".encode() * 100 + b"/note.md",
     ]
     if os.name == "nt":
         unsafe_entries.extend(
@@ -999,6 +998,14 @@ def test_is_windows_reserved_filename(component: str, expected: bool) -> None:
     from memtomem.cli.mem_cmd import _is_windows_reserved_filename
 
     assert _is_windows_reserved_filename(component) is expected
+
+
+def test_a_long_name_with_ignorable_characters_is_still_compared() -> None:
+    """HFS+ ignores U+200C, so this 257-byte name can be the tier; it is 95 UTF-16 units."""
+    from memtomem.cli.mem_cmd import _is_single_native_filename
+
+    assert _is_single_native_filename("memories.local" + "\u200c" * 81)
+    assert not _is_single_native_filename("x" * 256)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="only Win32 strips trailing dots and spaces")
