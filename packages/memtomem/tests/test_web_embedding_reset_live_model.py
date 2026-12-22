@@ -283,7 +283,7 @@ async def test_leaving_bm25_only_mode_needs_the_restart_too(site) -> None:
 
 
 async def test_a_reload_during_the_writer_wait_is_seen(site) -> None:
-    """The config compared is the one installed when the reset would run."""
+    """The config the request started with still matched the embedder."""
     site.configure(OLLAMA_A)
     async with site.serve() as server:
         await _index(server, site)
@@ -298,7 +298,7 @@ async def test_a_reload_during_the_writer_wait_is_seen(site) -> None:
         owner = SimpleNamespace(task=asyncio.create_task(_own()), entered=entered)
         try:
             await asyncio.wait_for(entered.wait(), CEILING_S)
-            reset = asyncio.create_task(_assert_refused(server, stamp=stamp, vectors=vectors))
+            reset = asyncio.create_task(server.client.post("/api/embedding-reset"))
             queued = await until_queued(server.storage, owner, reset)
             site.configure(OLLAMA_B)
             assert await hot_reload.reload_if_stale(server.app)
@@ -306,7 +306,11 @@ async def test_a_reload_during_the_writer_wait_is_seen(site) -> None:
             release.set()
             await owner.task
         assert queued
-        await asyncio.wait_for(reset, CEILING_S)
+        resp = await asyncio.wait_for(reset, CEILING_S)
+        assert (resp.status_code, _stamp(server), _vectors(server)) == (409, stamp, vectors)
+        assert "reloaded while the reset waited" in resp.json()["detail"]
+        # Resetting again, as that refusal says, is compared with the new config.
+        await _assert_refused(server, stamp=stamp, vectors=vectors)
 
 
 async def test_a_provider_adopted_from_the_store_is_not_the_embedders(site, monkeypatch) -> None:

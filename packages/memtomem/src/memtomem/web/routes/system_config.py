@@ -1794,23 +1794,35 @@ def _live_embedder_differs_detail(configured: EmbeddingIdentity, live: Embedding
 async def reset_embedding(
     request: Request,
     storage=Depends(get_storage),
+    config=Depends(get_config),
     live_identity: EmbeddingIdentity = Depends(get_live_embedding_identity),
 ) -> EmbeddingResetResponse:
     """Reset embedding metadata to current config. Drops all vectors.
 
     Refused with 409 when the config no longer describes the live embedder.
     """
+    from memtomem.config import embedding_reset_refusal
+    from memtomem.errors import ConfigError
+
     # Recheck at POST time. Keep the count reads before the final writer wait.
     was_empty = store_has_nothing_to_reset(*await embedding_reset_counts(storage))
     # Wait out another task's transaction first (#3182); a timeout changed
     # nothing. ``reset_embedding_meta`` has no ``await`` before its idle check
     # (pinned by test_qa_audit_pins), so nothing takes the writer in between.
     await wait_for_writer(storage, detail=WRITER_BUSY_NOTHING_CHANGED_DETAIL)
-    # Read the config here, not at request start: a reload may have replaced it
-    # during the waits above. Hot reload keeps the old embedder, so stamping a
-    # config it does not match would label its vectors with another model (#4326).
-    embedding = get_config(request).embedding
-    identity = EmbeddingIdentity.from_config(embedding)
+    # After the wait: another request can reload the config meanwhile, or a save
+    # can record a rejection on this one.
+    if request.app.state.config is not config:
+        raise ConfigError(
+            "Embedding reset refused; no vectors were deleted. The configuration was "
+            "reloaded while the reset waited. Check the embedding settings, then reset again."
+        )
+    refusal = embedding_reset_refusal(config, after_fix="restart `mm web` and reset again")
+    if refusal is not None:
+        raise ConfigError(refusal)  # the app-wide handler answers 409
+    # Hot reload keeps the old embedder, so stamping a config it does not match
+    # would label its vectors with another model (#4326).
+    identity = EmbeddingIdentity.from_config(config.embedding)
     if not identity.same_vectors_as(live_identity):
         raise HTTPException(
             status_code=409, detail=_live_embedder_differs_detail(identity, live_identity)
@@ -1820,7 +1832,7 @@ async def reset_embedding(
         provider=identity.provider,
         model=identity.model,
         policy_fingerprint=identity.policy_fingerprint,
-        max_sequence_tokens=embedding.max_sequence_tokens,
+        max_sequence_tokens=config.embedding.max_sequence_tokens,
     )
     message = (
         "Embedding metadata reset. No chunks or vectors were found before the reset."
