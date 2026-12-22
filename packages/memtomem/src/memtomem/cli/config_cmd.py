@@ -101,16 +101,20 @@ def config_show(fmt: str, *, as_json: bool = False) -> None:
         # newline or an escape sequence that would forge a second warning
         # line or reprogram the terminal. Neutralise them for this text
         # surface only; the JSON/status payloads keep the real bytes.
-        click.echo(
-            click.style(
+        if diagnostic.section is None:
+            message = (
+                f"warning: config file {_one_line(diagnostic.path)} "
+                f"could not be used — {_one_line(diagnostic.error)}; "
+                "the whole file was ignored"
+            )
+        else:
+            message = (
                 f"warning: config section [{_one_line(diagnostic.section)}] "
                 f"in {_one_line(diagnostic.path)} "
                 f"was rejected — {_one_line(diagnostic.error)}; "
-                "that file's values for the section were ignored",
-                fg="yellow",
-            ),
-            err=True,
-        )
+                "that file's values for the section were ignored"
+            )
+        click.echo(click.style(message, fg="yellow"), err=True)
 
     if fmt == "json":
         click.echo(json.dumps(data, indent=2, default=str))

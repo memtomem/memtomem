@@ -166,6 +166,12 @@ The Web UI server re-reads `config.json` and `config.d/*.json` on every
   report the rejected section and its reason; `mem_status` lists it as a
   `config_section_rejected` warning. An out-of-range value or an unknown
   field is still skipped quietly in the Web UI and in those other loads.
+- Those other loads also ignore a file they cannot use at all: unreadable, not valid JSON
+  (an empty file and a UTF-8 byte order mark count), or not a JSON object. They name the file and
+  the reason; `mem_status` lists it as a `config_file_unusable` warning. A section whose value is
+  not an object, such as `"embedding": "onnx"`, is ignored and reported as a rejected section. The
+  Web UI re-read ignores such a section in `config.json` too, and lists it in
+  `config_load_warnings`.
 
 Change detection is a cheap `os.stat` on `config.json` plus every
 fragment in `config.d/`, so GET latency is effectively unchanged. No
@@ -419,12 +425,18 @@ tool surface advertises the fix via a `fix` hint, and `mem_status` reports the
 mismatch under `warnings[]` (see below). Pre-fingerprint ONNX databases are
 treated as using the native model limit (`max_sequence_tokens=0`).
 
-If a file's `embedding` section was rejected (`mm config show` warns about it), fix that file
-first. The reset below refuses and deletes nothing when the configuration it would apply was
-loaded without that section, on the CLI (with `--yes` too), over MCP and in the Web UI, because
+If a config file, or its `embedding` section, could not be used (`mm config show` warns about it),
+fix that file first. The reset below refuses and deletes nothing when the configuration it would
+apply was loaded without it, on the CLI (with `--yes` too), over MCP and in the Web UI, because
 those settings may not be the ones you wrote. A server still running on a valid configuration it
 loaded before the file broke applies that one. Restart the MCP server and `mm web` after fixing
-the file. `mm embedding-reset --mode status` keeps working and names the file and the reason.
+the file. A file in `config.d` that cannot be used refuses even if it was not about embeddings,
+because its content is unknown; fix or remove it. A missing `config.json` does not refuse.
+`mm embedding-reset --mode status` keeps working and names the file and the reason.
+
+Do not save a setting (`mm config set`, or the Web UI) while `config.json` cannot be used. The save
+overwrites the file, and the reset then no longer refuses
+([#4339](https://github.com/memtomem/memtomem/issues/4339)).
 
 To resolve it, pick **one** of:
 

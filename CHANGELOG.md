@@ -50,6 +50,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **An embedding reset also refuses when a config file could not be used at all (#4336).** With a
+  `config.json` or `config.d` file that is unreadable, is not valid JSON or is not a JSON object, or
+  whose `embedding` value is not an object, the reset on the CLI, over MCP and in the Web UI applied
+  the defaults and deleted every vector. It now deletes nothing and names the file and the reason. A
+  broken `config.d` file refuses even if it was not about embeddings; fix or remove it. A missing
+  `config.json` still resets. `mm config show`, `mem_status` (new warning kind
+  `config_file_unusable`) and the Web UI banner report these files, and `section` is `null` for them
+  in `config_load_warnings` of `GET /api/config`.
+
 - **An embedding reset no longer deletes every vector when the `embedding` section of the config
   was rejected (#4325).** With a section that fails validation, such as an E5 model with
   `dimension: 1024`, the section is ignored and the settings left without it stay in effect, often
