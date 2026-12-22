@@ -2438,20 +2438,19 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
         # decide here that nothing below acts on it or names it.
         state.pop("_active_db_tokenizer", None)
         state["_active_db_status"] = _ActiveDbStatus("unverified", checked_db, None)
+        # As typed when it is no file (``:memory:``) or cannot be expanded.
+        exists, shown_saved = False, scrub_text(state["db_path"])
         try:
             saved_db = checked_db.expanduser()
-            exists = saved_db.exists()
-        except (OSError, RuntimeError, ValueError) as exc:
-            click.secho(
-                f"  Could not verify the saved index settings ({type(exc).__name__}). "
-                "Check the configuration before rebuilding the keyword index.",
-                fg="yellow",
-            )
-            return
+            if not is_non_file_target(saved_db):
+                shown_saved = _shown_db_path(saved_db)
+                exists = saved_db.exists()
+        except (OSError, RuntimeError, ValueError):
+            saved_db = checked_db
         click.secho(
             "  config.json is missing or unreadable after init saved it, so the active "
             "database was not checked. Restore it first, with storage.sqlite_path set to "
-            f"{_shown_db_path(saved_db)}.",
+            f"{shown_saved}.",
             fg="yellow",
         )
         if exists and before != (str(saved_db), state["tokenizer"]):

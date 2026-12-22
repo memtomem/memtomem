@@ -2178,7 +2178,9 @@ class TestConfigMissingOrUnreadableBeforeReconcile:
         # be offered on its own while the file is still missing.
         assert "Run '" not in plain.split("Summary")[0].split(MISSING_OR_UNREADABLE)[1]
 
-    def test_printed_steps_rebuild_a_store_that_also_needs_a_reset(self, home: Path) -> None:
+    def test_printed_steps_rebuild_a_store_that_also_needs_a_reset(
+        self, home: Path, onnx_extra: None
+    ) -> None:
         """Minimal to Korean: the rebuild fails until the reset is done, so the
         status command has to come before it."""
         store = _minimal_store_with_notes(home, home / "data" / "custom.db")
@@ -2204,3 +2206,30 @@ class TestConfigMissingOrUnreadableBeforeReconcile:
         assert _bm25_hits(QUERY_HEARD) == 0
         assert _mm(*rebuild).exit_code == 0
         assert _bm25_hits(QUERY_HEARD) == 1
+
+    @pytest.mark.parametrize("target", [":memory:", "~zz-no-such-user/memtomem.db"])
+    def test_a_target_that_is_no_usable_file_is_named_as_typed(
+        self, home: Path, monkeypatch: pytest.MonkeyPatch, target: str
+    ) -> None:
+        """An absolute ``<cwd>/:memory:`` would turn the in-memory store into a file."""
+        if target.startswith("~"):
+            # ``ntpath`` guesses a sibling of the current home instead of failing.
+            real_expanduser = Path.expanduser
+
+            def _expanduser(self: Path) -> Path:
+                if str(self).startswith("~zz-no-such-user"):
+                    raise RuntimeError("Could not determine home directory.")
+                return real_expanduser(self)
+
+            monkeypatch.setattr(Path, "expanduser", _expanduser)
+        store = Store(home)
+        store.db = target  # type: ignore[assignment]
+        config_file = home / ".memtomem" / "config.json"
+        _run_before_reconcile(monkeypatch, config_file.unlink)
+
+        result = store.init("--preset", "minimal")
+
+        assert result.exit_code == 0, result.output
+        assert MISSING_OR_UNREADABLE in result.output
+        assert f"storage.sqlite_path set to {target}." in result.output
+        assert PENDING not in result.output
