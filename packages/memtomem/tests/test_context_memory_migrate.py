@@ -25,7 +25,7 @@ from click.testing import CliRunner
 
 from memtomem import privacy
 from memtomem.models import Chunk, ChunkMetadata
-from memtomem.storage.sqlite_helpers import fts_source_text, norm_path
+from memtomem.storage.sqlite_helpers import fold_path_form, fts_source_text, norm_path
 
 
 _SECRET = "api_key=AKIA1234567890ABCDEF"
@@ -1909,7 +1909,7 @@ async def test_a_link_at_the_new_name_does_not_redirect_the_row_update(bm25_only
 
     assert updated == 1
     rows = _rows_by_id(storage)
-    assert rows[moved_id][0] == str(new)
+    assert rows[moved_id][0] == fold_path_form(str(new))
     assert rows[other_id] == other_row
 
 
@@ -1918,11 +1918,12 @@ async def test_resolved_paths_are_still_folded_to_the_stored_form(bm25_only_comp
     comp, mem_dir = bm25_only_components
     storage = comp.storage
     root = mem_dir.resolve()
+    stored_root = Path(fold_path_form(str(root)))
     old, new = root / "cafe\u0301.md", root / "re\u0301sume\u0301.md"
     moved_id = str(await _index_note(storage, old, "alpha text"))
-    assert _rows_by_id(storage)[moved_id][0] == str(root / "caf\u00e9.md")
+    assert _rows_by_id(storage)[moved_id][0] == str(stored_root / "caf\u00e9.md")
 
     updated = await storage.update_chunks_scope_for_source(old, new, "user", None, resolved=True)
 
     assert updated == 1
-    assert _rows_by_id(storage)[moved_id][0] == str(root / "r\u00e9sum\u00e9.md")
+    assert _rows_by_id(storage)[moved_id][0] == str(stored_root / "r\u00e9sum\u00e9.md")
