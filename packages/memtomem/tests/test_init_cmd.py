@@ -9538,6 +9538,8 @@ class TestReinstallEmbeddingReconciliation:
         assert "mm index" not in post_prompt
         assert "Reindex All" not in post_prompt
         assert "embedding-reset --mode status" in post_prompt
+        # The only listed command that rebuilds the skipped keyword index.
+        assert "config set search.tokenizer unicode61" in post_prompt
         assert "(saved; active database could not be verified)" in post_prompt
         assert self._embedding_meta(store_a) == before_meta
         with sqlite3.connect(store_a) as db:
@@ -9599,21 +9601,21 @@ class TestReinstallEmbeddingReconciliation:
             encoding="utf-8",
         )
 
-        monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+        # Spied on directly: CliRunner replaces sys.stdin, so the helper would
+        # return at its TTY check and never reach a prompt or the seed itself.
         seed_calls: list[list[Path]] = []
-        monkeypatch.setattr(
-            init_cmd,
-            "_seed_with_progress",
-            lambda paths: seed_calls.append(list(paths)) or True,
-        )
+
+        def _record_seed(paths: list[Path], _state: dict) -> bool:
+            seed_calls.append(list(paths))
+            return False
+
+        monkeypatch.setattr(init_cmd, "_maybe_seed_initial_index", _record_seed)
 
         config_path = home / ".memtomem" / "config.json"
         real_confirm = click.confirm
-        prompts: list[str] = []
         switched: list[bool] = []
 
         def _confirm_and_switch(text: str, *args: object, **kwargs: object) -> bool:
-            prompts.append(text)
             if "vector index now?" in text and not switched:
                 if via == "config_json":
                     data = json.loads(config_path.read_text(encoding="utf-8"))
@@ -9630,7 +9632,6 @@ class TestReinstallEmbeddingReconciliation:
         assert result.exit_code == 0, result.output
         assert switched == [True]
         assert seed_calls == []
-        assert not any("Index the" in p or "Start seeding" in p for p in prompts)
         assert self._chunk_contents(store_b) == ["store b e5 memo"]
 
         plain = click.unstyle(result.output)
@@ -9640,6 +9641,26 @@ class TestReinstallEmbeddingReconciliation:
         assert "Reindex All" not in post_prompt
         assert "embedding-reset --mode apply-current" not in post_prompt
         assert "embedding-reset --mode status" in post_prompt
+
+    def test_db_path_naming_an_unknown_user_does_not_crash_the_wizard(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``expanduser`` raises for a ``~user`` that does not exist; the saved
+        path is then unverified, not a traceback after config.json is written."""
+        from click.testing import CliRunner
+
+        from memtomem.cli.init_cmd import init
+
+        home = self._wizard_home(monkeypatch, tmp_path)
+        result = CliRunner().invoke(
+            init,
+            ["--non-interactive", "--db-path", "~zz-no-such-user/memtomem.db"],
+        )
+
+        assert result.exception is None, result.output
+        assert result.exit_code == 0, result.output
+        assert (home / ".memtomem" / "config.json").exists()
+        assert "Next steps" in result.output
 
 
 class TestInitialSeedThreshold:

@@ -2412,9 +2412,11 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
     # web UI) may save config.json meanwhile and rebuild the index itself, so
     # the file's bytes are captured before the snapshot is taken and compared
     # before the rebuild (#4117).
-    checked_db = Path(state["db_path"]).expanduser()
+    checked_db = Path(state["db_path"])
     config_before = _config_file_bytes(_override_path)
     try:
+        # Raises RuntimeError for a ``~user`` that does not exist.
+        checked_db = checked_db.expanduser()
         cfg = _fresh_effective_config()
         db_path = cfg.storage.sqlite_path.expanduser()
         exists = db_path.exists()
@@ -2506,6 +2508,9 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
     if active_db_lost:
         show = _cli_command(state, "config show")
         status_cmd = _cli_command(state, "embedding-reset --mode status")
+        # Neither command above rebuilds, and running init again skips the
+        # rebuild once the tokenizer is saved, so name the command that does.
+        retry = _cli_command(state, f"config set search.tokenizer {state['tokenizer']}")
         if active_status.status == "changed" and active_status.active_db is not None:
             shown_active = _shown_db_path(active_status.active_db)
             click.secho(
@@ -2527,6 +2532,11 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
                 f"  Fix your configuration, then run '{show}' and '{status_cmd}' before rebuilding.",
                 fg="yellow",
             )
+        click.secho(
+            "  When they name the intended database and report no mismatch, run "
+            f"'{retry}' to rebuild its keyword index.",
+            fg="yellow",
+        )
         return
 
     if before is None:
