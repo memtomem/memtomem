@@ -2426,3 +2426,68 @@ async def test_reset_status_reports_a_rejected_section_and_offers_no_reset(rejec
     assert "apply_current" not in out
     assert "in sync" not in out
     assert ('"revert_to_stored"' in out) is mismatch
+
+
+# ── #4335: an incomplete configured identity is not a reset target ──────────
+
+
+@pytest.mark.parametrize("provider", ["openai", "ollama"])
+async def test_mem_embedding_reset_refuses_real_provider_without_model(
+    tmp_path, monkeypatch, provider: str
+) -> None:
+    """MCP ``mem_embedding_reset(mode="apply_current")`` refuses and preserves
+    stored vectors and identity when a real provider has no model name (#4335)."""
+    import json
+    import os
+
+    from memtomem.config import StorageConfig
+    from memtomem.storage.sqlite_backend import SqliteBackend
+
+    from .helpers import make_chunk, set_home
+
+    for name in [k for k in os.environ if k.startswith("MEMTOMEM_")]:
+        monkeypatch.delenv(name, raising=False)
+    set_home(monkeypatch, tmp_path)
+    root = tmp_path / ".memtomem"
+    root.mkdir()
+    db_path = root / "memtomem.db"
+
+    seed = SqliteBackend(
+        StorageConfig(sqlite_path=db_path),
+        dimension=8,
+        embedding_provider="ollama",
+        embedding_model="model-a",
+        embedding_policy_fingerprint="ollama:v1",
+    )
+    await seed.initialize()
+    await seed.upsert_chunks([make_chunk("kept vector", embedding=[0.1] * 8)])
+    await seed.close()
+
+    (root / "config.json").write_text(
+        json.dumps({"embedding": {"provider": provider, "model": "", "dimension": 8}}),
+        encoding="utf-8",
+    )
+
+    comp = await create_components()
+    try:
+        app = _make_app(comp)
+        ctx = _StubCtx(app)
+        before = await app.storage.read_embedding_stamp_fresh()
+        assert before["vectors"] == 1
+
+        out = await mem_embedding_reset(mode="apply_current", ctx=ctx)  # type: ignore[arg-type]
+
+        assert out.startswith("Error: ")
+        assert "embedding.model" in out
+        assert provider in out
+        assert "no vectors were deleted" in out
+        assert "restart the MCP server" in out
+        assert await app.storage.read_embedding_stamp_fresh() == before
+
+        status_out = await mem_embedding_reset(mode="status", ctx=ctx)  # type: ignore[arg-type]
+        assert "Configured embedding identity is incomplete!" in status_out
+        assert "embedding.model" in status_out
+        assert "apply_current" not in status_out
+        assert "in sync" not in status_out
+    finally:
+        await close_components(comp)

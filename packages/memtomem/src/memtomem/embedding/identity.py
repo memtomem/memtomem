@@ -50,7 +50,10 @@ def same_embedding_model(
 
 def embedding_identity_complete(provider: str | None, model: str | None) -> bool:
     """A real provider needs a model; ``none`` deliberately needs none."""
-    return bool(provider) and ((provider or "").lower() == "none" or bool(model))
+    has_provider = bool((provider or "").strip())
+    is_none = (provider or "").lower() == "none"
+    has_model = bool((model or "").strip())
+    return has_provider and (is_none or has_model)
 
 
 def model_mismatch_for_stamp(
@@ -63,17 +66,22 @@ def model_mismatch_for_stamp(
 
     Neither row present is unknown (no mismatch). Once either row exists, a
     partial identity is a mismatch even when its recorded half matches config,
-    and a complete pair compares provider verbatim and model via
-    :func:`same_embedding_model` when both configured fields are non-empty.
+    and a configured identity compares provider verbatim and model via
+    :func:`same_embedding_model` whenever both configured fields are non-empty
+    or the configured provider is a real provider missing its model.
     """
     if stored_provider is None and stored_model is None:
         return None
     incomplete = not embedding_identity_complete(stored_provider, stored_model)
     norm_stored_provider = stored_provider or ""
     norm_stored_model = stored_model or ""
+    real_provider = bool(
+        (configured_provider or "").strip()
+        and (configured_provider or "").strip().lower() != "none"
+    )
     if incomplete or (
         configured_provider
-        and configured_model
+        and (configured_model or real_provider)
         and (
             norm_stored_provider != configured_provider
             or not same_embedding_model(

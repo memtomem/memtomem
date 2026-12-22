@@ -407,3 +407,31 @@ async def test_a_failed_identity_read_publishes_no_component(site, monkeypatch) 
     assert app.state.startup_state == "failed"
     for name in ("config", "storage", "embedder", "index_engine", "live_embedding_identity"):
         assert not hasattr(app.state, name), name
+
+
+@pytest.mark.parametrize("provider", ["openai", "ollama"])
+async def test_a_real_provider_without_a_model_is_refused(site, provider: str) -> None:
+    """``POST /api/embedding-reset`` refuses a real provider with empty model (#4335)."""
+    site.configure(OLLAMA_A)
+    async with site.serve() as server:
+        await _index(server, site)
+        old_stamp, old_vectors = _stamp(server), _vectors(server)
+        assert old_vectors
+
+    site.configure({"provider": provider, "model": "", "dimension": DIM})
+    async with site.serve() as server:
+        status = (await server.client.get("/api/embedding-status")).json()
+        assert status["has_mismatch"] is True
+        assert status["model_mismatch"] is True
+
+        resp = await server.client.post("/api/embedding-reset")
+        assert (resp.status_code, _stamp(server), _vectors(server)) == (
+            409,
+            old_stamp,
+            old_vectors,
+        ), resp.text
+        detail = resp.json()["detail"]
+        assert "no vectors were deleted" in detail
+        assert "embedding.model" in detail
+        assert provider in detail
+        assert "restart `mm web`" in detail

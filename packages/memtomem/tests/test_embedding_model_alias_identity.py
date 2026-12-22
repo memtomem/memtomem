@@ -234,3 +234,31 @@ def test_canonical_embedding_model_is_onnx_only() -> None:
     assert canonical_embedding_model("ollama", E5_ODD) == E5_ODD
     assert canonical_embedding_model("ollama", E5_SHORT) == E5_SHORT
     assert canonical_embedding_model("onnx", None) == ""
+
+
+def test_model_mismatch_for_stamp_flags_real_provider_with_empty_model() -> None:
+    from memtomem.embedding.identity import (
+        embedding_identity_complete,
+        model_mismatch_for_stamp,
+    )
+
+    assert not embedding_identity_complete("openai", "")
+    assert not embedding_identity_complete("openai", "   ")
+    assert embedding_identity_complete("none", "")
+
+    # Same real provider with empty configured model is a mismatch, not in sync (#4335).
+    assert model_mismatch_for_stamp("openai", "model-a", "openai", "") == (
+        "openai",
+        "model-a",
+        "openai",
+        "",
+    )
+    assert model_mismatch_for_stamp("ollama", "model-a", "openai", "") == (
+        "ollama",
+        "model-a",
+        "openai",
+        "",
+    )
+    # ``none`` retains leftover model names and empty caller pairs skip comparison.
+    assert model_mismatch_for_stamp("none", "model-a", "none", "") is None
+    assert model_mismatch_for_stamp("openai", "model-a", "", "") is None

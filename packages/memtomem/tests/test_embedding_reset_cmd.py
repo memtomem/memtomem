@@ -587,3 +587,121 @@ def test_status_reports_the_rejected_section_and_offers_no_reset(
     assert "--mode apply-current" not in result.stdout
     assert "in sync" not in result.stdout
     assert ("--mode revert-to-stored" in result.stdout) is mismatch
+
+
+# ── #4335: an incomplete configured identity is not a reset target ──────────
+
+
+@pytest.mark.parametrize("provider", ["openai", "ollama"])
+@pytest.mark.parametrize("model", ["", "   "], ids=["empty", "whitespace"])
+def test_apply_current_refuses_real_provider_without_model(
+    home, runner: CliRunner, provider: str, model: str
+) -> None:
+    """Resetting to a real provider with no model name must refuse before
+    touching vectors or overwriting ``embedding_provider`` (#4335)."""
+    from memtomem.config import StorageConfig
+    from memtomem.storage.sqlite_backend import SqliteBackend
+
+    db_path = home / ".memtomem" / "memtomem.db"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+
+    async def seed() -> None:
+        storage = SqliteBackend(
+            StorageConfig(sqlite_path=db_path),
+            dimension=8,
+            embedding_provider="ollama",
+            embedding_model="model-a",
+            embedding_policy_fingerprint="ollama:v1",
+        )
+        await storage.initialize()
+        try:
+            await storage.upsert_chunks([make_chunk("kept chunk", embedding=[0.1] * 8)])
+        finally:
+            await storage.close()
+
+    asyncio.run(seed())
+    before = _meta(db_path)
+    assert _counts(db_path) == (1, 1)
+
+    (home / ".memtomem" / "config.json").write_text(
+        json.dumps(
+            {
+                "storage": {"sqlite_path": db_path.as_posix()},
+                "embedding": {"provider": provider, "model": model, "dimension": 8},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    apply_res = runner.invoke(cli, ["embedding-reset", "--mode", "apply-current", "--yes"])
+    assert apply_res.exit_code == 1, apply_res.output
+    assert "embedding.model" in apply_res.stderr
+    assert provider in apply_res.stderr
+    assert "no vectors were deleted" in apply_res.stderr
+    assert "DB reset to" not in apply_res.stdout
+    assert _counts(db_path) == (1, 1)
+    assert _meta(db_path) == before
+
+    status_res = runner.invoke(cli, ["embedding-reset", "--mode", "status"])
+    assert status_res.exit_code == 0, status_res.output
+    assert "Configured embedding identity is incomplete!" in status_res.stdout
+    assert "embedding.model" in status_res.stdout
+    assert "--mode apply-current" not in status_res.stdout
+    assert "in sync" not in status_res.stdout
+    assert "--mode revert-to-stored" in status_res.stdout
+
+
+def test_apply_current_refuses_incomplete_identity_before_opening_store(
+    home, runner: CliRunner
+) -> None:
+    root = home / ".memtomem"
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "config.json").write_text(
+        json.dumps({"embedding": {"provider": "openai", "model": "", "dimension": 8}}),
+        encoding="utf-8",
+    )
+
+    result = runner.invoke(cli, ["embedding-reset", "--mode", "apply-current", "--yes"])
+
+    assert result.exit_code == 1, result.output
+    assert "embedding.model" in result.stderr
+    assert not (root / "memtomem.db").exists()
+
+
+def test_status_reports_incomplete_same_provider_as_mismatch(home, runner: CliRunner) -> None:
+    """Even when the store already records ``openai/model-a``, configuring
+    ``openai/""`` must not report ``No mismatch — DB and config are in sync``."""
+    from memtomem.config import StorageConfig
+    from memtomem.storage.sqlite_backend import SqliteBackend
+
+    db_path = home / ".memtomem" / "memtomem.db"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+
+    async def seed() -> None:
+        storage = SqliteBackend(
+            StorageConfig(sqlite_path=db_path),
+            dimension=8,
+            embedding_provider="openai",
+            embedding_model="model-a",
+            embedding_policy_fingerprint="openai:v1",
+        )
+        await storage.initialize()
+        await storage.close()
+
+    asyncio.run(seed())
+    (home / ".memtomem" / "config.json").write_text(
+        json.dumps(
+            {
+                "storage": {"sqlite_path": db_path.as_posix()},
+                "embedding": {"provider": "openai", "model": "", "dimension": 8},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    status_res = runner.invoke(cli, ["embedding-reset", "--mode", "status"])
+    assert status_res.exit_code == 0, status_res.output
+    assert "Mismatch detected!" in status_res.stdout
+    assert "embedding.model" in status_res.stdout
+    assert "in sync" not in status_res.stdout
+    assert "--mode apply-current" not in status_res.stdout

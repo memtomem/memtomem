@@ -2105,7 +2105,10 @@ async def mem_embedding_reset(
             - "apply_current": Reset DB to current config. DESTRUCTIVE — deletes all vectors, re-index required.
             - "revert_to_stored": Switch runtime embedder to match DB stored values. Non-destructive.
     """
-    from memtomem.config import rejected_embedding_sections
+    from memtomem.config import (
+        incomplete_embedding_identity_reason,
+        rejected_embedding_sections,
+    )
     from memtomem.embedding.identity import embedding_identity_complete, embedding_identity_label
 
     app = await _get_app_initialized(ctx)
@@ -2138,6 +2141,7 @@ async def mem_embedding_reset(
         )
         lines.append(f"  Config max sequence tokens: {config.embedding.max_sequence_tokens}")
         rejected = rejected_embedding_sections(config)
+        incomplete = None if rejected else incomplete_embedding_identity_reason(config)
         if rejected:
             lines.append("\nWarning: Config section rejected!")
             lines.extend(f"  {line}" for line in rejected)
@@ -2145,12 +2149,17 @@ async def mem_embedding_reset(
                 "  The Config lines above are the settings in effect without it. The reset is "
                 "refused until it is fixed and the MCP server restarted."
             )
+        elif incomplete is not None:
+            lines.append("\nWarning: Configured embedding identity is incomplete!")
+            lines.append(f"  {incomplete}")
+            lines.append("  The reset is refused until it is fixed and the MCP server restarted.")
+        blocked = bool(rejected) or incomplete is not None
         if mismatch is None:
-            if not rejected:
+            if not blocked:
                 lines.append("\nNo mismatch — DB and config are in sync.")
         else:
             lines.append("\nWarning: Mismatch detected!")
-            if not rejected:
+            if not blocked:
                 chunks, vectors = await embedding_reset_counts(app.storage)
                 if store_has_nothing_to_reset(chunks, vectors):
                     # #2423: an empty store loses nothing to the reset; saying
