@@ -57,6 +57,7 @@ from memtomem.storage import fts_tokenizer as _fts
 from memtomem.storage.sqlite_helpers import (
     decode_tags_column,
     deserialize_f32,
+    fold_path_form,
     fts_source_text,
     match_source_filter_value,
     namespace_sql,
@@ -74,7 +75,11 @@ from memtomem.storage.orphan_gc import (
     find_orphan_project_roots,
     sweep_orphan_project_root,
 )
-from memtomem.storage.legacy_source_keys import rekey_legacy_source_keys
+from memtomem.storage.legacy_source_keys import (
+    probe_legacy_source_keys,
+    rekey_legacy_source_keys,
+    use_preprobed_legacy_keys,
+)
 from memtomem.storage.sqlite_meta import MetaManager
 from memtomem.storage.sqlite_namespace import NamespaceOps
 from memtomem.storage.sqlite_scope import scope_context_sql
@@ -103,6 +108,7 @@ from memtomem.storage.sqlite_visibility import (
 )
 from memtomem.storage.mixins import (
     AnalyticsMixin,
+    DeferredReindexMixin,
     EntityMixin,
     EvalCaseMixin,
     FormationMixin,
@@ -311,6 +317,7 @@ class SqliteBackend(
     MaintenanceRunMixin,
     UpdateCoverageMixin,
     HermesMirrorMixin,
+    DeferredReindexMixin,
 ):
     def __init__(
         self,
@@ -570,7 +577,9 @@ class SqliteBackend(
             # Every open, not once: keys written unfolded later (by a build
             # from before folding, or on a platform that does not fold) are
             # moved the next time this one opens the store (#2926).
-            rekey_legacy_source_keys(self._db)
+            preprobed = await probe_legacy_source_keys(self._db)
+            with use_preprobed_legacy_keys(preprobed):
+                rekey_legacy_source_keys(self._db)
         except (EmbeddingDimensionMismatchError, SchemaDowngradeError):
             self._discard_partial_connections()
             raise
@@ -3096,6 +3105,8 @@ class SqliteBackend(
         new_path: Path,
         new_scope: str,
         new_project_root: Path | None,
+        *,
+        resolved: bool = False,
     ) -> int:
         """Move indexed chunks to a new source path and scope without changing IDs.
 
@@ -3108,10 +3119,19 @@ class SqliteBackend(
         ``RESERVED`` lock up front, blocking other writers but not
         readers — Python's default lazy transaction start would only
         promote on the first DML, leaving the SELECT phase exposed.
+
+        Pass ``resolved=True`` for paths resolved before the file was moved.
+        The old name is free by now, and a link created there would make
+        ``norm_path`` name another note's rows (#4320). Such paths are only
+        folded, as ``norm_path`` folds its result.
         """
         db = self._get_db()
-        old_norm = norm_path(old_path)
-        new_norm = norm_path(new_path)
+        if resolved:
+            old_norm = fold_path_form(str(old_path))
+            new_norm = fold_path_form(str(new_path))
+        else:
+            old_norm = norm_path(old_path)
+            new_norm = norm_path(new_path)
         project_root = str(new_project_root) if new_project_root else None
         # Take an explicit RESERVED lock before the SELECT so the
         # rowid set we read can't be invalidated by a concurrent

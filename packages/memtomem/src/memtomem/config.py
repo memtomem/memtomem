@@ -156,6 +156,11 @@ class EmbeddingConfig(ConfigModel):
 
     @model_validator(mode="after")
     def cpu_model_defaults(self) -> "EmbeddingConfig":
+        from memtomem.embedding.embeddinggemma import (
+            EMBEDDINGGEMMA2_DIMENSION,
+            embeddinggemma2_contract_error,
+            is_embeddinggemma2,
+        )
         from memtomem.embedding.profiles import e5_contract_error, is_bge_m3, is_e5
 
         auto_selected = self.provider.lower() == "onnx" and not self.model
@@ -176,6 +181,12 @@ class EmbeddingConfig(ConfigModel):
                 self.max_sequence_tokens,
                 auto_selected=auto_selected,
             )
+            if error:
+                raise ValueError(error)
+        if self.provider.lower() == "onnx" and is_embeddinggemma2(self.model):
+            if "dimension" not in self.model_fields_set:
+                object.__setattr__(self, "dimension", EMBEDDINGGEMMA2_DIMENSION)
+            error = embeddinggemma2_contract_error(self.model, self.dimension, self.onnx_variant)
             if error:
                 raise ValueError(error)
         if self.onnx_variant == "fp32" and self.onnx_artifact_path:
@@ -229,6 +240,7 @@ def embedding_policy_fingerprint(config: EmbeddingConfig) -> str:
     """Stable identity for settings that change the generated vector space."""
     provider = config.provider.strip().lower() or "none"
     if provider == "onnx":
+        from memtomem.embedding.embeddinggemma import embeddinggemma2_policy, is_embeddinggemma2
         from memtomem.embedding.profiles import (
             E5_REVISION,
             E5_TOKENIZER_SHA256,
@@ -239,6 +251,8 @@ def embedding_policy_fingerprint(config: EmbeddingConfig) -> str:
         extra = ""
         if is_e5(config.model):
             extra = f":e5={E5_REVISION}:tokenizer={E5_TOKENIZER_SHA256}:mean:l2:query-passage:v1"
+        elif is_embeddinggemma2(config.model):
+            extra = embeddinggemma2_policy()
         variant = getattr(config, "onnx_variant", "fp32")
         if variant != "fp32":
             extra += f":{variant}:{variant_identity(config.onnx_artifact_path)}"
@@ -260,11 +274,25 @@ def stored_policy_variant_conflict(
     the policy row itself, so a policy without the suffix was written for fp32
     vectors, and a backfill never writes one. Callers check only stores that
     hold vectors; an empty store has nothing to protect.
+
+    EmbeddingGemma 2 is compared whole instead. Every policy written for its
+    vectors names the pinned revision and prompts, so any other policy means
+    the vectors came from somewhere else.
     """
+    from memtomem.embedding.embeddinggemma import is_embeddinggemma2
     from memtomem.embedding.profiles import CPU_VARIANTS, variant_identity
 
     quantized = frozenset(CPU_VARIANTS[1:])
     policy = stored_policy or ""
+    if rebuilt.provider.strip().lower() == "onnx" and is_embeddinggemma2(rebuilt.model):
+        if policy == embedding_policy_fingerprint(rebuilt):
+            return None
+        return (
+            f"the stored vectors (policy {policy!r}) were not built with this version's "
+            "embeddinggemma-2 files and prompts, so they cannot be reused; configure the model you "
+            "want, run apply_current, which deletes the stored vectors, then "
+            "'mm index --force <path>' to re-embed"
+        )
     parts = policy.split(":")
     stored_variant = parts[-2] if len(parts) >= 2 and parts[-2] in quantized else "fp32"
     variant = rebuilt.onnx_variant
@@ -2302,6 +2330,40 @@ class ConfigLoadDiagnostic:
         }
 
 
+def rejected_embedding_sections(config: object) -> list[str]:
+    """One ``[embedding] in <file>: <reason>`` per rejected embedding section.
+
+    The file is named without its directory, because the Web UI must not
+    show one; the loader's own warning and ``mm config show`` print the full path.
+    """
+    lines = []
+    for entry in getattr(config, "load_diagnostics", ()):
+        if entry.section == "embedding":
+            name = Path(entry.path).name
+            label = f"config.d/{name}" if entry.layer == "config.d" else name
+            lines.append(scrub_text(f"[embedding] in {label}: {entry.error}"))
+    return lines
+
+
+def embedding_reset_refusal(config: object, *, after_fix: str) -> str | None:
+    """Why an embedding reset to *config* must not run, or ``None`` when it may.
+
+    A reset deletes every vector and records the config's embedding identity.
+    When a file's embedding section was rejected, that identity is whatever was
+    left without it (often provider ``none``), not what the user wrote (#4325).
+    Any rejected layer refuses, even when a later one supplied a valid section:
+    there is nothing here to compare the effective values with.
+    """
+    rejected = rejected_embedding_sections(config)
+    if not rejected:
+        return None
+    return (
+        "Embedding reset refused; no vectors were deleted. A config section was rejected, "
+        f"so the embedding settings in effect may not be yours: {'; '.join(rejected)}. "
+        f"Fix it, then {after_fix}."
+    )
+
+
 def _record_load_diagnostic(
     config: object,
     *,
@@ -3889,6 +3951,13 @@ def _portable_path_str(p: Path | str | os.PathLike[str]) -> str:
     inputs are also passed through unchanged. ``$HOME`` lookup
     failures (rare; bare-bones containers without ``HOME``) fall
     through to the absolute form.
+
+    The ``$HOME`` prefix must match case-sensitively. ``relative_to`` folds
+    case on Windows, but a directory whose parent has per-directory case
+    sensitivity can have a case-only sibling of ``$HOME`` that is a different
+    directory, and ``~/...`` would expand to ``$HOME``'s own on reload (#4145).
+    The drive (``C:`` or ``\\\\server\\share``) is still compared without
+    case, since drive letters and share names are case-insensitive.
     """
     p_str = os.fspath(p)
     if p_str.startswith("~"):
@@ -3903,6 +3972,11 @@ def _portable_path_str(p: Path | str | os.PathLike[str]) -> str:
     try:
         rel = p_path.relative_to(home)
     except ValueError:
+        return p_str
+    if (
+        p_path.drive.casefold() != home.drive.casefold()
+        or p_path.parts[1 : len(home.parts)] != home.parts[1:]
+    ):
         return p_str
     rel_str = rel.as_posix()
     if rel_str in ("", "."):

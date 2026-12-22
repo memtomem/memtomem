@@ -41,8 +41,7 @@ To keep the plugin's skills and commands, register the server yourself with `kor
 added to the plugin's extras: `memtomem[onnx]==<version>` becomes
 `memtomem[onnx,korean]==<version>`, everything else in the launch unchanged. An
 installation that already has the extra works as well: `memtomem[all]` includes
-`korean`. Then make sure the host runs only your entry. On OpenClaw, do not add an entry
-yet: see its row.
+`korean`. Then make sure the host runs only your entry.
 
 | Host | Keeping one server, the Korean one |
 |---|---|
@@ -52,7 +51,7 @@ yet: see its row.
 | OpenCode | An existing `mcp.memtomem` entry wins over the plugin's ([plugin README](../../packages/opencode-memtomem/README.md#safety-and-precedence)). The plugin denies `mem_do` by default, so run the rebuild below from another server that opens the same store, or with `mm config set`. |
 | Cursor | The plugin adds a second server next to a manual one, and there is no supported way yet to keep its skills with your own server. Remove the plugin and keep a manual entry ([Cursor guide](integrations/cursor.md)). Keeping the plugin's skills is tracked in #4084. |
 | Kimi Code | No bundled server: the only one is your own entry in `mcp.json` ([Kimi Code guide](integrations/kimi-code.md#register-the-mcp-server)). An entry that launches `memtomem[all]` already has the extra; one that launches other extras needs `korean` added. |
-| OpenClaw | Not verified: whether a server configured in OpenClaw replaces the bundle's is not established (#4085). Until it is, the bundle's server writes rows the other way whenever it runs against this store, so the repair below holds only while no OpenClaw with the bundle uses it. |
+| OpenClaw | Add an entry named exactly `memtomem` to OpenClaw's own MCP servers, then restart the Gateway: `openclaw mcp set memtomem '{"command":"uvx","args":["--python","3.12","--from","memtomem[onnx,korean]==<version>","memtomem-server"],"env":{"MEMTOMEM_TOOL_MODE":"core","MEMTOMEM_EXTRA_TOOLS":"mem_update_coverage","ORT_DISABLE_TELEMETRY":"1","PYTHON_DOTENV_DISABLED":"1"}}'`. The Gateway then started this entry in place of the bundle's server, and the bundle's skills stayed enabled. The same entry under another name (`memtomem-ko`) started both servers under the default tool policy. Your entry's server started in the Gateway's working directory, where the bundle's started in the plugin's directory, so check the DB path again. Measured on macOS with OpenClaw 2026.12.14 and a Gateway run in the foreground and restarted after each change; a Gateway run as a service was not tested. Another way to keep the bundle's server from starting, and why it is not recommended, is in the [bundle README](../../packages/memtomem-openclaw-bundle/README.md#korean-keyword-search). |
 | Hermes Agent | A `config.yaml` server entry with the same name replaces the plugin's. Follow the [Hermes plugin README](../../packages/memtomem-hermes-plugin/README.md#korean-keyword-search), which also covers its working directory and environment rules. |
 
 For Claude Code, close every Claude session before `--apply`. Afterwards, `claude mcp list`
@@ -66,7 +65,13 @@ manage the duplicate manually and confirm with `claude mcp list`.
 A plugin update or reinstall can restore the bundled server entry. Afterwards, run the
 `mm doctor --mcp-client` check again on Claude Code, Antigravity and Codex, and check the
 host's list of MCP servers on the others. On Claude Code, check `claude mcp list` as well,
-for the reason above.
+for the reason above. On OpenClaw, whether an update or reinstall of the bundle changes your
+`mcp.servers` entry was not tested. Check that `openclaw mcp list` still lists `memtomem`,
+restart the Gateway, and ask for `mem_status` again: it must show the same DB path,
+`search.tokenizer` as `kiwipiepy`, and neither `tokenizer_fallback` nor
+`tokenizer_switch_pending`. A `CWD` in the plugin's directory
+(`~/.openclaw/extensions/memtomem` on a default install) is a sign that the bundle's server
+answered, unless the Gateway itself runs there.
 
 The `--mcp-client` and `--reconcile` options need memtomem 0.7.1 or later. Without `mm`
 on your `PATH`, run them as `uvx --from 'memtomem==<version>' mm doctor …`.

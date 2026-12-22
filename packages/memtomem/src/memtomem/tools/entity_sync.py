@@ -131,26 +131,37 @@ async def sync_entities_for_chunks(
     # would trip the foreign key and roll back the chunk write that did succeed.
     # The winning process writes that content's entities under the surviving id.
     persisted = await storage.filter_persisted_chunk_ids([str(c.id) for c in chunks])
+    if not persisted:
+        return 0
 
-    written = 0
+    extracted_by_id: dict[str, list[dict]] = {}
     for chunk in chunks:
         chunk_id = str(chunk.id)
         if chunk_id not in persisted:
             continue
-        entities = extract_entities(chunk.content)
-        if not entities:
+        extracted_by_id[chunk_id] = [
+            {
+                "entity_type": e.entity_type,
+                "entity_value": e.entity_value,
+                "confidence": e.confidence,
+                "position": e.position,
+            }
+            for e in extract_entities(chunk.content)
+        ]
+
+    if not extracted_by_id:
+        return 0
+
+    if hasattr(storage, "replace_entities_batch"):
+        return await storage.replace_entities_batch(list(extracted_by_id.items()))
+
+    # A backend without the batch method gets the per-chunk calls, outside any
+    # transaction of this function's own: the caller may already hold one, and
+    # whether a backend's ``transaction()`` nests is not part of its contract.
+    written = 0
+    for chunk_id, entity_rows in extracted_by_id.items():
+        if not entity_rows:
             await storage.delete_entities_for_chunk(chunk_id)
             continue
-        written += await storage.upsert_entities(
-            chunk_id,
-            [
-                {
-                    "entity_type": e.entity_type,
-                    "entity_value": e.entity_value,
-                    "confidence": e.confidence,
-                    "position": e.position,
-                }
-                for e in entities
-            ],
-        )
+        written += await storage.upsert_entities(chunk_id, entity_rows)
     return written

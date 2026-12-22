@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import ast
 import dataclasses
+import errno
 import multiprocessing
+import os
+import shutil
+import sys
 from contextlib import asynccontextmanager, nullcontext
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
@@ -14,7 +18,11 @@ import pytest
 
 from helpers import BUDGET_TOLERANCE_S, make_chunk
 from memtomem.context._atomic import _file_lock, _lock_path_for
-from memtomem.errors import NamespaceMutationBusyError
+from memtomem.errors import (
+    NamespaceMutationBusyError,
+    NamespaceMutationLockError,
+    PermanentError,
+)
 from memtomem.services import namespace_management
 from memtomem.storage.base import NamespaceChunkCandidate, NamespaceRenameResult
 
@@ -87,11 +95,11 @@ class TestNamespaceCoordinator:
             events.append(("enter", lock_path))
             timeouts.append(timeout)
             try:
-                yield
+                yield True
             finally:
                 events.append(("exit", lock_path))
 
-        monkeypatch.setattr(namespace_management, "async_file_lock", fake_lock)
+        monkeypatch.setattr(namespace_management, "async_noncreating_file_lock", fake_lock)
 
         result = await namespace_management.rename_namespace(
             storage, "old", "new", is_managed_source=_managed
@@ -130,9 +138,9 @@ class TestNamespaceCoordinator:
         @asynccontextmanager
         async def fake_lock(_lock_path: Path, *, timeout: float):
             assert timeout > 0
-            yield
+            yield True
 
-        monkeypatch.setattr(namespace_management, "async_file_lock", fake_lock)
+        monkeypatch.setattr(namespace_management, "async_noncreating_file_lock", fake_lock)
 
         with pytest.raises(NamespaceMutationBusyError, match="3 attempt"):
             await namespace_management.rename_namespace(
@@ -158,9 +166,9 @@ class TestNamespaceCoordinator:
         async def fake_lock(_lock_path: Path, *, timeout: float):
             timeouts.append(timeout)
             clock.now += namespace_management._NAMESPACE_MUTATION_BUDGET_S + 1
-            yield
+            yield True
 
-        monkeypatch.setattr(namespace_management, "async_file_lock", fake_lock)
+        monkeypatch.setattr(namespace_management, "async_noncreating_file_lock", fake_lock)
 
         result = await namespace_management.rename_namespace(
             storage, "old", "new", is_managed_source=_managed
@@ -234,9 +242,9 @@ class TestNamespaceCoordinator:
         @asynccontextmanager
         async def fake_lock(lock_path: Path, *, timeout: float):
             entered.append(lock_path)
-            yield
+            yield True
 
-        monkeypatch.setattr(namespace_management, "async_file_lock", fake_lock)
+        monkeypatch.setattr(namespace_management, "async_noncreating_file_lock", fake_lock)
 
         with pytest.raises(NamespaceMutationBusyError):
             await namespace_management.rename_namespace(
@@ -258,7 +266,7 @@ class TestNamespaceCoordinator:
         expected = NamespaceRenameResult(1, False, False)
         storage.rename_namespace = AsyncMock(return_value=expected)
         lock = AsyncMock()
-        monkeypatch.setattr(namespace_management, "async_file_lock", lock)
+        monkeypatch.setattr(namespace_management, "async_noncreating_file_lock", lock)
 
         result = await namespace_management.rename_namespace(
             storage, "old", "new", is_managed_source=_managed
@@ -267,6 +275,213 @@ class TestNamespaceCoordinator:
         assert result is expected
         assert not source.parent.exists()
         lock.assert_not_called()
+
+    async def test_a_parent_removed_after_planning_is_not_recreated(
+        self, tmp_path: Path, monkeypatch
+    ):
+        """#4037: removed between ``_lockable_sources`` and the acquire, with the real lock."""
+        source = tmp_path / "notes" / "a.md"
+        source.parent.mkdir()
+        source.write_text("a", encoding="utf-8")
+        candidate = _candidate(source)
+        storage = AsyncMock()
+        storage.transaction = MagicMock(side_effect=lambda **_: nullcontext())
+        storage.list_namespace_chunk_candidates = AsyncMock(return_value=[candidate])
+        expected = NamespaceRenameResult(1, False, False)
+        storage.rename_namespace = AsyncMock(return_value=expected)
+
+        def judge_then_remove(directory: Path) -> bool:
+            if source.parent.exists():
+                shutil.rmtree(source.parent)
+            return True
+
+        result = await namespace_management.rename_namespace(
+            storage, "old", "new", is_managed_source=judge_then_remove
+        )
+
+        assert result is expected
+        assert not source.parent.exists(), "the acquire recreated the removed directory"
+        # Rows of a vanished source are still renamed, as when it was gone before the first plan.
+        storage.rename_namespace.assert_awaited_once()
+
+    async def test_a_degraded_attempt_never_applies_and_replans_from_a_reload(
+        self, tmp_path: Path, monkeypatch
+    ):
+        """The reload, not the next stat, is what re-plans: it returns another source here."""
+        source_a = tmp_path / "a.md"
+        source_b = tmp_path / "b.md"
+        candidate_a = _candidate(source_a)
+        candidate_b = _candidate(source_b)
+        events: list[tuple[str, object]] = []
+        loads = iter([[candidate_a], [candidate_b], [candidate_b]])
+
+        async def load(**_kwargs):
+            snapshot = next(loads)
+            events.append(("load", tuple(c.source_file.name for c in snapshot)))
+            return snapshot
+
+        async def apply(*_args, **_kwargs):
+            events.append(("apply", None))
+            return expected
+
+        storage = AsyncMock()
+        storage.transaction = MagicMock(side_effect=lambda **_: nullcontext())
+        storage.list_namespace_chunk_candidates = AsyncMock(side_effect=load)
+        expected = NamespaceRenameResult(1, False, False)
+        storage.rename_namespace = AsyncMock(side_effect=apply)
+        lock_a = _lock_path_for(source_a.resolve())
+
+        @asynccontextmanager
+        async def fake_lock(lock_path: Path, *, timeout: float):
+            events.append(("enter", Path(lock_path).name))
+            try:
+                yield Path(lock_path) != lock_a
+            finally:
+                events.append(("exit", Path(lock_path).name))
+
+        monkeypatch.setattr(namespace_management, "async_noncreating_file_lock", fake_lock)
+
+        result = await namespace_management.rename_namespace(
+            storage, "old", "new", is_managed_source=_managed
+        )
+
+        assert result is expected
+        assert events == [
+            ("load", ("a.md",)),
+            ("enter", ".a.md.lock"),
+            ("exit", ".a.md.lock"),
+            ("load", ("b.md",)),
+            ("enter", ".b.md.lock"),
+            ("load", ("b.md",)),
+            ("apply", None),
+            ("exit", ".b.md.lock"),
+        ]
+
+    async def test_a_source_whose_directory_returns_takes_both_phases_again(
+        self, tmp_path: Path, monkeypatch
+    ):
+        """Gone at the first acquire, back for the next attempt: locked in full before apply.
+
+        The directory really goes away (inside the first adjacent acquire) and really
+        comes back (during the unlocked reload), so ``_lockable_sources`` plans the
+        same source again; both phases must be retaken for it before ``apply`` sees it.
+        """
+        source = tmp_path / "notes" / "a.md"
+        source.parent.mkdir()
+        source.write_text("a", encoding="utf-8")
+        resolved = source.resolve()
+        candidate = _candidate(source)
+        events: list[tuple[str, object]] = []
+        loads = 0
+
+        async def load(**_kwargs):
+            nonlocal loads
+            loads += 1
+            if loads == 2:
+                source.parent.mkdir()
+            events.append(("load", loads))
+            return [candidate]
+
+        async def apply(*_args, candidates, **_kwargs):
+            events.append(("apply", tuple(c.source_file for c in candidates)))
+            return expected
+
+        storage = AsyncMock()
+        storage.transaction = MagicMock(side_effect=lambda **_: nullcontext())
+        storage.list_namespace_chunk_candidates = AsyncMock(side_effect=load)
+        expected = NamespaceRenameResult(1, False, False)
+        storage.rename_namespace = AsyncMock(side_effect=apply)
+        real_adjacent = namespace_management.async_noncreating_file_lock
+
+        @asynccontextmanager
+        async def detached(locked: Path, *, timeout: float):
+            events.append(("enter detached", locked))
+            try:
+                yield
+            finally:
+                events.append(("exit detached", locked))
+
+        @asynccontextmanager
+        async def adjacent(lock_path: Path, *, timeout: float):
+            if loads == 1:
+                shutil.rmtree(source.parent)
+            async with real_adjacent(lock_path, timeout=timeout) as held:
+                events.append(("enter adjacent", (Path(lock_path), held)))
+                try:
+                    yield held
+                finally:
+                    events.append(("exit adjacent", Path(lock_path)))
+
+        monkeypatch.setattr(namespace_management, "async_detached_source_lock", detached)
+        monkeypatch.setattr(namespace_management, "async_noncreating_file_lock", adjacent)
+
+        result = await namespace_management.rename_namespace(
+            storage, "old", "new", is_managed_source=_managed
+        )
+
+        sidecar = _lock_path_for(resolved)
+        assert result is expected
+        assert events == [
+            ("load", 1),
+            ("enter detached", resolved),
+            ("enter adjacent", (sidecar, False)),
+            ("exit adjacent", sidecar),
+            ("exit detached", resolved),
+            ("load", 2),
+            ("enter detached", resolved),
+            ("enter adjacent", (sidecar, True)),
+            ("load", 3),
+            ("apply", (source,)),
+            ("exit adjacent", sidecar),
+            ("exit detached", resolved),
+        ]
+
+    async def test_degraded_attempts_end_busy_without_a_reload_that_cannot_be_used(
+        self, tmp_path: Path, monkeypatch
+    ):
+        candidate = _candidate(tmp_path / "a.md")
+        storage = AsyncMock()
+        storage.list_namespace_chunk_candidates = AsyncMock(return_value=[candidate])
+        storage.rename_namespace = AsyncMock()
+
+        @asynccontextmanager
+        async def never_held(_lock_path: Path, *, timeout: float):
+            yield False
+
+        monkeypatch.setattr(namespace_management, "async_noncreating_file_lock", never_held)
+
+        with pytest.raises(NamespaceMutationBusyError, match="3 attempt"):
+            await namespace_management.rename_namespace(
+                storage, "old", "new", is_managed_source=_managed
+            )
+
+        storage.rename_namespace.assert_not_awaited()
+        # The first load, then one per attempt that could still start: none after the last.
+        assert storage.list_namespace_chunk_candidates.await_count == 3
+
+    async def test_a_degraded_attempt_past_the_deadline_ends_busy_without_reloading(
+        self, tmp_path: Path, monkeypatch
+    ):
+        clock = _FakeClock(monkeypatch)
+        candidate = _candidate(tmp_path / "a.md")
+        storage = AsyncMock()
+        storage.list_namespace_chunk_candidates = AsyncMock(return_value=[candidate])
+        storage.rename_namespace = AsyncMock()
+
+        @asynccontextmanager
+        async def degrade_late(_lock_path: Path, *, timeout: float):
+            clock.now += namespace_management._NAMESPACE_MUTATION_BUDGET_S + 1
+            yield False
+
+        monkeypatch.setattr(namespace_management, "async_noncreating_file_lock", degrade_late)
+
+        with pytest.raises(NamespaceMutationBusyError):
+            await namespace_management.rename_namespace(
+                storage, "old", "new", is_managed_source=_managed
+            )
+
+        storage.rename_namespace.assert_not_awaited()
+        assert storage.list_namespace_chunk_candidates.await_count == 1
 
     async def test_cross_process_source_lock_refuses_without_touching_rows(
         self, storage, tmp_path: Path, monkeypatch
@@ -317,6 +532,139 @@ class TestNamespaceCoordinator:
             ready_parent.close()
             release_parent.close()
         assert process.exitcode == 0
+
+    @pytest.mark.skipif(
+        sys.platform == "win32" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+        reason="needs POSIX permission bits that bind the caller",
+    )
+    async def test_unwritable_source_dir_raises_permanent_lock_error_naming_sidecar(
+        self, storage, tmp_path: Path
+    ):
+        """A chmod 0555 source dir fails permanently instead of advising retry (#4262)."""
+        source_dir = tmp_path / "ro-dir"
+        source_dir.mkdir()
+        source = source_dir / "note.md"
+        source.write_text("body", encoding="utf-8")
+        chunk = make_chunk(content="one", namespace="old")
+        chunk = dataclasses.replace(
+            chunk,
+            metadata=dataclasses.replace(chunk.metadata, source_file=source),
+        )
+        await storage.upsert_chunks([chunk])
+        sidecar = _lock_path_for(source.resolve())
+
+        os.chmod(source_dir, 0o555)
+        try:
+            with pytest.raises(NamespaceMutationLockError) as exc_info:
+                await namespace_management.rename_namespace(
+                    storage, "old", "new", is_managed_source=_managed
+                )
+        finally:
+            os.chmod(source_dir, 0o755)
+
+        exc = exc_info.value
+        assert isinstance(exc, PermanentError)
+        assert exc.path == str(sidecar)
+        assert str(sidecar) in str(exc)
+        assert "nothing was changed" in str(exc)
+        assert "retry" not in str(exc).lower()
+        assert (await storage.get_chunk(chunk.id)).metadata.namespace == "old"
+
+    async def test_non_regular_sidecar_and_link_refusal_raise_permanent_lock_error(
+        self, tmp_path: Path, monkeypatch
+    ):
+        """A directory or ELOOP refusal at the sidecar is permanent and names the path (#4262)."""
+        source = tmp_path / "note.md"
+        source.write_text("body", encoding="utf-8")
+        sidecar = _lock_path_for(source.resolve())
+        sidecar.mkdir()
+
+        storage = AsyncMock()
+        storage.list_namespace_chunk_candidates = AsyncMock(return_value=[_candidate(source)])
+        storage.rename_namespace = AsyncMock()
+
+        with pytest.raises(NamespaceMutationLockError) as dir_exc:
+            await namespace_management.rename_namespace(
+                storage, "old", "new", is_managed_source=_managed
+            )
+        assert dir_exc.value.path == str(sidecar)
+        assert str(sidecar) in str(dir_exc.value)
+        assert "retry" not in str(dir_exc.value).lower()
+        storage.rename_namespace.assert_not_awaited()
+
+        @asynccontextmanager
+        async def raise_eloop(lock_path: Path, *, timeout: float):
+            raise OSError(errno.ELOOP, "Too many levels of symbolic links", str(lock_path))
+            yield  # pragma: no cover
+
+        monkeypatch.setattr(namespace_management, "async_noncreating_file_lock", raise_eloop)
+        with pytest.raises(NamespaceMutationLockError) as eloop_exc:
+            await namespace_management.assign_namespace(
+                storage, "new", is_managed_source=_managed, old_namespace="old"
+            )
+        assert eloop_exc.value.path == str(sidecar)
+        assert str(sidecar) in str(eloop_exc.value)
+        assert "nothing was changed" in str(eloop_exc.value)
+        assert "retry" not in str(eloop_exc.value).lower()
+        storage.assign_namespace.assert_not_awaited()
+
+    async def test_parent_stat_oserror_raises_permanent_lock_error_naming_parent(
+        self, tmp_path: Path, monkeypatch
+    ):
+        """An OSError (other than absence) stating the source parent is permanent (#4262)."""
+        source = tmp_path / "locked-parent" / "note.md"
+        resolved_parent = source.parent.resolve(strict=False)
+        storage = AsyncMock()
+        storage.list_namespace_chunk_candidates = AsyncMock(return_value=[_candidate(source)])
+        storage.rename_namespace = AsyncMock()
+
+        real_stat = Path.stat
+
+        def deny_parent(self: Path, *args, **kwargs):
+            if self == resolved_parent:
+                raise PermissionError(errno.EACCES, "Permission denied", str(self))
+            return real_stat(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "stat", deny_parent)
+
+        with pytest.raises(NamespaceMutationLockError) as exc_info:
+            await namespace_management.rename_namespace(
+                storage, "old", "new", is_managed_source=_managed
+            )
+
+        assert exc_info.value.path == str(resolved_parent)
+        assert str(resolved_parent) in str(exc_info.value)
+        assert "nothing was changed" in str(exc_info.value)
+        assert "retry" not in str(exc_info.value).lower()
+        storage.rename_namespace.assert_not_awaited()
+
+    async def test_unmanaged_existing_sidecar_oserror_raises_permanent_lock_error(
+        self, tmp_path: Path, monkeypatch
+    ):
+        """An OSError from async_existing_memory_file_lock is permanent and names the sidecar."""
+        source = tmp_path / "note.md"
+        source.write_text("body", encoding="utf-8")
+        sidecar = _lock_path_for(source.resolve())
+        storage = AsyncMock()
+        storage.list_namespace_chunk_candidates = AsyncMock(return_value=[_candidate(source)])
+        storage.rename_namespace = AsyncMock()
+
+        @asynccontextmanager
+        async def fail_existing(_src: Path, *, timeout: float):
+            raise PermissionError(errno.EACCES, "Permission denied", str(sidecar))
+            yield  # pragma: no cover
+
+        monkeypatch.setattr(namespace_management, "async_existing_memory_file_lock", fail_existing)
+
+        with pytest.raises(NamespaceMutationLockError) as exc_info:
+            await namespace_management.rename_namespace(
+                storage, "old", "new", is_managed_source=lambda _p: False
+            )
+
+        assert exc_info.value.path == str(sidecar)
+        assert str(sidecar) in str(exc_info.value)
+        assert "retry" not in str(exc_info.value).lower()
+        storage.rename_namespace.assert_not_awaited()
 
 
 class TestNamespaceStorageCandidateCAS:

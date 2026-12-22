@@ -947,7 +947,7 @@ class TestActiveRunsCounter:
 
         The exclusion moved in #2105: ``index_path`` no longer holds
         ``_index_lock`` for its run, so what parks the stream here is the
-        file's L2 sidecar — specifically ``async_file_lock``'s layer-1
+        file's L2 sidecar — specifically ``async_noncreating_file_lock``'s layer-1
         in-process guard on ``.notes.md.lock``, which the bulk run now takes
         per file. The pinned property is unchanged: no two indexers work one
         file at the same time.
@@ -3072,14 +3072,17 @@ class TestIndexFile:
 
         attempted = asyncio.Event()
         sidecar = atomic_mod.async_file_lock
+        engine_acquire = atomic_mod.async_noncreating_file_lock
 
         @contextlib.asynccontextmanager
         async def observe_sidecar(key, *, timeout):
+            # The engine's first adjacent acquire comes after the observed L3
+            # wait: the fast path took L3 because the directory was missing.
             attempted.set()
-            async with sidecar(key, timeout=timeout):
-                yield
+            async with engine_acquire(key, timeout=timeout) as held:
+                yield held
 
-        monkeypatch.setattr(atomic_mod, "async_file_lock", observe_sidecar)
+        monkeypatch.setattr(atomic_mod, "async_noncreating_file_lock", observe_sidecar)
         async with contextlib.AsyncExitStack() as writer:
             async with engine._index_lock:
                 monkeypatch.setattr(engine._index_lock, "acquire", signal_wait)
@@ -3102,6 +3105,148 @@ class TestIndexFile:
         assert not second.errors and second.indexed_chunks == 0
         chunks = await components.storage.list_chunks_by_source(path)
         assert {chunk.metadata.namespace for chunk in chunks} == {"writer"}
+
+    async def test_missing_parent_pass_refuses_file_recreated_during_hold_snapshot(
+        self, bm25_only_components, monkeypatch
+    ):
+        """A pass entered without L2 because the parent was gone refuses a file
+        recreated while awaiting ``source_hold_snapshot`` instead of indexing
+        without the file's flock (#4296)."""
+        components, root = bm25_only_components
+        engine = components.index_engine
+        path = root / "recreated" / "note.md"
+
+        entered_snapshot = asyncio.Event()
+        release_snapshot = asyncio.Event()
+        real_snapshot = components.storage.source_hold_snapshot
+        gated = True
+
+        async def blocking_snapshot(source_file, *, as_stored=False):
+            nonlocal gated
+            if gated:
+                gated = False
+                entered_snapshot.set()
+                await asyncio.wait_for(release_snapshot.wait(), 5)
+            return await real_snapshot(source_file, as_stored=as_stored)
+
+        monkeypatch.setattr(components.storage, "source_hold_snapshot", blocking_snapshot)
+
+        reads: list[Path] = []
+        real_read = engine_mod._read_source_bytes
+
+        def counting_read(source, *args, **kwargs):
+            reads.append(Path(source))
+            return real_read(source, *args, **kwargs)
+
+        monkeypatch.setattr(engine_mod, "_read_source_bytes", counting_read)
+
+        task = asyncio.create_task(engine.index_file(path))
+        await asyncio.wait_for(entered_snapshot.wait(), 5)
+
+        # While the unlocked pass is suspended before stat, an adjacent-only writer
+        # recreates the directory, takes the sidecar flock, and writes the file.
+        async with contextlib.AsyncExitStack() as writer:
+            path.parent.mkdir()
+            await writer.enter_async_context(
+                atomic_mod.async_file_lock(atomic_mod.memory_lock_path(path), timeout=5)
+            )
+            path.write_text(
+                "# Recreated\n\nWritten while writer holds sidecar.\n", encoding="utf-8"
+            )
+            release_snapshot.set()
+            # The match tells the engine's refusal from ``wait_for``'s own timeout.
+            with pytest.raises(TimeoutError, match="became present while indexing without"):
+                await asyncio.wait_for(task, 5)
+            assert reads == []
+            assert await components.storage.list_chunks_by_source(path) == []
+
+        # Retrying once the writer releases the sidecar indexes the file under L2.
+        stats = await engine.index_file(path)
+        assert stats.indexed_chunks > 0
+        chunks = await components.storage.list_chunks_by_source(path)
+        assert len(chunks) == stats.indexed_chunks
+
+    async def test_missing_parent_pass_handles_source_that_remains_absent(
+        self, bm25_only_components, monkeypatch
+    ):
+        """When a file stays missing while ``source_hold_snapshot`` awaits, the
+        missing-only pass still holds the vanished source (#4296)."""
+        import shutil
+
+        components, root = bm25_only_components
+        engine = components.index_engine
+        path = root / "vanished" / "note.md"
+        path.parent.mkdir()
+        path.write_text("# Vanished\n\nTo be removed.\n", encoding="utf-8")
+        initial = await engine.index_file(path)
+        assert initial.indexed_chunks > 0
+
+        shutil.rmtree(path.parent)
+
+        entered_snapshot = asyncio.Event()
+        release_snapshot = asyncio.Event()
+        real_snapshot = components.storage.source_hold_snapshot
+
+        async def blocking_snapshot(source_file, *, as_stored=False):
+            entered_snapshot.set()
+            await asyncio.wait_for(release_snapshot.wait(), 5)
+            return await real_snapshot(source_file, as_stored=as_stored)
+
+        monkeypatch.setattr(components.storage, "source_hold_snapshot", blocking_snapshot)
+
+        task = asyncio.create_task(engine.index_file(path))
+        await asyncio.wait_for(entered_snapshot.wait(), 5)
+        release_snapshot.set()
+
+        stats = await asyncio.wait_for(task, 5)
+        assert stats.mutated is True
+        assert stats.indexed_chunks == 0
+        assert await real_snapshot(path) is not None
+        assert len(await components.storage.list_chunks_by_source(path)) == initial.indexed_chunks
+
+    async def test_missing_parent_pass_refuses_unverifiable_stat_without_hold(
+        self, bm25_only_components, monkeypatch
+    ):
+        """A missing-only pass whose ``stat`` fails other than "missing" cannot
+        tell that the source is absent, so it raises for a retry under L2 rather
+        than writing a ``stat_error`` hold without the file's flock (#4296).
+
+        The source is indexed first: for a chunkless source the hold call only
+        clears visibility, so a hold written before the raise would go unseen."""
+        import errno
+        import shutil
+
+        components, root = bm25_only_components
+        engine = components.index_engine
+        path = root / "unreadable" / "note.md"
+        path.parent.mkdir()
+        path.write_text("# Unreadable\n\nIndexed before the parent goes.\n", encoding="utf-8")
+        initial = await engine.index_file(path)
+        assert initial.indexed_chunks > 0
+        shutil.rmtree(path.parent)
+
+        real_snapshot = components.storage.source_hold_snapshot
+        real_stat = Path.stat
+        failing = False
+
+        async def arming_snapshot(source_file, *, as_stored=False):
+            nonlocal failing
+            failing = True
+            return await real_snapshot(source_file, as_stored=as_stored)
+
+        def stat(self, *args, **kwargs):
+            if failing and self == path:
+                raise PermissionError(errno.EACCES, "denied", str(self))
+            return real_stat(self, *args, **kwargs)
+
+        monkeypatch.setattr(components.storage, "source_hold_snapshot", arming_snapshot)
+        monkeypatch.setattr(Path, "stat", stat)
+
+        with pytest.raises(TimeoutError, match="could not be verified missing") as caught:
+            await asyncio.wait_for(engine.index_file(path), 5)
+        assert isinstance(caught.value.__cause__, PermissionError)
+        assert await real_snapshot(path) is None
+        assert len(await components.storage.list_chunks_by_source(path)) == initial.indexed_chunks
 
     async def test_index_markdown_file(self, components, memory_dir):
         """Index a markdown file with two headings; verify chunks stored."""
@@ -3899,14 +4044,14 @@ class TestBulkSymlinkedLeaf:
 
         lock_paths: list[Path] = []
         detached_for: list[Path] = []
-        real = atomic_mod.async_file_lock
+        real = atomic_mod.async_noncreating_file_lock
         real_detached = atomic_mod.async_detached_source_lock
 
         @contextlib.asynccontextmanager
         async def spy(lock_path, *, timeout):
             lock_paths.append(Path(lock_path))
-            async with real(lock_path, timeout=timeout):
-                yield
+            async with real(lock_path, timeout=timeout) as held:
+                yield held
 
         @contextlib.asynccontextmanager
         async def spy_detached(data_path, *, timeout):
@@ -3914,7 +4059,7 @@ class TestBulkSymlinkedLeaf:
             async with real_detached(data_path, timeout=timeout):
                 yield
 
-        monkeypatch.setattr(atomic_mod, "async_file_lock", spy)
+        monkeypatch.setattr(atomic_mod, "async_noncreating_file_lock", spy)
         monkeypatch.setattr(atomic_mod, "async_detached_source_lock", spy_detached)
         stats = await engine.index_path(memory_dir, recursive=True)
 

@@ -60,7 +60,7 @@ async def _store_context():
 
 @pinned.command("list")
 @_AGENT_ID_OPTION
-@click.option("--json", "as_json", is_flag=True)
+@click.option("--json", "as_json", is_flag=True, help="Print the effective blocks as a JSON array.")
 def list_blocks(agent_id: str | None, as_json: bool) -> None:
     """List effective blocks after agent and scope shadowing."""
     from memtomem.cli._errors import exit_json_failure, raise_cli_error
@@ -91,7 +91,12 @@ async def _list_blocks(agent_id: str | None, as_json: bool) -> None:
 
 @pinned.command("get")
 @click.argument("block_id")
-@click.option("--scope", type=click.Choice(_SCOPES), default="user")
+@click.option(
+    "--scope",
+    type=click.Choice(_SCOPES),
+    default="user",
+    help="Tier to read the block from (default: user); other tiers are not searched.",
+)
 @_AGENT_ID_OPTION
 def get_block(block_id: str, scope: TargetScope, agent_id: str | None) -> None:
     """Print one block from an exact scope and agent location."""
@@ -119,13 +124,29 @@ async def _get_block(block_id: str, scope: TargetScope, agent_id: str | None) ->
     "content_file",
     type=click.Path(exists=True, dir_okay=False, path_type=Path),
     default=None,
+    help="Read the block text from this file (UTF-8); use instead of --content.",
 )
-@click.option("--description", default="")
-@click.option("--priority", type=int, default=0)
-@click.option("--scope", type=click.Choice(_SCOPES), default="user")
+@click.option("--description", default="", help="Short description, shown by mm pinned list.")
+@click.option(
+    "--priority", type=int, default=0, help="Order among blocks: higher comes first (default: 0)."
+)
+@click.option(
+    "--scope",
+    type=click.Choice(_SCOPES),
+    default="user",
+    help="Tier to write the block to (default: user).",
+)
 @_AGENT_ID_OPTION
-@click.option("--confirm-project-shared", is_flag=True)
-@click.option("--force-unsafe", is_flag=True)
+@click.option(
+    "--confirm-project-shared",
+    is_flag=True,
+    help="Required with --scope project_shared, the tier meant to be committed to git.",
+)
+@click.option(
+    "--force-unsafe",
+    is_flag=True,
+    help="Write the block even if the privacy scan finds a secret (audit logged); project_shared still refuses.",
+)
 def set_block(
     block_id: str,
     content: str | None,
@@ -208,9 +229,18 @@ async def _set_block(
 
 @pinned.command("delete")
 @click.argument("block_id")
-@click.option("--scope", type=click.Choice(_SCOPES), default="user")
+@click.option(
+    "--scope",
+    type=click.Choice(_SCOPES),
+    default="user",
+    help="Tier to delete the block from (default: user); other tiers are not searched.",
+)
 @_AGENT_ID_OPTION
-@click.option("--confirm-project-shared", is_flag=True)
+@click.option(
+    "--confirm-project-shared",
+    is_flag=True,
+    help="Required with --scope project_shared, the tier meant to be committed to git.",
+)
 def delete_block(
     block_id: str,
     scope: TargetScope,
@@ -255,8 +285,18 @@ async def _delete_block(
 @pinned.command("compose")
 @click.argument("query", required=False)
 @_AGENT_ID_OPTION
-@click.option("--max-chars", type=click.IntRange(min=1), default=12_000)
-@click.option("--top-k", type=click.IntRange(min=1), default=10)
+@click.option(
+    "--max-chars",
+    type=click.IntRange(min=1),
+    default=12_000,
+    help="Character budget for the whole bundle (default: 12000); pinned blocks use at most 6000 of it.",
+)
+@click.option(
+    "--top-k",
+    type=click.IntRange(min=1),
+    default=10,
+    help="Maximum number of search results to retrieve for QUERY (default: 10).",
+)
 @click.option(
     "--no-rerank",
     "no_rerank",

@@ -9,9 +9,12 @@ import re
 import stat
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path, PurePath
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, ParamSpec, TypeVar, cast
 from uuid import UUID
 
+import anyio
+
+from memtomem._settlement import drain_thread_write, settle_thread_write
 from memtomem.config import TargetScope
 from memtomem.constants import writable_namespace_arg
 from memtomem.errors import IndexingError, RetryableError, StorageError
@@ -69,6 +72,17 @@ from memtomem.tools.memory_writer import (
     restore_pre_image_quietly,
     valid_base_hash,
 )
+
+
+_P = ParamSpec("_P")
+_T = TypeVar("_T")
+
+
+async def _append_settled(
+    append: Callable[_P, _T], *args: _P.args, **kwargs: _P.kwargs
+) -> tuple[_T, asyncio.CancelledError | None]:
+    """Run an append on a thread; a cancel waits for a running one (#4066)."""
+    return await settle_thread_write("memory append", append, *args, **kwargs)
 
 
 def edit_base_mismatch_message(exc: EditBaseMismatchError) -> str:
@@ -215,6 +229,13 @@ def _rollback_error(
         return (
             f"Error: {op} failed and the rollback failed too; {source_file} may still hold "
             f"the partial {op} (see the server log): {exc}"
+        )
+    if outcome is RestoreOutcome.restored_unverified:
+        return (
+            f"Error: {op} failed and wrote the pre-image back to {source_file}, but file "
+            "identity was unavailable so which file was restored could not be verified "
+            f"(if another process replaced it, the moved file may still hold the partial {op}): "
+            f"{exc}"
         )
     return f"Error: {op} failed and rolled back: {exc}"
 
@@ -852,8 +873,16 @@ async def _mutate_file_and_reindex(
             raise AssertionError("explain_read_only_span returned")
         mutation_completed = False
         try:
-            written = await asyncio.to_thread(mutate, pre_image)
+            written, cancelled = await settle_thread_write("memory rewrite", mutate, pre_image)
             mutation_completed = True
+            if cancelled is not None:
+                # The rewrite already landed on disk without re-indexing: drop
+                # warmed results and mark the session incomplete while still
+                # holding the file locks (#4038).
+                app.search_pipeline.invalidate_cache()
+                with anyio.CancelScope(shield=True):
+                    await flag_untracked_write(app, provenance_session_id)
+                raise cancelled
             # The valve covers this edit only: bound to the judged file plus the
             # edit, and not forwarded when the rewrite read something else.
             valve_text = rewrite_valve_text(pre_image.data, written) if force_unsafe else None
@@ -913,7 +942,14 @@ async def _mutate_file_and_reindex(
                 # mutation that already landed and must still be rolled back.
                 outcome = exc.outcome
             else:
-                outcome = await asyncio.to_thread(restore_pre_image_quietly, source_file, pre_image)
+                outcome, restore_cancelled = await drain_thread_write(
+                    "memory rewrite rollback", restore_pre_image_quietly, source_file, pre_image
+                )
+                if restore_cancelled is not None:
+                    app.search_pipeline.invalidate_cache()
+                    with anyio.CancelScope(shield=True):
+                        await flag_untracked_write(app, provenance_session_id)
+                    raise restore_cancelled
             # Past the refusals above, this span's write may have landed and been
             # partly indexed, and every arm below answers with a reply rather than
             # a raise: flag before the reply hides the failure from the span (#3895).
@@ -978,11 +1014,12 @@ async def _mutate_file_and_reindex(
                 # store failure was a permanent one, and a retry is exactly the
                 # right response to it.
                 #
-                # Gated on the outcome (#2347): "retryable" is a claim that the
-                # pre-state is back. Where the source was removed, replaced, or the
-                # restore failed, a retry answers something unrelated — "not found",
-                # or #2346's degraded refusal — and the caller never learns what
-                # actually happened to its file. Those say so in the result string.
+                # Gated on the outcome (#2347, #4057): "retryable" is a claim that the
+                # pre-state is back. Where the source was removed, replaced, restored
+                # without identity verification, or the restore failed, a retry answers
+                # something unrelated — "not found", or #2346's degraded refusal — and
+                # the caller never learns what actually happened to its file. Those say
+                # so in the result string.
                 raise
             return None, _rollback_error(
                 op, source_file, exc, outcome, reconciled=reconciled, held=held
@@ -1712,7 +1749,7 @@ async def _mem_add_core(
                         try:
                             if before_append is not None:
                                 await before_append()
-                            appended = await asyncio.to_thread(
+                            appended, cancelled = await _append_settled(
                                 append_entry, target, content, title=title, tags=tags, judged=judged
                             )
                         except SourceChangedError:
@@ -1736,6 +1773,8 @@ async def _mem_add_core(
                         appended_durable = True
                         if on_appended is not None:
                             on_appended(appended.text)
+                        if cancelled is not None:
+                            raise cancelled
                         # Re-index the whole file via the standard pipeline so the watcher
                         # (which also calls index_file) produces identical hashes → no dups.
                         # The append is already durable, so a failure from here on
@@ -3110,7 +3149,7 @@ async def mem_batch_add(
                         # as ``_mem_add_core``); once the single append lands the claim is
                         # never released, so a keyed retry can't duplicate the batch.
                         try:
-                            skipped, appended = await asyncio.to_thread(
+                            (skipped, appended), cancelled = await _append_settled(
                                 _append_entries, target, judged
                             )
                         except SourceChangedError:
@@ -3135,6 +3174,8 @@ async def mem_batch_add(
                             raise
                         # A batch of only empty entries returns here having written nothing.
                         appended_durable = bool(appended.text)
+                        if cancelled is not None:
+                            raise cancelled
                         # The append is already durable, so a failure from here on
                         # leaves content on disk that this session created but has
                         # no provenance event for — the watcher or ``mm index`` will

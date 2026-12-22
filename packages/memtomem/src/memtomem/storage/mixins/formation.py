@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from memtomem.errors import StorageError
+from memtomem.storage.base import WRITER_WAIT_S
 
 
 class FormationMixin:
@@ -207,6 +208,7 @@ class FormationMixin:
         # caller's transaction would let a rollback undo the transition
         # while that write stands, which is how a candidate gets written
         # twice or stays claimed forever. It owns its own durability.
+        await self._wait_for_writer_idle(wait=WRITER_WAIT_S)
         self._require_transaction_idle("release_memory_candidate")
         db = self._get_db()
         with self._rolls_back_if_standalone(db):
@@ -242,6 +244,7 @@ class FormationMixin:
         the write is on disk (an append the indexer then refused), so releasing
         the claim back to ``pending`` would let a re-approval write it again.
         """
+        await self._wait_for_writer_idle(wait=WRITER_WAIT_S)
         self._require_transaction_idle("mark_claimed_candidate_write_uncertain")
         db = self._get_db()
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -272,6 +275,7 @@ class FormationMixin:
         # caller's transaction would let a rollback undo the transition
         # while that write stands, which is how a candidate gets written
         # twice or stays claimed forever. It owns its own durability.
+        await self._wait_for_writer_idle(wait=WRITER_WAIT_S)
         self._require_transaction_idle("finalize_memory_candidate")
         db = self._get_db()
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -371,6 +375,7 @@ class FormationMixin:
         # caller's transaction would let a rollback undo the transition
         # while that write stands, which is how a candidate gets written
         # twice or stays claimed forever. It owns its own durability.
+        await self._wait_for_writer_idle(wait=WRITER_WAIT_S)
         self._require_transaction_idle("mark_memory_candidate_write_uncertain")
         db = self._get_db()
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")

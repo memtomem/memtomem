@@ -41,13 +41,29 @@ afterwards. That sees the state at the move and nothing after it: a row with a
 hold of its own is hidden before and after a move that separates it from its
 parent's hold, until its own hold is released. It is the backstop for a link
 the rules above did not name, not the rule for the links they did.
+
+Even on a platform whose native volumes fold Unicode forms (macOS), a mounted
+volume that keeps forms apart (NFS, FUSE ext4) can hold an NFD file that is
+missing at its NFC spelling or distinct from the NFC file there (#3924). Moving
+its key would attach those rows to another file or make the NFD file look
+missing. Before moving a family, ``os.lstat`` checks from a daemon thread (with
+a bounded wait and stalled-thread cap, so a stalled mount cannot block startup
+or process exit) that either the legacy root does not exist on disk or it
+names the same ``(st_dev, st_ino)`` entry as its folded spelling.
 """
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import contextvars
 import logging
+import os
+import queue
 import sqlite3
+import threading
 from collections import defaultdict
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 
 from memtomem.models import CONSOLIDATED_SUFFIX, ORIGIN_CONSOLIDATION_POLICY
@@ -78,11 +94,202 @@ _WITHHELD_BY_ID = f"SELECT rowid FROM chunks WHERE NOT ({NOT_WITHHELD_CHUNKS})" 
 
 _Hidden = tuple[frozenset[int], frozenset[int]]
 
+# How long startup waits on one legacy/folded ``os.lstat`` pair before treating
+# the mount as stalled and leaving that family for a later open (#3924).
+_PROBE_TIMEOUT_S = 2.0
+# Bound daemon threads left behind by stalled mounts across opens in one process.
+_MAX_STALLED_PROBES = 8
+
+_stalled_probes_lock = threading.Lock()
+_stalled_probes: set[threading.Thread] = set()
+_PREPROBED_PAIRS: contextvars.ContextVar[dict[tuple[str, str], bool] | None] = (
+    contextvars.ContextVar("memtomem_legacy_key_probes", default=None)
+)
+
 
 @dataclass(frozen=True)
 class RekeyResult:
     moved: int
     left: int
+
+
+def _lstat_identity(path: str) -> tuple[str, tuple[int, int] | None]:
+    """Return ``("missing", None)``, ``("error", None)``, or ``("present", dev_ino)``."""
+    try:
+        info = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError, ValueError):
+        return ("missing", None)
+    except OSError:
+        return ("error", None)
+    if info.st_ino == 0:
+        return ("present", None)
+    return ("present", (info.st_dev, info.st_ino))
+
+
+def _same_file_or_absent_legacy(legacy: str, folded: str) -> bool:
+    """Whether ``legacy`` may move to ``folded`` according to on-disk ``lstat`` (#3924).
+
+    When ``legacy`` does not exist on disk there is no live unfolded file to
+    mis-key (deleted sources, or form-preserving test trees where only the
+    folded path was created). When ``legacy`` exists, ``folded`` must exist
+    too and share its ``(st_dev, st_ino)`` identity; zero inodes and non-missing
+    ``OSError`` failures fail closed.
+    """
+    legacy_state, legacy_id = _lstat_identity(legacy)
+    if legacy_state == "missing":
+        return True
+    if legacy_state != "present" or legacy_id is None:
+        return False
+    folded_state, folded_id = _lstat_identity(folded)
+    return folded_state == "present" and folded_id is not None and folded_id == legacy_id
+
+
+def _prune_stalled_probes_locked() -> None:
+    dead = [thread for thread in _stalled_probes if not thread.is_alive()]
+    for thread in dead:
+        _stalled_probes.discard(thread)
+
+
+def _stalled_budget_exhausted() -> bool:
+    with _stalled_probes_lock:
+        _prune_stalled_probes_locked()
+        return len(_stalled_probes) >= _MAX_STALLED_PROBES
+
+
+def _record_stalled_probe(thread: threading.Thread) -> None:
+    with _stalled_probes_lock:
+        _prune_stalled_probes_locked()
+        _stalled_probes.add(thread)
+
+
+def _start_probe_batch(
+    batch: Sequence[tuple[str, str]],
+    emit: Callable[[tuple[int, bool]], None],
+) -> threading.Thread | None:
+    """Run ``_same_file_or_absent_legacy`` over *batch* on a daemon thread."""
+
+    def run() -> None:
+        for offset, (legacy, folded) in enumerate(batch):
+            try:
+                same = _same_file_or_absent_legacy(legacy, folded)
+            except Exception:
+                logger.warning("Legacy source-key probe failed for %s", legacy, exc_info=True)
+                same = False
+            emit((offset, same))
+
+    thread = threading.Thread(
+        target=contextvars.copy_context().run,
+        args=(run,),
+        name="memtomem-legacy-key-probe",
+        daemon=True,
+    )
+    try:
+        thread.start()
+    except RuntimeError as exc:
+        logger.warning("Could not start legacy source-key probe: %s", exc)
+        return None
+    return thread
+
+
+def _probe_pairs_sync(pairs: Sequence[tuple[str, str]]) -> dict[tuple[str, str], bool]:
+    """Probe ``(legacy, folded)`` pairs on daemon threads with bounded waits."""
+    results: dict[tuple[str, str], bool] = {}
+    idx = 0
+    while idx < len(pairs):
+        if _stalled_budget_exhausted():
+            logger.warning(
+                "Legacy source-key probes stalled; skipping remaining %d check(s)",
+                len(pairs) - idx,
+            )
+            for pair in pairs[idx:]:
+                results[pair] = False
+            break
+        batch = pairs[idx:]
+        q: queue.SimpleQueue[tuple[int, bool]] = queue.SimpleQueue()
+        thread = _start_probe_batch(batch, q.put)
+        if thread is None:
+            for pair in batch:
+                results[pair] = False
+            break
+        next_offset = 0
+        stalled = False
+        while next_offset < len(batch):
+            try:
+                offset, same = q.get(timeout=_PROBE_TIMEOUT_S)
+            except queue.Empty:
+                stalled_pair = batch[next_offset]
+                logger.warning("Legacy source-key probe timed out: %s", stalled_pair[0])
+                results[stalled_pair] = False
+                _record_stalled_probe(thread)
+                idx += next_offset + 1
+                stalled = True
+                break
+            results[batch[offset]] = same
+            next_offset += 1
+        if not stalled:
+            thread.join(timeout=0.1)
+            break
+    return results
+
+
+def _safe_put_threadsafe(
+    loop: asyncio.AbstractEventLoop,
+    aq: asyncio.Queue[tuple[int, bool]],
+    item: tuple[int, bool],
+) -> None:
+    try:
+        loop.call_soon_threadsafe(aq.put_nowait, item)
+    except RuntimeError:
+        pass  # The loop that asked has closed.
+
+
+async def _probe_pairs_async(pairs: Sequence[tuple[str, str]]) -> dict[tuple[str, str], bool]:
+    """Non-blocking counterpart of :func:`_probe_pairs_sync` for async store open."""
+    results: dict[tuple[str, str], bool] = {}
+    loop = asyncio.get_running_loop()
+    idx = 0
+    while idx < len(pairs):
+        if _stalled_budget_exhausted():
+            logger.warning(
+                "Legacy source-key probes stalled; skipping remaining %d check(s)",
+                len(pairs) - idx,
+            )
+            for pair in pairs[idx:]:
+                results[pair] = False
+            break
+        batch = pairs[idx:]
+        aq: asyncio.Queue[tuple[int, bool]] = asyncio.Queue()
+
+        def emit(item: tuple[int, bool], *, q: asyncio.Queue[tuple[int, bool]] = aq) -> None:
+            _safe_put_threadsafe(loop, q, item)
+
+        thread = _start_probe_batch(batch, emit)
+        if thread is None:
+            for pair in batch:
+                results[pair] = False
+            break
+        next_offset = 0
+        stalled = False
+        while next_offset < len(batch):
+            try:
+                offset, same = await asyncio.wait_for(aq.get(), timeout=_PROBE_TIMEOUT_S)
+            except TimeoutError:
+                stalled_pair = batch[next_offset]
+                logger.warning("Legacy source-key probe timed out: %s", stalled_pair[0])
+                results[stalled_pair] = False
+                _record_stalled_probe(thread)
+                idx += next_offset + 1
+                stalled = True
+                break
+            except asyncio.CancelledError:
+                if thread.is_alive():
+                    _record_stalled_probe(thread)
+                raise
+            results[batch[offset]] = same
+            next_offset += 1
+        if not stalled:
+            break
+    return results
 
 
 def _root(key: str) -> str:
@@ -218,17 +425,71 @@ def _move(db: sqlite3.Connection, old: str, new: str) -> None:
         SourceHoldOps._bump_source_visibility(db, new)
 
 
+def _movable_candidates(db: sqlite3.Connection) -> tuple[list[list[str]], int]:
+    """Return ``(movable_families, skipped_count)`` for sources with legacy keys."""
+    fold = sqlite_helpers.fold_path_form
+    with_state = _keys_with_state(db)
+    linked = _cut_linked_keys(db, with_state)
+    families: defaultdict[str, set[str]] = defaultdict(set)
+    for key in with_state:
+        families[fold(_root(key))].add(key)
+    candidates = [
+        sorted(families[folded_root])
+        for folded_root in sorted({fold(_root(key)) for key in _legacy_chunk_keys(db)})
+    ]
+    movable = [
+        family
+        for family in candidates
+        if len({_root(k) for k in family}) == 1 and linked.isdisjoint(family)
+    ]
+    return movable, len(candidates) - len(movable)
+
+
+def _probe_targets(movable: Sequence[list[str]]) -> list[tuple[str, str]]:
+    fold = sqlite_helpers.fold_path_form
+    return sorted({(r := _root(family[0]), fold(r)) for family in movable})
+
+
+async def probe_legacy_source_keys(db: sqlite3.Connection) -> dict[tuple[str, str], bool] | None:
+    """Pre-probe legacy root pairs off the event loop before :func:`rekey_legacy_source_keys`."""
+    if not sqlite_helpers.FOLDS_UNICODE_FORMS or not _legacy_chunk_keys(db):
+        return None
+    movable, _ = _movable_candidates(db)
+    pairs = _probe_targets(movable)
+    if not pairs:
+        return {}
+    return await _probe_pairs_async(pairs)
+
+
+@contextlib.contextmanager
+def use_preprobed_legacy_keys(
+    probed: dict[tuple[str, str], bool] | None,
+) -> Iterator[None]:
+    """Bind *probed* for a following synchronous :func:`rekey_legacy_source_keys` call."""
+    token = _PREPROBED_PAIRS.set(probed)
+    try:
+        yield
+    finally:
+        _PREPROBED_PAIRS.reset(token)
+
+
 def rekey_legacy_source_keys(db: sqlite3.Connection) -> RekeyResult:
     """Move each source stored only under a legacy spelling to its folded key.
 
     Runs on the writer connection when the store opens, with no transaction of
     its own open. Does nothing where keys do not fold. The scan before the lock
-    only decides whether there is work; with work, everything is read again
-    under ``BEGIN IMMEDIATE`` and the moves commit together or not at all.
+    only decides whether there is work and probes disk identity outside the
+    SQLite write lock; with work, everything is read again under
+    ``BEGIN IMMEDIATE`` and the moves commit together or not at all.
     """
     if not sqlite_helpers.FOLDS_UNICODE_FORMS or not _legacy_chunk_keys(db):
         return RekeyResult(0, 0)
     fold = sqlite_helpers.fold_path_form
+    probed = _PREPROBED_PAIRS.get()
+    if probed is None:
+        pre_movable, _ = _movable_candidates(db)
+        pairs = _probe_targets(pre_movable)
+        probed = _probe_pairs_sync(pairs) if pairs else {}
     try:
         db.execute("BEGIN IMMEDIATE")
     except sqlite3.OperationalError as exc:
@@ -247,27 +508,19 @@ def rekey_legacy_source_keys(db: sqlite3.Connection) -> RekeyResult:
         # alike, whatever its spelling. It moves only when all of them share
         # one legacy root spelling, so nothing answers to the folded spelling
         # yet and every summary keeps the parent it is judged by. A family
-        # holding either end of a cut link (:func:`_cut_linked_keys`) stays.
-        with_state = _keys_with_state(db)
-        linked = _cut_linked_keys(db, with_state)
-        families: defaultdict[str, set[str]] = defaultdict(set)
-        for key in with_state:
-            families[fold(_root(key))].add(key)
-        candidates = [
-            sorted(families[folded_root])
-            for folded_root in sorted({fold(_root(key)) for key in _legacy_chunk_keys(db)})
+        # holding either end of a cut link (:func:`_cut_linked_keys`) stays,
+        # and a family whose legacy root exists on disk must match its folded
+        # spelling by ``lstat`` (#3924).
+        movable, left = _movable_candidates(db)
+        verified = [
+            family for family in movable if probed.get((r := _root(family[0]), fold(r)), False)
         ]
-        movable = [
-            family
-            for family in candidates
-            if len({_root(k) for k in family}) == 1 and linked.isdisjoint(family)
-        ]
-        left = len(candidates) - len(movable)
-        if movable:
-            kept = _moves_that_keep_hidden(db, movable, _hidden(db))
-            left += len(movable) - len(kept)
-            movable = kept
-        moved = len(movable)
+        left += len(movable) - len(verified)
+        if verified:
+            kept = _moves_that_keep_hidden(db, verified, _hidden(db))
+            left += len(verified) - len(kept)
+            verified = kept
+        moved = len(verified)
         db.execute("COMMIT")
     except BaseException:
         db.rollback()
@@ -277,9 +530,10 @@ def rekey_legacy_source_keys(db: sqlite3.Connection) -> RekeyResult:
     if left:
         logger.warning(
             "%d source(s) stored under a legacy key, from before Unicode folding, were left "
-            "as they are: another spelling of the same path also holds rows or state, a "
-            "policy summary's key is linked to another key beyond the suffix, or moving them "
-            "would change which chunks are hidden (#2926)",
+            "as they are: another spelling of the same path also holds rows or state, the "
+            "legacy path and its folded spelling are not confirmed to be the same file on "
+            "disk, a policy summary's key is linked to another key beyond the suffix, or "
+            "moving them would change which chunks are hidden (#2926, #3924)",
             left,
         )
     return RekeyResult(moved, left)

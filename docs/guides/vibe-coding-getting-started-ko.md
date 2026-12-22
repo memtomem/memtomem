@@ -88,8 +88,8 @@ Claude Code와 Codex CLI 중 어느 쪽을 쓰더라도 완전히 새 환경에�
   채워 넣습니다.
 
 ```bash
-uvx --python 3.12 --from 'memtomem[onnx]==0.7.18' mm init --preset minimal --non-interactive --mcp skip
-uvx --python 3.12 --from 'memtomem[onnx]==0.7.18' mm status
+uvx --python 3.12 --from 'memtomem[onnx]==0.8.0' mm init --preset minimal --non-interactive --mcp skip
+uvx --python 3.12 --from 'memtomem[onnx]==0.8.0' mm status
 ```
 
 이 명령과 플러그인이 서버를 띄우는 명령은 `--python 3.12`를 넘기므로,
@@ -123,7 +123,7 @@ database path와 사용자 계층 쓰기 경로는 나중에 두 도구가 같�
 미리 봅니다.
 
 ```bash
-uvx --python 3.12 --from 'memtomem[onnx]==0.7.18' mm config show
+uvx --python 3.12 --from 'memtomem[onnx]==0.8.0' mm config show
 ```
 
 경고가 나오면(일부는 stderr로 나옵니다) fragment나 설정이 쓴 대로 적용되지
@@ -140,7 +140,7 @@ uvx --python 3.12 --from 'memtomem[onnx]==0.7.18' mm config show
 터미널을 **온보딩 프로젝트 루트**에서 엽니다. 다음 진단도 같은 폴더에서 실행합니다.
 
 ```bash
-uvx --python 3.12 --from "memtomem[all]==0.7.18" mm doctor --claude-mcp
+uvx --python 3.12 --from "memtomem[all]==0.8.0" mm doctor --claude-mcp
 ```
 
 플러그인은 `mm`을 PATH에 설치하지 않으므로 위의 고정 버전 명령을 사용합니다.
@@ -209,7 +209,7 @@ Claude Code를 종료하고 **같은 프로젝트에서 새 세션**을 엽니�
 경로(`User sources`)가 일치하면 연결 확인을 마칩니다.
 설치 메시지·도구 이름만 보이는 상태나 내부 오류를 성공으로 처리하지 않습니다.
 오류가 있으면 플러그인의 실제 실행 명령과 의존성을 확인하세요. 기본 서버 핀은
-`memtomem[onnx]==0.7.18`입니다. 활성화 확인과 데이터 조회 성공은 서로 다른 단계입니다.
+`memtomem[onnx]==0.8.0`입니다. 활성화 확인과 데이터 조회 성공은 서로 다른 단계입니다.
 
 Codex CLI를 쓴다면 이 절은 건너뛰고 경로 B만 진행하세요.
 
@@ -220,17 +220,48 @@ Codex CLI를 쓴다면 이 절은 건너뛰고 경로 B만 진행하세요.
 ```bash
 codex plugin marketplace add memtomem/memtomem
 codex plugin add memtomem@memtomem
+```
+
+새 Codex 스레드를 열기 전에 같은 터미널에서 공존 진단을 실행하세요
+(Claude Code와 달리 Codex 진단은 수동 등록을 설치된 플러그인의 내장 서버와
+비교하므로, 플러그인 설치가 끝난 뒤에야 중복 여부를 감지할 수 있습니다):
+
+```bash
+uvx --python 3.12 --from 'memtomem==0.8.0' mm doctor --mcp-client codex
+```
+
+플러그인은 `mm`을 `PATH`에 설치하지 않으므로 위의 고정 버전 명령을 사용하세요
+(CLI를 별도로 설치했다면 `mm doctor --mcp-client codex`도 같은 진단입니다).
+종료 코드 `0`은 중복 위험 없음, `1`은 `~/.codex/config.toml`에 다른 이름(별칭)으로
+등록된 수동 서버가 플러그인 서버와 함께 뜰 수 있음을 뜻하고, `2`는 확인이
+불완전함을 뜻합니다. 중복 위험이나 불완전한 검사가 보고되면 Codex를 시작하기
+전에 [Keep manual MCP and plugin skills](mcp-clients.md#keep-manual-mcp-and-plugin-skills)를
+따라 미리 보고 정리하세요. 이름이 정확히 `memtomem`인 수동 `[mcp_servers.memtomem]`
+항목은 두 서버가 동시에 뜨지 않고 플러그인 내장 서버를 대신 가립니다.
+
+이제 Codex를 실행하고 새 스레드를 열어 플러그인 스킬과 MCP 서버를 불러옵니다.
+
+```bash
 codex
 ```
 
-설치 후 새 Codex 스레드를 열면 플러그인 스킬과 MCP 서버를 불러옵니다.
 새 스레드에서 다음과 같이 요청하세요.
 
 ```text
 $memtomem-status 스킬로 현재 기억 저장소 상태를 확인해줘.
 ```
 
-앞에서 본 것과 같은 storage, database path, 사용자 계층 쓰기 경로(`User sources`)가 표시되면 준비가 끝났습니다.
+결과를 믿기 전에 어느 서버가 호출에 응답했는지 함께 확인하세요.
+
+- 도구 호출과 `/mcp`(또는 터미널의 `codex mcp list`)에서 Codex는 서버 이름별로
+  도구를 구분합니다(`mcp__<server>__mem_status`). `memtomem`만 활성화돼 있고
+  별칭으로 등록된 수동 서버가 응답하지 않았는지 확인하세요.
+- 수동 `[mcp_servers.memtomem]` 항목은 같은 `memtomem` 이름으로 플러그인 서버를
+  가리므로, `codex mcp list`(또는 `codex mcp get memtomem` / `/mcp`)에서 활성
+  `memtomem` 서버의 실행 명령이 플러그인의 고정 명령(`uvx --python 3.12 --from memtomem[onnx]==0.8.0 memtomem-server`)인지
+  확인하세요.
+
+플러그인 서버가 응답했고 앞에서 본 것과 같은 storage, database path, 사용자 계층 쓰기 경로(`User sources`)가 표시되면 준비가 끝났습니다.
 
 Claude Code를 쓴다면 이 절은 건너뛰세요.
 
@@ -310,7 +341,7 @@ $memtomem-setup 스킬로 /path/to/project/docs를 인덱싱하고 검색까지 
 “이 프로젝트에서는 PR 전에 특정 테스트를 실행한다”처럼 한 프로젝트에만 필요한 내용을 저장하려면 Git 저장소 루트에서 다음 명령을 실행하세요.
 
 ```bash
-uvx --python 3.12 --from 'memtomem[onnx]==0.7.18' mm mem init --scope project_local
+uvx --python 3.12 --from 'memtomem[onnx]==0.8.0' mm mem init --scope project_local
 ```
 
 이 명령은 Git에서 추적하지 않는 프로젝트 전용 기억 저장소를 만들고 등록합니다.

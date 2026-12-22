@@ -801,6 +801,38 @@ def test_web_status_discards_oversized_metadata_sidecar(
     assert "24680" not in result.output
 
 
+def test_web_status_discards_deeply_nested_metadata_sidecar(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    runtime_dir = _isolate_runtime(monkeypatch, tmp_path)
+    runtime_dir.mkdir(mode=0o700)
+    runtime_dir.chmod(0o700)
+    (runtime_dir / "web.json").write_text("[" * 1500 + "]" * 1500, encoding="utf-8")
+
+    def fake_probe(_pid_file: Path) -> ServerState:
+        return ServerState(alive=True, pid=None, pid_file=runtime_dir / "web.pid")
+
+    monkeypatch.setattr("memtomem.cli._liveness.probe_pid_file", fake_probe)
+
+    result = CliRunner().invoke(web, ["status"])
+
+    assert result.exit_code == 0, result.output
+    assert "pid=?" in result.output
+
+    # Ensure RecursionError from json.loads is handled even if the runtime parser allows 1500 levels.
+    (runtime_dir / "web.json").write_text('{"pid": 24680}\n', encoding="utf-8")
+
+    def raise_recursion(*_args, **_kwargs):
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr(web_cmd.json, "loads", raise_recursion)
+    result = CliRunner().invoke(web, ["status"])
+
+    assert result.exit_code == 0, result.output
+    assert "pid=?" in result.output
+    assert "24680" not in result.output
+
+
 # ── _web_pid_lock owner side (#2611) ─────────────────────────────────
 
 

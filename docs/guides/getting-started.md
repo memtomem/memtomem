@@ -79,7 +79,7 @@ uv cannot download Python even if the packages are already cached.
 Install Python 3.12 first (`uv python install 3.12` can download it with
 `"manual"` but not with `"never"`), or change `3.12` in the install command
 to the Python you have. For example, run
-`uv tool install --python 3.13 'memtomem[all]==0.7.18'`).
+`uv tool install --python 3.13 'memtomem[all]==0.8.0'`).
 
 The Quickstart installs the `all` extra so every documented path is available.
 For the smallest installation, omit `[all]`: it searches by keyword (BM25)
@@ -309,7 +309,7 @@ which the plugins' `harvest` workflow needs outside `topic` mode (see
 
 This reuses the persistent `memtomem[all]` environment installed above. For a
 one-off setup without a persistent install, use `uvx --python 3.12 --isolated
---from "memtomem[all]==0.7.18" memtomem-server`; like the install, it needs a copy of
+--from "memtomem[all]==0.8.0" memtomem-server`; like the install, it needs a copy of
 Python 3.12 that uv can find or download ([Prerequisites](#prerequisites)).
 Claude Code users can instead
 install the [memtomem plugin](integrations/claude-code.md#mcp-server-setup),

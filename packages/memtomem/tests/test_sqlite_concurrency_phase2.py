@@ -687,8 +687,9 @@ _TRANSACTION_SITES = {
     # The summary delete and write after the LLM call (#3173), and the bulk
     # regenerate's write after its LLM call (#3179).
     "indexing/summarizer.py": [True, True, True],
-    # The relinked leaf's hold after the link check (#3181).
-    "indexing/watcher.py": [True],
+    # The record of deferred edits (#4047), and the relinked leaf's hold after
+    # the link check (#3181).
+    "indexing/watcher.py": [True, True],
     "search/decay.py": [True],
     "search/dedup.py": [True],
     # mem_dedup_remove's read of holds, receipts and rows on the writer (#3419).
@@ -702,6 +703,8 @@ _TRANSACTION_SITES = {
     "server/tools/consolidation.py": [True],
     # Tag rename, delete and merge, writer before the tag lock (#3182).
     "services/tag_management.py": [True, True, True],
+    # Batch hold/release writes in hold_orphans (#3112).
+    "storage/orphan_detect.py": [False],
     "storage/sqlite_backend.py": [False],
     # Each chunk's tag write after the extraction (#3181).
     "tools/auto_tag.py": [True],

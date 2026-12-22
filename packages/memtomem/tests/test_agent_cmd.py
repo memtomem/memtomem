@@ -11,7 +11,11 @@ import pytest
 from click.testing import CliRunner
 
 from memtomem.cli import cli
-from memtomem.errors import NamespaceConflictError, NamespaceMutationBusyError
+from memtomem.errors import (
+    NamespaceConflictError,
+    NamespaceMutationBusyError,
+    NamespaceMutationLockError,
+)
 from memtomem.storage.base import NamespaceRenameResult
 
 
@@ -206,6 +210,38 @@ class TestAgentMigrate:
         assert "stopped after 1 namespace(s)" in result.output
         assert "current pair agent/beta -> agent-runtime:beta was not changed" in result.output
         assert "Earlier reported renames remain applied" in result.output
+
+    def test_permanent_lock_failure_stops_without_retry_advice(self, monkeypatch):
+        """Permanent lock/path errors report partial progress and no re-run/retry advice (#4262)."""
+        comp = _mock_components(["agent/alpha", "agent/beta"])
+        success = NamespaceRenameResult(
+            chunks_moved=2,
+            metadata_renamed=True,
+            merged=False,
+        )
+        failing_path = "/tmp/locked-dir/.note.md.lock"
+        lock_err = NamespaceMutationLockError(
+            f"Namespace mutation failed because a required source lock or path "
+            f"could not be established at {failing_path} (Permission denied); "
+            "nothing was changed in this operation.",
+            path=failing_path,
+        )
+        monkeypatch.setattr(
+            "memtomem.services.namespace_management.rename_namespace",
+            AsyncMock(side_effect=[success, lock_err]),
+        )
+        monkeypatch.setattr("memtomem.cli._bootstrap.cli_components", _patched_cli_components(comp))
+
+        result = CliRunner().invoke(cli, ["agent", "migrate"])
+
+        assert result.exit_code != 0
+        assert "Renamed: agent/alpha" in result.output
+        assert "stopped after 1 namespace(s)" in result.output
+        assert "current pair agent/beta -> agent-runtime:beta was not changed" in result.output
+        assert failing_path in result.output
+        assert "Earlier reported renames remain applied" in result.output
+        assert "re-run" not in result.output.lower()
+        assert "retry" not in result.output.lower()
 
     def test_a_late_conflict_is_skipped_and_named(self, monkeypatch):
         comp = _mock_components(["agent/alpha"])

@@ -1803,14 +1803,14 @@ _PRIOR_RELEASE_MENTIONS: tuple[tuple[str, str | None, str], ...] = (
     ),
     (
         "packages/langchain-memtomem/README.md",
-        "`memtomem>=0.7.9,<0.8`",
+        "`memtomem>=0.7.9,<0.9`",
         "langchain-memtomem's floor: first release whose create_components takes its options",
     ),
     # The langchain package's own release log, on the same floor.
     *(
         ("packages/langchain-memtomem/CHANGELOG.md", fragment, reason)
         for fragment, reason in (
-            ("`memtomem>=0.7.9,<0.8`", "the floor its next release declares"),
+            ("`memtomem>=0.7.9,<0.8`", "the requirement 0.2.1 declared"),
             ("memtomem 0.7.9 adds; against", "first release with the create_components options"),
             (
                 "would be. memtomem 0.7.9",
@@ -1870,6 +1870,17 @@ _PRIOR_RELEASE_MENTIONS: tuple[tuple[str, str | None, str], ...] = (
         "packages/memtomem-hermes-memory/README.md",
         "0.7.8 through 0.7.17",
         "releases without the mirror size and exclusion fixes",
+    ),
+    # langchain-memtomem's runtime-lock protocol, first taken with core 0.7.18 (#4007).
+    *(
+        (path, fragment, "first release that takes the per-user runtime lock (#4007)")
+        for path, fragment in (
+            ("packages/langchain-memtomem/README.md", "With memtomem 0.7.18"),
+            ("packages/langchain-memtomem/README.md", "0.7.18 or later on both sides"),
+            ("packages/langchain-memtomem/docs/protocol.md", "exclude a memtomem 0.7.18"),
+            ("packages/langchain-memtomem/docs/protocol.md", "with memtomem 0.7.18 or later"),
+            ("packages/langchain-memtomem/docs/protocol.md", "(memtomem 0.7.18 or later)"),
+        )
     ),
 )
 _VERSION_IN_FRAGMENT = re.compile(r"\d+\.\d+\.\d+")
@@ -4529,6 +4540,28 @@ class TestKoreanKeywordSearchGuide:
         ]
         assert launch == expected
 
+    def test_the_openclaw_entry_is_the_bundle_launch_with_korean(self) -> None:
+        # Measured on OpenClaw 2026.12.14 (#4085): an ``mcp.servers`` entry replaces the
+        # bundle's server only under the bundle's server name, so the guide's entry must be
+        # the bundle launch with ``korean`` added and nothing else changed.
+        bundle = json.loads(_read(_REPO_ROOT / "packages/memtomem-openclaw-bundle/.mcp.json"))
+        assert list(bundle["mcpServers"]) == ["memtomem"]
+        server = bundle["mcpServers"]["memtomem"]
+        commands = [s for s in self._guide_spans() if s.startswith("openclaw mcp set")]
+        assert len(commands) == 1, commands
+        argv = shlex.split(commands[0])
+        assert len(argv) == 5, argv
+        assert argv[:4] == ["openclaw", "mcp", "set", "memtomem"]
+        extras = self._contract_extras()
+        plain = re.compile(rf"memtomem\[{re.escape(','.join(extras))}\]==[^\s]+")
+        assert sum(1 for a in server["args"] if plain.fullmatch(a)) == 1, server["args"]
+        korean = f"memtomem[{','.join([*extras, 'korean'])}]==<version>"
+        expected = {
+            **server,
+            "args": [korean if plain.fullmatch(a) else a for a in server["args"]],
+        }
+        assert json.loads(argv[4]) == expected
+
     def test_the_repair_checks_both_warnings_before_the_rebuild(self) -> None:
         text = _read(_KOREAN_GUIDE)
         repair = text.split("## Repair the index", 1)[1]
@@ -4610,3 +4643,44 @@ class TestKoreanKeywordSearchGuide:
     def test_getting_started_points_korean_preset_users_at_the_guide(self) -> None:
         targets = _markdown_link_targets(_read(_GUIDES / "getting-started.md"))
         assert "korean-keyword-search.md" in targets
+
+
+class TestCodexQuickstartCoexistenceAndServerIdentity:
+    """Step 4 in both quickstarts runs the Codex coexistence check after install
+    and before a new thread, and tells how to identify which server answered (#3529)."""
+
+    _LOCALES = (
+        (_PLUGIN_QUICKSTART, "## 4. Path B: install the Codex CLI plugin"),
+        (_VIBE_GUIDE, "## 4. 경로 B: Codex CLI 플러그인 설치"),
+    )
+
+    @pytest.mark.parametrize(("path", "heading"), _LOCALES, ids=[p.name for p, _ in _LOCALES])
+    def test_step_4_checks_coexistence_before_new_thread_and_identifies_server(
+        self, path: Path, heading: str
+    ) -> None:
+        version = _plugin_contract()["core"]["version"]
+        pinned_doctor = (
+            f"uvx --python 3.12 --from 'memtomem=={version}' mm doctor --mcp-client codex"
+        )
+        manifest = json.loads(_read(_REPO_ROOT / "plugins/memtomem/.mcp.json"))
+        server = manifest["mcpServers"]["memtomem"]
+        expected_launch = f"{server['command']} {' '.join(server['args'])}"
+
+        section = _heading_section(_read(path), heading)
+        commands = _fenced_commands(section)
+        assert pinned_doctor in commands
+        assert commands.index("codex plugin add memtomem@memtomem") < commands.index(pinned_doctor)
+        assert commands.index(pinned_doctor) < commands.index("codex")
+        assert "`mm doctor --mcp-client codex`" in section
+        assert "mcp-clients.md#keep-manual-mcp-and-plugin-skills" in section
+        assert section.index("mm doctor --mcp-client codex") < section.index("$memtomem-status")
+
+        flat = " ".join(section.split())
+        for marker in (
+            "`mcp__<server>__mem_status`",
+            "`/mcp`",
+            "`codex mcp list`",
+            "`[mcp_servers.memtomem]`",
+            f"`{expected_launch}`",
+        ):
+            assert marker in flat, f"{path.name} step 4 lost {marker!r}"

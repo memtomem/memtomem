@@ -37,7 +37,7 @@ time decay, MMR, and entity boosting.
 pip install langchain-memtomem
 ```
 
-Requires Python 3.12+, `langgraph>=1.0,<2` and `memtomem>=0.7.9,<0.8`, the
+Requires Python 3.12+, `langgraph>=1.0,<2` and `memtomem>=0.7.9,<0.9`, the
 first memtomem release whose `create_components` takes the options the store
 passes (the package refuses to import against a memtomem older than 0.7.4,
 which lacks the ADR-0042 public names). Embedding is off by default (`embedding.provider = "none"`,

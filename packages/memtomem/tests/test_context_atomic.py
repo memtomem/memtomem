@@ -27,6 +27,7 @@ from memtomem.context._atomic import (
     _lock_path_for,
     atomic_write_bytes,
     memory_lock_path,
+    observe_lock_contention,
     atomic_write_text,
     copy_tree_strict,
     fsync_dir,
@@ -1645,32 +1646,36 @@ class TestAsyncMemoryFileLock:
 
     @pytest.mark.requires_symlinks
     async def test_a_dangling_sidecar_symlink_fails_closed(self, tmp_path: Path) -> None:
-        """``ENOENT`` does not by itself prove the directory is gone.
+        """A link at the sidecar's name is refused before any degrade decision.
 
-        A symlink at the sidecar's own path pointing nowhere answers ``ENOENT``
-        from ``os.open`` while the directory and the memory file are both live.
-        Degrading there would drop the flock on a file that still exists — a
-        silent loss of exclusion, and the one shape where "absence" is a lie.
-        Fail closed: raise, so the caller sees a lock failure instead of
-        running unlocked.
+        A link pointing nowhere sits in a live directory beside a live memory
+        file. Following it would create the link's target and lock it (#4037),
+        and dropping the flock on a file that still exists would be no better.
+        Neither happens: the lock refuses the link with ``ELOOP``, the caller
+        sees a lock failure instead of running unlocked, and the link's target
+        is not created.
         """
         src = tmp_path / "live" / "n.md"
         src.parent.mkdir()
         src.write_text("real content\n", encoding="utf-8")
-        memory_lock_path(src).symlink_to(tmp_path / "no-such-dir" / "target.lock")
+        target = tmp_path / "elsewhere" / "target.lock"
+        target.parent.mkdir()
+        memory_lock_path(src).symlink_to(target)
         entered = False
 
-        with pytest.raises(FileNotFoundError):
+        with pytest.raises(OSError) as refused:
             async with async_memory_file_lock(src, timeout=5.0):
                 entered = True  # pragma: no cover - the point is that it does not run
 
+        assert refused.value.errno == errno.ELOOP
         assert entered is False
         assert src.read_text(encoding="utf-8") == "real content\n"
+        assert not target.exists()
 
     async def test_a_parent_that_returns_before_the_open_completes_fails_closed(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """The other half of the same disambiguation.
+        """``ENOENT`` from the open is only acted on while the parent is still gone.
 
         If the directory is recreated between the failed open and the check,
         the ``ENOENT`` we are holding no longer describes the world. Raising is
@@ -1714,6 +1719,53 @@ class TestAsyncMemoryFileLock:
         gone = tmp_path / "gone" / "orphan.md"
         async with async_memory_file_lock(gone, timeout=5.0) as cross_process_held:
             assert cross_process_held is False
+
+
+class TestAsyncNoncreatingFileLock:
+    """#4037 — the coordinators' writable acquire, which may create a sidecar but never its parent.
+
+    Takes the sidecar path, like ``async_file_lock``. Both values of the bit are
+    asserted, so a helper hard-wired to either answer fails here.
+    """
+
+    async def test_a_live_parent_takes_the_flock_and_creates_the_sidecar(
+        self, tmp_path: Path
+    ) -> None:
+        lock_path = memory_lock_path(tmp_path / "live" / "n.md")
+        lock_path.parent.mkdir()
+
+        async with _atomic_mod.async_noncreating_file_lock(lock_path, timeout=5.0) as held:
+            assert held is True
+            assert lock_path.is_file()
+
+    async def test_a_missing_parent_is_not_created(self, tmp_path: Path) -> None:
+        lock_path = memory_lock_path(tmp_path / "gone" / "n.md")
+
+        async with _atomic_mod.async_noncreating_file_lock(lock_path, timeout=5.0) as held:
+            assert held is False
+
+        assert list(tmp_path.iterdir()) == []
+
+    async def test_a_spent_budget_still_takes_a_free_lock(self, tmp_path: Path) -> None:
+        """#3849: the budget bounds waiting, not taking."""
+        lock_path = memory_lock_path(tmp_path / "live" / "n.md")
+        lock_path.parent.mkdir()
+
+        async with _atomic_mod.async_noncreating_file_lock(lock_path, timeout=0.0) as held:
+            assert held is True
+
+    @pytest.mark.requires_symlinks
+    async def test_a_link_at_the_sidecar_name_is_refused(self, tmp_path: Path) -> None:
+        lock_path = memory_lock_path(tmp_path / "live" / "n.md")
+        lock_path.parent.mkdir()
+        lock_path.symlink_to(tmp_path / "nowhere")
+
+        with pytest.raises(OSError) as refused:
+            async with _atomic_mod.async_noncreating_file_lock(lock_path, timeout=5.0):
+                pass  # pragma: no cover - the point is that it does not run
+
+        assert refused.value.errno == errno.ELOOP
+        assert not (tmp_path / "nowhere").exists()
 
 
 class TestStrictTreeWalkers:
@@ -1812,3 +1864,67 @@ class TestStrictTreeWalkers:
         link_or_copy_file(src, dst, durable=True)
         assert dst.read_text() == "history"
         assert "full" in fsynced  # the fallback copy was full_fsync'd
+
+
+class TestObserveLockContention:
+    """``observe_lock_contention`` fires only after genuine ``LOCK_EX | LOCK_NB`` contention."""
+
+    @pytest.mark.asyncio
+    async def test_async_lock_fires_after_failed_attempt_even_at_zero_budget(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        lock = _lock_path_for(tmp_path / "data.json")
+        monkeypatch.setattr(
+            _atomic_mod.portalocker, "lock", _RaisingLock(portalocker.AlreadyLocked("held"))
+        )
+        seen: list[Path] = []
+        with observe_lock_contention(seen.append):
+            with pytest.raises(TimeoutError, match="held by another process"):
+                async with async_file_lock(lock, timeout=0.0):
+                    pytest.fail("body must not run when acquisition failed")
+        assert seen == [lock]
+        assert _atomic_mod._lock_contention_hook is None
+
+    def test_sync_lock_fires_after_failed_attempt(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        lock = _lock_path_for(tmp_path / "data.json")
+        monkeypatch.setattr(
+            _atomic_mod.portalocker, "lock", _RaisingLock(portalocker.AlreadyLocked("held"))
+        )
+        seen: list[Path] = []
+        with observe_lock_contention(seen.append):
+            with pytest.raises(TimeoutError, match="held by another process"):
+                with _file_lock(lock, timeout=0.0):
+                    pytest.fail("body must not run when acquisition failed")
+        assert seen == [lock]
+        assert _atomic_mod._lock_contention_hook is None
+
+    @pytest.mark.asyncio
+    async def test_io_error_and_uncontended_acquire_do_not_fire(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        lock = _lock_path_for(tmp_path / "data.json")
+        seen: list[Path] = []
+        with observe_lock_contention(seen.append):
+            async with async_file_lock(lock, timeout=1.0):
+                pass
+            monkeypatch.setattr(
+                _atomic_mod.portalocker,
+                "lock",
+                _RaisingLock(_lock_exc(OSError(errno.ENOLCK, "no locks"))),
+            )
+            with pytest.raises(OSError) as excinfo:
+                async with async_file_lock(lock, timeout=1.0):
+                    pytest.fail("body must not run when acquisition failed")
+        assert excinfo.value.errno == errno.ENOLCK
+        assert seen == []
+
+    def test_nested_observer_refused_and_hook_cleared_on_error(self) -> None:
+        with pytest.raises(RuntimeError, match="boom"):
+            with observe_lock_contention(lambda _p: None):
+                with pytest.raises(RuntimeError, match="already installed"):
+                    with observe_lock_contention(lambda _p: None):
+                        pass
+                raise RuntimeError("boom")
+        assert _atomic_mod._lock_contention_hook is None

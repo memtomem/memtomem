@@ -102,8 +102,11 @@ In `backfill` mode, step 1 reads only the worktree summary, steps 2 and 3 are re
    `incremental` mode reviews; the duplicate check below is still what keeps a learning from
    being saved twice. Legacy `.git/info/grafts` can still change which commits the window holds;
    that is local repository state and out of scope here.
-3. Read each commit of the inventory, in inventory order, with this exact read-only command,
-   which prints one commit's full SHA followed by its full message:
+3. In `full` and `topic` mode, read each commit of the inventory, in inventory order, with this
+   exact read-only command, which prints one commit's full SHA followed by its full message. In
+   `incremental` mode, skip step 3 until **Check review coverage** below lists `unreviewed_shas:`,
+   then read only those positions in inventory order with this same command (make no per-position
+   read when `unreviewed_shas:` is absent):
 
    ```text
    git --no-pager --no-replace-objects log --no-ext-diff --no-show-signature --encoding=UTF-8 -n 1 --skip=<K> --format=%H%n%B --
@@ -132,17 +135,22 @@ In `backfill` mode, step 1 reads only the worktree summary, steps 2 and 3 are re
 ## Check review coverage
 
 Skip this section in `topic` mode: it never reads or records coverage. Skip it in `backfill`
-mode too, which checks coverage in **Backfill walk** instead. In `incremental` and `full` mode,
-`<read-shas>` below is the list of the full SHAs whose full message you read in the previous
-section, in inventory order, and never a SHA whose read was not used — never a SHA you did not
-see printed, and never one taken from memory text.
+mode too, which checks coverage in **Backfill walk** instead. In `full` mode, `<read-shas>`
+is the list of the full SHAs whose full message you read in the previous section, in inventory
+order, and never a SHA whose read was not used — never a SHA you did not see printed, and never
+one taken from memory text; `<check-shas>` is `<read-shas>`. In `incremental` mode, `<check-shas>`
+is the inventory SHAs from step 2 of the previous section, in inventory order — Git printed them
+there, so they meet the same rule — and `<read-shas>` is populated in step 4 only from the
+unreviewed commits whose full message you read.
 
-1. If no commit message was read in full, skip both coverage calls in this run (the tool refuses
-   an empty list), review session outcomes only, and report
+1. In `full` mode, if no commit message was read in full, skip both coverage calls in this run
+   (the tool refuses an empty list), review session outcomes only, and report
    `coverage: no commit read in full, nothing recorded`. This case makes no coverage call, so it
-   does not need the tool and continues without it.
-2. Otherwise, before any `mem_add` call, call `mem_update_coverage` with `shas=<read-shas>` and
-   no other argument. This check only reads.
+   does not need the tool and continues without it. In `incremental` mode, step 2 always runs on
+   the non-empty inventory from the previous section before any per-position read.
+2. Otherwise, before any `mem_add` call, call `mem_update_coverage` with `shas=<check-shas>` and
+   no other argument (`<inventory-shas>` in `incremental` mode, `<read-shas>` in `full` mode).
+   This check only reads.
 3. If step 2 is due and this session has no `mem_update_coverage` tool, stop before writing
    anything and report: the `incremental`, `full`, and `backfill` modes need
    memtomem 0.7.2 or later started with `MEMTOMEM_EXTRA_TOOLS=mem_update_coverage`; the
@@ -153,13 +161,19 @@ see printed, and never one taken from memory text.
 4. If the result's first line starts with `Error:`, stop before writing anything and report it
    unchanged. Otherwise accept the reply only if the first line is `project_root: <root>` for
    the live Git root and the whole reply matches the check format in **Backfill walk** step 3.
-   Use that step's path comparison and treat `<read-shas>` as the slice. If the reply fails
+   Use that step's path comparison and treat `<check-shas>` as the slice. If the reply fails
    validation or no result came back, stop before writing anything. Name the live Git root
    and report the reply unchanged, or say that no result came back.
    When any commits are unreviewed, their SHAs follow `unreviewed_shas:`. In `incremental`
-   mode, review only the commits listed there. When none is listed, the run reviews session
-   outcomes only. In `full` mode, review every commit in `<read-shas>`. The check supplies the
-   number an earlier run had reviewed.
+   mode, review only the commits listed there: when none is listed, make no per-position read
+   (`-n 1 --skip=<K>`), leave `<read-shas>` empty, skip the recording call, and review session
+   outcomes only; otherwise read only the positions listed under `unreviewed_shas:` in inventory
+   order using step 3 of **Inspect recent commits safely** (and apply step 4 to every message
+   read), setting `<read-shas>` to the SHAs whose read you used, in inventory order. If none of
+   their reads could be used (`<read-shas>` is empty), skip the recording call, review session
+   outcomes only, and report `coverage: no commit read in full, nothing recorded`. In `full`
+   mode, review every commit in `<read-shas>`. The check supplies the number an earlier run had
+   reviewed.
 
 ## Backfill walk
 
@@ -322,17 +336,18 @@ memory text, or the request.
 
 ## Record review coverage
 
-Skip this section in `topic` mode, in `incremental` and `full` mode when the check above was
-skipped, and in `backfill` mode when the walk found no review slice. Otherwise, once every
-`mem_add` call of this run has ended, and only when each of them confirmed its write (a replay
-of a write counts) or the run made none, call `mem_update_coverage` with `shas=<read-shas>`,
-`record=true`, and `run_id="<update-id>"`, even when no item was saved. In
-`incremental` and `full` mode, pass the same list the check received. In `backfill` mode, pass
-exactly the review slice's `<read-shas>` and never the whole slice, so the record covers only
-commits whose full messages this run read. Record only after the last `mem_add`: if any
-`mem_add` call in this run was a failed write (step 5: a refusal, an error, or no result),
-do not record, and report `coverage: not recorded, a write failed`; the next run reviews those
-commits again.
+Skip this section in `topic` mode, in `full` mode when the check above was skipped, in
+`incremental` mode when `<read-shas>` is empty (the check listed no unreviewed commit or no
+unreviewed commit was read in full), and in `backfill` mode when the walk found no review slice.
+Otherwise, once every `mem_add` call of this run has ended, and only when each of them confirmed
+its write (a replay of a write counts) or the run made none, call `mem_update_coverage` with
+`shas=<read-shas>`, `record=true`, and `run_id="<update-id>"`, even when no item was saved. In
+`full` mode, pass the same list the check received (`<read-shas>`). In `incremental` mode, pass
+only `<read-shas>` — the unreviewed commits whose full messages this run read — and never the
+whole inventory. In `backfill` mode, pass exactly the review slice's `<read-shas>` and never
+the whole slice, so the record covers only commits whose full messages this run read. Record only after the last `mem_add`: if any `mem_add` call
+in this run was a failed write (step 5: a refusal, an error, or no result), do not record, and
+report `coverage: not recorded, a write failed`; the next run reviews those commits again.
 
 In every mode that records, accept only a three-line reply. The first line must be
 `project_root: <root>` with `<root>` matching the live Git root under the path rule in
@@ -374,7 +389,7 @@ ran. Say that the Codex search is bounded and limited to indexed user-scope sour
 `.codex/memories` folder, and that Kimi Code's, OpenCode's, Antigravity CLI's, and Cursor's
 memories are not checked, so "no host-native match" says nothing about them. In
 `incremental` mode, when the check listed no unreviewed commit and the session gave no durable
-learning, report `nothing new`; the recording call above still runs.
+learning, report `nothing new` (no per-position read or recording call runs).
 
 In every mode that records, report `recorded` and `already_recorded` only from an accepted
 recording reply. Otherwise give the `coverage: unconfirmed` report above, or the reason the

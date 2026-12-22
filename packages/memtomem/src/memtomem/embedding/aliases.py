@@ -34,6 +34,8 @@ ONNX_EMBEDDER_MODELS: dict[str, tuple[str, int, int]] = {
     # Size mirrors ``size_in_gb=2.3`` declared on add_custom_model — the
     # actual ``model.onnx`` + ``model.onnx_data`` blobs total ~2.3 GB on disk.
     "bge-m3": ("BAAI/bge-m3", 1024, 2300),
+    # Loaded by ``embedding/embeddinggemma.py``, not from the FastEmbed catalog.
+    "embeddinggemma-2": ("onnx-community/embeddinggemma-2-ONNX", 768, 1120),
 }
 
 

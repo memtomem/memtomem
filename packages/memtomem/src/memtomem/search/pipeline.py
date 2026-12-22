@@ -56,11 +56,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import hashlib
 import inspect
 import json
 import logging
 import math
+import os
+import sys
 import time
 from collections.abc import Awaitable, Callable, Iterator
 from functools import lru_cache
@@ -108,9 +111,23 @@ from memtomem.search.fusion import reciprocal_rank_fusion
 from memtomem.search.visibility import chunk_valid_at, neighbor_visible
 from memtomem.search.reranker.base import close_reranker_safely
 from memtomem.storage.base import ContextWindowRows, SearchMetadataFilter, parse_tag_filter
-from memtomem.storage.sqlite_helpers import match_source_filter_value, norm_path, resolve_path
+from memtomem.storage.sqlite_helpers import (
+    WINERROR_CANT_RESOLVE_FILENAME,
+    fold_path_form,
+    is_link_loop,
+    match_source_filter_value,
+    norm_path,
+    resolve_path,
+)
 
 logger = logging.getLogger(__name__)
+
+# How long a zero-lease ``swap_reranker`` waits for the retired instance's
+# close before returning with the close still running (#3102). A local or
+# fastembed close joins an inference a rerank timeout abandoned, which takes
+# as long as that inference, and the Web PATCH and ``mem_config`` callers
+# hold a config lock while they wait.
+_RETIRED_RERANKER_CLOSE_WAIT_S = 5.0
 
 
 class _DeadlineKwargs(TypedDict, total=False):
@@ -420,8 +437,65 @@ def _matches_metadata(
     return True
 
 
+def _resolve_up_to_loop_once(path: Path) -> Path:
+    """Resolve ``path`` component-by-component, expanding a symlink loop at most once.
+
+    ``resolve_path`` / ``os.path.realpath`` is not idempotent when a symlink
+    loop's target adds a path component (e.g. ``memories.local ->
+    memories.local/extra``): each resolution appends another ``extra``.
+    Walking from the anchor detects the first looping component and avoids
+    re-expanding it when the path already carries that expansion (#3686).
+    """
+    abs_path = path.absolute()
+    if not abs_path.anchor:
+        return resolve_path(path)
+    cur = Path(abs_path.anchor)
+    parts = abs_path.parts[1:]
+    for idx, part in enumerate(parts):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            try:
+                cur = resolve_path(cur / part)
+            except OSError:
+                return abs_path
+            continue
+        candidate = cur / part
+        if is_link_loop(candidate):
+            try:
+                loop_expanded = resolve_path(candidate)
+            except OSError:
+                return abs_path
+            tail = parts[idx + 1 :]
+            if not tail:
+                return loop_expanded
+            if ".." in tail:
+                try:
+                    return resolve_path(candidate.joinpath(*tail))
+                except OSError:
+                    return abs_path
+            after_loop = candidate.joinpath(*tail)
+            folded_after = Path(fold_path_form(str(after_loop)))
+            folded_expanded = Path(fold_path_form(str(loop_expanded)))
+            if loop_expanded != candidate and (
+                folded_after == folded_expanded or folded_after.is_relative_to(folded_expanded)
+            ):
+                return after_loop
+            return loop_expanded.joinpath(*tail)
+        try:
+            cur = resolve_path(candidate)
+        except OSError:
+            return abs_path
+    return cur
+
+
 def _comparison_path(path: Path | str) -> Path:
-    """``path`` resolved for comparing a source with an exclusion root.
+    """``path`` resolved once for comparing a source with an exclusion root.
+
+    Matches the key the indexer stores via :func:`norm_path` (resolved once,
+    with Unicode normalization form folded on platforms where the filesystem
+    folds it), while remaining idempotent across symlink loops whose targets
+    add path components (#3686).
 
     Python 3.12's ``resolve()`` raises ``RuntimeError`` for a symlink loop
     (3.13+ returns a path instead). :func:`resolve_path` returns
@@ -430,11 +504,25 @@ def _comparison_path(path: Path | str) -> Path:
     recorded under it (#3670). An ``OSError`` from resolving leaves the
     spelled absolute path as the key, so the comparison never raises.
     """
-    path = Path(path).expanduser()
+    p = Path(path).expanduser()
     try:
-        return resolve_path(path)
+        resolved = resolve_path(p)
     except OSError:
-        return path.absolute()
+        return Path(fold_path_form(str(p.absolute())))
+    try:
+        os.stat(resolved)
+    except OSError as exc:
+        if (
+            exc.errno == errno.ELOOP
+            or getattr(exc, "winerror", None) == WINERROR_CANT_RESOLVE_FILENAME
+            or (
+                sys.platform == "win32"
+                and isinstance(exc, FileNotFoundError)
+                and any(is_link_loop(ancestor) for ancestor in resolved.parents)
+            )
+        ):
+            resolved = _resolve_up_to_loop_once(p)
+    return Path(fold_path_form(str(resolved)))
 
 
 def _normalize_source_roots(roots: tuple[Path, ...] | None) -> tuple[Path, ...]:
@@ -957,17 +1045,20 @@ class SearchPipeline:
     async def swap_reranker(self, reranker: object | None, config: RerankConfig | None) -> None:
         """Atomically install a new (reranker, config) generation (#1777).
 
-        The single hot-swap API for the web hot-reload and PATCH paths.
+        The single hot-swap API for the web hot-reload and PATCH paths and
+        ``mem_config``'s rerank toggle.
         Publishes the new pair before any await — a hanging close still
         leaves the pipeline on the new reranker. Closes the old instance
-        immediately when no in-flight search leases it; otherwise defers
+        immediately when no in-flight search leases it, waiting for that
+        close up to ``_RETIRED_RERANKER_CLOSE_WAIT_S`` (#3102) — past it the
+        close goes on in its tracked task and this returns; otherwise defers
         the close to the last lease release.
 
         Contract: ``reranker`` must be ``None`` or a fresh instance never
         previously installed. Re-installing the live instance early-returns
         below WITHOUT retiring the old generation, so its leases no longer
         guard the instance — a later swap would see zero leases on the new
-        generation and close it out from under an in-flight search. Both
+        generation and close it out from under an in-flight search. All
         production call sites always pass a fresh ``create_reranker``
         product or ``None``; supporting identity re-install would take a
         per-instance (not per-generation) refcount.
@@ -980,11 +1071,21 @@ class SearchPipeline:
             # The swap is committed once published, so cancelling the caller
             # must not abandon the retirement: the close runs as a tracked
             # task, which ``close()`` gathers if it is still running.
+            # ``asyncio.wait`` cancels ``t`` neither on its timeout nor when
+            # the caller is cancelled.
             t = asyncio.create_task(close_reranker_safely(old.reranker))
             t.add_done_callback(_bg_task_error_cb)
             self._bg_tasks.add(t)
             t.add_done_callback(self._bg_tasks.discard)
-            await asyncio.shield(t)
+            await asyncio.wait({t}, timeout=_RETIRED_RERANKER_CLOSE_WAIT_S)
+            if not t.done():
+                logger.warning(
+                    "Retired reranker %s did not close within %.0f s (a timed-out "
+                    "inference may still be running); the close continues in the "
+                    "background",
+                    type(old.reranker).__name__,
+                    _RETIRED_RERANKER_CLOSE_WAIT_S,
+                )
         else:
             self._retired_rerank_entries.add(old)
 

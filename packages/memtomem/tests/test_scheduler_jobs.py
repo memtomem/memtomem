@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 from unittest.mock import AsyncMock, MagicMock
@@ -266,6 +267,7 @@ def _fake_app(sources, *, delete_return: int = 3) -> MagicMock:
     app.storage.get_all_source_files = AsyncMock(return_value=set(sources))
     app.storage.delete_by_source = AsyncMock(return_value=delete_return)
     app.storage.hold_source = AsyncMock(return_value=True)
+    app.storage.transaction = MagicMock(side_effect=lambda **_: contextlib.nullcontext())
     app.search_pipeline.invalidate_cache = MagicMock()
     return app
 

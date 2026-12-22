@@ -229,6 +229,13 @@ class TestConfigCLI:
         assert result.exit_code == 0
         assert "--format" in result.output
 
+    def test_config_show_help_explains_format(self, runner: CliRunner) -> None:
+        result = runner.invoke(cli, ["config", "show", "--help"])
+        assert result.exit_code == 0
+        help_text = " ".join(result.output.split())
+        assert "table (key = value lines under each section)" in help_text
+        assert "json (one object keyed by section)" in help_text
+
     def test_config_set_help(self, runner: CliRunner) -> None:
         result = runner.invoke(cli, ["config", "set", "--help"])
         assert result.exit_code == 0
@@ -2283,6 +2290,55 @@ class TestHelpEpilog:
             "ones, and on a shared id the agent's block wins."
         ) in flattened
 
+    def test_pinned_subcommand_help_explains_options(self, runner: CliRunner) -> None:
+        cases = [
+            (["pinned", "list", "--help"], ["as a JSON array"]),
+            (["pinned", "get", "--help"], ["Tier to read the block from"]),
+            (
+                ["pinned", "set", "--help"],
+                [
+                    "Read the block text from this file",
+                    "shown by mm pinned list",
+                    "higher comes first",
+                    "Tier to write the block to",
+                    "Required with --scope project_shared",
+                    "project_shared still refuses",
+                ],
+            ),
+            (
+                ["pinned", "delete", "--help"],
+                ["Tier to delete the block from", "Required with --scope project_shared"],
+            ),
+            (
+                ["pinned", "compose", "--help"],
+                ["Character budget for the whole bundle", "Maximum number of search results"],
+            ),
+        ]
+        for args, phrases in cases:
+            result = runner.invoke(cli, args)
+            assert result.exit_code == 0
+            help_text = " ".join(result.output.split())
+            for phrase in phrases:
+                assert phrase in help_text
+
+    def test_agent_help_shows_examples(self, runner: CliRunner) -> None:
+        result = runner.invoke(cli, ["agent", "--help"])
+        assert result.exit_code == 0
+        lines = [line.strip() for line in result.output.splitlines()]
+        assert "Examples:" in lines
+        assert 'mm agent register planner --description "Breaks work into steps"' in lines
+        assert "mm agent list" in lines
+        assert 'mm agent search "release freeze" -a planner' in lines
+        assert 'mm agent search "uv" -a coder --no-include-shared' in lines
+        assert "mm agent share CHUNK_ID --target agent-runtime:coder" in lines
+
+        flattened = " ".join(result.output.split())
+        assert (
+            "share takes a chunk_id from mm agent search QUERY -a AGENT --format json. "
+            "--no-include-shared needs an agent, from -a or an agent-bound session; "
+            "without one the search is refused."
+        ) in flattened
+
     def test_tags_help_shows_examples(self, runner: CliRunner) -> None:
         result = runner.invoke(cli, ["tags", "--help"])
         assert result.exit_code == 0
@@ -2298,6 +2354,68 @@ class TestHelpEpilog:
         flattened = " ".join(result.output.split())
         assert (
             "rename, merge and delete only preview until you add --apply; --yes needs --apply."
+        ) in flattened
+
+    def test_collection_help_shows_examples(self, runner: CliRunner) -> None:
+        result = runner.invoke(cli, ["collection", "--help"])
+        assert result.exit_code == 0
+        lines = [line.strip() for line in result.output.splitlines()]
+        assert "Examples:" in lines
+        assert "mm collection list" in lines
+        assert "mm collection connect notion" in lines
+        assert 'mm collection search notion "launch plan"' in lines
+        assert 'mm collection search slack "incident review" --json' in lines
+        assert "mm collection disconnect slack" in lines
+
+        flattened = " ".join(result.output.split())
+        assert (
+            "Connect each collection once before searching it: Notion opens a browser, "
+            "Slack asks for a user token you already have."
+        ) in flattened
+
+    def test_collection_search_help_names_query(self, runner: CliRunner) -> None:
+        result = runner.invoke(cli, ["collection", "search", "--help"])
+        assert result.exit_code == 0
+        assert not [line for line in result.output.splitlines() if "NAME" in line]
+        flattened = " ".join(result.output.split())
+        assert "Search one collection for QUERY and show links to the original results." in (
+            flattened
+        )
+
+    def test_daemon_help_shows_examples(self, runner: CliRunner) -> None:
+        result = runner.invoke(cli, ["daemon", "--help"])
+        assert result.exit_code == 0
+        lines = [line.strip() for line in result.output.splitlines()]
+        assert "Examples:" in lines
+        assert "mm daemon status" in lines
+        assert "mm daemon status main --json" in lines
+        assert "mm daemon stop main" in lines
+        assert "mm daemon stop main --grace 10" in lines
+
+        # Click wraps prose, while examples must remain separate lines.
+        flattened = " ".join(result.output.split())
+        assert (
+            "On POSIX, configure your MCP client to launch the server with --shared NAME to "
+            "request a shared daemon. stop without NAME stops every running shared daemon and "
+            "ends their sessions."
+        ) in flattened
+
+    def test_gc_help_shows_examples(self, runner: CliRunner) -> None:
+        result = runner.invoke(cli, ["gc", "--help"])
+        assert result.exit_code == 0
+        lines = [line.strip() for line in result.output.splitlines()]
+        assert "Examples:" in lines
+        assert "mm gc orphan-sources" in lines
+        assert "mm gc orphan-sources --under ~/notes/archive" in lines
+        assert "mm gc orphan-sources --apply --under ~/notes/archive" in lines
+        assert "mm gc orphan-projects" in lines
+        assert "mm gc orphan-projects --apply" in lines
+
+        # Click wraps prose, while examples must remain separate lines.
+        flattened = " ".join(result.output.split())
+        assert (
+            "Both commands only preview until you add --apply; --yes skips the prompts and "
+            "needs --apply."
         ) in flattened
 
     def test_epilog_examples_fit_an_80_column_terminal(self, runner: CliRunner) -> None:
@@ -2317,6 +2435,10 @@ class TestHelpEpilog:
             "session",
             "pinned",
             "tags",
+            "gc",
+            "collection",
+            "daemon",
+            "agent",
         ):
             result = runner.invoke(cli, [command, "--help"])
             assert result.exit_code == 0

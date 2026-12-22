@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 from memtomem._settlement import settle_shielded
 from memtomem.embedding.hub_locks import prepare_hub_locks
 from memtomem.embedding.hub_telemetry import hub_telemetry_off
+from memtomem.embedding.ort_telemetry import disable_ort_telemetry
 
 if TYPE_CHECKING:
     from memtomem.config import RerankConfig
@@ -118,6 +119,7 @@ class LocalReranker:
                     # A cache miss downloads from the Hub inside this constructor (#2556),
                     # which can wait forever where the cache cannot flock (#3266).
                     _prepare_sentence_transformers_cache(self._config.model)
+                    disable_ort_telemetry()
                     with hub_telemetry_off():
                         model = CrossEncoder(self._config.model)
                     # Publish-then-verify: close() does not take this lock,

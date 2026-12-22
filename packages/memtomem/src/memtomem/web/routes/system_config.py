@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 from collections.abc import Collection, Iterable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +28,7 @@ from memtomem.config import (
     saved_embedding_identity,
 )
 from memtomem.embedding.identity import (
+    EmbeddingIdentity,
     embedding_reset_counts,
     embedding_vector_count,
     store_has_nothing_to_reset,
@@ -41,6 +43,7 @@ from memtomem.web.deps import (
     get_config,
     get_embedder,
     get_index_engine,
+    get_live_embedding_identity,
     get_search_pipeline,
     get_storage,
     require_configured,
@@ -441,6 +444,15 @@ _RERANK_PATCH_FIELDS = (
 )
 
 
+def _resets_to_empty_extensions(value: object) -> bool:
+    """True when *value* is the empty ``supported_extensions`` the lower layers already give.
+
+    Saving it removes the ``config.json`` override instead of writing an empty
+    list, so the "at least one extension" rule for new values does not apply (#4110).
+    """
+    return value == [] and not build_comparand(quiet=True).indexing.supported_extensions
+
+
 async def _rebuild_fts_for_patch(app, storage, hr, receipt) -> ConfigFtsRebuildSummary:
     """Rebuild the FTS index for a saved ``search.tokenizer`` and summarise it.
 
@@ -502,21 +514,48 @@ async def _reconfigure_watcher_for_patch(app, *, persisted: bool) -> None:
         ) from exc
 
 
-@router.patch("/config", response_model=ConfigPatchResponse)
-async def patch_config(
-    req: ConfigPatchRequest,
+_MAX_PATCH_RELOAD_ATTEMPTS = 3
+
+
+@dataclass
+class _PatchAttemptResult:
+    """Result of one pre-fanout ``patch_config`` attempt under ``_config_lock``."""
+
+    config: Any
+    applied: list[ConfigPatchChange]
+    rejected: list[str]
+    tokenizer_changed: bool = False
+    onnx_batch_changed: bool = False
+    extensions_changed: bool = False
+    rerank_changed: bool = False
+    pending_reranker: object | None = None
+    pending_rerank_config: object | None = None
+    receipt: Any = None
+    reloaded_during_await: bool = False
+
+
+async def _apply_patch_attempt(
     request: Request,
-    persist: bool = False,
-    storage=Depends(get_storage),
-    search_pipeline=Depends(get_search_pipeline),
-):
-    """Update mutable runtime configuration fields."""
-    sys_mod = _sys()
-    hr = getattr(sys_mod, "_hot_reload", _hot_reload)
+    updates_by_section: Mapping[str, Any],
+    *,
+    persist: bool,
+    storage: Any,
+    sys_mod: Any,
+    hr: Any,
+) -> _PatchAttemptResult:
+    """Validate, apply, and optionally persist one config patch attempt.
+
+    Re-checks ``request.app.state.config`` after any ``await`` in the rerank
+    validation path so a lock-free ``GET /api/config`` reload cannot swap the
+    live config out from under ``patch_config`` before it mutates and saves
+    (#3994).
+    """
+    _check_reload_block(request)
+    config = request.app.state.config
+
     applied: list[ConfigPatchChange] = []
     rejected: list[str] = []
     tokenizer_changed = False
-    fts_rebuild: ConfigFtsRebuildSummary | None = None
     onnx_batch_changed = False
     extensions_changed = False
     rerank_changed = False
@@ -529,6 +568,265 @@ async def patch_config(
     pending_reranker: object | None = None
     pending_rerank_config: object | None = None
 
+    snapshot = (
+        _ConfigSnapshot(
+            config,
+            {
+                name: updates.keys() & MUTABLE_FIELDS.get(name, set())
+                for name, updates in updates_by_section.items()
+                # Extra sections may be scalars or lists. Leave
+                # rejection to the loop below; snapshot only edits.
+                if name in MUTABLE_FIELDS and isinstance(updates, dict)
+            },
+        )
+        if persist
+        else None
+    )
+    # ``rerank`` first: its validation is the only await in this loop, and
+    # every other section is assigned straight into the shared config. Assigned
+    # after it, they stay invisible to other tasks until the save below commits
+    # them or rolls them back with no await in between — so an FTS rebuild,
+    # which reads ``search.tokenizer`` at admission, never builds for a value
+    # this request then withdraws (#3193).
+    for section_name, updates in sorted(
+        updates_by_section.items(), key=lambda item: item[0] != "rerank"
+    ):
+        allowed = MUTABLE_FIELDS.get(section_name, set())
+        section_obj = getattr(config, section_name, None)
+        if section_obj is None:
+            rejected.append(f"{section_name}: unknown section")
+            continue
+
+        if section_name == "rerank":
+            candidate_values: dict[str, object] = {}
+            pending_changes: list[tuple[str, object, object]] = []
+
+            for key, value in updates.items():
+                full_key = f"{section_name}.{key}"
+                if key not in allowed:
+                    rejected.append(f"{full_key}: read-only field")
+                    continue
+
+                constraint = FIELD_CONSTRAINTS.get(full_key)
+                try:
+                    coerced = coerce_and_validate(value, constraint)
+                except ValueError as e:
+                    rejected.append(f"{full_key}: {e}")
+                    continue
+
+                old_val = getattr(section_obj, key)
+                candidate_values[key] = coerced
+                pending_changes.append((key, old_val, coerced))
+
+            if not pending_changes:
+                continue
+
+            candidate_data = {
+                key: getattr(section_obj, key)
+                for key in _RERANK_PATCH_FIELDS
+                if hasattr(section_obj, key)
+            }
+            candidate_data.update(candidate_values)
+            try:
+                candidate_rerank = RerankConfig(**candidate_data)
+            except ValueError as e:
+                rejected.append(f"rerank: {e}")
+                continue
+
+            new_reranker = None
+            try:
+                reranker_factory = getattr(sys_mod, "create_reranker", create_reranker)
+                validate_ready = getattr(
+                    sys_mod, "_validate_reranker_ready", _validate_reranker_ready
+                )
+                new_reranker = reranker_factory(candidate_rerank)
+                await validate_ready(new_reranker)
+            except Exception as e:
+                if new_reranker is not None:
+                    await hr._close_reranker_safely(new_reranker)
+                if request.app.state.config is not config:
+                    return _PatchAttemptResult(
+                        config=config,
+                        applied=[],
+                        rejected=[],
+                        reloaded_during_await=True,
+                    )
+                _check_reload_block(request)
+                rejected.append(f"rerank.enabled: {e}")
+                continue
+
+            if request.app.state.config is not config:
+                if new_reranker is not None:
+                    await hr._close_reranker_safely(new_reranker)
+                return _PatchAttemptResult(
+                    config=config,
+                    applied=[],
+                    rejected=[],
+                    reloaded_during_await=True,
+                )
+            try:
+                _check_reload_block(request)
+            except Exception:
+                if new_reranker is not None:
+                    await hr._close_reranker_safely(new_reranker)
+                raise
+
+            # Record the config mutation now (so it persists) but DEFER the
+            # live pipeline swap until after a successful persist (see the
+            # fanout block below). Validating the reranker here still rejects
+            # a broken config with 400 before any write.
+            config.rerank = candidate_rerank
+            rerank_changed = True
+            pending_reranker = new_reranker
+            pending_rerank_config = candidate_rerank if candidate_rerank.enabled else None
+
+            for key, old_val, coerced in pending_changes:
+                old_show = str(old_val)
+                new_show = str(coerced)
+                if "api_key" in key or "secret_key" in key:
+                    old_show = "***" if old_val else ""
+                    new_show = "***" if coerced else ""
+                applied.append(
+                    ConfigPatchChange(
+                        field=f"{section_name}.{key}",
+                        old_value=old_show,
+                        new_value=new_show,
+                    )
+                )
+            continue
+
+        # Coerce every key first, then assign the section in one go.
+        # ``assign_section_fields`` re-runs the section's cross-field
+        # ``@model_validator(mode="after")`` — which the bare ``setattr`` path
+        # skips — so an invalid combination is rejected here instead of being
+        # persisted and then dropped by every later load (#2110). Validating the
+        # update as a whole matters on this surface in particular: the settings
+        # card sends every dirty field of a section at once, and a per-key check
+        # would refuse a pair that is legal together (raising min_chunk_tokens
+        # and max_chunk_tokens in the same request) depending on key order.
+        section_updates: dict[str, object] = {}
+        for key, value in updates.items():
+            full_key = f"{section_name}.{key}"
+            if key not in allowed:
+                rejected.append(f"{full_key}: read-only field")
+                continue
+
+            constraint = FIELD_CONSTRAINTS.get(full_key)
+            try:
+                coerced = coerce_and_validate(value, constraint)
+            except ValueError as e:
+                if not (
+                    persist
+                    and full_key == "indexing.supported_extensions"
+                    and _resets_to_empty_extensions(value)
+                ):
+                    rejected.append(f"{full_key}: {e}")
+                    continue
+                coerced = value
+
+            section_updates[key] = coerced
+
+        if not section_updates:
+            continue
+
+        try:
+            old_values = assign_section_fields(section_obj, section_updates)
+        except ValueError as e:
+            # Nothing was assigned — the helper restored the section.
+            rejected.append(f"{section_name}: {e}")
+            continue
+
+        for key, coerced in section_updates.items():
+            full_key = f"{section_name}.{key}"
+            old_val = old_values[key]
+            # A same-value save retries a rebuild that was refused while the
+            # live tokenizer stayed behind (#3193).
+            if full_key == "search.tokenizer" and (
+                old_val != coerced or coerced != getattr(storage, "fts_tokenizer", coerced)
+            ):
+                tokenizer_changed = True
+            if full_key == "embedding.onnx_batch_size" and old_val != coerced:
+                onnx_batch_changed = True
+            # A same-value save retries a watcher update that failed.
+            if full_key == "indexing.supported_extensions":
+                extensions_changed = True
+
+            old_show = str(old_val)
+            new_show = str(coerced)
+            if "api_key" in key or "secret_key" in key:
+                old_show = "***" if old_val else ""
+                new_show = "***" if coerced else ""
+
+            applied.append(
+                ConfigPatchChange(
+                    field=full_key,
+                    old_value=old_show,
+                    new_value=new_show,
+                )
+            )
+
+    # Persist BEFORE any live fanout so a failed save (validation or a
+    # cross-process lock timeout, #1567) reverts config and skips the
+    # tokenizer/FTS/reranker fanout entirely — matching the mem_config and CLI
+    # ``config set`` ordering. Otherwise a 400/503 would leave the live
+    # tokenizer or reranker on the rejected value (and the old reranker already
+    # close()'d, unrecoverable). Nothing accepted means nothing to write: a
+    # fully-rejected request used to still take the save path, which rewrites
+    # config.json (delta-only, so it can prune unrelated stale entries) on the
+    # operator's behalf for a request that changed nothing. Whole-section
+    # refusal (#2110) makes that case common.
+    receipt = None
+    if persist and (applied or rerank_changed):
+        save_fn = getattr(sys_mod, "save_config_overrides", save_config_overrides)
+        try:
+            receipt = save_fn(config)
+        except Exception as e:
+            if snapshot is not None:
+                snapshot.restore()
+            hr.record_save_failure(request.app)
+            # Discard the validated-but-uninstalled reranker.
+            if pending_reranker is not None:
+                await hr._close_reranker_safely(pending_reranker)
+            if isinstance(e, TimeoutError):
+                raise HTTPException(
+                    503,
+                    "Config update timed out — another update may be in progress",
+                )
+            if isinstance(e, ValueError):
+                raise HTTPException(400, detail=str(e))
+            raise
+        # Self-write mtime bump — otherwise the next GET sees our own edit as
+        # "external" and reloads spuriously.
+        hr.commit_writer_signature(request.app)
+
+    return _PatchAttemptResult(
+        config=config,
+        applied=applied,
+        rejected=rejected,
+        tokenizer_changed=tokenizer_changed,
+        onnx_batch_changed=onnx_batch_changed,
+        extensions_changed=extensions_changed,
+        rerank_changed=rerank_changed,
+        pending_reranker=pending_reranker,
+        pending_rerank_config=pending_rerank_config,
+        receipt=receipt,
+    )
+
+
+@router.patch("/config", response_model=ConfigPatchResponse)
+async def patch_config(
+    req: ConfigPatchRequest,
+    request: Request,
+    persist: bool = False,
+    storage=Depends(get_storage),
+    search_pipeline=Depends(get_search_pipeline),
+):
+    """Update mutable runtime configuration fields."""
+    sys_mod = _sys()
+    hr = getattr(sys_mod, "_hot_reload", _hot_reload)
+    fts_rebuild: ConfigFtsRebuildSummary | None = None
+    updates_by_section = req.model_dump(exclude_none=True)
+
     try:
         async with _asyncio.timeout(60):
             async with _config_lock:
@@ -538,218 +836,33 @@ async def patch_config(
                 await hr.reload_if_stale(
                     request.app, storage=storage, search_pipeline=search_pipeline
                 )
-                _check_reload_block(request)
-                config = request.app.state.config
-
-                updates_by_section = req.model_dump(exclude_none=True)
-                snapshot = (
-                    _ConfigSnapshot(
-                        config,
-                        {
-                            name: updates.keys() & MUTABLE_FIELDS.get(name, set())
-                            for name, updates in updates_by_section.items()
-                            # Extra sections may be scalars or lists. Leave
-                            # rejection to the loop below; snapshot only edits.
-                            if name in MUTABLE_FIELDS and isinstance(updates, dict)
-                        },
+                for _ in range(_MAX_PATCH_RELOAD_ATTEMPTS):
+                    outcome = await _apply_patch_attempt(
+                        request,
+                        updates_by_section,
+                        persist=persist,
+                        storage=storage,
+                        sys_mod=sys_mod,
+                        hr=hr,
                     )
-                    if persist
-                    else None
-                )
-                # ``rerank`` first: its validation is the only await in this
-                # loop, and every other section is assigned straight into the
-                # shared config. Assigned after it, they stay invisible to
-                # other tasks until the save below commits them or rolls them
-                # back with no await in between — so an FTS rebuild, which
-                # reads ``search.tokenizer`` at admission, never builds for a
-                # value this request then withdraws (#3193).
-                for section_name, updates in sorted(
-                    updates_by_section.items(), key=lambda item: item[0] != "rerank"
-                ):
-                    allowed = MUTABLE_FIELDS.get(section_name, set())
-                    section_obj = getattr(config, section_name, None)
-                    if section_obj is None:
-                        rejected.append(f"{section_name}: unknown section")
-                        continue
+                    if not outcome.reloaded_during_await:
+                        break
+                else:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Config changed while validating update; retry.",
+                    )
 
-                    if section_name == "rerank":
-                        candidate_values: dict[str, object] = {}
-                        pending_changes: list[tuple[str, object, object]] = []
-
-                        for key, value in updates.items():
-                            full_key = f"{section_name}.{key}"
-                            if key not in allowed:
-                                rejected.append(f"{full_key}: read-only field")
-                                continue
-
-                            constraint = FIELD_CONSTRAINTS.get(full_key)
-                            try:
-                                coerced = coerce_and_validate(value, constraint)
-                            except ValueError as e:
-                                rejected.append(f"{full_key}: {e}")
-                                continue
-
-                            old_val = getattr(section_obj, key)
-                            candidate_values[key] = coerced
-                            pending_changes.append((key, old_val, coerced))
-
-                        if not pending_changes:
-                            continue
-
-                        candidate_data = {
-                            key: getattr(section_obj, key)
-                            for key in _RERANK_PATCH_FIELDS
-                            if hasattr(section_obj, key)
-                        }
-                        candidate_data.update(candidate_values)
-                        try:
-                            candidate_rerank = RerankConfig(**candidate_data)
-                        except ValueError as e:
-                            rejected.append(f"rerank: {e}")
-                            continue
-
-                        new_reranker = None
-                        try:
-                            reranker_factory = getattr(sys_mod, "create_reranker", create_reranker)
-                            validate_ready = getattr(
-                                sys_mod, "_validate_reranker_ready", _validate_reranker_ready
-                            )
-                            new_reranker = reranker_factory(candidate_rerank)
-                            await validate_ready(new_reranker)
-                        except Exception as e:
-                            if new_reranker is not None:
-                                await hr._close_reranker_safely(new_reranker)
-                            rejected.append(f"rerank.enabled: {e}")
-                            continue
-
-                        # Record the config mutation now (so it persists) but
-                        # DEFER the live pipeline swap until after a successful
-                        # persist (see the fanout block below). Validating the
-                        # reranker here still rejects a broken config with 400
-                        # before any write.
-                        config.rerank = candidate_rerank
-                        rerank_changed = True
-                        pending_reranker = new_reranker
-                        pending_rerank_config = (
-                            candidate_rerank if candidate_rerank.enabled else None
-                        )
-
-                        for key, old_val, coerced in pending_changes:
-                            old_show = str(old_val)
-                            new_show = str(coerced)
-                            if "api_key" in key or "secret_key" in key:
-                                old_show = "***" if old_val else ""
-                                new_show = "***" if coerced else ""
-                            applied.append(
-                                ConfigPatchChange(
-                                    field=f"{section_name}.{key}",
-                                    old_value=old_show,
-                                    new_value=new_show,
-                                )
-                            )
-                        continue
-
-                    # Coerce every key first, then assign the section in one
-                    # go. ``assign_section_fields`` re-runs the section's
-                    # cross-field ``@model_validator(mode="after")`` — which the
-                    # bare ``setattr`` path skips — so an invalid combination is
-                    # rejected here instead of being persisted and then dropped
-                    # by every later load (#2110). Validating the update as a
-                    # whole matters on this surface in particular: the settings
-                    # card sends every dirty field of a section at once, and a
-                    # per-key check would refuse a pair that is legal together
-                    # (raising min_chunk_tokens and max_chunk_tokens in the same
-                    # request) depending on key order.
-                    section_updates: dict[str, object] = {}
-                    for key, value in updates.items():
-                        full_key = f"{section_name}.{key}"
-                        if key not in allowed:
-                            rejected.append(f"{full_key}: read-only field")
-                            continue
-
-                        constraint = FIELD_CONSTRAINTS.get(full_key)
-                        try:
-                            coerced = coerce_and_validate(value, constraint)
-                        except ValueError as e:
-                            rejected.append(f"{full_key}: {e}")
-                            continue
-
-                        section_updates[key] = coerced
-
-                    if not section_updates:
-                        continue
-
-                    try:
-                        old_values = assign_section_fields(section_obj, section_updates)
-                    except ValueError as e:
-                        # Nothing was assigned — the helper restored the section.
-                        rejected.append(f"{section_name}: {e}")
-                        continue
-
-                    for key, coerced in section_updates.items():
-                        full_key = f"{section_name}.{key}"
-                        old_val = old_values[key]
-                        # A same-value save retries a rebuild that was refused
-                        # while the live tokenizer stayed behind (#3193).
-                        if full_key == "search.tokenizer" and (
-                            old_val != coerced
-                            or coerced != getattr(storage, "fts_tokenizer", coerced)
-                        ):
-                            tokenizer_changed = True
-                        if full_key == "embedding.onnx_batch_size" and old_val != coerced:
-                            onnx_batch_changed = True
-                        # A same-value save retries a watcher update that failed.
-                        if full_key == "indexing.supported_extensions":
-                            extensions_changed = True
-
-                        old_show = str(old_val)
-                        new_show = str(coerced)
-                        if "api_key" in key or "secret_key" in key:
-                            old_show = "***" if old_val else ""
-                            new_show = "***" if coerced else ""
-
-                        applied.append(
-                            ConfigPatchChange(
-                                field=full_key,
-                                old_value=old_show,
-                                new_value=new_show,
-                            )
-                        )
-
-                # Persist BEFORE any live fanout so a failed save (validation or
-                # a cross-process lock timeout, #1567) reverts config and skips
-                # the tokenizer/FTS/reranker fanout entirely — matching the
-                # mem_config and CLI ``config set`` ordering. Otherwise a 400/503
-                # would leave the live tokenizer or reranker on the rejected
-                # value (and the old reranker already close()'d, unrecoverable).
-                # Nothing accepted means nothing to write: a fully-rejected
-                # request used to still take the save path, which rewrites
-                # config.json (delta-only, so it can prune unrelated stale
-                # entries) on the operator's behalf for a request that changed
-                # nothing. Whole-section refusal (#2110) makes that case common.
-                receipt = None
-                if persist and (applied or rerank_changed):
-                    save_fn = getattr(sys_mod, "save_config_overrides", save_config_overrides)
-                    try:
-                        receipt = save_fn(config)
-                    except Exception as e:
-                        if snapshot is not None:
-                            snapshot.restore()
-                        hr.record_save_failure(request.app)
-                        # Discard the validated-but-uninstalled reranker.
-                        if pending_reranker is not None:
-                            await hr._close_reranker_safely(pending_reranker)
-                        if isinstance(e, TimeoutError):
-                            raise HTTPException(
-                                503,
-                                "Config update timed out — another update may be in progress",
-                            )
-                        if isinstance(e, ValueError):
-                            raise HTTPException(400, detail=str(e))
-                        raise
-                    # Self-write mtime bump — otherwise the next GET sees
-                    # our own edit as "external" and reloads spuriously.
-                    hr.commit_writer_signature(request.app)
+                config = outcome.config
+                applied = outcome.applied
+                rejected = outcome.rejected
+                tokenizer_changed = outcome.tokenizer_changed
+                onnx_batch_changed = outcome.onnx_batch_changed
+                extensions_changed = outcome.extensions_changed
+                rerank_changed = outcome.rerank_changed
+                pending_reranker = outcome.pending_reranker
+                pending_rerank_config = outcome.pending_rerank_config
+                receipt = outcome.receipt
 
                 # Runtime fanout — applied only after a successful persist (or
                 # immediately when persist=False). Reranker sync is inline here
@@ -1657,6 +1770,22 @@ async def get_model_readiness(
     )
 
 
+def _live_embedder_differs_detail(configured: EmbeddingIdentity, live: EmbeddingIdentity) -> str:
+    if configured.same_model_as(live):
+        difference = (
+            f"The configuration now selects different embedding settings (such as"
+            f" max_sequence_tokens) for {configured} than this server embeds with."
+        )
+    else:
+        difference = (
+            f"The configuration now selects {configured}, but this server still embeds with {live}."
+        )
+    return (
+        f"Embedding reset refused; nothing was changed. {difference} Restart `mm web`;"
+        " if it then reports an embedding mismatch, run the reset there."
+    )
+
+
 @router.post(
     "/embedding-reset",
     response_model=EmbeddingResetResponse,
@@ -1666,21 +1795,43 @@ async def reset_embedding(
     request: Request,
     storage=Depends(get_storage),
     config=Depends(get_config),
+    live_identity: EmbeddingIdentity = Depends(get_live_embedding_identity),
 ) -> EmbeddingResetResponse:
-    """Reset embedding metadata to current config. Drops all vectors."""
-    from memtomem.config import embedding_policy_fingerprint
+    """Reset embedding metadata to current config. Drops all vectors.
 
-    # Recheck at POST time. Keep all reads before the final writer wait.
+    Refused with 409 when the config no longer describes the live embedder.
+    """
+    from memtomem.config import embedding_reset_refusal
+    from memtomem.errors import ConfigError
+
+    # Recheck at POST time. Keep the count reads before the final writer wait.
     was_empty = store_has_nothing_to_reset(*await embedding_reset_counts(storage))
     # Wait out another task's transaction first (#3182); a timeout changed
     # nothing. ``reset_embedding_meta`` has no ``await`` before its idle check
     # (pinned by test_qa_audit_pins), so nothing takes the writer in between.
     await wait_for_writer(storage, detail=WRITER_BUSY_NOTHING_CHANGED_DETAIL)
+    # After the wait: another request can reload the config meanwhile, or a save
+    # can record a rejection on this one.
+    if request.app.state.config is not config:
+        raise ConfigError(
+            "Embedding reset refused; no vectors were deleted. The configuration was "
+            "reloaded while the reset waited. Check the embedding settings, then reset again."
+        )
+    refusal = embedding_reset_refusal(config, after_fix="restart `mm web` and reset again")
+    if refusal is not None:
+        raise ConfigError(refusal)  # the app-wide handler answers 409
+    # Hot reload keeps the old embedder, so stamping a config it does not match
+    # would label its vectors with another model (#4326).
+    identity = EmbeddingIdentity.from_config(config.embedding)
+    if not identity.same_vectors_as(live_identity):
+        raise HTTPException(
+            status_code=409, detail=_live_embedder_differs_detail(identity, live_identity)
+        )
     await storage.reset_embedding_meta(
-        dimension=config.embedding.dimension,
-        provider=config.embedding.provider,
-        model=config.embedding.model,
-        policy_fingerprint=embedding_policy_fingerprint(config.embedding),
+        dimension=identity.dimension,
+        provider=identity.provider,
+        model=identity.model,
+        policy_fingerprint=identity.policy_fingerprint,
         max_sequence_tokens=config.embedding.max_sequence_tokens,
     )
     message = (

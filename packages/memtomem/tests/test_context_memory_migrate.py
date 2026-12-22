@@ -25,7 +25,7 @@ from click.testing import CliRunner
 
 from memtomem import privacy
 from memtomem.models import Chunk, ChunkMetadata
-from memtomem.storage.sqlite_helpers import fts_source_text, norm_path
+from memtomem.storage.sqlite_helpers import fold_path_form, fts_source_text, norm_path
 
 
 _SECRET = "api_key=AKIA1234567890ABCDEF"
@@ -446,39 +446,39 @@ async def test_engine_index_file_acquires_sidecar_lock_for_watcher_cooperation(
     Without this, the migrate's lock is one-sided — the watcher
     (which routes through ``index_file``) never asks for it, so a
     concurrent watcher firing ``index_file(target)`` between
-    migrate's ``shutil.move`` and the DB UPDATE still produces
+    migrate's move and the DB UPDATE still produces
     duplicate chunks at the destination.
 
-    Spy on ``memtomem.context._atomic.async_file_lock`` to confirm
+    Spy on ``memtomem.context._atomic.async_noncreating_file_lock`` to confirm
     ``index_file`` enters the lock for the resolved file path. #1587 hoisted
     the sidecar acquire above ``_index_lock`` and switched it to the async,
-    bounded ``async_file_lock`` primitive; the presence assertion is still
-    sufficient — the lock primitive itself is exercised by
-    ``test_memory_migrate_compensation_*`` and the sidecar lockfile pattern's
-    own pin in ``test_atomic_lockfile.py`` (#548 line of work).
+    bounded primitive (since #4037 one that never creates the parent,
+    ``async_noncreating_file_lock``); the presence assertion is still
+    sufficient — the primitive itself is exercised by
+    ``test_context_atomic.py::TestAsyncNoncreatingFileLock``.
     """
     comp, mem_dir = bm25_only_components
 
     src = mem_dir / "rule.md"
     src.write_text("## Rule\n\nbody.\n", encoding="utf-8")
 
-    # Capture every lock_path entering ``async_file_lock``.
+    # Capture every lock_path entering the engine's sidecar acquire.
     from contextlib import asynccontextmanager
 
     from memtomem.context import _atomic as atomic_mod
 
-    real_async_file_lock = atomic_mod.async_file_lock
+    real_acquire = atomic_mod.async_noncreating_file_lock
     lock_calls: list[Path] = []
 
     @asynccontextmanager
-    async def _spy_async_file_lock(lock_path, *, timeout):
+    async def _spy_acquire(lock_path, *, timeout):
         lock_calls.append(lock_path)
-        async with real_async_file_lock(lock_path, timeout=timeout):
-            yield
+        async with real_acquire(lock_path, timeout=timeout) as held:
+            yield held
 
     # The engine imports lazily inside ``index_file`` so patching the module
     # attribute is enough (that lazy import reads it back off the module).
-    monkeypatch.setattr(atomic_mod, "async_file_lock", _spy_async_file_lock)
+    monkeypatch.setattr(atomic_mod, "async_noncreating_file_lock", _spy_acquire)
 
     # ``index_file`` is the canonical entry the watcher uses
     # (``watcher.py:230`` calls ``self._engine.index_file(file_path)``).
@@ -1279,9 +1279,9 @@ def test_memory_migrate_glob_rejects_duplicate_target_basenames(monkeypatch, fak
     """Codex Blocker 1: a recursive glob can match two sources in
     different subdirectories with the same basename. The flat rename
     ``to_dir / src.name`` would land both at the same destination —
-    the second ``shutil.move`` silently overwriting the first migrated
-    file. Pre-flight must reject the whole batch on collision so the
-    user can disambiguate before any FS move happens.
+    the second move would be refused once the first had landed. Pre-flight
+    must reject the whole batch on collision so the user can disambiguate
+    before any FS move happens.
     """
     from memtomem.cli.context_cmd import memory_migrate_cmd
 
@@ -1341,8 +1341,8 @@ def test_memory_migrate_glob_rejects_case_only_target_collision(
     NTFS). Two source files ``a/Rule.md`` and ``b/rule.md`` resolve
     to distinct ``Path`` objects (``to_dir/Rule.md`` vs
     ``to_dir/rule.md``) but flatten to the *same* directory entry on
-    those FSes — without a casefold'd key the second ``shutil.move``
-    would silently overwrite the first migrated file.
+    those FSes — without a casefold'd key the second move would be
+    refused and leave the batch half migrated.
 
     This test is FS-independent: it uses a casefold'd-set key in the
     code under test, so the rejection fires on any host regardless of
@@ -1411,7 +1411,7 @@ def test_memory_migrate_apply_pass_aborts_on_post_preflight_secret(
     guard's decision must be honored — if a secret was added to the
     source between pre-flight and apply (e.g. during the
     ``--confirm-project-shared`` prompt pause), the migration must abort
-    before ``shutil.move`` lands the file in the git-tracked tier.
+    before the move lands the file in the git-tracked tier.
 
     Simulated by patching ``privacy.enforce_write_guard`` with a
     side-effect that returns ``pass`` on call #1 (pre-flight) and
@@ -1493,9 +1493,8 @@ def test_memory_migrate_double_failure_surfaces_batch_state(monkeypatch, fake_pr
     FS rollback raises. The inner branch must emit "Batch state: 1 of
     2 migrated" alongside the divergence warning.
     """
-    import shutil as _shutil
-
     from memtomem.cli.context_cmd import memory_migrate_cmd
+    from memtomem.context import migrate as migrate_mod
 
     layout = fake_project_layout
     user_tier = layout["user_tier"]
@@ -1525,23 +1524,21 @@ def test_memory_migrate_double_failure_surfaces_batch_state(monkeypatch, fake_pr
     comp.storage.update_chunks_scope_for_source = AsyncMock(side_effect=_fail_on_second_db)
     comp.search_pipeline = AsyncMock()
 
-    # Wrap shutil.move so it succeeds on outbound moves but raises on
+    # Wrap the move so it succeeds on outbound moves but raises on
     # the rollback attempt for file 2. The rollback is identified by
     # its argument pattern: forward = (user_tier_file → proj_local),
     # rollback = (proj_local → user_tier_file). We trip the second
     # case only when the source is f2's target.
-    real_move = _shutil.move
+    real_move = migrate_mod.move_file_no_replace
 
     def _fake_move(src_path, dst_path):
         if str(src_path) == str(proj_local / "rule_two.md") and str(dst_path) == str(f2):
             raise OSError("simulated rollback failure for file 2")
         return real_move(src_path, dst_path)
 
-    # ``shutil`` is imported locally inside ``_memory_migrate_run`` so
-    # patching ``memtomem.cli.context_cmd.shutil.move`` doesn't resolve.
-    # The shutil module object is a singleton per process — patching its
-    # ``move`` attribute is observed by every importer.
-    monkeypatch.setattr("shutil.move", _fake_move)
+    # Imported inside ``_memory_migrate_run`` at call time, so patching the
+    # defining module is what it sees.
+    monkeypatch.setattr(migrate_mod, "move_file_no_replace", _fake_move)
     _patch_cli_components(monkeypatch, comp)
     monkeypatch.chdir(layout["project_root"])
 
@@ -1820,3 +1817,113 @@ async def test_a_failed_summary_move_rolls_the_source_move_back(bm25_only_compon
     assert _summary_rows(storage, tgt) == []
     assert [r[0] for r in _summary_rows(storage, _summary_path(src))] == [summary_id]
     assert not storage._get_db().in_transaction
+
+
+# ---------------------------------------------------------------------------
+# A link at a moved path must not redirect the row update (#4320)
+# ---------------------------------------------------------------------------
+
+
+async def _index_note(storage, path: Path, content: str):
+    """Write *path* and store one chunk for it; return the chunk's id."""
+    path.write_text(content + "\n", encoding="utf-8")
+    chunk = Chunk(
+        content=content,
+        metadata=ChunkMetadata(source_file=path, start_line=1, end_line=1),
+        embedding=[0.1] * 1024,
+    )
+    await storage.upsert_chunks([chunk])
+    return chunk.id
+
+
+def _rows_by_id(storage) -> dict[str, tuple]:
+    rows = storage._get_db().execute(
+        "SELECT id, source_file, scope, project_root, content, updated_at FROM chunks"
+    )
+    return {row[0]: tuple(row[1:]) for row in rows}
+
+
+@pytest.mark.requires_symlinks
+async def test_a_link_at_the_old_name_does_not_redirect_the_row_update(
+    bm25_only_components, monkeypatch, tmp_path
+):
+    """The old name is free once the file has moved, so another process can put
+    a link to a second note there before the rows are updated."""
+    from memtomem.cli.context_cmd import _memory_migrate_run
+
+    comp, mem_dir = bm25_only_components
+    storage = comp.storage
+    project_root = tmp_path / "proj_link"
+    proj_local = project_root / ".memtomem" / "memories.local"
+    proj_local.mkdir(parents=True)
+    (project_root / ".git").mkdir()
+    comp.config.indexing.project_memory_dirs = [proj_local]
+
+    moved, other = mem_dir / "a.md", mem_dir / "b.md"
+    moved_id = str(await _index_note(storage, moved, "alpha text"))
+    other_id = str(await _index_note(storage, other, "beta text"))
+    other_row = _rows_by_id(storage)[other_id]
+    real_update = storage.update_chunks_scope_for_source
+
+    async def _link_then_update(*args, **kwargs):
+        moved.symlink_to(other)
+        return await real_update(*args, **kwargs)
+
+    monkeypatch.setattr(storage, "update_chunks_scope_for_source", _link_then_update)
+    _patch_cli_components(monkeypatch, comp)
+    monkeypatch.chdir(project_root)
+
+    await _memory_migrate_run(
+        [moved.resolve()],
+        from_scope="user",
+        to_scope="project_local",
+        apply_=True,
+        yes=True,
+        confirm_project_shared=False,
+    )
+
+    assert moved.is_symlink(), "the link was not in place during the update"
+    rows = _rows_by_id(storage)
+    assert rows[other_id] == other_row
+    assert rows[moved_id][:4] == (
+        norm_path(proj_local / "a.md"),
+        "project_local",
+        str(project_root),
+        "alpha text",
+    )
+
+
+@pytest.mark.requires_symlinks
+async def test_a_link_at_the_new_name_does_not_redirect_the_row_update(bm25_only_components):
+    comp, mem_dir = bm25_only_components
+    storage = comp.storage
+    src, other = mem_dir / "a.md", mem_dir / "b.md"
+    moved_id = str(await _index_note(storage, src, "alpha text"))
+    other_id = str(await _index_note(storage, other, "beta text"))
+    other_row = _rows_by_id(storage)[other_id]
+    old, new = src.resolve(), mem_dir.resolve() / "moved.md"
+    old.unlink()
+    new.symlink_to(other)
+
+    updated = await storage.update_chunks_scope_for_source(old, new, "user", None, resolved=True)
+
+    assert updated == 1
+    rows = _rows_by_id(storage)
+    assert rows[moved_id][0] == fold_path_form(str(new))
+    assert rows[other_id] == other_row
+
+
+@pytest.mark.usefixtures("folds_unicode_forms")
+async def test_resolved_paths_are_still_folded_to_the_stored_form(bm25_only_components):
+    comp, mem_dir = bm25_only_components
+    storage = comp.storage
+    root = mem_dir.resolve()
+    stored_root = Path(fold_path_form(str(root)))
+    old, new = root / "cafe\u0301.md", root / "re\u0301sume\u0301.md"
+    moved_id = str(await _index_note(storage, old, "alpha text"))
+    assert _rows_by_id(storage)[moved_id][0] == str(stored_root / "caf\u00e9.md")
+
+    updated = await storage.update_chunks_scope_for_source(old, new, "user", None, resolved=True)
+
+    assert updated == 1
+    assert _rows_by_id(storage)[moved_id][0] == str(stored_root / "r\u00e9sum\u00e9.md")

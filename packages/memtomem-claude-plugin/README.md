@@ -22,7 +22,7 @@ write-time indexing.
 ## What this plugin runs and connects to
 
 - **One local MCP server.** Claude Code starts `memtomem-server` over stdio with
-  `uvx --python 3.12 --from 'memtomem[onnx]==0.7.18'`. On first launch uv downloads
+  `uvx --python 3.12 --from 'memtomem[onnx]==0.8.0'`. On first launch uv downloads
   that exact version and its dependencies from PyPI (or the package index your own
   uv configuration names) and caches them. If uv finds no Python 3.12, it also
   downloads a managed CPython 3.12 build from Astral's `python-build-standalone`
@@ -57,10 +57,11 @@ write-time indexing.
     back to archives at `storage.googleapis.com/qdrant-fastembed`.
   - ONNX models run on ONNX Runtime, whose official builds from 1.29 upload
     telemetry to Microsoft on Linux and macOS by default. The plugin launches
-    the server with `ORT_DISABLE_TELEMETRY=1`, which turns that upload off.
-    On Windows, ONNX Runtime does not read the variable; it emits events
-    through Windows' own diagnostic data system, which Windows records only
-    while a trace session is collecting (see ONNX Runtime's `docs/Privacy.md`).
+    the server with `ORT_DISABLE_TELEMETRY=1`, which turns that upload off, and
+    memtomem also calls `onnxruntime.disable_telemetry_events()` before
+    creating an ONNX Runtime session (covering Windows TraceLogging/ETW
+    events and host processes as well, unless `ORT_DISABLE_TELEMETRY` is
+    explicitly set to a falsy value such as `0`).
   - The embedding, reranker, or LLM provider you configure (OpenAI, Cohere,
     Anthropic, Ollama, or any service at an OpenAI-compatible `base_url` you
     choose) receives the text it embeds, reranks, or processes.
@@ -82,7 +83,7 @@ Before installing, inspect existing servers with `/mcp` in Claude Code, then
 run the read-only diagnostic from the project you want to inspect:
 
 ```bash
-uvx --python 3.12 --from "memtomem[all]==0.7.18" mm doctor --claude-mcp
+uvx --python 3.12 --from "memtomem[all]==0.8.0" mm doctor --claude-mcp
 ```
 
 The pin is there because installing the plugin does not put `mm` on your PATH —
@@ -100,7 +101,7 @@ existing uv installation; resolve any manual MCP registration shown by the
 check before installing. The check does not intercept `/plugin install`.
 
 Before installation, doctor compares manual registrations with the launch this
-release's plugin bundles (`memtomem[onnx]==0.7.18`). After installation, it reads
+release's plugin bundles (`memtomem[onnx]==0.8.0`). After installation, it reads
 the actual plugin manifest. Use `/mcp` to verify the session, and repeat the
 diagnostic after installation.
 
@@ -121,8 +122,8 @@ Model artifacts are fetched only when the configured workflow needs them.
 On a completely fresh machine or HOME, initialize the user-owned store once:
 
 ```bash
-uvx --python 3.12 --from 'memtomem[onnx]==0.7.18' mm init --preset minimal --non-interactive --mcp skip
-uvx --python 3.12 --from 'memtomem[onnx]==0.7.18' mm status
+uvx --python 3.12 --from 'memtomem[onnx]==0.8.0' mm init --preset minimal --non-interactive --mcp skip
+uvx --python 3.12 --from 'memtomem[onnx]==0.8.0' mm status
 ```
 
 The plugin intentionally cannot perform this trust-establishing step over MCP.
@@ -133,7 +134,7 @@ gitignored local tier explicitly:
 
 ```bash
 cd /path/to/project
-uvx --python 3.12 --from 'memtomem[onnx]==0.7.18' mm mem init --scope project_local
+uvx --python 3.12 --from 'memtomem[onnx]==0.8.0' mm mem init --scope project_local
 ```
 
 `/memtomem:setup project` shows the project root and tier that

@@ -56,6 +56,7 @@ __all__ = [
     "async_existing_memory_file_lock",
     "async_file_lock",
     "async_memory_file_lock",
+    "async_noncreating_file_lock",
     "async_writable_memory_file_lock",
     "atomic_write_bytes",
     "atomic_write_text",
@@ -69,6 +70,7 @@ __all__ = [
     "iter_installed_files",
     "link_or_copy_file",
     "memory_lock_path",
+    "observe_lock_contention",
     "ordered_detached_sources",
     "writable_memory_file_lock",
     "rename_no_replace",
@@ -107,6 +109,32 @@ this skip they would trip the next ``mm context update`` into
 ``reason="dirty"`` purely on the prior backup, refusing every future
 update until the user manually deletes the ``.bak``.
 """
+
+
+_lock_contention_hook: Callable[[Path], None] | None = None
+
+
+@contextmanager
+def observe_lock_contention(callback: Callable[[Path], None]) -> Iterator[None]:
+    """Invoke *callback(lock_path)* after each failed ``LOCK_EX | LOCK_NB`` poll.
+
+    Test seam for proving that two callers actually contended at the OS lock
+    primitive before the current holder releases. Refuses nesting so concurrent
+    observers cannot silently drop each other's callback.
+    """
+    global _lock_contention_hook
+    if _lock_contention_hook is not None:
+        raise RuntimeError("lock contention observer is already installed")
+    _lock_contention_hook = callback
+    try:
+        yield
+    finally:
+        _lock_contention_hook = None
+
+
+def _notify_lock_contention(lock_path: Path) -> None:
+    if _lock_contention_hook is not None:
+        _lock_contention_hook(lock_path)
 
 
 def _release_quietly(fp: IO[bytes], lock_path: Path) -> None:
@@ -149,9 +177,104 @@ def _close_quietly(fp: IO[bytes], lock_path: Path) -> None:
         logger.warning("closing %s failed while unwinding an error", lock_path, exc_info=True)
 
 
+# One name chooses the branch of :func:`_open_creating_sidecar` and supplies its
+# flag, so a test that sets it to 0 runs the branch a platform without the flag runs.
+_SIDECAR_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+
+
+def _sidecar_link_refusal(lock_path: Path) -> OSError:
+    return OSError(
+        errno.ELOOP,
+        "lock file is a symbolic link, or its path has a symbolic link loop",
+        str(lock_path),
+    )
+
+
+def _sidecar_kind_refusal(lock_path: Path) -> OSError:
+    return OSError(errno.EINVAL, "lock file is not a regular file", str(lock_path))
+
+
+def _open_creating_sidecar(lock_path: Path) -> int:
+    """Open the lock file at *lock_path*, creating it, and refuse a link at that name.
+
+    A link at a lock file's name would otherwise have its target created and
+    locked, wherever it points: inside a ``read_only_memory_dirs`` root, or any
+    directory the link names (#4037). A link there is refused with ``ELOOP``.
+    Something else that is not a regular file either fails the open with the
+    open's own error (a directory, on POSIX) or, once opened or seen before
+    the open, is refused with ``EINVAL``. All are plain ``OSError``: the lock
+    could not be established (#2229).
+
+    Where the platform has ``O_NOFOLLOW`` the open itself refuses a link, with
+    nothing in between. Where it does not (Windows), the name is looked at
+    first and a link or junction there is refused before the open. A link
+    swapped in between that look and the open is still followed: its target can
+    be created and locked, and the caller's body runs holding that lock.
+    Closing it needs a reparse-point-aware ``CreateFileW``. The append writers'
+    opener has the same race, but they resolve the whole path before the open
+    and check the held descriptor against the name afterwards
+    (:func:`_require_sidecar_still_named`); this open does neither.
+
+    Absence keeps its own type only when the open raises it: a parent that is
+    gone answers ``FileNotFoundError`` / ``NotADirectoryError`` here exactly as
+    the bare open did, which is what ``degrade_on_missing_parent`` decides on.
+    Once a descriptor exists, every failure to check it is the ``EINVAL``
+    refusal, so nothing after a successful open reads as a missing parent.
+
+    ``O_NONBLOCK`` lets a FIFO at the name reach the type check instead of
+    waiting in the open for a peer.
+    """
+    if not _SIDECAR_O_NOFOLLOW:
+        try:
+            found = os.stat(lock_path, follow_symlinks=False)
+        except (FileNotFoundError, NotADirectoryError):
+            pass  # nothing there to look at: the open answers for it
+        else:
+            # A junction keeps a directory's mode bits, so it is asked first.
+            if stat.S_ISLNK(found.st_mode) or lock_path.is_junction():
+                raise _sidecar_link_refusal(lock_path)
+            if not stat.S_ISREG(found.st_mode):
+                raise _sidecar_kind_refusal(lock_path)
+    flags = (
+        os.O_RDWR
+        | os.O_CREAT
+        | _SIDECAR_O_NOFOLLOW
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        fd = os.open(lock_path, flags, 0o600)
+    except OSError as exc:
+        # ``ELOOP`` is the usual answer to ``O_NOFOLLOW`` on a link; FreeBSD
+        # says ``EMLINK``.
+        if exc.errno in (errno.ELOOP, errno.EMLINK):
+            raise _sidecar_link_refusal(lock_path) from exc
+        raise
+    try:
+        try:
+            opened = os.fstat(fd)
+        except OSError as exc:
+            raise _sidecar_kind_refusal(lock_path) from exc
+        if not stat.S_ISREG(opened.st_mode):
+            raise _sidecar_kind_refusal(lock_path)
+    except BaseException:
+        # The refusal is what the caller acts on; a failed close must not
+        # replace it (an ``ENOENT`` from it would read as a missing parent).
+        try:
+            os.close(fd)
+        except OSError:
+            logger.warning("closing the refused lock file %s failed", lock_path, exc_info=True)
+        raise
+    return fd
+
+
 @contextmanager
 def _file_lock(
-    lock_path: Path, *, timeout: float | None = None, create_parent: bool = True
+    lock_path: Path,
+    *,
+    timeout: float | None = None,
+    create_parent: bool = True,
+    prepare: Callable[[], None] | None = None,
 ) -> Iterator[None]:
     """Cross-process exclusive lock on a sidecar lockfile.
 
@@ -202,7 +325,12 @@ def _file_lock(
       unlock or to close on the way out. Both are still attempted and their
       failures logged; releasing the descriptor is what drops the lock, and
       the OS reclaims it even when ``close`` itself reports an error.
+
+    ``prepare`` runs before ``os.open`` when provided so callers can validate
+    or create the parent with stricter checks than ``mkdir(parents=True)``.
     """
+    if prepare is not None:
+        prepare()
     try:
         if create_parent:
             lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -226,7 +354,7 @@ def _file_lock(
     # os.open + os.fdopen: pin 0o600 mode while still handing portalocker
     # a file object — its Windows backend calls .fileno() on the argument,
     # so a bare fd int won't do.
-    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    fd = _open_creating_sidecar(lock_path)
     try:
         fp = os.fdopen(fd, "rb+")
     except BaseException:
@@ -267,6 +395,7 @@ def _file_lock(
                     # it at a holder that does not exist (#2229).
                     if not is_lock_contention(exc):
                         raise_lock_io_failure(exc, lock_path, label="file")
+                    _notify_lock_contention(lock_path)
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise TimeoutError(
@@ -369,10 +498,20 @@ def memory_lock_path(data_path: Path, *, resolved: bool = False) -> Path:
 #       reads ENOENT/ENOTDIR as the answer: a probe leaves a window in
 #       which the dir is removed after the check and recreated by the
 #       acquire's own ``mkdir``, which is the failure the rule exists to
-#       prevent, only rarer. ``_locked_index`` still probes and still has
-#       that window; it is pre-existing and narrow (only a concurrent
-#       writer can open it), and closing it there means giving the engine
-#       a way to learn that it degraded, which is not this rule's job.
+#       prevent, only rarer. ``_locked_index`` and the namespace service
+#       still probe first, but their writable acquire is
+#       ``async_noncreating_file_lock``, which never creates the parent
+#       either (#4037). On its ``False`` the engine leaves it, takes L3 and
+#       rechecks: still gone runs the vanished-file pass under L3; back
+#       again is a ``TimeoutError`` (retryable) instead of a run without the
+#       flock. Like the missing-parent fast path, that pass is
+#       ``missing_only``: a file recreated after the recheck is refused with
+#       a retryable ``TimeoutError`` rather than read (#4296). The namespace
+#       service skips ``apply`` and retargets. These
+#       are the writable branch's guarantees only. The missing-parent fast
+#       path and an existing-only acquire that yields ``False`` run without
+#       this file's flock by design, and ``lock_held=True`` takes none of
+#       its own because its caller owns that decision.
 #   L3  IndexEngine._index_lock. ``index_file(lock_held=True)`` asserts the
 #       caller already holds (or #1566-skipped) this file's L2 sidecar and
 #       enters at L3 directly; the sidecar is HOISTED above ``_index_lock`` so
@@ -401,6 +540,10 @@ def memory_lock_path(data_path: Path, *, resolved: bool = False) -> Path:
 # phases within one wait budget. Older writers and peers with a different
 # runtime share only the adjacent lock. Where they can write, an adjacent
 # sidecar must already exist before a protected read starts; see ADR-0047.
+# An append opens its adjacent sidecar before it waits for the flock, so once
+# the flock is held it confirms that descriptor is still the file at the path
+# (#4162): a missing or different adjacent sidecar, as a parent replaced during
+# the wait leaves, is refused. Where the filesystem gives no inode it cannot tell.
 #
 # Disjoint domains (config.json sidecar, web _gateway_lock/_config_lock) never
 # nest with this memory-file domain.
@@ -453,7 +596,13 @@ def _intra_async_lock_for(lock_path: Path) -> asyncio.Lock:
 
 
 @asynccontextmanager
-async def async_file_lock(lock_path: Path, *, timeout: float) -> AsyncIterator[None]:
+async def async_file_lock(
+    lock_path: Path,
+    *,
+    timeout: float,
+    create_parent: bool = True,
+    prepare: Callable[[], None] | None = None,
+) -> AsyncIterator[None]:
     """Async, bounded, two-layer sidecar lock — the L2 primitive of the
     memory-file lock order above.
 
@@ -489,11 +638,43 @@ async def async_file_lock(lock_path: Path, *, timeout: float) -> AsyncIterator[N
 
     Memory-file callers whose span can run on a source whose parent directory
     is gone must take :func:`async_memory_file_lock` instead — this entry point
-    creates the parent, which is correct for a span that is about to write the
-    file and wrong for one that is only removing its index rows (#2346).
+    creates the parent by default, which is correct for a span that is about to
+    write the file and wrong for one that is only removing its index rows
+    (#2346). Pass ``create_parent=False`` with ``prepare`` when the parent must
+    be validated/created after acquiring the in-process guard (#4236).
     """
-    async with _sidecar_lock(lock_path, timeout=timeout, create_parent=True):
+    async with _sidecar_lock(
+        lock_path,
+        timeout=timeout,
+        create_parent=create_parent,
+        prepare=prepare,
+    ):
         yield
+
+
+@asynccontextmanager
+async def async_noncreating_file_lock(lock_path: Path, *, timeout: float) -> AsyncIterator[bool]:
+    """:func:`async_file_lock` for a coordinator that may create the sidecar but never its parent.
+
+    Takes the sidecar path, as :func:`async_file_lock` does, and opens it without
+    creating the directory it lives in. Yields whether the flock was taken:
+    ``False`` means the directory was gone at the open, decided by errno as in
+    :func:`async_memory_file_lock`, and only the in-process guard is held. A
+    directory that is back by the time that answer is confirmed raises the
+    open's error instead (fail closed).
+
+    For the two coordinators that keep their own policy for a missing directory
+    (``IndexEngine._locked_index`` and the namespace service): before this, their
+    creating acquire could ``mkdir`` a directory removed after their own check of
+    it (#4037). They leave this context on ``False`` before deciding what to do.
+    """
+    async with _sidecar_lock(
+        lock_path,
+        timeout=timeout,
+        create_parent=False,
+        degrade_on_missing_parent=True,
+    ) as cross_process_held:
+        yield cross_process_held
 
 
 @asynccontextmanager
@@ -581,14 +762,59 @@ def detached_source_lock_key(data_path: Path, *, resolved: bool = False) -> str:
     return hashlib.sha256(folded.encode("utf-8", "surrogatepass")).hexdigest()
 
 
-def ordered_detached_sources(sources: Iterable[Path]) -> list[Path]:
-    """One representative per runtime key, in the order all multi-file callers take them."""
-    by_key = {detached_source_lock_key(source): source for source in sources}
+def ordered_detached_sources(sources: Iterable[Path], *, resolved: bool = False) -> list[Path]:
+    """One representative per runtime key, in the order all multi-file callers take them.
+
+    ``resolved`` as in :func:`detached_source_lock_key`: the paths are already resolved.
+    """
+    by_key = {detached_source_lock_key(source, resolved=resolved): source for source in sources}
     return [by_key[key] for key in sorted(by_key)]
 
 
 class AppendLockError(OSError):
-    """An append was refused before acquiring its adjacent lock."""
+    """An append was refused before its body was entered, over its adjacent lock.
+
+    Raised while opening the lock, and again once the flock is held, when the lock turns
+    out not to be the file now at its path (:func:`_require_sidecar_still_named`). The
+    flock is released and nothing was written, so a retry takes the lock where it is now.
+    """
+
+
+def _require_sidecar_still_named(fd: int, lock_path: Path) -> None:
+    """Refuse unless the held descriptor ``fd`` is the regular file now at ``lock_path`` (#4162).
+
+    The append lock is opened by a walk of the gated parent before the flock is waited
+    for, and the preflight and the append resolve the path again on their own. A parent
+    renamed away and replaced in between leaves the flock on an inode in the moved
+    directory while the write lands in the replacement, where a peer that locks the
+    replacement's adjacent sidecar is not excluded. Run after the flock is taken, this
+    sees that: the path holds no file, a link, a directory, or another inode.
+
+    Where either side reports ``st_ino`` 0 the filesystem gives no identity and nothing
+    can be compared, as for ``PreImage.identity``; that is not refused. A lookup that
+    fails for any reason is the same refusal.
+
+    Not covered: a parent replaced after this check, before the preflight's read and the
+    append's open, which each resolve the path by themselves.
+    """
+    try:
+        held = os.fstat(fd)
+        named = os.stat(lock_path, follow_symlinks=False)
+    except OSError as exc:
+        raise AppendLockError(_LOCK_MOVED) from exc
+    if not stat.S_ISREG(named.st_mode) or (
+        held.st_ino != 0
+        and named.st_ino != 0
+        and (held.st_dev, held.st_ino) != (named.st_dev, named.st_ino)
+    ):
+        raise AppendLockError(_LOCK_MOVED)
+
+
+# No path: the web routes return ``str(exc)`` to the client, as for ``_open_append_lock``'s.
+_LOCK_MOVED = (
+    "The memory file lock could not be confirmed to be the one in the file's directory (the "
+    "directory may have been replaced while waiting for it); nothing was written. Retry."
+)
 
 
 def _open_append_lock(path: Path) -> int:
@@ -623,6 +849,7 @@ async def async_writable_memory_file_lock(
                 timeout=remaining,
                 create_parent=False,
                 opener=_open_append_lock,
+                held_check=_require_sidecar_still_named,
             ):
                 yield
         else:
@@ -786,6 +1013,7 @@ async def _sidecar_lock(
     prepare: Callable[[], None] | None = None,
     existing_only: bool = False,
     opener: Callable[[Path], int] | None = None,
+    held_check: Callable[[int, Path], None] | None = None,
 ) -> AsyncIterator[bool]:
     """Shared body of :func:`async_file_lock` and :func:`async_memory_file_lock`.
 
@@ -807,6 +1035,11 @@ async def _sidecar_lock(
     would wait for itself.
 
     ``opener`` lets append writers create the parent and lock in one descriptor walk.
+
+    ``held_check`` runs with the descriptor and the path once the flock is held, before
+    the body: a raise releases the flock and the in-process guard, and the body is not
+    entered. The open happens before the wait for the flock, so only a check made after
+    it sees a path that changed during the wait.
 
     ``existing_only`` opens the lock file without creating it and without
     following a link. No file there is an answer, not an error: layer 1 alone
@@ -844,7 +1077,7 @@ async def _sidecar_lock(
             elif opener is not None:
                 fd = opener(lock_path)
             else:
-                fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+                fd = _open_creating_sidecar(lock_path)
         except (FileNotFoundError, NotADirectoryError):
             # Deciding here rather than on a prior ``is_dir()`` is what keeps
             # this race-free in the direction that matters: nothing is ever
@@ -852,14 +1085,13 @@ async def _sidecar_lock(
             if not degrade_on_missing_parent:
                 raise
             # ``ENOENT``/``ENOTDIR`` do not by themselves prove the parent is
-            # gone. A dangling symlink at the sidecar's own path answers
-            # ``ENOENT`` while the directory and the memory file are perfectly
-            # live, and degrading there would drop the flock on a file that
-            # still exists. So confirm the premise, and fail CLOSED when it
-            # does not hold: re-raise rather than run unlocked. A parent that
-            # came back between the open and this check re-raises too, which
-            # is the same answer for the same reason — the caller retries and
-            # gets the full sidecar.
+            # gone, and degrading on a live directory would drop the flock on
+            # a file that still exists. (A link at the sidecar's own name is
+            # refused before this, with ``ELOOP``.) So confirm the premise, and
+            # fail CLOSED when it does not hold: re-raise rather than run
+            # unlocked. A parent that came back between the open and this
+            # check re-raises too, which is the same answer for the same
+            # reason — the caller retries and gets the full sidecar.
             if lock_path.parent.is_dir():
                 raise
             yield False
@@ -879,6 +1111,7 @@ async def _sidecar_lock(
                     # Same split as :func:`_file_lock` (#2229) — see there.
                     if not is_lock_contention(exc):
                         raise_lock_io_failure(exc, lock_path, label="file")
+                    _notify_lock_contention(lock_path)
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise TimeoutError(
@@ -888,6 +1121,8 @@ async def _sidecar_lock(
                     await asyncio.sleep(min(delay, remaining))
                     delay = min(delay * 2, 0.5)
             try:
+                if held_check is not None:
+                    held_check(fd, lock_path)
                 yield True
             except BaseException:
                 # See :func:`_file_lock` — the body's exception wins, and here

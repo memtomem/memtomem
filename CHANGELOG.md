@@ -5,6 +5,258 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Upgrading
+
+- **The lockfile moves croniter to 8.0.0, which reads some cron expressions differently
+  (#4294).** memtomem declares `croniter>=2.0`, so an installation without other constraints may
+  already use 8.0.0. Measured from 2026-01-01 UTC, comparing 7.0.0 with 8.0.0:
+  - `mm schedule add` and `schedule_register` refuse `0 0 * * 5,5#3`, which croniter 7 read as
+    the third Friday of the month (`0 0 * * 5#3` still does), and a reversed year range such as
+    `0 0 1 1 * 0 2030-2027`. A schedule already stored with either is listed
+    `automatic runs blocked: cron not accepted`; replace it as
+    [the automation guide](docs/guides/reference/automation.md) describes.
+  - Two expressions still parse but match other dates. The next four slots of
+    `0 0 13 * fri#2` were 2026-01-09, 02-13, 03-13 and 04-10 under 7 and are 2026-02-13,
+    03-13, 11-13 and 2027-08-13 under 8. Those of `0 0 */5 * 0-6` were 2026-01-06, 01-11, 01-16
+    and 01-21 and are 2026-01-02, 01-03, 01-04 and 01-05. `mm schedule list` does not show the
+    next slot and does not flag either. Before the upgraded dispatcher runs a schedule that
+    combines a day of month with a day of week or `#`, compute its next slot with the croniter
+    in memtomem's own environment, from the schedule's `last_run_at` (or `created_at` before its
+    first run) in UTC, which is where the dispatcher counts from.
+
+- **`memtomem[onnx]` now needs `huggingface-hub` 1.20 or later (#3369).** The `onnx` extra
+  declares `huggingface-hub>=1.20,<2` instead of `>=0.20,<2`, so an environment that cannot
+  resolve `huggingface-hub` 1.20 or later can no longer install `memtomem[onnx]`. 1.20.0 is the
+  first release that honours `HF_HUB_DISABLE_IMPLICIT_TOKEN` before it opens a saved Hugging
+  Face login.
+
+### Added
+
+- **`embeddinggemma-2` can be selected as a local ONNX embedding model.** It is multilingual,
+  Apache-2.0 licensed and a ~1.1 GB download, about half of `bge-m3`; it uses about 2 GB of
+  memory while loaded. Choose it in `mm init` or set `embedding.model=embeddinggemma-2`
+  (768 dimensions). The default stays `multilingual-e5-small`. An existing index has to be
+  reset, which deletes its vectors, and then force re-indexed.
+
+### Changed
+
+- **`mm collection --help` ends with examples, and `mm collection search --help` describes
+  `QUERY` (#4267).** The group help closes with a note that each collection is connected once
+  before it is searched, and five commands to copy: `mm collection list`,
+  `mm collection connect notion`, `mm collection search notion "launch plan"`,
+  `mm collection search slack "incident review" --json` and `mm collection disconnect slack`.
+  The `search` summary named a `NAME` argument the usage line does not show; it now reads
+  "Search one collection for QUERY and show links to the original results."
+
+### Fixed
+
+- **The Web UI's embedding reset no longer records a model the server is not using (#4326).**
+  When `mm web` reloads embedding settings edited in `config.json`, it keeps the embedder it
+  started with. A reset after such a reload recorded the new model, and the forced re-index then stored
+  the old model's vectors under it, with no mismatch reported. `POST /api/embedding-reset` now
+  answers 409 before deleting anything when the provider, model, dimension or embedding policy
+  differs from what the server embeds with, and says to restart `mm web`. A store already in this
+  state cannot be told apart by its metadata: if you reset from the Web UI after such an edit,
+  restart `mm web` and run `mm index --force <memory_dir>`.
+
+- **An embedding reset no longer deletes every vector when the `embedding` section of the config
+  was rejected (#4325).** With a section that fails validation, such as an E5 model with
+  `dimension: 1024`, the section is ignored and the settings left without it stay in effect, often
+  provider `none`. `mm embedding-reset --mode apply-current`,
+  `mem_embedding_reset(mode="apply_current")` and the Web UI reset treated those settings as the
+  requested ones and dropped all vectors. When the configuration they would apply was loaded
+  without the section, they now refuse, delete nothing, and name the file and the reason, `--yes`
+  included. A rejected `config.d` fragment refuses too, even when `config.json` supplies a valid
+  section. The status modes keep working, and their output reports the rejected section and leaves
+  out the reset suggestion. In the Web UI, the warning about a rejected `embedding` section now
+  stays until the config is reloaded or `mm web` restarts, instead of clearing when a save
+  re-reads the files.
+
+- **`mm context memory-migrate` updates the moved note's rows even when a link appears at its old
+  name (#4320).** The command moves the file and then updates its index rows, and the update
+  resolved the old path again. If another process had created a link there by then, pointing at a
+  second indexed note, that note's rows were given the moved note's new path, the moved note's own
+  rows kept the old one, and the command reported success. The update now uses the paths resolved
+  before the move. `mm context migrate memory` runs the same code.
+
+- **An index pass on Windows no longer treats `a.md` and `A.md` as one path when it checks
+  for a relink (#4251).** `PureWindowsPath` equality ignores case, but a case-sensitive Windows
+  directory holds the two as different files. On such a directory, on a filesystem that reports
+  no inode, a path swapped to its case sibling while the pass judged it could put a
+  missing-source hold on the live file, or store the sibling's text under it. Both checks now
+  compare the path with its case kept, and the pass retries as a relink.
+
+- **Moving a memory between tiers no longer replaces a file or follows a link at the
+  destination (#4037).** `mm context memory-migrate` and `mm context migrate memory` checked the
+  destination before they waited for their locks, and only for a file that exists. A file created
+  there during the wait was replaced, and a dangling symbolic link was followed, so the note could
+  land inside an `indexing.read_only_memory_dirs` root. If the database update then failed, putting
+  the note back replaced a file created at its old name. Both moves now fail when the name is
+  taken, and the plan is checked again after the confirmation prompt, once the locks are held, and
+  before each file. A batch that no longer passes once the locks are held moves nothing. Also:
+  - A note under a read-only root, or a move into one, is refused. It used to be moved.
+  - A source deleted or replaced by a link during the wait, and a lock that cannot be taken, end in
+    a message instead of a traceback or a moved link.
+  - After a move between two volumes, an entry left behind by the clean-up is named.
+  - A move from or to a volume with no rename that refuses to replace a file is refused. ExFAT and
+    FAT32 on macOS are such volumes; the move used to work there.
+
+- **A lock file that is a symbolic link is refused instead of followed (part of #4037).** When
+  memtomem created a lock file it was about to take (the `.<name>.lock` beside a memory file,
+  for example) and a symbolic link was already at that name, it followed the link: it created
+  the link's target, wherever it pointed (inside a `read_only_memory_dirs` root, for example),
+  and locked that file. The lock is now refused with `ELOOP`, and the operation that wanted it
+  fails before it runs. Something else at that name that is not a regular file fails the same
+  way, with `EINVAL` or the open's own error. Remove the link and retry. On Windows, which has
+  no `O_NOFOLLOW`, a link already at the name is refused, but a link put there between that
+  check and the open can still be followed.
+
+- **Indexing a file, and renaming or reassigning a namespace, no longer recreates a directory
+  removed while it ran (part of #4037).** Both checked that the file's directory existed and
+  then took its lock, and the lock created the directory if it was gone by then, leaving an
+  empty directory holding only `.<name>.lock`. The lock now never creates the directory.
+  Indexing whose directory is gone at that point treats the file as it treats any vanished
+  file. If the directory comes back after the lock found it gone and before indexing checks
+  again, the file fails with a timeout instead of being indexed without its lock: the watcher
+  retries it, and `mm index` lists it as retryable and exits with status 1, so run it again. A
+  directory back even sooner, while the lock is still confirming it is gone, fails as before
+  with the open's own error. A namespace change that loses a file's directory this way applies
+  nothing on that attempt: it releases its locks and, if another attempt is still allowed,
+  reloads the affected entries and locks again; otherwise it reports busy, as for a held lock.
+
+- **`mm mem init --scope project_local` no longer registers the tier on another work tree's
+  ignore rule (#3889).** Init registers the tier only once Git reports
+  `.memtomem/memories.local` as ignored, but it did not check which work tree answered. An
+  empty `.git` directory in a project inside another repository made Git answer for that
+  repository, and `core.worktree` made it answer for the tree it names. The tier was then
+  registered while the project's own `.gitignore` did not ignore it, and its notes could be
+  staged once the Git setup was corrected. Init now also requires Git's top-level directory to
+  be the project root itself, compared as the same directory rather than by spelling, and
+  otherwise refuses before registering. A linked worktree, whose `.git` is a file, still
+  registers.
+
+### Security
+
+- Recorded one OSV exception, until 2027-01-20, for pillow 13.0.0
+  ([GHSA-rr9w-vmjp-9cg9](https://osv.dev/vulnerability/GHSA-rr9w-vmjp-9cg9)), which the `onnx`
+  and `all` extras install. An `ImageMath` integer divide or modulo by `-1` on a crafted image
+  can crash the process. 13.0.0 is the latest release and no fixed one is out. memtomem embeds
+  text only, and neither it nor `fastembed` calls `ImageMath`. The exception is removed when a
+  fixed pillow is released.
+
+### Documentation
+
+- **The shared-daemon guide now gives memory and search latency with the ONNX embedder
+  loaded (#4307).** On one Mac, four sessions launched the way the Claude Code plugin launches
+  them held 5.35 GiB RSS as standalone servers and 1.77 GiB sharing one daemon with
+  `--shared`, where each session's own process is a 42 MiB bridge. The median search took
+  13 ms through the daemon with the other sessions idle and about 1 s while another session
+  re-indexed through it; standalone servers took 17 ms either way. Those are 36 searches at the
+  start of a three-minute re-index, not across it. The measurement used the
+  `multilingual-e5-small` embedder, no reranker and a synthetic MCP client;
+  `tools/shared-daemon-memory/` holds the script and its results. ADR-0045 keeps behaviour
+  inside a real client session as not measured, and `--shared` stays opt-in.
+
+## [0.8.0] — 2026-12-19
+
+### Upgrading
+
+- **0.8.0 is a minor release, and only 0.8.x now receives security fixes.** `SECURITY.md`
+  lists 0.8.x as the supported line, and 0.7.x no longer receives security fixes. The entries listed at
+  the end of this section change what a 0.7.18 caller of an MCP tool or the `mm` CLI can see.
+- **The plugins move their pin to 0.8.0 in the same release; a plugin from 0.7.18 that
+  starts the server and is not updated keeps launching 0.7.18.** This release delivers Claude
+  `0.5.57`, Codex `0.3.56`, `memtomem-automation` `0.3.33`, OpenCode `0.3.49`, Hermes
+  `0.1.36`, Antigravity `0.2.33`, Cursor `0.1.10`, OpenClaw `0.1.12` and Kimi `0.2.44`, a
+  skills bundle that starts no server, and the Hermes memory provider `0.2.4`, whose README
+  changed. The Hermes
+  catalog entries install a pinned commit, so `hermes plugins install` keeps installing what
+  that commit carries until the catalog moves its pin. npm serves OpenCode `0.3.49` only
+  after its own tagged release. No Claude plugin directory release is made with 0.8.0, so
+  that directory keeps serving an older version. The Cursor and Antigravity plugins are not
+  in a marketplace yet; see 0.7.17's Upgrading notes.
+- **Claude automation plugin users: upgrade the CLI too, with `mm upgrade`.**
+  `memtomem-automation` 0.3.33 runs prompt search, write-time indexing and stop-time flushing
+  only when the `mm` on your `PATH` reports exactly 0.8.0. For a `uv tool` install run
+  `mm upgrade --version 0.8.0`; otherwise upgrade memtomem in the environment that supplies
+  that `mm`. Confirm with `mm --version`, then start a new Claude Code session.
+- **Manual MCP registrations and any other entry that launches an exact release keep serving
+  that release: move its pin to 0.8.0.** See 0.7.16's Upgrading notes for which entries this
+  covers.
+- **langchain-memtomem users: upgrade it together with memtomem, after its 0.2.3 release.**
+  langchain-memtomem 0.2.2 and earlier require `memtomem<0.8`, so they do not install beside
+  0.8.0; an environment with both keeps memtomem at 0.7.18 or fails to resolve. 0.2.3, which
+  accepts `memtomem<0.9` and changes nothing else, is released after 0.8.0 is on PyPI. Until
+  then, leave such an environment on memtomem 0.7.18 and langchain-memtomem 0.2.2. The example
+  notebook 07 installs `langchain-memtomem==0.2.3` and fails until that release is published.
+- **`mem_fetch` no longer goes through `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY` (#2769).**
+  On a machine that reaches the internet only through such a proxy, `mem_fetch` now fails to
+  connect. It has no proxy setting of its own, and the webhook's `webhook.proxy` does not
+  apply to it. `SSL_CERT_FILE` and `SSL_CERT_DIR` are still honoured.
+- **Notes in a `project_shared` tier nested inside a `project_local` tier need one re-index
+  (#3980).** They were stored as `project_local`. Until the file is re-indexed, `mem_edit`,
+  `mem_delete` and the Web UI edit and delete refuse them and name the fix,
+  `mm index --force <file>`; after that they ask for the `project_shared` confirmation.
+- **What 0.8.0 stores differently.** None of these changes the store's schema version, so
+  0.7.18 still opens a store 0.8.0 has used.
+  - Process start tokens in lock and pid files are written as `linux2:` on Linux (#3929).
+    0.8.0 still accepts the `linux:` tokens of processes started by 0.7.18, with the
+    exceptions its Fixed entry lists; restart such a process once if a stop refuses it.
+  - An entry whose text opens with its own `## ` heading gets its `> created:` / `> tags:`
+    lines under that heading (#2762). Entries already written are not moved.
+  - Session write records carry a digest of the chunks they wrote (#3333). Records written
+    by 0.7.18 carry none and are not checked.
+  - The store gains a `deferred_reindexes` table for watcher edits waiting for a retry
+    (#4047).
+- The entries below change what a 0.7.18 caller sees. Each names its entry; read it before
+  relying on the old behavior.
+  - `mm doctor --mcp-client claude` exits `2` and refuses `--reconcile`, and
+    `mm init --mcp claude` exits `2`, when the memtomem Claude plugin comes from a local
+    directory marketplace or `known_marketplaces.json` cannot be read (#4087).
+  - `mm doctor` can add an `mcp-update-coverage` warning, so `--json` may report
+    `"status": "warn"` where 0.7.18 reported `pass`; the exit code is unchanged (#2973).
+  - `mem_dedup_scan`, the Web UI dedup scan and the scheduled job list fewer pairs, so
+    `pairs_found` and saved paging offsets can differ, and the coverage line can say how many
+    pairs were left out (#3408, #3394).
+  - `mm init` asks about an embedding reset right after saving the config, before MCP
+    registration, and rebuilds the keyword index when the tokenizer changes; a script that
+    answers its prompts in order should check the new order (#4089). After a reset it
+    confirmed, `mm index --force` runs instead of refusing until
+    `mm embedding-reset --mode apply-current` (#4077).
+  - `mem_status` and `mm status` list the directory new memories are written to as its own
+    first `User sources` row (#3531).
+  - `mem_session_end` can skip its auto-summary with `write context changed` and mark the
+    session's provenance incomplete (#3333); a refused edit or delete that holds a file's
+    chunks also marks it incomplete (#3941), and so does a `mem_add` or `mem_batch_add`
+    cancelled mid-write (#4066). Cancelling `mem_session_end` waits for its archive to be
+    indexed, so the summary stays out of default search (#3346).
+  - A project-tier search, recall or timeline from a directory that no longer resolves is
+    refused while any project is registered, where it read every project (#4050).
+  - A user memory directory spelled as another case or Unicode form of a registered project
+    tier is refused for derived writes (#3981); an unresolvable project registration now
+    refuses them with a configuration error instead of an internal one (#4228).
+  - Live collections can report `busy` or `runtime_unavailable` where they reported
+    `not_connected` (#3863), and a Notion connection that answered from outside Notion
+    refuses later searches until you reconnect (#3858).
+  - A rollback without file identity reports `restored_unverified` /
+    `"rolled_back_unverified"` instead of a verified restore or a retryable error (#4057).
+  - A cancelled `mem_candidate_review`, `mem_scratch_promote` or `mem_consolidate_apply`
+    whose entry was written leaves the candidate `write_uncertain`, the scratch entry
+    promoted, or the consolidation closed, instead of ready to run again (#4198).
+  - A server or watcher whose store another process moved to a different embedding model
+    refuses its vector writes and enters degraded mode (#3294). It used to keep writing
+    when the policy and dimension were unchanged, and to fail with a raw error otherwise.
+  - `mem_embedding_reset(mode="revert_to_stored")` succeeds when the configured provider is
+    `none`, where it was always refused (#4094).
+  - On Windows, `mm web stop` refuses, or withholds `taskkill`, when `web.json` no longer
+    names the pid it pinned (#3927).
+  - An append whose directory was replaced while it waited for its lock fails with the lock
+    error instead of writing into the replacement (#4162).
+  - `mm mem init --scope project_local` refuses to register the tier when `.git` disappears
+    while it runs, where it registered it without its `.gitignore` guard (#3836).
+  - Entries that replace a traceback, a hang or a raw error with a message, such as
+    `mm mem init` on a non-UTF-8 or FIFO `.gitignore` (#3836), are not repeated here.
+
 ### Added
 
 - **`mem_entity_graph` shows what an entity is connected to, and how two entities are
@@ -17,7 +269,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   incomplete, when a path search stopped at a limit, when a shorter path may exist than the
   one found, and when the neighbour list is longer than the `limit` shown. Available as
   `mem_do(action="entity_graph")` in `core` mode; `full` mode now has 96 tools. See
-  ADR-0048.
+  ADR-0048. (#4180)
 
 ### Changed
 
@@ -52,7 +304,153 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   provider instead of `none/unknown`, and the expected 409 from the indexing-status probe
   no longer logs a console warning.
 
+- **`mem_fetch` checks the address it connects to, keeps the hostname for TLS, and ignores
+  proxy environment variables (#2769).** It resolved the host once on the server's event
+  loop, connected to the first address only, and rewrote the URL to that IP, so a lookup
+  blocked every other request, a second reachable address was never tried, and a hostname
+  certificate failed behind an `HTTPS_PROXY`. It now uses the connection layer webhooks use:
+  the lookup runs without blocking, the whole answer is refused if any address is private or
+  reserved, the allowed addresses are raced with a short stagger and the first connection
+  wins, and every redirect is checked at the socket that opens it. `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` are no longer used;
+  `SSL_CERT_FILE` and `SSL_CERT_DIR` still are. Hosts under `.localhost` and a URL with an
+  invalid port are refused before connecting.
+
+- **`mm doctor` and `mm init` point out a manual MCP entry that does not list
+  `mem_update_coverage` (#2973).** `mm doctor` now reads the memtomem entries in Claude's
+  user and local settings, the project's `./.mcp.json`, Kimi Code's `mcp.json` and Codex's
+  `config.toml`, without starting any client, and adds an `mcp-update-coverage` warning
+  naming each entry whose `MEMTOMEM_EXTRA_TOOLS` does not list the tool, with the line to
+  add. `mm doctor --claude-mcp` and the Codex check show the same warning on a manual
+  registration, and `mm init` prints it once when it reuses an existing manual entry. An
+  entry that gets the tool from inherited settings or full tool mode is still flagged. Exit
+  codes do not change.
+
+- **`mem_status`, `mm status` and the plugins' status skill show where new memories are
+  written (#3531).** The first `indexing.memory_dirs` entry, the directory `mem_add` writes
+  to, is now always its own row first under `User sources` instead of being folded into a
+  provider group such as "Claude project memories (N dirs)", and every plugin's status
+  skill reports it. The plugin quickstarts (English and Korean) ask you to compare it, along
+  with the database path, before your first save.
+
+- **The `brief` workflow leaves archived and per-agent memories out of its cross-project
+  preferences step (#2919).** That step searched `namespace="*"`, which also returned
+  `archive:*` and `agent-runtime:*` notes. It now searches `namespace="!system"`, still
+  regardless of the session's or agent's own namespace. The change ships in every `brief`
+  skill.
+
+- **Context Gateway and wiki timeout messages no longer blame "another sync" for every wait
+  (#3286).** A gateway or wiki operation that timed out said another sync may be in
+  progress, although any gateway operation holds the same lock. The 503 messages now say
+  another gateway operation may be in progress, and where an edit to the same item can also
+  cause the wait, they say so.
+
+- **`mm pinned` options and `mm config show --format` have help text (#4199).** `--help` for
+  `mm pinned list`, `get`, `set`, `delete` and `compose` describes each option and its
+  default. Behaviour is unchanged.
+
 ### Fixed
+
+- **Turning off or replacing a local or fastembed reranker waits at most 5 s for the old
+  reranker to close (#3102).** A rerank that hits `rerank.timeout_s` keeps running in native
+  code, and closing that reranker waits for it to end, with no upper bound when the inference
+  is stuck. `mem_config(key="rerank.enabled", ...)` and a config hot reload waited for that
+  close — `mem_config` holding the rerank toggle lock, so later toggles queued behind it — and
+  saving rerank settings in the Web UI waited for it until the request's 60 s timeout, holding
+  the Web config lock. They now wait at most 5 s for the close of the reranker being retired; past
+  that, a warning is logged and the close goes on in the background. Searches used the new
+  setting either way. Shutdown still waits for the close.
+
+- **An append whose directory was replaced while it waited for its lock is refused instead of
+  written (#4162).** The append's adjacent lock (`.<name>.lock`) is opened before the wait for
+  it. A parent directory renamed away and replaced during that wait left the lock in the moved
+  directory while the entry landed in the replacement, where a peer that locked the
+  replacement's own sidecar was not excluded. Once the lock is held, the append now confirms
+  it is still the file at the path (same device and inode); if not, the lock is released,
+  nothing is written and the append fails with the lock error, so a retry takes the lock where
+  the directory is now. A directory replaced after that check, before the entry is read and
+  written, is not covered, and neither is a filesystem that reports no inode number (`st_ino`
+  0). Needs someone who can rename directories inside the memory root; writers that share the
+  same runtime lock already excluded each other.
+- **On Linux 5.11 and later, the process start token no longer depends on the reader's time
+  namespace (#3929).** The kernel reports a process's start time (`/proc/<pid>/stat` field 22)
+  shifted by the *reading* process's boottime offset. So `mm web stop`, `mm daemon stop` and
+  `mm upgrade`, run in a time namespace other than the writer's, refused a process that was
+  running, and two different processes could read as the same one. The token (now `linux2:`)
+  subtracts the reader's offset, so every reader computes the same value. An offset that is not
+  a whole clock tick, or a time-namespace interface in `/proc/self` that is only partly
+  visible, unreadable or inconsistent, gives no token, and the stop refuses. Kernels before 5.11
+  do not shift the field: there the token carries the field as read, as before (with the new
+  prefix), and the time-namespace files are not read. A pre-5.11 vendor kernel that backported
+  the shift is not detected and keeps the old behaviour. A reported release below 4.1 (as under
+  `setarch --uname-2.6`, which shows 6.12 as `2.6.72`) gives no token. Tokens recorded by
+  0.7.18 and earlier (`linux:`) are still accepted by a stopping command with no offset,
+  compared exactly as before, so processes started before the upgrade can still be stopped.
+  On Linux 5.11 and later, a stopping command inside a time namespace with an offset refuses
+  them: stop such a process with your operating system's tools, or restart it once. `mm upgrade`
+  also refuses a pid whose lock files record one old and one new token, as for any two tokens
+  that differ.
+
+- **The file watcher retries an edit whose embedding failed with a retryable error.** The
+  index pass reports such a failure without raising, so the watcher logged the edit as
+  `Auto-reindexed`, did not retry it and did not record it for the next start: it stayed out
+  of the index until the file changed again. The watcher now retries it with its usual
+  backoff, and stops after three passes that each report a retryable error; an edit still
+  failing then is retried at the next start if the watcher could record it. A retryable
+  failure of the AI summary refresh is retried the same way. (#4218)
+
+- **A user memory directory spelled as another case or Unicode form of a registered project
+  tier is no longer written to as `user`.** On a filesystem that treats the two spellings as
+  one directory (macOS), an `indexing.memory_dirs[0]` such as `proj/.MEMTOMEM/MEMORIES` passed
+  the check that keeps derived writes out of project tiers, so the day file, `mem_fetch`, the
+  Notion and Obsidian importers, the session-summary archive, scratch promote and the LangGraph
+  `MemtomemBaseStore` without a `root` wrote into the git-tracked tier without its
+  confirmation. A base spelled as a tier is now asked which registered tier owns its
+  directory, and refused when a registered tier owns it or when that cannot be established.
+  A base not spelled as a tier is unaffected. (#3981)
+
+- **A live-collection search or `mm collection list` no longer mistakes a credential
+  replacement in progress for a disconnected collection (#3863).** On macOS, keyring replaces
+  a Keychain item by deleting it and then adding the new one, and a read between the two found
+  nothing. A read that finds nothing now waits for any reconnect, refresh or disconnect in
+  progress and reads again; a stored credential is still read without waiting. When that wait
+  cannot be taken, the collection reports `busy` or `runtime_unavailable` instead of
+  `not_connected`. A replacement whose add fails and whose restore of the previous value also
+  fails still leaves no credential, as before.
+
+- **After a Notion search comes back from outside Notion, no further search is sent on that
+  connection, even while other searches overlap or the block cannot be saved (#3858).**
+  Searches that ran at the same time, from the CLI and MCP for example, could each reach the
+  workspace's connected sources, and a block the credential store failed to save let the next
+  search through. Notion searches now run one at a time across the CLI and MCP processes that
+  share memtomem's runtime directory, and each search is recorded there before its query is
+  sent; a search that cannot be recorded is not sent. The record refuses later searches on
+  that connection until you reconnect when the answer came from outside Notion or the process
+  ended before the answer was checked, or when the record could not be removed afterwards. A
+  search whose answer never arrived (a timeout, a cancellation) blocks nothing. A reboot that
+  clears the runtime directory removes the record, and processes started before the upgrade do
+  not take part, so restart running MCP servers. The creation date filter each query carries
+  remains unverified on AI search.
+
+- **Settings → Reset can clear a `supported_extensions` override when a `config.d` fragment
+  sets the list to `[]`.** Saving after Reset was refused with "at least one extension is
+  required", so only `mm config unset` could remove the override. Saving now removes it from
+  `config.json`. An empty list that no lower layer provides is still refused. (#4110)
+
+- **A `mem_add` or `mem_batch_add` cancelled while it writes its entry no longer leaves the
+  session's provenance reported as complete (#4066).** The cancel ended the call but not the
+  write, so the entry could reach the file with no event for it, after the file's locks had
+  already been released. The call now waits for a write that has started, marks the session
+  `provenance_incomplete`, and then ends. A write still waiting for a free thread when the call
+  handles the cancel is dropped, as before.
+
+- **A rollback without file identity no longer reports a verified restore after a move-and-replace (#4057).**
+  When `PreImage.identity` is `None` (filesystems reporting `st_ino == 0`), `restore_pre_image_quietly`
+  still writes the pre-image back to an existing regular file on existence alone so a half-applied
+  mutation is not left behind, and now returns `RestoreOutcome.restored_unverified` instead of
+  `RestoreOutcome.restored`. Web `PATCH /api/chunks/{id}` no longer answers 503 with "nothing was
+  changed", MCP `mem_edit` / `mem_delete` no longer re-raise `RetryableError` as `Error (retryable):`,
+  and post-write `PrivacyRejection` outcomes report `"rolled_back_unverified"`, each stating that the
+  pre-image was written back without file-identity verification.
 
 - **A project-tier search from a deleted directory no longer reads every project (#4050).**
   When a server or an `mm` command ran in a directory that no longer exists, for example a
@@ -72,6 +470,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   mismatch report named the configured provider as the stored one. The report, and the
   messages built from it such as the one `mm init` prints, now name the provider and model
   the store records (#4094, #4078).
+
+- **The file watcher no longer loses an edit it had to defer when the server stops.** An edit
+  deferred for a retry, because another process held the file's lock, the store could not be
+  read or a registered project directory was a symlink loop, was kept only in memory. With
+  `indexing.startup_backfill` off, which is the default, it stayed out of the index after a
+  restart until the file changed again. Such edits are now recorded in the store and retried
+  at the next start, if the file is still in a watched directory and of a supported type.
+  (#4047)
 
 - **The Sources tab no longer brings back its old list after a refresh is refused because a
   project directory is a symbolic link loop.** The refusal replaced the list, but the next
@@ -100,22 +506,33 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   corrected rows; rows already stored stay until the chunk is re-indexed or you run
   `mem_entity_scan(overwrite=True)`. (#4182)
 
-- Duplicate scans omit exact and near matches between two stored spellings of
-  the same file. `mem_dedup_scan` reports how many pairs it skipped (#3408).
+- **A duplicate scan no longer offers to remove a file's only copy when the file was indexed
+  under two spellings.** On a case-insensitive volume a directory indexed under two
+  spellings is stored twice, and the scan paired each passage with itself. Pairs whose two
+  paths name the same file are now left out before paging, and `mem_dedup_scan` says how many
+  it left out. The double indexing itself is still open (#3408).
+
+- **A duplicate scan no longer pairs a chunk that the scan itself hides (#3394).** When an
+  ordinary chunk shares its path with a consolidation summary whose parent source is held or
+  awaiting a recheck, the scan left that path out of its own list but could still return the
+  chunk as another chunk's near duplicate, in `mem_dedup_scan`, the Web UI and the scheduled
+  job. Near neighbours now follow the same rule as the scanned list.
 
 - **`mm init` describes an embedding mismatch correctly.** It said the MCP server would fail
   to start. The server starts in degraded mode, so the warning now says what that limits:
   search uses keywords only, and adding, editing, indexing or importing memories is refused.
   It also shows how many stored vectors a reset deletes before asking to confirm it (#4152).
 
-- **Web UI accessibility: axe-core reports no WCAG 2.2 AA violations on the prod tabs except
-  one.** The main tab row is inside a navigation landmark again, controls whose visible
+- **Web UI accessibility: axe-core reports no WCAG 2.2 AA violations on the prod tabs.** The
+  main tab row is inside a navigation landmark again, controls whose visible
   text differed from their accessible name now start their name with that text (language
   toggle, header status chip, Home quick actions, command-palette button), config inputs
   are named by their row label, the sources filter has a label, the results divider reports
-  its width, and muted text and status badges meet 4.5:1 contrast in the light theme. The
-  remaining violation, action buttons nested inside a source group's `<summary>`, needs a
-  layout change and is tracked separately.
+  its width, and text and badges meet 4.5:1 contrast in both themes, including tag colours,
+  active filter buttons and the badges of panels that only appear with data. A source
+  group's Open, Index or Reindex, and Remove buttons sat inside the group's expand toggle,
+  so a screen reader read them as one button; they now sit beside a separate toggle that
+  reports whether the group is open, and stay reachable while it is collapsed.
 
 - **Web UI on phones: panels no longer shift 7px off the left edge.** The header's controls
   overflowed a 390px screen, so activating a tab scrolled the page sideways (most visible
@@ -128,6 +545,264 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 - **Cancelling `mem_session_end` no longer exposes a session summary in default search
   (#3346).** Once the archive write starts, cancellation waits for archive indexing,
   including embedding, so a later index keeps the summary in its session namespace.
+
+- **Retrying a cancelled candidate approval, scratch promotion or consolidation no longer
+  writes the entry twice (#4198).** When the call was cancelled after its entry reached the
+  file, `mem_candidate_review` put the candidate back to pending, `mem_scratch_promote` left
+  the scratch entry unpromoted, and `mem_consolidate_apply` left its preview applicable, so
+  running the call again wrote a second copy and reported success. Now an approval whose
+  write landed is held as `write_uncertain`, the scratch entry is marked promoted, and the
+  consolidation run is closed with its preview dropped, before the cancel is passed on.
+
+- **An entry whose text opens with its own `## ` heading keeps its date and tags (#2762).**
+  `mem_add`, `mm add` and the other writers put the `> created:` / `> tags:` lines above that
+  heading, where they belonged to the previous entry: its chunk gained them as text, and the
+  new entry was dated by the index run and lost its tags at the next re-index. The lines now
+  go directly under the entry's heading, as for an entry with `title=`. Entries already
+  written are not moved.
+
+- **A session summary no longer reads a chunk whose heading someone else changed as the
+  session's own (#3333).** A heading-only edit keeps the chunk's id, so the session's write
+  record still pointed at it and the auto-summary took the text under the new heading as
+  written by the session. Each write record now also stores a digest of its chunks' text and
+  headings; when the chunks no longer match it, `mem_session_end` marks the session's
+  provenance incomplete and skips the summary with `write context changed`. Records written
+  before this release are not checked.
+
+- **A refused `mem_edit` or `mem_delete` that holds a file's chunks out of search marks the
+  session `provenance_incomplete` (#3941).** When the check before an edit or delete refused
+  it and held the file's existing chunks back from search (a changed or relinked file), the
+  session's summary and entity list lost those chunks, yet the session still ended as
+  complete. Such a hold now flags the session, as an import that holds a file already did.
+
+- **A project-shared tier nested inside a project-local tier is indexed as `project_shared`
+  (#3980).** Files in a shared tier (`.memtomem/memories`) registered inside a local tier
+  (`.memtomem/memories.local`) were labelled `project_local`, so `mem_edit`, `mem_delete`
+  and the Web UI chunk edit and delete changed them without the `project_shared`
+  confirmation. A file now takes its tier from the deepest registered project root that
+  contains it, and Sources and stats count it the same way. Rows already stored with a
+  weaker scope than their directory's tier are refused by those edits and deletes, with a
+  message that names the fix (`mm index --force <file>`), until the file is re-indexed.
+
+- **A project directory registration that cannot be resolved no longer turns derived writes
+  and Pinned Context into internal errors (#4228).** When the first `indexing.memory_dirs`
+  entry is spelled like a memory tier, an `indexing.project_memory_dirs` entry that loops or
+  names an unknown `~user` escaped as a raw error. Such writes are now refused with a
+  configuration error that names no registered path and says to put a user-tier directory
+  first or repair the entry; Pinned Context can still be read, and only setting or deleting
+  a block is refused.
+
+- **Chunks in the `project_shared` tier can be deleted from the Web UI again, after a
+  confirmation (#3802).** The server refuses such a delete unless it is confirmed, and the
+  chunk detail Delete button, the Sources card delete button and bulk delete never confirmed
+  it, so the delete failed. Each now asks before deleting a shared chunk; a bulk delete asks
+  once for all of them and keeps them, with a toast saying how many, if you decline.
+
+- **A process no longer writes vectors after another process switched the store to a
+  different embedding model with the same policy (#3294).** Each vector write re-read only
+  the stored embedding policy, which for every provider but ONNX does not name the model. So
+  after `mm embedding-reset --mode apply-current` moved the store to another model of the
+  same dimension, a server or watcher still open under the old model kept adding its vectors
+  under the new stamp; a dimension-only change, or a reset to keyword-only, failed with a raw
+  vector-table error instead. Every vector write now compares the stored provider, model,
+  dimension and policy, and on any difference refuses and enters the degraded mode it
+  already used for a policy change.
+
+- **After `mm init` resets the vector index, `mm index --force` works (#4077).** Answering
+  `y` to "Reset vector index now?" stamped the new provider, model and dimension but kept the
+  old embedding policy and token limit, so the next `mm index --force` refused with
+  "Embedding configuration differs from stored vectors" until
+  `mm embedding-reset --mode apply-current` was run. The wizard's reset now leaves the store
+  as `apply-current` does, and compares the effective settings, including environment
+  variables, provider case and ONNX model aliases, so a model named two ways is not offered a
+  reset.
+
+- **`mm init` rebuilds the keyword index when it changes the search tokenizer (#4089).**
+  Switching between the Korean-optimized preset (`kiwipiepy`) and Minimal or English
+  (`unicode61`) saved the new tokenizer but kept the index built with the old one, so keyword
+  search missed notes until `mm config set search.tokenizer …` was run. `mm init` now
+  rebuilds the active database's keyword index when the tokenizer or the selected database
+  changes, right after saving the config, and asks about an embedding reset at the same
+  point instead of after the summary.
+
+- **`mm init` names the environment it expects in a fresh checkout instead of always saying
+  `.venv` (#3525).** When a source checkout or a project has no environment yet, the
+  summary's "not found" sync line now shows the path uv selects, such as a custom
+  `UV_PROJECT_ENVIRONMENT` or the workspace root's environment for a member checkout.
+
+- **The Web UI's embedding reset no longer warns that all vectors will be deleted on a store
+  that has none (#3295).** When the store holds no chunks and no vector rows, the
+  confirmation says so. Orphan vectors or a count that cannot be read keep the warning. Reset
+  now re-reads the status when clicked, hides the banner if the mismatch is gone, and can be
+  pressed again after a cancelled dialog. `GET /api/embedding-status` gains `vector_count`
+  while a mismatch is reported.
+
+- **With a relative `storage.sqlite_path`, the health watchdog, instance registration and
+  status reports name the database that was opened (#4061).** These recomputed the path from
+  the setting after startup, so a working-directory change pointed them at another
+  directory's file: the watchdog could create and prune health records there, the MCP server
+  and `mm web` registered the wrong store in the instance registry, and `mem_status`,
+  `/api/bootstrap` and `/api/config` reported the wrong path. They now take the path from the
+  open database.
+
+- **Searches and full-text index rebuilds no longer create an empty database where the
+  store file was removed (#4062).** Like the watcher journal in 0.7.18 (#4015), a search
+  connection opened, or an FTS rebuild started, after the store file was deleted while
+  memtomem was running left a new empty database at that path. Both now open the file
+  read-write only, so a missing store is an error and nothing is created.
+
+- **A store on a Windows network share (`\\server\share\…`) is opened by its real path in
+  `mm reset`, `mm uninstall`, `mm upgrade` and `mm memory doctor` (#4063).** These opened the
+  SQLite file through a `file:` URI that put the share's server name where SQLite expects a
+  host. The URI now carries the whole path, including `\\?\` and `\\.\` spellings, with
+  no host part. Other paths open as before.
+
+- **An index pass can no longer delete another file's chunks when a memory file is briefly
+  swapped for a symlink (#3328).** The pass looked its file up again by path for the chunk
+  diff, namespace, AI summary and description cache, so a file replaced by a link for one of
+  those lookups and then restored made the pass delete the link target's chunks and keep
+  stale text. Those lookups now use the file the pass actually read, and a file swapped
+  between the exclusion check and the read is refused for that pass without changing its
+  stored chunks.
+
+- **A memory file replaced by a symbolic link during an index pass no longer stays
+  searchable (#3937).** When the pass then could not stat or read the file, it held the
+  link's target instead of the file it was indexing, so the old chunks stayed in search
+  results. They are now held out of search under the file's own path. Under
+  `retain_missing_dirs`, a link left pointing at nothing is held rather than shown as an
+  archived file.
+
+- **An append no longer creates its lock file or a missing directory through a link put in
+  its path after the scope check (#2819).** Since 0.7.17 an append reads and writes the file
+  its gates were run for, but the lock taken before that read looked the name up again and
+  created missing parent directories by path. A link swapped in at that moment could leave
+  an empty directory or lock file in another directory, even though the append itself was
+  then refused. Every append path now takes both locks on the checked path, and creates
+  missing directories and the lock file without following a link on Linux and macOS. On
+  Windows a visible link is refused, but a swap made at the same moment can still redirect
+  the directory or lock creation. `mem_add` and `mem_batch_add` also key their in-process
+  lock by the checked path instead of resolving it again (#4161).
+
+- **Indexing a path whose directory did not exist yet no longer races a writer that creates
+  it (#3345).** An index call for such a path, such as `mm index <path>`, waited without the
+  file's lock; if a memory tool created the directory and the file meanwhile, the call could
+  index the file first, under its own namespace. The call now checks again after waiting and
+  takes the file's lock when the directory has appeared.
+
+- **A Hermes mirror render no longer indexes what a link put at the mirror path points to
+  (#4029).** The render wrote the mirror file and then re-indexed the path by name, so a
+  symbolic link or other file placed there in between was followed and its target indexed as
+  the mirror. The re-index is now tied to the file the write placed; when the path holds
+  something else, the mirror's existing entries are held out of search and the render fails
+  with `source_relinked: …`.
+
+- **`mm doctor --mcp-client claude` no longer passes when the memtomem plugin is installed
+  from a local directory marketplace (#4087).** Claude Code loads such a plugin from its
+  source directory, not from the plugin cache that doctor read, so `--reconcile keep-manual
+  --apply` emptied the cached copy's server list, the next check passed, and both servers
+  still started. Doctor now reports an incomplete inspection (exit `2`) and refuses
+  `--reconcile`, and `mm init --mcp claude` stops the same way; remove the duplicate by hand
+  and confirm with `claude mcp list`. An unreadable `known_marketplaces.json` is also
+  reported as incomplete.
+
+- **On Windows, `mm web stop` no longer force-stops a Web UI that is already handing over to
+  a new one (#3927).** Windows takes the pid from `web.json`, and a Web UI that began exiting
+  after that read was still sent `CTRL_BREAK_EVENT` and, ten seconds later,
+  `taskkill /F /T` while a replacement held the lock. The stop now re-reads `web.json` after
+  pinning the pid and again before `taskkill`, and requires the same record; if it is gone or
+  changed, the stop refuses before the first signal, or withholds `taskkill` and says the pid
+  could not be confirmed.
+
+- **`mm web status` and `mm web stop` no longer exit with a traceback on a deeply nested
+  `web.json` (#4234).** A record nested deeply enough, even within the 4 KB the commands
+  read, raised `RecursionError`, also in the rechecks `mm web stop` makes before signalling.
+  Such a file now reads like any other `web.json` that cannot be parsed.
+
+- **`mm web -b` escapes control characters in the log path it prints on success (#4064).**
+  The `started pid=… port=… log=…` line printed the log path as given, so a control
+  character in it reached the terminal raw. It is now shown as an escape, as the failure
+  message already did.
+
+- **`mm mem init` refuses, instead of crashing or hanging, on a project it cannot guard
+  (#3836).** A regular file where the tier directory goes, or a `.gitignore` that is not
+  UTF-8, gave a traceback after the `.gitignore` block had already been appended, and a FIFO
+  at `.gitignore` hung. A `.git` removed while init ran let `--scope project_local` register
+  the tier without its `.gitignore` guard. Each now stops with a message before anything is
+  written or registered.
+
+- **On Windows, case-only spellings are kept apart in `config.json` and the file watcher
+  (#4145, #4091, #4090).** On a case-sensitive Windows directory, a directory whose name
+  differs from your home directory only in case was saved as `~/...` and reloaded as the
+  wrong project; it is now saved absolute. Registering `Proj` after `proj` is no longer
+  skipped as a duplicate, and a config reload that changes a watched root only by case now
+  moves the watcher to the new spelling. POSIX is unaffected.
+
+- **A skill whose description is a multi-line YAML value shows that text in the Web UI
+  (#4201).** A `description: >` or `description: |` in `SKILL.md` showed only `>` or `|` in
+  the skill's detail header. The frontmatter is now read as YAML, with the previous
+  line-by-line reading kept for frontmatter that is not valid YAML.
+
+- **More Web UI text follows the selected language (#3415, #3226).** The Sources document
+  view's Copy All and Edit buttons, the inline chunk editor's Save and Cancel, the Search
+  tab's saved-searches bar, "Load saved" list and "Save search as:" prompt, and its empty,
+  no-result and failure messages were English-only; they now show in Korean and switch when
+  you change the language, without a reload.
+
+- **`handoff` keeps the references and counts that resume checks (#3572, #3568).** Save is
+  told to write GitHub references in `next_action` bare, the only form resume checks, instead
+  of in backticks or a Markdown link. An `artifacts` value whose paths were all left out is
+  shown in the save template, and resume reads `+<n> omitted` as a count instead of a path.
+  This ships in every plugin's handoff skill.
+
+### Security
+
+- Nine recorded OSV exceptions, due to expire on 2026-12-20 and 2026-12-25, were
+  re-judged and renewed to 2027-01-20; none of their blockers has cleared yet.
+  `@opencode-ai/plugin` 1.19.6, its latest release, still pins `zod` 4.1.8 and `effect`
+  4.0.0-beta.83 exactly, and that `effect` requires `toml` ^4.1.1, which excludes the fixed
+  5.x; those account for six of them. orjson 3.13.0, released since the other three were
+  recorded, is affected by the same advisories as the locked 3.11.9.
+  The `picomatch` exception is removed: its advisory
+  ([GHSA-fc5q-39xc-vjpf](https://osv.dev/vulnerability/GHSA-fc5q-39xc-vjpf)) was withdrawn
+  on 2026-11-18, and the scanner no longer reports `picomatch` 4.0.7.
+
+### Documentation
+
+- **The Korean keyword search guide now says how OpenClaw users keep one Korean-capable
+  memtomem server with the bundle's skills (#4085).** On macOS with OpenClaw 2026.12.14, a
+  Gateway run in the foreground and restarted after each change started a server added to
+  OpenClaw's `mcp.servers` under the name `memtomem` in place of the bundle's server, and the
+  bundle's skills stayed enabled; the same entry named `memtomem-ko` started both under the
+  default tool policy. The guide's OpenClaw row, which said this was not verified, now gives
+  the `openclaw mcp set` command.
+  The bundle README now gives the measured server environment instead of quoting OpenClaw's
+  documentation, and notes that a server added this way starts in the Gateway's working
+  directory rather than the plugin's.
+
+- **The English and Korean guides, READMEs, examples and Web UI text were revised for
+  clarity (#4203, #4193, #4189, #4174).** The Web UI's hint for uncommitted wiki edits named
+  a command that does not exist; it now gives `mm wiki skill commit <name>` and its `agent`
+  and `command` forms. The Settings → Hooks badge reads "Hooks to add on sync: N".
+
+- **The plugin quickstart's Codex path checks for a second memtomem server before you start
+  (#3529).** After installing the Codex plugin, it runs `mm doctor --mcp-client codex`
+  through the pinned `uvx` command and explains its exit codes, and it asks you to confirm in
+  `/mcp` or `codex mcp list` that the server answering `mem_status` is the plugin's. The
+  Korean getting-started guide gets the same steps.
+
+- **The Hermes plugin README counts a `tokenizer_switch_pending` warning as a sign the
+  server is affected (#4088),** as the Korean keyword search guide already did.
+
+- **The READMEs and the PyPI page link the documentation site and Python SDK guides (#4153,
+  #4172).** The READMEs open with links to the LTM product page, an interactive handoff
+  preview and the documentation, and link the Python SDK quickstart, store guide and API
+  reference. On PyPI the project's Homepage is now memtomem.com/ltm, with a Documentation
+  link.
+
+- **The README links an install-free browser demo of the Web UI (#4133).** The demo at
+  memtomem.github.io/memtomem runs the same Web UI over synthetic notes: search, adding a
+  memory, editing tags and deleting work in the page, other changes are refused, and a reload
+  starts over.
 
 ## [0.7.18] — 2026-12-14
 

@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import stat
 from pathlib import Path
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+
+from memtomem._settlement import drain_thread_write, settle_thread_write
 
 from memtomem.embedding.probe import embed_document_probe
 from memtomem.errors import NamespaceResolutionError
@@ -74,6 +77,7 @@ from memtomem.web.routes._writer_wait import (
 from memtomem.web.routes._errors import (
     DEGRADED_SOURCE_EDIT_DETAIL,
     EDIT_ROLLBACK_FAILED_DETAIL,
+    EDIT_ROLLBACK_UNVERIFIED_DETAIL,
     EDIT_SOURCE_REMOVED_AFTER_WRITE_DETAIL,
     EDIT_SOURCE_REPLACED_AFTER_WRITE_DETAIL,
     NAMESPACE_LOOKUP_UNAVAILABLE_DETAIL,
@@ -622,9 +626,17 @@ async def edit_chunk(
                 raise HTTPException(
                     status_code=503, detail=EDIT_SOURCE_REMOVED_AFTER_WRITE_DETAIL
                 ) from exc
+            if outcome is RestoreOutcome.restored_unverified:
+                # Restored on existence alone without file identity (#4057).
+                raise HTTPException(
+                    status_code=503, detail=EDIT_ROLLBACK_UNVERIFIED_DETAIL
+                ) from exc
             raise HTTPException(
                 status_code=503, detail=NAMESPACE_LOOKUP_UNAVAILABLE_DETAIL
             ) from exc
+        except asyncio.CancelledError:
+            search_pipeline.invalidate_cache()
+            raise
         except Exception as exc:
             # The rollback re-index inside ``mutate_source_and_reindex`` is
             # itself a write, and a failure can land anywhere in that pair, so
@@ -690,8 +702,6 @@ async def delete_chunk(
     # was only asked to read.
     if not index_engine.is_managed_source(preflight.metadata.source_file, preflight.metadata):
         raise HTTPException(status_code=409, detail=UNMANAGED_SOURCE_DETAIL)
-
-    import asyncio
 
     from memtomem import privacy
     from memtomem.tools.memory_mutation import locked_source_chunk
@@ -1041,7 +1051,8 @@ async def delete_chunk(
                     # Armed before the call, not after: a partial write that
                     # then raises is exactly the case the flag must cover.
                     mutation_attempted = True
-                    await asyncio.to_thread(
+                    _, cancelled = await settle_thread_write(
+                        "memory delete",
                         remove_lines,
                         source,
                         meta.start_line,
@@ -1049,6 +1060,8 @@ async def delete_chunk(
                         expected_source_span_hash=meta.source_span_hash,
                         expected_identity=expected_identity,
                     )
+                    if cancelled is not None:
+                        raise cancelled
                 except SourceRemovedError:
                     # Somebody removed the source between the stat above and the
                     # write (#2367). The write refused rather than recreating
@@ -1162,9 +1175,11 @@ async def delete_chunk(
                         # the pre-image passed the preflight and its chunks are
                         # the ones stored, so the row stays and the hold the
                         # refusal placed is what the caller is told about.
-                        restored = await asyncio.to_thread(
-                            restore_pre_image_quietly, source, pre_image
+                        restored, restore_cancelled = await drain_thread_write(
+                            "memory delete rollback", restore_pre_image_quietly, source, pre_image
                         )
+                        if restore_cancelled is not None:
+                            raise restore_cancelled
                         exc.mutation_outcome = outcome_after_restore(restored)
                         raise privacy_index_blocked_http(exc, "delete") from exc
                     except Exception as exc:
