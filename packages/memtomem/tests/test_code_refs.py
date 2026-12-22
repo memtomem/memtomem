@@ -109,6 +109,7 @@ class TestExtract:
             ("[src/a.py](src/a.py)", [Citation("src/a.py")]),
             ("app/[id]/(main)/page.tsx", [Citation("app/[id]/(main)/page.tsx")]),
             ("./src/a.py", [Citation("src/a.py")]),
+            ("C:/work/a.py:3", [Citation("C:/work/a.py", 3, 3)]),
             ("src/a.py에서 고침", [Citation("src/a.py")]),
             ("run `pytest tests/a.py -q`", [Citation("tests/a.py")]),
             ("edit `config.py`", [Citation("config.py")]),
@@ -126,7 +127,6 @@ class TestExtract:
             "config.py without backticks",
             "`app.config` `0.8.0` `e.g.`",
             "and/or, v1.2/3",
-            "C:/work/a.py",
         ],
     )
     def test_leaves_alone(self, text):
@@ -250,10 +250,10 @@ class TestNotStale:
         assert check(repo, "src/fresh.py").status == "ok"
 
     def test_absolute_paths(self, repo):
-        assert (
-            check(repo, f"{repo.root.as_posix()}/src/client.py").status == "ok" or os.name == "nt"
-        )
+        top = CodeVerifier(repo.root).top.as_posix()  # ``C:/...`` on Windows
+        assert check(repo, f"{top}/src/client.py").status == "ok"
         assert check(repo, "/etc/nothing/a.py").status == "unverifiable"
+        assert check(repo, "Z:/nothing/a.py").status == "unverifiable"
 
 
 def test_written_uncommitted_then_committed_then_deleted(repo):

@@ -77,7 +77,7 @@ _SEGMENT = r"(?:[\w.@+-]{1,255}|\[{1,2}[\w.-]{1,255}\]{1,2}|\([\w.-]{1,255}\))"
 _CITATION_RE = re.compile(
     rf"""
     (?<![\w/\\.:@~$}}%>*-])
-    (?P<path>/?(?:{_SEGMENT}/){{0,64}}[\w.@+-]{{1,255}}?\.(?P<ext>[A-Za-z][A-Za-z0-9]{{0,9}}))
+    (?P<path>(?:(?:[A-Za-z]:)?/)?(?:{_SEGMENT}/){{0,64}}[\w.@+-]{{1,255}}?\.(?P<ext>[A-Za-z][A-Za-z0-9]{{0,9}}))
     (?![A-Za-z0-9_/\\-]|\.[A-Za-z0-9])
     (?:
         ::(?P<symbol>[A-Za-z_]\w*(?:(?:::|\.)[A-Za-z_]\w*)*)
@@ -517,7 +517,7 @@ class CodeVerifier:
 
     def _relative(self, cited: str) -> str | None:
         """``cited`` relative to the worktree, or ``None`` for a path outside it."""
-        if not cited.startswith("/"):
+        if not re.match(r"/|[A-Za-z]:/", cited):
             return cited
         for top in dict.fromkeys((self.top, self.top.resolve())):
             try:
