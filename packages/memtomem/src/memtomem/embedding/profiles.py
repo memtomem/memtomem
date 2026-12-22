@@ -101,7 +101,8 @@ def is_minilm(model: str) -> bool:
     return model.lower() in ("all-minilm-l6-v2", MINILM_MODEL.lower())
 
 
-# Sized for both pinned snapshots in one process: E5 checks five files, MiniLM five.
+# Sized for every pinned snapshot in one process: E5, MiniLM and EmbeddingGemma 2
+# check five files each.
 @lru_cache(maxsize=16)
 def _verify_file(path: Path, mtime: int, size: int, expected: str) -> None:
     with path.open("rb") as stream:

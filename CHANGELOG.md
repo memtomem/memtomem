@@ -30,6 +30,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   first release that honours `HF_HUB_DISABLE_IMPLICIT_TOKEN` before it opens a saved Hugging
   Face login.
 
+### Added
+
+- **`embeddinggemma-2` can be selected as a local ONNX embedding model.** It is multilingual,
+  Apache-2.0 licensed and a ~1.1 GB download, about half of `bge-m3`; it uses about 2 GB of
+  memory while loaded. Choose it in `mm init` or set `embedding.model=embeddinggemma-2`
+  (768 dimensions). The default stays `multilingual-e5-small`. An existing index has to be
+  reset, which deletes its vectors, and then force re-indexed.
+
 ### Changed
 
 - **`mm collection --help` ends with examples, and `mm collection search --help` describes
@@ -115,6 +123,17 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   with the open's own error. A namespace change that loses a file's directory this way applies
   nothing on that attempt: it releases its locks and, if another attempt is still allowed,
   reloads the affected entries and locks again; otherwise it reports busy, as for a held lock.
+
+- **`mm mem init --scope project_local` no longer registers the tier on another work tree's
+  ignore rule (#3889).** Init registers the tier only once Git reports
+  `.memtomem/memories.local` as ignored, but it did not check which work tree answered. An
+  empty `.git` directory in a project inside another repository made Git answer for that
+  repository, and `core.worktree` made it answer for the tree it names. The tier was then
+  registered while the project's own `.gitignore` did not ignore it, and its notes could be
+  staged once the Git setup was corrected. Init now also requires Git's top-level directory to
+  be the project root itself, compared as the same directory rather than by spelling, and
+  otherwise refuses before registering. A linked worktree, whose `.git` is a file, still
+  registers.
 
 ### Security
 

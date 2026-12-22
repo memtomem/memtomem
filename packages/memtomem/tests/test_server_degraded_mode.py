@@ -1209,6 +1209,87 @@ async def test_revert_onto_an_empty_store_ignores_the_backfilled_policy(
         await reopened.close()
 
 
+_GEMMA2_STAMP = {"provider": "onnx", "model": "embeddinggemma-2", "dimension": 768}
+
+
+async def test_revert_to_embeddinggemma2_keeps_the_cap_the_store_was_built_with(
+    tmp_path, monkeypatch, budget_checks
+):
+    from memtomem.config import EmbeddingConfig, embedding_policy_fingerprint
+
+    config = _degraded_config(tmp_path, monkeypatch)
+    assert config.embedding.max_sequence_tokens == 1024
+    section = {**_GEMMA2_STAMP, "max_sequence_tokens": 2048}
+    await _seed_store(config, vectors=1, **section)
+    comp = await create_components(config)
+    try:
+        app = _make_app(comp)
+        await _revert_recording_embedder_config(app)
+        assert app.storage.embedding_mismatch is None
+        assert app.config.embedding.max_sequence_tokens == 2048
+        assert embedding_policy_fingerprint(app.config.embedding) == (
+            embedding_policy_fingerprint(EmbeddingConfig(**section))
+        )
+    finally:
+        await close_components(comp)
+
+
+async def test_revert_refuses_embeddinggemma2_vectors_of_unknown_origin(
+    tmp_path, monkeypatch, budget_checks
+):
+    """A 768-dimension store from before identities were recorded takes the model
+    name of whoever opens it, and the legacy ONNX policy."""
+    config = _degraded_config(tmp_path, monkeypatch)
+    await _seed_store(config, vectors=1, **_GEMMA2_STAMP)
+    _set_meta(
+        config,
+        embedding_provider=None,
+        embedding_model=None,
+        embedding_policy_fingerprint=None,
+        embedding_max_sequence_tokens=None,
+    )
+    await _seed_store_identity_by_opening(config)
+    assert _stored_meta(config, "embedding_model") == "embeddinggemma-2"
+    assert _stored_meta(config, "embedding_policy_fingerprint") == "onnx:v1:max_sequence_tokens=0"
+
+    await _assert_revert_refused(config, "were not built with this version's embeddinggemma-2")
+
+
+async def test_revert_to_an_empty_embeddinggemma2_store_is_allowed(
+    tmp_path, monkeypatch, budget_checks
+):
+    config = _degraded_config(tmp_path, monkeypatch)
+    await _seed_store(config, vectors=0, **_GEMMA2_STAMP)
+    _set_meta(config, embedding_policy_fingerprint="onnx:v1:max_sequence_tokens=0")
+    comp = await create_components(config)
+    try:
+        app = _make_app(comp)
+        await _revert_recording_embedder_config(app)
+        assert app.storage.embedding_mismatch is None
+        assert app.config.embedding.model == "embeddinggemma-2"
+    finally:
+        await close_components(comp)
+
+
+async def _seed_store_identity_by_opening(config: Mem2MemConfig) -> None:
+    """Open the store as an embeddinggemma-2 process would, and close it."""
+    from memtomem.config import EmbeddingConfig, StorageConfig, embedding_policy_fingerprint
+    from memtomem.storage.sqlite_backend import SqliteBackend
+
+    section = EmbeddingConfig(**_GEMMA2_STAMP)
+    storage = SqliteBackend(
+        StorageConfig(sqlite_path=config.storage.sqlite_path),
+        dimension=section.dimension,
+        embedding_provider=section.provider,
+        embedding_model=section.model,
+        embedding_policy_fingerprint=embedding_policy_fingerprint(section),
+        embedding_max_sequence_tokens=section.max_sequence_tokens,
+        strict_dim_check=False,
+    )
+    await storage.initialize()
+    await storage.close()
+
+
 def _chunk_1024(content: str):
     from helpers import make_chunk
 
