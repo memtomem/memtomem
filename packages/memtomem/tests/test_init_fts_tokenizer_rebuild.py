@@ -1125,9 +1125,13 @@ def _run_during_reset_prompt(monkeypatch: pytest.MonkeyPatch, action) -> list[bo
     return completed
 
 
-def _run_mm_subprocess(home: Path, *args: str) -> subprocess.CompletedProcess[str]:
+def _run_mm_subprocess(
+    home: Path, *args: str, unset_env: tuple[str, ...] = ()
+) -> subprocess.CompletedProcess[str]:
     """Run ``mm`` in a separate process with ``home``'s isolated environment."""
     env = dict(os.environ)
+    for name in unset_env:
+        env.pop(name, None)
     env["HOME"] = str(home)
     env["USERPROFILE"] = str(home)
     return subprocess.run(
@@ -1715,3 +1719,155 @@ class TestTokenizerOverrideRecoveryHints:
             assert _bm25_hits(QUERY_GATEWAY) == 1
             assert "게이트웨이 는" not in " ".join(store.fts_terms().values())
         assert _saved_effective_tokenizer() == saved_tok
+
+    @pytest.mark.parametrize("unchanged_target", [False, True])
+    def test_uvx_missing_korean_falls_back_to_reinstall_when_config_changes_during_prompt(
+        self,
+        home: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        onnx_extra: None,
+        unchanged_target: bool,
+    ) -> None:
+        """If another process changes config.json while init waits at the reset
+        prompt, the uvx missing-korean hint must not emit ``config set
+        search.tokenizer <wizard selection>`` (which would overwrite the
+        concurrent edit), and must fall back to the plain reinstall hint (#4305)."""
+        import click
+
+        from memtomem.cli import init_cmd
+        from memtomem.cli.init_cmd import RuntimeProfile
+        from memtomem.storage import fts_tokenizer
+
+        store = _onnx_store(home, tokenizer="unicode61")
+        if not unchanged_target:
+            other = Store(home, home / "data" / "other.db")
+            assert other.init("--preset", "minimal").exit_code == 0
+        monkeypatch.setenv("MEMTOMEM_SEARCH__TOKENIZER", "kiwipiepy")
+
+        profile = RuntimeProfile(
+            cwd_install_type="pypi",
+            cwd_install_dir=None,
+            runtime_interpreter=Path(sys.executable),
+            workspace_venv_path=None,
+            mm_binary_origin="uvx",
+            runtime_matches_workspace=False,
+        )
+
+        runs: list[subprocess.CompletedProcess[str]] = []
+        with monkeypatch.context() as patch:
+            patch.setattr(init_cmd, "_runtime_profile", lambda: profile)
+            patch.setattr(init_cmd, "_isatty", lambda: True)
+            patch.setattr(
+                init_cmd,
+                "_check_extras",
+                lambda _state, needed=None: (
+                    [x for x in (needed or []) if x == "korean"],
+                    None,
+                ),
+            )
+            patch.setitem(sys.modules, "kiwipiepy", None)
+            patch.setattr(fts_tokenizer, "_kiwi_instance", None)
+            patch.setattr(fts_tokenizer, "_kiwi_unavailable", False)
+            completed = _run_during_reset_prompt(
+                patch,
+                lambda: runs.append(
+                    _run_mm_subprocess(
+                        home,
+                        "config",
+                        "set",
+                        "search.tokenizer",
+                        "kiwipiepy",
+                        unset_env=("MEMTOMEM_SEARCH__TOKENIZER",),
+                    )
+                ),
+            )
+
+            result = store.init(
+                "--preset",
+                "minimal",
+                input=f"{store.memory_dir}\n3\nn\n",
+            )
+
+        plain = click.unstyle(result.output)
+        assert completed == [True]
+        assert len(runs) == 1
+        assert runs[0].returncode == 0, f"stdout:\n{runs[0].stdout}\nstderr:\n{runs[0].stderr}"
+        assert result.exit_code == 0, result.output
+        assert (CHANGED_WHILE_WAITING in plain) is (not unchanged_target)
+        monkeypatch.delenv("MEMTOMEM_SEARCH__TOKENIZER")
+        assert _saved_effective_tokenizer() == "kiwipiepy"
+        expected_cmd = 'uvx --python 3.12 --from "memtomem[all]" memtomem init'
+        hint_rows = [line for line in plain.splitlines() if line.startswith("      → ")]
+        assert hint_rows == [f"      → {expected_cmd}"]
+        assert "config set search.tokenizer" not in "\n".join(hint_rows)
+        assert "The command above keeps" not in plain
+        assert "Saved search.tokenizer is" not in plain
+
+    @pytest.mark.skipif(
+        sys.platform == "win32" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+        reason="needs POSIX permissions that bind the current user",
+    )
+    def test_uvx_missing_korean_falls_back_to_reinstall_when_config_unreadable_during_prompt(
+        self,
+        home: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        onnx_extra: None,
+    ) -> None:
+        """If config.json becomes unreadable during the reset prompt, the uvx
+        missing-korean hint also falls back to the plain reinstall hint (#4305)."""
+        import click
+
+        from memtomem.cli import init_cmd
+        from memtomem.cli.init_cmd import RuntimeProfile
+        from memtomem.storage import fts_tokenizer
+
+        store = _onnx_store(home, tokenizer="unicode61")
+        other = Store(home, home / "data" / "other.db")
+        assert other.init("--preset", "minimal").exit_code == 0
+        monkeypatch.setenv("MEMTOMEM_SEARCH__TOKENIZER", "kiwipiepy")
+
+        profile = RuntimeProfile(
+            cwd_install_type="pypi",
+            cwd_install_dir=None,
+            runtime_interpreter=Path(sys.executable),
+            workspace_venv_path=None,
+            mm_binary_origin="uvx",
+            runtime_matches_workspace=False,
+        )
+        config_file = home / ".memtomem" / "config.json"
+
+        with monkeypatch.context() as patch:
+            patch.setattr(init_cmd, "_runtime_profile", lambda: profile)
+            patch.setattr(init_cmd, "_isatty", lambda: True)
+            patch.setattr(
+                init_cmd,
+                "_check_extras",
+                lambda _state, needed=None: (
+                    [x for x in (needed or []) if x == "korean"],
+                    None,
+                ),
+            )
+            patch.setitem(sys.modules, "kiwipiepy", None)
+            patch.setattr(fts_tokenizer, "_kiwi_instance", None)
+            patch.setattr(fts_tokenizer, "_kiwi_unavailable", False)
+            completed = _run_during_reset_prompt(patch, lambda: config_file.chmod(0))
+
+            try:
+                result = store.init(
+                    "--preset",
+                    "minimal",
+                    "--tokenizer",
+                    "kiwipiepy",
+                    input=f"{store.memory_dir}\n3\nn\n",
+                )
+            finally:
+                config_file.chmod(0o600)
+
+        plain = click.unstyle(result.output)
+        assert completed == [True]
+        assert result.exit_code == 0, result.output
+        assert CHANGED_WHILE_WAITING in plain
+        expected_cmd = 'uvx --python 3.12 --from "memtomem[all]" memtomem init'
+        hint_rows = [line for line in plain.splitlines() if line.startswith("      → ")]
+        assert hint_rows == [f"      → {expected_cmd}"]
+        assert "config set search.tokenizer" not in "\n".join(hint_rows)
