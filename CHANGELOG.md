@@ -94,6 +94,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   nothing on that attempt: it releases its locks and, if another attempt is still allowed,
   reloads the affected entries and locks again; otherwise it reports busy, as for a held lock.
 
+### Security
+
+- Recorded one OSV exception, until 2027-01-20, for pillow 13.0.0
+  ([GHSA-rr9w-vmjp-9cg9](https://osv.dev/vulnerability/GHSA-rr9w-vmjp-9cg9)), which the `onnx`
+  and `all` extras install. An `ImageMath` integer divide or modulo by `-1` on a crafted image
+  can crash the process. 13.0.0 is the latest release and no fixed one is out. memtomem embeds
+  text only, and neither it nor `fastembed` calls `ImageMath`. The exception is removed when a
+  fixed pillow is released.
+
 ## [0.8.0] — 2026-12-19
 
 ### Upgrading
