@@ -15,6 +15,9 @@ background, and each stops and tells you why when it cannot do its job.
 tells you to run `handoff resume <id>`. That split keeps the briefing read-only
 and keeps the verification that `resume` does in one place.
 
+To check cited paths without a model, or across more memories than one briefing
+reads, run [`mm memory verify`](reference/organization-maintenance.md#check-cited-code--mm-memory-verify).
+
 ## Where they run
 
 The three workflows are rendered from one source
