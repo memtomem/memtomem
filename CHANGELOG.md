@@ -55,10 +55,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   an E5 chunk budget, stayed in `config.json`: init reported success, and the server then ignored
   the `embedding` section or refused to start. Init now checks the result, with environment
   variables and `config.d` applied as the server applies them, before it writes the file, creates
-  the memory directory or offers an embedding reset. An interactive run names the settings and
-  asks to clear them, after a backup. A non-interactive run names them, changes nothing and exits
-  1; `--fresh` clears them. When the conflict comes from an environment variable or a `config.d`
-  file, init names that source instead.
+  the memory directory or offers an embedding reset. If the server could not use it, init exits 1,
+  leaves `config.json` unchanged and lists the settings that depend on the model, including those
+  set by an environment variable or a `config.d` file. `--fresh` resets the ones in `config.json`,
+  now also when one equals the general default but not the new model's.
 
 - **The Web UI's embedding reset no longer records a model the server is not using (#4326).**
   When `mm web` reloads embedding settings edited in `config.json`, it keeps the embedder it

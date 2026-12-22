@@ -313,7 +313,8 @@ the next load. For a wholesale reset of wizard-untouched keys, prefer
 ### Resetting wizard-untouched leftovers (`--fresh`)
 
 `mm init --fresh` resets every wizard-untouched canonical key whose
-value differs from the built-in default, then proceeds with the
+value differs from the built-in default, and every key whose default
+depends on the embedding model, then proceeds with the
 normal wizard. Credentials (`api_key`, `secret`), endpoints
 (`base_url`, `webhook.url`), and user-curated lists
 (`indexing.exclude_patterns`, `namespace.rules`, etc.) are preserved
@@ -324,9 +325,9 @@ previous state is recoverable.
 
 Without `--fresh`, changing the embedding model can leave settings that
 only fit the previous one, such as `embedding.onnx_variant` or
-`indexing.hard_max_chunk_tokens`. `mm init` then names them before it
-writes anything: an interactive run asks to clear them, and
-`--non-interactive` exits 1 with `config.json` unchanged.
+`indexing.hard_max_chunk_tokens`. If the server could not use the result,
+`mm init` lists those settings and exits 1 with `config.json` unchanged.
+Correct or remove them in `config.json`, or re-run with `--fresh`.
 
 If the web UI is running, restart it after `--fresh` so its
 in-memory cache doesn't re-pin the dropped values on the next save.

@@ -18,7 +18,8 @@ import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Literal
+from collections.abc import Callable
+from typing import Any, Literal
 
 import pytest
 
@@ -13749,62 +13750,12 @@ class TestRetainedModelSettingsValidation:
         assert "embedding.onnx_artifact_path" in result.output
         assert json.loads(config_path.read_text(encoding="utf-8")) == prior
 
-    def test_interactive_confirm_clears_only_incompatible_retained_keys(
+    def test_interactive_run_names_the_settings_and_stops(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Interactive wizard asks to clear incompatible settings, keeps unrelated ones."""
-        from click.testing import CliRunner
+        """The wizard refuses like a scripted run does, before any confirmed write."""
+        import sqlite3
 
-        from memtomem.cli import cli, init_cmd
-        from memtomem.embedding.profiles import E5_TOKENIZER
-
-        prior = {
-            "embedding": {
-                "provider": "onnx",
-                "model": "multilingual-e5-small",
-                "dimension": 384,
-                "onnx_variant": "int8-arm64",
-                "onnx_artifact_path": str(tmp_path / "e5-int8"),
-                "max_sequence_tokens": 512,
-            },
-            "indexing": {
-                "hard_max_chunk_tokens": 384,
-                "chunk_tokenizer_path": E5_TOKENIZER,
-            },
-            "mmr": {"enabled": True, "lambda_param": 0.7},
-        }
-        home, config_path = self._setup_home(monkeypatch, tmp_path, prior)
-        mem_dir = home / "memories"
-        mem_dir.mkdir()
-        monkeypatch.setattr(init_cmd, "_isatty", lambda: True)
-        monkeypatch.setattr(init_cmd, "_inline_extra_installed", lambda state, mod: True)
-        monkeypatch.setattr(init_cmd, "_check_extras", lambda state, needed=None: ([], None))
-        monkeypatch.setattr(init_cmd, "_workspace_needs_sync", lambda state: False)
-        monkeypatch.setattr(init_cmd, "_maybe_seed_initial_index", lambda paths, state: False)
-
-        # Advanced: [2] onnx -> [1] all-MiniLM-L6-v2 -> no rerank -> mem_dir ->
-        # no provider dirs -> default storage -> auto_ns n -> default ns ->
-        # top_k default -> decay n -> unicode61 -> hooks n -> mcp skip -> confirm clear y
-        answers = ["2", "1", "n", str(mem_dir), "n", "", "n", "", "", "n", "1", "n", "3", "y"]
-        result = CliRunner().invoke(cli, ["init", "--advanced"], input="\n".join(answers) + "\n")
-
-        assert result.exit_code == 0, result.output
-        assert "Clear these incompatible settings" in result.output
-        assert "Cleared incompatible retained settings" in result.output
-        saved = json.loads(config_path.read_text(encoding="utf-8"))
-        assert saved["embedding"]["model"] == "all-MiniLM-L6-v2"
-        assert "onnx_variant" not in saved["embedding"]
-        assert "onnx_artifact_path" not in saved["embedding"]
-        assert "hard_max_chunk_tokens" not in saved["indexing"]
-        assert "chunk_tokenizer_path" not in saved["indexing"]
-        # Unrelated user settings survive.
-        assert saved["mmr"] == {"enabled": True, "lambda_param": 0.7}
-        assert len(list(config_path.parent.glob("config.json.bak-*"))) == 1
-
-    def test_interactive_decline_leaves_config_and_db_untouched(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Declining to clear incompatible settings aborts before writing or DB reset."""
         from click.testing import CliRunner
 
         from memtomem.cli import cli, init_cmd
@@ -13821,16 +13772,26 @@ class TestRetainedModelSettingsValidation:
         home, config_path = self._setup_home(monkeypatch, tmp_path, prior)
         db_path = home / ".memtomem" / "memtomem.db"
         self._seed_db(db_path)
+
+        def meta() -> list[tuple[str, str]]:
+            with sqlite3.connect(db_path) as conn:
+                return conn.execute("SELECT key, value FROM _memtomem_meta ORDER BY key").fetchall()
+
+        before = meta()
+        assert before
         new_mem_dir = home / "memories"
         monkeypatch.setattr(init_cmd, "_isatty", lambda: True)
 
-        # Preset 2 (english/E5) -> new_mem_dir -> create y -> mcp skip -> decline clear n
-        result = CliRunner().invoke(cli, ["init"], input=f"2\n{new_mem_dir}\ny\n3\nn\n")
+        # Preset 2 (english/E5) -> new_mem_dir -> create y -> mcp skip
+        result = CliRunner().invoke(cli, ["init"], input=f"2\n{new_mem_dir}\ny\n3\n")
 
-        assert result.exit_code != 0
-        assert "embedding.max_sequence_tokens" in result.output
+        assert result.exit_code == 1
+        assert isinstance(result.exception, SystemExit)
+        assert "requires max_sequence_tokens=512" in result.output
+        assert "    - embedding.max_sequence_tokens = 2048" in result.output.splitlines()
         assert json.loads(config_path.read_text(encoding="utf-8")) == prior
         assert not new_mem_dir.exists()
+        assert meta() == before
         assert "Existing DB detected" not in result.output
 
     def test_fresh_flag_drops_incompatible_retained_settings(
@@ -13992,7 +13953,7 @@ class TestRetainedModelSettingsValidation:
         assert result.exit_code == 1
         assert "chunk_model_tokens exceeds ONNX max_sequence_tokens" in result.output
         assert f"    - indexing.hard_max_chunk_tokens from {source}" in result.output.splitlines()
-        assert "--fresh" not in result.output
+        assert "Kept from the existing config.json" not in result.output
         assert json.loads(config_path.read_text(encoding="utf-8")) == prior
         assert not (home / "memories").exists()
 
@@ -14039,7 +14000,7 @@ class TestRetainedModelSettingsValidation:
 
         assert isinstance(result.exception, SystemExit)
         assert result.exit_code == 1
-        assert "chunk_tokenizer_path is not a usable tokenizer" in result.output
+        assert "chunk_tokenizer_path cannot be loaded" in result.output
         assert json.loads(config_path.read_text(encoding="utf-8")) == prior
 
     def test_refused_section_names_the_field(
@@ -14055,6 +14016,112 @@ class TestRetainedModelSettingsValidation:
         assert result.exit_code == 1
         assert "Input should be a valid list (read_only_memory_dirs)" in result.output
         assert json.loads(config_path.read_text(encoding="utf-8")) == prior
+
+    def test_fresh_drops_a_pin_equal_to_the_generic_default(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """1024 is the generic cap, but E5 needs its own 512."""
+        prior = {
+            "embedding": {
+                "provider": "onnx",
+                "model": "bge-m3",
+                "dimension": 1024,
+                "max_sequence_tokens": 1024,
+            }
+        }
+        home, config_path = self._setup_home(monkeypatch, tmp_path, prior)
+
+        refused = self._init(monkeypatch, home, "multilingual-e5-small")
+        assert refused.exit_code == 1
+        assert list(config_path.parent.glob("config.json.bak-*")) == []
+
+        result = self._init(monkeypatch, home, "multilingual-e5-small", "--fresh")
+
+        assert result.exit_code == 0, result.output
+        saved = json.loads(config_path.read_text(encoding="utf-8"))
+        assert "max_sequence_tokens" not in saved["embedding"]
+        (backup,) = config_path.parent.glob("config.json.bak-*")
+        assert json.loads(backup.read_text(encoding="utf-8")) == prior
+
+    @pytest.mark.parametrize(
+        "indexing",
+        [{"read_only_memory_dirs": "/vault"}, {"min_chunk_tokens": 200, "max_chunk_tokens": 128}],
+    )
+    def test_env_identity_does_not_hide_a_refused_indexing_section(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, indexing: dict
+    ) -> None:
+        """A replaced identity excuses the embedding section only."""
+        prior = {"indexing": indexing}
+        home, config_path = self._setup_home(monkeypatch, tmp_path, prior)
+        monkeypatch.setenv("MEMTOMEM_EMBEDDING__DIMENSION", "768")
+
+        result = self._init(monkeypatch, home, "multilingual-e5-small")
+
+        assert isinstance(result.exception, SystemExit)
+        assert result.exit_code == 1
+        assert "Invalid config section [indexing]" in result.output
+        assert json.loads(config_path.read_text(encoding="utf-8")) == prior
+
+    def test_unknown_home_in_a_path_is_refused_without_a_traceback(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def no_home(self: Path) -> Path:
+            if str(self).startswith("~no-such-user"):
+                raise RuntimeError("Could not determine home directory.")
+            return real(self)
+
+        real = Path.expanduser
+        monkeypatch.setattr(Path, "expanduser", no_home)
+        budget = {**self._e5_budget(), "chunk_model_tokens": 1024}
+        budget["chunk_tokenizer_path"] = "~no-such-user/tokenizer.json"
+        prior = {"indexing": budget}
+        home, config_path = self._setup_home(monkeypatch, tmp_path, prior)
+
+        result = self._init(monkeypatch, home, "bge-m3")
+
+        assert isinstance(result.exception, SystemExit)
+        assert result.exit_code == 1
+        assert "Could not determine home directory." in result.output
+        assert json.loads(config_path.read_text(encoding="utf-8")) == prior
+
+    def test_kept_values_are_printed_escaped(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        budget = {**self._e5_budget(), "chunk_model_tokens": 1024}
+        budget["chunk_tokenizer_path"] = "/x\nFORGED\x07"
+        home, _ = self._setup_home(monkeypatch, tmp_path, {"indexing": budget})
+
+        result = self._init(monkeypatch, home, "bge-m3")
+
+        assert result.exit_code == 1
+        assert "FORGED" in result.output
+        assert not [line for line in result.output.splitlines() if line.startswith("FORGED")]
+        assert "\x07" not in result.output
+
+    def test_scripted_memory_dir_failure_saves_nothing(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        prior = {"embedding": self._E5}
+        home, config_path = self._setup_home(monkeypatch, tmp_path, prior)
+        monkeypatch.setattr(Path, "mkdir", self._mkdir_refusing(home / "memories"))
+
+        result = self._init(monkeypatch, home, "bge-m3")
+
+        assert isinstance(result.exception, SystemExit)
+        assert result.exit_code == 1
+        assert "Could not create" in result.output
+        assert json.loads(config_path.read_text(encoding="utf-8")) == prior
+
+    @staticmethod
+    def _mkdir_refusing(target: Path) -> Callable[..., None]:
+        real = Path.mkdir
+
+        def mkdir(self: Path, *args: Any, **kwargs: Any) -> None:
+            if self == target:
+                raise PermissionError(errno.EACCES, "refused", str(self))
+            real(self, *args, **kwargs)
+
+        return mkdir
 
 
 class TestResetAdviceStoreVerification:
