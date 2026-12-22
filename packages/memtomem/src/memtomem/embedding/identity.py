@@ -158,3 +158,26 @@ def embedding_reset_cost(chunks: int, vectors: int | None) -> str:
     else:
         reindex = f"{chunks} chunk(s) stay but need `mm index --force <path>` to re-embed."
     return f"Reset drops {dropped}; {reindex}"
+
+
+def rejected_embedding_config_error(config: object) -> str | None:
+    """Return an error message if *config* rejected an ``[embedding]`` section, else ``None``.
+
+    Tolerant config loaders drop a rejected ``[embedding]`` section and keep
+    the lower layer's values (often the default ``none/ (0d)``). An
+    ``apply-current`` reset must refuse before touching the store rather than
+    treating that fallback as the user's choice (#4325).
+    """
+    from memtomem._runtime_paths import scrub_text
+
+    diagnostics = getattr(config, "load_diagnostics", ()) or ()
+    rejected = [entry for entry in diagnostics if getattr(entry, "section", None) == "embedding"]
+    if not rejected:
+        return None
+    details = "; ".join(
+        scrub_text(f"{entry.path} ({entry.layer}): {entry.error}") for entry in rejected
+    )
+    return (
+        "Cannot reset embedding metadata because the [embedding] config section "
+        f"was rejected: {details}. Fix the [embedding] configuration first."
+    )

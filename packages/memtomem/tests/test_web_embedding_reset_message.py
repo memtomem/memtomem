@@ -283,3 +283,32 @@ def test_reset_reports_pre_reset_counts(chunks, vectors):
         assert "re-index" not in message
     else:
         assert "All indexed vectors deleted — run a forced re-index." in message
+
+
+def test_reset_refuses_when_embedding_config_section_was_rejected() -> None:
+    """#4325: web reset refuses before touching storage when ``[embedding]`` failed load."""
+    from memtomem.config import ConfigLoadDiagnostic
+
+    watcher = SimpleNamespace(start=AsyncMock(), stop=AsyncMock())
+    app, storage = _make_app(mismatch=DEGRADED, watcher=watcher)
+    app.state.config.load_diagnostics = (
+        ConfigLoadDiagnostic(
+            section="embedding",
+            path="~/.memtomem/config.json",
+            error="multilingual-e5-small requires dimension=384",
+            layer="config.json",
+        ),
+    )
+
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        resp = client.post(
+            "/api/embedding-reset",
+            headers={"X-Memtomem-CSRF": app.state.csrf_token},
+        )
+
+    assert resp.status_code == 409, resp.text
+    detail = resp.json()["detail"]
+    assert "multilingual-e5-small requires dimension=384" in detail
+    assert "config.json" in detail
+    storage.reset_embedding_meta.assert_not_awaited()
+    watcher.start.assert_not_awaited()

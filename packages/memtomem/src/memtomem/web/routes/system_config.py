@@ -1780,6 +1780,11 @@ async def reset_embedding(
 ) -> EmbeddingResetResponse:
     """Reset embedding metadata to current config. Drops all vectors."""
     from memtomem.config import embedding_policy_fingerprint
+    from memtomem.embedding.identity import rejected_embedding_config_error
+
+    rejected_error = rejected_embedding_config_error(config)
+    if rejected_error is not None:
+        raise HTTPException(status_code=409, detail=rejected_error)
 
     # Recheck at POST time. Keep all reads before the final writer wait.
     was_empty = store_has_nothing_to_reset(*await embedding_reset_counts(storage))

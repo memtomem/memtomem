@@ -2262,3 +2262,73 @@ async def test_revert_from_an_unset_provider_reaches_the_stored_embedding(
         assert app.storage.embedding_mismatch is None
     finally:
         await close_components(comp)
+
+
+async def test_mem_embedding_reset_apply_current_refuses_rejected_embedding_section(
+    tmp_path, monkeypatch
+):
+    """#4325: MCP ``apply_current`` refuses before deleting vectors when ``[embedding]``
+    was rejected at load time, while ``status`` stays diagnostic."""
+    import json
+    import os
+
+    from helpers import make_chunk, set_home
+    from memtomem.config import StorageConfig
+    from memtomem.config_signature import build_fresh_config
+    from memtomem.storage.sqlite_backend import SqliteBackend
+
+    for var in [k for k in os.environ if k.startswith("MEMTOMEM_")]:
+        monkeypatch.delenv(var, raising=False)
+    set_home(monkeypatch, tmp_path)
+    mem_dir = tmp_path / "memories"
+    mem_dir.mkdir()
+    db_path = tmp_path / ".memtomem" / "memtomem.db"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    seed_storage = SqliteBackend(
+        StorageConfig(sqlite_path=db_path),
+        dimension=384,
+        embedding_provider="onnx",
+        embedding_model="multilingual-e5-small",
+    )
+    await seed_storage.initialize()
+    try:
+        await seed_storage.upsert_chunks([make_chunk("kept mcp vector", embedding=[0.1] * 384)])
+    finally:
+        await seed_storage.close()
+
+    (tmp_path / ".memtomem" / "config.json").write_text(
+        json.dumps(
+            {
+                "storage": {"sqlite_path": db_path.as_posix()},
+                "indexing": {"memory_dirs": [mem_dir.as_posix()]},
+                "embedding": {
+                    "provider": "onnx",
+                    "model": "multilingual-e5-small",
+                    "dimension": 1024,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    config = build_fresh_config(migrate=False, strict_overrides=False)
+    comp = await create_components(config)
+    try:
+        app = _make_app(comp)
+        ctx = _StubCtx(app)
+        with sqlite3.connect(db_path) as db:
+            meta_before = db.execute("SELECT * FROM _memtomem_meta ORDER BY key").fetchall()
+        vec_before = await app.storage.read_embedding_stamp_fresh()
+
+        out = await mem_embedding_reset(mode="apply_current", ctx=ctx)  # type: ignore[arg-type]
+
+        assert out.startswith("Error: ")
+        assert "multilingual-e5-small requires dimension=384" in out
+        assert "config.json" in out
+        assert await app.storage.read_embedding_stamp_fresh() == vec_before
+        with sqlite3.connect(db_path) as db:
+            assert db.execute("SELECT * FROM _memtomem_meta ORDER BY key").fetchall() == meta_before
+
+        status_out = await mem_embedding_reset(mode="status", ctx=ctx)  # type: ignore[arg-type]
+        assert "Embedding Status" in status_out
+    finally:
+        await close_components(comp)

@@ -83,6 +83,13 @@ async def _run(mode: str, *, assume_yes: bool = False) -> None:
     # Reporting modes must not migrate config.json just to show guidance.
     # Storage initialization is retained; these are not read-only DB queries.
     load_config_overrides(cfg, migrate=(mode == "apply-current"))
+    if mode == "apply-current":
+        from memtomem.embedding.identity import rejected_embedding_config_error
+        from memtomem.errors import ConfigError
+
+        rejected_error = rejected_embedding_config_error(cfg)
+        if rejected_error is not None:
+            raise ConfigError(rejected_error)
 
     # Relaxed mode: this CLI is explicitly the recovery tool for the
     # dim=0 / real-provider mismatch that ``create_tables`` fails-fast on.

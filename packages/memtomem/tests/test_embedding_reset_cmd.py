@@ -468,3 +468,109 @@ def test_a_file_uri_store_is_refused_without_a_traceback(home, runner: CliRunner
     assert FILE_URI_STORE_REFUSAL in result.output
     assert "Hint: check the active configuration with `mm config show`" in result.output
     assert not (home / "file:literal.db").exists()
+
+
+def _seed_e5_384(db_path) -> None:
+    from memtomem.config import StorageConfig
+    from memtomem.storage.sqlite_backend import SqliteBackend
+
+    async def run() -> None:
+        storage = SqliteBackend(
+            StorageConfig(sqlite_path=db_path),
+            dimension=384,
+            embedding_provider="onnx",
+            embedding_model="multilingual-e5-small",
+        )
+        await storage.initialize()
+        try:
+            await storage.upsert_chunks([make_chunk("kept vector", embedding=[0.1] * 384)])
+        finally:
+            await storage.close()
+
+    asyncio.run(run())
+
+
+def test_apply_current_refuses_when_config_json_embedding_section_is_rejected(
+    home, runner: CliRunner
+) -> None:
+    """#4325: a rejected ``[embedding]`` section falls back to ``none/ (0d)`` in
+    tolerant mode; ``apply-current`` must refuse before touching the store."""
+    db_path = home / ".memtomem" / "memtomem.db"
+    db_path.parent.mkdir(parents=True)
+    _seed_e5_384(db_path)
+    config_path = home / ".memtomem" / "config.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "storage": {"sqlite_path": db_path.as_posix()},
+                "embedding": {
+                    "provider": "onnx",
+                    "model": "multilingual-e5-small",
+                    "dimension": 1024,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    with sqlite3.connect(db_path) as db:
+        meta_before = db.execute("SELECT * FROM _memtomem_meta ORDER BY key").fetchall()
+
+    for args in (
+        ["embedding-reset", "--mode", "apply-current", "--yes"],
+        ["embedding-reset", "--mode", "apply-current"],
+    ):
+        result = runner.invoke(cli, args, input="")
+        assert result.exit_code == 1, result.output
+        assert "multilingual-e5-small requires dimension=384" in result.output
+        assert "config.json" in result.output
+        assert "Continue?" not in result.output
+        assert "DB reset to" not in result.output
+
+    assert _counts(db_path) == (1, 1)
+    with sqlite3.connect(db_path) as db:
+        assert db.execute("SELECT * FROM _memtomem_meta ORDER BY key").fetchall() == meta_before
+
+    status = runner.invoke(cli, ["embedding-reset", "--mode", "status"])
+    assert status.exit_code == 0, status.output
+    assert "Embedding Status" in status.output
+    assert "DB stored:" in status.output
+
+
+def test_apply_current_refuses_when_config_d_embedding_section_is_rejected(
+    home, runner: CliRunner
+) -> None:
+    """#4325: a rejected ``[embedding]`` fragment in ``config.d`` also blocks
+    ``apply-current`` before touching the store."""
+    db_path = home / ".memtomem" / "memtomem.db"
+    db_path.parent.mkdir(parents=True)
+    _seed_e5_384(db_path)
+    config_d = home / ".memtomem" / "config.d"
+    config_d.mkdir()
+    fragment = config_d / "10-embed.json"
+    fragment.write_text(
+        json.dumps(
+            {
+                "embedding": {
+                    "provider": "onnx",
+                    "model": "multilingual-e5-small",
+                    "dimension": 1024,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (home / ".memtomem" / "config.json").write_text(
+        json.dumps({"storage": {"sqlite_path": db_path.as_posix()}}),
+        encoding="utf-8",
+    )
+    with sqlite3.connect(db_path) as db:
+        meta_before = db.execute("SELECT * FROM _memtomem_meta ORDER BY key").fetchall()
+
+    result = runner.invoke(cli, ["embedding-reset", "--mode", "apply-current", "--yes"], input="")
+
+    assert result.exit_code == 1, result.output
+    assert "multilingual-e5-small requires dimension=384" in result.output
+    assert "10-embed.json" in result.output
+    assert _counts(db_path) == (1, 1)
+    with sqlite3.connect(db_path) as db:
+        assert db.execute("SELECT * FROM _memtomem_meta ORDER BY key").fetchall() == meta_before
