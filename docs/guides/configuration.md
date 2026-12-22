@@ -499,7 +499,9 @@ To resolve it, pick **one** of:
   Revert keeps `embedding.onnx_variant` and `embedding.onnx_artifact_path`
   from the running config. When the database holds vectors, revert refuses
   without changing the runtime unless the stored policy records that same
-  variant and artifact. A policy with no variant recorded counts as `fp32`. To
+  variant and artifact. A policy with no variant recorded counts as `fp32`.
+  For `embeddinggemma-2` the whole recorded policy must match: model revision,
+  tokenizer, prompts and token cap. To
   proceed, set `onnx_variant` (and its artifact path) to what the store was
   built with, or reset with `apply_current` and re-index. An empty database
   instead records the policy the revert runs. Revert also refuses when another

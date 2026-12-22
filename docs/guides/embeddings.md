@@ -140,10 +140,13 @@ export MEMTOMEM_EMBEDDING__DIMENSION=768
   toward the sequence cap below. If you set exact chunk budgets with
   `hard_max_chunk_tokens`, also set `chunk_input_prefix` to `"title: none | text: "`,
   `chunk_tokenizer_path` to this model's `tokenizer.json`, and `chunk_model_tokens` to no
-  more than `MAX_SEQUENCE_TOKENS` (1024 by default). Its own default, 8192, is refused.
+  more than `MAX_SEQUENCE_TOKENS`. With the default cap of 1024, the default
+  `chunk_model_tokens` of 8192 is refused.
 - The Ollama model of the same name is not the same setup: with Ollama, memtomem sends
   text without these prompts.
-- Switching an existing index to it deletes the stored vectors and needs a forced re-index.
+- An existing index keeps its vectors until you reset it. The reset, which `mm init` and
+  `mm embedding-reset` ask you to confirm, deletes them, and a forced re-index then builds
+  new ones.
 
 For models other than `multilingual-e5-small`, local ONNX inference uses these
 memory-safe batching, sequence, and allocator defaults:
