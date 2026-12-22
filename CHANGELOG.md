@@ -115,6 +115,17 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   nothing on that attempt: it releases its locks and, if another attempt is still allowed,
   reloads the affected entries and locks again; otherwise it reports busy, as for a held lock.
 
+- **`mm mem init --scope project_local` no longer registers the tier on another work tree's
+  ignore rule (#3889).** Init registers the tier only once Git reports
+  `.memtomem/memories.local` as ignored, but it did not check which work tree answered. An
+  empty `.git` directory in a project inside another repository made Git answer for that
+  repository, and `core.worktree` made it answer for the tree it names. The tier was then
+  registered while the project's own `.gitignore` did not ignore it, and its notes could be
+  staged once the Git setup was corrected. Init now also requires Git's top-level directory to
+  be the project root itself, compared as the same directory rather than by spelling, and
+  otherwise refuses before registering. A linked worktree, whose `.git` is a file, still
+  registers.
+
 ### Security
 
 - Recorded one OSV exception, until 2027-01-20, for pillow 13.0.0
