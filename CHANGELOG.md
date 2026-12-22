@@ -50,6 +50,18 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **An embedding reset also refuses when a config file could not be used at all (#4336).** When the
+  configuration was loaded with a `config.json` or `config.d` file that is unreadable, is not valid
+  JSON or is not a JSON object, or with an `embedding` value that is not an object, the reset on the
+  CLI, over MCP and in the Web UI applied the settings left without it and deleted every vector. It
+  now refuses, deletes nothing, and names the file and the reason. A broken `config.d` file refuses
+  even if it was not about embeddings; fix or remove it. A missing `config.json` still resets, and a
+  server still running on a valid configuration it loaded before the file broke applies that one.
+  `mm config show`, `mem_status` and the Web UI banner report an unusable file and an `embedding`
+  value that is not an object. A file that is unusable as a whole has the new `mem_status` kind
+  `config_file_unusable`, and `section` is `null` for it in `config_load_warnings` of
+  `GET /api/config`; an `embedding` value that is not an object is reported as a rejected section.
+
 - **The Web UI's embedding reset no longer records a model the server is not using (#4326).**
   When `mm web` reloads embedding settings edited in `config.json`, it keeps the embedder it
   started with. A reset after such a reload recorded the new model, and the forced re-index then stored

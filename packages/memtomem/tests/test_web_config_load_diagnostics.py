@@ -475,9 +475,8 @@ class TestResetRefusesARejectedEmbeddingSection:
     ) -> None:
         """The refresh after a save re-reads disk, but the embedding in effect stays.
 
-        An unreadable fragment records no rejection, so replacing the list with
-        that read dropped the only sign that the running values are not the
-        user's.
+        The unreadable fragment is recorded as a file of its own (#4336); the
+        entry from the load that built the running config is the one kept.
         """
         from memtomem import config as config_module
 
@@ -588,3 +587,83 @@ class TestResetRefusesARejectedEmbeddingSection:
 
         assert resp.status_code == 200, resp.text
         app.state.storage.reset_embedding_meta.assert_awaited_once()
+
+    @staticmethod
+    def _start_unusable(home: Path, app, layer: str, text: str) -> tuple[Path, str]:
+        from memtomem.config_signature import build_fresh_config
+
+        name = "config.json" if layer == "config.json" else "config.d/10-bad.json"
+        path = home / ".memtomem" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_new_revision(path, text)
+        app.state.config = build_fresh_config(migrate=False, strict_overrides=False)
+        app.state.config_signature = _hot_reload.current_signature()
+        assert len(app.state.config.load_diagnostics) == 1
+        return path, name
+
+    @pytest.mark.parametrize("layer", ["config.json", "config.d"])
+    @pytest.mark.parametrize("text", ['{"embedding": {},}', "[]", '{"embedding": "onnx"}'])
+    async def test_an_unusable_file_refuses_and_is_listed(
+        self, home: Path, app, client: AsyncClient, layer: str, text: str
+    ) -> None:
+        """#4336: ``section`` is null when the whole file was unusable."""
+        path, name = self._start_unusable(home, app, layer, text)
+
+        (warning,) = (await client.get("/api/config")).json()["config_load_warnings"]
+        assert warning["section"] == ("embedding" if "onnx" in text else None)
+        assert warning["path"] == str(path)
+
+        resp = await client.post("/api/embedding-reset")
+
+        assert resp.status_code == 409, resp.text
+        detail = resp.json()["detail"]
+        assert f"{name}: not " in detail
+        assert "Team Home" not in detail
+        assert "<path>" not in detail
+        app.state.storage.reset_embedding_meta.assert_not_awaited()
+
+    async def test_a_clean_refresh_does_not_release_an_unusable_file(
+        self, home: Path, app, client: AsyncClient
+    ) -> None:
+        """The running config was built without the file, whatever disk says now."""
+        from memtomem.config_signature import build_fresh_config
+
+        path, _ = self._start_unusable(home, app, "config.d", "[]")
+        write_new_revision(path, "{}")
+        assert build_fresh_config(migrate=False).load_diagnostics == ()
+
+        _hot_reload.commit_writer_signature(app)
+
+        assert [d.section for d in app.state.config.load_diagnostics] == [None]
+        assert (await client.post("/api/embedding-reset")).status_code == 409
+        app.state.storage.reset_embedding_meta.assert_not_awaited()
+
+        app.state.config = build_fresh_config(migrate=False)
+        assert (await client.post("/api/embedding-reset")).status_code == 200
+
+    @pytest.mark.parametrize(
+        ("first", "then"), [("[]", json.dumps(STALE_E5)), (json.dumps(STALE_E5), "[]")]
+    )
+    async def test_one_file_never_shows_both_kinds(
+        self, home: Path, app, first: str, then: str
+    ) -> None:
+        path, _ = self._start_unusable(home, app, "config.d", first)
+        kept = app.state.config.load_diagnostics
+        write_new_revision(path, then)
+
+        _hot_reload.commit_writer_signature(app)
+
+        assert app.state.config.load_diagnostics == kept
+
+    async def test_other_sections_and_other_files_are_still_added(self, home: Path, app) -> None:
+        path, _ = self._start_unusable(home, app, "config.d", "[]")
+        write_new_revision(path, json.dumps({"search": "x"}))
+        write_new_revision(path.with_name("20-worse.json"), "{")
+
+        _hot_reload.commit_writer_signature(app)
+
+        assert [(d.section, Path(d.path).name) for d in app.state.config.load_diagnostics] == [
+            (None, "10-bad.json"),
+            ("search", "10-bad.json"),
+            (None, "20-worse.json"),
+        ]
