@@ -762,9 +762,12 @@ def detached_source_lock_key(data_path: Path, *, resolved: bool = False) -> str:
     return hashlib.sha256(folded.encode("utf-8", "surrogatepass")).hexdigest()
 
 
-def ordered_detached_sources(sources: Iterable[Path]) -> list[Path]:
-    """One representative per runtime key, in the order all multi-file callers take them."""
-    by_key = {detached_source_lock_key(source): source for source in sources}
+def ordered_detached_sources(sources: Iterable[Path], *, resolved: bool = False) -> list[Path]:
+    """One representative per runtime key, in the order all multi-file callers take them.
+
+    ``resolved`` as in :func:`detached_source_lock_key`: the paths are already resolved.
+    """
+    by_key = {detached_source_lock_key(source, resolved=resolved): source for source in sources}
     return [by_key[key] for key in sorted(by_key)]
 
 
