@@ -166,8 +166,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   re-indexed through it; standalone servers took 17 ms either way. Those are 36 searches at the
   start of a three-minute re-index, not across it. The measurement used the
   `multilingual-e5-small` embedder, no reranker and a synthetic MCP client;
-  `tools/shared-daemon-memory/` holds the script and its results. ADR-0045 keeps behaviour
-  inside a real client session as not measured, and `--shared` stays opt-in.
+  `tools/shared-daemon-memory/` holds the script and its results. The guide also reports one
+  run with two real Claude Code sessions: 1.34 GiB shared against 2.50 GiB standalone, a
+  median search of 0.42 s across a whole re-index against 18 ms, and a manual `/mcp`
+  reconnect in each interactive session after the daemon is stopped. `--shared` stays opt-in.
 
 ## [0.8.0] — 2026-12-19
 
