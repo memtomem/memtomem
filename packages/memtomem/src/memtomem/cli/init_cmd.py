@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import importlib.metadata
+import importlib.util
 import json
 import os
 import re
@@ -16,9 +17,12 @@ import tomllib
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import click
+
+if TYPE_CHECKING:
+    from memtomem.config import Mem2MemConfig
 
 from memtomem.cli._index_progress import (
     _collect_seed_scale as _collect_seed_scale,
@@ -2030,6 +2034,32 @@ def _embedding_reset_target(state: dict) -> _EmbeddingResetTarget:
             ),
             detail=f"{saved_rejected.path} ({saved_rejected.layer}): {saved_rejected.error}",
         )
+    rejected_indexing = next(
+        (
+            entry
+            for entry in cfg.load_diagnostics
+            if entry.section == "indexing" and entry.layer == "config.json"
+        ),
+        None,
+    )
+    if rejected_indexing is not None:
+        return _EmbeddingResetTarget(
+            reason=(
+                "the saved configuration rejects its own indexing section, so the "
+                "chunk budget for this database is invalid."
+            ),
+            detail=f"{rejected_indexing.path} ({rejected_indexing.layer}): {rejected_indexing.error}",
+        )
+    try:
+        _validate_runtime_embedding_and_budget(cfg)
+    except (ConfigError, OSError, ValueError) as exc:
+        return _EmbeddingResetTarget(
+            reason=(
+                "the effective configuration has an incompatible chunk budget or ONNX "
+                "artifact, so this database cannot be reset safely."
+            ),
+            detail=f"{type(exc).__name__}: {exc}",
+        )
     if not embedding_identity_complete(effective.provider, effective.model):
         if rejected:
             entry = rejected[0]
@@ -3415,6 +3445,299 @@ def _emit_remote_inference_summary(config_path: Path, *, to_stderr: bool) -> Non
     click.secho(f"  {NOT_COVERED}", dim=True, err=to_stderr)
 
 
+def _validate_runtime_embedding_and_budget(cfg: Mem2MemConfig) -> None:
+    """Check chunk-budget and ONNX artifact invariants without network I/O."""
+    from memtomem.embedding.aliases import resolve_embedder_id
+    from memtomem.embedding.profiles import artifact_manifest, is_tokenizer_identifier
+
+    if cfg.embedding.provider.lower() == "onnx" and cfg.embedding.onnx_variant != "fp32":
+        artifact_manifest(
+            cfg.embedding.onnx_artifact_path,
+            resolve_embedder_id(cfg.embedding.model),
+            cfg.embedding.onnx_variant,
+        )
+    if not cfg.indexing.hard_max_chunk_tokens:
+        return
+    if (
+        cfg.embedding.provider.lower() == "onnx"
+        and cfg.embedding.max_sequence_tokens > 0
+        and cfg.embedding.max_sequence_tokens < cfg.indexing.chunk_model_tokens
+    ):
+        raise ValueError("chunk_model_tokens exceeds ONNX max_sequence_tokens")
+    tok_path = cfg.indexing.chunk_tokenizer_path
+    if tok_path and not is_tokenizer_identifier(tok_path):
+        resolved = Path(tok_path).expanduser()
+        if not resolved.is_file():
+            raise ValueError(f"chunk_tokenizer_path does not exist: {tok_path}")
+        if importlib.util.find_spec("tokenizers") is not None:
+            from memtomem.chunking.bounded import TokenBudget
+
+            TokenBudget(cfg.indexing)
+
+
+def _coerce_section_dict(section_name: str, section_cls: type, raw: dict) -> dict[str, object]:
+    """Filter unknown keys and coerce known constraints, matching config.json loading."""
+    from memtomem.config import FIELD_CONSTRAINTS, coerce_and_validate
+
+    payload: dict[str, object] = {}
+    for key, value in raw.items():
+        if key not in section_cls.model_fields:
+            continue
+        constraint = FIELD_CONSTRAINTS.get(f"{section_name}.{key}")
+        if constraint:
+            try:
+                value = coerce_and_validate(value, constraint, for_write=False)
+            except ValueError:
+                continue
+        payload[key] = value
+    return payload
+
+
+def _validate_init_candidate(
+    config_path: Path,
+    candidate: dict,
+    *,
+    config_dir: Path | None = None,
+) -> Mem2MemConfig:
+    """Validate the merged config.json embedding and indexing configuration."""
+    from memtomem.config import (
+        ContextGatewayConfig,
+        EmbeddingConfig,
+        IndexingConfig,
+        Mem2MemConfig,
+        SessionTraceConfig,
+        StorageConfig,
+        _validate_loaded_section,
+        check_relative_config_paths,
+    )
+    from memtomem.embedding.profiles import apply_e5_defaults
+
+    emb_raw = candidate.get("embedding")
+    if emb_raw is None:
+        emb_raw = {}
+    if not isinstance(emb_raw, dict):
+        raise ValueError(
+            f"Invalid config section [embedding] in {config_path}: must be a JSON object"
+        )
+    idx_raw = candidate.get("indexing")
+    if idx_raw is None:
+        idx_raw = {}
+    if not isinstance(idx_raw, dict):
+        raise ValueError(
+            f"Invalid config section [indexing] in {config_path}: must be a JSON object"
+        )
+
+    emb_payload = _coerce_section_dict("embedding", EmbeddingConfig, emb_raw)
+    idx_payload = _coerce_section_dict("indexing", IndexingConfig, idx_raw)
+    if "read_only_memory_dirs" in idx_payload and not isinstance(
+        idx_payload["read_only_memory_dirs"], list
+    ):
+        idx_payload.pop("read_only_memory_dirs", None)
+
+    embedding = EmbeddingConfig.model_validate(emb_payload)
+    cfg = Mem2MemConfig.model_construct(embedding=embedding, indexing=IndexingConfig())
+    indexing = _validate_loaded_section(
+        cfg,
+        "indexing",
+        IndexingConfig,
+        idx_payload,
+        {**IndexingConfig().model_dump(), **idx_payload},
+        indexing_profile_context=embedding,
+    )
+    cfg = Mem2MemConfig.model_construct(
+        embedding=embedding,
+        indexing=indexing,
+        storage=StorageConfig(),
+        context_gateway=ContextGatewayConfig(),
+        session_trace=SessionTraceConfig(),
+    )
+    apply_e5_defaults(cfg)
+    check_relative_config_paths(cfg)
+    _validate_runtime_embedding_and_budget(cfg)
+    return cfg
+
+
+def _retained_model_candidates(
+    existing: dict, wizard_touched_keys: set[str]
+) -> list[tuple[str, object]]:
+    """Return model-coupled keys retained from *existing* in minimization order."""
+    from memtomem.embedding.profiles import PROFILE_INDEXING_FIELDS
+
+    # Order puts ``hard_max_chunk_tokens`` before ``enrich_chunk_context`` and
+    # ``chunk_tokenizer_path`` so greedy minimization keeps ``hard_max_chunk_tokens``
+    # (and ``enrich_chunk_context``) when only ``chunk_tokenizer_path`` fails.
+    seen_indexing = set()
+    indexing_order: list[str] = []
+    for key in (
+        "hard_max_chunk_tokens",
+        "enrich_chunk_context",
+        "chunk_tokenizer_path",
+        *PROFILE_INDEXING_FIELDS,
+    ):
+        if key not in seen_indexing:
+            seen_indexing.add(key)
+            indexing_order.append(key)
+
+    model_fields: dict[str, tuple[str, ...]] = {
+        "embedding": (
+            "onnx_variant",
+            "onnx_artifact_path",
+            "max_sequence_tokens",
+            "threads",
+            "onnx_batch_size",
+        ),
+        "indexing": tuple(indexing_order),
+    }
+    candidates: list[tuple[str, object]] = []
+    for section, keys in model_fields.items():
+        sec_dict = existing.get(section)
+        if not isinstance(sec_dict, dict):
+            continue
+        for key in keys:
+            flat_key = f"{section}.{key}"
+            if flat_key in wizard_touched_keys:
+                continue
+            if key in sec_dict:
+                candidates.append((flat_key, sec_dict[key]))
+    return candidates
+
+
+def _build_merged_config(
+    existing_base: dict,
+    init_data: dict,
+    state: dict,
+    wizard_touched_keys: set[str],
+) -> tuple[dict, tuple[list, list, list, list] | None]:
+    """Merge *init_data* and namespace presets onto a copy of *existing_base*."""
+    from memtomem.config import _relativize_config_paths_in_place
+
+    merged = copy.deepcopy(existing_base)
+    rules_banner_args: tuple[list, list, list, list] | None = None
+    proposed_rules: list[tuple[str, dict]] = state.get("provider_rules") or []
+    if proposed_rules:
+        existing_ns = merged.setdefault("namespace", {})
+        raw_rules = existing_ns.get("rules")
+        existing_rules: list[dict] = raw_rules if isinstance(raw_rules, list) else []
+
+        proposed_cats = {cat for cat, _ in proposed_rules}
+        replaced: list[tuple[str, dict]] = []
+        if existing_rules:
+            kept: list[dict] = []
+            for r in existing_rules:
+                cat = _superseded_category(r, proposed_cats)
+                if cat is not None:
+                    replaced.append((cat, r))
+                else:
+                    kept.append(r)
+            existing_rules = kept
+
+        to_append: list[tuple[str, dict]] = []
+        to_skip: list[tuple[str, dict]] = []
+        for cat, rule in proposed_rules:
+            if _rule_matches_existing(rule["path_glob"], existing_rules):
+                to_skip.append((cat, rule))
+            else:
+                to_append.append((cat, rule))
+
+        existing_globs = [
+            r["path_glob"] for r in existing_rules if isinstance(r.get("path_glob"), str)
+        ]
+        shadowed: list[tuple[str, dict]] = []
+        if existing_globs and to_append:
+            reachable: list[tuple[str, dict]] = []
+            for cat, rule in to_append:
+                if any(_glob_shadows(g, rule["path_glob"]) for g in existing_globs):
+                    shadowed.append((cat, rule))
+                else:
+                    reachable.append((cat, rule))
+            to_append = reachable
+
+        rules_banner_args = (to_append, to_skip, replaced, shadowed)
+        if replaced or to_append:
+            merged_rules = list(existing_rules)
+            for _, rule in to_append:
+                merged_rules.append(dict(rule))
+            existing_ns["rules"] = merged_rules
+        wizard_touched_keys.add("namespace.rules")
+
+    for section, fields in init_data.items():
+        if section not in merged:
+            merged[section] = {}
+        if isinstance(fields, dict) and isinstance(merged[section], dict):
+            merged[section].update(fields)
+        else:
+            merged[section] = fields
+
+    _relativize_config_paths_in_place(merged)
+    return merged, rules_banner_args
+
+
+def _drops_validate(
+    existing_base: dict,
+    drop_keys: set[str],
+    init_data: dict,
+    state: dict,
+    config_path: Path,
+    config_dir: Path,
+) -> bool:
+    from memtomem.errors import ConfigError
+
+    trial = copy.deepcopy(existing_base)
+    _drop_flat_keys(trial, [(k, None, None) for k in drop_keys])
+    merged, _ = _build_merged_config(trial, init_data, state, set())
+    try:
+        _validate_init_candidate(config_path, merged, config_dir=config_dir)
+    except (ConfigError, OSError, ValueError):
+        return False
+    return True
+
+
+def _find_incompatible_retained_keys(
+    existing_base: dict,
+    init_data: dict,
+    state: dict,
+    config_path: Path,
+    config_dir: Path,
+    wizard_touched_keys: set[str],
+) -> list[tuple[str, object]]:
+    """Return a minimal list of retained ``(flat_key, value)`` pairs causing rejection."""
+    candidates = _retained_model_candidates(existing_base, wizard_touched_keys)
+    if not candidates:
+        return []
+    drop_set = {k for k, _ in candidates}
+    if not _drops_validate(existing_base, drop_set, init_data, state, config_path, config_dir):
+        return []
+    for flat_key, _ in candidates:
+        if (
+            flat_key == "indexing.chunk_tokenizer_path"
+            and "indexing.hard_max_chunk_tokens" in drop_set
+        ):
+            continue
+        reduced = drop_set - {flat_key}
+        if _drops_validate(existing_base, reduced, init_data, state, config_path, config_dir):
+            drop_set = reduced
+    return [(k, v) for k, v in candidates if k in drop_set]
+
+
+def _format_incompatible_config_error(
+    config_path: Path,
+    exc: BaseException,
+    incompatible: list[tuple[str, object]],
+) -> str:
+    lines = [
+        f"New configuration is invalid and was not written to {config_path}: {exc}",
+    ]
+    if incompatible:
+        lines.append("  Incompatible retained settings from existing config:")
+        for key, value in incompatible:
+            lines.append(f"    - {key} = {_fmt_config_value(value)}")
+        lines.append(
+            "  Re-run with `--fresh` to drop wizard-untouched leftovers, or remove these "
+            "keys from config.json."
+        )
+    return "\n".join(lines)
+
+
 def _write_config_and_summary(
     state: dict,
     base_dir: Path | None = None,
@@ -3458,192 +3781,203 @@ def _write_config_and_summary(
     from memtomem.config import (
         _atomic_write_json,
         _config_write_lock,
-        _relativize_config_paths_in_place,
     )
+    from memtomem.errors import ConfigError
 
-    # Hold the sidecar lock across the whole read→merge→write below so a
+    def _build_init_data() -> tuple[dict, set[str]]:
+        provider_dirs = state.get("provider_dirs", []) or []
+        combined_dirs: list[str] = []
+        seen: set[str] = set()
+        for entry in [state["memory_dir"], *provider_dirs]:
+            key = str(Path(entry).expanduser())
+            if key in seen:
+                continue
+            seen.add(key)
+            combined_dirs.append(entry)
+
+        indexing_block: dict = {"memory_dirs": combined_dirs, "auto_discover": False}
+        if state.get("startup_backfill"):
+            indexing_block["startup_backfill"] = True
+
+        init_data: dict = {
+            "embedding": {
+                "provider": state["provider"],
+                "model": state["model"],
+                "dimension": state["dimension"],
+            },
+            "storage": {"backend": "sqlite", "sqlite_path": state["db_path"]},
+            "indexing": indexing_block,
+            "namespace": {
+                "enable_auto_ns": state["enable_auto_ns"],
+                "default_namespace": state["default_ns"],
+            },
+            "search": {"default_top_k": state["top_k"], "tokenizer": state["tokenizer"]},
+            "decay": {"enabled": state["decay_enabled"]},
+        }
+        if state["provider"] == "ollama":
+            init_data["embedding"]["base_url"] = "http://localhost:11434"
+        if state.get("api_key"):
+            init_data["embedding"]["api_key"] = state["api_key"]
+        if state.get("rerank_enabled"):
+            init_data["rerank"] = {
+                "enabled": True,
+                "provider": "fastembed",
+                "model": state["rerank_model"],
+            }
+        return init_data, _flatten_init_data_keys(init_data)
+
+    def _read_existing_locked() -> tuple[dict, dict]:
+        existing: dict = {}
+        if config_path.exists():
+            try:
+                existing = json.loads(config_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                backup_path = config_path.with_suffix(f".json.bak-{int(time.time())}")
+                try:
+                    shutil.copy2(config_path, backup_path)
+                    click.secho(
+                        f"  Note: {config_path.name} was unreadable "
+                        f"({exc.__class__.__name__}); backed up to "
+                        f"{backup_path.name} and starting from empty.",
+                        fg="yellow",
+                    )
+                except OSError as backup_exc:
+                    click.secho(
+                        f"  Warning: {config_path.name} unreadable and backup failed "
+                        f"({backup_exc}); proceeding with empty base.",
+                        fg="yellow",
+                    )
+        return existing, copy.deepcopy(existing)
+
+    def _backup_for_drops() -> Path | None:
+        if not config_path.exists():
+            return None
+        backup_path = config_path.with_suffix(f".json.bak-{int(time.time())}")
+        try:
+            shutil.copy2(config_path, backup_path)
+        except OSError as exc:
+            click.secho(
+                f"  Error: backup copy to {backup_path} failed ({exc}). "
+                "Aborting to avoid data loss.",
+                fg="red",
+            )
+            raise SystemExit(1) from exc
+        return backup_path
+
+    def _prepare_candidate(
+        extra_drops: list[tuple[str, object]] | None = None,
+    ) -> tuple[
+        dict,
+        dict,
+        dict,
+        set[str],
+        list[tuple[str, object, object]],
+        dict,
+        tuple[list, list, list, list] | None,
+    ]:
+        existing, before = _read_existing_locked()
+        init_data, touched = _build_init_data()
+        working = copy.deepcopy(existing)
+        drops: list[tuple[str, object, object]] = []
+        if fresh:
+            drops = _compute_fresh_drops(working, touched)
+            if drops:
+                _drop_flat_keys(working, drops)
+        if extra_drops:
+            _drop_flat_keys(working, [(k, v, None) for k, v in extra_drops])
+        candidate, banner_args = _build_merged_config(working, init_data, state, touched)
+        return before, init_data, working, touched, drops, candidate, banner_args
+
+    # Hold the sidecar lock across the whole read→merge→validate→write below so a
     # concurrent config writer (Web UI PATCH, another `mm` invocation) can't
     # read the pre-merge file and clobber the wizard's write (issue #1567).
+    pending_confirm: tuple[BaseException, list[tuple[str, object]]] | None = None
+    existing_before: dict = {}
+    fresh_drops: list[tuple[str, object, object]] = []
+    fresh_backup_path: Path | None = None
+    cleared_drops: list[tuple[str, object]] = []
+    cleared_backup_path: Path | None = None
+    written_candidate: dict = {}
+    wizard_touched_keys: set[str] = set()
     try:
         with _config_write_lock(config_path):
-            existing: dict = {}
-            if config_path.exists():
+            (
+                existing_before,
+                init_data,
+                working,
+                wizard_touched_keys,
+                fresh_drops,
+                candidate,
+                rules_banner_args,
+            ) = _prepare_candidate()
+            try:
+                _validate_init_candidate(config_path, candidate, config_dir=config_dir)
+            except (ConfigError, OSError, ValueError) as exc:
+                incompatible = _find_incompatible_retained_keys(
+                    working, init_data, state, config_path, config_dir, wizard_touched_keys
+                )
+                if not incompatible or state.get("non_interactive") or not _isatty():
+                    raise click.ClickException(
+                        _format_incompatible_config_error(config_path, exc, incompatible)
+                    ) from None
+                pending_confirm = (exc, incompatible)
+            else:
+                if fresh and fresh_drops:
+                    fresh_backup_path = _backup_for_drops()
+                if rules_banner_args is not None:
+                    _emit_rules_banner(*rules_banner_args)
+                _atomic_write_json(config_path, candidate)
+                written_candidate = candidate
+
+        if pending_confirm is not None:
+            conflict_exc, incompatible = pending_confirm
+            click.echo()
+            click.secho(
+                f"  The new configuration conflicts with retained settings in {config_path}:",
+                fg="yellow",
+                bold=True,
+            )
+            click.echo(f"    {conflict_exc}")
+            for key, value in incompatible:
+                click.secho(f"    - {key} = {_fmt_config_value(value)}", fg="yellow")
+            click.echo()
+            try:
+                clear_confirmed = click.confirm(
+                    "  Clear these incompatible settings from config.json and continue?",
+                    default=False,
+                )
+            except click.Abort:
+                clear_confirmed = False
+            if not clear_confirmed:
+                raise click.ClickException(
+                    _format_incompatible_config_error(config_path, conflict_exc, incompatible)
+                )
+
+            with _config_write_lock(config_path):
+                (
+                    existing_before,
+                    _,
+                    _,
+                    wizard_touched_keys,
+                    fresh_drops,
+                    candidate,
+                    rules_banner_args,
+                ) = _prepare_candidate(incompatible)
                 try:
-                    existing = json.loads(config_path.read_text(encoding="utf-8"))
-                except (OSError, json.JSONDecodeError) as exc:
-                    backup_path = config_path.with_suffix(f".json.bak-{int(time.time())}")
-                    try:
-                        shutil.copy2(config_path, backup_path)
-                        click.secho(
-                            f"  Note: {config_path.name} was unreadable "
-                            f"({exc.__class__.__name__}); backed up to "
-                            f"{backup_path.name} and starting from empty.",
-                            fg="yellow",
-                        )
-                    except OSError as backup_exc:
-                        click.secho(
-                            f"  Warning: {config_path.name} unreadable and backup failed "
-                            f"({backup_exc}); proceeding with empty base.",
-                            fg="yellow",
-                        )
-            # Snapshot for the preserved-values summary below — must happen BEFORE
-            # merge so we can diff pre-merge vs post-write.
-            existing_before = copy.deepcopy(existing)
-
-            # Build init-target fields only. ``memory_dirs`` combines the user's
-            # primary directory with any provider folders accepted in Step 4
-            # (Claude memory, Claude plans, Codex memories), deduped while
-            # preserving order so the primary dir always lists first.
-            provider_dirs = state.get("provider_dirs", []) or []
-            combined_dirs: list[str] = []
-            seen: set[str] = set()
-            for entry in [state["memory_dir"], *provider_dirs]:
-                key = str(Path(entry).expanduser())
-                if key in seen:
-                    continue
-                seen.add(key)
-                combined_dirs.append(entry)
-
-            indexing_block: dict = {"memory_dirs": combined_dirs, "auto_discover": False}
-            # Only emit ``startup_backfill`` when the user explicitly opted in via
-            # ``_maybe_offer_startup_backfill`` — leaving it unset preserves the
-            # ``False`` default (PR #295 lesson) and keeps ``config.json`` minimal.
-            if state.get("startup_backfill"):
-                indexing_block["startup_backfill"] = True
-
-            init_data: dict = {
-                "embedding": {
-                    "provider": state["provider"],
-                    "model": state["model"],
-                    "dimension": state["dimension"],
-                },
-                "storage": {"backend": "sqlite", "sqlite_path": state["db_path"]},
-                "indexing": indexing_block,
-                "namespace": {
-                    "enable_auto_ns": state["enable_auto_ns"],
-                    "default_namespace": state["default_ns"],
-                },
-                "search": {"default_top_k": state["top_k"], "tokenizer": state["tokenizer"]},
-                "decay": {"enabled": state["decay_enabled"]},
-            }
-            if state["provider"] == "ollama":
-                init_data["embedding"]["base_url"] = "http://localhost:11434"
-            if state.get("api_key"):
-                init_data["embedding"]["api_key"] = state["api_key"]
-            if state.get("rerank_enabled"):
-                init_data["rerank"] = {
-                    "enabled": True,
-                    "provider": "fastembed",
-                    "model": state["rerank_model"],
-                }
-
-            # Compute wizard-touched keys upfront — both --fresh drop logic and the
-            # post-write Preserved block need them.
-            wizard_touched_keys = _flatten_init_data_keys(init_data)
-
-            # --fresh: drop wizard-untouched non-default canonical leftovers from
-            # `existing` BEFORE merge so they don't survive the round-trip. Always
-            # back up first, but only if there's at least one drop — otherwise we'd
-            # litter ~/.memtomem/ with redundant `.bak-<ts>` files on every re-run.
-            fresh_drops: list[tuple[str, object, object]] = []
-            fresh_backup_path: Path | None = None
-            if fresh:
-                fresh_drops = _compute_fresh_drops(existing, wizard_touched_keys)
-                if fresh_drops and config_path.exists():
-                    fresh_backup_path = config_path.with_suffix(f".json.bak-{int(time.time())}")
-                    try:
-                        shutil.copy2(config_path, fresh_backup_path)
-                    except OSError as exc:
-                        # --fresh is destructive; refuse to drop without a recovery
-                        # path. The user can re-run without --fresh, or fix the
-                        # backup target (disk full / permission) and retry.
-                        click.secho(
-                            f"  Error: --fresh requires a successful backup but "
-                            f"copy to {fresh_backup_path} failed ({exc}). "
-                            "Aborting to avoid data loss.",
-                            fg="red",
-                        )
-                        raise SystemExit(1) from exc
-                    _drop_flat_keys(existing, fresh_drops)
-
-            # Namespace preset rules from accepted provider categories — append to
-            # existing ``namespace.rules`` (dedup by ``path_glob``, user rules win
-            # per the A-2 decision in #296's design thread). Mutates ``existing``
-            # directly because ``init_data["namespace"]`` intentionally doesn't
-            # carry ``rules`` (the merge loop would overwrite user rules via
-            # ``update``). Banner is printed *before* write so a partial failure
-            # surfaces what was attempted.
-            proposed_rules: list[tuple[str, dict]] = state.get("provider_rules") or []
-            if proposed_rules:
-                existing_ns = existing.setdefault("namespace", {})
-                raw_rules = existing_ns.get("rules")
-                existing_rules: list[dict] = raw_rules if isinstance(raw_rules, list) else []
-
-                # Drop superseded legacy presets for the categories being applied so a
-                # re-run after upgrading replaces — rather than shadows — the stale
-                # rule (e.g. the codex flat ``codex`` catch-all that the per-subdir
-                # split supersedes). Without this, the new subdir rules would land
-                # *after* the old catch-all and never match (first-match-wins).
-                proposed_cats = {cat for cat, _ in proposed_rules}
-                replaced: list[tuple[str, dict]] = []
-                if existing_rules:
-                    kept: list[dict] = []
-                    for r in existing_rules:
-                        cat = _superseded_category(r, proposed_cats)
-                        if cat is not None:
-                            replaced.append((cat, r))
-                        else:
-                            kept.append(r)
-                    existing_rules = kept
-
-                to_append: list[tuple[str, dict]] = []
-                to_skip: list[tuple[str, dict]] = []
-                for cat, rule in proposed_rules:
-                    if _rule_matches_existing(rule["path_glob"], existing_rules):
-                        to_skip.append((cat, rule))
-                    else:
-                        to_append.append((cat, rule))
-
-                # Drop proposals made unreachable by a surviving existing rule whose
-                # recursive glob already covers their tree (first-match-wins). Without
-                # this, a user-kept custom catch-all (e.g. ``~/.codex/memories/** ->
-                # my-ns``) would get the proposed subdir rules appended after it —
-                # dead config the banner would falsely report as added.
-                existing_globs = [
-                    r["path_glob"] for r in existing_rules if isinstance(r.get("path_glob"), str)
-                ]
-                shadowed: list[tuple[str, dict]] = []
-                if existing_globs and to_append:
-                    reachable: list[tuple[str, dict]] = []
-                    for cat, rule in to_append:
-                        if any(_glob_shadows(g, rule["path_glob"]) for g in existing_globs):
-                            shadowed.append((cat, rule))
-                        else:
-                            reachable.append((cat, rule))
-                    to_append = reachable
-
-                _emit_rules_banner(to_append, to_skip, replaced, shadowed)
-                if replaced or to_append:
-                    merged_rules = list(existing_rules)
-                    for _, rule in to_append:
-                        merged_rules.append(dict(rule))
-                    existing_ns["rules"] = merged_rules
-                # Mark as wizard-touched so the Preserved block doesn't flag the
-                # merged-rule list as "leftover from a prior config" on a clean
-                # re-run where every preset is already present.
-                wizard_touched_keys.add("namespace.rules")
-
-            # Merge: init fields overwrite, non-init sections/fields preserved
-            for section, fields in init_data.items():
-                if section not in existing:
-                    existing[section] = {}
-                if isinstance(fields, dict) and isinstance(existing[section], dict):
-                    existing[section].update(fields)
+                    _validate_init_candidate(config_path, candidate, config_dir=config_dir)
+                except (ConfigError, OSError, ValueError) as re_exc:
+                    raise click.ClickException(
+                        _format_incompatible_config_error(config_path, re_exc, incompatible)
+                    ) from None
+                if fresh and fresh_drops:
+                    fresh_backup_path = _backup_for_drops()
                 else:
-                    existing[section] = fields
-
-            _relativize_config_paths_in_place(existing)
-            _atomic_write_json(config_path, existing)
+                    cleared_backup_path = _backup_for_drops()
+                cleared_drops = incompatible
+                if rules_banner_args is not None:
+                    _emit_rules_banner(*rules_banner_args)
+                _atomic_write_json(config_path, candidate)
+                written_candidate = candidate
     except TimeoutError:
         click.secho(
             f"  Error: could not lock {config_path.name} (another process is "
@@ -3652,6 +3986,13 @@ def _write_config_and_summary(
         )
         raise SystemExit(1) from None
     click.echo(f"  Config: {config_path}")
+    if cleared_drops:
+        click.echo()
+        click.secho("  Cleared incompatible retained settings:", fg="cyan")
+        for key, value in cleared_drops:
+            click.secho(f"    [-] {key} = {_fmt_config_value(value)}", fg="cyan")
+        if cleared_backup_path is not None:
+            click.echo(f"  Backup saved to: {cleared_backup_path}")
     # Only once the config is saved, and before anything below can end the run (#4023).
     _apply_deferred_wizard_writes(state)
     # Reconcile indexes before MCP registration or summary hooks can raise:
@@ -3672,10 +4013,10 @@ def _write_config_and_summary(
         try:
             written = json.loads(config_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            written = existing
+            written = written_candidate
         # Another process can rewrite the file before this read (#4117).
         if not isinstance(written, dict):
-            written = existing
+            written = written_candidate
         _emit_preserved_block(existing_before, written, wizard_touched_keys)
 
     # Reuse the selected install environment so optional extras configured by
@@ -4699,7 +5040,7 @@ def init(
 
         memory_path = Path(state["memory_dir"]).expanduser()
         if not memory_path.exists():
-            memory_path.mkdir(parents=True, exist_ok=True)
+            state["_create_memory_dir"] = state["memory_dir"]
     elif advanced:
         run_steps(advanced_steps, state)
     elif preset:
