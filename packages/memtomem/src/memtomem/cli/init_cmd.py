@@ -2400,31 +2400,6 @@ def _config_file_bytes(path_of: Callable[[], Path]) -> bytes | object | None:
         return _UNREADABLE
 
 
-def _emit_config_changed_while_waiting(state: dict, db_path: Path) -> None:
-    """Warn that config.json changed or became unreadable and point at ``db_path``."""
-    retry = _cli_command(state, f"config set search.tokenizer {state['tokenizer']}")
-    show = _cli_command(state, "config show")
-    click.secho(
-        "  The configuration changed while init was waiting, so the keyword (FTS) "
-        "index was not rebuilt. Keyword search may miss notes until it is.",
-        fg="yellow",
-    )
-    # The retry loads config.json tolerantly and rebuilds the store it names:
-    # after a deleted or damaged file that is the default database, which
-    # this skip just protected. Have the user check the file first.
-    click.secho(
-        f"  Before rebuilding, run '{show}' and check that storage.sqlite_path "
-        f"still names {db_path}. If config.json was deleted or damaged meanwhile, "
-        "restore it first: the rebuild acts on whichever database it names.",
-        fg="yellow",
-    )
-    click.secho(
-        f"  Then run '{retry}' to rebuild it for the tokenizer this run selected, "
-        f"or the same command with the tokenizer '{show}' reports to keep that one.",
-        fg="yellow",
-    )
-
-
 def _echo_rebuild_after_check(state: dict) -> None:
     """Name the command that rebuilds a skipped keyword index, after the checks.
 
@@ -2459,8 +2434,8 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
     config_before = _config_file_bytes(_override_path)
     if config_before is None or config_before is _UNREADABLE:
         # config.json vanished or became unreadable right after init saved it
-        # (#4315). Skip the tolerant fallback load and vector-reset check so no
-        # step acts on or names the default database instead of state["db_path"].
+        # (#4315). The tolerant load would answer with the default database, so
+        # decide here that nothing below acts on it or names it.
         state.pop("_active_db_tokenizer", None)
         state["_active_db_status"] = _ActiveDbStatus("unverified", checked_db, None)
         try:
@@ -2473,19 +2448,19 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
                 fg="yellow",
             )
             return
-        if not exists:
-            return
-        if before != (str(saved_db), state["tokenizer"]):
-            _emit_config_changed_while_waiting(state, saved_db)
-        else:
-            status_cmd = _cli_command(state, "embedding-reset --mode status")
-            show = _cli_command(state, "config show")
+        click.secho(
+            "  config.json is missing or unreadable after init saved it, so the active "
+            "database was not checked. Restore it first, with storage.sqlite_path set to "
+            f"{_shown_db_path(saved_db)}.",
+            fg="yellow",
+        )
+        if exists and before != (str(saved_db), state["tokenizer"]):
             click.secho(
-                "  Could not verify the saved index settings (config.json is missing or "
-                f"unreadable). Run '{show}' to check that storage.sqlite_path still names "
-                f"{saved_db}, and run '{status_cmd}' to check the active store.",
+                "  The keyword (FTS) index was not rebuilt. Keyword search may miss notes "
+                "until it is.",
                 fg="yellow",
             )
+            _echo_rebuild_after_check(state)
         return
 
     try:
@@ -2558,7 +2533,27 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
         return
 
     if config_changed:
-        _emit_config_changed_while_waiting(state, db_path)
+        retry = _cli_command(state, f"config set search.tokenizer {state['tokenizer']}")
+        show = _cli_command(state, "config show")
+        click.secho(
+            "  The configuration changed while init was waiting, so the keyword (FTS) "
+            "index was not rebuilt. Keyword search may miss notes until it is.",
+            fg="yellow",
+        )
+        # The retry loads config.json tolerantly and rebuilds the store it names:
+        # after a deleted or damaged file that is the default database, which
+        # this skip just protected. Have the user check the file first.
+        click.secho(
+            f"  Before rebuilding, run '{show}' and check that storage.sqlite_path "
+            f"still names {db_path}. If config.json was deleted or damaged meanwhile, "
+            "restore it first: the rebuild acts on whichever database it names.",
+            fg="yellow",
+        )
+        click.secho(
+            f"  Then run '{retry}' to rebuild it for the tokenizer this run selected, "
+            f"or the same command with the tokenizer '{show}' reports to keep that one.",
+            fg="yellow",
+        )
         return
 
     if active_db_lost:

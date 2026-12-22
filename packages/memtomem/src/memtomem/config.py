@@ -2360,6 +2360,22 @@ def rejected_embedding_sections(config: object) -> list[str]:
     return lines
 
 
+def incomplete_embedding_identity_reason(config: object) -> str | None:
+    """Return why *config*'s embedding identity is incomplete, or ``None``."""
+    embedding = getattr(config, "embedding", None)
+    if embedding is None:
+        return None
+    from memtomem.embedding.identity import embedding_identity_complete
+
+    provider = getattr(embedding, "provider", None)
+    model = getattr(embedding, "model", None)
+    if embedding_identity_complete(provider, model):
+        return None
+    if not (provider or "").strip():
+        return "Missing embedding.provider."
+    return scrub_text(f"Missing embedding.model for provider {provider!r}.")
+
+
 def embedding_reset_refusal(config: object, *, after_fix: str) -> str | None:
     """Why an embedding reset to *config* must not run, or ``None`` when it may.
 
@@ -2369,15 +2385,26 @@ def embedding_reset_refusal(config: object, *, after_fix: str) -> str | None:
     wrote (#4325, #4336). A missing file is not a failure and does not refuse.
     Any such layer refuses, even when a later one supplied a valid section:
     there is nothing here to compare the effective values with.
+
+    An incomplete effective identity (for example ``openai`` or ``ollama``
+    with an empty ``embedding.model``) is also refused before any vectors are
+    deleted or metadata is overwritten (#4335).
     """
     rejected = rejected_embedding_sections(config)
-    if not rejected:
-        return None
-    return (
-        "Embedding reset refused; no vectors were deleted. Part of the config could not be "
-        f"used, so the embedding settings in effect may not be yours: {'; '.join(rejected)}. "
-        f"Fix each file named here, then {after_fix}."
-    )
+    if rejected:
+        return (
+            "Embedding reset refused; no vectors were deleted. Part of the config could not be "
+            f"used, so the embedding settings in effect may not be yours: {'; '.join(rejected)}. "
+            f"Fix each file named here, then {after_fix}."
+        )
+    incomplete = incomplete_embedding_identity_reason(config)
+    if incomplete is not None:
+        return (
+            f"Embedding reset refused; no vectors were deleted. {incomplete} "
+            "Set it first. If that restores the stored settings, restart any running server and "
+            f"do not reset. Otherwise {after_fix}."
+        )
+    return None
 
 
 def _record_load_diagnostic(

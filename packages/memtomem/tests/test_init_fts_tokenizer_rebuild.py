@@ -1938,6 +1938,9 @@ def _skip_if_unreadable_unsupported(mode: str) -> None:
         pytest.skip("needs POSIX permissions that bind the current user")
 
 
+MISSING_OR_UNREADABLE = "config.json is missing or unreadable after init saved it"
+
+
 class TestConfigMissingOrUnreadableBeforeReconcile:
     """When another process deletes or chmods config.json in the window between
     ``mm init`` saving it and ``_reconcile_indexes`` reading its first snapshot,
@@ -2059,6 +2062,11 @@ class TestConfigMissingOrUnreadableBeforeReconcile:
         config_file = home / ".memtomem" / "config.json"
         with monkeypatch.context() as patch:
             ran = _run_before_reconcile(patch, lambda: _break_config(config_file, mode))
+            seeds: list[list[Path]] = []
+            patch.setattr(
+                "memtomem.cli.init_cmd._maybe_seed_initial_index",
+                lambda paths, _state: seeds.append(paths) or False,
+            )
             try:
                 result = custom.init("--preset", "minimal", "--tokenizer", "kiwipiepy")
             finally:
@@ -2068,10 +2076,14 @@ class TestConfigMissingOrUnreadableBeforeReconcile:
         plain = " ".join(click.unstyle(result.output).split())
         assert ran == [True]
         assert result.exit_code == 0, result.output
-        assert CHANGED_WHILE_WAITING in plain
+        assert MISSING_OR_UNREADABLE in plain
+        assert PENDING in plain
         assert REBUILT not in plain
+        assert "(saved; active database could not be verified)" in plain
+        assert seeds == []
+        assert "mm index" not in plain
         assert "The active database differs from the saved path" not in plain
-        assert f"check that storage.sqlite_path still names {custom.db}." in plain
+        assert f"storage.sqlite_path set to {custom.db}." in plain
         assert str(default_path) not in plain
         assert custom.fts_terms() == custom_terms
         if default_store is not None and default_terms is not None:
@@ -2129,8 +2141,8 @@ class TestConfigMissingOrUnreadableBeforeReconcile:
         assert result.exit_code == 0, result.output
         assert store.stored_dimension() == 384
         assert "The active database differs from the saved path" not in plain
-        assert CHANGED_WHILE_WAITING in plain
-        assert f"check that storage.sqlite_path still names {store.db}." in plain
+        assert PENDING in plain
+        assert f"storage.sqlite_path set to {store.db}." in plain
 
     @pytest.mark.parametrize("mode", ["deleted", "unreadable"])
     def test_unchanged_fts_target_warns_without_claiming_fts_was_skipped(
@@ -2159,9 +2171,36 @@ class TestConfigMissingOrUnreadableBeforeReconcile:
         plain = " ".join(click.unstyle(result.output).split())
         assert ran == [True]
         assert result.exit_code == 0, result.output
-        assert CHANGED_WHILE_WAITING not in plain
-        assert (
-            "Could not verify the saved index settings (config.json is missing or unreadable)."
-            in plain
-        )
-        assert f"storage.sqlite_path still names {store.db}" in plain
+        assert MISSING_OR_UNREADABLE in plain
+        assert PENDING not in plain
+        assert f"storage.sqlite_path set to {store.db}." in plain
+        # The status command opens the store config.json names, so it must not
+        # be offered on its own while the file is still missing.
+        assert "Run '" not in plain.split("Summary")[0].split(MISSING_OR_UNREADABLE)[1]
+
+    def test_printed_steps_rebuild_a_store_that_also_needs_a_reset(self, home: Path) -> None:
+        """Minimal to Korean: the rebuild fails until the reset is done, so the
+        status command has to come before it."""
+        store = _minimal_store_with_notes(home, home / "data" / "custom.db")
+        config_file = home / ".memtomem" / "config.json"
+        saved: list[bytes] = []
+
+        def _delete() -> None:
+            saved.append(config_file.read_bytes())
+            config_file.unlink()
+
+        with pytest.MonkeyPatch.context() as patch:
+            _run_before_reconcile(patch, _delete)
+            result = store.init("--preset", "korean")
+
+        assert result.exit_code == 0, result.output
+        advice = next(ln for ln in result.output.splitlines() if "config show' first" in ln)
+        commands = [shlex.split(cmd) for cmd in re.findall(r"'([^']+)'", advice)]
+        shown, status, rebuild = (cmd[cmd.index("mm") + 1 :] for cmd in commands)
+        assert shown == ["config", "show"]
+        config_file.write_bytes(saved[0])
+        assert "Mismatch detected!" in _mm(*status).output
+        assert _mm("embedding-reset", "--mode", "apply-current", "--yes").exit_code == 0
+        assert _bm25_hits(QUERY_HEARD) == 0
+        assert _mm(*rebuild).exit_code == 0
+        assert _bm25_hits(QUERY_HEARD) == 1
