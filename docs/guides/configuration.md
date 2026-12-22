@@ -246,6 +246,20 @@ Settings card sends every field you edited in one request: lowering
 `indexing.max_chunk_tokens` and `target_chunk_tokens` together is
 accepted even though either one alone would break the invariant.
 
+### Saving over a broken file
+
+A save merges into the existing `config.json`, so it refuses when it cannot keep what the file
+holds, and leaves the file as it is:
+
+- the file cannot be read, or is not valid JSON;
+- its top level is not an object;
+- the value of a known section is not an object, such as `"embedding": "onnx"` or `"search": null`.
+
+`mm config set` exits 1, the MCP `mem_config` tool rolls the runtime value back, and the Web UI
+answers HTTP 409. Each names the reason. Fix the file, or move it away to start from the defaults.
+Restart a running MCP server after that: it keeps the configuration it loaded, and its next save
+would write those values over yours. A missing file and an unknown top-level key do not refuse.
+
 ### Moving `config.json` between machines
 
 Path-typed fields (`storage.sqlite_path`, `session_trace.jsonl_path`,
@@ -436,9 +450,8 @@ the file. A file in `config.d` that cannot be used refuses even if it was not ab
 because its content is unknown; fix or remove it. A missing `config.json` does not refuse.
 `mm embedding-reset --mode status` keeps working and names the file and the reason.
 
-Do not save a setting (`mm config set`, or the Web UI) while `config.json` cannot be used. The save
-can overwrite the file, and a reset that loads it afterwards then has no reason to refuse
-([#4339](https://github.com/memtomem/memtomem/issues/4339)).
+Saving a setting refuses too while `config.json` cannot be used, or while one of its sections is not
+an object, and leaves the file as it is. See [Saving over a broken file](#saving-over-a-broken-file).
 
 To resolve it, pick **one** of:
 
@@ -1193,6 +1206,8 @@ The corresponding compatibility environment variable is
   False and persists both changes atomically.
 - The migration prints a single INFO log line. Subsequent startups see
   `auto_discover: false` and do nothing.
+- If `config.json` cannot be used (see [Saving over a broken file](#saving-over-a-broken-file)), the
+  file is left as it is, a warning is logged, and the next startup tries again.
 - Brand-new installs (no `config.json` yet) skip migration entirely —
   the wizard is the only path that adds provider dirs.
 
