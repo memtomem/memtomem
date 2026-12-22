@@ -315,7 +315,7 @@ async def test_a_later_source_is_checked_again_before_its_move(tiers, change):
     other = tiers.vault / "s.md"
     other.write_text("VAULT\n", encoding="utf-8")
 
-    async def update(*_args):
+    async def update(*_args, **_kwargs):
         second.unlink()
         if change == "linked":
             second.symlink_to(other)
@@ -349,7 +349,7 @@ async def test_a_destination_created_after_the_last_check_is_kept(tiers, monkeyp
 
 
 async def test_putting_a_note_back_does_not_replace_a_new_source(tiers):
-    async def update(*_args):
+    async def update(*_args, **_kwargs):
         tiers.src.write_text("NEW SRC\n", encoding="utf-8")
         raise RuntimeError("db")
 
