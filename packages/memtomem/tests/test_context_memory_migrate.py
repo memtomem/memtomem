@@ -446,7 +446,7 @@ async def test_engine_index_file_acquires_sidecar_lock_for_watcher_cooperation(
     Without this, the migrate's lock is one-sided — the watcher
     (which routes through ``index_file``) never asks for it, so a
     concurrent watcher firing ``index_file(target)`` between
-    migrate's ``shutil.move`` and the DB UPDATE still produces
+    migrate's move and the DB UPDATE still produces
     duplicate chunks at the destination.
 
     Spy on ``memtomem.context._atomic.async_noncreating_file_lock`` to confirm
@@ -1279,9 +1279,9 @@ def test_memory_migrate_glob_rejects_duplicate_target_basenames(monkeypatch, fak
     """Codex Blocker 1: a recursive glob can match two sources in
     different subdirectories with the same basename. The flat rename
     ``to_dir / src.name`` would land both at the same destination —
-    the second ``shutil.move`` silently overwriting the first migrated
-    file. Pre-flight must reject the whole batch on collision so the
-    user can disambiguate before any FS move happens.
+    the second move would be refused once the first had landed. Pre-flight
+    must reject the whole batch on collision so the user can disambiguate
+    before any FS move happens.
     """
     from memtomem.cli.context_cmd import memory_migrate_cmd
 
@@ -1341,8 +1341,8 @@ def test_memory_migrate_glob_rejects_case_only_target_collision(
     NTFS). Two source files ``a/Rule.md`` and ``b/rule.md`` resolve
     to distinct ``Path`` objects (``to_dir/Rule.md`` vs
     ``to_dir/rule.md``) but flatten to the *same* directory entry on
-    those FSes — without a casefold'd key the second ``shutil.move``
-    would silently overwrite the first migrated file.
+    those FSes — without a casefold'd key the second move would be
+    refused and leave the batch half migrated.
 
     This test is FS-independent: it uses a casefold'd-set key in the
     code under test, so the rejection fires on any host regardless of
@@ -1411,7 +1411,7 @@ def test_memory_migrate_apply_pass_aborts_on_post_preflight_secret(
     guard's decision must be honored — if a secret was added to the
     source between pre-flight and apply (e.g. during the
     ``--confirm-project-shared`` prompt pause), the migration must abort
-    before ``shutil.move`` lands the file in the git-tracked tier.
+    before the move lands the file in the git-tracked tier.
 
     Simulated by patching ``privacy.enforce_write_guard`` with a
     side-effect that returns ``pass`` on call #1 (pre-flight) and
@@ -1493,9 +1493,8 @@ def test_memory_migrate_double_failure_surfaces_batch_state(monkeypatch, fake_pr
     FS rollback raises. The inner branch must emit "Batch state: 1 of
     2 migrated" alongside the divergence warning.
     """
-    import shutil as _shutil
-
     from memtomem.cli.context_cmd import memory_migrate_cmd
+    from memtomem.context import migrate as migrate_mod
 
     layout = fake_project_layout
     user_tier = layout["user_tier"]
@@ -1525,23 +1524,21 @@ def test_memory_migrate_double_failure_surfaces_batch_state(monkeypatch, fake_pr
     comp.storage.update_chunks_scope_for_source = AsyncMock(side_effect=_fail_on_second_db)
     comp.search_pipeline = AsyncMock()
 
-    # Wrap shutil.move so it succeeds on outbound moves but raises on
+    # Wrap the move so it succeeds on outbound moves but raises on
     # the rollback attempt for file 2. The rollback is identified by
     # its argument pattern: forward = (user_tier_file → proj_local),
     # rollback = (proj_local → user_tier_file). We trip the second
     # case only when the source is f2's target.
-    real_move = _shutil.move
+    real_move = migrate_mod.move_file_no_replace
 
     def _fake_move(src_path, dst_path):
         if str(src_path) == str(proj_local / "rule_two.md") and str(dst_path) == str(f2):
             raise OSError("simulated rollback failure for file 2")
         return real_move(src_path, dst_path)
 
-    # ``shutil`` is imported locally inside ``_memory_migrate_run`` so
-    # patching ``memtomem.cli.context_cmd.shutil.move`` doesn't resolve.
-    # The shutil module object is a singleton per process — patching its
-    # ``move`` attribute is observed by every importer.
-    monkeypatch.setattr("shutil.move", _fake_move)
+    # Imported inside ``_memory_migrate_run`` at call time, so patching the
+    # defining module is what it sees.
+    monkeypatch.setattr(migrate_mod, "move_file_no_replace", _fake_move)
     _patch_cli_components(monkeypatch, comp)
     monkeypatch.chdir(layout["project_root"])
 

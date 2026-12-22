@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import difflib
+import errno
 import json
 import os
 import stat
@@ -2412,24 +2413,17 @@ async def _memory_migrate_run(
 ) -> None:
     """Apply or dry-run a memory-migrate plan over the resolved sources.
 
-    ``surface`` / ``consent_mechanism``: this helper carries Gate B for
-    both the CLI verb and the MCP tool that delegates to it, so the
-    ADR-0011 §5 consent line must name the caller rather than the impl.
-    The MCP wrapper passes its own surface and ``param``; an accepted
-    interactive prompt overrides the mechanism to ``prompt``.
+    ``surface`` / ``consent_mechanism``: what the ADR-0011 §5 consent line
+    names. The callers are ``mm context memory-migrate`` and ``mm context
+    migrate memory``; an accepted interactive prompt overrides the mechanism
+    to ``prompt``.
 
     ``stdout_buf`` / ``stderr_buf``: when provided, every plan/summary/
     error message that the CLI would emit via ``click.echo`` /
     ``click.secho`` is appended to the corresponding list INSTEAD of
-    being written to the global ``sys.stdout`` / ``sys.stderr``. Used by
-    the MCP wrapper (``mem_context_memory_migrate``) to capture per-call
-    output without ``contextlib.redirect_stdout`` — which would leak
-    output from other concurrent MCP tool calls into the migrate
-    response while this coroutine is suspended on I/O. When both
-    buffers are ``None`` (CLI default) the helper behaves exactly as
-    before.
+    being written to the global ``sys.stdout`` / ``sys.stderr``, for a
+    caller that wants this call's output alone. ``None``, the default, prints.
     """
-    import shutil
     from contextlib import AsyncExitStack
 
     from memtomem import privacy
@@ -2441,7 +2435,9 @@ async def _memory_migrate_run(
         memory_lock_path,
         async_file_lock,
     )
+    from memtomem.context.migrate import move_file_no_replace
     from memtomem.errors import ConfigError
+    from memtomem.indexing.engine import _same_resolution
     from memtomem.memory_scope import (
         MemoryScopeError,
         is_project_tier_registered,
@@ -2450,8 +2446,9 @@ async def _memory_migrate_run(
         resolve_memory_scope_dir,
         resolve_project_tier_write_dir,
     )
+    from memtomem.storage.sqlite_helpers import is_under_any_root
 
-    # Routed emit: when capture buffers are provided (MCP path) the
+    # Routed emit: when capture buffers are provided the
     # message is appended to the buffer ONLY; nothing touches
     # ``sys.stdout`` / ``sys.stderr``. Default (CLI path) calls
     # ``click.secho`` so the terminal output and color codes are
@@ -2545,6 +2542,42 @@ async def _memory_migrate_run(
         # writes that actually proceed — important for batches where a
         # late-discovered fail would otherwise leave allowed-write
         # records for files we never touched.
+        read_only_roots = comp.config.indexing.read_only_memory_dirs
+
+        def _refuse_unmovable(src: Path, tgt: Path) -> None:
+            """Refuse a pair that cannot be moved as planned (#4037).
+
+            Asked again after every wait: the prompt, the locks, and the files
+            moved earlier in the batch. ``src`` and ``to_dir`` were resolved when
+            the plan was made, so a path that now resolves elsewhere has a link
+            in it. ``lexists``, because a dangling link takes the name too, and a
+            write through it would land wherever it points.
+            """
+            try:
+                src_unchanged = _same_resolution(src.resolve(), src) and src.is_file()
+                to_dir_unchanged = _same_resolution(to_dir.resolve(), to_dir)
+                to_dir_usable = to_dir.is_dir() or not os.path.lexists(to_dir)
+            except (OSError, RuntimeError) as exc:
+                raise click.ClickException(f"Cannot check {src} for migration: {exc}") from exc
+            if not src_unchanged:
+                raise click.ClickException(
+                    f"Source is no longer the regular file that was planned: {src}."
+                )
+            if not to_dir_unchanged:
+                raise click.ClickException(f"Target directory is now reached by a link: {to_dir}.")
+            if not to_dir_usable:
+                raise click.ClickException(f"Target directory is not a directory: {to_dir}.")
+            if os.path.lexists(tgt):
+                raise click.ClickException(
+                    f"Target already exists: {tgt}. Move or rename it first."
+                )
+            for path in (src, tgt):
+                if is_under_any_root(path, read_only_roots):
+                    raise click.ClickException(
+                        f"{path} is under a read-only index root "
+                        "(indexing.read_only_memory_dirs), so memtomem will not move it."
+                    )
+
         plan: list[dict[str, Any]] = []
         seen_targets: set[str] = set()
         for src in sources:
@@ -2554,23 +2587,20 @@ async def _memory_migrate_run(
                 raise click.ClickException(
                     f"Source {src} is not under --from={from_scope} directory {from_dir}."
                 )
-            tgt = (to_dir / src.name).resolve()
-            if tgt.exists():
-                raise click.ClickException(
-                    f"Target already exists: {tgt}. Move or rename it first."
-                )
+            # Not resolved: a link at this name must be seen, not followed.
+            tgt = to_dir / src.name
+            _refuse_unmovable(src, tgt)
             # A glob like ``**/*.md`` can match two sources in
             # different subdirectories with the same basename (e.g.
             # ``a/rule.md`` and ``b/rule.md``). Both flatten to
-            # ``to_dir/rule.md``; the on-disk ``tgt.exists()`` check
+            # ``to_dir/rule.md``; the on-disk target check
             # passes for both because neither destination exists yet.
             # The dedup key uses ``str(...).casefold()`` so the guard
             # also catches case-only collisions (``a/Rule.md`` +
             # ``b/rule.md``) on case-insensitive filesystems — macOS
             # APFS and Windows NTFS treat those as the same directory
             # entry, so a per-Path key would let the second file's
-            # ``shutil.move`` silently overwrite the first migrated
-            # one. On case-sensitive filesystems this is conservative
+            # move collide with the first migrated one mid-batch. On case-sensitive filesystems this is conservative
             # (refuses a legitimate ``Rule.md`` + ``rule.md`` pairing)
             # but two basenames differing only by case in a batch
             # migrate are nearly always unintentional, and refusing
@@ -2582,8 +2612,8 @@ async def _memory_migrate_run(
                 raise click.ClickException(
                     f"Duplicate target after rename: {tgt}. Glob matched two "
                     f"sources whose basenames collide at the destination "
-                    f"({src.name}, case-insensitive); flat rename would "
-                    "silently overwrite on case-insensitive filesystems. "
+                    f"({src.name}, case-insensitive), so the second move could be "
+                    "refused after the first is done. "
                     "Narrow the glob or rename one source before migrating."
                 )
             seen_targets.add(target_key)
@@ -2591,7 +2621,10 @@ async def _memory_migrate_run(
             lineage = await comp.storage.count_chunk_links_for_source(src)
 
             if to_scope == "project_shared":
-                content = src.read_text(encoding="utf-8")
+                try:
+                    content = src.read_text(encoding="utf-8")
+                except OSError as exc:
+                    raise click.ClickException(f"Cannot read {src}: {exc}") from exc
                 guard = privacy.enforce_write_guard(
                     content,
                     surface="memory_migrate",
@@ -2671,12 +2704,20 @@ async def _memory_migrate_run(
                 audit_context={"files": len(plan), "from_scope": from_scope},
             )
 
-        to_dir.mkdir(parents=True, exist_ok=True)
+        # The prompt can wait for minutes, and taking a lock creates a file beside
+        # the note it is for.
+        for entry in plan:
+            _refuse_unmovable(entry["source"], entry["target"])
+
+        try:
+            to_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise click.ClickException(f"Cannot create {to_dir}: {exc}") from exc
         # ADR-0011 PR-D: hold an exclusive sidecar
         # lock on BOTH source and target paths spanning the FS move and
         # the DB UPDATE. A concurrent ``mm web`` watcher fires
         # ``index_file(target)`` on the move event; without the lock the
-        # watcher can race in between ``shutil.move`` and
+        # watcher can race in between the move and
         # ``update_chunks_scope_for_source`` and INSERT a fresh chunk
         # row at ``target`` (new UUID) before our UPDATE flips the
         # original chunk's source_file. End state: two sets of chunks
@@ -2707,14 +2748,18 @@ async def _memory_migrate_run(
         # spent each further lock is still asked, with nothing left to wait: a
         # free one is taken and a held one refuses the batch (#3890).
         lock_sources = {path for entry in plan for path in (entry["source"], entry["target"])}
-        all_lock_paths = {memory_lock_path(path) for path in lock_sources}
+        # ``resolved=True``: these are the checked paths. Resolving again would
+        # follow a link that appeared since, and create the lock beside its target.
+        all_lock_paths = {memory_lock_path(path, resolved=True) for path in lock_sources}
         deadline = time.monotonic() + _MIGRATE_SIDECAR_LOCK_BUDGET_S
         async with AsyncExitStack() as stack:
             try:
-                for source in ordered_detached_sources(lock_sources):
+                for source in ordered_detached_sources(lock_sources, resolved=True):
                     await stack.enter_async_context(
                         async_detached_source_lock(
-                            source, timeout=max(deadline - time.monotonic(), 0.0)
+                            source,
+                            timeout=max(deadline - time.monotonic(), 0.0),
+                            resolved=True,
                         )
                     )
                 for lp in sorted(all_lock_paths, key=str):
@@ -2728,9 +2773,49 @@ async def _memory_migrate_run(
                     f"{_MIGRATE_SIDECAR_LOCK_BUDGET_S:g}s — a CRUD writer or another "
                     "migrate is holding a memory file; retry."
                 ) from None
+            except OSError as exc:
+                raise click.ClickException(
+                    f"could not take the memory-migrate locks, nothing was moved: {exc}"
+                ) from exc
+
+            # The whole batch, before the first move: what changed during the
+            # wait refuses it with nothing moved.
+            for entry in plan:
+                _refuse_unmovable(entry["source"], entry["target"])
+
+            def _emit_batch_stop(name: str) -> None:
+                if is_batch:
+                    _emit_err(
+                        f"  ✗ stopped at {name}: {len(completed)} of {len(plan)} migrated "
+                        f"before this file; remaining {len(plan) - len(completed) - 1} "
+                        "file(s) untouched.",
+                        fg="red",
+                    )
+
+            # Named on the way out, whatever the outcome: a warning that cannot be
+            # written must not come between a move and its database update.
+            leftovers: list[tuple[str, Path | None]] = []
+
+            def _warn_leftovers() -> None:
+                for name, leftover in leftovers:
+                    if leftover is not None:
+                        _emit_err(
+                            f"  ! An entry is left where {name} was parked during its move: "
+                            f"{leftover}. If it is the old copy of that note, delete it.",
+                            fg="yellow",
+                        )
+
+            stack.callback(_warn_leftovers)
 
             for i, entry in enumerate(plan, 1):
                 src, tgt = entry["source"], entry["target"]
+
+                # Again per file: the ones before it took time to move.
+                try:
+                    _refuse_unmovable(src, tgt)
+                except click.ClickException:
+                    _emit_batch_stop(src.name)
+                    raise
 
                 # Apply-time privacy audit record (Gate A re-scan).
                 # Two reasons to re-scan here, not just to log an audit
@@ -2744,10 +2829,14 @@ async def _memory_migrate_run(
                 #    during the ``--confirm-project-shared`` prompt
                 #    pause. If a secret was added in that window the
                 #    pre-flight result is stale — we must honour the
-                #    apply-time decision and abort before ``shutil.move``
+                #    apply-time decision and abort before the move
                 #    lands the content in the git-tracked tier.
                 if to_scope == "project_shared":
-                    content = src.read_text(encoding="utf-8")
+                    try:
+                        content = src.read_text(encoding="utf-8")
+                    except OSError as exc:
+                        _emit_batch_stop(src.name)
+                        raise click.ClickException(f"Cannot read {src}: {exc}") from exc
                     guard = privacy.enforce_write_guard(
                         content,
                         surface="memory_migrate",
@@ -2776,7 +2865,25 @@ async def _memory_migrate_run(
                             )
                         raise click.exceptions.Exit(1)
 
-                shutil.move(str(src), str(tgt))
+                try:
+                    leftovers.append((src.name, move_file_no_replace(src, tgt)))
+                except FileExistsError as exc:
+                    _emit_batch_stop(src.name)
+                    raise click.ClickException(
+                        f"Target already exists: {tgt}. Move or rename it first."
+                    ) from exc
+                except OSError as exc:
+                    _emit_batch_stop(src.name)
+                    hint = (
+                        " A volume with no rename that refuses to replace an existing file, "
+                        "such as ExFAT or FAT32, answers this."
+                        if exc.errno in (errno.ENOTSUP, errno.EOPNOTSUPP)
+                        else ""
+                    )
+                    raise click.ClickException(f"Cannot move {src} to {tgt}: {exc}.{hint}") from exc
+                except MigratePartialError as exc:
+                    _emit_batch_stop(src.name)
+                    raise click.ClickException(exc.message) from exc
                 try:
                     updated = await comp.storage.update_chunks_scope_for_source(
                         src,
@@ -2796,7 +2903,7 @@ async def _memory_migrate_run(
                     n_done = len(completed)
                     n_total = len(plan)
                     try:
-                        shutil.move(str(tgt), str(src))
+                        leftovers.append((src.name, move_file_no_replace(tgt, src)))
                     except Exception as revert_exc:
                         # The double-
                         # failure branch is the highest-risk failure
