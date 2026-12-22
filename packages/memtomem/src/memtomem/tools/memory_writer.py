@@ -36,7 +36,7 @@ from memtomem.source_provenance import (
     source_span_hash,
     source_too_large_detail,
 )
-from memtomem.storage.sqlite_helpers import fold_path_form, resolve_path
+from memtomem.storage.sqlite_helpers import fold_path_form, resolve_path, same_resolution
 
 
 logger = logging.getLogger(__name__)
@@ -782,7 +782,7 @@ def _require_resolves_to(file_path: Path, source_path: Path, refusal: _Refusal) 
         resolved = resolve_path(file_path)
     except OSError:
         resolved = None
-    if resolved != source_path:
+    if resolved is None or not same_resolution(resolved, source_path):
         raise SourceReplacedError(
             f"{file_path} no longer resolves to {refusal.file}; {refusal.replaced}"
         )

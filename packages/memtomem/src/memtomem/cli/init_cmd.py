@@ -842,6 +842,7 @@ def _step_embedding(state: dict) -> None:
         _bge_small_size = format_size(ONNX_EMBEDDER_MODELS["bge-small-en-v1.5"][2])
         _bge_m3_size = format_size(ONNX_EMBEDDER_MODELS["bge-m3"][2])
         _e5_small_size = format_size(ONNX_EMBEDDER_MODELS["multilingual-e5-small"][2])
+        _gemma2_size = format_size(ONNX_EMBEDDER_MODELS["embeddinggemma-2"][2])
 
         click.echo("  Available models:")
         click.echo(f"    [1] all-MiniLM-L6-v2 — English, fast, tiny (~{_all_minilm_size}, 384d)")
@@ -852,13 +853,17 @@ def _step_embedding(state: dict) -> None:
         click.echo(
             f"    [4] multilingual-e5-small — multilingual CPU default (~{_e5_small_size}, 384d)"
         )
-        model_choice = nav_prompt("  Select", type=click.IntRange(1, 4), default=4)
+        click.echo(
+            f"    [5] embeddinggemma-2 — multilingual, 100+ languages (~{_gemma2_size}, 768d)"
+        )
+        model_choice = nav_prompt("  Select", type=click.IntRange(1, 5), default=4)
 
         models = {
             1: ("all-MiniLM-L6-v2", 384),
             2: ("bge-small-en-v1.5", 384),
             3: ("bge-m3", 1024),
             4: ("multilingual-e5-small", 384),
+            5: ("embeddinggemma-2", 768),
         }
         model, dimension = models[model_choice]
 
@@ -866,6 +871,12 @@ def _step_embedding(state: dict) -> None:
             click.secho(
                 f"  Note: bge-m3 is ~{_bge_m3_size} (substantial download). "
                 "For lightweight EN-only search, choose option 1 or 2.",
+                fg="yellow",
+            )
+        elif model_choice == 5:
+            click.secho(
+                f"  Note: embeddinggemma-2 is ~{_gemma2_size} and uses about 2 GB of memory "
+                "while loaded.",
                 fg="yellow",
             )
 
