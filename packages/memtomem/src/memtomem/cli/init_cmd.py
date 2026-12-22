@@ -2099,6 +2099,128 @@ def _warn_embedding_reset_skipped(state: dict, target: _EmbeddingResetTarget) ->
     click.echo("  then run 'mm embedding-reset --mode status'.")
 
 
+def _recheck_active_db(checked_db: Path) -> tuple[bool, Path | None]:
+    """Read the active database path again after a reset prompt.
+
+    Returns ``(matches_checked, active_db)``. config.json is read once and the
+    effective config is built from that read (``_override_snapshot``), so the
+    path checked is the one the file named, not whatever a second, tolerant
+    read of it fell back to. ``active_db`` is ``None`` when it cannot be
+    verified: config.json absent or unreadable, not a JSON object, a
+    ``storage`` value that is not an object, a ``storage`` section the loader
+    rejected in config.json or a ``config.d`` fragment (it then falls back to
+    another path), a target that is not a file path, or a path that cannot be
+    expanded.
+    """
+    from memtomem._store_identity import is_non_file_target
+    from memtomem.config import _ConfigFileSnapshot, _override_path
+    from memtomem.config_signature import _build_config
+    from memtomem.errors import ConfigError
+
+    raw = _config_file_bytes(_override_path)
+    if not isinstance(raw, bytes):
+        return False, None
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return False, None
+    if not isinstance(data, dict) or not isinstance(data.get("storage", {}), dict):
+        return False, None
+    try:
+        cfg = _build_config(
+            quiet=True,
+            validate_profile=False,
+            _override_snapshot=_ConfigFileSnapshot(_override_path(), data=data),
+        )
+        active_db = cfg.storage.sqlite_path.expanduser()
+    except (ConfigError, OSError, RuntimeError, ValueError):
+        return False, None
+    if any(d.section == "storage" for d in cfg.load_diagnostics) or is_non_file_target(active_db):
+        return False, None
+    return str(active_db.absolute()) == str(checked_db.absolute()), active_db
+
+
+def _shown_db_path(path: Path) -> str:
+    """*path* as reset advice prints it: absolute, through :func:`scrub_text`."""
+    return scrub_text(str(path.absolute()))
+
+
+def _echo_reset_followup(
+    state: dict,
+    *,
+    checked_db: Path,
+    reset_summary: str | None,
+) -> None:
+    """Print post-prompt reset or skip advice bound to the verified active store."""
+    matches_active, active_db = _recheck_active_db(checked_db)
+    # Absolute, so the advice names one file whichever directory it is read
+    # from (a relative storage.sqlite_path resolves against each command's own
+    # working directory), and scrubbed, since config.json supplies the text.
+    shown_checked = _shown_db_path(checked_db)
+    shown_active = _shown_db_path(active_db) if active_db is not None else None
+    if matches_active:
+        if reset_summary is not None:
+            force_cmd = _cli_command(state, "index --force <path>")
+            plain_cmd = _cli_command(state, "index")
+            click.secho(
+                f"  Vector index reset to {reset_summary} for {shown_checked}. "
+                f"Run '{force_cmd}' while {shown_checked} is the active database to "
+                f"re-embed — a plain '{plain_cmd}' matches the surviving chunks by "
+                "content hash and writes no vectors.",
+                fg="green",
+            )
+            return
+        apply_cmd = _cli_command(state, "embedding-reset --mode apply-current")
+        click.secho(
+            f"  Skipped. Run '{apply_cmd}' while {shown_checked} is the active "
+            "database to resolve it later.",
+            fg="yellow",
+        )
+        return
+
+    status_cmd = _cli_command(state, "embedding-reset --mode status")
+    if reset_summary is not None:
+        if active_db is not None:
+            click.secho(
+                f"  Vector index reset to {reset_summary} for {shown_checked}, but the "
+                f"active database changed to {shown_active} while waiting.",
+                fg="yellow",
+            )
+            click.secho(
+                f"  Re-indexing now would target {shown_active} instead of {shown_checked}. "
+                f"Run '{status_cmd}' to check {shown_active}, or point "
+                f"storage.sqlite_path back to {shown_checked} before re-embedding it.",
+                fg="yellow",
+            )
+            return
+        click.secho(
+            f"  Vector index reset to {reset_summary} for {shown_checked}, but the "
+            "active database could not be verified from the current configuration.",
+            fg="yellow",
+        )
+        click.secho(
+            f"  Run '{status_cmd}' after checking your configuration before "
+            f"re-embedding {shown_checked}.",
+            fg="yellow",
+        )
+        return
+
+    if active_db is not None:
+        click.secho(
+            f"  Skipped. Checked {shown_checked}, but the active database changed to "
+            f"{shown_active} while waiting. Run '{status_cmd}' to check {shown_active} "
+            "instead of resetting it.",
+            fg="yellow",
+        )
+        return
+    click.secho(
+        f"  Skipped. Checked {shown_checked}, but the active database could not be "
+        "verified from the current configuration. "
+        f"Run '{status_cmd}' after checking your configuration.",
+        fg="yellow",
+    )
+
+
 async def _check_embedding_mismatch(state: dict, *, interactive: bool) -> None:
     from memtomem.config import StorageConfig, embedding_policy_fingerprint
     from memtomem.embedding.identity import (
@@ -2114,7 +2236,8 @@ async def _check_embedding_mismatch(state: dict, *, interactive: bool) -> None:
         return
     embedding = target.embedding
     policy_fingerprint = embedding_policy_fingerprint(embedding)
-    storage_cfg = StorageConfig(sqlite_path=Path(state["db_path"]).expanduser())
+    checked_db = Path(state["db_path"]).expanduser()
+    storage_cfg = StorageConfig(sqlite_path=checked_db)
     # Opened *without* the configured policy on purpose: ``create_tables``
     # backfills a missing policy row from a configured fingerprint (#2619), and
     # this pass only diagnoses. Writing the new policy into the old store before
@@ -2173,9 +2296,10 @@ async def _check_embedding_mismatch(state: dict, *, interactive: bool) -> None:
             click.echo(f"  {embedding_reset_cost(chunks, vectors)}")
 
         if not interactive:
+            apply_cmd = _cli_command(state, "embedding-reset --mode apply-current")
             click.secho(
-                "  Run 'mm embedding-reset --mode apply-current' to recreate the "
-                "vector index with the new dimension.",
+                f"  Run '{apply_cmd}' while {_shown_db_path(checked_db)} is the active "
+                "database to recreate its vector index with the new dimension.",
                 fg="yellow",
             )
             return
@@ -2197,17 +2321,16 @@ async def _check_embedding_mismatch(state: dict, *, interactive: bool) -> None:
                 policy_fingerprint=policy_fingerprint,
                 max_sequence_tokens=embedding.max_sequence_tokens,
             )
-            click.secho(
-                f"  Vector index reset to {embedding.provider}/{embedding.model} "
-                f"({embedding.dimension}d). Run 'mm index --force <path>' to "
-                "re-embed — a plain 'mm index' matches the surviving chunks by "
-                "content hash and writes no vectors.",
-                fg="green",
+            _echo_reset_followup(
+                state,
+                checked_db=checked_db,
+                reset_summary=f"{embedding.provider}/{embedding.model} ({embedding.dimension}d)",
             )
         else:
-            click.secho(
-                "  Skipped. Run 'mm embedding-reset --mode apply-current' to resolve it later.",
-                fg="yellow",
+            _echo_reset_followup(
+                state,
+                checked_db=checked_db,
+                reset_summary=None,
             )
     finally:
         await storage.close()
