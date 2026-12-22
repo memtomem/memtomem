@@ -58,10 +58,18 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   even if it was not about embeddings; fix or remove it. A missing `config.json` still resets, and a
   server still running on a valid configuration it loaded before the file broke applies that one.
   `mm config show`, `mem_status` and the Web UI banner report an unusable file and an `embedding`
-  value that is not an object. A file that is unusable as
-  a whole has the new `mem_status` kind `config_file_unusable`, and `section` is `null` for it in
-  `config_load_warnings` of `GET /api/config`; an `embedding` value that is not an object is
-  reported as a rejected section.
+  value that is not an object. A file that is unusable as a whole has the new `mem_status` kind
+  `config_file_unusable`, and `section` is `null` for it in `config_load_warnings` of
+  `GET /api/config`; an `embedding` value that is not an object is reported as a rejected section.
+
+- **The Web UI's embedding reset no longer records a model the server is not using (#4326).**
+  When `mm web` reloads embedding settings edited in `config.json`, it keeps the embedder it
+  started with. A reset after such a reload recorded the new model, and the forced re-index then stored
+  the old model's vectors under it, with no mismatch reported. `POST /api/embedding-reset` now
+  answers 409 before deleting anything when the provider, model, dimension or embedding policy
+  differs from what the server embeds with, and says to restart `mm web`. A store already in this
+  state cannot be told apart by its metadata: if you reset from the Web UI after such an edit,
+  restart `mm web` and run `mm index --force <memory_dir>`.
 
 - **An embedding reset no longer deletes every vector when the `embedding` section of the config
   was rejected (#4325).** With a section that fails validation, such as an E5 model with
