@@ -38,6 +38,7 @@ class _FakeEmbeddingCfg:
     provider: str = "onnx"
     model: str = "bge-m3"
     dimension: int = 1024
+    max_sequence_tokens: int = 1024
 
 
 @dataclass
