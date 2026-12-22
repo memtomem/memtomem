@@ -2143,11 +2143,11 @@ async def mem_embedding_reset(
         rejected = rejected_embedding_sections(config)
         incomplete = None if rejected else incomplete_embedding_identity_reason(config)
         if rejected:
-            lines.append("\nWarning: Config section rejected!")
+            lines.append("\nWarning: Part of the config could not be used!")
             lines.extend(f"  {line}" for line in rejected)
             lines.append(
-                "  The Config lines above are the settings in effect without it. The reset is "
-                "refused until it is fixed and the MCP server restarted."
+                "  The Config lines above are the settings in effect without what is listed here. "
+                "The reset is refused until every file named is fixed and the MCP server restarted."
             )
         elif incomplete is not None:
             lines.append("\nWarning: Configured embedding identity is incomplete!")

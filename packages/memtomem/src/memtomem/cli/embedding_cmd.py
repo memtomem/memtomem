@@ -87,7 +87,7 @@ async def _run(mode: str, *, assume_yes: bool = False) -> None:
 
     if mode == "apply-current":
         # Before the store is opened: opening can already record the policy of
-        # the settings left without the rejected section. A plain
+        # the settings left without the unusable part. A plain
         # ``ClickException``, because the ``ConfigError`` hint names only
         # config.json and ``mm init``, and neither repairs a fragment.
         refusal = embedding_reset_refusal(cfg, after_fix="run this command again")
@@ -144,12 +144,12 @@ async def _run_initialized(
         rejected = rejected_embedding_sections(cfg)
         incomplete = None if rejected else incomplete_embedding_identity_reason(cfg)
         if rejected:
-            click.echo(click.style("\nConfig section rejected!", fg="yellow"))
+            click.echo(click.style("\nPart of the config could not be used!", fg="yellow"))
             for line in rejected:
                 click.echo(f"  {line}")
             click.echo(
-                "  The Config lines above are the settings in effect without it. "
-                "The reset is refused until it is fixed."
+                "  The Config lines above are the settings in effect without what is listed "
+                "here. The reset is refused until every file named is fixed."
             )
         elif incomplete is not None:
             click.echo(click.style("\nConfigured embedding identity is incomplete!", fg="yellow"))

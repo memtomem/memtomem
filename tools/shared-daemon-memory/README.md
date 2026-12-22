@@ -65,7 +65,9 @@ manifest digest, and the runs of one invocation must have the same digest.
 ## What it does not show
 
 - **Claude Code.** The sessions are the MCP SDK's stdio client, not Claude Code; whether
-  real client sessions join and behave the same is not measured.
+  real client sessions join and behave the same is not measured here. A separate one-off
+  run did
+  ([results](https://github.com/memtomem/memtomem/issues/4307#issuecomment-7946624940)).
 - **One machine, one configuration.** No reranker, no other embedder, no Linux.
 - **Summed memory is not unique memory.** RSS and `phys_footprint` are summed per
   process; pages shared between processes are counted in each.

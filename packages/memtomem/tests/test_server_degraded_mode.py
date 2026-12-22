@@ -2354,6 +2354,7 @@ async def rejected_embedding_app(request, tmp_path, monkeypatch):
 
     ``request.param`` says whether the store holds E5 vectors (a mismatch with
     the ``none`` provider left in effect) or was never stamped (no mismatch).
+    A ``(file name, text)`` pair instead writes that file, over a stamped store.
     """
     import json
     import os
@@ -2370,6 +2371,9 @@ async def rejected_embedding_app(request, tmp_path, monkeypatch):
     root.mkdir()
     db_path = root / "memtomem.db"
     e5 = {"provider": "onnx", "model": "intfloat/multilingual-e5-small"}
+    name, text = "config.json", json.dumps({"embedding": {**e5, "dimension": 1024}})
+    if isinstance(request.param, tuple):
+        name, text = request.param
     if request.param:
         seed = SqliteBackend(
             StorageConfig(sqlite_path=db_path),
@@ -2380,16 +2384,15 @@ async def rejected_embedding_app(request, tmp_path, monkeypatch):
         await seed.initialize()
         await seed.upsert_chunks([make_chunk("kept vector", embedding=[0.1] * 384)])
         await seed.close()
-    (root / "config.json").write_text(
-        json.dumps({"embedding": {**e5, "dimension": 1024}}), encoding="utf-8"
-    )
+    (root / name).parent.mkdir(exist_ok=True)
+    (root / name).write_text(text, encoding="utf-8")
 
     comp = await create_components()
     try:
         # What makes the reset dangerous: the section is gone, not applied.
-        assert [d.section for d in comp.config.load_diagnostics] == ["embedding"]
+        assert [d.section for d in comp.config.load_diagnostics] in (["embedding"], [None])
         assert comp.config.embedding.provider == "none"
-        assert (comp.storage.embedding_mismatch is not None) is request.param
+        assert (comp.storage.embedding_mismatch is not None) is bool(request.param)
         yield _make_app(comp)
     finally:
         await close_components(comp)
@@ -2426,6 +2429,34 @@ async def test_reset_status_reports_a_rejected_section_and_offers_no_reset(rejec
     assert "apply_current" not in out
     assert "in sync" not in out
     assert ('"revert_to_stored"' in out) is mismatch
+
+
+@pytest.mark.parametrize(
+    "rejected_embedding_app",
+    [
+        (name, text)
+        for name in ("config.json", "config.d/10-bad.json")
+        for text in ('{"embedding": {},}', "[]", '{"embedding": "onnx"}')
+    ],
+    indirect=True,
+    ids=[f"{layer}-{shape}" for layer in ("json", "d") for shape in ("syntax", "root", "section")],
+)
+async def test_an_unusable_config_file_refuses_and_is_named(rejected_embedding_app, request):
+    """#4336: the loader now records these files, so the same guard sees them."""
+    app = rejected_embedding_app
+    name = request.node.callspec.params["rejected_embedding_app"][0]
+    before = await app.storage.read_embedding_stamp_fresh()
+    assert before["vectors"] == 1
+
+    out = await mem_embedding_reset(mode="apply_current", ctx=_StubCtx(app))  # type: ignore[arg-type]
+
+    assert out.startswith("Error: ")
+    assert f"{name}: not " in out
+    assert await app.storage.read_embedding_stamp_fresh() == before
+
+    status = await mem_embedding_reset(mode="status", ctx=_StubCtx(app))  # type: ignore[arg-type]
+    assert f"{name}: not " in status
+    assert "apply_current" not in status
 
 
 # ── #4335: an incomplete configured identity is not a reset target ──────────

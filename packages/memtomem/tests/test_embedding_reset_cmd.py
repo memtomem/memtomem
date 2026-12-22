@@ -589,6 +589,67 @@ def test_status_reports_the_rejected_section_and_offers_no_reset(
     assert ("--mode revert-to-stored" in result.stdout) is mismatch
 
 
+# ── #4336: a config file that cannot be used is not a reset target either ────
+
+
+@pytest.mark.parametrize("layer", ["config.json", "config.d"])
+@pytest.mark.parametrize(
+    ("text", "reason"),
+    [
+        ('{"embedding": {},}', "not valid JSON"),
+        ("[]", "not a JSON object"),
+        ('{"embedding": "onnx"}', "not a JSON object"),
+    ],
+    ids=["syntax", "root", "section"],
+)
+def test_apply_current_refuses_an_unusable_config_file(
+    home, runner: CliRunner, layer: str, text: str, reason: str
+) -> None:
+    root = home / ".memtomem"
+    db_path = root / "memtomem.db"
+    label = "config.json" if layer == "config.json" else "config.d/10-bad.json"
+    (root / label).parent.mkdir(parents=True)
+    _stamp_1024(db_path, content="chunk")
+    (root / label).write_text(text, encoding="utf-8")
+    before = _meta(db_path)
+
+    result = runner.invoke(cli, ["embedding-reset", "--mode", "apply-current", "--yes"])
+
+    assert result.exit_code == 1, result.output
+    (refusal,) = [ln for ln in result.stderr.splitlines() if ln.startswith("Error: ")]
+    assert "no vectors were deleted" in refusal
+    assert f"{label}: {reason}" in refusal
+    assert _counts(db_path) == (1, 1)
+    assert _meta(db_path) == before
+
+    status = runner.invoke(cli, ["embedding-reset"])
+    assert status.exit_code == 0, status.output
+    assert f"{label}: {reason}" in status.stdout
+    assert "--mode apply-current" not in status.stdout
+
+
+def test_an_unusable_config_refuses_before_opening_the_store(home, runner: CliRunner) -> None:
+    root = home / ".memtomem"
+    root.mkdir()
+    (root / "config.json").write_text("{", encoding="utf-8")
+
+    result = runner.invoke(cli, ["embedding-reset", "--mode", "apply-current", "--yes"])
+
+    assert result.exit_code == 1, result.output
+    assert not (root / "memtomem.db").exists()
+
+
+def test_a_missing_config_file_still_allows_the_reset(home, runner: CliRunner) -> None:
+    db_path = home / ".memtomem" / "memtomem.db"
+    db_path.parent.mkdir()
+    _stamp_1024(db_path, content="chunk")
+
+    result = runner.invoke(cli, ["embedding-reset", "--mode", "apply-current", "--yes"])
+
+    assert result.exit_code == 0, result.output
+    assert "DB reset to none/" in result.output
+
+
 # ── #4335: an incomplete configured identity is not a reset target ──────────
 
 
