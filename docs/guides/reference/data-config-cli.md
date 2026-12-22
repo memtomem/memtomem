@@ -401,7 +401,7 @@ uptime probes and dashboards can pattern-match on the keys:
 
 | Key | Description |
 |-----|-------------|
-| `kind` | Open enum; current values include `embedding_dim_mismatch`, `config_section_rejected` (a `config.json` or `config.d/` section that failed validation and was ignored; see [External edits](../configuration.md#external-edits-while-the-web-ui-is-running)), `tokenizer_fallback` (a `kiwipiepy` backend tokenizing, or about to tokenize, as `unicode61`) and `tokenizer_switch_pending` (`search.tokenizer` differs from the tokenizer the server's backend is set to). Consumers must tolerate unknown kinds. |
+| `kind` | Open enum; current values include `embedding_dim_mismatch`, `config_section_rejected` (a `config.json` or `config.d/` section that failed validation and was ignored; see [External edits](../configuration.md#external-edits-while-the-web-ui-is-running)), `config_file_unusable` (a whole file that could not be read or is not a JSON object), `tokenizer_fallback` (a `kiwipiepy` backend tokenizing, or about to tokenize, as `unicode61`) and `tokenizer_switch_pending` (`search.tokenizer` differs from the tokenizer the server's backend is set to). Consumers must tolerate unknown kinds. |
 | `stored` / `configured` | Present for embedding-mismatch entries; echoes the DB vs runtime provider/model/dimension. |
 | `chunks` | Present for embedding-mismatch entries; chunk rows in the store. |
 | `configured` / `active` | On tokenizer entries: `search.tokenizer`, and the backend's effective tokenizer when the report was collected — the tokenizer it is set to, except `unicode61` once a `kiwipiepy` backend has fallen back in that process. |

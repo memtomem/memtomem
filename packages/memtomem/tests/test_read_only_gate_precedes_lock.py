@@ -45,6 +45,7 @@ SRC = Path(__file__).resolve().parents[1] / "src" / "memtomem"
 #: the two taken for a source outside every managed directory.
 _ACQUIRE_NAMES = {
     "async_file_lock",
+    "async_noncreating_file_lock",
     "async_memory_file_lock",
     "async_writable_memory_file_lock",
     "async_detached_source_lock",
@@ -96,9 +97,12 @@ _EXEMPT = {
     ("context/_atomic.py", "async_memory_file_lock"),
     # Indexing a protected root only opens an adjacent sidecar that already exists.
     ("indexing/engine.py", "_locked_index"),
-    # The artifact Store and namespace coordination are separate domains with
-    # their own roots — read-only memory roots do not govern them.
+    # Gated by its own ``_refuse_unmovable``, which this scan does not recognise:
+    # it checks the whole batch before the locks and again under them. Pinned by
+    # ``test_context_memory_migrate_destination.py``.
     ("cli/context_cmd.py", "_memory_migrate_run"),
+    # Namespace coordination is a separate domain with its own roots — read-only
+    # memory roots do not govern it.
     ("services/namespace_management.py", "_coordinated_mutation"),
     # Deletes index rows; its own gates live in the tool body above the lock.
     ("server/tools/memory_crud.py", "mem_delete"),

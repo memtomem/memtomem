@@ -20,6 +20,7 @@ from unittest.mock import AsyncMock
 import pytest
 from fastapi.testclient import TestClient
 
+from memtomem.embedding.identity import EmbeddingIdentity
 from memtomem.web.app import create_app
 
 DEGRADED = {
@@ -47,6 +48,7 @@ def _make_app(*, mismatch: dict | None, watcher=None, started: bool | None = Non
     app = create_app(lifespan=None, mode="prod")
     app.state.storage = storage
     app.state.config = config
+    app.state.live_embedding_identity = EmbeddingIdentity.from_config(config.embedding)
     # What the lifespan publishes: an instance in every mode, started only when
     # the embedding was healthy.
     app.state.file_watcher = watcher

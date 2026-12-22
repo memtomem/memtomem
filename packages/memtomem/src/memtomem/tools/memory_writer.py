@@ -36,7 +36,7 @@ from memtomem.source_provenance import (
     source_span_hash,
     source_too_large_detail,
 )
-from memtomem.storage.sqlite_helpers import fold_path_form, resolve_path
+from memtomem.storage.sqlite_helpers import fold_path_form, resolve_path, same_resolution
 
 
 logger = logging.getLogger(__name__)
@@ -628,14 +628,14 @@ def _open_same_file(
 
     The open is the decision, for the append after a preflight
     (:func:`_open_judged_existing`) and for the re-index after a write
-    (:func:`open_written`). The ``opener`` passes no ``O_CREAT``, so a file
-    removed since is not recreated. The descriptor must be a regular file with
-    ``identity``: a symlink put at the path since leads to another inode and
-    is refused, while a path that led through a link all along opens the same
-    inode and keeps working. Same inode through another hard-linked name passes
-    the open, as it does for :func:`_rewrite_in_place`; the append then refuses
-    such a file on this descriptor (:func:`append_blocks`), while the re-index
-    read reads it.
+    (:func:`open_written` when an inode is recorded). The ``opener`` passes no
+    ``O_CREAT``, so a file removed since is not recreated. The descriptor must
+    be a regular file with ``identity``: a symlink put at the path since leads
+    to another inode and is refused, while a path that led through a link all
+    along opens the same inode and keeps working. Same inode through another
+    hard-linked name passes the open, as it does for :func:`_rewrite_in_place`;
+    the append then refuses such a file on this descriptor
+    (:func:`append_blocks`), while the re-index read reads it.
 
     Where the filesystem gives no identity (``st_ino == 0``), the path is
     required to resolve to ``source_path`` before the open and after it: the
@@ -643,6 +643,8 @@ def _open_same_file(
     it, the second one put in place before the open and left there. That
     narrows the window without closing it: a link put in place after the
     first resolution and taken away before the second is not seen.
+    (:func:`open_written` takes :func:`_open_bound_written` instead where the
+    platform walks by descriptor (:data:`_WALKS`), which binds the open itself.)
 
     Raises :class:`SourceRemovedError` or :class:`SourceReplacedError`.
     """
@@ -681,18 +683,90 @@ def _open_judged_existing(file_path: Path, judged: JudgedSource) -> IO[str]:
     )
 
 
+def _has_link_on_path(path: Path) -> bool:
+    """Whether ``path`` or any of its ancestors is currently a symlink (or Windows junction)."""
+    win = sys.platform == "win32"
+    return any(os.path.islink(p) or (win and os.path.isjunction(p)) for p in (path, *path.parents))
+
+
+def _open_bound_written(file_path: Path) -> IO[bytes]:
+    """Open ``file_path`` by a walk that follows no link, when no inode was recorded (#4263).
+
+    Only where :data:`_WALKS` (:func:`open_written` decides). The descriptor
+    comes from :func:`_open_walked_leaf` itself, not from
+    :func:`open_bound_descriptor`, whose other branch can leave the open
+    unbound: here every open is the walk, so a symlink placed on ``file_path``
+    or a parent directory — even only while the open runs — raises
+    :class:`SourcePathChangedError` (a :class:`SourceReplacedError`) instead of
+    reading the link target.
+
+    ``ENXIO`` (a socket at the path, or a device with nothing behind it) is a
+    replacement, and a parent that is now a plain file, not a link, is a
+    removal, as :func:`_open_existing` answers both: the engine then keeps the
+    source's chunks as a missing source (under ``retain_missing_dirs``, shown)
+    rather than holding them as relinked.
+    """
+    try:
+        fd = _open_walked_leaf(file_path, plain_parent_is_removed=True)
+    except NotADirectoryError as exc:
+        raise SourceRemovedError(
+            f"{file_path} was removed before {_REINDEX.before}; {_REINDEX.removed}"
+        ) from exc
+    except FileNotFoundError as exc:
+        if _has_link_on_path(file_path):
+            raise SourcePathChangedError(_CHANGED_PATH.format(key=file_path)) from exc
+        raise SourceRemovedError(
+            f"{file_path} was removed before {_REINDEX.before}; {_REINDEX.removed}"
+        ) from exc
+    except PermissionError as exc:
+        if os.path.isdir(file_path):
+            raise SourceReplacedError(
+                f"{file_path} is a directory, not {_REINDEX.file}; {_REINDEX.replaced}"
+            ) from exc
+        raise
+    except OSError as exc:
+        if exc.errno == errno.ENXIO:
+            raise SourceReplacedError(
+                f"{file_path} is no longer a regular file; {_REINDEX.replaced}"
+            ) from exc
+        raise
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise SourceReplacedError(
+                f"{file_path} is no longer {_REINDEX.file}; {_REINDEX.replaced}"
+            )
+        raw = io.FileIO(fd, "rb", closefd=True)
+    except BaseException:
+        os.close(fd)
+        raise
+    try:
+        return io.BufferedReader(raw)
+    except BaseException:
+        raw.close()
+        raise
+
+
 def open_written(source: WrittenSource) -> IO[bytes]:
     """Open the file a memory tool wrote, for its re-index to read (#3320).
 
     ``source.source_path`` is opened as given, read-only, and the descriptor
     must be the regular file the write went through (:func:`_open_same_file`).
+    When ``source.identity`` is ``None`` because the filesystem reports no
+    inode (#4263), a platform that walks by descriptor (:data:`_WALKS`) opens
+    it by that walk instead (:func:`_open_bound_written`), which refuses a link
+    on the path, even one in place only while the open runs; elsewhere
+    :func:`_open_same_file` requires the path to resolve to itself before the
+    open and after it, which narrows that window without closing it.
+
     Raises :class:`SourceReplacedError` when something else answers to the
     path now — a link, another file, a directory, a FIFO (opened
     ``O_NONBLOCK`` so one with no writer does not block) — and
     :class:`SourceRemovedError` when nothing does. The caller reads the bytes
     off the handle and closes it.
     """
-
+    if source.identity is None and _WALKS:
+        return _open_bound_written(source.source_path)
     return _open_same_file(
         source.source_path,
         source.identity,
@@ -708,7 +782,7 @@ def _require_resolves_to(file_path: Path, source_path: Path, refusal: _Refusal) 
         resolved = resolve_path(file_path)
     except OSError:
         resolved = None
-    if resolved != source_path:
+    if resolved is None or not same_resolution(resolved, source_path):
         raise SourceReplacedError(
             f"{file_path} no longer resolves to {refusal.file}; {refusal.replaced}"
         )
@@ -1897,7 +1971,7 @@ def _windows_handle_path(fd: int) -> str | None:
     return buf.value
 
 
-def _open_walked_leaf(key: Path) -> int:
+def _open_walked_leaf(key: Path, *, plain_parent_is_removed: bool = False) -> int:
     """A read-only descriptor for ``key``'s leaf, reached by a walk that follows no link.
 
     The walk starts at the root and opens one component at a time by descriptor,
@@ -1909,6 +1983,15 @@ def _open_walked_leaf(key: Path) -> int:
     ``FileNotFoundError``. The leaf is opened ``O_NONBLOCK``, so a pipe there
     does not wait for a writer, and what it is — a directory included — is for
     the caller to judge. The caller closes the descriptor.
+
+    ``plain_parent_is_removed`` (:func:`_open_bound_written` only): a parent
+    step that answers ``ENOTDIR`` is ambiguous, since macOS answers a link
+    there with it too. With the flag, the name is looked at under the walked
+    directory's descriptor without following it (:func:`_plain_non_directory`)
+    and, if it is neither a link nor a directory, ``NotADirectoryError`` is
+    raised: the directory the file was in is gone, as an open by path would
+    answer. A link, or an answer that cannot be had, stays a
+    :class:`SourcePathChangedError`. Without it every caller keeps the refusal.
     """
     try:
         dir_fd = os.open(key.anchor, _O_WALK | _O_DIRECTORY)
@@ -1921,6 +2004,14 @@ def _open_walked_leaf(key: Path) -> int:
             try:
                 opened = _walk_open(dir_fd, name)
             except OSError as exc:
+                if (
+                    plain_parent_is_removed
+                    and exc.errno == errno.ENOTDIR
+                    and _plain_non_directory(dir_fd, name)
+                ):
+                    raise NotADirectoryError(
+                        errno.ENOTDIR, os.strerror(errno.ENOTDIR), os.fspath(key)
+                    ) from exc
                 _refuse_changed_path(key, exc)
                 raise
             child = _only_directory(opened)
@@ -1945,6 +2036,18 @@ def _open_walked_leaf(key: Path) -> int:
             if leaf >= 0:
                 os.close(leaf)
             raise
+
+
+def _plain_non_directory(dir_fd: int, name: str) -> bool:
+    """Whether ``name`` under ``dir_fd`` is, unfollowed, neither a link nor a directory.
+
+    ``False`` when the look fails: only a confirmed answer is taken.
+    """
+    try:
+        mode = os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode
+    except OSError:
+        return False
+    return not stat.S_ISLNK(mode) and not stat.S_ISDIR(mode)
 
 
 def open_bound_descriptor(key: Path) -> int:

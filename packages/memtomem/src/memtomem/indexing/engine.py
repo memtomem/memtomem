@@ -13,7 +13,6 @@ import sqlite3
 import stat as stat_module
 import time
 from collections.abc import (
-    Awaitable,
     Callable,
     Iterable,
     Iterator,
@@ -22,7 +21,7 @@ from collections.abc import (
 )
 from pathlib import Path
 from uuid import UUID
-from typing import IO, TYPE_CHECKING, Any, Literal, TypedDict, cast
+from typing import IO, TYPE_CHECKING, Any, Literal, Protocol, TypedDict, cast
 
 import pathspec
 
@@ -64,6 +63,7 @@ from memtomem.storage.sqlite_helpers import is_under_any_root as _is_under_any_r
 from memtomem.storage.sqlite_helpers import leaf_names_own_key, norm_path, own_leaf_key
 from memtomem.storage.sqlite_helpers import resolves_under_any_root as _resolves_under_any_root
 from memtomem.storage.sqlite_helpers import resolve_path
+from memtomem.storage.sqlite_helpers import same_resolution as _same_resolution
 from memtomem.storage.orphan_detect import RetainRule
 from memtomem.tools.entity_sync import sync_entities_for_chunks
 from memtomem.tools.memory_writer import (
@@ -260,6 +260,23 @@ class SourceRelinkedError(RetryableError):
     """
 
 
+def _present_without_file_lock(file_path: Path) -> TimeoutError:
+    """Refusal for a pass entered without the adjacent flock that finds the source (#4296)."""
+    return TimeoutError(
+        f"Source became present while indexing without file lock; retry: {file_path}"
+    )
+
+
+def _unverified_missing_without_file_lock(file_path: Path) -> TimeoutError:
+    """Refusal for a pass entered without the adjacent flock whose ``stat`` fails
+    other than "missing", so absence cannot be confirmed (#4296)."""
+    return TimeoutError(f"Source could not be verified missing without file lock: {file_path}")
+
+
+class _LockedIndexRun(Protocol):
+    async def __call__(self, *, missing_only: bool = False) -> tuple[IndexFileResult, float]: ...
+
+
 def _walk_leaf_key(path: Path, roots: IndexRoots | None) -> str:
     """Like own_leaf_key, reusing a configured parent's walk resolution (#2966)."""
     if roots is not None and path.parent in roots.dirs:
@@ -281,16 +298,6 @@ def _decision_path(file_path: Path) -> Path:
         return resolve_path(file_path)
     except OSError:
         return file_path
-
-
-def _same_resolution(first: Path, second: Path) -> bool:
-    """Whether two resolutions of a source name the same path, letter case included.
-
-    ``PureWindowsPath`` equality ignores case, but a case-sensitive Windows
-    directory holds ``a.md`` and ``A.md`` as two files (#4251). Comparing the
-    parts keeps case there and is ``Path`` equality on POSIX.
-    """
-    return first.parts == second.parts
 
 
 def _require_same_source(file_path: Path, source_key: str) -> None:
@@ -1537,7 +1544,7 @@ class IndexEngine:
         self-deadlocking.
         """
 
-        async def _run() -> tuple[IndexFileResult, float]:
+        async def _run(*, missing_only: bool = False) -> tuple[IndexFileResult, float]:
             start = time.monotonic()
             # A new watcher delete may arrive while this file is being read.
             # Release only visibility rows that preceded this indexing pass.
@@ -1617,6 +1624,7 @@ class IndexEngine:
                     opened=opened,
                     read_key=hold_key,
                     on_mutation=on_mutation,
+                    missing_only=missing_only,
                 )
             except PrivacyRejection as exc:
                 await self._hold_blocked_source(path, exc)
@@ -1711,7 +1719,7 @@ class IndexEngine:
         *,
         lock_held: bool,
         engine_serialized: bool,
-        run: Callable[[], Awaitable[tuple[IndexFileResult, float]]],
+        run: _LockedIndexRun,
         index_roots: IndexRoots | None = None,
     ) -> tuple[IndexFileResult, float]:
         """L2 → L3 half of :meth:`_index_file_locked`, slot already held.
@@ -1730,7 +1738,7 @@ class IndexEngine:
             _MEMORY_SIDECAR_LOCK_BUDGET_S,
             async_detached_source_lock,
             async_existing_memory_file_lock,
-            async_file_lock,
+            async_noncreating_file_lock,
             memory_lock_path,
         )
 
@@ -1744,9 +1752,11 @@ class IndexEngine:
 
         # Skip the sidecar when the caller already holds it (lock_held) or
         # when the parent dir is gone (#1566: a delete-by-source pass for a
-        # vanished file — taking the sidecar would ``mkdir`` the deleted
-        # parent back into existence just to lock a delete, resurrecting the
-        # directory the user removed). ``_index_lock`` still serializes
+        # vanished file needs no flock, and no acquire may ``mkdir`` the
+        # directory the user removed back into existence). The acquire below
+        # never creates the parent either (#4037); this check is what spares
+        # the common vanished-file pass an acquire that would only degrade.
+        # ``_index_lock`` still serializes
         # in-process — including for an ``engine_serialized=False`` caller,
         # which would otherwise hold no lock at all; a migrate sidecar for a
         # missing-parent path lives in that same missing parent, so no live
@@ -1764,10 +1774,29 @@ class IndexEngine:
                     # An adjacent-only writer may have created the directory
                     # while we waited (#3345). Drop L3 before taking its L2.
                     if not lock_path.parent.is_dir():
-                        return await run()
+                        return await run(missing_only=True)
             remaining = max(_MEMORY_SIDECAR_LOCK_BUDGET_S - (time.monotonic() - lock_started), 0.0)
             if self.can_create_source_sidecar(lock_path.parent, index_roots):
-                await held.enter_async_context(async_file_lock(lock_path, timeout=remaining))
+                adjacent = contextlib.AsyncExitStack()
+                if not await adjacent.enter_async_context(
+                    async_noncreating_file_lock(lock_path, timeout=remaining)
+                ):
+                    # The directory went away after the check above (#4037).
+                    # Leave the degraded guard first: it is not reentrant.
+                    await adjacent.aclose()
+                    async with self._index_lock:
+                        if lock_path.parent.is_dir():
+                            # Back again: fail closed rather than run without
+                            # the flock. ``TimeoutError`` is what the bulk path
+                            # and the watcher already treat as retryable.
+                            raise TimeoutError(
+                                f"could not acquire {lock_path}: its directory was "
+                                "removed and recreated while the lock was being taken"
+                            )
+                        # No flock: a file recreated after this check is
+                        # refused, not indexed, as on the fast path (#4296).
+                        return await run(missing_only=True)
+                held.push_async_exit(adjacent)
             else:
                 await held.enter_async_context(
                     async_existing_memory_file_lock(source, timeout=remaining)
@@ -2967,6 +2996,7 @@ class IndexEngine:
         opened: IO[bytes] | None = None,
         read_key: str | None = None,
         on_mutation: Callable[[], None] | None = None,
+        missing_only: bool = False,
     ) -> IndexFileResult:
         # ``read_key`` is the source's key as ``_index_file_locked`` took it,
         # before the ``stat`` below: where ``stat`` or the read cannot open the
@@ -3017,6 +3047,8 @@ class IndexEngine:
             # stale chunks instead of a silent no-op.
             return await self._delete_missing_source(file_path, path_scope=path_scope, key=hold_key)
         except OSError as exc:
+            if missing_only:
+                raise _unverified_missing_without_file_lock(file_path) from exc
             held = await self._hold_waiting(file_path, f"stat_error:{exc.errno}", key=hold_key)
             return {
                 "total": 0,
@@ -3026,6 +3058,12 @@ class IndexEngine:
                 "errors": [],
                 "mutated": held,
             }
+
+        if missing_only:
+            # Entered without the adjacent flock because the parent directory
+            # was gone; a concurrent writer recreated it before stat ran, so
+            # refuse and let the caller retry under L2 (#4296).
+            raise _present_without_file_lock(file_path)
 
         mismatch = getattr(self._storage, "embedding_mismatch", None)
         if isinstance(mismatch, dict):

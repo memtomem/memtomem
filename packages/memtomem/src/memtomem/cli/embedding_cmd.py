@@ -73,6 +73,7 @@ async def _run(mode: str, *, assume_yes: bool = False) -> None:
     from memtomem.config import (
         Mem2MemConfig,
         embedding_policy_fingerprint,
+        embedding_reset_refusal,
         load_config_d,
         load_config_overrides,
     )
@@ -83,6 +84,15 @@ async def _run(mode: str, *, assume_yes: bool = False) -> None:
     # Reporting modes must not migrate config.json just to show guidance.
     # Storage initialization is retained; these are not read-only DB queries.
     load_config_overrides(cfg, migrate=(mode == "apply-current"))
+
+    if mode == "apply-current":
+        # Before the store is opened: opening can already record the policy of
+        # the settings left without the unusable part. A plain
+        # ``ClickException``, because the ``ConfigError`` hint names only
+        # config.json and ``mm init``, and neither repairs a fragment.
+        refusal = embedding_reset_refusal(cfg, after_fix="run this command again")
+        if refusal is not None:
+            raise click.ClickException(refusal)
 
     # Relaxed mode: this CLI is explicitly the recovery tool for the
     # dim=0 / real-provider mismatch that ``create_tables`` fails-fast on.
@@ -108,7 +118,7 @@ async def _run(mode: str, *, assume_yes: bool = False) -> None:
 async def _run_initialized(
     storage: SqliteBackend, cfg: Mem2MemConfig, mode: str, *, assume_yes: bool
 ) -> None:
-    from memtomem.config import embedding_policy_fingerprint
+    from memtomem.config import embedding_policy_fingerprint, rejected_embedding_sections
 
     mismatch = getattr(storage, "embedding_mismatch", None)
     stored = getattr(storage, "stored_embedding_info", None)
@@ -127,24 +137,35 @@ async def _run_initialized(
             f"({cfg.embedding.dimension}d)"
         )
         click.echo(f"  Config max sequence tokens: {cfg.embedding.max_sequence_tokens}")
+        rejected = rejected_embedding_sections(cfg)
+        if rejected:
+            click.echo(click.style("\nPart of the config could not be used!", fg="yellow"))
+            for line in rejected:
+                click.echo(f"  {line}")
+            click.echo(
+                "  The Config lines above are the settings in effect without what is listed "
+                "here. The reset is refused until every file named is fixed."
+            )
         if mismatch is None:
-            click.echo(click.style("\nNo mismatch — DB and config are in sync.", fg="green"))
+            if not rejected:
+                click.echo(click.style("\nNo mismatch — DB and config are in sync.", fg="green"))
         else:
             click.echo(click.style("\nMismatch detected!", fg="yellow"))
-            chunks, vectors = await embedding_reset_counts(storage)
-            if store_has_nothing_to_reset(chunks, vectors):
-                # #2423: an empty store loses nothing to the reset.
-                click.echo(
-                    "  mm embedding-reset --mode apply-current    # reset DB to config; "
-                    "this store currently holds no chunks or vectors"
-                )
-            else:
-                click.echo(
-                    "  mm embedding-reset --mode apply-current    "
-                    "# reset DB (destructive, re-index needed)"
-                )
-                if chunks is not None:
-                    click.echo(f"      {embedding_reset_cost(chunks, vectors)}")
+            if not rejected:
+                chunks, vectors = await embedding_reset_counts(storage)
+                if store_has_nothing_to_reset(chunks, vectors):
+                    # #2423: an empty store loses nothing to the reset.
+                    click.echo(
+                        "  mm embedding-reset --mode apply-current    # reset DB to config; "
+                        "this store currently holds no chunks or vectors"
+                    )
+                else:
+                    click.echo(
+                        "  mm embedding-reset --mode apply-current    "
+                        "# reset DB (destructive, re-index needed)"
+                    )
+                    if chunks is not None:
+                        click.echo(f"      {embedding_reset_cost(chunks, vectors)}")
             if stored and not embedding_identity_complete(stored["provider"], stored["model"]):
                 click.echo("  Revert-to-stored is unavailable: the stored identity is incomplete.")
             else:

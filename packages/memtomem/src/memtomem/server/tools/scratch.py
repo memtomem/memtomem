@@ -5,8 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 
-import anyio
-
+from memtomem._settlement import settle_async_outcome
 from memtomem.server import mcp
 from memtomem.server.context import AppContext, CtxType, _get_app_initialized
 from memtomem.server.error_handler import tool_handler
@@ -48,6 +47,7 @@ async def mem_scratch_set(
     await app.storage.scratch_set(
         key, value, session_id=app.current_session_id, expires_at=expires_at
     )
+    app.clear_scratch_uncertain(key)
 
     parts = [f"Stored: {key}"]
     if ttl_minutes:
@@ -119,7 +119,7 @@ async def mem_scratch_promote(
     entry = await app.storage.scratch_get(key)
     if entry is None:
         return _not_found(key)
-    refusal = _unpromotable(key, entry)
+    refusal = _unpromotable(app, key, entry)
     if refusal is not None:
         return refusal
 
@@ -131,10 +131,12 @@ async def mem_scratch_promote(
     # caller passes ``"1"``, and SQLite reads both as the same row.
     lock = app.get_scratch_key_lock(entry["key"])
     async with lock:
+        if app.is_scratch_value_uncertain(entry["key"], entry["value"]):
+            return _uncertain_promote_refusal(key)
         current = await app.storage.scratch_get(key)
         if current is None:
             return _not_found(key)
-        refusal = _unpromotable(key, current)
+        refusal = _unpromotable(app, key, current)
         if refusal is not None:
             return refusal
         if current["value"] != entry["value"]:
@@ -151,7 +153,16 @@ def _not_found(key: str) -> str:
     return f"Key '{key}' not found in working memory."
 
 
-def _unpromotable(key: str, entry: dict) -> str | None:
+def _uncertain_promote_refusal(key: str) -> str:
+    return (
+        f"Error: '{key}' may already have been written to long-term memory, and its "
+        "scratchpad entry could not be marked promoted because the database writer "
+        "stayed busy; nothing was written. Inspect the memory file before retrying "
+        "or delete the scratch entry."
+    )
+
+
+def _unpromotable(app: AppContext, key: str, entry: dict) -> str | None:
     """The reply for an entry that cannot be promoted, or ``None``."""
     if entry.get("promoted"):
         # Promoted means its body is already in a memory file — also after an
@@ -160,7 +171,24 @@ def _unpromotable(key: str, entry: dict) -> str | None:
             f"Error: '{key}' was already promoted to long-term memory; nothing was "
             "written. Its entry is in the memory file it was promoted to."
         )
+    if app.is_scratch_value_uncertain(entry["key"], entry["value"]):
+        return _uncertain_promote_refusal(key)
     return None
+
+
+async def _mark_promoted_settled(
+    app: AppContext, key: str, row_key: str, value: str
+) -> tuple[bool, BaseException | None, asyncio.CancelledError | None]:
+    """Mark ``key`` promoted under settlement; record uncertain state on failure."""
+    outcome = await settle_async_outcome(
+        f"mark scratch key {key!r} promoted",
+        app.storage.scratch_promote(key, expected_value=value),
+    )
+    if not outcome.ok:
+        logger.warning("could not mark scratch key %r promoted", key, exc_info=outcome.error)
+        app.mark_scratch_uncertain(row_key, value)
+        return False, outcome.error, outcome.cancelled
+    return True, None, outcome.cancelled
 
 
 async def _promote_held(
@@ -174,6 +202,7 @@ async def _promote_held(
     ctx: CtxType,
 ) -> str:
     """Append ``entry`` and mark it promoted; the caller holds the key's lock."""
+    from memtomem.errors import TransactionOwnedError
     from memtomem.server.tools.memory_crud import _mem_add_core
 
     # Save to long-term through the core ``mem_add`` wraps, so a refusal (an
@@ -198,17 +227,27 @@ async def _promote_held(
         if exc.mutation_outcome != "appended":
             raise
         # In the file, unindexed: marked promoted so a retry cannot append it twice.
-        await app.storage.scratch_promote(key, expected_value=entry["value"])
-        return exc.mutation_detail("mem_scratch_promote", outcome="appended", surface="mcp")
+        _, mark_err, cancelled = await _mark_promoted_settled(
+            app, key, entry["key"], entry["value"]
+        )
+        if cancelled is not None:
+            raise cancelled
+        detail = exc.mutation_detail("mem_scratch_promote", outcome="appended", surface="mcp")
+        if mark_err is not None:
+            if not isinstance(mark_err, TransactionOwnedError):
+                raise mark_err
+            detail += (
+                " The scratch entry could not be marked promoted because the database "
+                "writer stayed busy; do not promote it again, or it will be appended "
+                "a second time."
+            )
+        return detail
     except (Exception, asyncio.CancelledError):
         if appended:
-            # The entry already landed on disk; mark it promoted even under
-            # MCP's repeating cancel scope so a retry cannot append it twice.
-            with anyio.CancelScope(shield=True):
-                try:
-                    await app.storage.scratch_promote(key, expected_value=entry["value"])
-                except Exception:
-                    logger.warning("could not mark scratch key %r promoted", key, exc_info=True)
+            # The entry already landed on disk; settle the mark under shield so
+            # neither MCP's repeating cancel scope nor repeated Task.cancel()
+            # interrupts it (#4275), and mark uncertain if the writer stayed busy.
+            await _mark_promoted_settled(app, key, entry["key"], entry["value"])
         raise
     if stats is None:
         return result
@@ -216,6 +255,16 @@ async def _promote_held(
     # Mark as promoted
     # Only the value that was written: an entry replaced meanwhile keeps its own
     # promotable state (``scratch_set`` cleared it).
-    await app.storage.scratch_promote(key, expected_value=entry["value"])
+    _, mark_err, cancelled = await _mark_promoted_settled(app, key, entry["key"], entry["value"])
+    if cancelled is not None:
+        raise cancelled
+    if mark_err is not None:
+        if not isinstance(mark_err, TransactionOwnedError):
+            raise mark_err
+        return (
+            f"Promoted '{key}' to long-term memory, but the scratchpad entry could not "
+            "be marked promoted because the database writer stayed busy; do not promote "
+            f"it again, or it will be appended a second time.\n{result}"
+        )
 
     return f"Promoted '{key}' to long-term memory.\n{result}"

@@ -21,7 +21,7 @@ import errno
 import os
 import stat as stat_module
 import sys
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -30,6 +30,7 @@ import pytest
 import memtomem.indexing.engine as engine_mod
 import memtomem.tools.memory_writer as writer_mod
 from memtomem.indexing.engine import SourceRelinkedError
+from memtomem.storage.source_holds import RELINKED_HOLD
 from memtomem.storage.sqlite_helpers import norm_path
 from test_index_relinked_midflight import _A, _B, _contents_under, _reason_under, _temporary_link
 
@@ -163,6 +164,27 @@ def binding(request, monkeypatch, tmp_path):
 # ---- the swap inside the open ----------------------------------------------------
 
 
+def _prepare_link_swap(
+    base: Path, where: str, target_text: str, *, initial_text: str | None = None
+) -> tuple[Path, Path, Path, Path, str]:
+    """Create source ``a`` and target ``b`` plus ``(swap, target, component)`` for ``_link_inside_open``."""
+    if where == "leaf":
+        a, b = base / "a.md", base / "b.md"
+        b.write_text(target_text, encoding="utf-8")
+        if initial_text is not None:
+            a.write_text(initial_text, encoding="utf-8")
+        return a, b, a, b, "a.md"
+    a = base / "sub" / "a.md"
+    other = base / "other"
+    other.mkdir()
+    (other / "a.md").write_text(target_text, encoding="utf-8")
+    b = other / "a.md"
+    if initial_text is not None:
+        a.parent.mkdir(exist_ok=True)
+        a.write_text(initial_text, encoding="utf-8")
+    return a, b, a.parent, other, "sub"
+
+
 @pytest.mark.requires_symlinks
 @pytest.mark.parametrize("target_text", [_B, ""], ids=["other-text", "empty-target"])
 @pytest.mark.parametrize("where", ["leaf", "parent"])
@@ -170,17 +192,7 @@ async def test_link_only_inside_the_open_is_refused(
     components, engine, memory_dir, monkeypatch, binding, where, target_text
 ):
     storage = components.storage
-    if where == "leaf":
-        a, b = memory_dir / "a.md", memory_dir / "b.md"
-        b.write_text(target_text, encoding="utf-8")
-        swap, target, component = a, b, "a.md"
-    else:
-        a = memory_dir / "sub" / "a.md"
-        other = memory_dir / "other"
-        other.mkdir()
-        (other / "a.md").write_text(target_text, encoding="utf-8")
-        b = other / "a.md"
-        swap, target, component = a.parent, other, "sub"
+    a, b, swap, target, component = _prepare_link_swap(memory_dir, where, target_text)
     await _indexed(engine, a, _A)
     engine._config.exclude_patterns = [f"**/{b.parent.name}/{b.name}"]
     assert engine.is_excluded(b)
@@ -689,3 +701,363 @@ def test_a_failed_last_directory_close_closes_the_leaf(monkeypatch, tmp_path):
     # The whole walk ran, and the leaf was its last open.
     walked = [key.anchor, *key.parent.parts[1:], key.name]
     assert [entry["path"] for entry in ledger.opened] == walked
+
+
+# ---- a just-written file without an inode (#4263) -------------------------------------
+
+
+@pytest.fixture
+def walks():
+    """``open_written`` binds the open by the descriptor walk."""
+    if not writer_mod._WALKS:
+        pytest.skip("this platform does not walk by descriptor")
+
+
+@pytest.fixture
+def non_walking(monkeypatch):
+    """A platform that neither walks nor names a descriptor: the open by path is not bound."""
+    monkeypatch.setattr(writer_mod, "_WALKS", False)
+    monkeypatch.setattr(writer_mod, "_descriptor_path", lambda fd: None)
+
+
+@pytest.fixture(params=["walk", "non-walking"])
+def route(request, monkeypatch):
+    """The two ways ``open_written`` opens a file with no identity."""
+    if request.param == "walk":
+        if not writer_mod._WALKS:
+            pytest.skip("this platform does not walk by descriptor")
+    else:
+        monkeypatch.setattr(writer_mod, "_WALKS", False)
+    return request.param
+
+
+@pytest.mark.requires_symlinks
+@pytest.mark.parametrize("target_text", [_B, ""], ids=["other-text", "empty-target"])
+@pytest.mark.parametrize("where", ["leaf", "parent"])
+def test_open_written_refuses_a_link_only_inside_the_open(
+    tmp_path, monkeypatch, walks, where, target_text
+):
+    a, _b, swap, target, component = _prepare_link_swap(
+        tmp_path, where, target_text, initial_text=_A
+    )
+    written = writer_mod.WrittenSource(Path(os.path.realpath(a)), None)
+    injected = _link_inside_open(monkeypatch, swap, target, opened=a, component=component)
+
+    with pytest.raises(writer_mod.SourcePathChangedError):
+        writer_mod.open_written(written)
+
+    assert len(injected) == 1
+    assert not swap.is_symlink()
+
+
+@pytest.mark.requires_symlinks
+@pytest.mark.parametrize("target_text", [_B, ""], ids=["other-text", "empty-target"])
+@pytest.mark.parametrize("where", ["leaf", "parent"])
+async def test_written_source_reindex_refuses_a_link_only_inside_the_open(
+    components, engine, memory_dir, monkeypatch, walks, where, target_text
+):
+    storage = components.storage
+    a, b, swap, target, component = _prepare_link_swap(memory_dir, where, target_text)
+    await _indexed(engine, a, _A)
+    engine._config.exclude_patterns = [f"**/{b.parent.name}/{b.name}"]
+    assert engine.is_excluded(b)
+    key, b_key = norm_path(a), norm_path(b)
+    before = _contents_under(storage, key)
+    assert before
+    written = writer_mod.WrittenSource(Path(os.path.realpath(a)), None)
+    injected = _link_inside_open(monkeypatch, swap, target, opened=a, component=component)
+
+    stats = await engine.index_file(a, force=True, lock_held=True, written_source=written)
+
+    assert stats.relinked_files == 1
+    assert stats.indexed_chunks == 0
+    assert len(injected) == 1
+    assert not swap.is_symlink()
+    assert _contents_under(storage, key) == before
+    assert _contents_under(storage, b_key) == []
+    assert _reason_under(storage, key) == RELINKED_HOLD
+
+
+def test_open_written_without_identity_reads_the_file_on_a_non_walking_platform(
+    tmp_path, monkeypatch, non_walking
+):
+    """The open by path and its two resolutions, never the bound open, whatever it would do."""
+    a = tmp_path / "a.md"
+    a.write_bytes(b"written bytes")
+    key = Path(os.path.realpath(a))
+
+    def bound(_path):
+        raise AssertionError("a non-walking platform must not take the bound open")
+
+    monkeypatch.setattr(writer_mod, "_open_bound_written", bound)
+
+    with writer_mod.open_written(writer_mod.WrittenSource(key, None)) as handle:
+        assert handle.read() == b"written bytes"
+
+
+def test_open_written_without_identity_maps_missing_to_source_removed(tmp_path, route):
+    absent = Path(os.path.realpath(tmp_path)) / "absent.md"
+    with pytest.raises(writer_mod.SourceRemovedError, match="before it was re-indexed"):
+        writer_mod.open_written(writer_mod.WrittenSource(absent, None))
+
+
+@pytest.mark.requires_symlinks
+def test_open_written_without_identity_refuses_a_dangling_link(tmp_path, route):
+    a = tmp_path / "a.md"
+    a.symlink_to(tmp_path / "gone.md")
+    key = Path(os.path.realpath(tmp_path)) / "a.md"
+    with pytest.raises(writer_mod.SourceReplacedError):
+        writer_mod.open_written(writer_mod.WrittenSource(key, None))
+
+
+# ---- a non-walking platform: the two resolutions stand in ------------------------------
+#
+# Each swap below may be refused before any open or after it; what is pinned is the
+# refusal and that the written file is left as it was, not when the refusal came.
+
+
+@pytest.mark.requires_symlinks
+@pytest.mark.parametrize("where", ["leaf", "parent"])
+def test_non_walking_open_written_refuses_a_link_taken_away_after_the_open(
+    tmp_path, monkeypatch, non_walking, where
+):
+    """In place before the open and gone right after it: the first resolution sees it."""
+    a, _b, swap, target, _component = _prepare_link_swap(tmp_path, where, _B, initial_text=_A)
+    key = Path(os.path.realpath(a))
+    link = _temporary_link(swap, target)
+    link.__enter__()
+    real_open = os.open
+    taken_away: list[str] = []
+
+    def opener(path, *args, **kwargs):
+        descriptor = real_open(path, *args, **kwargs)
+        if not taken_away and os.fsdecode(path) == str(key):
+            taken_away.append(str(path))
+            link.__exit__(None, None, None)
+        return descriptor
+
+    monkeypatch.setattr(os, "open", opener)
+    try:
+        with pytest.raises(writer_mod.SourceReplacedError):
+            writer_mod.open_written(writer_mod.WrittenSource(key, None))
+    finally:
+        if not taken_away:
+            link.__exit__(None, None, None)
+
+    assert not swap.is_symlink()
+    assert a.read_text(encoding="utf-8") == _A
+
+
+@pytest.mark.requires_symlinks
+@pytest.mark.parametrize("where", ["leaf", "parent"])
+def test_non_walking_open_written_refuses_a_link_left_in_place(tmp_path, non_walking, where):
+    a, _b, swap, target, _component = _prepare_link_swap(tmp_path, where, _B, initial_text=_A)
+    key = Path(os.path.realpath(a))
+
+    with _temporary_link(swap, target):
+        with pytest.raises(writer_mod.SourceReplacedError):
+            writer_mod.open_written(writer_mod.WrittenSource(key, None))
+
+    assert a.read_text(encoding="utf-8") == _A
+
+
+@pytest.mark.requires_symlinks
+@pytest.mark.parametrize("where", ["leaf", "parent"])
+def test_non_walking_open_written_refuses_a_link_put_in_place_at_the_open(
+    tmp_path, monkeypatch, non_walking, where
+):
+    """After the first resolution and left there: the second resolution sees it."""
+    a, _b, swap, target, _component = _prepare_link_swap(tmp_path, where, _B, initial_text=_A)
+    key = Path(os.path.realpath(a))
+    link = _temporary_link(swap, target)
+    real_open = os.open
+    put: list[str] = []
+
+    def opener(path, *args, **kwargs):
+        if not put and os.fsdecode(path) == str(key):
+            put.append(str(path))
+            link.__enter__()
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", opener)
+    try:
+        with pytest.raises(writer_mod.SourceReplacedError):
+            writer_mod.open_written(writer_mod.WrittenSource(key, None))
+    finally:
+        if put:
+            link.__exit__(None, None, None)
+
+    assert not swap.is_symlink()
+    assert a.read_text(encoding="utf-8") == _A
+
+
+def test_require_resolves_to_distinguishes_case_only_windows_siblings(monkeypatch):
+    """``PureWindowsPath`` equality ignores case, so ``parts`` must be compared (#4300)."""
+    source = PureWindowsPath(r"C:\vault\a.md")
+    sibling = PureWindowsPath(r"C:\vault\A.md")
+    monkeypatch.setattr(writer_mod, "resolve_path", lambda _path: sibling)
+
+    with pytest.raises(writer_mod.SourceReplacedError):
+        writer_mod._require_resolves_to(source, source, writer_mod._REINDEX)
+
+
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_non_walking_open_written_refuses_a_case_only_sibling_resolution(
+    tmp_path, monkeypatch, non_walking, when
+):
+    """On a case-sensitive Windows dir, resolving ``a.md`` to ``A.md`` is a replacement (#4300)."""
+    a = tmp_path / "a.md"
+    a.write_text(_A, encoding="utf-8")
+    key = Path(os.path.realpath(a))
+    sibling = key.with_name("A.md")
+    real_resolve = writer_mod.resolve_path
+    calls = 0
+    target_call = 1 if when == "before" else 2
+
+    def resolve(path):
+        nonlocal calls
+        if Path(path) == key:
+            calls += 1
+            if calls == target_call:
+                return sibling
+        return real_resolve(path)
+
+    monkeypatch.setattr(writer_mod, "resolve_path", resolve)
+
+    with pytest.raises(writer_mod.SourceReplacedError):
+        writer_mod.open_written(writer_mod.WrittenSource(key, None))
+
+    assert calls == target_call
+    assert a.read_text(encoding="utf-8") == _A
+
+
+# ---- ENXIO is a replacement on either route --------------------------------------------
+
+
+def _open_answering_enxio(monkeypatch, route: str) -> None:
+    def refusing(path, *_args, **_kwargs):
+        raise OSError(errno.ENXIO, os.strerror(errno.ENXIO), os.fsdecode(path))
+
+    # The walk route opens through ``_open_walked_leaf``; the other through the
+    # ``_open_read_only`` opener ``open_written`` hands to ``_open_same_file``.
+    name = "_open_walked_leaf" if route == "walk" else "_open_read_only"
+    monkeypatch.setattr(writer_mod, name, refusing)
+
+
+def test_open_written_without_identity_maps_enxio_to_replaced(tmp_path, monkeypatch, route):
+    a = tmp_path / "a.md"
+    a.write_text(_A, encoding="utf-8")
+    _open_answering_enxio(monkeypatch, route)
+
+    with pytest.raises(writer_mod.SourceReplacedError) as raised:
+        writer_mod.open_written(writer_mod.WrittenSource(Path(os.path.realpath(a)), None))
+
+    assert type(raised.value) is writer_mod.SourceReplacedError
+    assert raised.value.__cause__.errno == errno.ENXIO
+
+
+async def test_written_source_reindex_holds_enxio_as_relinked(
+    components, engine, memory_dir, monkeypatch, route
+):
+    """``relinked_files`` is what ``mem_add`` reads to mark its provenance incomplete."""
+    storage = components.storage
+    a = memory_dir / "a.md"
+    await _indexed(engine, a, _A)
+    key = norm_path(a)
+    before = _contents_under(storage, key)
+    _open_answering_enxio(monkeypatch, route)
+
+    stats = await engine.index_file(
+        a,
+        force=True,
+        lock_held=True,
+        written_source=writer_mod.WrittenSource(Path(os.path.realpath(a)), None),
+    )
+
+    assert stats.relinked_files == 1
+    assert stats.indexed_chunks == 0
+    assert _contents_under(storage, key) == before
+    assert _reason_under(storage, key) == RELINKED_HOLD
+
+
+# ---- a parent replaced on the walk route: removed if a plain file, changed if a link ----
+
+
+def _parent_replaced_by_a_file(base: Path) -> Path:
+    a = base / "sub" / "a.md"
+    a.parent.mkdir(exist_ok=True)
+    a.write_text(_A, encoding="utf-8")
+    a.parent.rename(base / "sub.aside")
+    a.parent.write_text("not a directory", encoding="utf-8")
+    return a
+
+
+def test_open_written_says_removed_when_a_parent_is_now_a_plain_file(tmp_path, walks):
+    """As the open by path on main answers it (``ENOTDIR``), not as a relink."""
+    a = _parent_replaced_by_a_file(tmp_path)
+
+    with pytest.raises(writer_mod.SourceRemovedError, match="before it was re-indexed"):
+        writer_mod.open_written(writer_mod.WrittenSource(Path(os.path.realpath(a)), None))
+
+
+@pytest.mark.requires_symlinks
+def test_open_written_still_refuses_a_parent_now_a_link(tmp_path, walks):
+    a = tmp_path / "sub" / "a.md"
+    a.parent.mkdir()
+    a.write_text(_A, encoding="utf-8")
+    key = Path(os.path.realpath(a))
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "a.md").write_text(_B, encoding="utf-8")
+    a.parent.rename(tmp_path / "sub.aside")
+    a.parent.symlink_to(other, target_is_directory=True)
+
+    with pytest.raises(writer_mod.SourcePathChangedError):
+        writer_mod.open_written(writer_mod.WrittenSource(key, None))
+
+
+def test_open_written_refuses_a_plain_parent_it_cannot_confirm(tmp_path, monkeypatch, walks):
+    """Only a confirmed answer is taken: a failed look stays a changed path."""
+    a = _parent_replaced_by_a_file(tmp_path)
+    key = Path(os.path.realpath(a))
+    real_stat = os.stat
+    injected = False
+
+    def failing_stat(path, *args, **kwargs):
+        nonlocal injected
+        if kwargs.get("dir_fd") is not None and kwargs.get("follow_symlinks") is False:
+            injected = True
+            raise PermissionError(errno.EACCES, "denied", str(path))
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(writer_mod.os, "stat", failing_stat)
+
+    with pytest.raises(writer_mod.SourcePathChangedError):
+        writer_mod.open_written(writer_mod.WrittenSource(key, None))
+    assert injected
+
+
+@pytest.mark.parametrize("retained", [False, True], ids=["held", "retained"])
+async def test_written_source_reindex_keeps_a_source_whose_parent_is_now_a_file(
+    components, engine, memory_dir, walks, retained
+):
+    """Missing-source retention, not a ``source_relinked`` hold that hides the chunks."""
+    storage = components.storage
+    a = memory_dir / "sub" / "a.md"
+    await _indexed(engine, a, _A)
+    key = norm_path(a)
+    written = writer_mod.WrittenSource(Path(os.path.realpath(a)), None)
+    before = _contents_under(storage, key)
+    if retained:
+        components.config.indexing.retain_missing_dirs = [memory_dir]
+    a.parent.rename(memory_dir / "sub.aside")
+    a.parent.write_text("not a directory", encoding="utf-8")
+
+    stats = await engine.index_file(a, force=True, lock_held=True, written_source=written)
+
+    assert stats.relinked_files == 0
+    assert (stats.indexed_chunks, stats.deleted_chunks) == (0, 0)
+    assert _contents_under(storage, key) == before
+    assert _reason_under(storage, key) == (None if retained else _SOURCE_MISSING)
+    hits, _ = await components.search_pipeline.search("falcon")
+    assert bool(hits) is retained

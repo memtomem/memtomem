@@ -533,6 +533,7 @@ async def _list_sessions(
 @click.option("--json", "as_json", is_flag=True, help="Output as JSON for scripting.")
 def events(session_id: str, *, as_json: bool = False) -> None:
     """Show events for a session. Uses current session if no ID given."""
+    explicit_id = bool(session_id)
     resolved_session_id = session_id or _read_current_session() or ""
     if not resolved_session_id:
         # JSON callers get a parseable error shape on stdout and exit 1 like
@@ -542,7 +543,10 @@ def events(session_id: str, *, as_json: bool = False) -> None:
         if as_json:
             click.echo(json.dumps({"error": "no_session"}))
             raise click.exceptions.Exit(1)
-        raise click.ClickException("No session ID provided and no active session.")
+        raise click.ClickException(
+            "No session ID provided and no active session.\n"
+            "Pass an ID from mm session list, or start one with mm session start."
+        )
 
     from memtomem.observability.session_tracing import trace_session
 
@@ -558,7 +562,9 @@ def events(session_id: str, *, as_json: bool = False) -> None:
         initial_payload=initial_payload,
     ) as trace_ctx:
         try:
-            count = asyncio.run(_events(resolved_session_id, as_json=as_json))
+            count = asyncio.run(
+                _events(resolved_session_id, as_json=as_json, explicit_id=explicit_id)
+            )
             trace_ctx["metadata"] = {"count": count}
             trace_ctx["payload"]["count"] = count
         except Exception as e:
@@ -568,7 +574,7 @@ def events(session_id: str, *, as_json: bool = False) -> None:
             raise_cli_error(e)
 
 
-async def _events(session_id: str, *, as_json: bool = False) -> int:
+async def _events(session_id: str, *, as_json: bool = False, explicit_id: bool = False) -> int:
     from memtomem.cli._bootstrap import cli_components
 
     async with cli_components() as comp:
@@ -593,6 +599,8 @@ async def _events(session_id: str, *, as_json: bool = False) -> int:
 
     if not evts:
         click.echo("No events for this session.")
+        if explicit_id:
+            click.echo("Check the ID with: mm session list")
         return 0
 
     click.echo(f"{'Time':<22}{'Type':<18}{'Content'}")

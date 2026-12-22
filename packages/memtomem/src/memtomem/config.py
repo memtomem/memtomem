@@ -156,6 +156,11 @@ class EmbeddingConfig(ConfigModel):
 
     @model_validator(mode="after")
     def cpu_model_defaults(self) -> "EmbeddingConfig":
+        from memtomem.embedding.embeddinggemma import (
+            EMBEDDINGGEMMA2_DIMENSION,
+            embeddinggemma2_contract_error,
+            is_embeddinggemma2,
+        )
         from memtomem.embedding.profiles import e5_contract_error, is_bge_m3, is_e5
 
         auto_selected = self.provider.lower() == "onnx" and not self.model
@@ -176,6 +181,12 @@ class EmbeddingConfig(ConfigModel):
                 self.max_sequence_tokens,
                 auto_selected=auto_selected,
             )
+            if error:
+                raise ValueError(error)
+        if self.provider.lower() == "onnx" and is_embeddinggemma2(self.model):
+            if "dimension" not in self.model_fields_set:
+                object.__setattr__(self, "dimension", EMBEDDINGGEMMA2_DIMENSION)
+            error = embeddinggemma2_contract_error(self.model, self.dimension, self.onnx_variant)
             if error:
                 raise ValueError(error)
         if self.onnx_variant == "fp32" and self.onnx_artifact_path:
@@ -229,6 +240,7 @@ def embedding_policy_fingerprint(config: EmbeddingConfig) -> str:
     """Stable identity for settings that change the generated vector space."""
     provider = config.provider.strip().lower() or "none"
     if provider == "onnx":
+        from memtomem.embedding.embeddinggemma import embeddinggemma2_policy, is_embeddinggemma2
         from memtomem.embedding.profiles import (
             E5_REVISION,
             E5_TOKENIZER_SHA256,
@@ -239,6 +251,8 @@ def embedding_policy_fingerprint(config: EmbeddingConfig) -> str:
         extra = ""
         if is_e5(config.model):
             extra = f":e5={E5_REVISION}:tokenizer={E5_TOKENIZER_SHA256}:mean:l2:query-passage:v1"
+        elif is_embeddinggemma2(config.model):
+            extra = embeddinggemma2_policy()
         variant = getattr(config, "onnx_variant", "fp32")
         if variant != "fp32":
             extra += f":{variant}:{variant_identity(config.onnx_artifact_path)}"
@@ -260,11 +274,25 @@ def stored_policy_variant_conflict(
     the policy row itself, so a policy without the suffix was written for fp32
     vectors, and a backfill never writes one. Callers check only stores that
     hold vectors; an empty store has nothing to protect.
+
+    EmbeddingGemma 2 is compared whole instead. Every policy written for its
+    vectors names the pinned revision and prompts, so any other policy means
+    the vectors came from somewhere else.
     """
+    from memtomem.embedding.embeddinggemma import is_embeddinggemma2
     from memtomem.embedding.profiles import CPU_VARIANTS, variant_identity
 
     quantized = frozenset(CPU_VARIANTS[1:])
     policy = stored_policy or ""
+    if rebuilt.provider.strip().lower() == "onnx" and is_embeddinggemma2(rebuilt.model):
+        if policy == embedding_policy_fingerprint(rebuilt):
+            return None
+        return (
+            f"the stored vectors (policy {policy!r}) were not built with this version's "
+            "embeddinggemma-2 files and prompts, so they cannot be reused; configure the model you "
+            "want, run apply_current, which deletes the stored vectors, then "
+            "'mm index --force <path>' to re-embed"
+        )
     parts = policy.split(":")
     stored_variant = parts[-2] if len(parts) >= 2 and parts[-2] in quantized else "fp32"
     variant = rebuilt.onnx_variant
@@ -1422,7 +1450,7 @@ class Mem2MemConfig(BaseSettings):
 
     @property
     def load_diagnostics(self) -> tuple[ConfigLoadDiagnostic, ...]:
-        """Sections rejected while loading this config, in load order."""
+        """Sections and files that could not be used while loading, in load order."""
         return tuple(self._load_diagnostics)
 
     @model_validator(mode="after")
@@ -2262,7 +2290,7 @@ def validation_error_message(exc: ValidationError) -> str:
 
 @dataclass(frozen=True)
 class ConfigLoadDiagnostic:
-    """One config section a loader read, rejected, and therefore ignored.
+    """One config section, or one whole file, a loader could not use and ignored.
 
     Both loaders treat a section as a transaction: if the assembled section
     fails its cross-field validation, nothing from *that file* is kept for it
@@ -2276,9 +2304,12 @@ class ConfigLoadDiagnostic:
     still supply a valid section. So the wording is "that file's values for
     the section were ignored", never "the section is running on defaults".
     Read the config itself for what is in effect.
+
+    ``section`` is ``None`` when the whole file was unusable: unreadable, not
+    valid JSON, or not a JSON object. Which sections it set is then unknown.
     """
 
-    section: str
+    section: str | None
     path: str
     error: str
     layer: Literal["config.json", "config.d"]
@@ -2290,6 +2321,13 @@ class ConfigLoadDiagnostic:
         as the embedding ``provider/model (Nd)`` block, so a nested payload
         would render as a ``KeyError``-shaped surprise there.
         """
+        if self.section is None:
+            return {
+                "kind": "config_file_unusable",
+                "path": self.path,
+                "error": self.error,
+                "fix": f"fix or remove {self.path}: {self.error} (the whole file is ignored)",
+            }
         return {
             "kind": "config_section_rejected",
             "section": self.section,
@@ -2302,10 +2340,50 @@ class ConfigLoadDiagnostic:
         }
 
 
+def rejected_embedding_sections(config: object) -> list[str]:
+    """One line per file whose embedding settings could not be used.
+
+    ``[embedding] in <file>: <reason>`` for a rejected section, and
+    ``<file>: <reason>`` for a file that was unusable as a whole: it may have
+    held embedding settings, and nothing here can tell (#4336).
+
+    The file is named without its directory, because the Web UI must not
+    show one; the loader's own warning and ``mm config show`` print the full path.
+    """
+    lines = []
+    for entry in getattr(config, "load_diagnostics", ()):
+        if entry.section in (None, "embedding"):
+            name = Path(entry.path).name
+            label = f"config.d/{name}" if entry.layer == "config.d" else name
+            prefix = "" if entry.section is None else "[embedding] in "
+            lines.append(scrub_text(f"{prefix}{label}: {entry.error}"))
+    return lines
+
+
+def embedding_reset_refusal(config: object, *, after_fix: str) -> str | None:
+    """Why an embedding reset to *config* must not run, or ``None`` when it may.
+
+    A reset deletes every vector and records the config's embedding identity.
+    When a file or its embedding section could not be used, that identity is
+    whatever was left without it (often provider ``none``), not what the user
+    wrote (#4325, #4336). A missing file is not a failure and does not refuse.
+    Any such layer refuses, even when a later one supplied a valid section:
+    there is nothing here to compare the effective values with.
+    """
+    rejected = rejected_embedding_sections(config)
+    if not rejected:
+        return None
+    return (
+        "Embedding reset refused; no vectors were deleted. Part of the config could not be "
+        f"used, so the embedding settings in effect may not be yours: {'; '.join(rejected)}. "
+        f"Fix each file named here, then {after_fix}."
+    )
+
+
 def _record_load_diagnostic(
     config: object,
     *,
-    section: str,
+    section: str | None,
     path: object,
     error: str,
     layer: Literal["config.json", "config.d"],
@@ -2371,6 +2449,9 @@ def section_invariant_error(section_obj: object, touched: Iterable[str]) -> str 
     return None
 
 
+_NOT_AN_OBJECT = "not a JSON object"
+
+
 @dataclass(frozen=True)
 class _ConfigFileSnapshot:
     """One read shared by profile resolution and the real load, scoped to a build.
@@ -2383,6 +2464,20 @@ class _ConfigFileSnapshot:
     data: Any = None
     error: OSError | ValueError | None = None
     exists: bool = True
+
+    def unusable_reason(self) -> str | None:
+        """Why no section can be read from this file, or ``None`` when one can.
+
+        Names no path: an ``OSError``'s own text carries the full one, and the
+        Web UI must not show a directory.
+        """
+        if isinstance(self.error, OSError):
+            return f"could not be read: {self.error.strerror or type(self.error).__name__}"
+        if self.error is not None:
+            return f"not valid JSON: {self.error}"
+        if not isinstance(self.data, dict):
+            return _NOT_AN_OBJECT
+        return None
 
     def require_access(self) -> None:
         if isinstance(self.error, PermissionError):
@@ -2777,6 +2872,11 @@ def _apply_override_snapshot(
     path = snapshot.path
     if not snapshot.exists:
         return False
+    unusable = snapshot.unusable_reason()
+    if unusable is not None and report:
+        _record_load_diagnostic(
+            config, section=None, path=path, error=unusable, layer="config.json"
+        )
     if snapshot.error is not None:
         _warn("Failed to read config overrides from %s: %s", path, snapshot.error)
         return False
@@ -2796,6 +2896,18 @@ def _apply_override_snapshot(
         if section_obj is None or not isinstance(updates, dict):
             if section_obj is None and isinstance(updates, dict):
                 _warn("Unknown config section '%s' in %s (ignored)", section_name, path)
+            elif section_obj is not None:
+                if report:
+                    _record_load_diagnostic(
+                        config,
+                        section=section_name,
+                        path=path,
+                        error=_NOT_AN_OBJECT,
+                        layer="config.json",
+                    )
+                _warn(
+                    "Config section '%s' in %s is not a JSON object (ignored)", section_name, path
+                )
             continue
         # Snapshot the pre-override section so a cross-field validation
         # failure below can roll the whole section back to its known-good
@@ -3093,6 +3205,12 @@ def _apply_config_fragments(
         if require_access:
             snapshot.require_access()
         path = snapshot.path
+        # Before ``_warn``, which raises in strict mode.
+        unusable = snapshot.unusable_reason()
+        if unusable is not None and report:
+            _record_load_diagnostic(
+                config, section=None, path=path, error=unusable, layer="config.d"
+            )
         if snapshot.error is not None:
             _warn("Failed to read config fragment %s: %s", path, snapshot.error, fragment_path=path)
             continue
@@ -3115,6 +3233,14 @@ def _apply_config_fragments(
                         fragment_path=path,
                     )
                 elif section_obj is not None:
+                    if report:
+                        _record_load_diagnostic(
+                            config,
+                            section=section_name,
+                            path=path,
+                            error=_NOT_AN_OBJECT,
+                            layer="config.d",
+                        )
                     _warn(
                         "Config section '%s' in %s is not a JSON object (ignored)",
                         section_name,

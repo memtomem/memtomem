@@ -1209,6 +1209,87 @@ async def test_revert_onto_an_empty_store_ignores_the_backfilled_policy(
         await reopened.close()
 
 
+_GEMMA2_STAMP = {"provider": "onnx", "model": "embeddinggemma-2", "dimension": 768}
+
+
+async def test_revert_to_embeddinggemma2_keeps_the_cap_the_store_was_built_with(
+    tmp_path, monkeypatch, budget_checks
+):
+    from memtomem.config import EmbeddingConfig, embedding_policy_fingerprint
+
+    config = _degraded_config(tmp_path, monkeypatch)
+    assert config.embedding.max_sequence_tokens == 1024
+    section = {**_GEMMA2_STAMP, "max_sequence_tokens": 2048}
+    await _seed_store(config, vectors=1, **section)
+    comp = await create_components(config)
+    try:
+        app = _make_app(comp)
+        await _revert_recording_embedder_config(app)
+        assert app.storage.embedding_mismatch is None
+        assert app.config.embedding.max_sequence_tokens == 2048
+        assert embedding_policy_fingerprint(app.config.embedding) == (
+            embedding_policy_fingerprint(EmbeddingConfig(**section))
+        )
+    finally:
+        await close_components(comp)
+
+
+async def test_revert_refuses_embeddinggemma2_vectors_of_unknown_origin(
+    tmp_path, monkeypatch, budget_checks
+):
+    """A 768-dimension store from before identities were recorded takes the model
+    name of whoever opens it, and the legacy ONNX policy."""
+    config = _degraded_config(tmp_path, monkeypatch)
+    await _seed_store(config, vectors=1, **_GEMMA2_STAMP)
+    _set_meta(
+        config,
+        embedding_provider=None,
+        embedding_model=None,
+        embedding_policy_fingerprint=None,
+        embedding_max_sequence_tokens=None,
+    )
+    await _seed_store_identity_by_opening(config)
+    assert _stored_meta(config, "embedding_model") == "embeddinggemma-2"
+    assert _stored_meta(config, "embedding_policy_fingerprint") == "onnx:v1:max_sequence_tokens=0"
+
+    await _assert_revert_refused(config, "were not built with this version's embeddinggemma-2")
+
+
+async def test_revert_to_an_empty_embeddinggemma2_store_is_allowed(
+    tmp_path, monkeypatch, budget_checks
+):
+    config = _degraded_config(tmp_path, monkeypatch)
+    await _seed_store(config, vectors=0, **_GEMMA2_STAMP)
+    _set_meta(config, embedding_policy_fingerprint="onnx:v1:max_sequence_tokens=0")
+    comp = await create_components(config)
+    try:
+        app = _make_app(comp)
+        await _revert_recording_embedder_config(app)
+        assert app.storage.embedding_mismatch is None
+        assert app.config.embedding.model == "embeddinggemma-2"
+    finally:
+        await close_components(comp)
+
+
+async def _seed_store_identity_by_opening(config: Mem2MemConfig) -> None:
+    """Open the store as an embeddinggemma-2 process would, and close it."""
+    from memtomem.config import EmbeddingConfig, StorageConfig, embedding_policy_fingerprint
+    from memtomem.storage.sqlite_backend import SqliteBackend
+
+    section = EmbeddingConfig(**_GEMMA2_STAMP)
+    storage = SqliteBackend(
+        StorageConfig(sqlite_path=config.storage.sqlite_path),
+        dimension=section.dimension,
+        embedding_provider=section.provider,
+        embedding_model=section.model,
+        embedding_policy_fingerprint=embedding_policy_fingerprint(section),
+        embedding_max_sequence_tokens=section.max_sequence_tokens,
+        strict_dim_check=False,
+    )
+    await storage.initialize()
+    await storage.close()
+
+
 def _chunk_1024(content: str):
     from helpers import make_chunk
 
@@ -2262,3 +2343,117 @@ async def test_revert_from_an_unset_provider_reaches_the_stored_embedding(
         assert app.storage.embedding_mismatch is None
     finally:
         await close_components(comp)
+
+
+# ── #4325: a rejected [embedding] section is not a reset target ──────────────
+
+
+@pytest.fixture
+async def rejected_embedding_app(request, tmp_path, monkeypatch):
+    """A server started by the real loaders on a config.json whose E5 section is rejected.
+
+    ``request.param`` says whether the store holds E5 vectors (a mismatch with
+    the ``none`` provider left in effect) or was never stamped (no mismatch).
+    A ``(file name, text)`` pair instead writes that file, over a stamped store.
+    """
+    import json
+    import os
+
+    from memtomem.config import StorageConfig
+    from memtomem.storage.sqlite_backend import SqliteBackend
+
+    from .helpers import make_chunk, set_home
+
+    for name in [k for k in os.environ if k.startswith("MEMTOMEM_")]:
+        monkeypatch.delenv(name, raising=False)
+    set_home(monkeypatch, tmp_path)
+    root = tmp_path / ".memtomem"
+    root.mkdir()
+    db_path = root / "memtomem.db"
+    e5 = {"provider": "onnx", "model": "intfloat/multilingual-e5-small"}
+    name, text = "config.json", json.dumps({"embedding": {**e5, "dimension": 1024}})
+    if isinstance(request.param, tuple):
+        name, text = request.param
+    if request.param:
+        seed = SqliteBackend(
+            StorageConfig(sqlite_path=db_path),
+            dimension=384,
+            embedding_provider=e5["provider"],
+            embedding_model=e5["model"],
+        )
+        await seed.initialize()
+        await seed.upsert_chunks([make_chunk("kept vector", embedding=[0.1] * 384)])
+        await seed.close()
+    (root / name).parent.mkdir(exist_ok=True)
+    (root / name).write_text(text, encoding="utf-8")
+
+    comp = await create_components()
+    try:
+        # What makes the reset dangerous: the section is gone, not applied.
+        assert [d.section for d in comp.config.load_diagnostics] in (["embedding"], [None])
+        assert comp.config.embedding.provider == "none"
+        assert (comp.storage.embedding_mismatch is not None) is bool(request.param)
+        yield _make_app(comp)
+    finally:
+        await close_components(comp)
+
+
+@pytest.mark.parametrize("rejected_embedding_app", [True], indirect=True)
+async def test_apply_current_refuses_a_rejected_embedding_section(rejected_embedding_app):
+    app = rejected_embedding_app
+    before = await app.storage.read_embedding_stamp_fresh()
+    assert before["vectors"] == 1
+
+    out = await mem_embedding_reset(mode="apply_current", ctx=_StubCtx(app))  # type: ignore[arg-type]
+
+    assert out.startswith("Error: ")
+    assert "[embedding] in config.json" in out
+    assert "dimension=384" in out
+    assert "restart the MCP server" in out
+    assert await app.storage.read_embedding_stamp_fresh() == before
+
+
+@pytest.mark.parametrize(
+    "rejected_embedding_app", [True, False], indirect=True, ids=["mismatch", "no-mismatch"]
+)
+async def test_reset_status_reports_a_rejected_section_and_offers_no_reset(rejected_embedding_app):
+    app = rejected_embedding_app
+    mismatch = app.storage.embedding_mismatch is not None
+
+    out = await mem_embedding_reset(mode="status", ctx=_StubCtx(app))  # type: ignore[arg-type]
+
+    assert out.startswith("Embedding Status")
+    assert ("Mismatch detected" in out) is mismatch
+    assert "[embedding] in config.json" in out
+    assert "dimension=384" in out
+    assert "apply_current" not in out
+    assert "in sync" not in out
+    assert ('"revert_to_stored"' in out) is mismatch
+
+
+@pytest.mark.parametrize(
+    "rejected_embedding_app",
+    [
+        (name, text)
+        for name in ("config.json", "config.d/10-bad.json")
+        for text in ('{"embedding": {},}', "[]", '{"embedding": "onnx"}')
+    ],
+    indirect=True,
+    ids=[f"{layer}-{shape}" for layer in ("json", "d") for shape in ("syntax", "root", "section")],
+)
+async def test_an_unusable_config_file_refuses_and_is_named(rejected_embedding_app, request):
+    """#4336: the loader now records these files, so the same guard sees them."""
+    app = rejected_embedding_app
+    name = request.node.callspec.params["rejected_embedding_app"][0]
+    before = await app.storage.read_embedding_stamp_fresh()
+    assert before["vectors"] == 1
+
+    out = await mem_embedding_reset(mode="apply_current", ctx=_StubCtx(app))  # type: ignore[arg-type]
+
+    assert out.startswith("Error: ")
+    assert f"{name}: not " in out
+    assert await app.storage.read_embedding_stamp_fresh() == before
+
+    status = await mem_embedding_reset(mode="status", ctx=_StubCtx(app))  # type: ignore[arg-type]
+    assert f"{name}: not " in status
+    assert "apply_current" not in status

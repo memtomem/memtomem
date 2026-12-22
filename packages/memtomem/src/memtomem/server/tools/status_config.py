@@ -2105,6 +2105,7 @@ async def mem_embedding_reset(
             - "apply_current": Reset DB to current config. DESTRUCTIVE — deletes all vectors, re-index required.
             - "revert_to_stored": Switch runtime embedder to match DB stored values. Non-destructive.
     """
+    from memtomem.config import rejected_embedding_sections
     from memtomem.embedding.identity import embedding_identity_complete, embedding_identity_label
 
     app = await _get_app_initialized(ctx)
@@ -2112,11 +2113,11 @@ async def mem_embedding_reset(
     if mode not in ("status", "apply_current", "revert_to_stored"):
         return f"Invalid mode '{mode}'. Use: status, apply_current, or revert_to_stored."
 
-    stored = getattr(app.storage, "stored_embedding_info", None)
-    mismatch = getattr(app.storage, "embedding_mismatch", None)
     config = app.config
 
     if mode == "status":
+        stored = getattr(app.storage, "stored_embedding_info", None)
+        mismatch = getattr(app.storage, "embedding_mismatch", None)
         lines = ["Embedding Status"]
         if stored:
             lines.append(
@@ -2136,24 +2137,34 @@ async def mem_embedding_reset(
             )
         )
         lines.append(f"  Config max sequence tokens: {config.embedding.max_sequence_tokens}")
+        rejected = rejected_embedding_sections(config)
+        if rejected:
+            lines.append("\nWarning: Part of the config could not be used!")
+            lines.extend(f"  {line}" for line in rejected)
+            lines.append(
+                "  The Config lines above are the settings in effect without what is listed here. "
+                "The reset is refused until every file named is fixed and the MCP server restarted."
+            )
         if mismatch is None:
-            lines.append("\nNo mismatch — DB and config are in sync.")
+            if not rejected:
+                lines.append("\nNo mismatch — DB and config are in sync.")
         else:
             lines.append("\nWarning: Mismatch detected!")
-            chunks, vectors = await embedding_reset_counts(app.storage)
-            if store_has_nothing_to_reset(chunks, vectors):
-                # #2423: an empty store loses nothing to the reset; saying
-                # "destructive" there sends the caller looking for a backup.
-                lines.append(
-                    '  -> "apply_current": reset DB to config. This store currently holds '
-                    "no chunks or vectors."
-                )
-            else:
-                lines.append(
-                    '  -> "apply_current": reset DB to config (destructive, re-index needed)'
-                )
-                if chunks is not None:
-                    lines.append(f"     {embedding_reset_cost(chunks, vectors)}")
+            if not rejected:
+                chunks, vectors = await embedding_reset_counts(app.storage)
+                if store_has_nothing_to_reset(chunks, vectors):
+                    # #2423: an empty store loses nothing to the reset; saying
+                    # "destructive" there sends the caller looking for a backup.
+                    lines.append(
+                        '  -> "apply_current": reset DB to config. This store currently holds '
+                        "no chunks or vectors."
+                    )
+                else:
+                    lines.append(
+                        '  -> "apply_current": reset DB to config (destructive, re-index needed)'
+                    )
+                    if chunks is not None:
+                        lines.append(f"     {embedding_reset_cost(chunks, vectors)}")
             if stored and not embedding_identity_complete(stored["provider"], stored["model"]):
                 lines.append(
                     "  Revert-to-stored is unavailable: the stored identity is incomplete."
@@ -2165,7 +2176,16 @@ async def mem_embedding_reset(
         return "\n".join(lines)
 
     if mode == "apply_current":
-        from memtomem.config import embedding_policy_fingerprint
+        from memtomem.config import embedding_policy_fingerprint, embedding_reset_refusal
+        from memtomem.errors import ConfigError
+
+        # This server keeps the config it loaded at startup, so a fixed file
+        # counts only after a restart.
+        refusal = embedding_reset_refusal(
+            config, after_fix="restart the MCP server and call this tool again"
+        )
+        if refusal is not None:
+            raise ConfigError(refusal)
 
         was_empty = store_has_nothing_to_reset(*await embedding_reset_counts(app.storage))
         await app.storage.reset_embedding_meta(

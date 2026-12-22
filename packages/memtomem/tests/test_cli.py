@@ -2321,6 +2321,24 @@ class TestHelpEpilog:
             for phrase in phrases:
                 assert phrase in help_text
 
+    def test_agent_help_shows_examples(self, runner: CliRunner) -> None:
+        result = runner.invoke(cli, ["agent", "--help"])
+        assert result.exit_code == 0
+        lines = [line.strip() for line in result.output.splitlines()]
+        assert "Examples:" in lines
+        assert 'mm agent register planner --description "Breaks work into steps"' in lines
+        assert "mm agent list" in lines
+        assert 'mm agent search "release freeze" -a planner' in lines
+        assert 'mm agent search "uv" -a coder --no-include-shared' in lines
+        assert "mm agent share CHUNK_ID --target agent-runtime:coder" in lines
+
+        flattened = " ".join(result.output.split())
+        assert (
+            "share takes a chunk_id from mm agent search QUERY -a AGENT --format json. "
+            "--no-include-shared needs an agent, from -a or an agent-bound session; "
+            "without one the search is refused."
+        ) in flattened
+
     def test_tags_help_shows_examples(self, runner: CliRunner) -> None:
         result = runner.invoke(cli, ["tags", "--help"])
         assert result.exit_code == 0
@@ -2382,6 +2400,24 @@ class TestHelpEpilog:
             "ends their sessions."
         ) in flattened
 
+    def test_gc_help_shows_examples(self, runner: CliRunner) -> None:
+        result = runner.invoke(cli, ["gc", "--help"])
+        assert result.exit_code == 0
+        lines = [line.strip() for line in result.output.splitlines()]
+        assert "Examples:" in lines
+        assert "mm gc orphan-sources" in lines
+        assert "mm gc orphan-sources --under ~/notes/archive" in lines
+        assert "mm gc orphan-sources --apply --under ~/notes/archive" in lines
+        assert "mm gc orphan-projects" in lines
+        assert "mm gc orphan-projects --apply" in lines
+
+        # Click wraps prose, while examples must remain separate lines.
+        flattened = " ".join(result.output.split())
+        assert (
+            "Both commands only preview until you add --apply; --yes skips the prompts and "
+            "needs --apply."
+        ) in flattened
+
     def test_epilog_examples_fit_an_80_column_terminal(self, runner: CliRunner) -> None:
         """Raw paragraphs are exempt from Click's wrapping, so width is on us.
 
@@ -2399,8 +2435,10 @@ class TestHelpEpilog:
             "session",
             "pinned",
             "tags",
+            "gc",
             "collection",
             "daemon",
+            "agent",
         ):
             result = runner.invoke(cli, [command, "--help"])
             assert result.exit_code == 0

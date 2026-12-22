@@ -166,6 +166,14 @@ The Web UI server re-reads `config.json` and `config.d/*.json` on every
   report the rejected section and its reason; `mem_status` lists it as a
   `config_section_rejected` warning. An out-of-range value or an unknown
   field is still skipped quietly in the Web UI and in those other loads.
+- Those other loads also ignore a file they cannot use at all: unreadable, not valid JSON
+  (an empty file and a UTF-8 byte order mark count), or not a JSON object. They name the file and
+  the reason; `mem_status` lists it as a `config_file_unusable` warning. `mm status` stops before it
+  reads `config.d` when there is no `config.json`, so use `mm config show` there. A section whose value is
+  not an object, such as `"embedding": "onnx"`, is ignored and reported as a rejected section. The
+  Web UI re-read ignores such a section in `config.json` too and, when the re-read otherwise
+  succeeds, lists it in `config_load_warnings`. It does not succeed when the settings left without
+  the section need a restart, for example a different chunk budget; the running config then stays.
 
 Change detection is a cheap `os.stat` on `config.json` plus every
 fragment in `config.d/`, so GET latency is effectively unchanged. No
@@ -419,6 +427,19 @@ tool surface advertises the fix via a `fix` hint, and `mem_status` reports the
 mismatch under `warnings[]` (see below). Pre-fingerprint ONNX databases are
 treated as using the native model limit (`max_sequence_tokens=0`).
 
+If a config file, or its `embedding` section, could not be used (`mm config show` warns about it),
+fix that file first. The reset below refuses and deletes nothing when the configuration it would
+apply was loaded without it, on the CLI (with `--yes` too), over MCP and in the Web UI, because
+those settings may not be the ones you wrote. A server still running on a valid configuration it
+loaded before the file broke applies that one. Restart the MCP server and `mm web` after fixing
+the file. A file in `config.d` that cannot be used refuses even if it was not about embeddings,
+because its content is unknown; fix or remove it. A missing `config.json` does not refuse.
+`mm embedding-reset --mode status` keeps working and names the file and the reason.
+
+Do not save a setting (`mm config set`, or the Web UI) while `config.json` cannot be used. The save
+can overwrite the file, and a reset that loads it afterwards then has no reason to refuse
+([#4339](https://github.com/memtomem/memtomem/issues/4339)).
+
 To resolve it, pick **one** of:
 
 - **Re-index from scratch (destructive, recommended when you really are
@@ -492,7 +513,9 @@ To resolve it, pick **one** of:
   Revert keeps `embedding.onnx_variant` and `embedding.onnx_artifact_path`
   from the running config. When the database holds vectors, revert refuses
   without changing the runtime unless the stored policy records that same
-  variant and artifact. A policy with no variant recorded counts as `fp32`. To
+  variant and artifact. A policy with no variant recorded counts as `fp32`.
+  For `embeddinggemma-2` the whole recorded policy must match: model revision,
+  tokenizer, prompts and token cap. To
   proceed, set `onnx_variant` (and its artifact path) to what the store was
   built with, or reset with `apply_current` and re-index. An empty database
   instead records the policy the revert runs. Revert also refuses when another
@@ -1844,6 +1867,11 @@ oversized query-side input, such as a search query, is truncated with a warning.
 The E5 defaults are 384 body tokens, 96 description tokens, soft target 320,
 minimum 96, overlap 0, two inference threads, batch four, and CPU arena off.
 Changing from BGE-M3 requires a separate 384-dimensional index and reindexing.
+
+`embeddinggemma-2` is an opt-in alternative (768 dimensions, `fp32` only). It is
+also loaded from a pinned, checksummed revision. Queries get the prefix
+`task: search result | query: ` and documents `title: none | text: `. Input over
+`max_sequence_tokens` is truncated with a warning.
 
 ONNX model names are matched without regard to case, and a short alias and its
 full id (`multilingual-e5-small` and `intfloat/multilingual-e5-small`, `bge-m3`

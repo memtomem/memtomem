@@ -49,8 +49,9 @@ import contextvars
 import functools
 import logging
 import threading
-from collections.abc import Callable
-from typing import Any, ParamSpec, TypeVar, cast
+from collections.abc import Callable, Coroutine
+from dataclasses import dataclass
+from typing import Any, Generic, ParamSpec, TypeVar, cast
 
 import anyio
 
@@ -59,6 +60,55 @@ logger = logging.getLogger(__name__)
 _P = ParamSpec("_P")
 _T = TypeVar("_T")
 _ABANDONED = object()
+
+
+@dataclass(frozen=True, slots=True)
+class SettledOutcome(Generic[_T]):
+    """Outcome of settling an async call under cancellation shield."""
+
+    value: _T | None
+    error: BaseException | None
+    cancelled: asyncio.CancelledError | None
+
+    @property
+    def ok(self) -> bool:
+        return self.error is None
+
+
+async def settle_async_outcome(
+    what: str,
+    coro: Coroutine[Any, Any, _T],
+) -> SettledOutcome[_T]:
+    """Run *coro* in a shielded child task so neither anyio nor Task.cancel() aborts it.
+
+    Captures any worker failure alongside the first caught
+    :class:`asyncio.CancelledError`, rather than letting cancellation discard the
+    error, so callers that must record fallback state when compensation fails can
+    still observe ``outcome.error`` before propagating cancellation.
+    """
+    cancelled: asyncio.CancelledError | None = None
+    with anyio.CancelScope(shield=True):
+        task = asyncio.create_task(coro)
+        while True:
+            try:
+                await asyncio.shield(task)
+                break
+            except asyncio.CancelledError as exc:
+                if cancelled is None:
+                    cancelled = exc
+                if task.done():
+                    break
+            except BaseException:
+                # Task settled with a failure — read via task.exception() below.
+                break
+    if task.cancelled():
+        err: BaseException = cancelled if cancelled is not None else asyncio.CancelledError()
+        return SettledOutcome(value=None, error=err, cancelled=cancelled)
+    error = task.exception()
+    if error is not None:
+        logger.debug("%s failed while settling", what, exc_info=error)
+        return SettledOutcome(value=None, error=error, cancelled=cancelled)
+    return SettledOutcome(value=task.result(), error=None, cancelled=cancelled)
 
 
 async def settle_shielded_result(

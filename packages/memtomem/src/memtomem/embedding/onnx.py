@@ -15,6 +15,14 @@ from typing import Any, Sequence
 from memtomem._settlement import settle_shielded
 from memtomem.config import EmbeddingConfig
 from memtomem.embedding.aliases import resolve_embedder_id
+from memtomem.embedding.embeddinggemma import (
+    DOCUMENT_PREFIX,
+    QUERY_PREFIX,
+    EmbeddingGemma2,
+    embeddinggemma2_contract_error,
+    embeddinggemma2_snapshot,
+    is_embeddinggemma2,
+)
 from memtomem.embedding.fastembed_cache import resolve_fastembed_cache_dir
 from memtomem.embedding.hub_locks import prepare_hub_locks
 from memtomem.embedding.hub_telemetry import hub_telemetry_off
@@ -298,6 +306,15 @@ def _register_custom_models_locked() -> None:
         )
 
 
+def _role_prefix(model: str, *, query: bool) -> str:
+    """What the model expects in front of a query or a document."""
+    if is_e5(model):
+        return "query: " if query else "passage: "
+    if is_embeddinggemma2(model):
+        return QUERY_PREFIX if query else DOCUMENT_PREFIX
+    return ""
+
+
 class OnnxEmbedder:
     """Embedding provider backed by fastembed (ONNX Runtime).
 
@@ -421,6 +438,8 @@ class OnnxEmbedder:
                 # another model's dimension or budget (#2602).
                 contract_error = e5_contract_error(
                     self._config.model, self._config.dimension, self._config.max_sequence_tokens
+                ) or embeddinggemma2_contract_error(
+                    self._config.model, self._config.dimension, self._config.onnx_variant
                 )
                 if contract_error:
                     raise EmbeddingError.vetted(contract_error)
@@ -496,14 +515,23 @@ class OnnxEmbedder:
                     model_options["specific_model_path"] = str(minilm_snapshot())
                 # A cache miss downloads from the Hub inside this constructor (#2552).
                 disable_ort_telemetry()
-                with hub_telemetry_off():
-                    model = TextEmbedding(
-                        model_name=model_id,
+                model: Any
+                if is_embeddinggemma2(self._config.model):
+                    model = EmbeddingGemma2(
+                        embeddinggemma2_snapshot(cache_dir),
+                        cache_dir,
                         threads=threads,
-                        cache_dir=str(cache_dir),
                         enable_cpu_mem_arena=self._config.onnx_cpu_mem_arena,
-                        **model_options,
                     )
+                else:
+                    with hub_telemetry_off():
+                        model = TextEmbedding(
+                            model_name=model_id,
+                            threads=threads,
+                            cache_dir=str(cache_dir),
+                            enable_cpu_mem_arena=self._config.onnx_cpu_mem_arena,
+                            **model_options,
+                        )
                 static = _is_static_model(model)
                 if static and model_id.lower() not in _VERIFIED_STATIC_MODELS:
                     raise _unverified_static_model_error(model_id)
@@ -649,8 +677,8 @@ class OnnxEmbedder:
         if not texts:
             return []
         text_list = list(texts)
-        if is_e5(self._config.model):
-            prefix = "query: " if _query else "passage: "
+        prefix = _role_prefix(self._config.model, query=_query)
+        if prefix:
             text_list = [prefix + text for text in text_list]
         total = len(text_list)
         index_list = list(chunk_indices) if chunk_indices is not None else None
