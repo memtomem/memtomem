@@ -1250,7 +1250,7 @@ Changes to `rerank.enabled`, `rerank.oversample`, `rerank.min_pool`, and `rerank
 
 The `mm config set` command writes only to `config.json`. To change `rerank.provider`, `rerank.model`, or `rerank.api_key`, edit the file directly. Neither `mem_config` nor the Settings panel can change these three fields.
 
-For either kind of file change, `mm web` reads the new settings the next time the Settings panel loads or saves the configuration. Restart a running MCP server to apply the changes there.
+For either kind of file change, `mm web` reads the new settings the next time the Settings panel loads or saves the configuration. Restart each running MCP server to apply the changes there. For example, after `mm config set rerank.enabled false`, a server using Cohere can still send search queries and candidate text to Cohere until you restart it.
 
 To reduce latency, skip reranking **for a single call**. In MCP, pass `rerank=false` to `mem_search` or `mem_context_compose`. In the CLI, pass `--no-rerank` to `mm search` or `mm pinned compose`.
 
