@@ -1788,7 +1788,13 @@ async def reset_embedding(
     # nothing. ``reset_embedding_meta`` has no ``await`` before its idle check
     # (pinned by test_qa_audit_pins), so nothing takes the writer in between.
     await wait_for_writer(storage, detail=WRITER_BUSY_NOTHING_CHANGED_DETAIL)
-    # After the wait: a save can record a rejection on this config meanwhile.
+    # After the wait: another request can reload the config meanwhile, or a save
+    # can record a rejection on this one.
+    if request.app.state.config is not config:
+        raise ConfigError(
+            "Embedding reset refused; no vectors were deleted. The configuration was "
+            "reloaded while the reset waited. Check the embedding settings, then reset again."
+        )
     refusal = embedding_reset_refusal(config, after_fix="restart `mm web` and reset again")
     if refusal is not None:
         raise ConfigError(refusal)  # the app-wide handler answers 409

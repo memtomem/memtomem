@@ -531,6 +531,25 @@ class TestResetRefusesARejectedEmbeddingSection:
         assert resp.status_code == 409, resp.text
         app.state.storage.reset_embedding_meta.assert_not_awaited()
 
+    async def test_a_config_replaced_while_waiting_for_the_writer_refuses(
+        self, home: Path, app, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A reload by another request installs a new config object instead."""
+        from memtomem.web.routes import system_config
+
+        assert app.state.config.load_diagnostics == ()
+
+        async def _wait(*_args: Any, **_kwargs: Any) -> None:
+            self._start(home, app, "config.d")
+
+        monkeypatch.setattr(system_config, "wait_for_writer", _wait)
+
+        resp = await client.post("/api/embedding-reset")
+
+        assert resp.status_code == 409, resp.text
+        assert "reloaded while the reset waited" in resp.json()["detail"]
+        app.state.storage.reset_embedding_meta.assert_not_awaited()
+
     async def test_a_refresh_that_fails_for_another_reason_lists_the_file_once(
         self, home: Path, app, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
     ) -> None:
