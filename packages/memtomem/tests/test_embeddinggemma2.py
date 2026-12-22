@@ -100,7 +100,9 @@ def test_other_models_keep_their_policy(model: str) -> None:
 def test_reverting_to_vectors_of_unknown_origin_is_refused(stored: str | None) -> None:
     reason = stored_policy_variant_conflict(stored, _config())
     assert reason is not None
-    assert "apply_current, which deletes them" in reason and "mm index --force" in reason
+    assert (
+        "apply_current, which deletes the stored vectors" in reason and "mm index --force" in reason
+    )
 
 
 def test_reverting_to_its_own_vectors_is_allowed() -> None:
@@ -441,10 +443,7 @@ def test_the_wizard_offers_it() -> None:
     assert "about 2 GB of memory" in result.output
 
 
-@pytest.mark.parametrize(
-    "model", ["embeddinggemma-2", "EmbeddingGemma-2", eg.EMBEDDINGGEMMA2_MODEL]
-)
-def test_scripted_init_writes_its_dimension(tmp_path, monkeypatch, model: str) -> None:
+def _scripted_init(tmp_path: Path, monkeypatch: Any, provider: str, model: str) -> dict[str, Any]:
     from click.testing import CliRunner
 
     from memtomem.cli.init_cmd import init
@@ -454,18 +453,46 @@ def test_scripted_init_writes_its_dimension(tmp_path, monkeypatch, model: str) -
         "memtomem.config._detect_provider_dirs",
         lambda: {"claude-memory": [], "claude-plans": [], "codex": []},
     )
-    args = ["--non-interactive", "--preset", "minimal", "--provider", "onnx", "--model", model]
+    args = ["--non-interactive", "--preset", "minimal", "--provider", provider, "--model", model]
     args += ["--memory-dir", str(tmp_path / "memories"), "--mcp", "skip"]
     result = CliRunner().invoke(init, args)
     assert result.exit_code == 0, result.output
     data = json.loads((tmp_path / ".memtomem" / "config.json").read_text(encoding="utf-8"))
-    assert (data["embedding"]["model"], data["embedding"]["dimension"]) == (model, 768)
+    return data["embedding"]
 
 
-def test_the_ollama_name_has_no_assumed_dimension() -> None:
-    from memtomem.cli.init_cmd import _model_dimension
+@pytest.mark.parametrize(
+    "model", ["embeddinggemma-2", "EmbeddingGemma-2", eg.EMBEDDINGGEMMA2_MODEL]
+)
+def test_scripted_init_writes_its_dimension(tmp_path, monkeypatch, model: str) -> None:
+    embedding = _scripted_init(tmp_path, monkeypatch, "onnx", model)
+    assert (embedding["model"], embedding["dimension"]) == (model, 768)
 
-    assert _model_dimension("ollama", "embeddinggemma-2", 7) == 7
+
+def test_scripted_init_does_not_assume_a_dimension_for_ollama(tmp_path, monkeypatch) -> None:
+    embedding = _scripted_init(tmp_path, monkeypatch, "ollama", "embeddinggemma-2")
+    assert embedding["model"] == "embeddinggemma-2"
+    assert embedding["dimension"] != 768
+
+
+def test_the_documented_exact_chunk_budget_is_accepted(snapshot: Path) -> None:
+    from memtomem.chunking.bounded import validate_budget_configuration
+    from memtomem.config import Mem2MemConfig
+
+    def config(**indexing: Any) -> Mem2MemConfig:
+        return Mem2MemConfig(
+            embedding={"provider": "onnx", "model": "embeddinggemma-2"},
+            indexing={
+                "hard_max_chunk_tokens": 384,
+                "chunk_input_prefix": eg.DOCUMENT_PREFIX,
+                "chunk_tokenizer_path": str(snapshot / "tokenizer.json"),
+                **indexing,
+            },
+        )
+
+    validate_budget_configuration(config(chunk_model_tokens=1024))
+    with pytest.raises(ValueError, match="exceeds ONNX max_sequence_tokens"):
+        validate_budget_configuration(config())
 
 
 # -- the real model ----------------------------------------------------------
