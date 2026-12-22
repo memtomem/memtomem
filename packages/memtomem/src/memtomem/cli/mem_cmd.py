@@ -201,33 +201,25 @@ _WIN_RESERVED_NAMES = frozenset(
     | {f"LPT{c}" for c in "123456789\xb9\xb2\xb3"}
 )
 
-_UNREPRESENTABLE_PATH_ERRNOS = frozenset(
-    {
-        errno.ENOENT,
-        errno.ENOTDIR,
-        errno.EBADF,
-        errno.ELOOP,
-        errno.ENAMETOOLONG,
-        errno.EILSEQ,
-    }
-)
+# Only errors that say the name is absent or cannot exist. An error that leaves
+# the comparison open (a loop, a device not ready, an invalid parameter) must
+# refuse: the entry could still be the tier.
+_UNREPRESENTABLE_PATH_ERRNOS = frozenset({errno.ENOENT, errno.ENAMETOOLONG, errno.EILSEQ})
 _UNREPRESENTABLE_PATH_WINERRORS = frozenset(
     {
-        1,  # ERROR_INVALID_FUNCTION (reserved DOS device names)
-        21,  # ERROR_NOT_READY
-        87,  # ERROR_INVALID_PARAMETER (invalid path/device syntax)
         123,  # ERROR_INVALID_NAME (stream syntax, wildcards, invalid chars)
         161,  # ERROR_BAD_PATHNAME
         206,  # ERROR_FILENAME_EXCED_RANGE (exceeds Windows path/component limit)
-        1921,  # ERROR_CANT_RESOLVE_FILENAME
     }
 )
 
 
 def _is_windows_reserved_filename(component: str) -> bool:
-    """True when *component* is a Windows reserved device name, stream syntax, or invalid chars."""
-    if component[-1:] in (".", " "):
-        return True
+    """True when *component* is a Windows reserved device name, stream syntax, or invalid chars.
+
+    A trailing dot or space is not a reason: Win32 strips them, so such a name can
+    open the tier itself and has to be compared.
+    """
     if _WIN_RESERVED_CHARS.intersection(component):
         return True
     return component.partition(".")[0].rstrip(" ").upper() in _WIN_RESERVED_NAMES

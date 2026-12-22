@@ -981,8 +981,10 @@ def test_indexed_tier_alias_skips_unsafe_components_without_touching_filesystem(
         ("CONIN$", True),
         ("file:stream", True),
         ("memories.local:stream", True),
-        ("foo.", True),
-        ("foo ", True),
+        ("NUL.", True),
+        ("NUL ", True),
+        ("memories.local.", False),
+        ("memories.local ", False),
         ("a*b", True),
         (".memtomem", False),
         ("memories.local", False),
@@ -995,6 +997,20 @@ def test_is_windows_reserved_filename(component: str, expected: bool) -> None:
     from memtomem.cli.mem_cmd import _is_windows_reserved_filename
 
     assert _is_windows_reserved_filename(component) is expected
+
+
+@pytest.mark.skipif(os.name != "nt", reason="only Win32 strips trailing dots and spaces")
+@pytest.mark.parametrize("component", ["memories.local.", "memories.local "])
+def test_indexed_tier_alias_finds_a_name_win32_normalizes_to_the_tier(
+    tmp_path: Path, component: str
+) -> None:
+    from memtomem.cli.mem_cmd import _indexed_tier_alias
+
+    tier = ".memtomem/memories.local"
+    (tmp_path / ".memtomem" / "memories.local").mkdir(parents=True)
+
+    entry = f".memtomem/{component}/note.md".encode() + b"\0"
+    assert _indexed_tier_alias(tmp_path, tier, entry) is True
 
 
 def _make_win_oserror(winerror: int) -> OSError:
@@ -1012,13 +1028,9 @@ def _make_win_oserror(winerror: int) -> OSError:
             lambda: UnicodeEncodeError("utf-8", "\udcff", 0, 1, "surrogates not allowed"),
             id="unicode-encode",
         ),
-        pytest.param(lambda: _make_win_oserror(1), id="winerror-1-invalid-function"),
-        pytest.param(lambda: _make_win_oserror(21), id="winerror-21-not-ready"),
-        pytest.param(lambda: _make_win_oserror(87), id="winerror-87-invalid-parameter"),
         pytest.param(lambda: _make_win_oserror(123), id="winerror-123-invalid-name"),
         pytest.param(lambda: _make_win_oserror(161), id="winerror-161-bad-pathname"),
         pytest.param(lambda: _make_win_oserror(206), id="winerror-206-filename-exceed-range"),
-        pytest.param(lambda: _make_win_oserror(1921), id="winerror-1921-cant-resolve"),
     ],
 )
 def test_indexed_tier_alias_ignores_unrepresentable_names_and_continues_scanning(
@@ -1055,12 +1067,19 @@ def test_indexed_tier_alias_ignores_unrepresentable_names_and_continues_scanning
     [
         pytest.param(lambda: PermissionError(errno.EACCES, "denied"), id="eacces"),
         pytest.param(lambda: OSError(errno.EIO, "input/output error"), id="eio"),
+        pytest.param(lambda: OSError(errno.ELOOP, "too many links"), id="eloop"),
+        pytest.param(lambda: OSError(errno.EBADF, "bad descriptor"), id="ebadf"),
+        pytest.param(lambda: OSError(errno.ENOTDIR, "not a directory"), id="enotdir"),
+        pytest.param(lambda: _make_win_oserror(1), id="winerror-1-invalid-function"),
+        pytest.param(lambda: _make_win_oserror(21), id="winerror-21-not-ready"),
+        pytest.param(lambda: _make_win_oserror(87), id="winerror-87-invalid-parameter"),
+        pytest.param(lambda: _make_win_oserror(1921), id="winerror-1921-cant-resolve"),
     ],
 )
-def test_init_refuses_on_permission_or_io_error_during_alias_check(
+def test_init_refuses_on_inconclusive_error_during_alias_check(
     home: Path, project: Path, monkeypatch: pytest.MonkeyPatch, exc_factory
 ) -> None:
-    """Permission and I/O errors during the index alias check must still refuse registration."""
+    """An error that does not rule the entry out as the tier must still refuse registration."""
     _fake_git(
         monkeypatch,
         ls_files=subprocess.CompletedProcess([], 0, b".memtomem/other/note.md\0", b""),
