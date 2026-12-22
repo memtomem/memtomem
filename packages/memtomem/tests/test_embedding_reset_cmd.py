@@ -699,7 +699,8 @@ def test_apply_current_refuses_real_provider_without_model(
     assert "embedding.model" in apply_res.stderr
     assert provider in apply_res.stderr
     assert "no vectors were deleted" in apply_res.stderr
-    assert "restoring the stored model needs no reset" in apply_res.stderr
+    # Restoring the stored model needs no reset, so the retry is conditional.
+    assert "do not reset. Otherwise run this command again" in apply_res.stderr
     assert "DB reset to" not in apply_res.stdout
     assert _counts(db_path) == (1, 1)
     assert _meta(db_path) == before

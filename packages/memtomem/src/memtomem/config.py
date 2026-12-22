@@ -2399,14 +2399,10 @@ def embedding_reset_refusal(config: object, *, after_fix: str) -> str | None:
         )
     incomplete = incomplete_embedding_identity_reason(config)
     if incomplete is not None:
-        missing_key = (
-            "embedding.provider" if "embedding.provider" in incomplete else "embedding.model"
-        )
         return (
             f"Embedding reset refused; no vectors were deleted. {incomplete} "
-            f"Set {missing_key}, then {after_fix}. Before you reset, check that the "
-            "embedding-reset status still reports a mismatch: restoring the stored model "
-            "needs no reset."
+            "Set it first. If that restores the stored model, restart any running server and "
+            f"do not reset. Otherwise {after_fix}."
         )
     return None
 

@@ -125,7 +125,7 @@ def _embedding_mismatch_config_fix(mismatch: Mapping[str, Any]) -> str | None:
     from memtomem.embedding.identity import missing_identity_setting
 
     configured = mismatch["configured"]
-    key = missing_identity_setting(configured["provider"], configured["model"])
+    key = missing_identity_setting(configured.get("provider"), configured.get("model"))
     if key is None:
         return None
     return f"set {key} in your configuration, then restart the MCP server"

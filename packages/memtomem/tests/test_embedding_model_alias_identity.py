@@ -18,7 +18,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from memtomem.config import EmbeddingConfig, StorageConfig, embedding_policy_fingerprint
+from memtomem.config import (
+    EmbeddingConfig,
+    StorageConfig,
+    embedding_policy_fingerprint,
+    embedding_reset_refusal,
+)
 from memtomem.embedding.identity import (
     canonical_embedding_model,
     embedding_identity_label,
@@ -277,3 +282,11 @@ def test_whitespace_only_identity_fields_are_named_as_unknown() -> None:
     assert embedding_identity_label(" ", " ") == "unknown/unknown"
     assert embedding_identity_label("openai", " ") == "openai/unknown"
     assert embedding_identity_label("none", "") == "none/"
+
+
+@pytest.mark.parametrize("provider", ["", "  "])
+def test_reset_refusal_names_a_missing_provider(provider: str) -> None:
+    config = SimpleNamespace(embedding=SimpleNamespace(provider=provider, model="m"))
+    refusal = embedding_reset_refusal(config, after_fix="retry")
+    assert refusal is not None
+    assert "Missing embedding.provider." in refusal
