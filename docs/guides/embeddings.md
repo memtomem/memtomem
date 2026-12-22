@@ -138,7 +138,9 @@ export MEMTOMEM_EMBEDDING__DIMENSION=768
 - Only text input and the `fp32` variant are supported.
 - memtomem adds the model's retrieval prompts to queries and documents. They count
   toward the sequence cap below. If you set exact chunk budgets with
-  `hard_max_chunk_tokens`, also set `chunk_input_prefix` to `"title: none | text: "`.
+  `hard_max_chunk_tokens`, also set `chunk_input_prefix` to `"title: none | text: "` and
+  `chunk_tokenizer_path` to this model's `tokenizer.json`, so tokens are counted the way
+  the model counts them.
 - The Ollama model of the same name is not the same setup: with Ollama, memtomem sends
   text without these prompts.
 - Switching an existing index to it deletes the stored vectors and needs a forced re-index.

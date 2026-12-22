@@ -8,12 +8,12 @@ opt-in through ``MEMTOMEM_TEST_REAL_EMBEDDINGGEMMA2=1``.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-import numpy as np
 import pytest
 
 from memtomem.config import (
@@ -25,6 +25,9 @@ from memtomem.embedding import embeddinggemma as eg
 from memtomem.embedding.readiness import model_snapshot_present
 from memtomem.errors import EmbeddingError
 
+from .helpers import set_home
+
+np = pytest.importorskip("numpy")
 pytest.importorskip("fastembed")
 
 _REAL = os.environ.get("MEMTOMEM_TEST_REAL_EMBEDDINGGEMMA2") == "1"
@@ -96,7 +99,8 @@ def test_other_models_keep_their_policy(model: str) -> None:
 )
 def test_reverting_to_vectors_of_unknown_origin_is_refused(stored: str | None) -> None:
     reason = stored_policy_variant_conflict(stored, _config())
-    assert reason is not None and "apply_current" in reason
+    assert reason is not None
+    assert "apply_current, which deletes them" in reason and "mm index --force" in reason
 
 
 def test_reverting_to_its_own_vectors_is_allowed() -> None:
@@ -106,11 +110,24 @@ def test_reverting_to_its_own_vectors_is_allowed() -> None:
 
 # -- pinned snapshot ---------------------------------------------------------
 
+# Everything the loader opens, spelled out so the manifest cannot shrink unnoticed.
+_FILES = (
+    "onnx/model.onnx",
+    "onnx/model.onnx_data",
+    "config.json",
+    "tokenizer.json",
+    "tokenizer_config.json",
+)
+
+
+def test_every_file_the_loader_opens_is_pinned() -> None:
+    assert set(eg.EMBEDDINGGEMMA2_SHA256) == set(_FILES)
+
 
 @pytest.fixture
 def pins(monkeypatch: pytest.MonkeyPatch) -> dict[str, bytes]:
     """Replace the manifest with small files this test can write."""
-    files = {name: f"content of {name}".encode() for name in eg.EMBEDDINGGEMMA2_SHA256}
+    files = {name: f"content of {name}".encode() for name in _FILES}
     for name, data in files.items():
         monkeypatch.setitem(eg.EMBEDDINGGEMMA2_SHA256, name, hashlib.sha256(data).hexdigest())
     monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
@@ -156,7 +173,7 @@ def test_a_complete_cache_is_used_without_going_online(tmp_path, pins, hub) -> N
     assert hub == [True]
 
 
-@pytest.mark.parametrize("missing", [None, *eg.EMBEDDINGGEMMA2_SHA256])
+@pytest.mark.parametrize("missing", [None, *_FILES])
 def test_an_absent_or_partial_cache_is_completed_online(tmp_path, pins, hub, missing) -> None:
     if missing is not None:
         _write(_snapshot_dir(tmp_path), {k: v for k, v in pins.items() if k != missing})
@@ -171,7 +188,7 @@ def test_offline_never_goes_online(tmp_path, pins, hub, monkeypatch) -> None:
     assert hub == [True]
 
 
-@pytest.mark.parametrize("corrupted", list(eg.EMBEDDINGGEMMA2_SHA256))
+@pytest.mark.parametrize("corrupted", _FILES)
 def test_a_corrupted_file_is_refused(tmp_path, pins, hub, corrupted) -> None:
     _write(_snapshot_dir(tmp_path), {**pins, corrupted: b"something else"})
     with pytest.raises(ValueError, match="checksum mismatch"):
@@ -180,7 +197,7 @@ def test_a_corrupted_file_is_refused(tmp_path, pins, hub, corrupted) -> None:
 
 
 def test_readiness_needs_exactly_the_pinned_files(tmp_path: Path) -> None:
-    names = list(eg.EMBEDDINGGEMMA2_SHA256)
+    names = list(_FILES)
     _write(_snapshot_dir(tmp_path / "all"), dict.fromkeys(names, b""))
     assert model_snapshot_present(tmp_path / "all", "embeddinggemma-2")
     for name in names:
@@ -209,7 +226,11 @@ class _Session:
         weights = Path(path).parent / "model.onnx_data"
         assert weights.resolve().parent == Path(path).resolve().parent
         self.options = sess_options
+        self.providers = [p if isinstance(p, str) else p[0] for p in providers or []]
         self.feeds = []
+
+    def get_providers(self) -> list[str]:
+        return self.providers
 
     def get_session_options(self) -> Any:
         return self.options
@@ -420,6 +441,33 @@ def test_the_wizard_offers_it() -> None:
     assert "about 2 GB of memory" in result.output
 
 
+@pytest.mark.parametrize(
+    "model", ["embeddinggemma-2", "EmbeddingGemma-2", eg.EMBEDDINGGEMMA2_MODEL]
+)
+def test_scripted_init_writes_its_dimension(tmp_path, monkeypatch, model: str) -> None:
+    from click.testing import CliRunner
+
+    from memtomem.cli.init_cmd import init
+
+    set_home(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        "memtomem.config._detect_provider_dirs",
+        lambda: {"claude-memory": [], "claude-plans": [], "codex": []},
+    )
+    args = ["--non-interactive", "--preset", "minimal", "--provider", "onnx", "--model", model]
+    args += ["--memory-dir", str(tmp_path / "memories"), "--mcp", "skip"]
+    result = CliRunner().invoke(init, args)
+    assert result.exit_code == 0, result.output
+    data = json.loads((tmp_path / ".memtomem" / "config.json").read_text(encoding="utf-8"))
+    assert (data["embedding"]["model"], data["embedding"]["dimension"]) == (model, 768)
+
+
+def test_the_ollama_name_has_no_assumed_dimension() -> None:
+    from memtomem.cli.init_cmd import _model_dimension
+
+    assert _model_dimension("ollama", "embeddinggemma-2", 7) == 7
+
+
 # -- the real model ----------------------------------------------------------
 
 # First components from ``google/embeddinggemma-2`` (revision f9972ac22e69), computed
@@ -448,3 +496,38 @@ async def test_real_model_matches_the_original_weights(monkeypatch) -> None:
     np.testing.assert_allclose(document[:8], _GOLDEN["document"][1], atol=1e-4)
     assert float(query @ document) == pytest.approx(0.82833, abs=1e-3)
     await embedder.close()
+
+
+@pytest.mark.skipif(not _REAL, reason="set MEMTOMEM_TEST_REAL_EMBEDDINGGEMMA2=1 (~1.1 GB)")
+async def test_real_model_finds_a_note_by_meaning(tmp_path, monkeypatch) -> None:
+    from memtomem.config import Mem2MemConfig
+    from memtomem.runtime import close_components, create_components
+
+    if _REAL_CACHE:
+        monkeypatch.setenv("MEMTOMEM_FASTEMBED_CACHE", _REAL_CACHE)
+    notes = tmp_path / "notes"
+    notes.mkdir()
+    (notes / "backup.md").write_text(
+        "# 백업\n\n데이터베이스 백업은 매일 새벽에 실행한다.\n", encoding="utf-8"
+    )
+    (notes / "lunch.md").write_text("# 점심\n\n금요일 점심은 다 같이 먹는다.\n", encoding="utf-8")
+    config = Mem2MemConfig(
+        storage={"sqlite_path": tmp_path / "store.db"},
+        indexing={"memory_dirs": [notes]},
+        embedding={"provider": "onnx", "model": "embeddinggemma-2"},
+    )
+    components = await create_components(config, load_ambient_config=False, entity_backfill=False)
+    try:
+        await components.index_engine.index_path(notes, recursive=True)
+        # Dense only, and no word in common with the note.
+        results, stats = await components.search_pipeline.search(
+            "DB 스냅샷은 언제 뜨나요?", top_k=2, rrf_weights=[0.0, 1.0]
+        )
+        assert stats.dense_error is None
+        assert results[0].chunk.metadata.source_file.name == "backup.md"
+        vectors = await components.storage.get_embeddings_for_chunks(
+            [str(result.chunk.id) for result in results]
+        )
+        assert [len(vector) for vector in vectors.values()] == [768, 768]
+    finally:
+        await close_components(components)

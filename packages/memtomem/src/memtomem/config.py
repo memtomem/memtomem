@@ -289,7 +289,8 @@ def stored_policy_variant_conflict(
             return None
         return (
             f"the stored vectors (policy {policy!r}) were not built with this version's "
-            "embeddinggemma-2 files and prompts; run apply_current to re-embed"
+            "embeddinggemma-2 files and prompts; run apply_current, which deletes them, then "
+            "'mm index --force <path>' to re-embed"
         )
     parts = policy.split(":")
     stored_variant = parts[-2] if len(parts) >= 2 and parts[-2] in quantized else "fp32"
