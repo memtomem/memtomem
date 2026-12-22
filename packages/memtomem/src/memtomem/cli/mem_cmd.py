@@ -21,6 +21,7 @@ this issue.
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import os
 import shutil
@@ -191,20 +192,83 @@ def _git_unanswered_message(tier: str, cause: str) -> str:
     )
 
 
+_WIN_RESERVED_CHARS = frozenset(
+    {chr(i) for i in range(32)} | {'"', "*", ":", "<", ">", "?", "|", "/", "\\"}
+)
+_WIN_RESERVED_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
+    | {f"COM{c}" for c in "123456789\xb9\xb2\xb3"}
+    | {f"LPT{c}" for c in "123456789\xb9\xb2\xb3"}
+)
+
+_UNREPRESENTABLE_PATH_ERRNOS = frozenset(
+    {
+        errno.ENOENT,
+        errno.ENOTDIR,
+        errno.EBADF,
+        errno.ELOOP,
+        errno.ENAMETOOLONG,
+        errno.EILSEQ,
+    }
+)
+_UNREPRESENTABLE_PATH_WINERRORS = frozenset(
+    {
+        1,  # ERROR_INVALID_FUNCTION (reserved DOS device names)
+        21,  # ERROR_NOT_READY
+        87,  # ERROR_INVALID_PARAMETER (invalid path/device syntax)
+        123,  # ERROR_INVALID_NAME (stream syntax, wildcards, invalid chars)
+        161,  # ERROR_BAD_PATHNAME
+        206,  # ERROR_FILENAME_EXCED_RANGE (exceeds Windows path/component limit)
+        1921,  # ERROR_CANT_RESOLVE_FILENAME
+    }
+)
+
+
+def _is_windows_reserved_filename(component: str) -> bool:
+    """True when *component* is a Windows reserved device name, stream syntax, or invalid chars."""
+    if component[-1:] in (".", " "):
+        return True
+    if _WIN_RESERVED_CHARS.intersection(component):
+        return True
+    return component.partition(".")[0].rstrip(" ").upper() in _WIN_RESERVED_NAMES
+
+
 def _is_single_native_filename(component: str) -> bool:
     """Is *component* a single relative filename on the current platform?
 
-    An index written on POSIX can hold literal backslashes (such as ``\\\\server\\share``)
-    or drive-prefixed names that Windows ``Path`` resolves as a UNC or drive-relative
-    path when joined to *parent*. Reject anything that is not one plain relative component
-    before touching the filesystem.
+    An index written on POSIX can hold literal backslashes (such as ``\\\\server\\share``),
+    drive-prefixed names, Windows reserved device names (``NUL``, ``CON.txt``, ``COM1``), or
+    NTFS stream syntax (``file:stream``). Reject anything that is not one plain relative
+    component before touching the filesystem.
     """
     if not component or component in (".", "..") or "\0" in component:
         return False
     if os.sep in component or (os.altsep is not None and os.altsep in component):
         return False
+    if os.name == "nt" and _is_windows_reserved_filename(component):
+        return False
     candidate = Path(component)
     return not candidate.drive and not candidate.anchor and candidate.parts == (component,)
+
+
+def _lstat_if_representable(path: Path) -> os.stat_result | None:
+    """Return ``path.lstat()``, or ``None`` when *path* is absent or unrepresentable.
+
+    A tracked name the filesystem cannot hold (for example longer than ``NAME_MAX``,
+    invalid syntax, or non-encodable surrogate bytes) cannot alias the tier, while
+    permission and unexpected I/O errors still propagate.
+    """
+    try:
+        return path.lstat()
+    except UnicodeEncodeError:
+        return None
+    except OSError as exc:
+        if (
+            exc.errno in _UNREPRESENTABLE_PATH_ERRNOS
+            or getattr(exc, "winerror", None) in _UNREPRESENTABLE_PATH_WINERRORS
+        ):
+            return None
+        raise
 
 
 def _indexed_tier_alias(root: Path, tier: str, listing: bytes) -> bool:
@@ -228,9 +292,8 @@ def _indexed_tier_alias(root: Path, tier: str, listing: bytes) -> bool:
         for name, component in zip(parts, decoded, strict=True):
             directory = parent / name
             expected = directory.lstat()
-            try:
-                actual = (parent / component).lstat()
-            except FileNotFoundError:
+            actual = _lstat_if_representable(parent / component)
+            if actual is None or not stat.S_ISDIR(actual.st_mode):
                 break
             if not os.path.samestat(expected, actual):
                 break
@@ -550,7 +613,10 @@ def init_cmd(scope: str, confirm_project_shared: bool, dry_run: bool, as_json: b
     index is checked for tracked files under another spelling of the tier
     directory that aliases it on the filesystem (such as a different case on
     a case-insensitive filesystem); a match aborts even when
-    ``git check-ignore`` reports the tier as ignored. Deliberately CLI-only:
+    ``git check-ignore`` reports the tier as ignored. The index check
+    inspects entries under ``.memtomem`` without following links, so it does
+    not cover Windows 8.3 short names (such as ``MEMTOM~1``) or NTFS
+    junctions pointing to the tier. Deliberately CLI-only:
     exposing registration over MCP would let the same principal the gate
     blocks self-authorize (#1700).
 

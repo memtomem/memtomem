@@ -17,6 +17,7 @@ Pins the ADR-0011 opt-in contract:
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import shutil
@@ -952,6 +953,12 @@ def test_indexed_tier_alias_skips_unsafe_components_without_touching_filesystem(
                 b".memtomem/sub\\dir/note.md",
                 b".memtomem/C:memories.local/note.md",
                 b".memtomem/C:/note.md",
+                b".memtomem/NUL/note.md",
+                b".memtomem/CON.txt/note.md",
+                b".memtomem/COM1/note.md",
+                b".memtomem/file:stream/note.md",
+                b".memtomem/memories.local:stream/note.md",
+                b"NUL/memories.local/note.md",
             ]
         )
 
@@ -961,6 +968,162 @@ def test_indexed_tier_alias_skips_unsafe_components_without_touching_filesystem(
     monkeypatch.setattr(Path, "lstat", fail_lstat)
     for entry in unsafe_entries:
         assert _indexed_tier_alias(tmp_path, tier, entry + b"\0") is False
+
+
+@pytest.mark.parametrize(
+    ("component", "expected"),
+    [
+        ("NUL", True),
+        ("nul", True),
+        ("CON.txt", True),
+        ("COM1", True),
+        ("LPT9", True),
+        ("CONIN$", True),
+        ("file:stream", True),
+        ("memories.local:stream", True),
+        ("foo.", True),
+        ("foo ", True),
+        ("a*b", True),
+        (".memtomem", False),
+        ("memories.local", False),
+        ("memories.local.bak", False),
+        ("memorie\u017f.local", False),
+    ],
+)
+def test_is_windows_reserved_filename(component: str, expected: bool) -> None:
+    """Windows device names, stream syntax, and invalid characters are classified directly."""
+    from memtomem.cli.mem_cmd import _is_windows_reserved_filename
+
+    assert _is_windows_reserved_filename(component) is expected
+
+
+def _make_win_oserror(winerror: int) -> OSError:
+    exc = OSError(errno.EINVAL, "windows error")
+    exc.winerror = winerror  # type: ignore[attr-defined]
+    return exc
+
+
+@pytest.mark.parametrize(
+    "exc_factory",
+    [
+        pytest.param(lambda: OSError(errno.ENAMETOOLONG, "name too long"), id="enametoolong"),
+        pytest.param(lambda: OSError(errno.EILSEQ, "illegal byte sequence"), id="eilseq"),
+        pytest.param(
+            lambda: UnicodeEncodeError("utf-8", "\udcff", 0, 1, "surrogates not allowed"),
+            id="unicode-encode",
+        ),
+        pytest.param(lambda: _make_win_oserror(1), id="winerror-1-invalid-function"),
+        pytest.param(lambda: _make_win_oserror(21), id="winerror-21-not-ready"),
+        pytest.param(lambda: _make_win_oserror(87), id="winerror-87-invalid-parameter"),
+        pytest.param(lambda: _make_win_oserror(123), id="winerror-123-invalid-name"),
+        pytest.param(lambda: _make_win_oserror(161), id="winerror-161-bad-pathname"),
+        pytest.param(lambda: _make_win_oserror(206), id="winerror-206-filename-exceed-range"),
+        pytest.param(lambda: _make_win_oserror(1921), id="winerror-1921-cant-resolve"),
+    ],
+)
+def test_indexed_tier_alias_ignores_unrepresentable_names_and_continues_scanning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exc_factory
+) -> None:
+    """Unrepresentable names count as no match, and scanning continues to later real aliases."""
+    from memtomem.cli.mem_cmd import _indexed_tier_alias
+
+    tier = ".memtomem/memories.local"
+    (tmp_path / ".memtomem" / "memories.local").mkdir(parents=True)
+    bad_path = tmp_path / ".memtomem" / "unrepresentable"
+    real_lstat = Path.lstat
+
+    def fake_lstat(self: Path) -> os.stat_result:
+        if self == bad_path:
+            raise exc_factory()
+        return real_lstat(self)
+
+    monkeypatch.setattr(Path, "lstat", fake_lstat)
+
+    assert _indexed_tier_alias(tmp_path, tier, b".memtomem/unrepresentable/note.md\0") is False
+    assert (
+        _indexed_tier_alias(
+            tmp_path,
+            tier,
+            b".memtomem/unrepresentable/note.md\0.memtomem/memories.local/note.md\0",
+        )
+        is True
+    )
+
+
+@pytest.mark.parametrize(
+    "exc_factory",
+    [
+        pytest.param(lambda: PermissionError(errno.EACCES, "denied"), id="eacces"),
+        pytest.param(lambda: OSError(errno.EIO, "input/output error"), id="eio"),
+    ],
+)
+def test_init_refuses_on_permission_or_io_error_during_alias_check(
+    home: Path, project: Path, monkeypatch: pytest.MonkeyPatch, exc_factory
+) -> None:
+    """Permission and I/O errors during the index alias check must still refuse registration."""
+    _fake_git(
+        monkeypatch,
+        ls_files=subprocess.CompletedProcess([], 0, b".memtomem/other/note.md\0", b""),
+    )
+    probe_target = project / ".memtomem" / "other"
+    real_lstat = Path.lstat
+
+    def failing_lstat(self: Path) -> os.stat_result:
+        if self == probe_target:
+            raise exc_factory()
+        return real_lstat(self)
+
+    monkeypatch.setattr(Path, "lstat", failing_lstat)
+
+    result = _invoke(["init"])
+
+    _assert_refused_before_registration(result, _UNANSWERED)
+    assert "could not compare indexed directories" in result.output
+
+
+def test_init_ignores_overlong_tracked_component_under_memtomem(
+    home: Path, git_project: Path
+) -> None:
+    """A tracked path longer than NAME_MAX under .memtomem cannot alias the tier (#4341)."""
+    root = git_project
+    _write_gitignore(root, *_BLOCK)
+    tier = root / ".memtomem" / "memories.local"
+    tier.mkdir(parents=True)
+    blob = _git(root, "hash-object", "-w", "--", ".gitignore").decode().strip()
+    overlong = f".memtomem/{'x' * 300}/note.md"
+    _git(root, "update-index", "--add", "--cacheinfo", f"100644,{blob},{overlong}")
+
+    result = _invoke(["init"])
+
+    assert result.exit_code == 0, result.output
+    assert is_project_tier_registered(tier, _loaded_config().indexing.project_memory_dirs)
+
+
+def test_init_overlong_tracked_component_does_not_hide_later_real_alias(
+    home: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Scanning continues past an unrepresentable entry to find a later tracked alias (#4341)."""
+    overlong = f".memtomem/{'x' * 300}/note.md"
+    listing = os.fsencode(overlong) + b"\0.memtomem/memories.local/note.md\0"
+    _fake_git(
+        monkeypatch,
+        ls_files=subprocess.CompletedProcess([], 0, listing, b""),
+    )
+
+    result = _invoke(["init"])
+
+    _assert_refused_before_registration(result, _ALIASED_IN_INDEX)
+
+
+def test_init_help_names_uncovered_windows_alias_cases() -> None:
+    """``mm mem init --help`` documents that 8.3 short names and NTFS junctions are uncovered."""
+    from memtomem.cli import cli
+
+    result = CliRunner().invoke(cli, ["mem", "init", "--help"])
+    assert result.exit_code == 0, result.output
+    collapsed = " ".join(result.output.split())
+    assert "8.3 short names" in collapsed
+    assert "NTFS junctions" in collapsed
 
 
 def test_local_tier_parent_has_no_non_ascii_case_aliases(tmp_path: Path) -> None:
