@@ -2404,13 +2404,16 @@ def _echo_rebuild_after_check(state: dict) -> None:
     """Name the command that rebuilds a skipped keyword index, after the checks.
 
     Running init again does not: once the tokenizer is saved, it sees no change.
+    ``config show`` comes first because the status command opens the database,
+    and creates it if it is missing.
     """
     show = _cli_command(state, "config show")
     status_cmd = _cli_command(state, "embedding-reset --mode status")
     retry = _cli_command(state, f"config set search.tokenizer {state['tokenizer']}")
     click.secho(
-        f"  Run '{show}' and '{status_cmd}'. When they name the intended database and "
-        f"report no mismatch, run '{retry}' to rebuild its keyword index.",
+        f"  Run '{show}' first. When storage.sqlite_path names the intended database, run "
+        f"'{status_cmd}'. If that reports no mismatch, run '{retry}' to rebuild its keyword "
+        "index.",
         fg="yellow",
     )
 

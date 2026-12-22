@@ -258,10 +258,15 @@ class TestSwitchWithoutEmbeddingMismatch:
 
         assert result.exit_code == 0, result.output
         assert REBUILT not in result.output
-        assert "config set search.tokenizer unicode61' to rebuild" in result.output
+        # The path is confirmed before the status command, which opens the store.
+        advice = next(ln for ln in result.output.splitlines() if "config show' first" in ln)
+        commands = [shlex.split(cmd) for cmd in re.findall(r"'([^']+)'", advice)]
+        shown, status, rebuild = (cmd[cmd.index("mm") + 1 :] for cmd in commands)
+        assert shown == ["config", "show"]
+        assert status == ["embedding-reset", "--mode", "status"]
         fragment.unlink()
         assert store.search_hits(QUERY_GATEWAY) == 0
-        assert _mm("config", "set", "search.tokenizer", "unicode61").exit_code == 0
+        assert _mm(*rebuild).exit_code == 0
         assert store.search_hits(QUERY_GATEWAY) == 1
 
     def test_english_to_korean_restores_the_missed_note(self, home: Path) -> None:
