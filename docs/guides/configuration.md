@@ -170,8 +170,9 @@ The Web UI server re-reads `config.json` and `config.d/*.json` on every
   (an empty file and a UTF-8 byte order mark count), or not a JSON object. They name the file and
   the reason; `mem_status` lists it as a `config_file_unusable` warning. A section whose value is
   not an object, such as `"embedding": "onnx"`, is ignored and reported as a rejected section. The
-  Web UI re-read ignores such a section in `config.json` too, and lists it in
-  `config_load_warnings`.
+  Web UI re-read ignores such a section in `config.json` too and, when the re-read otherwise
+  succeeds, lists it in `config_load_warnings`. It does not succeed when the settings left without
+  the section need a restart, for example a different chunk budget; the running config then stays.
 
 Change detection is a cheap `os.stat` on `config.json` plus every
 fragment in `config.d/`, so GET latency is effectively unchanged. No
@@ -435,7 +436,8 @@ because its content is unknown; fix or remove it. A missing `config.json` does n
 `mm embedding-reset --mode status` keeps working and names the file and the reason.
 
 Do not save a setting (`mm config set`, or the Web UI) while `config.json` cannot be used. The save
-overwrites the file, and the reset then no longer refuses
+overwrites the file, so the next command or server start finds nothing wrong and its reset no longer
+refuses. A Web UI that is already running keeps refusing until its config is reloaded
 ([#4339](https://github.com/memtomem/memtomem/issues/4339)).
 
 To resolve it, pick **one** of:

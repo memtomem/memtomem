@@ -23,7 +23,7 @@ from pydantic import ValidationError
 from memtomem import config as _cfg
 from memtomem import config_signature as _sig
 from memtomem.config import Mem2MemConfig, load_config_d, load_config_overrides
-from memtomem.errors import ConfigError
+from memtomem.errors import ConfigError, ConfigFragmentError
 
 AUTO_SELECTED_E5 = (
     "multilingual-e5-small requires dimension=384 (embedding.model is empty, "
@@ -555,6 +555,32 @@ class TestUnusableFilesAreRecorded:
 
         (entry,) = cfg.load_diagnostics
         assert (entry.section, entry.error) == (None, f"could not be read: {reason}")
+
+    @pytest.mark.parametrize("shape", UNUSABLE)
+    def test_a_strict_fragment_load_records_before_it_raises(
+        self, override_path: Path, config_d_dir: Path, shape: str
+    ) -> None:
+        text, section, _ = UNUSABLE[shape]
+        (config_d_dir / "10-bad.json").write_text(text, encoding="utf-8")
+        cfg = Mem2MemConfig()
+
+        with pytest.raises(ConfigFragmentError):
+            load_config_d(cfg, strict=True)
+
+        assert [d.section for d in cfg.load_diagnostics] == [section]
+
+    @pytest.mark.parametrize("shape", UNUSABLE)
+    def test_a_projection_records_nothing(
+        self, override_path: Path, config_d_dir: Path, shape: str
+    ) -> None:
+        override_path.write_text(UNUSABLE[shape][0], encoding="utf-8")
+        snapshot = _cfg._read_config_file(override_path)
+        cfg = Mem2MemConfig()
+
+        _cfg._apply_config_fragments(cfg, [snapshot], report=False)
+        _cfg._apply_override_snapshot(cfg, snapshot, report=False)
+
+        assert cfg.load_diagnostics == ()
 
     def test_a_missing_file_is_not_an_error(self, override_path: Path, config_d_dir: Path) -> None:
         cfg = _sig.build_fresh_config(migrate=False, strict_overrides=False)

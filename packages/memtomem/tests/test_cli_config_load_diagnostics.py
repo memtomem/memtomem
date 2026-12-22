@@ -238,6 +238,7 @@ class TestConfigShowReportsRejectedSections:
         result = runner.invoke(cli, ["config", "show", "--json"])
 
         (line,) = [ln for ln in result.stderr.splitlines() if ln.startswith("warning: config")]
+        assert line.startswith("warning: config file /x/a")
         assert "\x1b" not in line
         assert "\\x0a" in line and line.count("\\x1b") == 2
 
