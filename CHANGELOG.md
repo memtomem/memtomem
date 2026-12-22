@@ -57,10 +57,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   variables and `config.d` applied as the server applies them, before it writes the file, creates
   the memory directory or offers an embedding reset. If the server could not use it, init exits 1,
   leaves `config.json` unchanged and lists the settings that depend on the model, including those
-  set by an environment variable or a `config.d` file. `--fresh` resets the ones in `config.json`,
-  and now also one that equals the general default when the new model needs its own. An
-  environment variable that replaces the chosen provider, model or dimension is still reported
-  after the save, and a local tokenizer file is opened only when `tokenizers` is installed.
+  set by an environment variable or a `config.d` file. A `--memory-dir` that cannot be created
+  still ends a `--non-interactive` run before the save. The check does not run when an
+  environment variable sets the provider, model or dimension, and it does not open a relative
+  tokenizer or artifact path, or any tokenizer file when `tokenizers` is not installed.
 
 - **The Web UI's embedding reset no longer records a model the server is not using (#4326).**
   When `mm web` reloads embedding settings edited in `config.json`, it keeps the embedder it

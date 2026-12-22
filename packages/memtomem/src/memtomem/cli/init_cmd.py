@@ -1853,10 +1853,6 @@ def _drop_flat_keys(existing: dict, drops: list[tuple[str, object, object]]) -> 
                     break
 
 
-# Stands in for the default of a key whose default depends on the embedding model.
-_MODEL_OWN_DEFAULT = object()
-
-
 def _emit_reset_block(
     drops: list[tuple[str, object, object]],
     backup_path: Path | None,
@@ -1879,13 +1875,7 @@ def _emit_reset_block(
         "  Reset to default (--fresh dropped wizard-untouched leftovers):",
         fg="cyan",
     )
-    for key, value, default_val in sorted(drops, key=lambda drop: drop[0]):
-        if default_val is _MODEL_OWN_DEFAULT:
-            click.secho(
-                f"    [-] {key}: {_fmt_config_value(value)} removed; the model's own default applies",
-                fg="cyan",
-            )
-            continue
+    for key, value, default_val in sorted(drops):
         click.secho(
             f"    [-] {key}: {_fmt_config_value(value)} → "
             f"{_fmt_config_value(default_val)} (default)",
@@ -3595,7 +3585,8 @@ def _validate_runtime_embedding_and_budget(cfg: Mem2MemConfig) -> None:
     :func:`~memtomem.chunking.bounded.validate_budget_configuration` resolves
     the pinned E5 tokenizer id by downloading it, so that id is not opened here.
     Without ``tokenizers`` a local tokenizer file is not opened either: init may
-    run before the environment that serves it is synced.
+    run before the environment that serves it is synced. A relative path is
+    not judged: it resolves against the server's working directory, not init's.
     """
     from memtomem.embedding.aliases import resolve_embedder_id
     from memtomem.embedding.profiles import (
@@ -3604,8 +3595,12 @@ def _validate_runtime_embedding_and_budget(cfg: Mem2MemConfig) -> None:
         resolve_tokenizer,
     )
 
+    def absolute(path: str) -> bool:
+        return Path(path).expanduser().is_absolute()
+
     onnx = cfg.embedding.provider.lower() == "onnx"
-    if onnx and cfg.embedding.onnx_variant != "fp32":
+    quantized = onnx and cfg.embedding.onnx_variant != "fp32"
+    if quantized and absolute(cfg.embedding.onnx_artifact_path):
         artifact_manifest(
             cfg.embedding.onnx_artifact_path,
             resolve_embedder_id(cfg.embedding.model),
@@ -3616,7 +3611,7 @@ def _validate_runtime_embedding_and_budget(cfg: Mem2MemConfig) -> None:
     if onnx and 0 < cfg.embedding.max_sequence_tokens < cfg.indexing.chunk_model_tokens:
         raise ValueError("chunk_model_tokens exceeds ONNX max_sequence_tokens")
     tokenizer = cfg.indexing.chunk_tokenizer_path
-    if is_tokenizer_identifier(tokenizer):
+    if is_tokenizer_identifier(tokenizer) or not absolute(tokenizer):
         return
     if not resolve_tokenizer(tokenizer).is_file():
         raise ValueError(f"chunk_tokenizer_path does not exist: {tokenizer}")
@@ -3648,24 +3643,6 @@ def _model_coupled_fields() -> dict[str, tuple[str, ...]]:
     }
 
 
-def _env_replaces_identity(init_data: dict) -> bool:
-    """Whether an environment variable overrides the model this run chose."""
-    from memtomem.config import Mem2MemConfig, env_var_owning
-    from memtomem.embedding.identity import same_embedding_model
-
-    chosen = init_data["embedding"]
-    from_env = Mem2MemConfig().embedding
-    provider, model, dimension = (
-        getattr(from_env, key) if env_var_owning("embedding", key) else chosen[key]
-        for key in ("provider", "model", "dimension")
-    )
-    return (
-        provider.lower() != chosen["provider"].lower()
-        or dimension != chosen["dimension"]
-        or not same_embedding_model(provider, model, chosen["provider"], chosen["model"])
-    )
-
-
 def _validate_init_candidate(config_path: Path, existing: dict, init_data: dict) -> None:
     """Raise when a server could not use the config this run is about to save.
 
@@ -3674,32 +3651,25 @@ def _validate_init_candidate(config_path: Path, existing: dict, init_data: dict)
     ``config.json``, so environment variables and ``config.d`` count as they do
     at startup: they can repair a value kept in the file, or break the new
     model on their own. Only the sections that depend on the model are judged.
-    """
-    from memtomem.config import _ConfigFileSnapshot
-    from memtomem.config_signature import _build_config
-    from memtomem.errors import ConfigError
 
+    Not judged when an environment variable sets the provider, model or
+    dimension: the server then embeds with something other than what this run
+    chose, and the reset check after the save reports the difference.
+    """
+    from memtomem.config import _ConfigFileSnapshot, env_var_owning
+    from memtomem.config_signature import _build_config
+
+    if any(env_var_owning("embedding", key) for key in ("provider", "model", "dimension")):
+        return
     sections: dict[str, object] = {}
     for section in _model_coupled_fields():
         kept = existing.get(section) if isinstance(existing, dict) else None
         sections[section] = {**(kept if isinstance(kept, dict) else {}), **init_data[section]}
-
-    def build(data: dict[str, object]) -> Mem2MemConfig:
-        return _build_config(
-            quiet=True,
-            strict_overrides=True,
-            _override_snapshot=_ConfigFileSnapshot(config_path, data=data),
-        )
-
-    try:
-        cfg = build(sections)
-    except ConfigError:
-        if not _env_replaces_identity(init_data):
-            raise
-        # The variable and the chosen model disagree whatever the file keeps;
-        # the reset check after the save reports that. Judge the rest, as the
-        # server does once it has set a rejected embedding section aside.
-        cfg = build({"indexing": sections["indexing"]})
+    cfg = _build_config(
+        quiet=True,
+        strict_overrides=True,
+        _override_snapshot=_ConfigFileSnapshot(config_path, data=sections),
+    )
     _validate_runtime_embedding_and_budget(cfg)
 
 
@@ -3765,16 +3735,13 @@ def _model_settings_outside_config_json(kept: set[str]) -> list[str]:
     return found
 
 
-def _refuse_init_candidate(
-    config_path: Path, existing: dict, exc: Exception, *, removal_helps: bool
-) -> NoReturn:
+def _refuse_init_candidate(config_path: Path, existing: dict, exc: Exception) -> NoReturn:
     """Stop before the save, listing every setting that depends on the model.
 
     All of them, not a computed culprit: which ones to drop is the user's
     choice, and a value can be wrong only together with another layer's.
-    ``--fresh`` is offered only when removing them is enough. It also drops
-    settings outside this list, such as ``indexing.read_only_memory_dirs``, so
-    for any other failure it could "fix" the config by removing a protection.
+    ``--fresh`` is not suggested: it also drops settings outside this list,
+    ``indexing.read_only_memory_dirs`` among them.
     """
     lines = [
         f"The new configuration cannot be used, so {config_path} was not changed: "
@@ -3784,55 +3751,13 @@ def _refuse_init_candidate(
     if kept:
         lines.append("  Kept from the existing config.json, and dependent on the embedding model:")
         lines.extend(f"    - {name} = {_fmt_config_value(value)}" for name, value in kept)
-    if removal_helps:
         # Not `mm config unset`: it accepts only fields that can change at runtime.
-        lines.append("  Correct or remove the ones that do not fit the new model in that file, or")
-        lines.append("  re-run with --fresh, which resets them and every other setting init does")
-        lines.append("  not ask about, after a backup.")
+        lines.append("  Correct or remove the ones that do not fit the new model in that file.")
     outside = _model_settings_outside_config_json({name for name, _ in kept})
     if outside:
         lines.append("  Set outside config.json, so change them there:")
         lines.extend(f"    - {item}" for item in outside)
     raise click.ClickException("\n".join(scrub_text(line) for line in lines)) from None
-
-
-def _check_init_candidate(
-    config_path: Path,
-    existing: dict,
-    init_data: dict,
-    fresh_drops: list[tuple[str, object, object]],
-    *,
-    fresh: bool,
-) -> list[tuple[str, object, object]]:
-    """Refuse a config the server could not use, before anything is written.
-
-    Returns the drops to apply: *fresh_drops*, plus, when those are not enough
-    under ``--fresh``, the kept model settings equal to the generic default.
-    E5 needs its own ``max_sequence_tokens``, so a pinned 1024 is not a no-op.
-    """
-    from memtomem.errors import ConfigError
-
-    refusals = (ConfigError, OSError, RuntimeError, ValueError)
-    retained = copy.deepcopy(existing)
-    _drop_flat_keys(retained, fresh_drops)
-    try:
-        _validate_init_candidate(config_path, retained, init_data)
-        return fresh_drops
-    except refusals as exc:
-        refusal = exc
-    pins = [(name, value, _MODEL_OWN_DEFAULT) for name, value in _kept_model_settings(retained)]
-    removal_helps = False
-    if pins:
-        trial = copy.deepcopy(retained)
-        _drop_flat_keys(trial, pins)
-        try:
-            _validate_init_candidate(config_path, trial, init_data)
-            removal_helps = True
-        except refusals:
-            pass
-    if removal_helps and fresh:
-        return [*fresh_drops, *pins]
-    _refuse_init_candidate(config_path, retained, refusal, removal_helps=removal_helps)
 
 
 def _create_scripted_memory_dir(state: dict) -> None:
@@ -3897,6 +3822,7 @@ def _write_config_and_summary(
         _config_write_lock,
         _relativize_config_paths_in_place,
     )
+    from memtomem.errors import ConfigError
 
     # Hold the sidecar lock across the whole read→merge→write below so a
     # concurrent config writer (Web UI PATCH, another `mm` invocation) can't
@@ -3987,9 +3913,12 @@ def _write_config_and_summary(
             if fresh:
                 fresh_drops = _compute_fresh_drops(existing, wizard_touched_keys)
             # Before the backup, the memory directory and the save (#4328).
-            fresh_drops = _check_init_candidate(
-                config_path, existing, init_data, fresh_drops, fresh=fresh
-            )
+            retained = copy.deepcopy(existing)
+            _drop_flat_keys(retained, fresh_drops)
+            try:
+                _validate_init_candidate(config_path, retained, init_data)
+            except (ConfigError, OSError, RuntimeError, ValueError) as exc:
+                _refuse_init_candidate(config_path, retained, exc)
             _create_scripted_memory_dir(state)
             if fresh:
                 if fresh_drops and config_path.exists():
