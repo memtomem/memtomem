@@ -42,6 +42,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **An embedding reset no longer deletes every vector when the `embedding` section of the config
+  was rejected (#4325).** With a section that fails validation, such as an E5 model with
+  `dimension: 1024`, the section is ignored and the settings left without it stay in effect, often
+  provider `none`. `mm embedding-reset --mode apply-current`,
+  `mem_embedding_reset(mode="apply_current")` and the Web UI reset treated those settings as the
+  requested ones and dropped all vectors. When the configuration they would apply was loaded
+  without the section, they now refuse, delete nothing, and name the file and the reason, `--yes`
+  included. A rejected `config.d` fragment refuses too, even when `config.json` supplies a valid
+  section. The status modes keep working, and their output reports the rejected section and leaves
+  out the reset suggestion. In the Web UI, the warning about a rejected `embedding` section now
+  stays until the config is reloaded or `mm web` restarts, instead of clearing when a save
+  re-reads the files.
+
 - **An index pass on Windows no longer treats `a.md` and `A.md` as one path when it checks
   for a relink (#4251).** `PureWindowsPath` equality ignores case, but a case-sensitive Windows
   directory holds the two as different files. On such a directory, on a filesystem that reports

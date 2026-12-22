@@ -1779,7 +1779,8 @@ async def reset_embedding(
     config=Depends(get_config),
 ) -> EmbeddingResetResponse:
     """Reset embedding metadata to current config. Drops all vectors."""
-    from memtomem.config import embedding_policy_fingerprint
+    from memtomem.config import embedding_policy_fingerprint, embedding_reset_refusal
+    from memtomem.errors import ConfigError
 
     # Recheck at POST time. Keep all reads before the final writer wait.
     was_empty = store_has_nothing_to_reset(*await embedding_reset_counts(storage))
@@ -1787,6 +1788,10 @@ async def reset_embedding(
     # nothing. ``reset_embedding_meta`` has no ``await`` before its idle check
     # (pinned by test_qa_audit_pins), so nothing takes the writer in between.
     await wait_for_writer(storage, detail=WRITER_BUSY_NOTHING_CHANGED_DETAIL)
+    # After the wait: a save can record a rejection on this config meanwhile.
+    refusal = embedding_reset_refusal(config, after_fix="restart `mm web` and reset again")
+    if refusal is not None:
+        raise ConfigError(refusal)  # the app-wide handler answers 409
     await storage.reset_embedding_meta(
         dimension=config.embedding.dimension,
         provider=config.embedding.provider,

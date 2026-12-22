@@ -414,3 +414,154 @@ class TestRollbackWhenDiskIsInvalid:
         assert data["mmr"]["enabled"] is True, (
             "the revision saved during the revert was marked seen and never loaded"
         )
+
+
+class TestResetRefusesARejectedEmbeddingSection:
+    """``POST /api/embedding-reset`` on a config missing its embedding section (#4325).
+
+    The home directory has a space in it: the app-wide ``ConfigError`` handler
+    masks only path parts without one, so the message must carry no directory.
+    """
+
+    @pytest.fixture
+    def home(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+        spaced = tmp_path / "Team Home"
+        spaced.mkdir()
+        set_home(monkeypatch, spaced)
+        for k in list(os.environ):
+            if k.startswith("MEMTOMEM_"):
+                monkeypatch.delenv(k, raising=False)
+        return spaced
+
+    @staticmethod
+    def _start(home: Path, app, layer: str) -> str:
+        from memtomem.config_signature import build_fresh_config
+
+        if layer == "config.d":
+            fragment = home / ".memtomem" / "config.d" / "10-embedding.json"
+            fragment.parent.mkdir(parents=True, exist_ok=True)
+            write_new_revision(fragment, json.dumps(STALE_E5))
+        else:
+            _write_config(home, STALE_E5)
+        app.state.config = build_fresh_config(migrate=False, strict_overrides=False)
+        app.state.config_signature = _hot_reload.current_signature()
+        assert [d.section for d in app.state.config.load_diagnostics] == ["embedding"]
+        assert app.state.config.embedding.provider == "none"
+        return "config.d/10-embedding.json" if layer == "config.d" else "config.json"
+
+    @pytest.mark.parametrize("layer", ["config.json", "config.d"])
+    async def test_the_reset_is_refused(
+        self, home: Path, app, client: AsyncClient, layer: str
+    ) -> None:
+        label = self._start(home, app, layer)
+
+        resp = await client.post("/api/embedding-reset")
+
+        assert resp.status_code == 409, resp.text
+        detail = resp.json()["detail"]
+        assert f"[embedding] in {label}" in detail
+        assert "dimension=384" in detail
+        assert "restart `mm web`" in detail
+        assert "Team Home" not in detail
+        assert "<path>" not in detail
+        app.state.storage.reset_embedding_meta.assert_not_awaited()
+
+    async def test_a_save_that_cannot_read_the_fragment_keeps_the_refusal(
+        self, home: Path, app, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The refresh after a save re-reads disk, but the embedding in effect stays.
+
+        An unreadable fragment records no rejection, so replacing the list with
+        that read dropped the only sign that the running values are not the
+        user's.
+        """
+        from memtomem import config as config_module
+
+        self._start(home, app, "config.d")
+        real_read = config_module._read_config_file
+        real_refresh = _hot_reload._refresh_load_diagnostics
+        denied: list[Path] = []
+
+        def _denied(path: Path, **kwargs: Any):
+            if path.name == "10-embedding.json":
+                denied.append(path)
+                return config_module._ConfigFileSnapshot(path, error=PermissionError(13, "denied"))
+            return real_read(path, **kwargs)
+
+        def _refresh_denied(application: Any) -> None:
+            with monkeypatch.context() as inner:
+                inner.setattr(config_module, "_read_config_file", _denied)
+                real_refresh(application)
+
+        with monkeypatch.context() as patched:
+            patched.setattr(_hot_reload, "_refresh_load_diagnostics", _refresh_denied)
+            resp = await client.patch(
+                "/api/config?persist=true", json={"search": {"default_top_k": 7}}
+            )
+            assert resp.status_code == 200, resp.text
+        # A 200 can also mean "every field rejected, nothing written".
+        saved = json.loads((home / ".memtomem" / "config.json").read_text(encoding="utf-8"))
+        assert saved["search"]["default_top_k"] == 7
+        assert denied
+
+        (warning,) = (await client.get("/api/config")).json()["config_load_warnings"]
+        assert warning["section"] == "embedding"
+        assert (await client.post("/api/embedding-reset")).status_code == 409
+        app.state.storage.reset_embedding_meta.assert_not_awaited()
+
+    async def test_a_rejection_recorded_while_waiting_for_the_writer_refuses(
+        self, home: Path, app, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A save by another request can record it on this same config object."""
+        from memtomem.config_signature import build_fresh_config
+        from memtomem.web.routes import system_config
+
+        self._start(home, app, "config.d")
+        rejected = list(app.state.config.load_diagnostics)
+        app.state.config = build_fresh_config(migrate=False, strict_overrides=False)
+        app.state.config._load_diagnostics.clear()
+
+        async def _wait(*_args: Any, **_kwargs: Any) -> None:
+            app.state.config._load_diagnostics.extend(rejected)
+
+        monkeypatch.setattr(system_config, "wait_for_writer", _wait)
+
+        resp = await client.post("/api/embedding-reset")
+
+        assert resp.status_code == 409, resp.text
+        app.state.storage.reset_embedding_meta.assert_not_awaited()
+
+    async def test_a_refresh_that_fails_for_another_reason_lists_the_file_once(
+        self, home: Path, app, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from memtomem import config as config_module
+
+        self._start(home, app, "config.d")
+        real_message = config_module.validation_error_message
+        monkeypatch.setattr(
+            config_module, "validation_error_message", lambda exc: "again: " + real_message(exc)
+        )
+
+        _hot_reload.commit_writer_signature(app)
+
+        (warning,) = (await client.get("/api/config")).json()["config_load_warnings"]
+        assert warning["path"].endswith("10-embedding.json")
+        assert not warning["error"].startswith("again: ")
+
+    async def test_a_reload_of_the_fixed_file_allows_the_reset(
+        self, home: Path, app, client: AsyncClient
+    ) -> None:
+        self._start(home, app, "config.d")
+        write_new_revision(
+            home / ".memtomem" / "config.d" / "10-embedding.json",
+            json.dumps({"mmr": {"enabled": True}}),
+        )
+
+        data = (await client.get("/api/config")).json()
+        assert data["mmr"]["enabled"] is True
+        assert data["config_load_warnings"] == []
+
+        resp = await client.post("/api/embedding-reset")
+
+        assert resp.status_code == 200, resp.text
+        app.state.storage.reset_embedding_meta.assert_awaited_once()
