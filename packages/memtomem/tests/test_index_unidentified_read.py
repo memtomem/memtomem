@@ -21,7 +21,7 @@ import errno
 import os
 import stat as stat_module
 import sys
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -888,6 +888,46 @@ def test_non_walking_open_written_refuses_a_link_put_in_place_at_the_open(
             link.__exit__(None, None, None)
 
     assert not swap.is_symlink()
+    assert a.read_text(encoding="utf-8") == _A
+
+
+def test_require_resolves_to_distinguishes_case_only_windows_siblings(monkeypatch):
+    """``PureWindowsPath`` equality ignores case, so ``parts`` must be compared (#4300)."""
+    source = PureWindowsPath(r"C:\vault\a.md")
+    sibling = PureWindowsPath(r"C:\vault\A.md")
+    monkeypatch.setattr(writer_mod, "resolve_path", lambda _path: sibling)
+
+    with pytest.raises(writer_mod.SourceReplacedError):
+        writer_mod._require_resolves_to(source, source, writer_mod._REINDEX)
+
+
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_non_walking_open_written_refuses_a_case_only_sibling_resolution(
+    tmp_path, monkeypatch, non_walking, when
+):
+    """On a case-sensitive Windows dir, resolving ``a.md`` to ``A.md`` is a replacement (#4300)."""
+    a = tmp_path / "a.md"
+    a.write_text(_A, encoding="utf-8")
+    key = Path(os.path.realpath(a))
+    sibling = key.with_name("A.md")
+    real_resolve = writer_mod.resolve_path
+    calls = 0
+    target_call = 1 if when == "before" else 2
+
+    def resolve(path):
+        nonlocal calls
+        if Path(path) == key:
+            calls += 1
+            if calls == target_call:
+                return sibling
+        return real_resolve(path)
+
+    monkeypatch.setattr(writer_mod, "resolve_path", resolve)
+
+    with pytest.raises(writer_mod.SourceReplacedError):
+        writer_mod.open_written(writer_mod.WrittenSource(key, None))
+
+    assert calls == target_call
     assert a.read_text(encoding="utf-8") == _A
 
 
