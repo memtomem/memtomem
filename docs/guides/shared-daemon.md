@@ -39,8 +39,9 @@ Two real Claude Code sessions (2.1.354) on one Mac, one run per mode, gave a sim
 picture: 1.34 GiB RSS shared against 2.50 GiB standalone. Through the daemon a search took
 18 ms with the other session idle. With searches spread over a whole three-minute re-index
 the median was 0.42 s and the longest about 1.3 s, and none failed; standalone the median
-was 18 ms and the longest 63 ms. Sessions started from a login shell, tmux, herdr and a Claude Code shell joined one
-daemon, and two projects sharing it kept their `project_local` memories apart
+was 18 ms and the longest 63 ms. Sessions started from a login shell, tmux, herdr and a
+Claude Code shell joined one daemon, and two projects sharing it kept their
+`project_local` memories apart
 ([results](https://github.com/memtomem/memtomem/issues/4307#issuecomment-7946624940)).
 
 If the daemon stops or crashes, every session that shares it
