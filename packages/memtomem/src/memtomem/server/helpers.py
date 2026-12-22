@@ -128,7 +128,7 @@ def _embedding_mismatch_config_fix(mismatch: Mapping[str, Any]) -> str | None:
     key = missing_identity_setting(configured.get("provider"), configured.get("model"))
     if key is None:
         return None
-    return f"set {key} in your configuration, then restart the MCP server"
+    return f"set {key} in your configuration, then restart any running MCP server"
 
 
 def _check_embedding_mismatch(app: object) -> str | None:

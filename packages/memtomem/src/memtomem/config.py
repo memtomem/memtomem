@@ -2401,7 +2401,7 @@ def embedding_reset_refusal(config: object, *, after_fix: str) -> str | None:
     if incomplete is not None:
         return (
             f"Embedding reset refused; no vectors were deleted. {incomplete} "
-            "Set it first. If that restores the stored model, restart any running server and "
+            "Set it first. If that restores the stored settings, restart any running server and "
             f"do not reset. Otherwise {after_fix}."
         )
     return None
