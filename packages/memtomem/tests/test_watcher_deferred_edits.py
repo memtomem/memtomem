@@ -113,6 +113,27 @@ async def _restarted_index_has(comp, path: Path, marker: str) -> bool:
         await watcher.stop()
 
 
+async def _restarted_index_settles(comp, path: Path, marker: str) -> bool:
+    """Like :func:`_restarted_index_has`, and wait for the deferred rows to go.
+
+    The flush deletes a row after the index is committed. ``stop`` in between
+    keeps the row on purpose, so the rows are read while the watcher runs.
+    """
+    watcher = _watcher(comp)
+    await watcher.start()
+    try:
+        if not await _indexed(comp, path, marker):
+            return False
+        deadline = asyncio.get_running_loop().time() + _WAIT_S
+        while await _rows(comp):
+            if asyncio.get_running_loop().time() >= deadline:
+                return False
+            await asyncio.sleep(0.02)
+        return True
+    finally:
+        await watcher.stop()
+
+
 async def _kill(watcher: FileWatcher) -> None:
     """End the watcher's tasks the way a killed process does: without ``stop``."""
     tasks = [t for t in vars(watcher).values() if isinstance(t, asyncio.Task)]
@@ -902,8 +923,7 @@ async def test_restart_replays_uppercased_root_spelling(stack, tmp_path):
     assert str(probe._queue.get_nowait()) == str(deferred_path)
     assert probe._queue.empty()
 
-    assert await _restarted_index_has(comp, real_note, "upper-marker")
-    assert await _rows(comp) == []
+    assert await _restarted_index_settles(comp, real_note, "upper-marker")
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="creating a symlink needs a privilege there")
@@ -936,5 +956,4 @@ async def test_restart_replays_unicode_form_difference_when_folding_is_off(
     assert probe._queue.empty()
 
     expected_source = Path(sqlite_helpers.norm_path(deferred_path))
-    assert await _restarted_index_has(comp, expected_source, "unicode-marker")
-    assert await _rows(comp) == []
+    assert await _restarted_index_settles(comp, expected_source, "unicode-marker")
