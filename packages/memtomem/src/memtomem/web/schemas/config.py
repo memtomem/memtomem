@@ -123,9 +123,12 @@ class ConfigNamespaceOut(BaseModel):
 
 
 class ConfigLoadWarningOut(BaseModel):
-    """One config section the loaders read, rejected and ignored (#2385)."""
+    """One config section, or whole file, the loaders could not use (#2385).
 
-    section: str
+    ``section`` is null when the whole file was unusable (#4336).
+    """
+
+    section: str | None
     path: str
     error: str
     fix: str

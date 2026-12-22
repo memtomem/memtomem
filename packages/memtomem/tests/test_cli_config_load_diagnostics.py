@@ -204,9 +204,53 @@ class TestConfigShowReportsRejectedSections:
         assert "warning: config section" not in result.stderr
         assert json.loads(result.stdout)["search"]["default_top_k"] == 7
 
+    def test_an_unusable_file_is_one_line_of_its_own(
+        self, runner: CliRunner, rejecting_home: Path
+    ) -> None:
+        (rejecting_home / ".memtomem" / "config.json").write_text("[]", encoding="utf-8")
+
+        result = runner.invoke(cli, ["config", "show", "--json"])
+
+        assert result.exit_code == 0, result.output
+        json.loads(result.stdout)
+        cli_lines = [ln for ln in result.stderr.splitlines() if ln.startswith("warning: config")]
+        path = rejecting_home / ".memtomem" / "config.json"
+        assert cli_lines == [
+            f"warning: config file {path} could not be used — not a JSON object; "
+            "the whole file was ignored"
+        ]
+
+    def test_an_unusable_file_cannot_forge_a_second_line(
+        self, runner: CliRunner, rejecting_home: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def _inject(config, **kwargs) -> None:
+            config._load_diagnostics.append(
+                _cfg.ConfigLoadDiagnostic(
+                    section=None,
+                    path="/x/a\nwarning: config\x1b[2J",
+                    error="b\x1b",
+                    layer="config.d",
+                )
+            )
+
+        monkeypatch.setattr("memtomem.config_signature.load_config_overrides", _inject)
+
+        result = runner.invoke(cli, ["config", "show", "--json"])
+
+        (line,) = [ln for ln in result.stderr.splitlines() if ln.startswith("warning: config")]
+        assert line.startswith("warning: config file /x/a")
+        assert "\x1b" not in line
+        assert "\\x0a" in line and line.count("\\x1b") == 2
+
 
 class TestStatusReportsRejectedSections:
-    async def test_collect_status_report_carries_the_warning(self, rejecting_home: Path) -> None:
+    @pytest.mark.parametrize(
+        ("text", "kind"),
+        [(json.dumps(STALE_E5), "config_section_rejected"), ("[]", "config_file_unusable")],
+    )
+    async def test_collect_status_report_carries_the_warning(
+        self, rejecting_home: Path, text: str, kind: str
+    ) -> None:
         from types import SimpleNamespace
         from unittest.mock import AsyncMock
 
@@ -217,6 +261,7 @@ class TestStatusReportsRejectedSections:
             render_status_report,
         )
 
+        (rejecting_home / ".memtomem" / "config.json").write_text(text, encoding="utf-8")
         config = build_fresh_config(migrate=False, strict_overrides=False)
         comp = SimpleNamespace(
             config=config,
@@ -233,10 +278,12 @@ class TestStatusReportsRejectedSections:
 
         data = await collect_status_report(AppContext.from_components(comp))
 
-        rejected = [w for w in data["warnings"] if w["kind"] == "config_section_rejected"]
+        rejected = [w for w in data["warnings"] if w["kind"] == kind]
         assert len(rejected) == 1
-        assert rejected[0]["section"] == "embedding"
+        assert rejected[0].get("section") == (
+            "embedding" if kind == "config_section_rejected" else None
+        )
         assert all(isinstance(value, str) for value in rejected[0].values())
         # The renderer treats dict values as the embedding provider/model
         # block, so a string-only entry must render without raising.
-        assert "config_section_rejected" in render_status_report(data)
+        assert kind in render_status_report(data)
