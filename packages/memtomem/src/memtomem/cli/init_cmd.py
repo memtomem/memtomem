@@ -2400,6 +2400,21 @@ def _config_file_bytes(path_of: Callable[[], Path]) -> bytes | object | None:
         return _UNREADABLE
 
 
+def _echo_rebuild_after_check(state: dict) -> None:
+    """Name the command that rebuilds a skipped keyword index, after the checks.
+
+    Running init again does not: once the tokenizer is saved, it sees no change.
+    """
+    show = _cli_command(state, "config show")
+    status_cmd = _cli_command(state, "embedding-reset --mode status")
+    retry = _cli_command(state, f"config set search.tokenizer {state['tokenizer']}")
+    click.secho(
+        f"  Run '{show}' and '{status_cmd}'. When they name the intended database and "
+        f"report no mismatch, run '{retry}' to rebuild its keyword index.",
+        fg="yellow",
+    )
+
+
 def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
     """Reconcile vectors first, then rebuild the keyword index search will read."""
     from memtomem._store_identity import is_non_file_target
@@ -2437,9 +2452,11 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
         state["_active_db_status"] = _ActiveDbStatus("unverified", checked_db, None)
         click.secho(
             "  Could not verify the active database from the current configuration. "
-            "Check the configuration before rebuilding the keyword index.",
+            "Fix the configuration before rebuilding the keyword index.",
             fg="yellow",
         )
+        if before != (str(checked_db), state["tokenizer"]):
+            _echo_rebuild_after_check(state)
         return
 
     # An environment override can select a different store. Never offer to
@@ -2506,11 +2523,6 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
         return
 
     if active_db_lost:
-        show = _cli_command(state, "config show")
-        status_cmd = _cli_command(state, "embedding-reset --mode status")
-        # Neither command above rebuilds, and running init again skips the
-        # rebuild once the tokenizer is saved, so name the command that does.
-        retry = _cli_command(state, f"config set search.tokenizer {state['tokenizer']}")
         if active_status.status == "changed" and active_status.active_db is not None:
             shown_active = _shown_db_path(active_status.active_db)
             click.secho(
@@ -2518,25 +2530,14 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
                 "keyword (FTS) index was not rebuilt. Keyword search may miss notes until it is.",
                 fg="yellow",
             )
-            click.secho(
-                f"  Run '{show}' and '{status_cmd}' to check {shown_active} before rebuilding.",
-                fg="yellow",
-            )
         else:
             click.secho(
                 "  The active database could not be verified from the current configuration, so "
-                "the keyword (FTS) index was not rebuilt. Keyword search may miss notes until it is.",
+                "the keyword (FTS) index was not rebuilt. Keyword search may miss notes until it "
+                "is. Fix the configuration first.",
                 fg="yellow",
             )
-            click.secho(
-                f"  Fix your configuration, then run '{show}' and '{status_cmd}' before rebuilding.",
-                fg="yellow",
-            )
-        click.secho(
-            "  When they name the intended database and report no mismatch, run "
-            f"'{retry}' to rebuild its keyword index.",
-            fg="yellow",
-        )
+        _echo_rebuild_after_check(state)
         return
 
     if before is None:

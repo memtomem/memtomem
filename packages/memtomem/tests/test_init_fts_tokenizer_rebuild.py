@@ -242,6 +242,28 @@ class TestSwitchWithoutEmbeddingMismatch:
         assert "게이트웨이 는" not in " ".join(store.fts_terms().values())
         assert f"{REBUILT} unicode61 ({len(NOTES)} chunks)" in result.output
 
+    def test_broken_fragment_before_init_names_a_working_rebuild(self, home: Path) -> None:
+        """A ``config.d`` file broken before init skips the rebuild (#4337).
+
+        Repairing it and running init again would not rebuild, because the new
+        tokenizer is already saved, so the printed command has to."""
+        store = _minimal_store_with_notes(home)
+        assert store.init("--preset", "korean", "--provider", "none").exit_code == 0
+        assert _mm("config", "set", "search.tokenizer", "kiwipiepy").exit_code == 0
+        fragment = home / ".memtomem" / "config.d" / "broken.json"
+        fragment.parent.mkdir(exist_ok=True)
+        fragment.write_text('{"storage": ', encoding="utf-8")
+
+        result = store.init("--preset", "english", "--provider", "none")
+
+        assert result.exit_code == 0, result.output
+        assert REBUILT not in result.output
+        assert "config set search.tokenizer unicode61' to rebuild" in result.output
+        fragment.unlink()
+        assert store.search_hits(QUERY_GATEWAY) == 0
+        assert _mm("config", "set", "search.tokenizer", "unicode61").exit_code == 0
+        assert store.search_hits(QUERY_GATEWAY) == 1
+
     def test_english_to_korean_restores_the_missed_note(self, home: Path) -> None:
         """Index built with unicode61, then ``mm init`` switches to Korean."""
         store = _minimal_store_with_notes(home)
