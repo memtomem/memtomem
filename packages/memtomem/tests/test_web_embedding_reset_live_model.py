@@ -40,6 +40,9 @@ DIM = 8
 OLLAMA_A = {"provider": "ollama", "model": "model-a", "dimension": DIM}
 OLLAMA_B = {"provider": "ollama", "model": "model-b", "dimension": DIM}
 ONNX = {"provider": "onnx", "model": "bge-m3", "dimension": DIM}
+# The two models of the report: different vectors, one dimension.
+MINILM_L6 = "all-MiniLM-L6-v2"
+MINILM_L12 = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 
 
 def _vector(model: str, dimension: int) -> list[float]:
@@ -206,8 +209,18 @@ async def test_a_reset_after_a_live_model_change_is_refused_until_the_restart(si
             {**ONNX, "max_sequence_tokens": 512},
             "different embedding settings (such as max_sequence_tokens)",
         ),
+        (
+            {**ONNX, "max_sequence_tokens": 1024},
+            {**ONNX, "model": "BAAI/bge-m3", "max_sequence_tokens": 512},
+            "different embedding settings (such as max_sequence_tokens)",
+        ),
+        (
+            {**ONNX, "model": MINILM_L6},
+            {**ONNX, "model": MINILM_L12},
+            f"onnx/{MINILM_L12} (8d), but this server still embeds with onnx/{MINILM_L6} (8d)",
+        ),
     ],
-    ids=["provider", "dimension", "policy"],
+    ids=["provider", "dimension", "policy", "policy-and-alias", "onnx-model"],
 )
 async def test_each_part_of_the_identity_is_compared(site, start, edited, names) -> None:
     site.configure(start)

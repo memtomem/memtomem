@@ -136,8 +136,8 @@ class EmbeddingIdentity:
             policy_fingerprint=embedding_policy_fingerprint(config),
         )
 
-    def same_vectors_as(self, other: EmbeddingIdentity) -> bool:
-        """Whether both identities embed into one vector space.
+    def same_model_as(self, other: EmbeddingIdentity) -> bool:
+        """Whether both name one model at one dimension, whatever their policies.
 
         The provider's case is ignored, as ``create_embedder`` ignores it. Two
         ``none`` identities always match: neither embeds anything, and a store
@@ -152,12 +152,15 @@ class EmbeddingIdentity:
         return (
             same_embedding_model(self.provider, self.model, other.provider, other.model)
             and self.dimension == other.dimension
-            and self.policy_fingerprint == other.policy_fingerprint
         )
+
+    def same_vectors_as(self, other: EmbeddingIdentity) -> bool:
+        """Whether both identities embed into one vector space."""
+        return self.same_model_as(other) and self.policy_fingerprint == other.policy_fingerprint
 
     def __str__(self) -> str:
         if self.provider.lower() == "none":
-            # Its model may be a leftover name (see ``same_vectors_as``).
+            # Its model may be a leftover name (see ``same_model_as``).
             return "none (BM25-only)"
         return f"{embedding_identity_label(self.provider, self.model)} ({self.dimension}d)"
 

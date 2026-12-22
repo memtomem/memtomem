@@ -1771,7 +1771,7 @@ async def get_model_readiness(
 
 
 def _live_embedder_differs_detail(configured: EmbeddingIdentity, live: EmbeddingIdentity) -> str:
-    if str(configured) == str(live):
+    if configured.same_model_as(live):
         difference = (
             f"The configuration now selects different embedding settings (such as"
             f" max_sequence_tokens) for {configured} than this server embeds with."
