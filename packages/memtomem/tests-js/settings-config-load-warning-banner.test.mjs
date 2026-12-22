@@ -106,6 +106,22 @@ describe('config panel banner — rejected sections (#2385)', () => {
     expect(el.textContent).not.toContain('settings.config.load_rejected');
   });
 
+  it('names the file alone when the whole file was unusable', async () => {
+    const warning = { ...REJECTED_WARNING, section: null, error: 'not a JSON object' };
+    const dom = await boot(configPayload({ config_load_warnings: [warning] }));
+    const { window } = dom;
+
+    await window.loadConfig();
+    await flush();
+
+    const el = window.document.getElementById('config-reload-banner');
+    expect(el.className).toContain('warn');
+    expect(el.textContent).toBe(
+      'The config file /home/u/.memtomem/config.json could not be used: not a JSON object. '
+        + 'The whole file is ignored until it is fixed.',
+    );
+  });
+
   it('shows no banner when nothing was rejected', async () => {
     const dom = await boot(configPayload());
     const { window } = dom;
