@@ -42,28 +42,42 @@ is one of:
 | `symbol_gone` | the file is here, the name in `path::name` was and is not | yes |
 | `changed` | the file, or the cited lines, were edited since | no |
 | `ok` | unchanged, or edited away from the cited lines | no |
-| `unverifiable` | nothing to compare: never in this branch, already gone when the memory was written, several matches, outside the worktree | no |
+| `unverifiable` | nothing to compare: never in this branch, already gone when the memory was written, several matches, outside the worktree, or one of the cases in D6 | no |
 
 `gone` is only said of a file Git knows was here. A note about another
 repository, a proposed file and "removed `src/old.py`" are all absent paths, and
-none of them is stale.
+none of them is stale. A question Git failed to answer is `unverifiable` too, never
+a definite verdict.
 
 ### D3 — Renames are followed commit by commit
 
 Comparing the two ends misses a file that was renamed and then rewritten. The
 check finds the commit that deleted the path, reads that commit's own rename,
-and repeats for the new name.
+and repeats for the new name. It starts from the *first* deletion after the
+baseline, because a later file may have reused the name.
 
 ### D4 — The server runs Git, read-only
 
 The MCP server did not run `git` for `mem_update_coverage`, where the caller
 already held the SHAs. Here the answer *is* Git's. The calls are fixed
-subcommands (`diff`, `diff-tree`, `log`, `ls-files`, `rev-list`, `rev-parse`,
-`show`) with optional locks, external diff drivers, textconv, the fsmonitor hook
+subcommands (`cat-file`, `check-attr`, `diff-index --cached`, `diff-tree`, `log`,
+`ls-files`, `rev-list`, `rev-parse`) with optional locks, external diff drivers, textconv, the fsmonitor hook
 and lazy fetches turned off. Memory text reaches Git only as a path after `--`
 or after `<commit>:`, and only once it has matched a file in the worktree or
 its history; a tag reaches it only as 40 hexadecimal digits. The
 worktree is the caller's project root, never a parameter.
+
+Git is never asked to compare the worktree. `git diff` and `git status` pass a
+modified file through the `filter.<name>.clean` or `process` command that the
+repository's configuration names, so a check that promises to only read would run
+arbitrary programs. Git compares commits with the index; memtomem hashes the
+cited worktree files itself and compares them with the index. A file whose
+attributes convert it (`filter`, `ident`, `working-tree-encoding`) cannot be
+compared that way, and the answer says so.
+
+`mm memory verify` opens the configuration and the store read-only. It does not
+create, migrate or backfill either; a store from an older release is an error
+that says how to upgrade it.
 
 ### D5 — The boundary of a search
 
@@ -74,7 +88,15 @@ count.
 ### D6 — Limits are reported
 
 The answer says when older memories were left out, when the clone is shallow,
-and when Git could not list the branch's history in time.
+when Git could not list the branch's history, and when a limit stopped the run:
+60 seconds for all Git calls, 30 for one, 64 MiB of output from one, and 1000
+citations. What was not reached is `unverifiable`. A run in which nothing is
+cited does not read the index or the history.
+
+These are reported as `unverifiable` rather than handled: a file a sparse
+checkout leaves out, a path inside a submodule, a path that reaches outside the
+worktree through a symbolic link, and a file moved or deleted only while
+resolving a merge.
 
 ## Consequences
 

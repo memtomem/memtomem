@@ -102,8 +102,9 @@ async def mem_verify_code(
             tag_filter=tag_filter,
             namespace_filter=NamespaceFilter.parse(
                 effective_ns,
+                # Ids alone reach any namespace. A filter given with them still applies.
                 system_prefixes=()
-                if ids is not None
+                if ids is not None and not namespace
                 else tuple(app.config.search.system_namespace_prefixes),
             ),
             scope_filter=scope_filter,

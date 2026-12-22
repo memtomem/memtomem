@@ -43,6 +43,8 @@ class VerificationReport:
     head: str
     shallow: bool
     history_read: bool
+    #: False when a time or size limit left citations unchecked.
+    complete: bool
     scanned: int
     #: More memories matched than ``limit`` let through.
     truncated: bool
@@ -106,6 +108,7 @@ async def verify_code(
         head=verifier.head,
         shallow=verifier.shallow,
         history_read=verifier.history_read,
+        complete=not verifier.incomplete,
         scanned=len(chunks),
         truncated=truncated,
         checked=tuple(checked),
@@ -124,6 +127,7 @@ def report_payload(report: VerificationReport, *, show_all: bool) -> dict[str, o
         "head": report.head,
         "shallow": report.shallow,
         "history_read": report.history_read,
+        "complete": report.complete,
         "scanned": report.scanned,
         "truncated": report.truncated,
         "citing_code": len(report.checked),
@@ -188,7 +192,9 @@ def format_report(report: VerificationReport, *, show_all: bool) -> str:
     if report.shallow:
         notes.append("This clone is shallow, so older deletions and moves cannot be seen.")
     if not report.history_read:
-        notes.append("Git took too long to list this branch's history, so moves are not traced.")
+        notes.append("This branch's history could not be read, so moves are not traced.")
+    if not report.complete:
+        notes.append("The run reached a limit before every citation was checked; lower limit.")
     if notes:
         lines.append("")
         lines.extend(f"Note: {note}" for note in notes)

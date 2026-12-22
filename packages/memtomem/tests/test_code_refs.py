@@ -9,8 +9,8 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import subprocess
-from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -21,6 +21,7 @@ from helpers import StubCtx
 from memtomem.server.context import AppContext
 from memtomem.server.tools.meta import mem_do
 from memtomem.server.tools.verify_code import mem_verify_code
+from memtomem.tools import code_refs
 from memtomem.tools.code_refs import (
     Citation,
     CodeVerifier,
@@ -311,24 +312,165 @@ def test_the_check_leaves_the_repository_alone(repo):
 
 
 def test_a_history_too_long_to_read_is_disclosed_not_guessed(repo, monkeypatch):
-    from memtomem.tools import code_refs
-
     repo.git("mv", "src/old.py", "src/new.py")
     repo.commit(day(2))
     real = CodeVerifier._git
 
     def slow_log(self, *args):
         if args[0] == "log":
-            raise code_refs._GitTimeout("slow")
+            raise code_refs._LimitReached("slow")
         return real(self, *args)
 
     monkeypatch.setattr(CodeVerifier, "_git", slow_log)
     verifier = CodeVerifier(repo.root)
-    assert not verifier.history_read
-    (result,) = verifier.check([MemoryText("src/old.py other/x.py", day(1))])
-    # The baseline still shows the file is missing; only where it went is unknown.
-    assert [c.status for c in result.citations] == ["gone", "unverifiable"]
+    (result,) = verifier.check([MemoryText("src/old.py other/x.py src/client.py", day(1))])
+    assert [c.status for c in result.citations] == ["unverifiable", "unverifiable", "ok"]
     assert "not read" in result.citations[1].detail
+    assert not verifier.history_read
+
+
+class TestReadsOnlyWhatGitHolds:
+    """Git never opens a worktree file, so no configured command of its can run."""
+
+    @pytest.fixture
+    def filtered(self, repo, tmp_path):
+        ran = tmp_path / "ran"
+        repo.write(".gitattributes", "*.py filter=x\n")
+        repo.commit(day(0.5))
+        for kind in ("clean", "smudge", "process"):
+            repo.git("config", f"filter.x.{kind}", f"echo {kind} >> '{ran.as_posix()}'; cat")
+        repo.git("config", "diff.external", f"echo diff >> '{ran.as_posix()}'")
+        repo.git("config", "core.fsmonitor", f"echo monitor >> '{ran.as_posix()}'; false")
+        repo.write("src/client.py", body("edited"))
+        return repo, ran
+
+    def test_no_configured_command_runs(self, filtered):
+        repo, ran = filtered
+        # Proof the setup is live. ``hash-object`` applies the filter a worktree diff applies.
+        subprocess.run(["git", "hash-object", "src/client.py"], cwd=repo.root, capture_output=True)
+        assert ran.exists()
+        ran.unlink()
+        cited = "src/client.py:3 src/client.py::retry src/old.py lib/util.py:2 nowhere/x.py"
+        CodeVerifier(repo.root).check([MemoryText(cited, day(1)), MemoryText("none", day(1))])
+        assert not ran.exists()
+
+    def test_a_filtered_file_is_not_called_edited(self, filtered):
+        one = check(filtered[0], "src/client.py")
+        assert (one.status, one.detail) == ("ok", "unchanged; the worktree copy was not compared")
+
+    def test_crlf_checkout_is_not_an_edit(self, repo):
+        repo.write("src/old.py", body("old").replace("\n", "\r\n"))
+        assert check(repo, "src/old.py").detail == "unchanged"
+
+    def test_nothing_cited_reads_nothing(self, repo, monkeypatch):
+        calls = []
+        real = CodeVerifier._git
+        monkeypatch.setattr(
+            CodeVerifier, "_git", lambda self, *a: calls.append(a[0]) or real(self, *a)
+        )
+        CodeVerifier(repo.root).check([MemoryText("no code here", day(1))])
+        assert set(calls) == {"rev-parse"}
+
+
+class TestNotCheckable:
+    def test_sparse_checkout(self, repo):
+        repo.git("sparse-checkout", "set", "--no-cone", "/src/")
+        assert not (repo.root / "lib").exists()
+        one = check(repo, "lib/util.py")
+        assert one.status == "unverifiable"
+        assert "sparse" in one.detail
+
+    def test_symlinked_directory_out_of_the_worktree(self, repo, tmp_path):
+        (tmp_path / "out").mkdir()
+        (tmp_path / "out" / "secret.py").write_text("x\n")
+        try:
+            (repo.root / "link").symlink_to(tmp_path / "out", target_is_directory=True)
+        except OSError:
+            pytest.skip("symlinks are not available")
+        for cited in ("link/secret.py", "link/secret.py::x"):
+            one = check(repo, cited)
+            assert (one.status, one.detail) == ("unverifiable", "outside this worktree")
+
+    def test_submodule(self, repo, tmp_path):
+        inner = Repo(tmp_path / "inner")
+        inner.write("a.py", "x\n")
+        inner.commit(day(0))
+        repo.git(
+            "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(inner.root), "sub"
+        )
+        repo.commit(day(0.5))
+        assert (repo.root / "sub" / "a.py").exists()
+        one = check(repo, "sub/a.py")
+        assert (one.status, one.detail) == ("unverifiable", "inside a submodule")
+
+    def test_change_made_only_in_a_merge(self, repo):
+        repo.git("checkout", "-q", "-b", "side")
+        repo.write("side.txt", "s\n")
+        repo.commit(day(2))
+        repo.git("checkout", "-q", "main")
+        repo.write("main.txt", "m\n")
+        repo.commit(day(2))
+        repo.git("merge", "-q", "--no-commit", "--no-ff", "side", when=day(3))
+        repo.git("mv", "src/old.py", "src/new.py")
+        repo.commit(day(3))
+        assert check(repo, "src/old.py").status == "unverifiable"
+
+    def test_untracked_file_is_not_called_unchanged(self, repo):
+        repo.write("src/draft.py", "x\n")
+        assert check(repo, "src/draft.py").detail == "exists, not tracked by Git"
+
+    @pytest.mark.parametrize("command", ["cat-file", "diff-index"])
+    def test_a_failed_git_call_claims_nothing(self, repo, monkeypatch, command):
+        repo.write("src/client.py", body("client"))
+        repo.commit(day(2))
+        real = CodeVerifier._git
+
+        def failing(self, *args):
+            if args[0] == command and "--name-status" not in args:
+                return None
+            return real(self, *args)
+
+        monkeypatch.setattr(CodeVerifier, "_git", failing)
+        if command == "cat-file":
+            assert check(repo, "src/client.py::retry").status == "unverifiable"
+        else:
+            one = check(repo, "src/client.py:3")
+            assert (one.status, "could not be compared" in one.detail) == ("changed", True)
+
+
+def test_move_is_followed_past_a_later_file_with_the_old_name(repo):
+    repo.git("mv", "src/old.py", "src/new.py")
+    repo.commit(day(2))
+    repo.write("src/old.py", "unrelated\n")
+    repo.commit(day(3))
+    repo.git("rm", "-q", "src/old.py")
+    repo.commit(day(4))
+    one = check(repo, "src/old.py")
+    assert (one.status, one.current_path) == ("moved", "src/new.py")
+
+
+class TestLimits:
+    def test_too_many_citations(self, repo, monkeypatch):
+        monkeypatch.setattr(code_refs, "MAX_CITATIONS", 1)
+        verifier = CodeVerifier(repo.root)
+        first, second = verifier.check([MemoryText("src/client.py src/old.py", day(1))] * 2)
+        assert [c.status for c in first.citations] == ["ok", "unverifiable"]
+        assert [c.status for c in second.citations] == ["unverifiable"] * 2
+        assert verifier.incomplete
+
+    def test_out_of_time(self, repo):
+        verifier = CodeVerifier(repo.root)
+        verifier._deadline = 0
+        (result,) = verifier.check([MemoryText("src/client.py", day(1))])
+        assert result.status == "unverifiable"
+        assert "limit" in result.citations[0].detail
+        assert verifier.incomplete
+
+    def test_too_much_output(self, repo, monkeypatch):
+        verifier = CodeVerifier(repo.root)
+        monkeypatch.setattr(code_refs, "_MAX_GIT_OUTPUT_BYTES", 10)
+        with pytest.raises(code_refs._LimitReached, match="too much"):
+            verifier._git("ls-files")
 
 
 # ── The tool and the command ──────────────────────────────────────────
@@ -391,14 +533,33 @@ async def test_tool_needs_a_project(project, tmp_path, monkeypatch):
     assert (await mem_verify_code(ctx=ctx)).startswith("Error: no project context")
 
 
-def test_command_exit_code(project, monkeypatch):
+async def test_tool_ids_with_a_namespace_filter_still_exclude_system(project):
+    ctx = StubCtx(AppContext.from_components(project))
+    chunk = (await project.storage.recall_chunks(limit=1, project_context_root=Path.cwd()))[0]
+    project.storage._get_db().execute(
+        "UPDATE chunks SET namespace = 'archive:x' WHERE id = ?", (str(chunk.id),)
+    )
+    project.storage._get_db().commit()
+    ids = [str(chunk.id)]
+    assert "Checked 1 memory" in await mem_verify_code(chunk_ids=ids, ctx=ctx)
+    excluded = await mem_verify_code(chunk_ids=ids, namespace="!system", ctx=ctx)
+    assert "Checked 0 memories" in excluded
+
+
+@pytest.fixture
+def configured(project, monkeypatch, tmp_path):
+    config_path = tmp_path / "config.json"
+    config_path.write_text("{}")
+    monkeypatch.setattr("memtomem.cli._bootstrap._CONFIG_PATH", config_path)
+    monkeypatch.setattr(
+        "memtomem.cli.memory_doctor_cmd._load_config_read_only", lambda: project.config
+    )
+    return project
+
+
+def test_command_exit_code(configured):
     from memtomem.cli import cli
 
-    @asynccontextmanager
-    async def components():
-        yield project
-
-    monkeypatch.setattr("memtomem.cli._bootstrap.cli_components", components)
     runner = CliRunner()
     plain = runner.invoke(cli, ["memory", "verify"])
     assert plain.exit_code == 0, plain.output
@@ -406,3 +567,35 @@ def test_command_exit_code(project, monkeypatch):
     gated = runner.invoke(cli, ["memory", "verify", "--exit-code", "--json"])
     assert gated.exit_code == 1
     assert json.loads(gated.output)["counts"]["moved"] == 1
+
+
+def test_command_never_creates_or_upgrades_a_store(configured, tmp_path, monkeypatch):
+    from memtomem.cli import cli
+
+    runner = CliRunner()
+    db = configured.storage._get_db()
+    real = Path(configured.config.storage.sqlite_path)
+
+    db.execute("UPDATE _memtomem_meta SET value = '1' WHERE key = 'schema_version'")
+    db.commit()
+    before = real.read_bytes()
+    old = runner.invoke(cli, ["memory", "verify"])
+    assert old.exit_code == 1
+    assert "older memtomem" in old.output
+    assert real.read_bytes() == before
+
+    absent = tmp_path / "none" / "m.db"
+    monkeypatch.setattr(configured.config.storage, "sqlite_path", absent)
+    missing = runner.invoke(cli, ["memory", "verify"])
+    assert missing.exit_code == 1
+    assert "no memory store yet" in missing.output
+    assert not absent.parent.exists()
+
+
+async def test_read_only_store_refuses_writes(configured):
+    from memtomem.storage.read_only import open_store_read_only
+
+    async with open_store_read_only(configured.config.storage) as store:
+        assert await store.recall_chunks(limit=5, project_context_root=Path.cwd())
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            store._get_db().execute("DELETE FROM chunks")

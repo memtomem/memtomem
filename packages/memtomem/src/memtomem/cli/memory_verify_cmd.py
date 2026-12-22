@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import click
 
@@ -89,32 +90,40 @@ async def _verify(
     show_all: bool,
     as_json: bool,
 ) -> int:
-    from memtomem.cli._bootstrap import cli_components
+    from memtomem.cli import _bootstrap
+    from memtomem.cli.memory_doctor_cmd import _load_config_read_only
     from memtomem.models import InvalidScopeFilterError, NamespaceFilter, ScopeFilter
     from memtomem.runtime.project_context import _resolve_project_context_root
     from memtomem.services.code_verification import format_report, report_payload, verify_code
     from memtomem.services.search_service import validate_scope_vocabulary
+    from memtomem.storage.read_only import open_store_read_only
     from memtomem.tools.code_refs import GitCheckError
 
+    if not _bootstrap._CONFIG_PATH.exists():
+        raise click.ClickException("memtomem is not configured. Run 'mm init' to set up.")
     try:
         effective_scope = validate_scope_vocabulary(scope)
         scope_filter = ScopeFilter.parse(effective_scope)
     except InvalidScopeFilterError as e:
         raise click.ClickException(f"invalid --scope value '{scope}': {e}") from None
 
-    async with cli_components() as comp:
+    # Not ``cli_components``: that may migrate the config and create or upgrade the store.
+    config = _load_config_read_only()
+    async with open_store_read_only(config.storage) as storage:
         try:
             report = await verify_code(
-                comp.storage,
+                storage,
                 # The worktree the user is in, which in a linked worktree is not
                 # the registered project root.
                 Path.cwd(),
-                project_context_root=_resolve_project_context_root(comp, scope=effective_scope),
+                project_context_root=_resolve_project_context_root(
+                    SimpleNamespace(config=config), scope=effective_scope
+                ),
                 source_filter=source_filter,
                 tag_filter=tag_filter,
                 namespace_filter=NamespaceFilter.parse(
                     namespace,
-                    system_prefixes=tuple(comp.config.search.system_namespace_prefixes),
+                    system_prefixes=tuple(config.search.system_namespace_prefixes),
                 ),
                 scope_filter=scope_filter,
                 limit=limit,
