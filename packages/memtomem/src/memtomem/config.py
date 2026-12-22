@@ -2545,34 +2545,47 @@ class UnusableConfigFileError(ValueError):
     """config.json exists but a save cannot keep what it holds (#4339)."""
 
 
-def _read_config_for_save(path: Path) -> dict[str, Any]:
-    """config.json as the base of a read-merge-write; ``{}`` when it is missing.
+def _read_config_for_save(path: Path, config: object) -> dict[str, Any]:
+    """config.json as the base for saving *config*; ``{}`` when it is missing.
 
     Refuses a file whose content the write would lose: one that cannot be read
     as a JSON object, or that holds a known section which is not an object.
     An unknown top-level key is kept as it is, so it does not refuse.
+
+    Also refuses when *config* was loaded while the file was in that state.
+    The file can be usable by now, and saving would replace its values with
+    the ones *config* fell back to. A section that failed validation is not
+    that state: a save may repair it (#2385).
+
     The message names no directory, because the Web UI shows it.
     """
     try:
         snapshot = _read_config_file(path, optional=True, require_access=True)
     except (OSError, UnicodeDecodeError) as exc:
         snapshot = _ConfigFileSnapshot(path, error=exc)
-    if not snapshot.exists:
-        return {}
-    reason = snapshot.unusable_reason()
-    if reason is None:
+    reason = snapshot.unusable_reason() if snapshot.exists else None
+    if reason is None and snapshot.exists:
         broken = [
             f"[{name}]"
             for name, value in snapshot.data.items()
             if name in Mem2MemConfig.model_fields and not isinstance(value, dict)
         ]
-        if not broken:
-            return snapshot.data
-        reason = f"{', '.join(broken)} {_NOT_AN_OBJECT}"
-    raise UnusableConfigFileError(
-        f"{path.name} was left unchanged because it cannot be used: {reason}. "
-        "Fix the file or move it away first"
-    )
+        if broken:
+            reason = f"{', '.join(broken)} {_NOT_AN_OBJECT}"
+    if reason is not None:
+        raise UnusableConfigFileError(
+            f"{path.name} was left unchanged because it cannot be used: {reason}. "
+            "Fix the file or move it away first"
+        )
+    if any(
+        entry.layer == "config.json" and (entry.section is None or entry.error == _NOT_AN_OBJECT)
+        for entry in getattr(config, "load_diagnostics", ())
+    ):
+        raise UnusableConfigFileError(
+            f"{path.name} was left unchanged because the settings in use were loaded while it "
+            "could not be used. Run the command again, or restart the server"
+        )
+    return snapshot.data if snapshot.exists else {}
 
 
 def _read_config_fragments(
@@ -3975,7 +3988,7 @@ def _migrate_auto_discover_once(config: Mem2MemConfig) -> None:
     # the REPLACE-on-set semantics of the config.json layer would drop the
     # factory default on the next load, and users would lose
     # ``~/.memtomem/memories`` silently.
-    if not _persist_auto_discover_migration(config_path, list(config.indexing.memory_dirs)):
+    if not _persist_auto_discover_migration(config_path, config):
         return
 
     import logging
@@ -3988,7 +4001,7 @@ def _migrate_auto_discover_once(config: Mem2MemConfig) -> None:
     )
 
 
-def _persist_auto_discover_migration(config_path: Path, full_memory_dirs: list[Path]) -> bool:
+def _persist_auto_discover_migration(config_path: Path, config: Mem2MemConfig) -> bool:
     """Write the migration result to ``config.json`` atomically.
 
     Returns whether it was written. A file that cannot be used, a held lock or
@@ -4009,13 +4022,13 @@ def _persist_auto_discover_migration(config_path: Path, full_memory_dirs: list[P
     try:
         with _config_write_lock(config_path, timeout=_MIGRATION_LOCK_BUDGET_S):
             try:
-                existing = _read_config_for_save(config_path)
+                existing = _read_config_for_save(config_path, config)
             except UnusableConfigFileError as exc:
                 _log.warning("Skipped saving the auto_discover migration: %s", exc)
                 return False
 
             indexing = existing.setdefault("indexing", {})
-            indexing["memory_dirs"] = [str(d) for d in full_memory_dirs]
+            indexing["memory_dirs"] = [str(d) for d in config.indexing.memory_dirs]
             indexing["auto_discover"] = False
 
             _relativize_config_paths_in_place(existing)
@@ -4339,7 +4352,7 @@ def save_config_overrides(
     # already run under an in-process asyncio lock and wrap this in their own
     # timeout; the file lock's TimeoutError surfaces there as a 503.
     with _config_write_lock(path):
-        existing = _read_config_for_save(path)
+        existing = _read_config_for_save(path, config)
         before = copy.deepcopy(existing)
 
         # Resolve both comparison inputs from this locked file generation.

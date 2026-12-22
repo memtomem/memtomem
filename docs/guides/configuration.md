@@ -251,14 +251,17 @@ accepted even though either one alone would break the invariant.
 A save merges into the existing `config.json`, so it refuses when it cannot keep what the file
 holds, and leaves the file as it is:
 
-- the file cannot be read, or is not valid JSON;
+- the file cannot be read or is not valid JSON;
 - its top level is not an object;
 - the value of a known section is not an object, such as `"embedding": "onnx"` or `"search": null`.
 
 `mm config set` exits 1, the MCP `mem_config` tool rolls the runtime value back, and the Web UI
-answers HTTP 409. Each names the reason. Fix the file, or move it away to start from the defaults.
-Restart a running MCP server after that: it keeps the configuration it loaded, and its next save
-would write those values over yours. A missing file and an unknown top-level key do not refuse.
+answers HTTP 409. Each names the reason. Fix the file, or move it away to continue without it, on
+the defaults, environment variables and `config.d`. Then restart a running MCP server: it keeps the
+configuration it loaded. A server that loaded its configuration while the file was broken refuses to
+save until it has loaded it again. The Web UI does that by itself after an edit, but not after a
+change of permissions alone; restart `mm web` then. A missing file and an unknown top-level key do
+not refuse.
 
 ### Moving `config.json` between machines
 

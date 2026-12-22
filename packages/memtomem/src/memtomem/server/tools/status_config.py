@@ -1678,11 +1678,11 @@ def _save_or_restore(config: Mem2MemConfig, snapshot: _ConfigSectionSnapshot | N
                 "config.json. Runtime change rolled back; retry in a moment."
             ) from e
         if isinstance(e, UnusableConfigFileError):
-            # This process keeps the config it loaded, so a later save would
-            # write its older values over the repaired ones.
+            # This process keeps the config it loaded, so after the file is
+            # fixed a save would write its older values over the new ones.
             raise _PersistRefused(
-                f"Failed to persist config: {e}, then restart the MCP server before "
-                "saving again. Runtime change rolled back."
+                f"Failed to persist config: {e}. Runtime change rolled back. Once the file is "
+                "usable, restart the MCP server before saving again."
             ) from e
         if isinstance(e, ValueError):
             raise _PersistRefused(

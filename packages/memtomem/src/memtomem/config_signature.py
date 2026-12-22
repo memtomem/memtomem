@@ -53,12 +53,12 @@ Signature = tuple[tuple[str, int], ...]
 def current_signature() -> Signature:
     """Build the composite ``(path, mtime_ns)`` signature for config state.
 
-    Includes ``~/.memtomem/config.json`` and its mode, plus every ``~/.memtomem/config.d/
+    Includes ``~/.memtomem/config.json`` plus every ``~/.memtomem/config.d/
     *.json`` entry plus the directory mtime itself. Missing files contribute
     a ``-1`` mtime rather than being skipped, so their appearance or removal
     still changes the signature.
 
-    Cost is two ``stat`` calls for ``config.json``, one ``iterdir`` of ``config.d``,
+    Cost is one ``stat`` for ``config.json``, one ``iterdir`` of ``config.d``,
     and one ``stat`` per fragment — no file is read. Callers on a hot path
     (every MCP tool call, every web request) pay that and nothing more.
     """
@@ -66,8 +66,6 @@ def current_signature() -> Signature:
 
     override = _override_path()
     entries.append((str(override), _stat_mtime_ns(override)))
-    # A permission repair leaves the mtime alone but makes the file readable.
-    entries.append((f"{override}#mode", _stat_mode(override)))
 
     d_path = _config_d_path()
     entries.append((str(d_path), _stat_mtime_ns(d_path) if d_path.is_dir() else -1))
@@ -89,13 +87,6 @@ def current_signature() -> Signature:
         entries.append((str(frag), _stat_mtime_ns(frag)))
 
     return tuple(entries)
-
-
-def _stat_mode(path: Path) -> int:
-    try:
-        return path.stat().st_mode
-    except OSError:
-        return -1
 
 
 def _stat_mtime_ns(path: Path) -> int:

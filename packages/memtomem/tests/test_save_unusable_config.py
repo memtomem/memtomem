@@ -19,6 +19,7 @@ from memtomem.config_signature import build_fresh_config
 from memtomem.server.tools import status_config
 from memtomem.web import hot_reload
 
+from .helpers import write_new_revision
 from .test_embedding_reset_cmd import _counts, _meta, _stamp_1024
 from .test_mcp_config_save_rollback import install_app
 from .test_web_hot_reload import _write_fragment, app as app, client as client, home as home
@@ -96,12 +97,29 @@ def test_save_still_writes(path: Path, before: dict | None, kept: dict) -> None:
     assert {key: saved[key] for key in kept} == kept
 
 
+@pytest.mark.parametrize("layer", ["config.json", "config.d"])
+def test_other_load_problems_do_not_block_a_save(path: Path, layer: str) -> None:
+    """A section that failed validation, and a broken fragment, which a save never writes."""
+    if layer == "config.json":
+        path.write_text('{"rerank": {"min_pool": 100, "max_pool": 10}}', encoding="utf-8")
+    else:
+        (path.parent / "config.d").mkdir()
+        (path.parent / "config.d" / "10.json").write_text("{", encoding="utf-8")
+    config = build_fresh_config(migrate=False, strict_overrides=False)
+    assert [entry.layer for entry in config.load_diagnostics] == [layer]
+    config.search.default_top_k = 7
+
+    save_config_overrides(config)
+
+    assert json.loads(path.read_text(encoding="utf-8"))["search"] == {"default_top_k": 7}
+
+
 @posix_not_root
 def test_save_refuses_an_unreadable_file(path: Path) -> None:
     path.write_text('{"mmr": {"enabled": true}}', encoding="utf-8")
     path.chmod(0)
     try:
-        with pytest.raises(UnusableConfigFileError, match="could not be read: Permission denied"):
+        with pytest.raises(UnusableConfigFileError, match="cannot be used: could not be read"):
             save_config_overrides(_edited())
     finally:
         path.chmod(0o600)
@@ -208,8 +226,8 @@ async def test_mcp_refuses_and_says_to_restart(path: Path, monkeypatch) -> None:
 
     assert reply == (
         "Failed to persist config: config.json was left unchanged because it cannot be used: "
-        "[embedding] not a JSON object. Fix the file or move it away first, then restart the MCP "
-        "server before saving again. Runtime change rolled back."
+        "[embedding] not a JSON object. Fix the file or move it away first. Runtime change rolled "
+        "back. Once the file is usable, restart the MCP server before saving again."
     )
     assert config.model_dump() == before
     assert path.read_text(encoding="utf-8") == '{"embedding": "onnx"}'
@@ -278,31 +296,79 @@ async def test_web_refusal_closes_the_unused_reranker(path, app, client, monkeyp
     candidate.close.assert_awaited_once()
 
 
-@posix_not_root
-@pytest.mark.parametrize("loaded_first", [False, True], ids=["at-startup", "while-running"])
-async def test_web_save_after_a_permission_repair_keeps_the_file(
-    loaded_first, path, home, app, client
-) -> None:
-    """``chmod`` leaves the mtime alone, and the values must still be loaded first."""
-    if loaded_first:
-        _start_on_disk(app)
-    data = {"search": {"default_top_k": 37}, "indexing": {"memory_dirs": [str(home / "vault")]}}
-    path.write_text(json.dumps(data), encoding="utf-8")
-    path.chmod(0)
-    try:
-        if not loaded_first:
-            _start_on_disk(app)
-        assert (await client.post("/api/config/save")).status_code == 409
-    finally:
-        path.chmod(0o600)
+async def test_web_loads_a_repaired_file_before_it_saves(path, app, client) -> None:
+    path.write_text("[]", encoding="utf-8")
+    _start_on_disk(app)
+    assert (await client.post("/api/config/save")).status_code == 409
+    write_new_revision(path, '{"search": {"default_top_k": 37}}')
 
     response = await client.patch("/api/config?persist=true", json={"mmr": {"enabled": True}})
 
     assert response.status_code == 200, response.text
     saved = json.loads(path.read_text(encoding="utf-8"))
     assert saved["search"] == {"default_top_k": 37}
-    assert [Path(p).expanduser() for p in saved["indexing"]["memory_dirs"]] == [home / "vault"]
     assert saved["mmr"] == {"enabled": True}
+
+
+# ── The file is usable again, but the config was loaded without it ──────────
+
+_GOOD = {
+    "search": {"default_top_k": 37},
+    "indexing": {"memory_dirs": ["/vault"], "auto_discover": False},
+}
+
+
+@posix_not_root
+async def test_web_save_after_a_permission_repair_keeps_the_file(path, app, client) -> None:
+    """``chmod`` leaves the mtime alone, so nothing triggers a reload."""
+    path.write_text(json.dumps(_GOOD), encoding="utf-8")
+    path.chmod(0)
+    try:
+        _start_on_disk(app)
+    finally:
+        path.chmod(0o600)
+
+    response = await client.patch("/api/config?persist=true", json={"mmr": {"enabled": True}})
+
+    assert response.status_code == 409, response.text
+    assert "restart the server" in response.json()["detail"]
+    assert json.loads(path.read_text(encoding="utf-8")) == _GOOD
+
+
+@pytest.mark.parametrize("broken", ["{", '{"search": "x"}'], ids=["file", "section"])
+async def test_mcp_does_not_save_its_fallback_values_over_a_repaired_file(
+    broken, path, monkeypatch
+) -> None:
+    path.write_text(broken, encoding="utf-8")
+    install_app(monkeypatch, build_fresh_config(migrate=False, strict_overrides=False))
+    path.write_text(json.dumps(_GOOD), encoding="utf-8")
+
+    reply = await status_config.mem_config("mmr.enabled", "true", persist=True)
+
+    assert "loaded while it could not be used" in reply
+    assert "restart the MCP server" in reply
+    assert json.loads(path.read_text(encoding="utf-8")) == _GOOD
+
+
+def test_config_set_keeps_the_file_when_only_its_first_read_failed(
+    path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path.write_text(json.dumps(_GOOD), encoding="utf-8")
+    real, failed = Path.read_text, []
+
+    def read_text(self: Path, *args, **kwargs) -> str:
+        if self == path and not failed:
+            failed.append(self)
+            raise OSError(errno.EIO, "Input/output error")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+    result = CliRunner().invoke(cli, ["config", "set", "mmr.enabled", "true"])
+
+    assert failed
+    assert result.exit_code == 1, result.output
+    assert "Run the command again" in result.stdout
+    assert json.loads(real(path, encoding="utf-8")) == _GOOD
 
 
 # ── The reset that relies on the file staying broken (#4336) ────────────────

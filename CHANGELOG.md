@@ -67,8 +67,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   changed settings, dropped a section whose value was not an object, and failed with a traceback
   when the file was not an object. They now refuse, leave the file as it is and name the reason;
   the Web UI answers 409. The one-time `auto_discover` migration, which any command can run, leaves
-  such a file alone too and tries again at the next start. The Web UI also notices when only the
-  permissions of `config.json` change, so a repaired file is loaded before the next save.
+  such a file alone too and tries again at the next start. A server that
+  started while the file was broken also refuses to save until it has loaded the repaired file, because
+  it would write its fallback values over it.
 
 - **An embedding reset also refuses when a config file could not be used at all (#4336).** When the
   configuration was loaded with a `config.json` or `config.d` file that is unreadable, is not valid
