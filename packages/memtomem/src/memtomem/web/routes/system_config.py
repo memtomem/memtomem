@@ -28,6 +28,7 @@ from memtomem.config import (
     saved_embedding_identity,
 )
 from memtomem.embedding.identity import (
+    EmbeddingIdentity,
     embedding_reset_counts,
     embedding_vector_count,
     store_has_nothing_to_reset,
@@ -42,6 +43,7 @@ from memtomem.web.deps import (
     get_config,
     get_embedder,
     get_index_engine,
+    get_live_embedding_identity,
     get_search_pipeline,
     get_storage,
     require_configured,
@@ -1768,6 +1770,22 @@ async def get_model_readiness(
     )
 
 
+def _live_embedder_differs_detail(configured: EmbeddingIdentity, live: EmbeddingIdentity) -> str:
+    if configured.same_model_as(live):
+        difference = (
+            f"The configuration now selects different embedding settings (such as"
+            f" max_sequence_tokens) for {configured} than this server embeds with."
+        )
+    else:
+        difference = (
+            f"The configuration now selects {configured}, but this server still embeds with {live}."
+        )
+    return (
+        f"Embedding reset refused; nothing was changed. {difference} Restart `mm web`;"
+        " if it then reports an embedding mismatch, run the reset there."
+    )
+
+
 @router.post(
     "/embedding-reset",
     response_model=EmbeddingResetResponse,
@@ -1777,12 +1795,16 @@ async def reset_embedding(
     request: Request,
     storage=Depends(get_storage),
     config=Depends(get_config),
+    live_identity: EmbeddingIdentity = Depends(get_live_embedding_identity),
 ) -> EmbeddingResetResponse:
-    """Reset embedding metadata to current config. Drops all vectors."""
-    from memtomem.config import embedding_policy_fingerprint, embedding_reset_refusal
+    """Reset embedding metadata to current config. Drops all vectors.
+
+    Refused with 409 when the config no longer describes the live embedder.
+    """
+    from memtomem.config import embedding_reset_refusal
     from memtomem.errors import ConfigError
 
-    # Recheck at POST time. Keep all reads before the final writer wait.
+    # Recheck at POST time. Keep the count reads before the final writer wait.
     was_empty = store_has_nothing_to_reset(*await embedding_reset_counts(storage))
     # Wait out another task's transaction first (#3182); a timeout changed
     # nothing. ``reset_embedding_meta`` has no ``await`` before its idle check
@@ -1798,11 +1820,18 @@ async def reset_embedding(
     refusal = embedding_reset_refusal(config, after_fix="restart `mm web` and reset again")
     if refusal is not None:
         raise ConfigError(refusal)  # the app-wide handler answers 409
+    # Hot reload keeps the old embedder, so stamping a config it does not match
+    # would label its vectors with another model (#4326).
+    identity = EmbeddingIdentity.from_config(config.embedding)
+    if not identity.same_vectors_as(live_identity):
+        raise HTTPException(
+            status_code=409, detail=_live_embedder_differs_detail(identity, live_identity)
+        )
     await storage.reset_embedding_meta(
-        dimension=config.embedding.dimension,
-        provider=config.embedding.provider,
-        model=config.embedding.model,
-        policy_fingerprint=embedding_policy_fingerprint(config.embedding),
+        dimension=identity.dimension,
+        provider=identity.provider,
+        model=identity.model,
+        policy_fingerprint=identity.policy_fingerprint,
         max_sequence_tokens=config.embedding.max_sequence_tokens,
     )
     message = (

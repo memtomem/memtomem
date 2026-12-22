@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Literal
 
 import pytest
@@ -8201,7 +8202,7 @@ class TestReinstallEmbeddingReconciliation:
 
         self._isolate_home(monkeypatch, tmp_path / "home")
         self._write_config(tmp_path / "home", "onnx", "bge-m3", 1024)
-        db_path = tmp_path / "memtomem.db"
+        db_path = tmp_path / "home" / ".memtomem" / "memtomem.db"
         asyncio.run(self._seed_db(db_path, "none", "", 0))  # legacy NoopEmbedder
 
         state = _make_init_state(tmp_path)
@@ -8218,6 +8219,7 @@ class TestReinstallEmbeddingReconciliation:
         out = capsys.readouterr().out
         assert "Existing DB detected" in out
         assert "mm embedding-reset --mode apply-current" in out
+        assert str(db_path) in out
         assert "degraded mode" in out
         assert "fail to start" not in out
         assert "a reset deletes nothing" in out
@@ -8250,7 +8252,7 @@ class TestReinstallEmbeddingReconciliation:
 
         self._isolate_home(monkeypatch, tmp_path / "home")
         self._write_config(tmp_path / "home", "onnx", "bge-m3", 1024)
-        db_path = tmp_path / "memtomem.db"
+        db_path = tmp_path / "home" / ".memtomem" / "memtomem.db"
         asyncio.run(self._seed_db(db_path, "none", "", 0))
 
         state = _make_init_state(tmp_path)
@@ -8307,7 +8309,7 @@ class TestReinstallEmbeddingReconciliation:
 
         self._isolate_home(monkeypatch, tmp_path / "home")
         self._write_config(tmp_path / "home", "onnx", "bge-m3", 1024)
-        db_path = tmp_path / "memtomem.db"
+        db_path = tmp_path / "home" / ".memtomem" / "memtomem.db"
         asyncio.run(self._seed_db(db_path, "none", "", 0))
 
         state = _make_init_state(tmp_path)
@@ -8328,6 +8330,7 @@ class TestReinstallEmbeddingReconciliation:
         out = capsys.readouterr().out
         assert "Skipped" in out
         assert "mm embedding-reset --mode apply-current" in out
+        assert str(db_path) in out
 
     def test_wizard_reset_restamps_policy_and_max_sequence_tokens(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -9226,6 +9229,438 @@ class TestReinstallEmbeddingReconciliation:
         assert stored["provider"] == "onnx"
         assert stored["model"] == "multilingual-e5-small"
         assert coverage == {"total": 1, "with_dense": 1}
+
+    @pytest.mark.parametrize("answer", ["y", "n"])
+    def test_database_switch_during_prompt_replaces_destructive_advice(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answer: str
+    ) -> None:
+        """#4289: if storage.sqlite_path changes while waiting, name both stores
+        and advise ``embedding-reset --mode status`` instead of destructive/wrong-store commands."""
+        import asyncio
+        import json
+
+        from click.testing import CliRunner
+
+        from memtomem.cli import cli
+        from memtomem.config import EmbeddingConfig, Mem2MemConfig
+
+        home = self._wizard_home(monkeypatch, tmp_path)
+        store_a = home / ".memtomem" / "memtomem.db"
+        store_b = tmp_path / "other" / "store_b.db"
+        store_b.parent.mkdir(parents=True, exist_ok=True)
+        cfg_a = Mem2MemConfig(
+            embedding=EmbeddingConfig(provider="onnx", model="bge-m3", dimension=1024)
+        )
+        cfg_b = Mem2MemConfig(
+            embedding=EmbeddingConfig(provider="ollama", model="nomic-embed-text", dimension=768)
+        )
+        asyncio.run(
+            self._seed_db(
+                store_a,
+                "onnx",
+                "bge-m3",
+                1024,
+                policy_fingerprint="onnx:v1:max_sequence_tokens=1024",
+                max_sequence_tokens=1024,
+                content="store a bge memo",
+                embedding=[0.1] * 1024,
+            )
+        )
+        asyncio.run(
+            self._seed_db(
+                store_b,
+                "ollama",
+                "nomic-embed-text",
+                768,
+                policy_fingerprint="ollama:v1",
+                max_sequence_tokens=2048,
+                content="store b ollama memo",
+                embedding=[0.2] * 768,
+            )
+        )
+        store_a_meta_before = self._embedding_meta(store_a)
+        store_b_meta_before = self._embedding_meta(store_b)
+
+        config_path = home / ".memtomem" / "config.json"
+        real_confirm = click.confirm
+        switched: list[bool] = []
+
+        def _confirm_and_switch(text: str, *args: object, **kwargs: object) -> bool:
+            if "vector index now?" in text and not switched:
+                data = json.loads(config_path.read_text(encoding="utf-8"))
+                data["storage"]["sqlite_path"] = str(store_b)
+                config_path.write_text(json.dumps(data), encoding="utf-8")
+                switched.append(True)
+            return real_confirm(text, *args, **kwargs)
+
+        monkeypatch.setattr(click, "confirm", _confirm_and_switch)
+        result = self._run_wizard(home, answer=answer)
+
+        assert result.exit_code == 0, result.output
+        assert switched == [True]
+        plain = " ".join(click.unstyle(result.output).split())
+        post_prompt = plain.split("vector index now?", 1)[1]
+        # Pinned as whole sentences: the setup summary prints a store path too.
+        if answer == "n":
+            assert (
+                f"Skipped. Checked {store_a}, but the active database changed to {store_b} "
+                "while waiting."
+            ) in post_prompt
+        else:
+            assert (
+                f"for {store_a}, but the active database changed to {store_b} while waiting."
+            ) in post_prompt
+            assert f"would target {store_b} instead of {store_a}." in post_prompt
+        assert "embedding-reset --mode apply-current" not in post_prompt
+        assert "index --force" not in post_prompt
+        assert "embedding-reset --mode status" in post_prompt
+
+        if answer == "n":
+            assert self._embedding_meta(store_a) == store_a_meta_before
+            assert self._reopen(store_a, cfg_a)[2] == {"total": 1, "with_dense": 1}
+        else:
+            assert "Vector index reset to onnx/multilingual-e5-small (384d)" in post_prompt
+            cfg_e5 = self._effective_config()
+            assert self._embedding_meta(store_a)["embedding_dimension"] == "384"
+            assert self._reopen(store_a, cfg_e5)[2] == {"total": 1, "with_dense": 0}
+
+        # Store B was never touched by the wizard.
+        assert self._embedding_meta(store_b) == store_b_meta_before
+        assert self._reopen(store_b, cfg_b)[2] == {"total": 1, "with_dense": 1}
+
+        # Running the printed status command reads store B (not store A) and touches no vectors.
+        status = CliRunner().invoke(cli, ["embedding-reset", "--mode", "status"])
+        assert status.exit_code == 0, status.output
+        assert "DB stored:  ollama/nomic-embed-text (768d)" in status.output
+        assert self._embedding_meta(store_b) == store_b_meta_before
+        assert self._reopen(store_b, cfg_b)[2] == {"total": 1, "with_dense": 1}
+
+    @pytest.mark.parametrize("answer", ["y", "n"])
+    def test_unchanged_database_advice_names_checked_store(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answer: str
+    ) -> None:
+        """#4289: when config stays on the checked store, the advice names it
+        and running the printed command acts on that store rather than another."""
+        import asyncio
+
+        from click.testing import CliRunner
+
+        from memtomem.cli import cli
+        from memtomem.config import EmbeddingConfig, Mem2MemConfig
+
+        class _OfflineE5Embedder:
+            dimension = 384
+            model_name = "multilingual-e5-small"
+
+            async def embed_texts(self, texts, **_kwargs):
+                return [[0.03] * 384 for _ in texts]
+
+            async def embed_query(self, query: str):
+                return [0.03] * 384
+
+            async def close(self) -> None:
+                pass
+
+        home = self._wizard_home(monkeypatch, tmp_path)
+        store_a = home / ".memtomem" / "memtomem.db"
+        store_b = tmp_path / "other" / "store_b.db"
+        store_b.parent.mkdir(parents=True, exist_ok=True)
+        cfg_b = Mem2MemConfig(
+            embedding=EmbeddingConfig(provider="ollama", model="nomic-embed-text", dimension=768)
+        )
+        asyncio.run(
+            self._seed_db(
+                store_a,
+                "onnx",
+                "bge-m3",
+                1024,
+                policy_fingerprint="onnx:v1:max_sequence_tokens=1024",
+                max_sequence_tokens=1024,
+                content="store a bge memo",
+                embedding=[0.1] * 1024,
+            )
+        )
+        asyncio.run(
+            self._seed_db(
+                store_b,
+                "ollama",
+                "nomic-embed-text",
+                768,
+                policy_fingerprint="ollama:v1",
+                max_sequence_tokens=2048,
+                content="store b ollama memo",
+                embedding=[0.2] * 768,
+            )
+        )
+        memory_dir = home / "memories"
+        memory_dir.mkdir(exist_ok=True)
+        (memory_dir / "note.md").write_text("# note\n\nfresh e5 memo body\n", encoding="utf-8")
+        store_b_meta_before = self._embedding_meta(store_b)
+
+        result = self._run_wizard(home, answer=answer)
+        assert result.exit_code == 0, result.output
+        plain = " ".join(click.unstyle(result.output).split())
+        # The advice itself names the checked store; the setup summary prints
+        # its path too, so a bare path anywhere in the output proves nothing.
+        if answer == "n":
+            assert (
+                f"embedding-reset --mode apply-current' while {store_a} is the active database "
+                "to resolve it later."
+            ) in plain
+            cmd_res = CliRunner().invoke(
+                cli, ["embedding-reset", "--mode", "apply-current", "--yes"]
+            )
+            assert cmd_res.exit_code == 0, cmd_res.output
+            assert self._embedding_meta(store_a)["embedding_dimension"] == "384"
+        else:
+            assert f"for {store_a}. Run '" in plain
+            assert f"index --force <path>' while {store_a} is the active database" in plain
+            monkeypatch.setattr(
+                "memtomem.runtime.components.create_embedder", lambda config: _OfflineE5Embedder()
+            )
+            cmd_res = CliRunner().invoke(cli, ["index", "--force", str(memory_dir)])
+            assert cmd_res.exit_code == 0, cmd_res.output
+            cfg_e5 = self._effective_config()
+            assert self._reopen(store_a, cfg_e5)[2] == {"total": 2, "with_dense": 1}
+
+        assert self._embedding_meta(store_b) == store_b_meta_before
+        assert self._reopen(store_b, cfg_b)[2] == {"total": 1, "with_dense": 1}
+
+    @pytest.mark.parametrize("change", ["deleted", "malformed", "null_storage"])
+    @pytest.mark.parametrize("answer", ["y", "n"])
+    def test_broken_config_during_prompt_replaces_destructive_advice(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str, answer: str
+    ) -> None:
+        """#4289: deleting or breaking config.json while waiting prevents
+        printing apply-current or index --force against an unverified store."""
+        import asyncio
+        import json
+
+        home = self._wizard_home(monkeypatch, tmp_path)
+        store_a = home / ".memtomem" / "memtomem.db"
+        asyncio.run(
+            self._seed_db(
+                store_a,
+                "onnx",
+                "bge-m3",
+                1024,
+                policy_fingerprint="onnx:v1:max_sequence_tokens=1024",
+                max_sequence_tokens=1024,
+                content="store a bge memo",
+                embedding=[0.1] * 1024,
+            )
+        )
+        config_path = home / ".memtomem" / "config.json"
+        real_confirm = click.confirm
+        mutated: list[bool] = []
+
+        def _confirm_and_break(text: str, *args: object, **kwargs: object) -> bool:
+            if "vector index now?" in text and not mutated:
+                if change == "deleted":
+                    config_path.unlink()
+                elif change == "malformed":
+                    config_path.write_text("{not json", encoding="utf-8")
+                else:
+                    data = json.loads(config_path.read_text(encoding="utf-8"))
+                    data["storage"] = None
+                    config_path.write_text(json.dumps(data), encoding="utf-8")
+                mutated.append(True)
+            return real_confirm(text, *args, **kwargs)
+
+        monkeypatch.setattr(click, "confirm", _confirm_and_break)
+        result = self._run_wizard(home, answer=answer)
+
+        assert result.exit_code == 0, result.output
+        assert mutated == [True]
+        plain = " ".join(click.unstyle(result.output).split())
+        post_prompt = plain.split("vector index now?", 1)[1]
+        lead = f"Skipped. Checked {store_a}" if answer == "n" else f"for {store_a}"
+        assert (
+            f"{lead}, but the active database could not be verified from the current configuration."
+        ) in post_prompt
+        assert "embedding-reset --mode apply-current" not in post_prompt
+        assert "index --force" not in post_prompt
+        assert "embedding-reset --mode status" in post_prompt
+
+    @pytest.mark.parametrize("fragment_body", ['{"storage": ', "[1]"])
+    def test_declined_reset_with_unverified_fragment_and_dim0_fts_rebuild(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fragment_body: str
+    ) -> None:
+        """#4337: a declined reset whose config becomes unverified via a broken
+        ``config.d`` fragment must not fall through to an FTS rebuild or print
+        ``apply-current`` or an indexing step."""
+        import asyncio
+        import json
+        import sqlite3
+
+        home = self._wizard_home(monkeypatch, tmp_path)
+        store_a = home / ".memtomem" / "memtomem.db"
+        self._write_config(home, "none", "", 0)
+        config_path = home / ".memtomem" / "config.json"
+        data = json.loads(config_path.read_text(encoding="utf-8"))
+        data["search"] = {"tokenizer": "kiwipiepy"}
+        config_path.write_text(json.dumps(data), encoding="utf-8")
+        asyncio.run(
+            self._seed_db(
+                store_a,
+                "none",
+                "",
+                0,
+                policy_fingerprint="none:v1",
+                max_sequence_tokens=1024,
+                content="dim0 unicode61 memo",
+            )
+        )
+        before_meta = self._embedding_meta(store_a)
+        with sqlite3.connect(store_a) as db:
+            before_fts = db.execute("SELECT rowid, content FROM chunks_fts").fetchall()
+
+        config_d = home / ".memtomem" / "config.d"
+        config_d.mkdir(parents=True, exist_ok=True)
+        real_confirm = click.confirm
+        mutated: list[bool] = []
+
+        def _confirm_and_break_fragment(text: str, *args: object, **kwargs: object) -> bool:
+            if "vector index now?" in text and not mutated:
+                (config_d / "99-broken.json").write_text(fragment_body, encoding="utf-8")
+                mutated.append(True)
+            return real_confirm(text, *args, **kwargs)
+
+        monkeypatch.setattr(click, "confirm", _confirm_and_break_fragment)
+        result = self._run_wizard(home, answer="n")
+
+        assert result.exit_code == 0, result.output
+        assert mutated == [True]
+        plain = click.unstyle(result.output)
+        post_prompt = plain.split("vector index now?", 1)[1]
+        assert "embedding-reset --mode apply-current" not in post_prompt
+        assert "FTS index rebuilt" not in post_prompt
+        assert "mm index" not in post_prompt
+        assert "Reindex All" not in post_prompt
+        assert "embedding-reset --mode status" in post_prompt
+        # The only listed command that rebuilds the skipped keyword index.
+        assert "config set search.tokenizer unicode61" in post_prompt
+        assert "(saved; active database could not be verified)" in post_prompt
+        assert self._embedding_meta(store_a) == before_meta
+        with sqlite3.connect(store_a) as db:
+            assert db.execute("SELECT rowid, content FROM chunks_fts").fetchall() == before_fts
+
+    @pytest.mark.parametrize("via", ["config_json", "env"])
+    @pytest.mark.parametrize("answer", ["y", "n"])
+    def test_switch_to_compatible_store_skips_seeding_nonempty_memory_dir(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        via: str,
+        answer: str,
+    ) -> None:
+        """#4337: switching to a compatible store B while the reset prompt is
+        open must not offer to seed A's non-empty memory dir into B or print
+        an indexing step."""
+        import asyncio
+        import json
+
+        from memtomem.cli import init_cmd
+        from memtomem.config import EmbeddingConfig, Mem2MemConfig, embedding_policy_fingerprint
+
+        home = self._wizard_home(monkeypatch, tmp_path)
+        store_a = home / ".memtomem" / "memtomem.db"
+        store_b = tmp_path / "other" / "store_b.db"
+        store_b.parent.mkdir(parents=True, exist_ok=True)
+        e5_cfg = Mem2MemConfig(
+            embedding=EmbeddingConfig(provider="onnx", model="multilingual-e5-small", dimension=384)
+        )
+        asyncio.run(
+            self._seed_db(
+                store_a,
+                "onnx",
+                "bge-m3",
+                1024,
+                policy_fingerprint="onnx:v1:max_sequence_tokens=1024",
+                max_sequence_tokens=1024,
+                content="store a bge memo",
+                embedding=[0.1] * 1024,
+            )
+        )
+        asyncio.run(
+            self._seed_db(
+                store_b,
+                "onnx",
+                "multilingual-e5-small",
+                384,
+                policy_fingerprint=embedding_policy_fingerprint(e5_cfg.embedding),
+                max_sequence_tokens=e5_cfg.embedding.max_sequence_tokens,
+                content="store b e5 memo",
+                embedding=[0.2] * 384,
+            )
+        )
+        memory_dir = home / "memories"
+        memory_dir.mkdir(exist_ok=True)
+        (memory_dir / "note.md").write_text(
+            "# Switched store note\n\nmust not be indexed into store b\n",
+            encoding="utf-8",
+        )
+
+        # Spied on directly: CliRunner replaces sys.stdin, so the helper would
+        # return at its TTY check and never reach a prompt or the seed itself.
+        seed_calls: list[list[Path]] = []
+
+        def _record_seed(paths: list[Path], _state: dict) -> bool:
+            seed_calls.append(list(paths))
+            return False
+
+        monkeypatch.setattr(init_cmd, "_maybe_seed_initial_index", _record_seed)
+
+        config_path = home / ".memtomem" / "config.json"
+        real_confirm = click.confirm
+        switched: list[bool] = []
+
+        def _confirm_and_switch(text: str, *args: object, **kwargs: object) -> bool:
+            if "vector index now?" in text and not switched:
+                if via == "config_json":
+                    data = json.loads(config_path.read_text(encoding="utf-8"))
+                    data["storage"]["sqlite_path"] = str(store_b)
+                    config_path.write_text(json.dumps(data), encoding="utf-8")
+                else:
+                    monkeypatch.setenv("MEMTOMEM_STORAGE__SQLITE_PATH", str(store_b))
+                switched.append(True)
+            return real_confirm(text, *args, **kwargs)
+
+        monkeypatch.setattr(click, "confirm", _confirm_and_switch)
+        result = self._run_wizard(home, answer=answer)
+
+        assert result.exit_code == 0, result.output
+        assert switched == [True]
+        assert seed_calls == []
+        assert self._chunk_contents(store_b) == ["store b e5 memo"]
+
+        plain = click.unstyle(result.output)
+        post_prompt = plain.split("vector index now?", 1)[1]
+        assert f"Storage:    {store_a} (saved; active database is {store_b})" in post_prompt
+        assert "mm index" not in post_prompt
+        assert "Reindex All" not in post_prompt
+        assert "embedding-reset --mode apply-current" not in post_prompt
+        assert "embedding-reset --mode status" in post_prompt
+
+    def test_db_path_naming_an_unknown_user_does_not_crash_the_wizard(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``expanduser`` raises for a ``~user`` that does not exist; the saved
+        path is then unverified, not a traceback after config.json is written."""
+        from click.testing import CliRunner
+
+        from memtomem.cli.init_cmd import init
+
+        home = self._wizard_home(monkeypatch, tmp_path)
+        result = CliRunner().invoke(
+            init,
+            ["--non-interactive", "--db-path", "~zz-no-such-user/memtomem.db"],
+        )
+
+        assert result.exception is None, result.output
+        assert result.exit_code == 0, result.output
+        assert (home / ".memtomem" / "config.json").exists()
+        assert "Next steps" in result.output
 
 
 class TestInitialSeedThreshold:
@@ -13278,3 +13713,135 @@ class TestCheckoutPathsPrintedEscaped:
         assert f"  skipped codex: nothing at {shown}" in buf
         assert f"  gemini: error: {shown} is not valid JSON" in buf
         assert not [line for line in buf if "\x07" in line or "\n" in line]
+
+
+class TestResetAdviceStoreVerification:
+    """The post-prompt recheck behind the reset advice (#4289)."""
+
+    def test_shown_path_is_absolute_for_a_relative_store(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # A relative storage.sqlite_path resolves against each command's own
+        # working directory, so the advice names the file init checked.
+        from memtomem.cli import init_cmd
+
+        monkeypatch.chdir(tmp_path)
+        assert init_cmd._shown_db_path(Path("data.db")) == str(Path("data.db").absolute())
+        assert Path(init_cmd._shown_db_path(Path("data.db"))).is_absolute()
+
+    def test_shown_path_escapes_control_characters(self, tmp_path: Path) -> None:
+        from memtomem.cli import init_cmd
+
+        shown = init_cmd._shown_db_path(tmp_path / "a\nb\x1b[2Jc.db")
+        assert "\n" not in shown and "\x1b" not in shown
+        assert shown.startswith(str(tmp_path))
+
+    def test_the_path_comes_from_the_one_read_of_config_json(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The effective config is built from the bytes read, not from a second
+        # read of config.json, which here would find no file and fall back to
+        # the default database.
+        from memtomem.cli import init_cmd
+        from memtomem.config import _override_path
+
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("USERPROFILE", str(tmp_path))
+        assert not _override_path().exists()
+        store_a = tmp_path / "a.db"
+        store_b = tmp_path / "b.db"
+        raw = json.dumps({"storage": {"sqlite_path": str(store_b)}}).encode()
+        monkeypatch.setattr(init_cmd, "_config_file_bytes", lambda _path_of: raw)
+
+        assert init_cmd._recheck_active_db(store_a) == (False, store_b)
+        assert init_cmd._recheck_active_db(store_b) == (True, store_b)
+
+    @pytest.mark.parametrize(
+        "raw",
+        [None, b"{not json", b"[]", b'{"storage": null}'],
+        ids=["absent", "malformed", "not_object", "null_storage"],
+    )
+    def test_an_unusable_config_is_unverified(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, raw: bytes | None
+    ) -> None:
+        from memtomem.cli import init_cmd
+
+        monkeypatch.setattr(init_cmd, "_config_file_bytes", lambda _path_of: raw)
+
+        assert init_cmd._recheck_active_db(tmp_path / "a.db") == (False, None)
+
+    def test_a_storage_section_rejected_in_a_fragment_is_unverified(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The loader drops the rejected section and falls back to the default
+        # database, which here is the one init checked.
+        from memtomem.cli import init_cmd
+
+        set_home(monkeypatch, tmp_path)
+        monkeypatch.delenv("MEMTOMEM_STORAGE__SQLITE_PATH", raising=False)
+        config_dir = tmp_path / ".memtomem"
+        (config_dir / "config.d").mkdir(parents=True)
+        (config_dir / "config.json").write_text("{}", encoding="utf-8")
+        default_db = config_dir / "memtomem.db"
+        assert init_cmd._recheck_active_db(default_db) == (True, default_db)
+
+        (config_dir / "config.d" / "bad.json").write_text(
+            json.dumps({"storage": {"sqlite_path": None}}), encoding="utf-8"
+        )
+
+        assert init_cmd._recheck_active_db(default_db) == (False, None)
+
+    @pytest.mark.parametrize("body", ['{"storage": ', "[1]"])
+    def test_an_unusable_fragment_is_unverified(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body: str
+    ) -> None:
+        """#4337: a ``config.d`` fragment that is invalid JSON or not a JSON
+        object records ``section=None`` and leaves the active database unverified."""
+        from memtomem.cli import init_cmd
+
+        set_home(monkeypatch, tmp_path)
+        monkeypatch.delenv("MEMTOMEM_STORAGE__SQLITE_PATH", raising=False)
+        config_dir = tmp_path / ".memtomem"
+        (config_dir / "config.d").mkdir(parents=True)
+        (config_dir / "config.json").write_text("{}", encoding="utf-8")
+        default_db = config_dir / "memtomem.db"
+        assert init_cmd._recheck_active_db(default_db) == (True, default_db)
+
+        (config_dir / "config.d" / "bad.json").write_text(body, encoding="utf-8")
+
+        assert init_cmd._recheck_active_db(default_db) == (False, None)
+        assert init_cmd._active_db_status(default_db).status == "unverified"
+
+    @pytest.mark.parametrize("target", [":memory:", "file:store.db"])
+    def test_a_target_that_is_not_a_file_path_is_unverified(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str
+    ) -> None:
+        from memtomem.cli import init_cmd
+
+        set_home(monkeypatch, tmp_path)
+        monkeypatch.chdir(tmp_path)
+        raw = json.dumps({"storage": {"sqlite_path": target}}).encode()
+        monkeypatch.setattr(init_cmd, "_config_file_bytes", lambda _path_of: raw)
+
+        assert init_cmd._recheck_active_db(tmp_path / target) == (False, None)
+
+    def test_a_path_that_cannot_expand_is_unverified(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from memtomem import config_signature
+        from memtomem.cli import init_cmd
+
+        class _Unexpandable:
+            def expanduser(self) -> Path:
+                raise RuntimeError("Could not determine home directory.")
+
+        monkeypatch.setattr(init_cmd, "_config_file_bytes", lambda _path_of: b'{"storage": {}}')
+        monkeypatch.setattr(
+            config_signature,
+            "_build_config",
+            lambda **_kw: SimpleNamespace(
+                storage=SimpleNamespace(sqlite_path=_Unexpandable()), load_diagnostics=[]
+            ),
+        )
+
+        assert init_cmd._recheck_active_db(tmp_path / "a.db") == (False, None)

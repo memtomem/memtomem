@@ -144,6 +144,17 @@ The guide is [Share one server between sessions](../guides/shared-daemon.md).
    it is the option stays opt-in and is not recommended as a default. Revisit when both
    hold: search latency while another session runs a long index in the same process has
    been measured, and the option has run in real client sessions long enough to report
-   on. Not measured so far: memory with an embedding model loaded, behaviour inside a
-   real client session, and that contention. Tracked in
+   on. Memory with an embedding model loaded and that contention were measured once in
+   [#4307](https://github.com/memtomem/memtomem/issues/4307): one Mac, the
+   `multilingual-e5-small` embedder, no reranker, a synthetic MCP client
+   (`tools/shared-daemon-memory/README.md`). Four sessions held 1.77 GiB RSS sharing a
+   daemon against 5.35 GiB standalone, and the median search took about 1 s while another
+   session re-indexed through the same daemon, against 13 ms idle. Real Claude Code
+   sessions were then measured once on one Mac: they joined from each launch path
+   tried and kept their project context, the median search with two sessions took 0.42 s
+   over a whole re-index against 18 ms idle, and an interactive session needed a manual `/mcp`
+   reconnect after its daemon was stopped
+   ([results](https://github.com/memtomem/memtomem/issues/4307#issuecomment-7946624940)).
+   Still missing: use in daily client sessions over time, and a daemon that crashes
+   rather than being stopped. Tracked in
    [#3381](https://github.com/memtomem/memtomem/issues/3381).

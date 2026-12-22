@@ -34,6 +34,7 @@ import memtomem.storage.mixins.sessions as sessions_mod
 import memtomem.storage.sqlite_backend as backend_mod
 import memtomem.web.routes._writer_wait as writer_wait_mod
 from helpers import isolate_config_paths
+from memtomem.embedding.identity import EmbeddingIdentity
 from memtomem.errors import StorageError
 from memtomem.web import hot_reload
 from memtomem.web.app import create_app
@@ -120,6 +121,7 @@ def _web_app(comp):
     app = create_app(lifespan=None, mode="dev")
     for name in ("storage", "index_engine", "search_pipeline", "config"):
         setattr(app.state, name, getattr(comp, name))
+    app.state.live_embedding_identity = EmbeddingIdentity.from_config(comp.config.embedding)
     app.dependency_overrides[require_configured] = lambda: None
     app.state.config_signature = hot_reload.current_signature()
     app.state.last_reload_error = None

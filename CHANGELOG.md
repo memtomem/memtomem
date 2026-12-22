@@ -50,6 +50,27 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **An embedding reset also refuses when a config file could not be used at all (#4336).** When the
+  configuration was loaded with a `config.json` or `config.d` file that is unreadable, is not valid
+  JSON or is not a JSON object, or with an `embedding` value that is not an object, the reset on the
+  CLI, over MCP and in the Web UI applied the settings left without it and deleted every vector. It
+  now refuses, deletes nothing, and names the file and the reason. A broken `config.d` file refuses
+  even if it was not about embeddings; fix or remove it. A missing `config.json` still resets, and a
+  server still running on a valid configuration it loaded before the file broke applies that one.
+  `mm config show`, `mem_status` and the Web UI banner report an unusable file and an `embedding`
+  value that is not an object. A file that is unusable as a whole has the new `mem_status` kind
+  `config_file_unusable`, and `section` is `null` for it in `config_load_warnings` of
+  `GET /api/config`; an `embedding` value that is not an object is reported as a rejected section.
+
+- **The Web UI's embedding reset no longer records a model the server is not using (#4326).**
+  When `mm web` reloads embedding settings edited in `config.json`, it keeps the embedder it
+  started with. A reset after such a reload recorded the new model, and the forced re-index then stored
+  the old model's vectors under it, with no mismatch reported. `POST /api/embedding-reset` now
+  answers 409 before deleting anything when the provider, model, dimension or embedding policy
+  differs from what the server embeds with, and says to restart `mm web`. A store already in this
+  state cannot be told apart by its metadata: if you reset from the Web UI after such an edit,
+  restart `mm web` and run `mm index --force <memory_dir>`.
+
 - **An embedding reset no longer deletes every vector when the `embedding` section of the config
   was rejected (#4325).** With a section that fails validation, such as an E5 model with
   `dimension: 1024`, the section is ignored and the settings left without it stay in effect, often
@@ -115,6 +136,17 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   nothing on that attempt: it releases its locks and, if another attempt is still allowed,
   reloads the affected entries and locks again; otherwise it reports busy, as for a held lock.
 
+- **`mm mem init --scope project_local` no longer registers the tier on another work tree's
+  ignore rule (#3889).** Init registers the tier only once Git reports
+  `.memtomem/memories.local` as ignored, but it did not check which work tree answered. An
+  empty `.git` directory in a project inside another repository made Git answer for that
+  repository, and `core.worktree` made it answer for the tree it names. The tier was then
+  registered while the project's own `.gitignore` did not ignore it, and its notes could be
+  staged once the Git setup was corrected. Init now also requires Git's top-level directory to
+  be the project root itself, compared as the same directory rather than by spelling, and
+  otherwise refuses before registering. A linked worktree, whose `.git` is a file, still
+  registers.
+
 ### Security
 
 - Recorded one OSV exception, until 2027-01-20, for pillow 13.0.0
@@ -123,6 +155,21 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   can crash the process. 13.0.0 is the latest release and no fixed one is out. memtomem embeds
   text only, and neither it nor `fastembed` calls `ImageMath`. The exception is removed when a
   fixed pillow is released.
+
+### Documentation
+
+- **The shared-daemon guide now gives memory and search latency with the ONNX embedder
+  loaded (#4307).** On one Mac, four sessions launched the way the Claude Code plugin launches
+  them held 5.35 GiB RSS as standalone servers and 1.77 GiB sharing one daemon with
+  `--shared`, where each session's own process is a 42 MiB bridge. The median search took
+  13 ms through the daemon with the other sessions idle and about 1 s while another session
+  re-indexed through it; standalone servers took 17 ms either way. Those are 36 searches at the
+  start of a three-minute re-index, not across it. The measurement used the
+  `multilingual-e5-small` embedder, no reranker and a synthetic MCP client;
+  `tools/shared-daemon-memory/` holds the script and its results. The guide also reports one
+  run with two real Claude Code sessions: 1.34 GiB shared against 2.50 GiB standalone, a
+  median search of 0.42 s across a whole re-index against 18 ms, and a manual `/mcp`
+  reconnect in each interactive session after the daemon is stopped. `--shared` stays opt-in.
 
 ## [0.8.0] — 2026-12-19
 
