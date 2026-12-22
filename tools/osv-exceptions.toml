@@ -95,13 +95,13 @@ reason = "orjson 3.11.9 (PyPI) has no fixed release yet (3.13.0, the latest, is 
 ignoreUntil = 2027-01-20
 
 # pillow 13.0.0 in uv.lock (onnx/all extras, directly and through fastembed). Published
-# 2026-12-22: ImageMath divides INT32_MIN by -1 and the process is killed. OSV lists
-# 13.0.0, the latest release, as last_affected.
+# 2026-12-22: an ImageMath integer divide or modulo of INT32_MIN by -1 can crash the
+# process. OSV lists 13.0.0, the latest release, as last_affected.
 # The fix is merged upstream (python-pillow/Pillow#10641) but not released. Remove when
 # uv.lock moves to a pillow release that has it.
 
 [[exceptions]]
 id = "GHSA-rr9w-vmjp-9cg9"
 owner = "memtomem"
-reason = "pillow 13.0.0 (PyPI), the latest release, has no fixed release yet; the flaw is reached only through an ImageMath integer divide or modulo, which neither memtomem nor fastembed calls; memtomem embeds text only and handles no images; remove when a patched pillow releases"
+reason = "pillow 13.0.0 (PyPI), the latest release, has no fixed release yet; the flaw is reached only through an ImageMath integer divide or modulo, which neither memtomem nor fastembed calls; memtomem embeds text only; remove when a patched pillow releases"
 ignoreUntil = 2027-01-20
