@@ -201,17 +201,11 @@ _WIN_RESERVED_NAMES = frozenset(
     | {f"LPT{c}" for c in "123456789\xb9\xb2\xb3"}
 )
 
-# Only errors that say the name is absent or cannot exist. An error that leaves
-# the comparison open (a loop, a device not ready, an invalid parameter) must
-# refuse: the entry could still be the tier.
-_UNREPRESENTABLE_PATH_ERRNOS = frozenset({errno.ENOENT, errno.ENAMETOOLONG, errno.EILSEQ})
-_UNREPRESENTABLE_PATH_WINERRORS = frozenset(
-    {
-        123,  # ERROR_INVALID_NAME (stream syntax, wildcards, invalid chars)
-        161,  # ERROR_BAD_PATHNAME
-        206,  # ERROR_FILENAME_EXCED_RANGE (exceeds Windows path/component limit)
-    }
-)
+# No spelling of the tier comes near this length, so a longer name is no match.
+# Measured on the name, because ENAMETOOLONG can also mean that the whole path is
+# too long, which says nothing about the name.
+_MAX_COMPONENT_BYTES = 255
+_ERROR_INVALID_NAME = 123
 
 
 def _is_windows_reserved_filename(component: str) -> bool:
@@ -237,6 +231,10 @@ def _is_single_native_filename(component: str) -> bool:
         return False
     if os.sep in component or (os.altsep is not None and os.altsep in component):
         return False
+    # Win32 strips trailing dots and spaces, so they do not count as length.
+    name = component.rstrip(". ") if os.name == "nt" else component
+    if len(os.fsencode(name)) > _MAX_COMPONENT_BYTES:
+        return False
     if os.name == "nt" and _is_windows_reserved_filename(component):
         return False
     candidate = Path(component)
@@ -244,21 +242,18 @@ def _is_single_native_filename(component: str) -> bool:
 
 
 def _lstat_if_representable(path: Path) -> os.stat_result | None:
-    """Return ``path.lstat()``, or ``None`` when *path* is absent or unrepresentable.
+    """Return ``path.lstat()``, or ``None`` when the name is absent or invalid here.
 
-    A tracked name the filesystem cannot hold (for example longer than ``NAME_MAX``,
-    invalid syntax, or non-encodable surrogate bytes) cannot alias the tier, while
-    permission and unexpected I/O errors still propagate.
+    Only errors about the name itself count. Any other error leaves the
+    comparison open, so it propagates and init refuses: the entry could still be
+    the tier.
     """
     try:
         return path.lstat()
-    except UnicodeEncodeError:
+    except (FileNotFoundError, UnicodeEncodeError):
         return None
     except OSError as exc:
-        if (
-            exc.errno in _UNREPRESENTABLE_PATH_ERRNOS
-            or getattr(exc, "winerror", None) in _UNREPRESENTABLE_PATH_WINERRORS
-        ):
+        if exc.errno == errno.EILSEQ or getattr(exc, "winerror", None) == _ERROR_INVALID_NAME:
             return None
         raise
 

@@ -944,6 +944,8 @@ def test_indexed_tier_alias_skips_unsafe_components_without_touching_filesystem(
         b"../memories.local/note.md",
         b".memtomem/./note.md",
         b".memtomem//note.md",
+        b".memtomem/" + b"x" * 256 + b"/note.md",
+        b".memtomem/" + "\u3131".encode() * 100 + b"/note.md",
     ]
     if os.name == "nt":
         unsafe_entries.extend(
@@ -1022,15 +1024,12 @@ def _make_win_oserror(winerror: int) -> OSError:
 @pytest.mark.parametrize(
     "exc_factory",
     [
-        pytest.param(lambda: OSError(errno.ENAMETOOLONG, "name too long"), id="enametoolong"),
         pytest.param(lambda: OSError(errno.EILSEQ, "illegal byte sequence"), id="eilseq"),
         pytest.param(
             lambda: UnicodeEncodeError("utf-8", "\udcff", 0, 1, "surrogates not allowed"),
             id="unicode-encode",
         ),
         pytest.param(lambda: _make_win_oserror(123), id="winerror-123-invalid-name"),
-        pytest.param(lambda: _make_win_oserror(161), id="winerror-161-bad-pathname"),
-        pytest.param(lambda: _make_win_oserror(206), id="winerror-206-filename-exceed-range"),
     ],
 )
 def test_indexed_tier_alias_ignores_unrepresentable_names_and_continues_scanning(
@@ -1067,6 +1066,8 @@ def test_indexed_tier_alias_ignores_unrepresentable_names_and_continues_scanning
     [
         pytest.param(lambda: PermissionError(errno.EACCES, "denied"), id="eacces"),
         pytest.param(lambda: OSError(errno.EIO, "input/output error"), id="eio"),
+        # The whole path can be too long while the name is a real alias.
+        pytest.param(lambda: OSError(errno.ENAMETOOLONG, "path too long"), id="enametoolong"),
         pytest.param(lambda: OSError(errno.ELOOP, "too many links"), id="eloop"),
         pytest.param(lambda: OSError(errno.EBADF, "bad descriptor"), id="ebadf"),
         pytest.param(lambda: OSError(errno.ENOTDIR, "not a directory"), id="enotdir"),
