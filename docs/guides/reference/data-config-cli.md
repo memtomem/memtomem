@@ -592,6 +592,7 @@ mm daemon stop [NAME]                  # SIGTERM, then SIGKILL after --grace (de
 
 # Tags — bulk tag maintenance (mutations are dry-run unless --apply; --yes skips the prompt)
 # held sources (missing, pending, or redaction-refused) are left out of the counts and the writes
+# the files are not edited: the next index pass over a file can replace tags changed only in the index with the file's tags
 mm tags list                           # list every tag with its chunk count
 mm tags rename old new --apply         # rename a tag across all visible chunks
 mm tags merge a b --into c --apply     # fold tags a, b into c
