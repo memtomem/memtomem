@@ -58,8 +58,9 @@ Checks (per configured ``memory_dir``):
   summary gives a file edit and an index-side tag change as examples, and
   both staleness summaries carry ``_REINDEX_TAG_NOTE``.
 * **stale_index_blocked** — the same drift on a file the redaction guard
-  would refuse. Split out because ``mm index`` *skips* such a file rather than
-  failing it (the case #2076 measured), so "run `mm index`" would be advice
+  would refuse. Split out because ``mm index`` *skips* such a file (the case
+  #2076 measured): it lists the file as blocked, indexes the rest and exits 1,
+  so the chunks stay as they were and "run `mm index`" would be advice
   that cannot work; the remediation names the audited bypass
   (``--force-unsafe``, itself hard-refused for ``project_shared``) alongside
   removing the matched text, and — when at least one listed file is Markdown —
@@ -67,8 +68,8 @@ Checks (per configured ``memory_dir``):
   (#2076). Matching a pattern is no longer the same as being refused: a file
   whose declaration the guard honours re-indexes normally and is reported as
   ordinary ``stale_index`` instead, which is why the routing asks
-  ``IndexEngine.preview_redaction_decision`` rather than scanning here. Hit
-  counts only; matched bytes are never shown.
+  ``IndexEngine.preview_redaction_decision`` rather than scanning here. The
+  report counts and lists the affected files; matched bytes are never shown.
 * **stale_source** — DB chunks whose ``source_file`` is gone from disk and
   have not yet entered a visibility hold.
 * **archived_source** — DB chunks whose ``source_file`` is gone from disk
