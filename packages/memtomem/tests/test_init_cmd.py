@@ -631,6 +631,37 @@ class TestRerankerStep:
             "license of its own."
         ) in shown
 
+    def test_wizard_english_choice_suggests_the_larger_pool_without_setting_it(self) -> None:
+        """Option [1] says which queries skip the model and how to widen the
+        pool. It records only the model: a pool in state would overwrite one the
+        user chose, or exceed a lower ``max_pool`` on a re-run."""
+        import click
+        from click.testing import CliRunner
+
+        from memtomem.cli.init_cmd import _step_reranker
+
+        state: dict = {}
+
+        @click.command()
+        def harness() -> None:
+            _step_reranker(state)
+
+        result = CliRunner().invoke(harness, input="y\n1\n")
+
+        assert result.exit_code == 0, result.output
+        assert state == {
+            "rerank_enabled": True,
+            "rerank_model": "Xenova/ms-marco-MiniLM-L-6-v2",
+        }
+        shown = " ".join(result.output.split())
+        assert "Queries in Korean or another non-Latin script skip this model." in shown
+        # On a line of its own, so the line can be pasted into a shell.
+        assert any(
+            line.endswith("config set rerank.min_pool 50") for line in result.output.splitlines()
+        )
+        assert "rerank.max_pool must be at least 50" in shown
+        assert "Model downloads on first use" in shown
+
     def test_rerank_disabled_preserves_existing_rerank_fields(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -4944,6 +4975,7 @@ class TestPreservedSummary:
         assert "Preserved from existing config" in out
         assert "[!] mmr.enabled = true" in out
         assert "built-in default: false" in out
+        assert "mmr.enabled=false" not in out  # removing a key may not restore the default
 
     def test_preserved_default_not_shown(
         self,
@@ -5039,6 +5071,117 @@ class TestPreservedSummary:
         assert data["embedding"]["provider"] == "none"
 
 
+# One non-default value for each key in ``_FRESH_PRESERVE_KEYS``.
+_FRESH_PRESERVE_CASES: list[tuple[str, object]] = [
+    # Credentials
+    ("embedding.api_key", "sk-test-xxx"),
+    ("rerank.api_key", "voyage-xxx"),
+    ("llm.api_key", "anthropic-xxx"),
+    ("webhook.secret", "hmac-secret"),
+    ("session_trace.langfuse_public_key", "pk-lf-xxx"),
+    ("session_trace.langfuse_secret_key", "sk-lf-xxx"),
+    # Endpoints
+    ("embedding.base_url", "https://my-openai-proxy/v1"),
+    ("llm.base_url", "http://my-llm:8080"),
+    ("webhook.url", "https://ops.example.com/hook"),
+    ("webhook.proxy", "http://proxy.example.com:3128"),
+    ("session_trace.langfuse_host", "https://langfuse.example.com"),
+    # Egress policy
+    ("webhook.allow_private_hosts", True),
+    # Write-protection & masking boundaries
+    ("indexing.read_only_memory_dirs", ["~/vault"]),
+    ("indexing.index_masking_manifest_path", "~/masking-manifest.json"),
+    # User-curated lists / rules
+    ("indexing.exclude_patterns", ["*.tmp", "node_modules/"]),
+    ("indexing.project_memory_dirs", ["~/work/repo/.memtomem/memories"]),
+    ("indexing.retain_missing_dirs", ["~/.claude/plans"]),
+    ("indexing.supported_extensions", [".rst", ".org"]),
+    (
+        "namespace.rules",
+        [{"path_glob": "work/**", "namespace": "work"}],
+    ),
+    ("search.system_namespace_prefixes", ["__system__:"]),
+    ("webhook.events", ["add"]),
+]
+
+
+def _canonical_secret_keys() -> list[str]:
+    from memtomem.cli.init_cmd import _flatten_config
+    from memtomem.config import Mem2MemConfig
+    from memtomem.secret_masking import is_secret_key
+
+    defaults = _flatten_config(Mem2MemConfig.without_environment().model_dump(mode="json"))
+    keys = {key for key in defaults if is_secret_key(key.rsplit(".", 1)[-1])}
+    assert {"embedding.api_key", "webhook.secret", "session_trace.langfuse_secret_key"} <= keys
+    return sorted(keys)
+
+
+class TestSummaryMasksSecrets:
+    """The ``mm init`` summary never shows a stored credential (#4372)."""
+
+    @pytest.mark.parametrize("fresh", [False, True])
+    def test_canonical_secrets_are_kept_but_not_shown(
+        self,
+        fresh: bool,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        from click import unstyle
+
+        from memtomem.cli.init_cmd import _write_config_and_summary
+
+        keys = _canonical_secret_keys()
+        seed: dict = {}
+        for i, key in enumerate(keys):
+            section, field = key.split(".")
+            seed.setdefault(section, {})[field] = f"SENTINEL-{i}"
+        set_home(monkeypatch, tmp_path)
+        config_path = tmp_path / ".memtomem" / "config.json"
+        config_path.parent.mkdir()
+        config_path.write_text(json.dumps(seed), encoding="utf-8")
+
+        _write_config_and_summary(_make_init_state(tmp_path), tmp_path, fresh=fresh)
+
+        captured = capsys.readouterr()
+        assert "SENTINEL" not in captured.out + captured.err
+        saved = json.loads(config_path.read_text(encoding="utf-8"))
+        for section, fields in seed.items():
+            assert fields.items() <= saved[section].items()
+        if not fresh:  # --fresh prints only what it removed
+            lines = unstyle(captured.out).splitlines()
+            for key in keys:
+                assert f"    [!] {key} = ***   (built-in default: )" in lines
+
+    def test_secrets_in_custom_settings_are_not_shown(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Under a secret key, and inside a list, where the flat key is ordinary."""
+        from click import unstyle
+
+        from memtomem.cli.init_cmd import _write_config_and_summary
+
+        set_home(monkeypatch, tmp_path)
+        config_path = tmp_path / ".memtomem" / "config.json"
+        config_path.parent.mkdir()
+        custom = {
+            "secret": {"value": "SENTINEL-1"},
+            "hosts": [{"name": "a", "api_key": "SENTINEL-2"}],
+        }
+        config_path.write_text(json.dumps({"custom": custom}), encoding="utf-8")
+
+        _write_config_and_summary(_make_init_state(tmp_path), tmp_path)
+
+        out = unstyle(capsys.readouterr().out)
+        assert "SENTINEL" not in out
+        assert "[!] custom.secret.value = ***" in out
+        assert '[!] custom.hosts = [{"name": "a", "api_key": "***"}]' in out
+        assert json.loads(config_path.read_text(encoding="utf-8"))["custom"] == custom
+
+
 class TestFreshFlag:
     """``mm init --fresh`` drops wizard-untouched canonical leftovers
     instead of merely flagging them in the Preserved block.
@@ -5059,7 +5202,7 @@ class TestFreshFlag:
         """Seed ``mmr.enabled=true`` (non-default, wizard-untouched) and run
         ``--fresh``: the key disappears, the section is pruned, a backup is
         written, and the Reset block names the change in
-        ``before → after (default)`` form."""
+        ``value (built-in default: default)`` form."""
         from click import unstyle
 
         from memtomem.cli.init_cmd import _write_config_and_summary
@@ -5087,45 +5230,50 @@ class TestFreshFlag:
         assert len(backups) == 1, f"expected one backup, got {backups}"
 
         out = unstyle(capsys.readouterr().out)
-        assert "Reset to default" in out
-        assert "[-] mmr.enabled: true → false (default)" in out
+        assert "Removed from config.json" in out
+        assert "[-] mmr.enabled = true   (built-in default: false)" in out
         assert f"Backup saved to: {backups[0]}" in out
         assert "restart it to pick up the new config" in out
 
-    @pytest.mark.parametrize(
-        "key,value",
-        [
-            # Credentials
-            ("embedding.api_key", "sk-test-xxx"),
-            ("rerank.api_key", "voyage-xxx"),
-            ("llm.api_key", "anthropic-xxx"),
-            ("webhook.secret", "hmac-secret"),
-            ("session_trace.langfuse_public_key", "pk-lf-xxx"),
-            ("session_trace.langfuse_secret_key", "sk-lf-xxx"),
-            # Endpoints
-            ("embedding.base_url", "https://my-openai-proxy/v1"),
-            ("llm.base_url", "http://my-llm:8080"),
-            ("webhook.url", "https://ops.example.com/hook"),
-            ("webhook.proxy", "http://proxy.example.com:3128"),
-            ("session_trace.langfuse_host", "https://langfuse.example.com"),
-            # Egress policy
-            ("webhook.allow_private_hosts", True),
-            # Write-protection & masking boundaries
-            ("indexing.read_only_memory_dirs", ["~/vault"]),
-            ("indexing.index_masking_manifest_path", "~/masking-manifest.json"),
-            # User-curated lists / rules
-            ("indexing.exclude_patterns", ["*.tmp", "node_modules/"]),
-            ("indexing.project_memory_dirs", ["~/work/repo/.memtomem/memories"]),
-            ("indexing.retain_missing_dirs", ["~/.claude/plans"]),
-            ("indexing.supported_extensions", [".rst", ".org"]),
-            (
-                "namespace.rules",
-                [{"path_glob": "work/**", "namespace": "work"}],
-            ),
-            ("search.system_namespace_prefixes", ["__system__:"]),
-            ("webhook.events", ["add"]),
-        ],
-    )
+    def test_every_preserved_key_has_a_case(self) -> None:
+        from memtomem.cli.init_cmd import _FRESH_PRESERVE_KEYS
+
+        assert {key for key, _ in _FRESH_PRESERVE_CASES} == _FRESH_PRESERVE_KEYS
+
+    def test_every_canonical_secret_is_preserved(self) -> None:
+        from memtomem.cli.init_cmd import _FRESH_PRESERVE_KEYS
+
+        assert set(_canonical_secret_keys()) <= _FRESH_PRESERVE_KEYS
+
+    def test_removed_value_is_not_reported_as_the_default(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """``config.d`` can set a removed key, so the default is not its new value."""
+        from click import unstyle
+
+        from memtomem.cli.init_cmd import _write_config_and_summary
+        from memtomem.config_signature import build_fresh_config
+
+        set_home(monkeypatch, tmp_path)
+        config_dir = tmp_path / ".memtomem"
+        (config_dir / "config.d").mkdir(parents=True)
+        (config_dir / "config.json").write_text(
+            json.dumps({"mmr": {"lambda_param": 0.9}}), encoding="utf-8"
+        )
+        (config_dir / "config.d" / "a.json").write_text(
+            json.dumps({"mmr": {"lambda_param": 0.3}}), encoding="utf-8"
+        )
+
+        _write_config_and_summary(_make_init_state(tmp_path), tmp_path, fresh=True)
+
+        out = unstyle(capsys.readouterr().out)
+        assert "    [-] mmr.lambda_param = 0.9   (built-in default: 0.7)" in out.splitlines()
+        assert build_fresh_config(migrate=False).mmr.lambda_param == 0.3
+
+    @pytest.mark.parametrize("key,value", _FRESH_PRESERVE_CASES)
     def test_fresh_preserves_user_data_keys(
         self,
         key: str,
@@ -5134,9 +5282,7 @@ class TestFreshFlag:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Each key in ``_FRESH_PRESERVE_KEYS`` must survive ``--fresh`` even
-        when it's non-default and wizard-untouched. This is the structural
-        guard tying the parametrize list to the preserve-list constant —
-        adding a new key to one without the other will fail this test."""
+        when it's non-default and wizard-untouched."""
         from memtomem.cli.init_cmd import _write_config_and_summary
 
         set_home(monkeypatch, tmp_path)
@@ -5281,7 +5427,7 @@ class TestFreshFlag:
 
         out = unstyle(capsys.readouterr().out)
         assert "no wizard-untouched leftovers to reset" in out
-        assert "Reset to default" not in out
+        assert "Removed from config.json" not in out
 
     def test_fresh_with_non_interactive(
         self,
@@ -5320,7 +5466,7 @@ class TestFreshFlag:
         assert result.exit_code == 0, result.output
 
         out = unstyle(result.output)
-        assert "Reset to default" in out
+        assert "Removed from config.json" in out
         assert "Setup complete!" in out  # Phase 1 summary still emitted
 
         data = json.loads(config_path.read_text(encoding="utf-8"))
@@ -5439,6 +5585,204 @@ class TestFreshFlag:
             if p.name.startswith(".config.") and p.name.endswith(".tmp")
         ]
         assert not orphans, f"orphan tmp file(s) after failed atomic write: {orphans}"
+
+    def test_fresh_ignores_valid_env_when_comparing_defaults(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Valid ``MEMTOMEM_*`` env vars must not redefine schema defaults in ``--fresh`` (#4356)."""
+        from memtomem.cli.init_cmd import _compute_fresh_drops, _write_config_and_summary
+
+        for var in [k for k in os.environ if k.upper().startswith("MEMTOMEM_")]:
+            monkeypatch.delenv(var, raising=False)
+        monkeypatch.setenv("MEMTOMEM_MMR__ENABLED", "true")
+        monkeypatch.setenv("MEMTOMEM_SEARCH__RRF_K", "120")
+
+        set_home(monkeypatch, tmp_path)
+        config_dir = tmp_path / ".memtomem"
+        config_dir.mkdir()
+        config_path = config_dir / "config.json"
+        existing = {"mmr": {"enabled": True}, "search": {"rrf_k": 120}}
+        config_path.write_text(json.dumps(existing), encoding="utf-8")
+
+        drops = dict(
+            (k, (cur, default)) for k, cur, default in _compute_fresh_drops(existing, set())
+        )
+        assert drops == {
+            "mmr.enabled": (True, False),
+            "search.rrf_k": (120, 60),
+        }
+
+        state = _make_init_state(tmp_path)
+        _write_config_and_summary(state, tmp_path, fresh=True)
+        data = json.loads(config_path.read_text(encoding="utf-8"))
+        assert "mmr" not in data
+        assert "rrf_k" not in data.get("search", {})
+
+    def test_preserved_block_ignores_valid_env_when_comparing_defaults(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """``_emit_preserved_block`` must compare against schema defaults, not env (#4356)."""
+        from click import unstyle
+
+        from memtomem.cli.init_cmd import _write_config_and_summary
+
+        for var in [k for k in os.environ if k.upper().startswith("MEMTOMEM_")]:
+            monkeypatch.delenv(var, raising=False)
+        monkeypatch.setenv("MEMTOMEM_MMR__ENABLED", "true")
+
+        set_home(monkeypatch, tmp_path)
+        config_dir = tmp_path / ".memtomem"
+        config_dir.mkdir()
+        config_path = config_dir / "config.json"
+        config_path.write_text(json.dumps({"mmr": {"enabled": True}}), encoding="utf-8")
+
+        state = _make_init_state(tmp_path)
+        _write_config_and_summary(state, tmp_path, fresh=False)
+
+        out = unstyle(capsys.readouterr().out)
+        assert "mmr.enabled = true" in out
+        assert "(built-in default: false)" in out
+
+    @pytest.mark.parametrize(
+        ("env_name", "env_value", "expected_name"),
+        [
+            ("MEMTOMEM_EMBEDDING__DIMENSION", "-1", "MEMTOMEM_EMBEDDING__DIMENSION"),
+            ("MEMTOMEM_EMBEDDING__TYPO", "bad", "MEMTOMEM_EMBEDDING__TYPO"),
+            ("MEMTOMEM_EMBEDDING", '{"dimension": -1}', "MEMTOMEM_EMBEDDING"),
+            ("MEMTOMEM_INDEXING__MEMORY_DIRS", "~/notes", "MEMTOMEM_INDEXING__MEMORY_DIRS"),
+            ("MEMTOMEM_EMBEDDING", "notjson", "MEMTOMEM_EMBEDDING"),
+            pytest.param(
+                "MEMTOMEM_INDEXING__READ_ONLY_MEMORY_DIRS",
+                '["~mm-no-such-user-4356/notes"]',
+                "MEMTOMEM_INDEXING__READ_ONLY_MEMORY_DIRS",
+                marks=pytest.mark.skipif(
+                    sys.platform == "win32", reason="Windows can expand an unknown ~user"
+                ),
+            ),
+        ],
+    )
+    @pytest.mark.parametrize("fresh", [True, False])
+    def test_invalid_env_var_reports_clean_error_naming_variable(
+        self,
+        fresh: bool,
+        env_name: str,
+        env_value: str,
+        expected_name: str,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Invalid ``MEMTOMEM_*`` env vars fail cleanly with the variable name (#4356)."""
+        from click.testing import CliRunner
+
+        from memtomem.cli.init_cmd import init
+
+        for var in [k for k in os.environ if k.upper().startswith("MEMTOMEM_")]:
+            monkeypatch.delenv(var, raising=False)
+        monkeypatch.setenv(env_name, env_value)
+
+        set_home(monkeypatch, tmp_path)
+        config_dir = tmp_path / ".memtomem"
+        config_dir.mkdir()
+        config_path = config_dir / "config.json"
+        original = json.dumps({"mmr": {"enabled": True}})
+        config_path.write_text(original, encoding="utf-8")
+        mem_dir = tmp_path / "mem"
+
+        result = CliRunner().invoke(
+            init,
+            [
+                *(["--fresh"] if fresh else []),
+                "--non-interactive",
+                "--preset",
+                "minimal",
+                "--mcp",
+                "skip",
+                "--memory-dir",
+                str(mem_dir),
+            ],
+        )
+
+        assert result.exit_code == 1, result.output
+        assert isinstance(result.exception, SystemExit)  # else Python prints a traceback
+        assert expected_name in result.output
+        assert config_path.read_text(encoding="utf-8") == original
+        assert list(config_dir.glob("config.json.bak-*")) == []
+        assert not mem_dir.exists()
+
+    def test_fresh_multiple_invalid_env_vars_names_each(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Multiple invalid ``MEMTOMEM_*`` env vars each appear in the error (#4356)."""
+        from click.testing import CliRunner
+
+        from memtomem.cli.init_cmd import init
+
+        for var in [k for k in os.environ if k.upper().startswith("MEMTOMEM_")]:
+            monkeypatch.delenv(var, raising=False)
+        monkeypatch.setenv("MEMTOMEM_EMBEDDING__DIMENSION", "-1")
+        monkeypatch.setenv("MEMTOMEM_SEARCH__DEFAULT_TOP_K", "0")
+
+        set_home(monkeypatch, tmp_path)
+        result = CliRunner().invoke(
+            init,
+            [
+                "--fresh",
+                "--non-interactive",
+                "--preset",
+                "minimal",
+                "--mcp",
+                "skip",
+                "--memory-dir",
+                str(tmp_path / "mem"),
+            ],
+        )
+
+        assert result.exit_code == 1, result.output
+        assert isinstance(result.exception, SystemExit)  # else Python prints a traceback
+        assert "MEMTOMEM_EMBEDDING__DIMENSION" in result.output
+        assert "MEMTOMEM_SEARCH__DEFAULT_TOP_K" in result.output
+
+    def test_fresh_invalid_env_var_escapes_control_chars(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Control characters from env error formatting are scrubbed (#4356)."""
+        from click.testing import CliRunner
+
+        from memtomem.cli.init_cmd import init
+
+        for var in [k for k in os.environ if k.upper().startswith("MEMTOMEM_")]:
+            monkeypatch.delenv(var, raising=False)
+        # The message repeats an unknown field name, so the characters reach it.
+        monkeypatch.setenv("MEMTOMEM_EMBEDDING", json.dumps({"bad\x07\nFORGED": 1}))
+
+        set_home(monkeypatch, tmp_path)
+        result = CliRunner().invoke(
+            init,
+            [
+                "--fresh",
+                "--non-interactive",
+                "--preset",
+                "minimal",
+                "--mcp",
+                "skip",
+                "--memory-dir",
+                str(tmp_path / "mem"),
+            ],
+        )
+
+        assert result.exit_code == 1, result.output
+        assert "embedding.bad\\x07\\x0aFORGED" in result.output
+        assert "\x07" not in result.output
+        assert not any(line.startswith("FORGED") for line in result.output.splitlines())
 
     def test_fresh_keeps_read_only_protection_and_refuses_overlapping_dir(
         self,
