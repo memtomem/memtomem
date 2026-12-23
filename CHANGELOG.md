@@ -68,6 +68,18 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   setting, and the "Reset to default" and "Preserved from existing config" blocks of `mm init`, now
   show such characters as escapes, as `mm config show` does. The file is not changed.
 
+- **`mm init` no longer saves a configuration the server cannot use when the embedding model
+  changes (#4328).** Settings that only fit the previous model, such as an int8 `onnx_variant` or
+  an E5 chunk budget, stayed in `config.json`: init reported success, and the server then ignored
+  the `embedding` section or refused to start. Init now checks the result, with environment
+  variables and `config.d` applied as the server applies them, before it writes the file, creates
+  the memory directory or offers an embedding reset. If the server could not use it, init exits 1,
+  leaves `config.json` unchanged and lists the settings that depend on the model, including those
+  set by an environment variable or a `config.d` file. A `--memory-dir` that cannot be created
+  still ends a `--non-interactive` run before the save. The check does not run when an
+  environment variable sets the provider, model or dimension, and it does not open a relative
+  tokenizer or artifact path, or any tokenizer file when `tokenizers` is not installed.
+
 - **An embedding reset also refuses when a config file could not be used at all (#4336).** When the
   configuration was loaded with a `config.json` or `config.d` file that is unreadable, is not valid
   JSON or is not a JSON object, or with an `embedding` value that is not an object, the reset on the

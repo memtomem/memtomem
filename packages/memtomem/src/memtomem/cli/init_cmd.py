@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import importlib.metadata
+import importlib.util
 import json
 import os
 import re
@@ -16,9 +17,12 @@ import tomllib
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal, NoReturn
 
 import click
+
+if TYPE_CHECKING:
+    from memtomem.config import Mem2MemConfig
 
 from memtomem.cli._index_progress import (
     _collect_seed_scale as _collect_seed_scale,
@@ -2045,6 +2049,32 @@ def _embedding_reset_target(state: dict) -> _EmbeddingResetTarget:
             ),
             detail=f"{saved_rejected.path} ({saved_rejected.layer}): {saved_rejected.error}",
         )
+    rejected_indexing = next(
+        (
+            entry
+            for entry in cfg.load_diagnostics
+            if entry.section == "indexing" and entry.layer == "config.json"
+        ),
+        None,
+    )
+    if rejected_indexing is not None:
+        return _EmbeddingResetTarget(
+            reason=(
+                "the saved configuration rejects its own indexing section, so the "
+                "chunk budget for this database is invalid."
+            ),
+            detail=f"{rejected_indexing.path} ({rejected_indexing.layer}): {rejected_indexing.error}",
+        )
+    try:
+        _validate_runtime_embedding_and_budget(cfg)
+    except (ConfigError, OSError, RuntimeError, ValueError) as exc:
+        return _EmbeddingResetTarget(
+            reason=(
+                "the effective configuration has an incompatible chunk budget or ONNX "
+                "artifact, so this database cannot be reset safely."
+            ),
+            detail=f"{type(exc).__name__}: {exc}",
+        )
     if not embedding_identity_complete(effective.provider, effective.model):
         if rejected:
             entry = rejected[0]
@@ -3653,6 +3683,204 @@ def _emit_remote_inference_summary(config_path: Path, *, to_stderr: bool) -> Non
     click.secho(f"  {NOT_COVERED}", dim=True, err=to_stderr)
 
 
+def _validate_runtime_embedding_and_budget(cfg: Mem2MemConfig) -> None:
+    """Check what startup checks beyond the loader, without network access.
+
+    :func:`~memtomem.chunking.bounded.validate_budget_configuration` resolves
+    the pinned E5 tokenizer id by downloading it, so that id is not opened here.
+    Without ``tokenizers`` a local tokenizer file is not opened either: init may
+    run before the environment that serves it is synced. A relative path is
+    not judged: it resolves against the server's working directory, not init's.
+    """
+    from memtomem.embedding.aliases import resolve_embedder_id
+    from memtomem.embedding.profiles import (
+        artifact_manifest,
+        is_tokenizer_identifier,
+        resolve_tokenizer,
+    )
+
+    def absolute(path: str) -> bool:
+        return Path(path).expanduser().is_absolute()
+
+    onnx = cfg.embedding.provider.lower() == "onnx"
+    quantized = onnx and cfg.embedding.onnx_variant != "fp32"
+    if quantized and absolute(cfg.embedding.onnx_artifact_path):
+        artifact_manifest(
+            cfg.embedding.onnx_artifact_path,
+            resolve_embedder_id(cfg.embedding.model),
+            cfg.embedding.onnx_variant,
+        )
+    if not cfg.indexing.hard_max_chunk_tokens:
+        return
+    if onnx and 0 < cfg.embedding.max_sequence_tokens < cfg.indexing.chunk_model_tokens:
+        raise ValueError("chunk_model_tokens exceeds ONNX max_sequence_tokens")
+    tokenizer = cfg.indexing.chunk_tokenizer_path
+    if is_tokenizer_identifier(tokenizer) or not absolute(tokenizer):
+        return
+    if not resolve_tokenizer(tokenizer).is_file():
+        raise ValueError(f"chunk_tokenizer_path does not exist: {tokenizer}")
+    if importlib.util.find_spec("tokenizers") is None:
+        return
+    from memtomem.chunking.bounded import TokenBudget
+
+    try:
+        TokenBudget(cfg.indexing)
+    except Exception as exc:
+        # ``tokenizers`` raises a bare ``Exception`` for a malformed file.
+        raise ValueError(f"chunk_tokenizer_path cannot be loaded: {tokenizer} ({exc})") from exc
+
+
+def _model_coupled_fields() -> dict[str, tuple[str, ...]]:
+    """The settings, by section, whose valid values depend on the embedding model."""
+    from memtomem.embedding.profiles import PROFILE_INDEXING_FIELDS
+
+    return {
+        "embedding": (
+            "onnx_variant",
+            "onnx_artifact_path",
+            "max_sequence_tokens",
+            "threads",
+            "onnx_batch_size",
+        ),
+        # Not a profile field, but valid only with a hard token budget.
+        "indexing": (*PROFILE_INDEXING_FIELDS, "enrich_chunk_context"),
+    }
+
+
+def _validate_init_candidate(config_path: Path, existing: dict, init_data: dict) -> None:
+    """Raise when a server could not use the config this run is about to save.
+
+    *existing* is the config being merged into, without the keys ``--fresh``
+    drops. The result goes through the canonical loader in place of
+    ``config.json``, so environment variables and ``config.d`` count as they do
+    at startup: they can repair a value kept in the file, or break the new
+    model on their own. Only the sections that depend on the model are judged.
+
+    Not judged when an environment variable sets the provider, model or
+    dimension: the server then embeds with something other than what this run
+    chose, and the reset check after the save reports the difference.
+    """
+    from memtomem.config import _ConfigFileSnapshot, env_var_owning
+    from memtomem.config_signature import _build_config
+
+    if any(env_var_owning("embedding", key) for key in ("provider", "model", "dimension")):
+        return
+    sections: dict[str, object] = {}
+    for section in _model_coupled_fields():
+        kept = existing.get(section) if isinstance(existing, dict) else None
+        sections[section] = {**(kept if isinstance(kept, dict) else {}), **init_data[section]}
+    cfg = _build_config(
+        quiet=True,
+        strict_overrides=True,
+        _override_snapshot=_ConfigFileSnapshot(config_path, data=sections),
+    )
+    _validate_runtime_embedding_and_budget(cfg)
+
+
+def _config_error_text(exc: BaseException) -> str:
+    """*exc* on one line, naming the fields a pydantic report rejects.
+
+    The loader's ``ConfigError`` keeps only the messages; "Input should be a
+    valid list" alone does not say which setting to correct.
+    """
+    from pydantic import ValidationError
+
+    from memtomem.config import validation_error_message
+
+    report = exc if isinstance(exc, ValidationError) else exc.__cause__
+    if not isinstance(report, ValidationError):
+        return str(exc)
+    text = validation_error_message(report) if report is exc else str(exc)
+    fields = dict.fromkeys(".".join(map(str, e["loc"])) for e in report.errors() if e["loc"])
+    return f"{text} ({', '.join(fields)})" if fields else text
+
+
+def _kept_model_settings(existing: dict) -> list[tuple[str, object]]:
+    """The model-coupled ``(section.key, value)`` pairs *existing* holds."""
+    return [
+        (f"{section}.{key}", existing[section][key])
+        for section, keys in _model_coupled_fields().items()
+        for key in keys
+        if isinstance(existing.get(section), dict) and key in existing[section]
+    ]
+
+
+def _model_settings_outside_config_json(kept: set[str]) -> list[str]:
+    """Name the model-coupled settings that env vars or ``config.d`` supply.
+
+    Only values in effect: *kept* are the keys ``config.json`` holds, which win
+    over ``config.d``, and there the last file wins.
+    """
+    from memtomem.config import _config_d_path, _read_config_fragments, env_var_owning
+
+    directory = _config_d_path()
+    unreadable = False
+    try:
+        fragments = list(_read_config_fragments(directory))
+    except (OSError, ValueError):
+        # Possibly the failure being reported; it must not replace the report.
+        fragments, unreadable = [], True
+    found: list[str] = []
+    for section, keys in _model_coupled_fields().items():
+        for key in keys:
+            env_var = env_var_owning(section, key)
+            if env_var is not None:
+                found.append(f"{section}.{key} from {env_var}")
+                continue
+            if f"{section}.{key}" in kept:
+                continue
+            for fragment in reversed(fragments):
+                values = fragment.data.get(section) if isinstance(fragment.data, dict) else None
+                if isinstance(values, dict) and key in values:
+                    found.append(f"{section}.{key} from {fragment.path}")
+                    break
+    if unreadable:
+        found.append(f"a file in {directory} that cannot be read")
+    return found
+
+
+def _refuse_init_candidate(config_path: Path, existing: dict, exc: Exception) -> NoReturn:
+    """Stop before the save, listing every setting that depends on the model.
+
+    All of them, not a computed culprit: which ones to drop is the user's
+    choice, and a value can be wrong only together with another layer's.
+    ``--fresh`` is not suggested: it also drops settings outside this list,
+    ``indexing.read_only_memory_dirs`` among them.
+    """
+    lines = [
+        f"The new configuration cannot be used, so {config_path} was not changed: "
+        f"{_config_error_text(exc)}"
+    ]
+    kept = _kept_model_settings(existing)
+    if kept:
+        lines.append("  Kept from the existing config.json, and dependent on the embedding model:")
+        lines.extend(f"    - {name} = {_fmt_config_value(value)}" for name, value in kept)
+        # Not `mm config unset`: it accepts only fields that can change at runtime.
+        lines.append("  Correct or remove the ones that do not fit the new model in that file.")
+    outside = _model_settings_outside_config_json({name for name, _ in kept})
+    if outside:
+        lines.append("  Set outside config.json, so change them there:")
+        lines.extend(f"    - {item}" for item in outside)
+    raise click.ClickException("\n".join(scrub_text(line) for line in lines)) from None
+
+
+def _create_scripted_memory_dir(state: dict) -> None:
+    """Create ``--memory-dir`` for ``--non-interactive`` before the save.
+
+    A path that cannot be created ends the run with nothing saved.
+    """
+    pending = state.get("_scripted_memory_dir")
+    if not pending:
+        return
+    memory_path = Path(pending).expanduser()
+    try:
+        memory_path.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise click.ClickException(
+            f"Could not create '{scrub_text(str(memory_path))}': {scrub_text(str(exc))}"
+        ) from None
+
+
 def _write_config_and_summary(
     state: dict,
     base_dir: Path | None = None,
@@ -3698,6 +3926,7 @@ def _write_config_and_summary(
         _config_write_lock,
         _relativize_config_paths_in_place,
     )
+    from memtomem.errors import ConfigError
 
     # Hold the sidecar lock across the whole read→merge→write below so a
     # concurrent config writer (Web UI PATCH, another `mm` invocation) can't
@@ -3787,6 +4016,15 @@ def _write_config_and_summary(
             fresh_backup_path: Path | None = None
             if fresh:
                 fresh_drops = _compute_fresh_drops(existing, wizard_touched_keys)
+            # Before the backup, the memory directory and the save (#4328).
+            retained = copy.deepcopy(existing)
+            _drop_flat_keys(retained, fresh_drops)
+            try:
+                _validate_init_candidate(config_path, retained, init_data)
+            except (ConfigError, OSError, RuntimeError, ValueError) as exc:
+                _refuse_init_candidate(config_path, retained, exc)
+            _create_scripted_memory_dir(state)
+            if fresh:
                 if fresh_drops and config_path.exists():
                     fresh_backup_path = config_path.with_suffix(f".json.bak-{int(time.time())}")
                     try:
@@ -4970,7 +5208,7 @@ def init(
 
         memory_path = Path(state["memory_dir"]).expanduser()
         if not memory_path.exists():
-            memory_path.mkdir(parents=True, exist_ok=True)
+            state["_scripted_memory_dir"] = state["memory_dir"]
     elif advanced:
         run_steps(advanced_steps, state)
     elif preset:
