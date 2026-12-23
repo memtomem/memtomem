@@ -49,6 +49,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   names both possible reasons. The `mm init` reranker step says which queries the English model
   skips and shows the command for a larger candidate pool.
 
+- **Searches are faster on a store with no session summary (part of #3331).** A search that names no
+  namespace also looks for matching session summaries. That lookup matched the query against the
+  whole store even when there was no summary to find; it now checks for one first. The
+  results and their order stay the same. A query the keyword index cannot parse no longer counts as
+  a failed summary lookup on such a store.
+
 - **`mm memory doctor` no longer says a file changed on disk when its tags were changed in the
   index (#4343).** Renaming, merging, deleting or replacing tags and auto-tagging write the index and
   leave the file as it was. When that changes which tags a chunk carries, `stale_index` can
