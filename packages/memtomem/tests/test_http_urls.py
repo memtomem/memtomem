@@ -195,16 +195,35 @@ async def test_a_password_that_breaks_the_url_is_not_quoted(name: str, caplog) -
     assert not shown(formatted + caplog.text)
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        "usermark:passmark@host.example/v1",
+        "ftp://usermark:passmark@host.example/v1",
+        "https:///pathmark/v1",
+    ],
+    ids=["no-scheme", "another-scheme", "no-host"],
+)
 @pytest.mark.parametrize("name", list(PROVIDERS))
-async def test_a_url_without_a_scheme_is_not_quoted(name: str, caplog) -> None:
-    """httpx reads the user as the scheme, and names the scheme it does not support."""
+async def test_a_url_that_is_no_http_origin_is_refused_unquoted(
+    monkeypatch: pytest.MonkeyPatch, name: str, url: str, caplog
+) -> None:
+    """httpx reads ``user:password@host`` as scheme ``user``, and names it when asked to send."""
+    built: list[object] = []
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: built.append(kwargs))
     provider = PROVIDERS[name]()
-    provider._config.base_url = "usermark:passmark@host.example/v1"
+    provider._config.base_url = url
     with pytest.raises(Exception) as failed:
         await _ask(provider)
     formatted = "".join(traceback.format_exception(failed.value))
     assert "not a valid URL" in formatted
     assert not shown(formatted + caplog.text)
+    assert built == []
+
+
+def test_other_httpx_records_are_left_as_they_are(request_log) -> None:
+    logging.getLogger("httpx").info("Attempt %d: %s", 2, "retrying")
+    assert request_log() == ["Attempt 2: retrying"]
 
 
 def test_a_webhook_url_without_a_scheme_is_not_quoted() -> None:
@@ -214,27 +233,34 @@ def test_a_webhook_url_without_a_scheme_is_not_quoted() -> None:
     assert reason == "unsupported scheme (must be http or https)"
 
 
-def test_the_web_entry_point_installs_the_filter(monkeypatch: pytest.MonkeyPatch) -> None:
-    import sys
-
-    import uvicorn
+async def test_the_web_ui_installs_the_filter_when_it_starts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """In its lifespan, which a uvicorn worker runs too; ``main()`` it does not run."""
+    from fastapi import FastAPI
 
     from memtomem.web import app as web_app
+
+    class _Stop(Exception):
+        pass
 
     logger = logging.getLogger("httpx")
     before = list(logger.filters)
     logger.filters[:] = []
-    started: list[str] = []
-    monkeypatch.setattr(uvicorn, "run", lambda *a, **k: started.append("run"))
-    monkeypatch.setattr(sys, "argv", ["memtomem-web"])
-    monkeypatch.delenv("MEMTOMEM_WEB__HOST", raising=False)
+    at_the_first_step: list[str] = []
+
+    async def first_step() -> None:
+        at_the_first_step.extend(type(f).__name__ for f in logger.filters)
+        raise _Stop
+
+    monkeypatch.setattr(web_app, "_acquire_lifecycle_barrier_settled", first_step)
     try:
-        web_app.main()
-        installed = [type(f).__name__ for f in logger.filters]
+        with pytest.raises(_Stop):
+            async with web_app._lifespan(FastAPI()):
+                pass
     finally:
         logger.filters[:] = before
-    assert started == ["run"]
-    assert installed == ["_OriginOnly"]
+    assert at_the_first_step == ["_OriginOnly"]
 
 
 @pytest.mark.parametrize("key", ["keymark\n", "keymark ", "keymark\u2019"])

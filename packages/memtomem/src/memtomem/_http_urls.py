@@ -97,8 +97,10 @@ class _OriginOnly(logging.Filter):
                 origin_of(str(arg)) if type(arg).__module__.startswith("httpx") else arg
                 for arg in record.args
             )
-            if len(args) >= 2 and isinstance(args[-2], int) and isinstance(args[-1], str):
-                args = (*args[:-1], _phrase(args[-2]))
+            # Only httpx's request line: method, URL, HTTP version, status, phrase.
+            request_line = isinstance(record.msg, str) and record.msg.startswith("HTTP Request:")
+            if request_line and len(args) == 5 and isinstance(args[3], int):
+                args = (*args[:4], _phrase(args[3]))
             record.args = args
         return True
 
