@@ -62,14 +62,17 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
-- **Logs and errors name a provider or webhook by its host, not by its whole URL.** Every request
-  wrote the full configured URL to the log of `mm` and of the servers, and a failed embedding put
-  it into the output of `mm index` and the reply of `mem_index`. A credential in that URL, such as
-  `https://user:password@host`, `?api_key=...` or the path of a webhook, was shown with it. They
-  now show `https://host`. An API key copied with its line break was quoted by the error it caused,
-  which now says what is wrong with it instead. The request itself is unchanged. If you use such a URL, treat the
-  credential as exposed to whoever can read those logs. Applications that use memtomem as a
-  library keep their own logging of requests.
+- **Logs and errors name a provider or webhook by its host, not by its whole URL.** With INFO
+  logging on, each answered request wrote the full configured URL to the log of `mm` and of the
+  servers, and a failed embedding put it into the output of `mm index` and the reply of
+  `mem_index`. A credential in that URL, such as `https://user:password@host`, `?api_key=...` or
+  the path of a webhook, was shown with it. They now show `https://host`, and the standard phrase
+  for the status code instead of the server's own. An API key copied with its line break was
+  quoted by the error it caused, which now says what is wrong with it instead; such a key, and a
+  `base_url` without `http://` or `https://` and a host, are refused before anything is sent. A
+  request that was sent before is sent unchanged. If you use such a URL, treat the credential as
+  exposed to whoever can read those logs. Applications that use memtomem as a library keep their
+  own logging of requests.
 - **Saving a setting no longer overwrites a broken `config.json` (#4339).** `mm config set`, the MCP
   `mem_config` tool and the Web UI replaced a file that was unreadable or not valid JSON with only the
   changed settings, dropped a section whose value was not an object, and failed with a traceback

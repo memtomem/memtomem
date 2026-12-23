@@ -44,17 +44,19 @@ class OpenAIEmbedder:
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None:
             resolved = embedding_base_url("openai", self._config.base_url)
-            announce_url("embedding", "openai", resolved)
             base, params = split_query(resolved)
             headers: dict[str, str] = {}
             if self._config.api_key:
                 headers["Authorization"] = f"Bearer {self._config.api_key}"
             self._client = open_client(
+                configured=self._config.base_url,
                 base_url=base,
                 params=params,
                 headers=headers,
                 timeout=60.0,
             )
+            # After the client: it refuses a URL that is no http(s) origin, and this names the host.
+            announce_url("embedding", "openai", resolved)
         return self._client
 
     @with_retry(

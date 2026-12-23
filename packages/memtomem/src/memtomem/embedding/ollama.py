@@ -31,13 +31,15 @@ class OllamaEmbedder:
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None:
             resolved = embedding_base_url("ollama", self._config.base_url)
-            announce_url("embedding", "ollama", resolved)
             base, params = split_query(resolved)
             self._client = open_client(
+                configured=self._config.base_url,
                 base_url=base,
                 params=params,
                 timeout=60.0,
             )
+            # After the client: it refuses a URL that is no http(s) origin, and this names the host.
+            announce_url("embedding", "ollama", resolved)
         return self._client
 
     @property
@@ -129,8 +131,9 @@ class OllamaEmbedder:
         try:
             batch_results = await asyncio.gather(*[_safe_embed(b) for b in batches])
         except httpx.ConnectError as e:
+            dialled = origin_of(embedding_base_url("ollama", self._config.base_url))
             raise RetryableEmbeddingError(
-                f"Cannot connect to Ollama at {origin_of(self._config.base_url)}. "
+                f"Cannot connect to Ollama at {dialled}. "
                 f"Please verify 'ollama serve' is running. Error: {e}",
                 public_message=(
                     "Cannot connect to Ollama. Please verify 'ollama serve' is running "

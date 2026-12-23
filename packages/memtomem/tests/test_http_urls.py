@@ -20,6 +20,7 @@ from memtomem.cli import _bootstrap, cli
 from memtomem.config import EmbeddingConfig, LLMConfig
 from memtomem.embedding import retry
 from memtomem.embedding.factory import create_embedder
+from memtomem.errors import EmbeddingError, LLMError
 from memtomem.inference_endpoints import origin_of
 from memtomem.llm.factory import create_llm
 
@@ -78,21 +79,27 @@ async def _ask(provider: object) -> None:
 async def test_a_failing_provider_is_named_by_its_origin(
     monkeypatch: pytest.MonkeyPatch, request_log, caplog, name: str, status: int | str
 ) -> None:
+    asked: list[str] = []
+
     def answer(request: httpx.Request) -> httpx.Response:
         assert "querymark" in str(request.url), "the credential must still be sent"
+        asked.append(request.method)
         if status == "refused":
             raise httpx.ConnectError("All connection attempts failed", request=request)
         return httpx.Response(int(status), json={})
 
     _answer_with(monkeypatch, answer)
     provider = PROVIDERS[name]()
-    with pytest.raises(Exception) as failed:
+    with pytest.raises((EmbeddingError, LLMError)) as failed:
         await _ask(provider)
     await provider.close()
 
     formatted = "".join(traceback.format_exception(failed.value))
+    assert asked, "the request never reached the transport"
     assert not shown(formatted), formatted
     assert not shown(caplog.text), caplog.text
+    if status == "refused" and name != "embedding-openai":
+        assert f" at {ORIGIN}. " in str(failed.value)
     if status in (400, 401):
         assert f"HTTP {status}" in str(failed.value) or "API key" in str(failed.value)
     if status != "refused":
@@ -201,8 +208,10 @@ async def test_a_password_that_breaks_the_url_is_not_quoted(name: str, caplog) -
         "usermark:passmark@host.example/v1",
         "ftp://usermark:passmark@host.example/v1",
         "https:///pathmark/v1",
+        "https:////pathmark.example/v1",
+        "https:////pathmark.example?key=querymark",
     ],
-    ids=["no-scheme", "another-scheme", "no-host"],
+    ids=["no-scheme", "another-scheme", "no-host", "path-read-as-host", "path-before-query"],
 )
 @pytest.mark.parametrize("name", list(PROVIDERS))
 async def test_a_url_that_is_no_http_origin_is_refused_unquoted(
@@ -222,8 +231,81 @@ async def test_a_url_that_is_no_http_origin_is_refused_unquoted(
 
 
 def test_other_httpx_records_are_left_as_they_are(request_log) -> None:
-    logging.getLogger("httpx").info("Attempt %d: %s", 2, "retrying")
-    assert request_log() == ["Attempt 2: retrying"]
+    logger = logging.getLogger("httpx")
+    logger.info("Attempt %d: %s", 2, "retrying")
+    logger.info("status %s for %s", httpx.codes.OK, httpx.Headers({"a": "b"}))
+    assert request_log() == ["Attempt 2: retrying", "status 200 for Headers({'a': 'b'})"]
+
+
+def test_a_status_that_is_an_enum_still_formats(request_log) -> None:
+    """``httpx.codes`` is an httpx type too; only the URL is one to replace."""
+    logging.getLogger("httpx").info(
+        'HTTP Request: %s %s "%s %d %s"',
+        "POST",
+        httpx.URL(URL),
+        "HTTP/1.1",
+        httpx.codes.BAD_REQUEST,
+        "Bad path /pathmark",
+    )
+    assert request_log() == [f'HTTP Request: POST {ORIGIN} "HTTP/1.1 400 Bad Request"']
+
+
+@pytest.mark.parametrize(
+    ("name", "config", "dialled"),
+    [
+        (
+            "embedding",
+            lambda: create_embedder(EmbeddingConfig(provider="ollama", model="m", dimension=3)),
+            "http://localhost:11434",
+        ),
+        (
+            "llm",
+            lambda: create_llm(
+                LLMConfig(enabled=True, provider="anthropic", model="m", api_key="k")
+            ),
+            "https://api.anthropic.com",
+        ),
+    ],
+    ids=["ollama-embedding", "anthropic"],
+)
+async def test_a_default_base_url_is_named_by_the_origin_that_is_dialled(
+    monkeypatch: pytest.MonkeyPatch, name: str, config, dialled: str
+) -> None:
+    """The setting is empty, or Ollama's address, for these; the client dials another."""
+
+    def refuse(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("All connection attempts failed", request=request)
+
+    _answer_with(monkeypatch, refuse)
+    provider = config()
+    with pytest.raises((EmbeddingError, LLMError)) as failed:
+        await _ask(provider)
+    await provider.close()
+    assert f" at {dialled}. " in str(failed.value)
+
+
+def test_the_base_url_a_client_is_given_is_checked_too() -> None:
+    """For a caller that has no setting to pass as ``configured``."""
+    with pytest.raises(httpx.UnsupportedProtocol, match="not a valid URL"):
+        _http_urls.open_client(base_url="ftp://host.example")
+
+
+def test_a_tab_inside_a_header_value_can_be_sent() -> None:
+    headers = {"x-api-key": "abc\tdef"}
+    assert _http_urls.check_headers(headers) is headers
+    with pytest.raises(httpx.LocalProtocolError):
+        _http_urls.check_headers({"x-api-key": "abc\t"})
+
+
+def test_a_proxy_that_is_no_url_is_not_blamed_on_the_base_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxymark:bad")
+    monkeypatch.setenv("ALL_PROXY", "http://proxymark:bad")
+    with pytest.raises(httpx.UnsupportedProtocol) as failed:
+        _http_urls.open_client(base_url="https://host.example")
+    assert "base_url" not in str(failed.value)
+    assert "proxymark" not in str(failed.value)
 
 
 def test_a_webhook_url_without_a_scheme_is_not_quoted() -> None:
@@ -282,15 +364,25 @@ async def test_cohere_does_not_quote_a_key_that_cannot_be_sent(caplog) -> None:
     from memtomem.search.reranker.cohere import CohereReranker
 
     reranker = CohereReranker(RerankConfig(enabled=True, provider="cohere", api_key="keymark\n"))
+    reranker._client = SimpleNamespace(post=AsyncMock(), aclose=AsyncMock())
     results = [SimpleNamespace(chunk=SimpleNamespace(content="x"))]
     assert await reranker.rerank("q", results, 1) == results
-    await reranker.close()
+    reranker._client.post.assert_not_awaited()
     assert "Cohere rerank failed" in caplog.text
+    assert "the configured API key has a line break" in caplog.text
     assert "keymark" not in caplog.text
+
+
+def _refuse_every_connection(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("All connection attempts failed", request=request)
+
+    _answer_with(monkeypatch, refuse)
 
 
 def test_mm_index_names_the_origin(tmp_path, monkeypatch: pytest.MonkeyPatch, caplog) -> None:
     notes = _write_config(tmp_path, monkeypatch)
+    _refuse_every_connection(monkeypatch)
     caplog.set_level(logging.DEBUG)
     result = CliRunner().invoke(cli, ["index", str(notes)])
     assert f"Cannot connect to Ollama at {ORIGIN}." in result.output
@@ -322,6 +414,7 @@ async def test_mem_index_replies_with_the_origin(tmp_path, monkeypatch: pytest.M
     from memtomem.server.tools.indexing import mem_index
 
     notes = _write_config(tmp_path, monkeypatch)
+    _refuse_every_connection(monkeypatch)
     components = await create_components()
     try:
         reply = await mem_index(

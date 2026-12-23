@@ -55,7 +55,9 @@ def check_headers(headers: dict[str, str]) -> dict[str, str]:
     import httpx
 
     for name, value in headers.items():
-        if value != value.strip() or not value.isascii() or not value.isprintable():
+        # A tab inside the value can be sent; at an end it cannot, like a space.
+        inner = value.replace("\t", " ")
+        if value != value.strip() or not value.isascii() or not inner.isprintable():
             raise httpx.LocalProtocolError(
                 f"The {name} header cannot be sent: the configured API key has a line break, "
                 "a space at an end, or a character outside ASCII"
@@ -63,24 +65,46 @@ def check_headers(headers: dict[str, str]) -> dict[str, str]:
     return headers
 
 
-def open_client(**options: Any) -> httpx.AsyncClient:
-    """``httpx.AsyncClient(**options)``, with errors that do not quote what they reject."""
+def _require_http_origin(url: str) -> None:
+    """Raise unless *url* is an http(s) URL with a host. The error quotes nothing.
+
+    httpx takes ``user:password@host`` for a URL whose scheme is the user, and the
+    error for that scheme, at the first request, names it.
+    """
     import httpx
 
-    check_headers(options.get("headers") or {})
     try:
-        base = options.get("base_url")
-        if base is not None:
-            # httpx takes ``user:password@host`` for a URL whose scheme is the
-            # user, and the error for that scheme, at the first request, names it.
-            url = httpx.URL(str(base))
-            if url.scheme not in ("http", "https") or not url.raw_host:
-                raise httpx.InvalidURL("not an http(s) URL with a host")
-        return httpx.AsyncClient(**options)
+        parsed = httpx.URL(url)
+        usable = parsed.scheme in ("http", "https") and bool(parsed.raw_host)
     except httpx.InvalidURL:
+        usable = False
+    if not usable:
         # A transport error, which the callers handle; ``InvalidURL`` is not one.
         raise httpx.UnsupportedProtocol(
             "The configured base_url is not a valid URL: it needs http:// or https:// and a host"
+        )
+
+
+def open_client(*, configured: str = "", **options: Any) -> httpx.AsyncClient:
+    """``httpx.AsyncClient(**options)``, with errors that do not quote what they reject.
+
+    *configured* is the base_url as it was written. The clients normalise it
+    before they pass ``base_url``, and that can give ``https:////name/v1``, which
+    has no host, one: the first part of its path.
+    """
+    import httpx
+
+    check_headers(options.get("headers") or {})
+    for url in (configured, options.get("base_url")):
+        if url:
+            _require_http_origin(str(url))
+    try:
+        return httpx.AsyncClient(**options)
+    except httpx.InvalidURL:
+        # Not the base_url, which passed above: a proxy from the environment, for one.
+        raise httpx.UnsupportedProtocol(
+            "The HTTP client could not be built: a URL in its settings, such as a proxy "
+            "from the environment, is not valid"
         ) from None
 
 
@@ -92,10 +116,11 @@ class _OriginOnly(logging.Filter):
     """
 
     def filter(self, record: logging.LogRecord) -> bool:
+        import httpx
+
         if isinstance(record.args, tuple):
             args = tuple(
-                origin_of(str(arg)) if type(arg).__module__.startswith("httpx") else arg
-                for arg in record.args
+                origin_of(str(arg)) if isinstance(arg, httpx.URL) else arg for arg in record.args
             )
             # Only httpx's request line: method, URL, HTTP version, status, phrase.
             request_line = isinstance(record.msg, str) and record.msg.startswith("HTTP Request:")

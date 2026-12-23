@@ -23,13 +23,15 @@ class OllamaLLM:
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None:
             resolved = llm_base_url("ollama", self._config.base_url)
-            announce_url("llm", "ollama", resolved)
             base, params = split_query(resolved)
             self._client = open_client(
+                configured=self._config.base_url,
                 base_url=base,
                 params=params,
                 timeout=self._config.timeout,
             )
+            # After the client: it refuses a URL that is no http(s) origin, and this names the host.
+            announce_url("llm", "ollama", resolved)
         return self._client
 
     @with_retry(
@@ -67,8 +69,9 @@ class OllamaLLM:
         try:
             return await self._generate_with_retry(prompt, system=system, max_tokens=max_tokens)
         except httpx.ConnectError as e:
+            dialled = origin_of(llm_base_url("ollama", self._config.base_url))
             raise LLMError(
-                f"Cannot connect to Ollama at {origin_of(self._config.base_url)}. "
+                f"Cannot connect to Ollama at {dialled}. "
                 f"Please verify 'ollama serve' is running. Error: {e}"
             ) from e
         except httpx.TimeoutException as e:
