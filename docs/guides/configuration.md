@@ -347,6 +347,13 @@ unconditionally; user-added keys outside the canonical
 (`config.json.bak-<unix-ts>`) is written before any drop so the
 previous state is recoverable.
 
+Changing the embedding model can leave settings that only fit the previous
+one, such as `embedding.onnx_variant` or `indexing.hard_max_chunk_tokens`.
+If the server could not use the result, `mm init` lists the settings that
+depend on the model and exits 1 with `config.json` unchanged. Correct or
+remove the ones that do not fit, where they are set. This check does not run
+when an environment variable sets the embedding provider, model or dimension.
+
 If the web UI is running, restart it after `--fresh` so its
 in-memory cache doesn't re-pin the dropped values on the next save.
 
