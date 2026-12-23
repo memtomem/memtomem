@@ -181,7 +181,7 @@ def test_migration_persist_skips_on_timeout(tmp_path, monkeypatch, caplog):
     raising (the migration retries on the next config load)."""
     import logging
 
-    from memtomem.config import _persist_auto_discover_migration
+    from memtomem.config import Mem2MemConfig, _persist_auto_discover_migration
     from memtomem.context._atomic import _lock_path_for
 
     config_path = tmp_path / "config.json"
@@ -200,7 +200,7 @@ def test_migration_persist_skips_on_timeout(tmp_path, monkeypatch, caplog):
 
         with caplog.at_level(logging.WARNING, logger="memtomem.config"):
             # Must not raise.
-            _persist_auto_discover_migration(config_path, [tmp_path / "mem"])
+            assert _persist_auto_discover_migration(config_path, Mem2MemConfig()) is False
 
         assert config_path.read_bytes() == original
         assert any("could not lock" in r.message.lower() for r in caplog.records)
