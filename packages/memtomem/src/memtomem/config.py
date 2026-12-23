@@ -2555,7 +2555,7 @@ def _read_config_for_save(path: Path, config: object) -> dict[str, Any]:
     Also refuses when *config* was loaded while the file was in that state.
     The file can be usable by now, and saving would replace its values with
     the ones *config* fell back to. A section that failed validation is not
-    that state: a save may repair it (#2385).
+    that state: the save keeps it as it is (#4363).
 
     The message names no directory, because the Web UI shows it.
     """
@@ -3970,6 +3970,10 @@ def _migrate_auto_discover_once(config: Mem2MemConfig) -> None:
     """
     if not config.indexing.auto_discover:
         return  # already migrated, or explicitly opted out
+    if "indexing" in rejected_sections(config):
+        # The flag and the list are what was left without the rejected section,
+        # so migrating would write them over the user's own (#4363).
+        return
 
     config_path = _override_path()
     if not config_path.exists():
@@ -4298,9 +4302,42 @@ def saved_embedding_identity(*, quiet: bool = True) -> EmbeddingConfig:
     ).embedding
 
 
+def rejected_sections(*configs: object) -> dict[str, str]:
+    """``{section: reason}`` for config.json sections that failed validation.
+
+    A section that is not an object is not listed: a save refuses the whole
+    file for it.
+    """
+    return {
+        entry.section: entry.error
+        for config in configs
+        for entry in getattr(config, "load_diagnostics", ())
+        if entry.layer == "config.json"
+        and entry.section is not None
+        and entry.error != _NOT_AN_OBJECT
+    }
+
+
+def rejected_section_error(
+    section_name: str, problem: str = "failed validation"
+) -> UnusableConfigFileError:
+    """The refusal to save an edit of a section whose file values are not in use.
+
+    The default gives no validation reason: a reason can hold a path, and the
+    Web UI shows this text.
+    """
+    return UnusableConfigFileError(
+        f"{_override_path().name} was left unchanged because its [{section_name}] section "
+        f"{problem}. Fix that section in the file or with `mm config set`"
+    )
+
+
 def save_config_overrides(
     config: Mem2MemConfig,
     mutable_fields: dict[str, set[str]] | None = None,
+    *,
+    changed: Iterable[str] | None = None,
+    repair: bool = False,
 ) -> "SaveReceipt":
     """Persist user-set overrides to ~/.memtomem/config.json.
 
@@ -4324,6 +4361,18 @@ def save_config_overrides(
     :class:`UnusableConfigFileError` and writes nothing when the existing file
     cannot be merged into (#4339).
 
+    A section that failed validation is kept as the file has it, because
+    *config* holds fallback values for it (#4363). *changed* names the
+    ``section.field`` values the caller edited; a value equal to the default
+    does not show otherwise that it was set. An edit in such a section raises,
+    unless *repair* is true and the file's section is valid with the edit
+    applied. Only a caller that exits after the save may pass *repair*: the
+    section's other values are not in *config*, so a later save from the same
+    process could write the fallback values over them.
+
+    While ``embedding`` is rejected, ``indexing`` is treated alike, except that
+    an edit of it needs no *repair*.
+
     The saved identity and comparison baseline share file snapshots captured
     under the write lock. This serializes them with cooperating config.json
     writers; config.d and manual edits that bypass the lock are not an atomic
@@ -4343,6 +4392,7 @@ def save_config_overrides(
     base_fields: dict[str, set[str]] = mutable_fields or MUTABLE_FIELDS
     from memtomem.config_signature import _build_config, rebase_embedding
     from memtomem.embedding.profiles import fill_e5_defaults
+    from memtomem.errors import ConfigError
 
     path = _override_path()
 
@@ -4360,13 +4410,19 @@ def save_config_overrides(
         # against a model the file no longer selects (#2437). Reuse fragments
         # as well so the two builds cannot observe different lower layers.
         fragments = tuple(_read_config_fragments(_config_d_path()))
-        identity = _build_config(
+        saved = _build_config(
             migrate=False,
             quiet=True,
             validate_profile=False,
             _override_snapshot=_ConfigFileSnapshot(path, data=existing),
             _fragment_snapshots=fragments,
-        ).embedding
+        )
+        identity = saved.embedding
+        # The file can have changed since *config* was loaded, in either
+        # direction. Both ways *config* lacks the section's values.
+        rejected = rejected_sections(config, saved)
+        requested = None if changed is None else set(changed)
+        merged_sections: set[str] = set()
         comparand = _build_config(
             include_overrides=False,
             quiet=True,
@@ -4395,6 +4451,25 @@ def save_config_overrides(
 
             section_data: dict[str, object] = existing.get(section_name, {})
 
+            # Generated indexing defaults follow the embedding profile. While
+            # that is not in use they cannot show that a value is redundant.
+            if section_name in rejected or (section_name == "indexing" and "embedding" in rejected):
+                edited = {
+                    key
+                    for key in keys
+                    if (
+                        getattr(live_section, key, None) != getattr(comp_section, key, None)
+                        if requested is None
+                        else f"{section_name}.{key}" in requested
+                    )
+                }
+                if not edited:
+                    continue
+                if section_name in rejected and (not repair or requested is None):
+                    raise rejected_section_error(section_name)
+                keys = edited
+                merged_sections.add(section_name)
+
             for key in keys:
                 live_val = getattr(live_section, key, None)
                 comp_val = getattr(comp_section, key, None)
@@ -4408,7 +4483,33 @@ def save_config_overrides(
             else:
                 existing.pop(section_name, None)
 
-        _relativize_config_paths_in_place(existing)
+        # The edit was valid beside the live values; the file's can conflict with it.
+        for section_name in merged_sections:
+            invalid: str | None
+            try:
+                merged = _build_config(
+                    migrate=False,
+                    quiet=True,
+                    validate_profile=section_name in {"embedding", "indexing"} & rejected.keys(),
+                    _override_snapshot=_ConfigFileSnapshot(path, data=copy.deepcopy(existing)),
+                    _fragment_snapshots=fragments,
+                )
+            except ValidationError as exc:
+                invalid = validation_error_message(exc)
+            except (ConfigError, ValueError) as exc:
+                invalid = str(exc)
+            else:
+                invalid = rejected_sections(merged).get(section_name)
+            if invalid is not None:
+                raise rejected_section_error(
+                    section_name,
+                    "is not valid with this change" + (f": {invalid}" if repair else ""),
+                )
+
+        # A kept section stays as the user wrote it, path spelling included.
+        _relativize_config_paths_in_place(
+            {name: value for name, value in existing.items() if name not in rejected}
+        )
         _atomic_write_json(path, existing)
         return SaveReceipt(before=before, after=copy.deepcopy(existing))
 

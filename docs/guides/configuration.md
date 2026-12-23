@@ -199,7 +199,8 @@ only the delta. Three kinds of silent leftovers this prevents:
   the source of truth and take effect on the next load.
 
 On-disk leftovers from older versions are cleaned up automatically on
-the next save, provided the stale value now matches the comparand.
+the next save, provided the stale value now matches the comparand. A section
+that [failed validation](#a-section-that-failed-validation) is left alone.
 
 Two consequences are visible from `mm config set`, which reports them
 rather than leaving you to discover the divergence later (issue #2108):
@@ -262,6 +263,25 @@ configuration it loaded. A server that loaded its configuration while the file w
 save until it has loaded it again. The Web UI does that by itself after an edit, but not after a
 change of permissions alone; restart `mm web` then. A missing file and an unknown top-level key do
 not refuse.
+
+#### A section that failed validation
+
+A section can be an object and still be ignored, because its values do not fit together, such as
+`indexing.min_chunk_tokens` above `max_chunk_tokens`. Saving a setting in another section works, and
+leaves the ignored section exactly as it is in the file. The same goes for the `auto_discover`
+migration when the section is `indexing`.
+
+Repair the section in an editor or with `mm config set`, which changes only the field you name and
+keeps the rest. It exits 1 and leaves the file as it is when the section would still be invalid. If
+two fields are wrong, correct them in an editor, or remove one first with `mm config unset`.
+
+The Web UI and the MCP `mem_config` tool do not save a change to an ignored section: they run on
+other values for it. The Web UI answers HTTP 409, also when you add or remove a memory directory
+while `indexing` is ignored; `mem_config` rolls the runtime value back. After the repair, the Web UI
+loads the section by itself. Restart a running MCP server.
+
+While `embedding` is ignored, a save writes only the `indexing` fields you change, because the
+`indexing` defaults depend on the embedding model.
 
 ### Moving `config.json` between machines
 
