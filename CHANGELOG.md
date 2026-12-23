@@ -83,6 +83,18 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **`mm reset` no longer deletes the default store when the config names another one it cannot
+  read (#4389).** With a `config.json` or `config.d` file that was not valid JSON, or whose `storage`
+  section was rejected, or that was a link to a missing file, the reset fell back to `~/.memtomem/memtomem.db`, deleted what it held and
+  reported success. It now refuses and names the file; `--yes` and `--force` do not override that.
+  A config file it may not read refuses the same way, where the reset ended in a traceback or, on
+  Python 3.14, went on to the default store. When `MEMTOMEM_STORAGE__SQLITE_PATH` sets the path the
+  files do not decide it, and one that cannot be used does not stop the reset, though a config
+  path it may not read still does. The reset also refuses if that variable is set but the path in
+  effect is not its value, as with `MEMTOMEM_STORAGE=null`. `mm uninstall` still works with a
+  broken config: it uses the path the usable part names, or else the default one, and now prints a
+  warning in these cases.
+
 - **`mem_dedup_remove` rechecks the kept member after removing the duplicate lines (#3425).**
   A change to the kept file or its index rows between the two checks now triggers rollback,
   even if an indexing pass already certified the new content.
