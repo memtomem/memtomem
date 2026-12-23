@@ -30,6 +30,7 @@ from memtomem.storage.base import WRITER_WAIT_S
 from memtomem.storage.source_holds import RELINKED_HOLD
 from memtomem.storage.sqlite_helpers import (
     fold_path_form,
+    is_root_candidate,
     is_under_any_root,
     norm_path,
     resolve_path,
@@ -886,7 +887,7 @@ class FileWatcher:
             logger.exception("Could not replay pending watcher source checks")
 
     def _present_root_prefixes(self) -> tuple[str, ...]:
-        """Text prefixes of the paths events carry under the roots present now.
+        """Text spellings of the roots present now, for deferred-edit replay.
 
         These are the roots ``start`` just found and watches, by the keys it
         watches them under. A root absent at an earlier start was watched by what
@@ -910,7 +911,7 @@ class FileWatcher:
             spellings |= {str(watched), str(parent_resolved)}
             if ".." not in spelled.parts:
                 spellings.add(os.path.abspath(spelled))
-        return tuple(fold_path_form(s).casefold().rstrip(os.sep) + os.sep for s in spellings)
+        return tuple(sorted(spellings))
 
     async def _replay_deferred_edits(self, roots: tuple[str, ...]) -> None:
         """Queue the edits an earlier watcher on this store could not index (#4047).
@@ -921,9 +922,11 @@ class FileWatcher:
         configured differently.
 
         The root is matched on the path's text alone: a row may name a path on a
-        detached mount, and resolving that could block the loop. Case is ignored,
-        which can only let a path through: ``_reindex`` makes the real check, and
-        a path it turns away keeps its row.
+        detached mount, and resolving that could block the loop. Components are
+        screened with :func:`is_root_candidate` (``_caseless`` / ``_uppercased``)
+        without touching the filesystem, keeping the row's original spelling for
+        token operations: ``_reindex`` makes the real check, and a path it turns
+        away keeps its row.
         """
         storage = getattr(self._engine, "_storage", None)
         if not roots or storage is None or not hasattr(type(storage), "get_deferred_reindexes"):
@@ -933,7 +936,7 @@ class FileWatcher:
             for path, token in await storage.get_deferred_reindexes():
                 if path.suffix.lower() not in extensions:
                     continue
-                if not fold_path_form(str(path)).casefold().startswith(roots):
+                if not any(is_root_candidate(path, root) for root in roots):
                     continue
                 # An edit deferred since the rows were read has a newer token.
                 self._deferred_tokens.setdefault(path, token)

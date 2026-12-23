@@ -118,7 +118,11 @@ async def _run(mode: str, *, assume_yes: bool = False) -> None:
 async def _run_initialized(
     storage: SqliteBackend, cfg: Mem2MemConfig, mode: str, *, assume_yes: bool
 ) -> None:
-    from memtomem.config import embedding_policy_fingerprint, rejected_embedding_sections
+    from memtomem.config import (
+        embedding_policy_fingerprint,
+        incomplete_embedding_identity_reason,
+        rejected_embedding_sections,
+    )
 
     mismatch = getattr(storage, "embedding_mismatch", None)
     stored = getattr(storage, "stored_embedding_info", None)
@@ -138,6 +142,7 @@ async def _run_initialized(
         )
         click.echo(f"  Config max sequence tokens: {cfg.embedding.max_sequence_tokens}")
         rejected = rejected_embedding_sections(cfg)
+        incomplete = None if rejected else incomplete_embedding_identity_reason(cfg)
         if rejected:
             click.echo(click.style("\nPart of the config could not be used!", fg="yellow"))
             for line in rejected:
@@ -146,12 +151,17 @@ async def _run_initialized(
                 "  The Config lines above are the settings in effect without what is listed "
                 "here. The reset is refused until every file named is fixed."
             )
+        elif incomplete is not None:
+            click.echo(click.style("\nConfigured embedding identity is incomplete!", fg="yellow"))
+            click.echo(f"  {incomplete}")
+            click.echo("  The reset is refused until it is fixed.")
+        blocked = bool(rejected) or incomplete is not None
         if mismatch is None:
-            if not rejected:
+            if not blocked:
                 click.echo(click.style("\nNo mismatch — DB and config are in sync.", fg="green"))
         else:
             click.echo(click.style("\nMismatch detected!", fg="yellow"))
-            if not rejected:
+            if not blocked:
                 chunks, vectors = await embedding_reset_counts(storage)
                 if store_has_nothing_to_reset(chunks, vectors):
                     # #2423: an empty store loses nothing to the reset.
