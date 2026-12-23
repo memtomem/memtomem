@@ -281,17 +281,19 @@ def test_init_never_prints_a_credential_from_the_file(config_home, fresh):
 
 
 def test_init_reset_block_masks_a_credential(capsys):
-    init_cmd._emit_reset_block([("section.other_secret_key", "canary", "")], None)
+    init_cmd._emit_reset_block([("section.other_secret_key", "canary-1", "canary-2")], None)
     out = capsys.readouterr().out
-    assert "[-] section.other_secret_key: *** →  (default)" in out
+    assert "[-] section.other_secret_key = ***   (built-in default: ***)" in out
     assert "canary" not in out
 
 
 def test_init_shows_list_values_readably_and_escaped():
     assert init_cmd._fmt_config_value(["~/메모"]) == '["~/메모"]'
-    shown = init_cmd._fmt_config_value([HOSTILE + "\x7f\u2028\u202e"])
+    value = [HOSTILE + "\x7f\u2028\u202e\U000e0001", {"k\x7f": "메모"}]
+    shown = init_cmd._fmt_config_value(value)
     assert shown.isprintable()
     assert "FORGED" in shown
+    assert json.loads(shown) == value
 
 
 def test_init_remote_endpoint_list_escapes_the_provider(config_home):
