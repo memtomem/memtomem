@@ -40,6 +40,18 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Changed
 
+- **`mm memory doctor` no longer says a file changed on disk when its tags were changed in the
+  index (#4343).** Renaming, merging, deleting or replacing tags and auto-tagging write the index and
+  leave the file as it was. When that changes which tags a chunk carries, `stale_index` can
+  list the file because those tags differ from the file's. The summary now reads "differ
+  from their stored chunks" and gives a file edit and an index-side tag change as examples,
+  and `stale_index` and `stale_index_blocked` both add that a re-index that succeeds can
+  replace tags changed only in the index with the file's tags.
+  Check names, severities, the `--json` shape and exit codes are unchanged. The guides say the
+  same where they describe a rebuild, `mm tags` and `mem_auto_tag`: such a file is read again
+  by the next ordinary index pass over it, so those tags can go back to the file's without a
+  rebuild.
+
 - **`mm collection --help` ends with examples, and `mm collection search --help` describes
   `QUERY` (#4267).** The group help closes with a note that each collection is connected once
   before it is searched, and five commands to copy: `mm collection list`,
@@ -49,6 +61,18 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   "Search one collection for QUERY and show links to the original results."
 
 ### Fixed
+
+- **`mm init` no longer saves a configuration the server cannot use when the embedding model
+  changes (#4328).** Settings that only fit the previous model, such as an int8 `onnx_variant` or
+  an E5 chunk budget, stayed in `config.json`: init reported success, and the server then ignored
+  the `embedding` section or refused to start. Init now checks the result, with environment
+  variables and `config.d` applied as the server applies them, before it writes the file, creates
+  the memory directory or offers an embedding reset. If the server could not use it, init exits 1,
+  leaves `config.json` unchanged and lists the settings that depend on the model, including those
+  set by an environment variable or a `config.d` file. A `--memory-dir` that cannot be created
+  still ends a `--non-interactive` run before the save. The check does not run when an
+  environment variable sets the provider, model or dimension, and it does not open a relative
+  tokenizer or artifact path, or any tokenizer file when `tokenizers` is not installed.
 
 - **An embedding reset also refuses when a config file could not be used at all (#4336).** When the
   configuration was loaded with a `config.json` or `config.d` file that is unreadable, is not valid
