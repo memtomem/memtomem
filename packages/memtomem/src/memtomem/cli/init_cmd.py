@@ -39,6 +39,7 @@ from memtomem._claude_plugin_contract import LAUNCH_ENV
 from memtomem._runtime_paths import _hint_quote, scrub_text
 from memtomem.cli.init_presets import PRESETS, _VALID_PRESETS, get_preset
 from memtomem.config import EmbeddingConfig, validate_default_namespace_write
+from memtomem.secret_masking import MASK, is_secret_key, mask_secrets
 from memtomem.cli.wizard import (
     StepRetry,
     WizardCancel,
@@ -1758,14 +1759,25 @@ def _flatten_init_data_keys(init_data: dict) -> set[str]:
 
 def _fmt_config_value(v: object) -> str:
     """Render a config value for the summary — keep bools lowercase so they
-    match how they appear in config.json."""
+    match how they appear in config.json.
+
+    The text comes from config.json, so it goes through :func:`scrub_text`.
+    ``ensure_ascii=False`` keeps other scripts readable inside a list."""
     if isinstance(v, bool):
         return "true" if v else "false"
     if v is None:
         return "null"
     if isinstance(v, str):
-        return v
-    return json.dumps(v, default=str)
+        return scrub_text(v)
+    return scrub_text(json.dumps(v, ensure_ascii=False, default=str))
+
+
+def _fmt_config_setting(key: str, v: object) -> str:
+    """:func:`_fmt_config_value` for the flat *key*, with a credential masked
+    as ``mm config show`` masks it."""
+    if is_secret_key(key.rsplit(".", 1)[-1]) and v not in (None, ""):
+        return MASK
+    return _fmt_config_value(mask_secrets(v))
 
 
 # Canonical config keys that hold credentials, endpoints, or user-curated
@@ -1790,11 +1802,15 @@ _FRESH_PRESERVE_KEYS: frozenset[str] = frozenset(
         "rerank.api_key",
         "llm.api_key",
         "webhook.secret",
+        "session_trace.langfuse_public_key",
+        "session_trace.langfuse_secret_key",
         # Endpoints
         "embedding.base_url",
         "llm.base_url",
         "webhook.url",
         "webhook.proxy",
+        # Without its host, Langfuse sends to its cloud default.
+        "session_trace.langfuse_host",
         # Egress policy (wizard doesn't ask; resetting it silences a local receiver)
         "webhook.allow_private_hosts",
         # Write-protection & masking boundaries (resetting silently opens protected paths)
@@ -1895,8 +1911,8 @@ def _emit_reset_block(
     )
     for key, value, default_val in sorted(drops):
         click.secho(
-            f"    [-] {key}: {_fmt_config_value(value)} → "
-            f"{_fmt_config_value(default_val)} (default)",
+            f"    [-] {scrub_text(key)}: {_fmt_config_setting(key, value)} → "
+            f"{_fmt_config_setting(key, default_val)} (default)",
             fg="cyan",
         )
     if backup_path is not None:
@@ -1954,8 +1970,8 @@ def _emit_preserved_block(
     )
     for key, value, default_val in sorted(flagged):
         click.secho(
-            f"    [!] {key} = {_fmt_config_value(value)}   "
-            f"(built-in default: {_fmt_config_value(default_val)})",
+            f"    [!] {scrub_text(key)} = {_fmt_config_setting(key, value)}   "
+            f"(built-in default: {_fmt_config_setting(key, default_val)})",
             fg="yellow",
         )
     click.echo()
@@ -2137,9 +2153,11 @@ def _warn_embedding_reset_skipped(state: dict, target: _EmbeddingResetTarget) ->
         fg="yellow",
         bold=True,
     )
-    click.echo(f"    Wizard saved: {state['provider']}/{state['model']} ({state['dimension']}d)")
+    # The detail quotes the config files and the environment.
+    saved = f"{state['provider']}/{state['model']} ({state['dimension']}d)"
+    click.echo(f"    Wizard saved: {scrub_text(saved)}")
     click.echo(f"    Why:          {target.reason}")
-    click.echo(f"    Detail:       {target.detail}")
+    click.echo(f"    Detail:       {scrub_text(str(target.detail))}")
     click.echo()
     click.echo(
         "  Fix the embedding section in ~/.memtomem/config.json (or the overriding "
@@ -2347,20 +2365,20 @@ async def _check_embedding_mismatch(state: dict, *, interactive: bool) -> None:
             return
 
         shown_stored = mismatch["stored"] if mismatch else stored
+        # Both identities are text from outside: the store's rows and the config.
+        stored_label = (
+            f"{shown_stored['provider']}/{shown_stored['model']} ({shown_stored['dimension']}d)"
+        )
+        new_label = scrub_text(f"{embedding.provider}/{embedding.model} ({embedding.dimension}d)")
         click.echo()
         click.secho("  Existing DB detected — embedding mismatch:", fg="yellow", bold=True)
-        click.echo(
-            f"    DB stored:  {shown_stored['provider']}/{shown_stored['model']} "
-            f"({shown_stored['dimension']}d)"
-        )
-        click.echo(
-            f"    New config: {embedding.provider}/{embedding.model} ({embedding.dimension}d)"
-        )
+        click.echo(f"    DB stored:  {scrub_text(stored_label)}")
+        click.echo(f"    New config: {new_label}")
         if policy_mismatch:
             # The identity lines can be identical here, so name what differs:
             # same model, different vector space (a cap or profile change).
             click.echo(
-                f"    DB policy:  {stored_policy} "
+                f"    DB policy:  {scrub_text(str(stored_policy))} "
                 f"(max_sequence_tokens={stored['max_sequence_tokens']})"
             )
             click.echo(
@@ -2408,7 +2426,7 @@ async def _check_embedding_mismatch(state: dict, *, interactive: bool) -> None:
             _echo_reset_followup(
                 state,
                 checked_db=checked_db,
-                reset_summary=f"{embedding.provider}/{embedding.model} ({embedding.dimension}d)",
+                reset_summary=new_label,
             )
         else:
             _echo_reset_followup(
@@ -2592,8 +2610,8 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
         # this skip just protected. Have the user check the file first.
         click.secho(
             f"  Before rebuilding, run '{show}' and check that storage.sqlite_path "
-            f"still names {db_path}. If config.json was deleted or damaged meanwhile, "
-            "restore it first: the rebuild acts on whichever database it names.",
+            f"still names {_shown_db_path(db_path)}. If config.json was deleted or damaged "
+            "meanwhile, restore it first: the rebuild acts on whichever database it names.",
             fg="yellow",
         )
         click.secho(
@@ -3705,7 +3723,7 @@ def _emit_remote_inference_summary(config_path: Path, *, to_stderr: bool) -> Non
         )
     except (OSError, ValueError) as exc:
         click.secho(
-            f"  Could not check for remote inference endpoints: {exc}",
+            f"  Could not check for remote inference endpoints: {scrub_text(str(exc))}",
             fg="yellow",
             err=to_stderr,
         )
@@ -3722,7 +3740,8 @@ def _emit_remote_inference_summary(config_path: Path, *, to_stderr: bool) -> Non
     )
     for ep in endpoints:
         click.echo(
-            f"    - {ep.component} ({ep.provider}) -> {ep.host}: sends {ep.sends}",
+            f"    - {ep.component} ({scrub_text(ep.provider)}) -> {scrub_text(ep.host)}: "
+            f"sends {ep.sends}",
             err=to_stderr,
         )
     click.secho(f"  {NOT_COVERED}", dim=True, err=to_stderr)

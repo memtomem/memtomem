@@ -5131,11 +5131,14 @@ class TestFreshFlag:
             ("rerank.api_key", "voyage-xxx"),
             ("llm.api_key", "anthropic-xxx"),
             ("webhook.secret", "hmac-secret"),
+            ("session_trace.langfuse_public_key", "pk-lf-xxx"),
+            ("session_trace.langfuse_secret_key", "sk-lf-xxx"),
             # Endpoints
             ("embedding.base_url", "https://my-openai-proxy/v1"),
             ("llm.base_url", "http://my-llm:8080"),
             ("webhook.url", "https://ops.example.com/hook"),
             ("webhook.proxy", "http://proxy.example.com:3128"),
+            ("session_trace.langfuse_host", "https://langfuse.example.com"),
             # Egress policy
             ("webhook.allow_private_hosts", True),
             # Write-protection & masking boundaries
