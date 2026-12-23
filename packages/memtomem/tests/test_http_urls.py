@@ -195,6 +195,48 @@ async def test_a_password_that_breaks_the_url_is_not_quoted(name: str, caplog) -
     assert not shown(formatted + caplog.text)
 
 
+@pytest.mark.parametrize("name", list(PROVIDERS))
+async def test_a_url_without_a_scheme_is_not_quoted(name: str, caplog) -> None:
+    """httpx reads the user as the scheme, and names the scheme it does not support."""
+    provider = PROVIDERS[name]()
+    provider._config.base_url = "usermark:passmark@host.example/v1"
+    with pytest.raises(Exception) as failed:
+        await _ask(provider)
+    formatted = "".join(traceback.format_exception(failed.value))
+    assert "not a valid URL" in formatted
+    assert not shown(formatted + caplog.text)
+
+
+def test_a_webhook_url_without_a_scheme_is_not_quoted() -> None:
+    from memtomem.server.webhooks import _validate_webhook_url
+
+    reason = _validate_webhook_url("usermark:passmark@host.example/pathmark")
+    assert reason == "unsupported scheme (must be http or https)"
+
+
+def test_the_web_entry_point_installs_the_filter(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+
+    import uvicorn
+
+    from memtomem.web import app as web_app
+
+    logger = logging.getLogger("httpx")
+    before = list(logger.filters)
+    logger.filters[:] = []
+    started: list[str] = []
+    monkeypatch.setattr(uvicorn, "run", lambda *a, **k: started.append("run"))
+    monkeypatch.setattr(sys, "argv", ["memtomem-web"])
+    monkeypatch.delenv("MEMTOMEM_WEB__HOST", raising=False)
+    try:
+        web_app.main()
+        installed = [type(f).__name__ for f in logger.filters]
+    finally:
+        logger.filters[:] = before
+    assert started == ["run"]
+    assert installed == ["_OriginOnly"]
+
+
 @pytest.mark.parametrize("key", ["keymark\n", "keymark ", "keymark\u2019"])
 @pytest.mark.parametrize("name", ["embedding-openai", "llm-openai", "llm-anthropic"])
 async def test_a_key_that_cannot_be_sent_is_not_quoted(name: str, key: str, caplog) -> None:

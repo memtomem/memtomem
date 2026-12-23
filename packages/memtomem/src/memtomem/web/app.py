@@ -903,6 +903,9 @@ def main() -> None:
         )
         raise SystemExit(2)
 
+    from memtomem._http_urls import log_request_origins_only
+
+    log_request_origins_only()
     uvicorn.run("memtomem.web.app:app", host=host, port=port, reload=False)
 
 

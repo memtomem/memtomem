@@ -69,10 +69,19 @@ def open_client(**options: Any) -> httpx.AsyncClient:
 
     check_headers(options.get("headers") or {})
     try:
+        base = options.get("base_url")
+        if base is not None:
+            # httpx takes ``user:password@host`` for a URL whose scheme is the
+            # user, and the error for that scheme, at the first request, names it.
+            url = httpx.URL(str(base))
+            if url.scheme not in ("http", "https") or not url.raw_host:
+                raise httpx.InvalidURL("not an http(s) URL with a host")
         return httpx.AsyncClient(**options)
     except httpx.InvalidURL:
         # A transport error, which the callers handle; ``InvalidURL`` is not one.
-        raise httpx.UnsupportedProtocol("The configured base_url is not a valid URL") from None
+        raise httpx.UnsupportedProtocol(
+            "The configured base_url is not a valid URL: it needs http:// or https:// and a host"
+        ) from None
 
 
 class _OriginOnly(logging.Filter):
