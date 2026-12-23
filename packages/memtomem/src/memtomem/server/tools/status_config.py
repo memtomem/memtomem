@@ -37,7 +37,11 @@ from memtomem.server.context import CtxType, _get_app_initialized
 from memtomem.server.background import track_task
 from memtomem.server.error_handler import tool_handler
 from memtomem.server.tool_registry import register
-from memtomem.server.helpers import _set_config_key, mcp_saved_fields
+from memtomem.server.helpers import (
+    _embedding_mismatch_config_fix,
+    _set_config_key,
+    mcp_saved_fields,
+)
 from memtomem.secret_masking import is_secret_key, mask_secrets
 from memtomem.storage.orphan_detect import RetainRule, orphan_candidate_sources, source_state
 
@@ -178,13 +182,19 @@ async def mem_stats(
     if mismatch is not None:
         stored = mismatch["stored"]
         cfg = mismatch["configured"]
+        config_fix = _embedding_mismatch_config_fix(mismatch)
+        fix = (
+            f"To repair, {config_fix}."
+            if config_fix
+            else 'Run mem_embedding_reset(mode="apply_current") to repair.'
+        )
         out += (
             "\n- Embedding: DEGRADED — "
             f"stored {scrub_text(str(stored['provider']))}/{scrub_text(str(stored['model']))} "
             f"({stored['dimension']}d) "
             f"vs configured {scrub_text(str(cfg['provider']))}/{scrub_text(str(cfg['model']))} "
             f"({cfg['dimension']}d). "
-            'Run mem_embedding_reset(mode="apply_current") to repair.'
+            f"{fix}"
         )
 
     return out
@@ -665,7 +675,8 @@ async def collect_status_report(app: AppContext) -> dict:
                 "chunks": chunks,
                 "vectors": vectors,
                 "detail": detail,
-                "fix": "uv run mm embedding-reset --mode apply-current",
+                "fix": _embedding_mismatch_config_fix(mismatch)
+                or "uv run mm embedding-reset --mode apply-current",
                 "doc": "docs/guides/configuration.md#reset-flow",
             }
         )
@@ -1654,7 +1665,7 @@ def _save_or_restore(config: Mem2MemConfig, snapshot: _ConfigSectionSnapshot | N
     Timeouts and validation failures become :class:`_PersistRefused` with the
     message ``mem_config`` returns; anything else propagates after the restore.
     """
-    from memtomem.config import save_config_overrides
+    from memtomem.config import UnusableConfigFileError, save_config_overrides
 
     try:
         return save_config_overrides(config, mcp_saved_fields())
@@ -1665,6 +1676,13 @@ def _save_or_restore(config: Mem2MemConfig, snapshot: _ConfigSectionSnapshot | N
             raise _PersistRefused(
                 "Could not persist config: another process is writing "
                 "config.json. Runtime change rolled back; retry in a moment."
+            ) from e
+        if isinstance(e, UnusableConfigFileError):
+            # This process keeps the config it loaded, so after the file is
+            # fixed a save would write its older values over the new ones.
+            raise _PersistRefused(
+                f"Failed to persist config: {e}. Runtime change rolled back. Once the file is "
+                "usable, restart the MCP server before saving again."
             ) from e
         if isinstance(e, ValueError):
             raise _PersistRefused(
@@ -2105,7 +2123,10 @@ async def mem_embedding_reset(
             - "apply_current": Reset DB to current config. DESTRUCTIVE — deletes all vectors, re-index required.
             - "revert_to_stored": Switch runtime embedder to match DB stored values. Non-destructive.
     """
-    from memtomem.config import rejected_embedding_sections
+    from memtomem.config import (
+        incomplete_embedding_identity_reason,
+        rejected_embedding_sections,
+    )
     from memtomem.embedding.identity import embedding_identity_complete, embedding_identity_label
 
     app = await _get_app_initialized(ctx)
@@ -2138,6 +2159,7 @@ async def mem_embedding_reset(
         )
         lines.append(f"  Config max sequence tokens: {config.embedding.max_sequence_tokens}")
         rejected = rejected_embedding_sections(config)
+        incomplete = None if rejected else incomplete_embedding_identity_reason(config)
         if rejected:
             lines.append("\nWarning: Part of the config could not be used!")
             lines.extend(f"  {line}" for line in rejected)
@@ -2145,12 +2167,17 @@ async def mem_embedding_reset(
                 "  The Config lines above are the settings in effect without what is listed here. "
                 "The reset is refused until every file named is fixed and the MCP server restarted."
             )
+        elif incomplete is not None:
+            lines.append("\nWarning: Configured embedding identity is incomplete!")
+            lines.append(f"  {incomplete}")
+            lines.append("  The reset is refused until it is fixed and the MCP server restarted.")
+        blocked = bool(rejected) or incomplete is not None
         if mismatch is None:
-            if not rejected:
+            if not blocked:
                 lines.append("\nNo mismatch — DB and config are in sync.")
         else:
             lines.append("\nWarning: Mismatch detected!")
-            if not rejected:
+            if not blocked:
                 chunks, vectors = await embedding_reset_counts(app.storage)
                 if store_has_nothing_to_reset(chunks, vectors):
                     # #2423: an empty store loses nothing to the reset; saying

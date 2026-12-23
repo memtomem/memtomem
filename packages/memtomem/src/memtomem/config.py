@@ -2360,6 +2360,22 @@ def rejected_embedding_sections(config: object) -> list[str]:
     return lines
 
 
+def incomplete_embedding_identity_reason(config: object) -> str | None:
+    """Return why *config*'s embedding identity is incomplete, or ``None``."""
+    embedding = getattr(config, "embedding", None)
+    if embedding is None:
+        return None
+    from memtomem.embedding.identity import embedding_identity_complete
+
+    provider = getattr(embedding, "provider", None)
+    model = getattr(embedding, "model", None)
+    if embedding_identity_complete(provider, model):
+        return None
+    if not (provider or "").strip():
+        return "Missing embedding.provider."
+    return scrub_text(f"Missing embedding.model for provider {provider!r}.")
+
+
 def embedding_reset_refusal(config: object, *, after_fix: str) -> str | None:
     """Why an embedding reset to *config* must not run, or ``None`` when it may.
 
@@ -2369,15 +2385,26 @@ def embedding_reset_refusal(config: object, *, after_fix: str) -> str | None:
     wrote (#4325, #4336). A missing file is not a failure and does not refuse.
     Any such layer refuses, even when a later one supplied a valid section:
     there is nothing here to compare the effective values with.
+
+    An incomplete effective identity (for example ``openai`` or ``ollama``
+    with an empty ``embedding.model``) is also refused before any vectors are
+    deleted or metadata is overwritten (#4335).
     """
     rejected = rejected_embedding_sections(config)
-    if not rejected:
-        return None
-    return (
-        "Embedding reset refused; no vectors were deleted. Part of the config could not be "
-        f"used, so the embedding settings in effect may not be yours: {'; '.join(rejected)}. "
-        f"Fix each file named here, then {after_fix}."
-    )
+    if rejected:
+        return (
+            "Embedding reset refused; no vectors were deleted. Part of the config could not be "
+            f"used, so the embedding settings in effect may not be yours: {'; '.join(rejected)}. "
+            f"Fix each file named here, then {after_fix}."
+        )
+    incomplete = incomplete_embedding_identity_reason(config)
+    if incomplete is not None:
+        return (
+            f"Embedding reset refused; no vectors were deleted. {incomplete} "
+            "Set it first. If that restores the stored settings, restart any running server and "
+            f"do not reset. Otherwise {after_fix}."
+        )
+    return None
 
 
 def _record_load_diagnostic(
@@ -2512,6 +2539,53 @@ def _read_config_file(
         return _ConfigFileSnapshot(path, data=json.loads(path.read_text(encoding="utf-8")))
     except (OSError, json.JSONDecodeError) as exc:
         return _ConfigFileSnapshot(path, error=exc)
+
+
+class UnusableConfigFileError(ValueError):
+    """config.json exists but a save cannot keep what it holds (#4339)."""
+
+
+def _read_config_for_save(path: Path, config: object) -> dict[str, Any]:
+    """config.json as the base for saving *config*; ``{}`` when it is missing.
+
+    Refuses a file whose content the write would lose: one that cannot be read
+    as a JSON object, or that holds a known section which is not an object.
+    An unknown top-level key is kept as it is, so it does not refuse.
+
+    Also refuses when *config* was loaded while the file was in that state.
+    The file can be usable by now, and saving would replace its values with
+    the ones *config* fell back to. A section that failed validation is not
+    that state: a save may repair it (#2385).
+
+    The message names no directory, because the Web UI shows it.
+    """
+    try:
+        snapshot = _read_config_file(path, optional=True, require_access=True)
+    except (OSError, UnicodeDecodeError) as exc:
+        snapshot = _ConfigFileSnapshot(path, error=exc)
+    reason = snapshot.unusable_reason() if snapshot.exists else None
+    if reason is None and snapshot.exists:
+        broken = [
+            f"[{name}]"
+            for name, value in snapshot.data.items()
+            if name in Mem2MemConfig.model_fields and not isinstance(value, dict)
+        ]
+        if broken:
+            reason = f"{', '.join(broken)} {_NOT_AN_OBJECT}"
+    if reason is not None:
+        raise UnusableConfigFileError(
+            f"{path.name} was left unchanged because it cannot be used: {reason}. "
+            "Fix the file or move it away first"
+        )
+    if any(
+        entry.layer == "config.json" and (entry.section is None or entry.error == _NOT_AN_OBJECT)
+        for entry in getattr(config, "load_diagnostics", ())
+    ):
+        raise UnusableConfigFileError(
+            f"{path.name} was left unchanged because the settings in use were loaded while it "
+            "could not be used. Run the command again, or restart the server"
+        )
+    return snapshot.data if snapshot.exists else {}
 
 
 def _read_config_fragments(
@@ -3914,7 +3988,8 @@ def _migrate_auto_discover_once(config: Mem2MemConfig) -> None:
     # the REPLACE-on-set semantics of the config.json layer would drop the
     # factory default on the next load, and users would lose
     # ``~/.memtomem/memories`` silently.
-    _persist_auto_discover_migration(config_path, list(config.indexing.memory_dirs))
+    if not _persist_auto_discover_migration(config_path, config):
+        return
 
     import logging
 
@@ -3926,15 +4001,17 @@ def _migrate_auto_discover_once(config: Mem2MemConfig) -> None:
     )
 
 
-def _persist_auto_discover_migration(config_path: Path, full_memory_dirs: list[Path]) -> None:
+def _persist_auto_discover_migration(config_path: Path, config: Mem2MemConfig) -> bool:
     """Write the migration result to ``config.json`` atomically.
+
+    Returns whether it was written. A file that cannot be used, a held lock or
+    a failed write is logged and left for the next load to retry.
 
     Persists the *complete* post-migration ``memory_dirs`` list (factory
     default included) and sets ``indexing.auto_discover`` to False so the
     one-shot migration becomes idempotent. Read-merge-write so non-migrated
     sections survive untouched.
     """
-    import json as _json
     import logging
 
     _log = logging.getLogger(__name__)
@@ -3944,27 +4021,14 @@ def _persist_auto_discover_migration(config_path: Path, full_memory_dirs: list[P
     # a 30s stall on every ``mm`` command when another writer holds the lock.
     try:
         with _config_write_lock(config_path, timeout=_MIGRATION_LOCK_BUDGET_S):
-            existing: dict = {}
-            if config_path.exists():
-                try:
-                    existing = _json.loads(config_path.read_text(encoding="utf-8"))
-                except (OSError, _json.JSONDecodeError) as exc:
-                    _log.warning(
-                        "Cannot read %s during auto_discover migration (%s); skipping persist",
-                        config_path,
-                        exc,
-                    )
-                    return
+            try:
+                existing = _read_config_for_save(config_path, config)
+            except UnusableConfigFileError as exc:
+                _log.warning("Skipped saving the auto_discover migration: %s", exc)
+                return False
 
-            if not isinstance(existing, dict):
-                return
-
-            indexing = existing.get("indexing")
-            if not isinstance(indexing, dict):
-                indexing = {}
-                existing["indexing"] = indexing
-
-            indexing["memory_dirs"] = [str(d) for d in full_memory_dirs]
+            indexing = existing.setdefault("indexing", {})
+            indexing["memory_dirs"] = [str(d) for d in config.indexing.memory_dirs]
             indexing["auto_discover"] = False
 
             _relativize_config_paths_in_place(existing)
@@ -3974,12 +4038,15 @@ def _persist_auto_discover_migration(config_path: Path, full_memory_dirs: list[P
                 _log.warning(
                     "Failed to persist auto_discover migration to %s: %s", config_path, exc
                 )
+                return False
     except TimeoutError:
         _log.warning(
             "auto_discover migration could not lock %s (another writer holds it); "
             "skipping this run, will retry next config load",
             config_path,
         )
+        return False
+    return True
 
 
 # Fields that ``save_config_overrides`` persists but ``MUTABLE_FIELDS`` does
@@ -4253,7 +4320,9 @@ def save_config_overrides(
       the fragment stays the source of truth).
 
     Uses **read-merge-write** so non-mutable keys (init-only settings like
-    ``embedding.provider``, ``storage.sqlite_path``) carry across saves.
+    ``embedding.provider``, ``storage.sqlite_path``) carry across saves. Raises
+    :class:`UnusableConfigFileError` and writes nothing when the existing file
+    cannot be merged into (#4339).
 
     The saved identity and comparison baseline share file snapshots captured
     under the write lock. This serializes them with cooperating config.json
@@ -4271,10 +4340,6 @@ def save_config_overrides(
     except ValidationError as e:
         raise ValueError(validation_error_message(e))
 
-    import json as _json
-    import logging
-
-    _log = logging.getLogger(__name__)
     base_fields: dict[str, set[str]] = mutable_fields or MUTABLE_FIELDS
     from memtomem.config_signature import _build_config, rebase_embedding
     from memtomem.embedding.profiles import fill_e5_defaults
@@ -4287,13 +4352,7 @@ def save_config_overrides(
     # already run under an in-process asyncio lock and wrap this in their own
     # timeout; the file lock's TimeoutError surfaces there as a 503.
     with _config_write_lock(path):
-        existing: dict = {}
-        if path.exists():
-            try:
-                existing = _json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, _json.JSONDecodeError) as exc:
-                _log.warning("Cannot read existing config at %s: %s — overwriting", path, exc)
-
+        existing = _read_config_for_save(path, config)
         before = copy.deepcopy(existing)
 
         # Resolve both comparison inputs from this locked file generation.
@@ -4335,8 +4394,6 @@ def save_config_overrides(
             )
 
             section_data: dict[str, object] = existing.get(section_name, {})
-            if not isinstance(section_data, dict):
-                section_data = {}
 
             for key in keys:
                 live_val = getattr(live_section, key, None)
