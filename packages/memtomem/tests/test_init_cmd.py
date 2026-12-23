@@ -4944,6 +4944,7 @@ class TestPreservedSummary:
         assert "Preserved from existing config" in out
         assert "[!] mmr.enabled = true" in out
         assert "built-in default: false" in out
+        assert "mmr.enabled=false" not in out  # removing a key may not restore the default
 
     def test_preserved_default_not_shown(
         self,
@@ -5039,6 +5040,117 @@ class TestPreservedSummary:
         assert data["embedding"]["provider"] == "none"
 
 
+# One non-default value for each key in ``_FRESH_PRESERVE_KEYS``.
+_FRESH_PRESERVE_CASES: list[tuple[str, object]] = [
+    # Credentials
+    ("embedding.api_key", "sk-test-xxx"),
+    ("rerank.api_key", "voyage-xxx"),
+    ("llm.api_key", "anthropic-xxx"),
+    ("webhook.secret", "hmac-secret"),
+    ("session_trace.langfuse_public_key", "pk-lf-xxx"),
+    ("session_trace.langfuse_secret_key", "sk-lf-xxx"),
+    # Endpoints
+    ("embedding.base_url", "https://my-openai-proxy/v1"),
+    ("llm.base_url", "http://my-llm:8080"),
+    ("webhook.url", "https://ops.example.com/hook"),
+    ("webhook.proxy", "http://proxy.example.com:3128"),
+    ("session_trace.langfuse_host", "https://langfuse.example.com"),
+    # Egress policy
+    ("webhook.allow_private_hosts", True),
+    # Write-protection & masking boundaries
+    ("indexing.read_only_memory_dirs", ["~/vault"]),
+    ("indexing.index_masking_manifest_path", "~/masking-manifest.json"),
+    # User-curated lists / rules
+    ("indexing.exclude_patterns", ["*.tmp", "node_modules/"]),
+    ("indexing.project_memory_dirs", ["~/work/repo/.memtomem/memories"]),
+    ("indexing.retain_missing_dirs", ["~/.claude/plans"]),
+    ("indexing.supported_extensions", [".rst", ".org"]),
+    (
+        "namespace.rules",
+        [{"path_glob": "work/**", "namespace": "work"}],
+    ),
+    ("search.system_namespace_prefixes", ["__system__:"]),
+    ("webhook.events", ["add"]),
+]
+
+
+def _canonical_secret_keys() -> list[str]:
+    from memtomem.cli.init_cmd import _flatten_config
+    from memtomem.config import Mem2MemConfig
+    from memtomem.secret_masking import is_secret_key
+
+    defaults = _flatten_config(Mem2MemConfig.without_environment().model_dump(mode="json"))
+    keys = {key for key in defaults if is_secret_key(key.rsplit(".", 1)[-1])}
+    assert {"embedding.api_key", "webhook.secret", "session_trace.langfuse_secret_key"} <= keys
+    return sorted(keys)
+
+
+class TestSummaryMasksSecrets:
+    """The ``mm init`` summary never shows a stored credential (#4372)."""
+
+    @pytest.mark.parametrize("fresh", [False, True])
+    def test_canonical_secrets_are_kept_but_not_shown(
+        self,
+        fresh: bool,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        from click import unstyle
+
+        from memtomem.cli.init_cmd import _write_config_and_summary
+
+        keys = _canonical_secret_keys()
+        seed: dict = {}
+        for i, key in enumerate(keys):
+            section, field = key.split(".")
+            seed.setdefault(section, {})[field] = f"SENTINEL-{i}"
+        set_home(monkeypatch, tmp_path)
+        config_path = tmp_path / ".memtomem" / "config.json"
+        config_path.parent.mkdir()
+        config_path.write_text(json.dumps(seed), encoding="utf-8")
+
+        _write_config_and_summary(_make_init_state(tmp_path), tmp_path, fresh=fresh)
+
+        captured = capsys.readouterr()
+        assert "SENTINEL" not in captured.out + captured.err
+        saved = json.loads(config_path.read_text(encoding="utf-8"))
+        for section, fields in seed.items():
+            assert fields.items() <= saved[section].items()
+        if not fresh:  # --fresh prints only what it removed
+            lines = unstyle(captured.out).splitlines()
+            for key in keys:
+                assert f"    [!] {key} = ***   (built-in default: )" in lines
+
+    def test_secrets_in_custom_settings_are_not_shown(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Under a secret key, and inside a list, where the flat key is ordinary."""
+        from click import unstyle
+
+        from memtomem.cli.init_cmd import _write_config_and_summary
+
+        set_home(monkeypatch, tmp_path)
+        config_path = tmp_path / ".memtomem" / "config.json"
+        config_path.parent.mkdir()
+        custom = {
+            "secret": {"value": "SENTINEL-1"},
+            "hosts": [{"name": "a", "api_key": "SENTINEL-2"}],
+        }
+        config_path.write_text(json.dumps({"custom": custom}), encoding="utf-8")
+
+        _write_config_and_summary(_make_init_state(tmp_path), tmp_path)
+
+        out = unstyle(capsys.readouterr().out)
+        assert "SENTINEL" not in out
+        assert "[!] custom.secret.value = ***" in out
+        assert '[!] custom.hosts = [{"name": "a", "api_key": "***"}]' in out
+        assert json.loads(config_path.read_text(encoding="utf-8"))["custom"] == custom
+
+
 class TestFreshFlag:
     """``mm init --fresh`` drops wizard-untouched canonical leftovers
     instead of merely flagging them in the Preserved block.
@@ -5059,7 +5171,7 @@ class TestFreshFlag:
         """Seed ``mmr.enabled=true`` (non-default, wizard-untouched) and run
         ``--fresh``: the key disappears, the section is pruned, a backup is
         written, and the Reset block names the change in
-        ``before → after (default)`` form."""
+        ``value (built-in default: default)`` form."""
         from click import unstyle
 
         from memtomem.cli.init_cmd import _write_config_and_summary
@@ -5087,45 +5199,50 @@ class TestFreshFlag:
         assert len(backups) == 1, f"expected one backup, got {backups}"
 
         out = unstyle(capsys.readouterr().out)
-        assert "Reset to default" in out
-        assert "[-] mmr.enabled: true → false (default)" in out
+        assert "Removed from config.json" in out
+        assert "[-] mmr.enabled = true   (built-in default: false)" in out
         assert f"Backup saved to: {backups[0]}" in out
         assert "restart it to pick up the new config" in out
 
-    @pytest.mark.parametrize(
-        "key,value",
-        [
-            # Credentials
-            ("embedding.api_key", "sk-test-xxx"),
-            ("rerank.api_key", "voyage-xxx"),
-            ("llm.api_key", "anthropic-xxx"),
-            ("webhook.secret", "hmac-secret"),
-            ("session_trace.langfuse_public_key", "pk-lf-xxx"),
-            ("session_trace.langfuse_secret_key", "sk-lf-xxx"),
-            # Endpoints
-            ("embedding.base_url", "https://my-openai-proxy/v1"),
-            ("llm.base_url", "http://my-llm:8080"),
-            ("webhook.url", "https://ops.example.com/hook"),
-            ("webhook.proxy", "http://proxy.example.com:3128"),
-            ("session_trace.langfuse_host", "https://langfuse.example.com"),
-            # Egress policy
-            ("webhook.allow_private_hosts", True),
-            # Write-protection & masking boundaries
-            ("indexing.read_only_memory_dirs", ["~/vault"]),
-            ("indexing.index_masking_manifest_path", "~/masking-manifest.json"),
-            # User-curated lists / rules
-            ("indexing.exclude_patterns", ["*.tmp", "node_modules/"]),
-            ("indexing.project_memory_dirs", ["~/work/repo/.memtomem/memories"]),
-            ("indexing.retain_missing_dirs", ["~/.claude/plans"]),
-            ("indexing.supported_extensions", [".rst", ".org"]),
-            (
-                "namespace.rules",
-                [{"path_glob": "work/**", "namespace": "work"}],
-            ),
-            ("search.system_namespace_prefixes", ["__system__:"]),
-            ("webhook.events", ["add"]),
-        ],
-    )
+    def test_every_preserved_key_has_a_case(self) -> None:
+        from memtomem.cli.init_cmd import _FRESH_PRESERVE_KEYS
+
+        assert {key for key, _ in _FRESH_PRESERVE_CASES} == _FRESH_PRESERVE_KEYS
+
+    def test_every_canonical_secret_is_preserved(self) -> None:
+        from memtomem.cli.init_cmd import _FRESH_PRESERVE_KEYS
+
+        assert set(_canonical_secret_keys()) <= _FRESH_PRESERVE_KEYS
+
+    def test_removed_value_is_not_reported_as_the_default(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """``config.d`` can set a removed key, so the default is not its new value."""
+        from click import unstyle
+
+        from memtomem.cli.init_cmd import _write_config_and_summary
+        from memtomem.config_signature import build_fresh_config
+
+        set_home(monkeypatch, tmp_path)
+        config_dir = tmp_path / ".memtomem"
+        (config_dir / "config.d").mkdir(parents=True)
+        (config_dir / "config.json").write_text(
+            json.dumps({"mmr": {"lambda_param": 0.9}}), encoding="utf-8"
+        )
+        (config_dir / "config.d" / "a.json").write_text(
+            json.dumps({"mmr": {"lambda_param": 0.3}}), encoding="utf-8"
+        )
+
+        _write_config_and_summary(_make_init_state(tmp_path), tmp_path, fresh=True)
+
+        out = unstyle(capsys.readouterr().out)
+        assert "    [-] mmr.lambda_param = 0.9   (built-in default: 0.7)" in out.splitlines()
+        assert build_fresh_config(migrate=False).mmr.lambda_param == 0.3
+
+    @pytest.mark.parametrize("key,value", _FRESH_PRESERVE_CASES)
     def test_fresh_preserves_user_data_keys(
         self,
         key: str,
@@ -5134,9 +5251,7 @@ class TestFreshFlag:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Each key in ``_FRESH_PRESERVE_KEYS`` must survive ``--fresh`` even
-        when it's non-default and wizard-untouched. This is the structural
-        guard tying the parametrize list to the preserve-list constant —
-        adding a new key to one without the other will fail this test."""
+        when it's non-default and wizard-untouched."""
         from memtomem.cli.init_cmd import _write_config_and_summary
 
         set_home(monkeypatch, tmp_path)
@@ -5281,7 +5396,7 @@ class TestFreshFlag:
 
         out = unstyle(capsys.readouterr().out)
         assert "no wizard-untouched leftovers to reset" in out
-        assert "Reset to default" not in out
+        assert "Removed from config.json" not in out
 
     def test_fresh_with_non_interactive(
         self,
@@ -5320,7 +5435,7 @@ class TestFreshFlag:
         assert result.exit_code == 0, result.output
 
         out = unstyle(result.output)
-        assert "Reset to default" in out
+        assert "Removed from config.json" in out
         assert "Setup complete!" in out  # Phase 1 summary still emitted
 
         data = json.loads(config_path.read_text(encoding="utf-8"))
