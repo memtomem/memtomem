@@ -32,6 +32,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Added
 
+- **`mm memory doctor` reports what a rebuild from the files would not restore (#4343).**
+  `rebuild_namespace` lists the files stored in a namespace that `mm index` into an empty database
+  would not give them, with both names. `db_only_state` counts working state that is in no file:
+  access and use counts, importance scores, cross-reference edges, policy summaries, sessions,
+  schedules and memory policies. Both are informational and do not change the exit code.
+
 - **`embeddinggemma-2` can be selected as a local ONNX embedding model.** It is multilingual,
   Apache-2.0 licensed and a ~1.1 GB download, about half of `bge-m3`; it uses about 2 GB of
   memory while loaded. Choose it in `mm init` or set `embedding.model=embeddinggemma-2`
@@ -82,6 +88,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   still ends a `--non-interactive` run before the save. The check does not run when an
   environment variable sets the provider, model or dimension, and it does not open a relative
   tokenizer or artifact path, or any tokenizer file when `tokenizers` is not installed.
+
+- **`mm memory doctor` no longer writes text the redaction guard refuses to the debug log.** For a
+  file with a key spelled with escapes (`api\u005fkey`) in malformed YAML, the parser error in the
+  DEBUG log quoted the line. The doctor now silences that log with the same scan the guard uses.
+
+- **`mm memory doctor` no longer stops when a registered project directory is a symlink loop.** It
+  exited with an error as soon as an indexed file lay in a `.memtomem/memories` directory. It now
+  skips the staleness and namespace checks for that file and finishes the report. A file whose chunks are deleted
+  while the report runs is now counted under `db_coverage` and not also under `cold_candidate`.
 
 - **An embedding reset also refuses when a config file could not be used at all (#4336).** When the
   configuration was loaded with a `config.json` or `config.d` file that is unreadable, is not valid

@@ -69,6 +69,13 @@ Checks (per configured ``memory_dir``):
   ordinary ``stale_index`` instead, which is why the routing asks
   ``IndexEngine.preview_redaction_decision`` rather than scanning here. Hit
   counts only; matched bytes are never shown.
+* **rebuild_namespace** — indexed files whose stored namespace is not the one an
+  index pass into an empty database would give them (a namespace moved in the
+  database, or named by the caller). The engine answers that
+  (``IndexEngine.rebuild_namespace_for``). A file such a pass would write no
+  rows for is not listed. Informational.
+* **db_only_state** — store-wide counts of working state no file holds
+  (``_DB_ONLY_STATE``), printed as a ``(database)`` note. Informational.
 * **stale_source** — DB chunks whose ``source_file`` is gone from disk and
   have not yet entered a visibility hold.
 * **archived_source** — DB chunks whose ``source_file`` is gone from disk
@@ -158,6 +165,7 @@ from memtomem.storage.sqlite_helpers import sqlite_file_uri
 
 if TYPE_CHECKING:
     from memtomem.config import Mem2MemConfig
+    from memtomem.models import Chunk
 
 # ── Index-file budget ───────────────────────────────────────────────
 # Hot-cache ceiling for an agent-managed index file (``MEMORY.md``). The
@@ -1302,25 +1310,25 @@ def _read_source_state(
     return state
 
 
-def _confirm_stale(
-    engine: object,
-    state: dict[str, tuple[str, tuple[str, ...], int, int, tuple[str, ...], _Validity]],
-    path: Path,
-) -> tuple[Literal["stale", "fresh", "skip"], str]:
-    """Do this file's chunks still describe what is on disk?
+@dataclass(frozen=True)
+class _Rechunked:
+    """What the file gives now. See :func:`_rechunk`."""
 
-    Re-runs the indexer's own chunk pipeline (``IndexEngine.chunk_content``)
-    and diffs as ``index_file`` does — on content hash and heading hierarchy,
-    plus the line ranges a re-index refreshes for hash-matched chunks.
-    Deciding on the *diff* rather than on timestamps is what makes the finding
-    actionable in both directions: a file whose bytes moved but whose chunks
-    still match (a ``touch``, an identical re-save) is not reported, because
-    re-indexing it would be a no-op; and a genuinely changed file is reported
-    no matter what its timestamps say.
+    chunks: list[Chunk] | None  # ``None``: could not be read or chunked
+    decision: str
 
-    Returns the verdict and the *guard's* decision for the content
+    @property
+    def writes_rows(self) -> bool:
+        """Whether an ordinary index pass over the file stores any chunk."""
+        return bool(self.chunks) and self.decision in ("pass", "exempted")
+
+
+def _rechunk(engine: object, path: Path) -> _Rechunked:
+    """Run the indexer's own guard preview and chunk pipeline over ``path``.
+
+    Returns the chunks and the *guard's* decision for the content
     (``"pass"`` / ``"blocked"`` / ``"blocked_project_shared"`` / ``"exempted"``).
-    Only that label crosses back out — the matched bytes never leave this frame.
+    The chunks stay inside this module's checks; no report quotes them.
 
     The decision comes from ``IndexEngine.preview_redaction_decision`` rather
     than a bare ``privacy.scan`` here (#2076): the question this report needs
@@ -1343,22 +1351,27 @@ def _confirm_stale(
     import logging as _logging
 
     from memtomem import privacy
-    from memtomem.indexing.differ import compute_diff
+    from memtomem.errors import ProjectDirUnavailable
 
     content = _read_indexable_content(path)
     if content is None:
-        # Unreadable: there is no content to adjudicate. The ``skip`` verdict
-        # already short-circuits the caller before it looks at the decision,
-        # so pair it with the guard's no-hit answer rather than inventing a
-        # fifth label the routing would have to know about.
-        return "skip", "pass"
-    decision = engine.preview_redaction_decision(path, content)  # type: ignore[attr-defined]
+        # Unreadable: there is no content to adjudicate. Every caller looks at
+        # the missing chunks first, so pair them with the guard's no-hit answer
+        # rather than inventing a fifth label the routing would have to know.
+        return _Rechunked(None, "pass")
+    try:
+        decision = engine.preview_redaction_decision(path, content)  # type: ignore[attr-defined]
+    except ProjectDirUnavailable:
+        # The file's scope cannot be told, so neither can the guard's answer.
+        # An index pass refuses the file; one such file must not end the report.
+        return _Rechunked(None, "pass")
     # The mute below is keyed on the *scan*, not the decision: an exempted
     # file still carries hit-shaped bytes, and a chunker that fails to parse
     # it would quote the offending line into the log all the same.
-    has_redaction_hits = bool(privacy.scan(content))
+    # The guard's own scan: a key it reads through an escape is quoted as well.
+    has_redaction_hits = bool(privacy.scan_with_escape_views(content))
     # A file the guard admits verbatim must be chunked verbatim, or the hashes
-    # this diff compares are the masked projection's and every declared-
+    # the staleness diff compares are the masked projection's and every declared-
     # exemption file reads as permanently stale. ``force_unsafe`` is not
     # knowable from here — it is a per-run valve, not a property of the file —
     # so a file last indexed through that valve can still read as stale.
@@ -1378,7 +1391,30 @@ def _confirm_stale(
                 path, content, exempt=exempt
             )
     except Exception:  # pragma: no cover - defensive: a chunker crash is not a finding
-        return "skip", decision
+        return _Rechunked(None, decision)
+    return _Rechunked(new_chunks, decision)
+
+
+def _confirm_stale(
+    state: dict[str, tuple[str, tuple[str, ...], int, int, tuple[str, ...], _Validity]],
+    rechunked: _Rechunked,
+) -> Literal["stale", "fresh", "skip"]:
+    """Do this file's stored chunks still describe what is on disk?
+
+    Diffs the chunks the file gives now (:func:`_rechunk`) as ``index_file``
+    does — on content hash and heading hierarchy, plus the line ranges a
+    re-index refreshes for hash-matched chunks.
+    Deciding on the *diff* rather than on timestamps is what makes the finding
+    actionable in both directions: a file whose bytes moved but whose chunks
+    still match (a ``touch``, an identical re-save) is not reported, because
+    re-indexing it would be a no-op; and a genuinely changed file is reported
+    no matter what its timestamps say.
+    """
+    from memtomem.indexing.differ import compute_diff
+
+    new_chunks = rechunked.chunks
+    if new_chunks is None:
+        return "skip"
     try:
         diff = compute_diff(
             {cid: (st[0], st[1], st[4], st[5][0], st[5][1]) for cid, st in state.items()},
@@ -1388,13 +1424,13 @@ def _confirm_stale(
         # A chunk id that isn't a UUID is corrupt storage state, which other
         # tooling owns; a read-only diagnostic must not crash on it, and
         # "can't tell" is the honest verdict rather than a false finding.
-        return "skip", decision
+        return "skip"
     if diff.to_upsert or diff.to_delete or diff.metadata_only:
         # ``metadata_only`` is drift a re-index does clear: the chunk text is
         # identical but a column the search reads moved — its ``> tags: [...]``
         # blockquote (#2124) or the file's frontmatter validity window (#2140),
         # both stamped on from outside the text the hash covers.
-        return "stale", decision
+        return "stale"
     # Hash-matched chunks whose *position* moved are drift too. ``compute_diff``
     # calls them unchanged (it matches on content), but a re-index writes their
     # refreshed ranges via ``update_chunk_line_ranges``, and retrieval reads
@@ -1407,8 +1443,122 @@ def _confirm_stale(
         if persisted is None:
             continue
         if (persisted[2], persisted[3]) != (chunk.metadata.start_line, chunk.metadata.end_line):
-            return "stale", decision
-    return "fresh", decision
+            return "stale"
+    return "fresh"
+
+
+# ── What a rebuild would not bring back ─────────────────────────────
+
+
+def _read_dir_namespaces(db_path: Path, dir_key: str) -> dict[str, set[str]] | None:
+    """``{source_file: stored namespaces}`` under one dir; ``None`` if unreadable."""
+    from memtomem.indexing.engine import norm_dir_prefix
+
+    conn = _open_readonly_db(db_path)
+    if conn is None:
+        return None
+    prefix = norm_dir_prefix(Path(dir_key))
+    try:
+        rows = conn.execute(
+            "SELECT DISTINCT source_file, namespace FROM chunks WHERE substr(source_file, 1, ?) = ?",
+            (len(prefix), prefix),
+        ).fetchall()
+    except sqlite3.DatabaseError:
+        return None
+    finally:
+        conn.close()
+    namespaces: dict[str, set[str]] = {}
+    for source_file, namespace in rows:
+        namespaces.setdefault(source_file, set()).add(namespace)
+    return namespaces
+
+
+def _rebuild_namespace(
+    engine: object,
+    path: Path,
+    source_key: str,
+    writes_rows: bool,
+    resolved_roots: frozenset[Path],
+) -> str | None:
+    """The namespace a rebuild gives ``path``, or ``None`` if it writes no row for it.
+
+    Judged on the resolved file, as the indexer does: a ``.md`` link to an
+    excluded file, or to one with a suffix no chunker takes, gets no rows.
+    ``writes_rows`` is the answer for ``path`` as discovered
+    (:class:`_Rechunked`) and holds when that is the same path.
+    """
+    from memtomem.indexing.engine import _decision_path
+    from memtomem.storage.sqlite_helpers import fold_path_form, same_resolution
+
+    target = _decision_path(path)
+    if fold_path_form(str(target)) != source_key:
+        return None  # relinked since discovery: the rows are another file's
+    if not same_resolution(target, path):
+        if not engine.discover_indexable_files(target):  # type: ignore[attr-defined]
+            return None
+        writes_rows = _rechunk(engine, target).writes_rows
+    if not writes_rows:
+        return None
+    namespace: str = engine.rebuild_namespace_for(  # type: ignore[attr-defined]
+        target, resolved_roots=resolved_roots
+    )
+    return namespace
+
+
+# What ``db_only_state`` counts: stored facts, not who wrote them. A chosen
+# list, not every database-only table. A query gives one count, or one per
+# kind, which the JSON item breaks down. ``reference.md`` ("What a rebuild
+# restores") uses the same labels.
+_DB_ONLY_STATE: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    ("chunks with access counts", "SELECT COUNT(*) FROM chunks WHERE access_count > 0", ()),
+    ("chunks with use counts", "SELECT COUNT(*) FROM chunks WHERE use_count > 0", ()),
+    (
+        "chunks with importance scores",
+        "SELECT COUNT(*) FROM chunks WHERE importance_score != 0.0",
+        (),
+    ),
+    (
+        "cross-reference edges",
+        "SELECT relation_type, COUNT(*) FROM chunk_relations"
+        " GROUP BY relation_type ORDER BY relation_type",
+        (),
+    ),
+    (
+        "policy summaries",
+        "SELECT COUNT(*) FROM chunks WHERE origin = ?",
+        (ORIGIN_CONSOLIDATION_POLICY,),
+    ),
+    ("sessions", "SELECT COUNT(*) FROM sessions", ()),
+    ("schedules", "SELECT COUNT(*) FROM schedules", ()),
+    ("memory policies", "SELECT COUNT(*) FROM memory_policies", ()),
+)
+
+
+def _read_db_only_state(db_path: Path) -> tuple[list[tuple[str, int, str]], list[str]]:
+    """``(non-zero counts with their breakdown, labels that could not be read)``, from one snapshot.
+
+    A table or column an older store lacks is named, not counted as zero.
+    """
+    conn = _open_readonly_db(db_path)
+    if conn is None:
+        return [], [label for label, _, _ in _DB_ONLY_STATE]
+    counts: list[tuple[str, int, str]] = []
+    unread: list[str] = []
+    try:
+        conn.execute("BEGIN")
+        for label, sql, params in _DB_ONLY_STATE:
+            try:
+                rows = conn.execute(sql, params).fetchall()
+            except sqlite3.DatabaseError:
+                unread.append(label)
+                continue
+            count = sum(int(row[-1]) for row in rows)
+            if count:
+                kinds = ", ".join(f"{row[0]}: {row[1]}" for row in rows if len(row) > 1)
+                counts.append((label, count, f" ({kinds})" if kinds else ""))
+    finally:
+        conn.close()
+    return counts, unread
 
 
 # ── Frontmatter: can a YAML reader read it? ─────────────────────────
@@ -1549,6 +1699,19 @@ def _check_frontmatter(report: DirReport, root: Path, files: Sequence[Path]) -> 
 # ── Analysis ────────────────────────────────────────────────────────
 
 
+def _label(path: Path, root: Path) -> str:
+    """Name a file the way its remediation has to be typed.
+
+    A bare basename is ambiguous under a recursive root holding ``a/note.md``
+    and ``b/note.md``, and the findings hand the reader a per-file command to
+    run.
+    """
+    try:
+        return str(path.relative_to(root))
+    except ValueError:  # pragma: no cover - ownership already checked
+        return path.name
+
+
 def _analyze_dir(
     *,
     dir_path: Path,
@@ -1623,64 +1786,78 @@ def _analyze_dir(
     # a whole memory dir costs ~0.5 ms/file, which a diagnostic that already
     # walks the tree can afford (#2078).
     covered = sorted((disk_norm[k], k) for k in disk_norm.keys() & db_norm.keys())
-    stale_ok: list[str] = []
-    stale_blocked: list[str] = []
+    drifted: dict[str, tuple[str, bool]] = {}  # key: (label, whether the guard refuses it)
     # Sources the re-confirm found emptied while we ran: no longer stale, but
     # no longer covered either, so the coverage check below has to hear about
     # them. Reporting neither would leave the run silent about a file that lost
     # every chunk mid-report.
     emptied: set[str] = set()
+    moved: list[str] = []
     if covered:
-        states = _read_chunk_states(Path(config.storage.sqlite_path), dir_key)
-        if states is not None:
-            for candidate_path, key in covered:
-                state = states.get(key)
-                if not state:
+        db_path = Path(config.storage.sqlite_path)
+        states = _read_chunk_states(db_path, dir_key) or {}
+        writes_rows: dict[str, bool] = {}
+        for candidate_path, key in covered:
+            state = states.get(key)
+            rechunked = _rechunk(engine, candidate_path)
+            writes_rows[key] = rechunked.writes_rows
+            if not state or _confirm_stale(state, rechunked) != "stale":
+                continue
+            # The per-dir snapshot above was taken before this file was
+            # read, and the fs watcher indexes in the background: a re-index
+            # landing in between would make a now-fresh file look stale.
+            # Re-read this one source and re-decide against it. Only stale
+            # files pay for this, and reporting drift that a running server
+            # already fixed is the one failure a report-only tool can't
+            # explain away.
+            fresh_state = _read_source_state(db_path, key)
+            if fresh_state is not None and not fresh_state:
+                # The source lost every chunk while we ran. It is not stale
+                # any more, it is uncovered — hand it to ``db_coverage``.
+                emptied.add(key)
+                continue
+            if fresh_state is not None and fresh_state != state:
+                rechunked = _rechunk(engine, candidate_path)
+                writes_rows[key] = rechunked.writes_rows
+                if _confirm_stale(fresh_state, rechunked) != "stale":
                     continue
-                verdict, redaction_decision = _confirm_stale(engine, state, candidate_path)
-                if verdict != "stale":
-                    continue
-                # The per-dir snapshot above was taken before this file was
-                # read, and the fs watcher indexes in the background: a re-index
-                # landing in between would make a now-fresh file look stale.
-                # Re-read this one source and re-decide against it. Only stale
-                # files pay for this, and reporting drift that a running server
-                # already fixed is the one failure a report-only tool can't
-                # explain away.
-                fresh_state = _read_source_state(Path(config.storage.sqlite_path), key)
-                if fresh_state is not None and not fresh_state:
-                    # The source lost every chunk while we ran. It is not stale
-                    # any more, it is uncovered — hand it to ``db_coverage``.
-                    emptied.add(key)
-                    continue
-                if fresh_state is not None and fresh_state != state:
-                    verdict, redaction_decision = _confirm_stale(
-                        engine, fresh_state, candidate_path
-                    )
-                    if verdict != "stale":
-                        continue
-                # ``fresh_state is None`` means the re-read itself failed
-                # (transient lock, DB yanked). The confirmed verdict above
-                # stands: a failed second look is not evidence of freshness,
-                # and dropping the finding would hide real drift behind a blip.
-                # A file the redaction guard would refuse is stale *and*
-                # unfixable by `mm index` — it gets skipped again — so it
-                # needs its own remediation, not advice that cannot work.
-                # Name the file the way its remediation has to be typed: a
-                # bare basename is ambiguous under a recursive root holding
-                # ``a/note.md`` and ``b/note.md``, and both findings hand the
-                # reader a per-file command to run.
-                try:
-                    label = str(candidate_path.relative_to(resolved_dir))
-                except ValueError:  # pragma: no cover - ownership already checked
-                    label = candidate_path.name
-                if redaction_decision in ("blocked", "blocked_project_shared"):
-                    stale_blocked.append(label)
-                else:
-                    # ``exempted`` belongs with the ordinary stale files: the
-                    # file declares an exemption the guard honours, so a plain
-                    # ``mm index <file>`` does clear it.
-                    stale_ok.append(label)
+            # ``fresh_state is None`` means the re-read itself failed
+            # (transient lock, DB yanked). The confirmed verdict above
+            # stands: a failed second look is not evidence of freshness,
+            # and dropping the finding would hide real drift behind a blip.
+            # A file the redaction guard would refuse is stale *and*
+            # unfixable by `mm index` — it gets skipped again — so it
+            # needs its own remediation, not advice that cannot work.
+            # ``exempted`` belongs with the ordinary stale files: the file
+            # declares an exemption the guard honours, so a plain
+            # ``mm index <file>`` does clear it.
+            blocked = rechunked.decision in ("blocked", "blocked_project_shared")
+            drifted[key] = (_label(candidate_path, resolved_dir), blocked)
+
+        # 1b. rebuild_namespace. The namespaces are read once, after the loop,
+        # so each is compared with the last look at its file. A source either
+        # read found emptied is left to ``db_coverage``.
+        namespaces = _read_dir_namespaces(db_path, dir_key)
+        resolved_roots = frozenset(
+            resolve_path(Path(d).expanduser()) for d in config.indexing.all_index_roots()
+        )
+        for candidate_path, key in covered:
+            # Rows under an older spelling of the key are not in that read.
+            if namespaces is None or str(db_norm[key][0]) != key:
+                continue
+            stored = namespaces.get(key)
+            if not stored or key in emptied:
+                emptied.add(key)
+                continue
+            rebuilt = _rebuild_namespace(
+                engine, candidate_path, key, writes_rows[key], resolved_roots
+            )
+            if rebuilt is not None and stored != {rebuilt}:
+                names = ", ".join(sorted(stored))
+                moved.append(f"{_label(candidate_path, resolved_dir)}: {names} -> {rebuilt}")
+    still_drifted = [entry for key, entry in drifted.items() if key not in emptied]
+    stale_ok = [label for label, blocked in still_drifted if not blocked]
+    stale_blocked = [label for label, blocked in still_drifted if blocked]
     if stale_ok:
         report.findings.append(
             Finding(
@@ -1720,6 +1897,20 @@ def _analyze_dir(
                     f"for project_shared files; {_REINDEX_TAG_NOTE})"
                 ),
                 items=stale_blocked,
+            )
+        )
+
+    if moved:
+        report.findings.append(
+            Finding(
+                check="rebuild_namespace",
+                severity="info",
+                summary=(
+                    f"{len(moved)} file(s) hold a namespace a rebuild would not give "
+                    "them — `mm index <dir>` into an empty database, with the current "
+                    "configuration, takes it from the file's name or the path rules"
+                ),
+                items=moved,
             )
         )
 
@@ -1839,7 +2030,11 @@ def _analyze_dir(
     cold = [
         (row[0], row[1])  # (path, chunk_count)
         for k, row in db_norm.items()
-        if k in disk_norm and k not in (held_sources or set()) and row[3] == 0 and row[2] is None
+        if k in disk_norm
+        and k not in emptied
+        and k not in (held_sources or set())
+        and row[3] == 0
+        and row[2] is None
     ]
     if cold:
         cold.sort(key=lambda pc: (-pc[1], str(pc[0])))
@@ -2063,10 +2258,10 @@ def _gather_reports(
     """Read DB signals read-only, bucket by owning dir, analyze each inspected dir.
 
     Fully synchronous, and read-only throughout: the store-wide aggregate in
-    :func:`_read_source_signals` plus the per-dir chunk-state query the
-    staleness check runs (:func:`_read_chunk_states`), both over ``mode=ro``
-    connections. Discovery is a sync disk walk — no embedder, no async storage
-    backend, no writes.
+    :func:`_read_source_signals`, the ``db_only_state`` counts, and the per-dir
+    chunk-state and namespace queries, all over ``mode=ro`` connections.
+    Discovery is a sync disk walk — no embedder, no async storage backend, no
+    writes.
     """
     from collections import defaultdict
 
@@ -2122,6 +2317,25 @@ def _gather_reports(
             )
         )
         reports.append(db_report)
+    else:
+        counts, unread = _read_db_only_state(Path(config.storage.sqlite_path))
+        if counts or unread:
+            # The human output prints a note's summary only, so the counts go there.
+            entries = [f"{label}: {count}" for label, count, _ in counts]
+            not_read = f" (not read: {', '.join(unread)})" if unread else ""
+            state_report = _note_report("(database)")
+            state_report.findings.append(
+                Finding(
+                    check="db_only_state",
+                    severity="info",
+                    summary=(
+                        "working state that is in no file, so a rebuild starts it over — "
+                        f"{', '.join(entries) or 'none counted'}{not_read}"
+                    ),
+                    items=[f"{label}: {count}{kinds}" for label, count, kinds in counts],
+                )
+            )
+            reports.append(state_report)
 
     if unowned:
         # Top-level info: chunks attributed to no configured memory_dir
@@ -2167,6 +2381,8 @@ def _severity_totals(reports: list[DirReport]) -> dict[str, int]:
 
 
 def _emit_human(reports: list[DirReport]) -> None:
+    from memtomem._runtime_paths import scrub_text
+
     for r in reports:
         if _is_note(r):
             for f in r.findings:
@@ -2187,7 +2403,7 @@ def _emit_human(reports: list[DirReport]) -> None:
         for f in r.findings:
             click.secho(f"  {_GLYPH[f.severity]} {f.summary}", fg=_COLOR[f.severity])
             for item in f.items[:_SAMPLE_LIMIT]:
-                click.echo(f"      - {item}")
+                click.echo(f"      - {scrub_text(item)}")
             if f.count > _SAMPLE_LIMIT:
                 click.echo(f"      … and {f.count - _SAMPLE_LIMIT} more")
 
