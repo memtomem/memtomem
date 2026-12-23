@@ -1274,7 +1274,7 @@ If retrieval finds enough matches, the reranker has at least `top_k` candidates 
 
 If reranking fails at runtime, the pipeline logs a warning and returns up to `top_k` results in the original fused order. Configuration errors, such as an unsupported model or missing fastembed installation, are reported directly.
 
-Some rerankers read English only. A query with letters from a non-Latin script, such as Korean, Japanese or Cyrillic, skips them and keeps the fused order, because the model would rank text it cannot read. A single Greek letter in an English query, as in `50 µs`, does not count. The rule looks at the query, not at the notes, and it cannot tell English from another language written in Latin letters. It covers these models:
+Some rerankers read English only. A query with letters from a non-Latin script, such as Korean, Japanese or Cyrillic, skips them and keeps the fused order, because the model would rank text it cannot read. A single Greek letter in an English query, as in `50 µs`, does not count, but two in a row, as in `ΔΣ modulator`, do. The rule looks at the query, not at the notes, and it cannot tell English from another language written in Latin letters. It covers these models:
 
 - `fastembed`: `Xenova/ms-marco-MiniLM-L-6-v2` (the default), `Xenova/ms-marco-MiniLM-L-12-v2`, `jinaai/jina-reranker-v1-tiny-en`, `jinaai/jina-reranker-v1-turbo-en`
 - `local`: `cross-encoder/ms-marco-MiniLM-L-6-v2`, `cross-encoder/ms-marco-MiniLM-L-12-v2`

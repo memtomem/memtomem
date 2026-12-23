@@ -51,6 +51,7 @@ def test_english_model_does_not_read_other_scripts(query):
         "ＡＰＩ timeout",
         "donʼt retry",
         "Hawaiʻi backup",
+        "click ˇ to expand",
         "404 -> 502?",
         "ship it 🚀",
         "2026-12-23",
