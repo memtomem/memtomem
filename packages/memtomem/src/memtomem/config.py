@@ -2385,17 +2385,37 @@ def _unseen_entry_reason(entry: Path) -> str | None:
     """Why the loaders saw no file at *entry* although something is there.
 
     They take a link whose target is missing for a missing file, and on Python
-    3.14 a file they may not reach as well. ``lstat`` answers the same on
-    every version.
+    3.14 a file they may not reach, or that an I/O error hides, as well.
+    ``lstat`` answers the same on every version. Only real absence gives no
+    reason.
     """
     try:
-        if not stat.S_ISLNK(os.lstat(entry).st_mode):
+        # A Windows junction is a directory to ``lstat``, and redirects like a link.
+        if not (stat.S_ISLNK(os.lstat(entry).st_mode) or entry.is_junction()):
             return None
         return None if stat_if_present(entry) is not None else "a link to a file that is missing"
+    except (FileNotFoundError, NotADirectoryError):
+        return None
     except PermissionError:
         return "may not be read"
-    except OSError:
-        return None
+    except OSError as exc:
+        return f"could not be checked: {exc.strerror or type(exc).__name__}"
+
+
+def dropped_store_variable(config: object) -> str | None:
+    """The variable said to own ``storage.sqlite_path`` that did not set it, or ``None``.
+
+    ``MEMTOMEM_STORAGE=null`` makes the settings drop
+    ``MEMTOMEM_STORAGE__SQLITE_PATH``: the default path is in effect, and the
+    loaders still leave the path to the variable. Ask before a file layer is
+    applied: a section the loaders rebuild no longer shows which of its values
+    the environment set.
+    """
+    owner = env_var_owning("storage", "sqlite_path")
+    storage = getattr(config, "storage", None)
+    if owner and storage is not None and "sqlite_path" not in storage.model_fields_set:
+        return owner
+    return None
 
 
 def unknown_store_reasons(config: object) -> list[str]:

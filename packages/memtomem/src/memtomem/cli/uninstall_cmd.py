@@ -449,12 +449,15 @@ def _load_config_safely() -> tuple[Path, str | None]:
     try:
         from memtomem.config import (
             Mem2MemConfig,
+            dropped_store_variable,
             load_config_d,
             load_config_overrides,
             unknown_store_reasons,
         )
 
         cfg = Mem2MemConfig()
+        # Before the files are applied; see ``dropped_store_variable``.
+        dropped = dropped_store_variable(cfg)
         load_config_d(cfg, quiet=True)
         # migrate=False: uninstall only reads the db path — it must not run the
         # auto_discover migration, which would rewrite config.json (and create
@@ -469,11 +472,13 @@ def _load_config_safely() -> tuple[Path, str | None]:
         return default_db, f"{type(exc).__name__}: {exc}"
     try:
         # The loader reports a file it cannot use and goes on without it.
-        unknown = "; ".join(unknown_store_reasons(cfg)) or None
+        reasons = unknown_store_reasons(cfg)
     except OSError as exc:
         # Outside the fallback above: the path that was read stays the one in use.
-        unknown = f"{type(exc).__name__}: {exc}"
-    return _configured_db_path(configured), unknown
+        reasons = [f"{type(exc).__name__}: {exc}"]
+    if dropped is not None:
+        reasons.insert(0, f"{dropped} is set, but the path in effect does not come from it")
+    return _configured_db_path(configured), "; ".join(reasons) or None
 
 
 def _refuse_store_path(kind: str) -> None:

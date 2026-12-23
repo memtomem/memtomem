@@ -1766,6 +1766,43 @@ class TestConfigFallback:
         assert not custom.exists()
         assert default.read_bytes() == b"sqlite-fake"
 
+    def test_says_so_for_a_variable_the_settings_dropped(self, home, monkeypatch):
+        """``MEMTOMEM_STORAGE=null`` leaves the default path in effect, and it is the one removed."""
+        state = home / ".memtomem"
+        state.mkdir()
+        default = state / "memtomem.db"
+        default.write_bytes(b"sqlite-fake")
+        custom = home / "custom.db"
+        custom.write_bytes(b"sqlite-fake")
+        monkeypatch.setenv("MEMTOMEM_STORAGE", "null")
+        monkeypatch.setenv("MEMTOMEM_STORAGE__SQLITE_PATH", str(custom))
+
+        result = CliRunner().invoke(cli, ["uninstall", "-y"])
+
+        assert result.exit_code == 0, result.output
+        assert (
+            "using defaults: MEMTOMEM_STORAGE__SQLITE_PATH is set, "
+            "but the path in effect does not come from it"
+        ) in result.output
+        assert not default.exists()
+        assert custom.read_bytes() == b"sqlite-fake"
+
+    def test_a_variable_that_names_the_default_store_is_not_a_dropped_one(self, home, monkeypatch):
+        """A file that sets another storage key rebuilds the section the path is read from."""
+        state = home / ".memtomem"
+        (state / "config.d").mkdir(parents=True)
+        (state / "config.d" / "10.json").write_text(
+            '{"storage": {"collection_name": "memories2"}}', encoding="utf-8"
+        )
+        (state / "memtomem.db").write_bytes(b"sqlite-fake")
+        monkeypatch.setenv("MEMTOMEM_STORAGE__SQLITE_PATH", "~/.memtomem/memtomem.db")
+
+        result = CliRunner().invoke(cli, ["uninstall", "-y"])
+
+        assert result.exit_code == 0, result.output
+        assert "Warning:" not in result.output
+        assert not (state / "memtomem.db").exists()
+
     def test_a_failed_look_at_the_config_keeps_the_store_it_named(self, home, monkeypatch):
         custom, default = self._two_stores(home)
 

@@ -68,7 +68,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   reported success. It now refuses and names the file; `--yes` and `--force` do not override that.
   A config file it may not read refuses the same way, where the reset ended in a traceback or, on
   Python 3.14, went on to the default store. When `MEMTOMEM_STORAGE__SQLITE_PATH` sets the path the
-  files do not decide it, and the reset runs; it refuses if that variable is set but the path in
+  files do not decide it, and one that cannot be used does not stop the reset, though a config
+  path it may not read still does. The reset also refuses if that variable is set but the path in
   effect is not its value, as with `MEMTOMEM_STORAGE=null`. `mm uninstall` still works with a
   broken config: it uses the path the usable part names, or else the default one, and now prints a
   warning in these cases.

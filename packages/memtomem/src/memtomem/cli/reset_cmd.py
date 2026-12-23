@@ -422,7 +422,7 @@ async def _run(
     from memtomem._store_identity import is_file_uri_target
     from memtomem.config import (
         Mem2MemConfig,
-        env_var_owning,
+        dropped_store_variable,
         load_config_d,
         load_config_overrides,
         unknown_store_reasons,
@@ -430,13 +430,9 @@ async def _run(
     from memtomem.storage.sqlite_backend import FILE_URI_STORE_REFUSAL, SqliteBackend
 
     cfg = Mem2MemConfig()
-    owner = env_var_owning("storage", "sqlite_path")
-    # The loaders leave the path to that variable, so it has to be where the
-    # path came from: ``MEMTOMEM_STORAGE=null`` makes the settings drop
-    # ``MEMTOMEM_STORAGE__SQLITE_PATH``, and the default path is in effect.
-    # Read before the files are applied: a section they rebuild no longer
-    # shows which of its values the environment set.
-    if owner is not None and "sqlite_path" not in cfg.storage.model_fields_set:
+    # Before the files are applied; see ``dropped_store_variable``.
+    owner = dropped_store_variable(cfg)
+    if owner is not None:
         _refuse(
             f"Reset refused; nothing was deleted. {owner} is set, but the database path in "
             "effect does not come from it, so the database to reset is not known.",

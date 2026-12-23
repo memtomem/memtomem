@@ -50,7 +50,9 @@ from .test_uninstall_cmd import (
     _child_hold_shared_barrier,
     _child_try_exclusive_barrier,
     _hold_pid_lock,
+    _make_junction,
     _seed_sentinel,
+    _windows_only,
 )
 
 
@@ -236,6 +238,20 @@ _NO_STORE_NAMED = {
 }
 
 
+def test_a_junction_is_followed_like_a_link(tmp_path, monkeypatch):
+    """Off Windows there is no junction to make, so its two answers are given by hand."""
+    from memtomem import config as config_module
+
+    entry = tmp_path / "config.d"
+    entry.mkdir()
+    assert config_module._unseen_entry_reason(entry) is None
+    assert config_module._unseen_entry_reason(tmp_path / "absent") is None
+
+    monkeypatch.setattr(Path, "is_junction", lambda self: True)
+    monkeypatch.setattr(config_module, "stat_if_present", lambda path: None)
+    assert config_module._unseen_entry_reason(entry) == "a link to a file that is missing"
+
+
 class TestResetUnknownStore:
     """The default store is not deleted for a config that names another one badly."""
 
@@ -336,6 +352,46 @@ class TestResetUnknownStore:
 
         assert result.exit_code == 0, result.output
         assert _count(db_path, "chunks") == 0
+
+    @pytest.mark.requires_symlinks
+    def test_a_link_that_cannot_be_checked_is_not_a_missing_file(self, home, monkeypatch):
+        """Python 3.14's ``exists()`` says ``False`` for any error; the name here is too long."""
+        _patch_liveness(monkeypatch)
+        runner = CliRunner()
+        db_path = _init_and_index(home, runner)
+        before = _count(db_path, "chunks")
+        config_path = db_path.parent / "config.json"
+        config_path.unlink()
+        config_path.symlink_to(home / ("x" * 300))
+        with pytest.raises(OSError) as too_long:
+            os.stat(config_path)
+        assert not isinstance(too_long.value, (FileNotFoundError, PermissionError))
+        _probe_like(monkeypatch, "say-no")
+
+        result = runner.invoke(cli, ["reset", "--yes", "--force", "--json"])
+
+        assert result.exit_code == 1, result.output
+        assert "config.json: could not be checked: " in json.loads(result.stdout)["reason"]
+        assert _count(db_path, "chunks") == before
+
+    @_windows_only
+    def test_a_junction_to_a_missing_directory_is_not_a_missing_one(self, home, monkeypatch):
+        """``lstat`` calls a dangling junction a directory, and ``is_dir()`` says ``False``."""
+        _patch_liveness(monkeypatch)
+        runner = CliRunner()
+        db_path = _init_and_index(home, runner)
+        before = _count(db_path, "chunks")
+        victim = home / "victim"
+        victim.mkdir()
+        _make_junction(db_path.parent / "config.d", victim)
+        victim.rmdir()
+
+        result = runner.invoke(cli, ["reset", "--yes", "--force", "--json"])
+
+        assert result.exit_code == 1, result.output
+        reason = json.loads(result.stdout)["reason"]
+        assert "config.d: a link to a file that is missing" in reason
+        assert _count(db_path, "chunks") == before
 
     def test_the_refusal_escapes_the_path_it_names(self, home, monkeypatch):
         _patch_liveness(monkeypatch)
