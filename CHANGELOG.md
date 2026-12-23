@@ -71,6 +71,20 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **`mm init` ends with commands that work after an embedding switch (#3932).** Re-running
+  `mm init` over a database whose recorded embedding differs from the new configuration reported
+  the mismatch, but "Next steps" still began with a plain `mm index <memory dir>`. That command
+  exits 1 while the reset is pending, and after a reset accepted in the wizard it reports the
+  existing chunks as unchanged and writes no vectors. "Next steps" now names
+  `mm embedding-reset --mode apply-current` and then `mm index --force <memory dir>` while the
+  reset is pending, and `mm index --force <memory dir>` after an accepted reset that left chunks
+  to re-embed. A switch to the Minimal preset keeps the plain `mm index` after the reset. When
+  init has already printed the ordered keyword-index recovery (Minimal to Korean-optimized), step
+  1 points at that list. With several memory directories the `mm index` step says to repeat it
+  for each and names `mm config show` as the place that lists them. The wizard no longer offers
+  to index existing files while the reset is pending, where that run was refused, or after a
+  reset that left chunks to re-embed, where it wrote no vectors for them.
+
 - **Saving a setting no longer overwrites a broken `config.json` (#4339).** `mm config set`, the MCP
   `mem_config` tool and the Web UI replaced a file that was unreadable or not valid JSON with only the
   changed settings, dropped a section whose value was not an object, and failed with a traceback
