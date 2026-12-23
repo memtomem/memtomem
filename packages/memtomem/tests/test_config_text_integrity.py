@@ -15,8 +15,8 @@ from click.testing import CliRunner
 
 from memtomem import config as cfg_mod
 from memtomem._runtime_paths import scrub_text
-from memtomem.cli import cli
-from memtomem.config import Mem2MemConfig
+from memtomem.cli import cli, init_cmd
+from memtomem.config import EmbeddingConfig, Mem2MemConfig
 from memtomem.errors import ConfigFragmentError
 from memtomem.server.tools import status_config
 
@@ -254,3 +254,96 @@ def test_init_blocks_escape_values_from_the_file(config_home, fresh):
     assert ESCAPED in shown[0]
     assert HOSTILE not in result.output
     assert not any(line.startswith("FORGED") for line in lines)
+
+
+_INIT_ARGS = ["init", "--non-interactive", "--preset", "minimal", "--mcp", "skip"]
+
+
+@pytest.mark.parametrize("fresh", [True, False], ids=["fresh", "plain"])
+def test_init_never_prints_a_credential_from_the_file(config_home, fresh):
+    secrets = {
+        "llm": {"api_key": "canary-llm"},
+        "webhook": {"secret": "canary-webhook"},
+        "session_trace": {"langfuse_secret_key": "canary-langfuse"},
+    }
+    path = config_home / "config.json"
+    path.write_text(json.dumps(secrets))
+    result = CliRunner().invoke(cli, [*_INIT_ARGS, "--fresh"] if fresh else _INIT_ARGS)
+    assert result.exit_code == 0, repr(result.output)
+    assert "canary" not in result.output
+    if not fresh:
+        for key in ("llm.api_key", "webhook.secret", "session_trace.langfuse_secret_key"):
+            assert f"[!] {key} = ***   (built-in default: )" in result.output
+    saved = json.loads(path.read_text())
+    for section, values in secrets.items():
+        for key, value in values.items():
+            assert saved[section][key] == value
+
+
+def test_init_reset_block_masks_a_credential(capsys):
+    init_cmd._emit_reset_block([("section.other_secret_key", "canary", "")], None)
+    out = capsys.readouterr().out
+    assert "[-] section.other_secret_key: *** →  (default)" in out
+    assert "canary" not in out
+
+
+def test_init_shows_list_values_readably_and_escaped():
+    assert init_cmd._fmt_config_value(["~/메모"]) == '["~/메모"]'
+    shown = init_cmd._fmt_config_value([HOSTILE + "\x7f\u2028\u202e"])
+    assert shown.isprintable()
+    assert "FORGED" in shown
+
+
+def test_init_remote_endpoint_list_escapes_the_provider(config_home):
+    path = config_home / "config.json"
+    path.write_text(json.dumps({"llm": {"enabled": True, "provider": HOSTILE}}))
+    result = CliRunner().invoke(cli, _INIT_ARGS, color=True)
+    assert result.exit_code == 0, repr(result.output)
+    # The classifier lower-cases the provider id.
+    assert f"- llm ({scrub_text(HOSTILE.lower())}) -> " in click.unstyle(result.output)
+    assert HOSTILE.lower() not in result.output
+
+
+def test_init_skipped_reset_notice_escapes_the_detail(capsys):
+    init_cmd._warn_embedding_reset_skipped(
+        {"provider": "onnx", "model": "m", "dimension": 384},
+        init_cmd._EmbeddingResetTarget(reason="reason", detail=f"in effect: {HOSTILE}"),
+    )
+    out = capsys.readouterr().out
+    assert f"    Detail:       in effect: {ESCAPED}\n" in out
+    assert HOSTILE not in out
+
+
+async def test_init_embedding_mismatch_escapes_both_identities(tmp_path, monkeypatch, capsys):
+    stored = {
+        "provider": HOSTILE,
+        "model": "old",
+        "dimension": 3,
+        "policy_fingerprint": None,
+        "max_sequence_tokens": None,
+    }
+    storage = SimpleNamespace(
+        initialize=AsyncMock(),
+        close=AsyncMock(),
+        embedding_mismatch={"stored": stored},
+        stored_embedding_info=stored,
+    )
+    monkeypatch.setattr(
+        "memtomem.storage.sqlite_backend.SqliteBackend", lambda *args, **kwargs: storage
+    )
+    monkeypatch.setattr(
+        "memtomem.embedding.identity.embedding_reset_counts", AsyncMock(return_value=(None, None))
+    )
+    embedding = EmbeddingConfig(provider="ollama", model=HOSTILE, dimension=4)
+    monkeypatch.setattr(
+        init_cmd,
+        "_embedding_reset_target",
+        lambda state: init_cmd._EmbeddingResetTarget(embedding=embedding),
+    )
+    await init_cmd._check_embedding_mismatch(
+        {"db_path": str(tmp_path / "db"), "profile": None}, interactive=False
+    )
+    out = click.unstyle(capsys.readouterr().out)
+    assert f"    DB stored:  {ESCAPED}/old (3d)\n" in out
+    assert f"    New config: ollama/{ESCAPED} (4d)\n" in out
+    assert HOSTILE not in out
