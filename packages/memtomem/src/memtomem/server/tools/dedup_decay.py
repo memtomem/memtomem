@@ -31,6 +31,7 @@ from memtomem.storage.sqlite_errors import is_writer_busy
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Sequence
 
+    from memtomem.indexing.engine import IndexEngine
     from memtomem.models import Chunk, ChunkTopology
     from memtomem.search.dedup import DedupCandidate, DedupCoverage
 
@@ -482,6 +483,85 @@ def _read_members(keys: list[tuple[str, str]]) -> list[StoredSourceRead] | str:
     return reads
 
 
+def _raw_frontmatter(text: str) -> str:
+    from memtomem.chunking.markdown import leading_frontmatter
+
+    # The chunker resolves wikilinks, including aliases in frontmatter. Take
+    # only the line count from it, so the original targets still participate.
+    span = leading_frontmatter(text)
+    return "".join(text.splitlines(keepends=True)[: len(span.splitlines())]) if span else ""
+
+
+def _same_survivor(before: Chunk, after: Chunk, removed: Chunk) -> bool:
+    """Compare the stored row with a fresh chunk, allowing only the line shift.
+
+    Namespace and project placement are assigned after chunking. File context
+    includes the outline itself and isn't stored on the row.
+    """
+    a, b, cut = before.metadata, after.metadata, removed.metadata
+    shift = cut.end_line - cut.start_line + 1 if a.start_line > cut.end_line else 0
+    return (
+        a.start_line - shift == b.start_line
+        and a.end_line - shift == b.end_line
+        and a.source_span_hash == b.source_span_hash
+        and before.content == after.content
+        and a.heading_hierarchy == b.heading_hierarchy
+        and a.retrieval_context == b.retrieval_context
+        and a.chunk_type == b.chunk_type
+        and a.language == b.language
+        and a.overlap_before == b.overlap_before
+        and a.overlap_after == b.overlap_after
+        and a.tags == b.tags
+        and a.valid_from_unix == b.valid_from_unix
+        and a.valid_to_unix == b.valid_to_unix
+        and a.source_read_only == b.source_read_only
+    )
+
+
+def _removal_problem(
+    engine: IndexEngine, removed: Chunk, kept: Chunk, text: str, keeper_text: str, rows: list[Chunk]
+) -> str | None:
+    """Check the receipt snapshots without opening either file again (#3424)."""
+    from memtomem.chunking.markdown import MARKDOWN_EXTENSIONS
+    from memtomem.tools.memory_writer import without_lines
+
+    a, b = removed.metadata, kept.metadata
+    if not any(
+        row.id == removed.id and row.metadata == a and row.content == removed.content
+        for row in rows
+    ):
+        return "the removed member changed during the check"
+    if any(m.source_file.suffix.lower() not in MARKDOWN_EXTENSIONS for m in (a, b)):
+        return "both members must be Markdown"
+    if removed.content != kept.content:
+        return "the members have different content"
+    differences = differing_fields(a, b)
+    if differences:
+        return "the members differ in " + ", ".join(differences)
+    if a.retrieval_context != b.retrieval_context:
+        return "the members have different retrieval context"
+    if not a.source_span_hash or a.source_span_hash != b.source_span_hash:
+        return "the original source lines cannot be matched"
+    frontmatter = _raw_frontmatter(text)
+    if frontmatter != _raw_frontmatter(keeper_text):
+        return "the files have different frontmatter"
+    # Reference definitions can supply targets outside their chunk. The
+    # chunker leaves uses like [route] unchanged even if their target vanishes.
+    if "]:" in text or "]:" in keeper_text:
+        return "a file may contain a Markdown reference definition"
+
+    preview = without_lines(text.splitlines(), a.start_line, a.end_line, text.endswith("\n"))
+    if preview.strip() and _raw_frontmatter(preview) != frontmatter:
+        return "removal would change the file's frontmatter"
+    after = engine.chunk_content(a.source_file, preview)
+    before = [row for row in rows if row.id != removed.id]
+    if len(before) != len(after) or any(
+        not _same_survivor(old, new, removed) for old, new in zip(before, after, strict=True)
+    ):
+        return "removal would change another chunk in the file"
+    return None
+
+
 async def _check_pair(app: AppContext, keep_uuid: UUID, keep_id: str, removed: Chunk) -> str | None:
     """Refuse unless both members' files and rows still match their index receipts.
 
@@ -554,6 +634,24 @@ async def _check_pair(app: AppContext, keep_uuid: UUID, keep_id: str, removed: C
                 return _refusal(
                     role, key, "has stored rows that differ from its last index", receipt_remedy
                 )
+        original = await storage.list_chunks_by_source(
+            removed.metadata.source_file, limit=None, as_stored=True
+        )
+    # Chunk the snapshot off the event loop, outside the writer transaction.
+    problem = await asyncio.to_thread(
+        _removal_problem,
+        app.index_engine,
+        removed,
+        current,
+        reads[0]["text"],
+        reads[1]["text"],
+        original,
+    )
+    if problem:
+        return (
+            f"Error: mem_dedup_remove refused: {problem}; no lines were removed. "
+            "Review both files and edit the source manually if needed."
+        )
     return None
 
 
@@ -597,8 +695,11 @@ async def mem_dedup_remove(
     last indexed, the two are in different files, and neither file has another
     hard-linked name, and both files have an index receipt marked by the version
     that wrote it. A member whose file is missing is refused.
-    It does not judge whether the two say the same thing: read both first. A change
-    to the kept file after the check is not seen.
+    Both must be Markdown with matching content, source lines, headings, tags,
+    validity, namespace, scope, project root, retrieval context and frontmatter.
+    Refuses if either file contains ]: (a possible reference definition) or if
+    a preview changes another chunk. Read both files first. These checks cannot
+    prove equivalent meaning or see later edits to the kept file.
 
     Args:
         remove_id: UUID of the chunk whose lines are removed

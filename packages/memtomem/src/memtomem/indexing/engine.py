@@ -470,6 +470,7 @@ def _decoded_source(data: bytes, name: str) -> str:
 class StoredSourceRead(TypedDict):
     """What :func:`read_stored_source` found at a stored key."""
 
+    text: str
     content_hash: str
     device: int
     inode: int
@@ -503,8 +504,10 @@ def read_stored_source(source_key: str) -> StoredSourceRead | str:
         return f"cannot be read ({type(exc).__name__})"
     finally:
         os.close(descriptor)
+    text = _decoded_source(data, Path(source_key).name)
     return {
-        "content_hash": content_hash(_decoded_source(data, Path(source_key).name)),
+        "text": text,
+        "content_hash": content_hash(text),
         "device": info.st_dev,
         "inode": info.st_ino,
         "links": info.st_nlink,

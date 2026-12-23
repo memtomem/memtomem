@@ -281,11 +281,15 @@ mem_dedup_merge(keep_id="<id-1a>", delete_ids=["<id-1b>"], dry_run=False)
 >
 > To remove the text itself, use `mem_dedup_remove(remove_id, keep_id)`. It removes the lines for `remove_id` and reindexes the file, as `mem_delete(chunk_id)` does for a file on disk. Both files and their stored rows must match their last index receipts. The two chunks must be in different files, and neither file may have another hard link.
 >
-> If either file is missing, removal fails. In contrast, `mem_delete(chunk_id)` deletes the index row of a missing file. A refusal identifies the affected member and explains why nothing was removed.
+> Only Markdown files (`.md` and `.markdown`) qualify. A scan can report two identical bodies even when their source lines differ, such as `[[Router-X|router]]` and `[[Router-Y|router]]`. Removal requires matching original lines, body, heading hierarchy, tags, validity, namespace, scope, project root, retrieval context and frontmatter.
+>
+> Before writing, the indexer splits a preview of the edited file into chunks. Other chunks must keep their content, source spans and context, allowing for shifted line numbers. For example, deleting a heading that a later section inherits fails this check. A missing link definition can leave the indexed text unchanged, so removal also stops if either file contains `]:`, even in a literal example.
+>
+> If either file is missing, removal fails. In contrast, `mem_delete(chunk_id)` deletes the index row of a missing file. A refusal explains why nothing was removed.
 >
 > Run `mm index <file>` to write the required receipt. The following do not write one — `mm index --force`, reindexing after a memory write, and indexing with `indexing.enrich_chunk_context` or `indexing.auto_summarize` enabled.
 >
-> The check does not decide whether the two members say the same thing. Chunks with the same body can sit under different headings, frontmatter or link targets, and removing a chunk can take a heading the rest of its file depends on; read both members before you remove one. The kept file is checked, not locked, so a change to it after the check is not seen.
+> Read both files first. Matching text can still mean different things, for example when a relative link resolves in different directories. The kept file is unlocked, so a change to it after the check is not seen.
 
 ### Auto-tagging
 

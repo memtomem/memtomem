@@ -100,16 +100,148 @@ async def test_the_removed_file_edited_outside_the_span_is_refused(pair):
     assert _snapshot(comp, removed_file, kept_file) == before
 
 
-async def test_after_a_plain_reindex_a_different_heading_passes(pair):
-    """The stated limit: equivalence is the reviewer's judgment, not this check's."""
-    comp, removed_file, kept_file, removed, kept = pair
+async def _assert_refused(comp, removed, kept, reason):
+    files = removed.metadata.source_file, kept.metadata.source_file
+    before = _snapshot(comp, *files)
+    result = await _remove(comp, removed.id, kept.id)
+    assert result.startswith("Error:") and "no lines were removed" in result, result
+    assert reason in result, result
+    assert _snapshot(comp, *files) == before
+
+
+async def test_after_a_plain_reindex_a_different_heading_is_refused(pair):
+    comp, _, kept_file, removed, kept = pair
     kept_file.write_text(_note("Router-Y"), encoding="utf-8")
     await _index(comp, kept_file)
     assert (await comp.storage.get_chunk(kept.id)) is not None
+    await _assert_refused(comp, removed, kept, "heading")
 
+
+@pytest.mark.parametrize(
+    ("left", "right", "reason"),
+    [
+        ("See [[Router-X|router]].", "See [[Router-Y|router]].", "source lines"),
+        ("Alarm enabled.", "Alarm disabled.", "content"),
+        (
+            "---\ndevice: '[[X|router]]'\n---\n## Alarm\n" + BODY,
+            "---\ndevice: '[[Y|router]]'\n---\n## Alarm\n" + BODY,
+            "frontmatter",
+        ),
+        (
+            "---\ntags: [edge]\n---\n## Alarm\n" + BODY,
+            "---\ntags: [core]\n---\n## Alarm\n" + BODY,
+            "tags",
+        ),
+        (
+            "---\nvalid_from: 2024-01-01\n---\n## Alarm\n" + BODY,
+            "---\nvalid_from: 2025-01-01\n---\n## Alarm\n" + BODY,
+            "validity",
+        ),
+        (
+            "---\ndevice: X\n---\n## Alarm\n" + BODY,
+            "---\ndevice: Y\n---\n## Alarm\n" + BODY,
+            "frontmatter",
+        ),
+    ],
+)
+async def test_fresh_but_different_notes_are_refused(bm25_only_components, left, right, reason):
+    comp, mem_dir = bm25_only_components
+    comp.config.indexing.min_chunk_tokens = 0
+    pair = []
+    for name, text in [("a.md", left), ("b.md", right)]:
+        source = mem_dir / name
+        source.write_text(text, encoding="utf-8")
+        await _index(comp, source)
+        pair.append((await comp.storage.list_chunks_by_source(source))[-1])
+    if reason != "content":
+        assert pair[0].content_hash == pair[1].content_hash
+    await _assert_refused(comp, *pair, reason)
+
+
+async def test_different_namespaces_are_refused(bm25_only_components):
+    comp, mem_dir = bm25_only_components
+    pair = []
+    for name in ("work", "home"):
+        source = mem_dir / f"{name}.md"
+        source.write_text(_note("Router-X"), encoding="utf-8")
+        await _index(comp, source, namespace=name)
+        pair.append(await _alarm_chunk(comp, source))
+    await _assert_refused(comp, *pair, "namespace")
+
+
+async def test_different_retrieval_context_is_refused(pair, monkeypatch):
+    from dataclasses import replace
+
+    comp, _, kept_file, removed, kept = pair
+    chunk_content = comp.index_engine.chunk_content
+
+    def described(*args, **kwargs):
+        chunks = chunk_content(*args, **kwargs)
+        for chunk in chunks:
+            chunk.metadata = replace(chunk.metadata, retrieval_context="Another device")
+        return chunks
+
+    monkeypatch.setattr(comp.index_engine, "chunk_content", described)
+    kept_file.write_text("\n" + _note("Router-X"), encoding="utf-8")
+    await _index(comp, kept_file)
+    kept = await _alarm_chunk(comp, kept_file)
+    assert kept.metadata.retrieval_context != removed.metadata.retrieval_context
+    await _assert_refused(comp, removed, kept, "retrieval context")
+
+
+@pytest.mark.parametrize(
+    ("text", "reason"),
+    [
+        (f"# Router-X\n\n{BODY}\n## Next\n\nSee the alarm.", "another chunk"),
+        (
+            "Intro uses [route].\n\n[route]: https://example.com/a\n\n## Next\n\nSee [route].",
+            "reference",
+        ),
+    ],
+)
+async def test_a_duplicate_that_other_sections_depend_on_is_refused(
+    bm25_only_components, text, reason
+):
+    comp, mem_dir = bm25_only_components
+    comp.config.indexing.min_chunk_tokens = 0
+    pair = []
+    for name in ("a.md", "b.md"):
+        source = mem_dir / name
+        source.write_text(text, encoding="utf-8")
+        await _index(comp, source)
+        first, second = await comp.storage.list_chunks_by_source(source)
+        assert second.metadata.heading_hierarchy[-1] == "## Next"
+        pair.append(first)
+    await _assert_refused(comp, *pair, reason)
+
+
+async def test_code_is_not_a_removable_duplicate(bm25_only_components):
+    comp, mem_dir = bm25_only_components
+    pair = []
+    for name in ("a.py", "b.py"):
+        source = mem_dir / name
+        source.write_text("def runner(path):\n    return path.read_text()\n", encoding="utf-8")
+        await _index(comp, source)
+        (chunk,) = await comp.storage.list_chunks_by_source(source)
+        pair.append(chunk)
+    await _assert_refused(comp, *pair, "Markdown")
+
+
+async def test_independent_section_can_be_removed_before_a_sibling(bm25_only_components):
+    comp, mem_dir = bm25_only_components
+    comp.config.indexing.min_chunk_tokens = 0
+    removed_file, kept_file = mem_dir / "a.md", mem_dir / "b.md"
+    for source in (removed_file, kept_file):
+        source.write_text(_note("Router-X") + "\n## Next\n\nUnrelated.\n", encoding="utf-8")
+        await _index(comp, source)
+    removed, sibling = await comp.storage.list_chunks_by_source(removed_file)
+    kept = await _alarm_chunk(comp, kept_file)
     result = await _remove(comp, removed.id, kept.id)
-
     assert result.startswith("Memory deleted from"), result
+    (remaining,) = await comp.storage.list_chunks_by_source(removed_file)
+    assert remaining.id == sibling.id
+    assert remaining.metadata.heading_hierarchy == sibling.metadata.heading_hierarchy
+    assert remaining.metadata.start_line < sibling.metadata.start_line
 
 
 async def test_a_keeper_without_a_receipt_is_refused_until_a_plain_reindex(
