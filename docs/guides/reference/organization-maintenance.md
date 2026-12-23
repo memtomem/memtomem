@@ -285,7 +285,9 @@ mem_dedup_merge(keep_id="<id-1a>", delete_ids=["<id-1b>"], dry_run=False)
 >
 > Run `mm index <file>` to write the required receipt. The following do not write one — `mm index --force`, reindexing after a memory write, and indexing with `indexing.enrich_chunk_context` or `indexing.auto_summarize` enabled.
 >
-> The check does not decide whether the two members say the same thing. Chunks with the same body can sit under different headings, frontmatter or link targets, and removing a chunk can take a heading the rest of its file depends on; read both members before you remove one. The kept file is checked, not locked, so a change to it after the check is not seen.
+> The check does not decide whether the two members say the same thing. Chunks with the same body can sit under different headings, frontmatter or link targets, and removing a chunk can take a heading the rest of its file depends on; read both members before you remove one.
+>
+> After removing the lines and before reindexing, the tool checks the kept file and its index rows again against the first check. If they changed or the check cannot finish, the tool tries to restore the removed lines and reports any failure to restore them. The kept file remains unlocked. Changes after the second check or changes undone between checks can go undetected.
 
 ### Auto-tagging
 
