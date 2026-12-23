@@ -24,6 +24,8 @@ from memtomem.config import (
     coerce_and_validate,
     memory_dir_kind,
     persistence_suffix,
+    rejected_section_error,
+    rejected_sections,
     UnusableConfigFileError,
     save_config_overrides,
     saved_embedding_identity,
@@ -796,7 +798,7 @@ async def _apply_patch_attempt(
     if persist and (applied or rerank_changed):
         save_fn = getattr(sys_mod, "save_config_overrides", save_config_overrides)
         try:
-            receipt = save_fn(config)
+            receipt = save_fn(config, changed={change.field for change in applied})
         except Exception as e:
             if snapshot is not None:
                 snapshot.restore()
@@ -1065,7 +1067,7 @@ async def add_memory_dir(
                     config.indexing.memory_dirs.append(resolved)
                     save_fn = getattr(sys_mod, "save_config_overrides", save_config_overrides)
                     try:
-                        save_fn(config)
+                        save_fn(config, changed={"indexing.memory_dirs"})
                     except Exception as e:
                         snapshot.restore()
                         _record_save_failure(request, hr, e)
@@ -1257,6 +1259,9 @@ async def remove_memory_dir(
                 )
                 _check_reload_block(request)
                 config = request.app.state.config
+                if "indexing" in rejected_sections(config):
+                    # The list in use is not the file's, so a 404 would mislead.
+                    _raise_if_unusable(rejected_section_error("indexing"))
 
                 # Resolved once, here, and reused below: resolving again after
                 # the awaits further down would let a swap made in between
@@ -1293,7 +1298,7 @@ async def remove_memory_dir(
                 config.indexing.memory_dirs = new_dirs
                 save_fn = getattr(sys_mod, "save_config_overrides", save_config_overrides)
                 try:
-                    save_fn(config)
+                    save_fn(config, changed={"indexing.memory_dirs"})
                 except Exception as e:
                     snapshot.restore()
                     _record_save_failure(request, hr, e)
