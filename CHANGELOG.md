@@ -69,8 +69,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   the path of a webhook, was shown with it. They now show `https://host`, and the standard phrase
   for the status code instead of the server's own. An API key copied with its line break was
   quoted by the error it caused, which now says what is wrong with it instead; such a key, and a
-  `base_url` without `http://` or `https://` and a host, are refused before anything is sent. A
-  request that was sent before is sent unchanged. If you use such a URL, treat the credential as
+  `base_url` without `http://` or `https://` and a host, are refused before anything is sent.
+  Other requests are sent as before. If you use such a URL, treat the credential as
   exposed to whoever can read those logs. Applications that use memtomem as a library keep their
   own logging of requests.
 - **Saving a setting no longer overwrites a broken `config.json` (#4339).** `mm config set`, the MCP

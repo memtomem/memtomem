@@ -31,10 +31,10 @@ class CohereReranker:
         if self._closed:
             raise RuntimeError("CohereReranker is closed")
         if self._client is None:
-            import httpx
+            from memtomem._http_urls import open_client
 
             announce_url("rerank", "cohere", rerank_base_url("cohere"))
-            self._client = httpx.AsyncClient(timeout=30.0)
+            self._client = open_client(timeout=30.0)
         return self._client
 
     async def rerank(

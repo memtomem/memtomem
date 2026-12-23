@@ -273,7 +273,10 @@ async def test_a_default_base_url_is_named_by_the_origin_that_is_dialled(
 ) -> None:
     """The setting is empty, or Ollama's address, for these; the client dials another."""
 
+    asked: list[str] = []
+
     def refuse(request: httpx.Request) -> httpx.Response:
+        asked.append(origin_of(str(request.url)))
         raise httpx.ConnectError("All connection attempts failed", request=request)
 
     _answer_with(monkeypatch, refuse)
@@ -281,6 +284,7 @@ async def test_a_default_base_url_is_named_by_the_origin_that_is_dialled(
     with pytest.raises((EmbeddingError, LLMError)) as failed:
         await _ask(provider)
     await provider.close()
+    assert set(asked) == {dialled}
     assert f" at {dialled}. " in str(failed.value)
 
 
@@ -297,15 +301,42 @@ def test_a_tab_inside_a_header_value_can_be_sent() -> None:
         _http_urls.check_headers({"x-api-key": "abc\t"})
 
 
-def test_a_proxy_that_is_no_url_is_not_blamed_on_the_base_url(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("HTTPS_PROXY", "http://proxymark:bad")
-    monkeypatch.setenv("ALL_PROXY", "http://proxymark:bad")
+_BAD_PROXIES = {
+    "no-url": "http://proxymark:bad",
+    "another-scheme": "ftp://usermark@proxymark.example/pathmark?key=querymark",
+}
+
+
+@pytest.fixture
+def bad_proxy(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A proxy from the environment that httpx cannot use, and nothing that switches it off."""
+    for name in ("NO_PROXY", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.lower(), raising=False)
+    monkeypatch.setenv("HTTPS_PROXY", _BAD_PROXIES[request.param])
+    monkeypatch.setenv("ALL_PROXY", _BAD_PROXIES[request.param])
+
+
+@pytest.mark.parametrize("bad_proxy", list(_BAD_PROXIES), indirect=True)
+def test_a_proxy_that_cannot_be_used_is_not_quoted(bad_proxy: None) -> None:
+    """httpx answers ``ValueError`` for a scheme it does not know, with the proxy URL in it."""
     with pytest.raises(httpx.UnsupportedProtocol) as failed:
         _http_urls.open_client(base_url="https://host.example")
     assert "base_url" not in str(failed.value)
-    assert "proxymark" not in str(failed.value)
+    assert "proxymark" not in str(failed.value) and not shown(str(failed.value))
+
+
+@pytest.mark.parametrize("bad_proxy", list(_BAD_PROXIES), indirect=True)
+async def test_cohere_does_not_quote_a_proxy_that_cannot_be_used(bad_proxy: None) -> None:
+    from memtomem.config import RerankConfig
+    from memtomem.search.reranker.cohere import CohereReranker
+
+    reranker = CohereReranker(RerankConfig(enabled=True, provider="cohere", api_key="k"))
+    results = [SimpleNamespace(chunk=SimpleNamespace(content="x"))]
+    with pytest.raises(httpx.UnsupportedProtocol) as failed:
+        await reranker.rerank("q", results, 1)
+    formatted = "".join(traceback.format_exception(failed.value))
+    assert "proxymark" not in formatted and not shown(formatted)
 
 
 def test_a_webhook_url_without_a_scheme_is_not_quoted() -> None:

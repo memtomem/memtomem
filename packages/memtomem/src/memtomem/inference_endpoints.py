@@ -325,9 +325,11 @@ _announced_lock = threading.Lock()
 def announce_remote_endpoint(endpoint: InferenceEndpoint) -> None:
     """Warn once per process that *endpoint* sends text off the machine.
 
-    Called by each remote-capable client right before it creates its HTTP
-    client, which happens immediately before its first request. Building a
-    provider and discarding it (a rejected settings change) never gets here.
+    Called by each remote-capable client when it creates its HTTP client,
+    which happens immediately before its first request. The embedding and LLM
+    clients call it once the client exists, since building it refuses a URL
+    that is no http(s) origin. Building a provider and discarding it (a
+    rejected settings change) never gets here.
     Logs go to stderr; MCP stdio uses stdout.
     """
     if not endpoint.remote:

@@ -100,8 +100,10 @@ def open_client(*, configured: str = "", **options: Any) -> httpx.AsyncClient:
             _require_http_origin(str(url))
     try:
         return httpx.AsyncClient(**options)
-    except httpx.InvalidURL:
+    except (httpx.InvalidURL, ValueError):
         # Not the base_url, which passed above: a proxy from the environment, for one.
+        # httpx answers ``ValueError`` for a proxy scheme it does not know, and
+        # prints the proxy URL in it.
         raise httpx.UnsupportedProtocol(
             "The HTTP client could not be built: a URL in its settings, such as a proxy "
             "from the environment, is not valid"
