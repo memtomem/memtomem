@@ -2340,24 +2340,29 @@ class ConfigLoadDiagnostic:
         }
 
 
-def rejected_embedding_sections(config: object) -> list[str]:
-    """One line per file whose embedding settings could not be used.
+def _rejected_sections(config: object, section: str) -> list[str]:
+    """One line per file whose *section* settings could not be used.
 
-    ``[embedding] in <file>: <reason>`` for a rejected section, and
+    ``[section] in <file>: <reason>`` for a rejected section, and
     ``<file>: <reason>`` for a file that was unusable as a whole: it may have
-    held embedding settings, and nothing here can tell (#4336).
+    held settings for *section*, and nothing here can tell (#4336).
 
     The file is named without its directory, because the Web UI must not
     show one; the loader's own warning and ``mm config show`` print the full path.
     """
     lines = []
     for entry in getattr(config, "load_diagnostics", ()):
-        if entry.section in (None, "embedding"):
+        if entry.section in (None, section):
             name = Path(entry.path).name
             label = f"config.d/{name}" if entry.layer == "config.d" else name
-            prefix = "" if entry.section is None else "[embedding] in "
+            prefix = "" if entry.section is None else f"[{section}] in "
             lines.append(scrub_text(f"{prefix}{label}: {entry.error}"))
     return lines
+
+
+def rejected_embedding_sections(config: object) -> list[str]:
+    """One line per file whose embedding settings could not be used."""
+    return _rejected_sections(config, "embedding")
 
 
 def incomplete_embedding_identity_reason(config: object) -> str | None:
@@ -2374,6 +2379,29 @@ def incomplete_embedding_identity_reason(config: object) -> str | None:
     if not (provider or "").strip():
         return "Missing embedding.provider."
     return scrub_text(f"Missing embedding.model for provider {provider!r}.")
+
+
+def unknown_store_reasons(config: object) -> list[str]:
+    """Why ``storage.sqlite_path`` may not be the path the user configured.
+
+    One entry for each config file, or ``storage`` section in one, that could not
+    be used. The value in effect then comes from what was left, often the default
+    path, so a command that deletes a store must not take it for the user's. Empty
+    when an environment variable sets the path, since that one wins over the files.
+    """
+    if env_var_owning("storage", "sqlite_path"):
+        return []
+    # The loaders take a link whose target is missing for a missing file.
+    fragments = _CONFIG_D_PATH.expanduser()
+    entries = [_override_path(), fragments]
+    if fragments.is_dir():
+        entries += sorted(fragments.glob("*.json"))
+    broken = [
+        scrub_text(f"{entry.name}: a link to a file that is missing")
+        for entry in entries
+        if entry.is_symlink() and not entry.exists()
+    ]
+    return [*_rejected_sections(config, "storage"), *broken]
 
 
 def embedding_reset_refusal(config: object, *, after_fix: str) -> str | None:

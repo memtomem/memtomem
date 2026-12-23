@@ -418,7 +418,12 @@ async def _run(
     yes: bool, *, backup: bool = False, force: bool = False, as_json: bool = False
 ) -> None:
     from memtomem._store_identity import is_file_uri_target
-    from memtomem.config import Mem2MemConfig, load_config_d, load_config_overrides
+    from memtomem.config import (
+        Mem2MemConfig,
+        load_config_d,
+        load_config_overrides,
+        unknown_store_reasons,
+    )
     from memtomem.storage.sqlite_backend import FILE_URI_STORE_REFUSAL, SqliteBackend
 
     cfg = Mem2MemConfig()
@@ -428,6 +433,16 @@ async def _run(
     # read-only lookup, per feedback_doctor_no_migration_loader. The backend
     # construction below still applies the same storage config.
     load_config_overrides(cfg, migrate=False)
+    unknown = unknown_store_reasons(cfg)
+    if unknown:
+        # ``--yes`` and ``--force`` do not override it: which store to delete
+        # is not known, and the default one may hold another set of memories.
+        _refuse(
+            "Reset refused; nothing was deleted. Part of the config could not be used, so the "
+            f"database it names is not known: {'; '.join(unknown)}.",
+            "Fix each file named here, then retry.",
+            as_json=as_json,
+        )
     db_path = Path(cfg.storage.sqlite_path).expanduser()
     if is_file_uri_target(db_path):
         # The backend refuses it too, but only after the probes below have

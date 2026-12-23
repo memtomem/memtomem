@@ -202,6 +202,94 @@ class TestResetGates:
 # ---------------------------------------------------------------- --json acks
 
 
+_NO_STORE_NAMED = {
+    "invalid-json": '{"storage": {"sqlite_path": "',
+    "not-an-object": "[1]",
+    "storage-not-an-object": '{"storage": 5}',
+    "storage-rejected": '{"storage": {"sqlite_path": [5]}}',
+}
+
+
+class TestResetUnknownStore:
+    """The default store is not deleted for a config that names another one badly."""
+
+    @pytest.mark.parametrize("layer", ["config.json", "config.d"])
+    @pytest.mark.parametrize("content", _NO_STORE_NAMED.values(), ids=list(_NO_STORE_NAMED))
+    def test_refuses_when_the_configured_store_is_not_known(
+        self, home, monkeypatch, content, layer
+    ):
+        _patch_liveness(monkeypatch)
+        runner = CliRunner()
+        db_path = _init_and_index(home, runner)
+        before = _count(db_path, "chunks")
+        assert before >= 1
+        state = db_path.parent
+        path = state / "config.json" if layer == "config.json" else state / "config.d" / "10.json"
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+
+        result = runner.invoke(cli, ["reset", "--yes", "--force", "--json"])
+
+        assert result.exit_code == 1, result.output
+        answer = json.loads(result.stdout)
+        assert answer["ok"] is False
+        assert "nothing was deleted" in answer["reason"]
+        assert path.name in answer["reason"]
+        assert _count(db_path, "chunks") == before
+
+    @pytest.mark.requires_symlinks
+    @pytest.mark.parametrize("name", ["config.json", "config.d/10.json", "config.d"])
+    def test_a_link_to_a_missing_file_is_not_a_missing_file(self, home, monkeypatch, name):
+        _patch_liveness(monkeypatch)
+        runner = CliRunner()
+        db_path = _init_and_index(home, runner)
+        before = _count(db_path, "chunks")
+        path = db_path.parent / name
+        path.parent.mkdir(exist_ok=True)
+        path.unlink(missing_ok=True)
+        path.symlink_to(home / "unmounted")
+
+        result = runner.invoke(cli, ["reset", "--yes"])
+
+        assert result.exit_code != 0, result.output
+        assert "a link to a file that is missing" in result.output
+        assert _count(db_path, "chunks") == before
+
+    def test_a_path_from_the_environment_is_known(self, home, monkeypatch):
+        """And it is the one deleted: the default store next to it is kept."""
+        import shutil
+
+        _patch_liveness(monkeypatch)
+        runner = CliRunner()
+        default = _init_and_index(home, runner)
+        before = _count(default, "chunks")
+        other = home / "other.db"
+        shutil.copy(default, other)
+        assert _count(other, "chunks") == before >= 1
+        (default.parent / "config.json").write_text("{", encoding="utf-8")
+        monkeypatch.setenv("MEMTOMEM_STORAGE__SQLITE_PATH", str(other))
+
+        result = runner.invoke(cli, ["reset", "--yes"])
+
+        assert result.exit_code == 0, result.output
+        assert _count(other, "chunks") == 0
+        assert _count(default, "chunks") == before
+
+    def test_another_rejected_section_does_not_refuse(self, home, monkeypatch):
+        _patch_liveness(monkeypatch)
+        runner = CliRunner()
+        db_path = _init_and_index(home, runner)
+        config_path = db_path.parent / "config.json"
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        config["webhook"] = 5
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+
+        result = runner.invoke(cli, ["reset", "--yes"])
+
+        assert result.exit_code == 0, result.output
+        assert _count(db_path, "chunks") == 0
+
+
 class TestResetJson:
     """``--json`` write acks (#1615) — CONTRIBUTING write-command shape:
     success and no-op exit 0; handled failures retain their JSON body and exit

@@ -447,7 +447,12 @@ def _load_config_safely() -> tuple[Path, str | None]:
     raises :class:`_StorePathRefused` instead (:func:`_configured_db_path`).
     """
     try:
-        from memtomem.config import Mem2MemConfig, load_config_d, load_config_overrides
+        from memtomem.config import (
+            Mem2MemConfig,
+            load_config_d,
+            load_config_overrides,
+            unknown_store_reasons,
+        )
 
         cfg = Mem2MemConfig()
         load_config_d(cfg, quiet=True)
@@ -457,12 +462,14 @@ def _load_config_safely() -> tuple[Path, str | None]:
         # diagnostic surface, per feedback_doctor_no_migration_loader.
         load_config_overrides(cfg, migrate=False)
         configured = cfg.storage.sqlite_path
+        # The loader reports a file it cannot use and goes on without it.
+        unknown = "; ".join(unknown_store_reasons(cfg)) or None
     except Exception as exc:  # broad: uninstall must never abort on config
         default_db = _DEFAULT_STATE_DIR / _DEFAULT_DB_NAME
         if _is_directory_target(default_db):
             raise _StorePathRefused(_DIRECTORY) from exc
         return default_db, f"{type(exc).__name__}: {exc}"
-    return _configured_db_path(configured), None
+    return _configured_db_path(configured), unknown
 
 
 def _refuse_store_path(kind: str) -> None:
@@ -1500,7 +1507,9 @@ def uninstall(keep_config: bool, keep_data: bool, force: bool, yes: bool) -> Non
         return
 
     if config_error is not None:
-        click.secho(f"  Warning: config unreadable, using defaults: {config_error}", fg="yellow")
+        fallback = db_path == (_DEFAULT_STATE_DIR / _DEFAULT_DB_NAME).expanduser()
+        used = "config unreadable, using defaults" if fallback else "part of the config is unusable"
+        click.secho(f"  Warning: {used}: {config_error}", fg="yellow")
     reported_probe_warnings: list[str] = []
     record_narrowed_inventory_warning(
         reported_probe_warnings,

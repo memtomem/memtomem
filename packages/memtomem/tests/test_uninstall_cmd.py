@@ -1694,6 +1694,27 @@ class TestConfigFallback:
         # default DB path used as fallback → DB still gets cleaned up
         assert "Removed:" in result.output
 
+    @pytest.mark.parametrize(
+        ("content", "named"),
+        [
+            ('{"storage": {"sqlite_path": "', "config.json: not valid JSON"),
+            ("[1]", "config.json: not a JSON object"),
+            ('{"storage": 5}', "[storage] in config.json: not a JSON object"),
+        ],
+    )
+    def test_says_so_when_the_loader_goes_on_without_the_file(self, home, content, named):
+        """The loader does not raise for these, so the fallback was silent."""
+        state = home / ".memtomem"
+        state.mkdir()
+        (state / "config.json").write_text(content, encoding="utf-8")
+        (state / "memtomem.db").write_bytes(b"sqlite-fake")
+
+        result = CliRunner().invoke(cli, ["uninstall", "-y"])
+
+        assert result.exit_code == 0, result.output
+        assert f"config unreadable, using defaults: {named}" in result.output
+        assert "Removed:" in result.output
+
 
 # -------------------------------------------------------------------- 15
 #
