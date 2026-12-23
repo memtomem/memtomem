@@ -4036,7 +4036,9 @@ def _format_env_validation_error(exc: Exception) -> str:
         cause = str(exc.__cause__) if exc.__cause__ is not None else str(exc)
         return scrub_text(f"Invalid environment configuration ({label}): {cause}")
 
-    return scrub_text(f"Invalid environment configuration: {exc}")
+    # No field is attached, so name every variable that could be the cause.
+    label = ", ".join(_all_config_env_vars()) or "MEMTOMEM_*"
+    return scrub_text(f"Invalid environment configuration ({label}): {exc}")
 
 
 def _validate_env_config() -> None:
@@ -4048,7 +4050,8 @@ def _validate_env_config() -> None:
 
     try:
         Mem2MemConfig()
-    except (ValidationError, SettingsError, ValueError) as exc:
+    except (ValidationError, SettingsError, ValueError, RuntimeError) as exc:
+        # RuntimeError: a path that starts with a ``~user`` that does not exist.
         raise click.ClickException(_format_env_validation_error(exc)) from None
 
 

@@ -5507,10 +5507,20 @@ class TestFreshFlag:
             ("MEMTOMEM_EMBEDDING", '{"dimension": -1}', "MEMTOMEM_EMBEDDING"),
             ("MEMTOMEM_INDEXING__MEMORY_DIRS", "~/notes", "MEMTOMEM_INDEXING__MEMORY_DIRS"),
             ("MEMTOMEM_EMBEDDING", "notjson", "MEMTOMEM_EMBEDDING"),
+            pytest.param(
+                "MEMTOMEM_INDEXING__READ_ONLY_MEMORY_DIRS",
+                '["~mm-no-such-user-4356/notes"]',
+                "MEMTOMEM_INDEXING__READ_ONLY_MEMORY_DIRS",
+                marks=pytest.mark.skipif(
+                    sys.platform == "win32", reason="Windows can expand an unknown ~user"
+                ),
+            ),
         ],
     )
-    def test_fresh_invalid_env_var_reports_clean_error_naming_variable(
+    @pytest.mark.parametrize("fresh", [True, False])
+    def test_invalid_env_var_reports_clean_error_naming_variable(
         self,
+        fresh: bool,
         env_name: str,
         env_value: str,
         expected_name: str,
@@ -5537,7 +5547,7 @@ class TestFreshFlag:
         result = CliRunner().invoke(
             init,
             [
-                "--fresh",
+                *(["--fresh"] if fresh else []),
                 "--non-interactive",
                 "--preset",
                 "minimal",
@@ -5549,7 +5559,7 @@ class TestFreshFlag:
         )
 
         assert result.exit_code == 1, result.output
-        assert "Traceback" not in result.output
+        assert isinstance(result.exception, SystemExit)  # else Python prints a traceback
         assert expected_name in result.output
         assert config_path.read_text(encoding="utf-8") == original
         assert list(config_dir.glob("config.json.bak-*")) == []
@@ -5586,7 +5596,7 @@ class TestFreshFlag:
         )
 
         assert result.exit_code == 1, result.output
-        assert "Traceback" not in result.output
+        assert isinstance(result.exception, SystemExit)  # else Python prints a traceback
         assert "MEMTOMEM_EMBEDDING__DIMENSION" in result.output
         assert "MEMTOMEM_SEARCH__DEFAULT_TOP_K" in result.output
 
@@ -5602,7 +5612,8 @@ class TestFreshFlag:
 
         for var in [k for k in os.environ if k.upper().startswith("MEMTOMEM_")]:
             monkeypatch.delenv(var, raising=False)
-        monkeypatch.setenv("MEMTOMEM_EMBEDDING__DIMENSION", "bad\x07\nFORGED")
+        # The message repeats an unknown field name, so the characters reach it.
+        monkeypatch.setenv("MEMTOMEM_EMBEDDING", json.dumps({"bad\x07\nFORGED": 1}))
 
         set_home(monkeypatch, tmp_path)
         result = CliRunner().invoke(
@@ -5620,7 +5631,7 @@ class TestFreshFlag:
         )
 
         assert result.exit_code == 1, result.output
-        assert "MEMTOMEM_EMBEDDING__DIMENSION" in result.output
+        assert "embedding.bad\\x07\\x0aFORGED" in result.output
         assert "\x07" not in result.output
         assert not any(line.startswith("FORGED") for line in result.output.splitlines())
 
