@@ -215,22 +215,32 @@ def _resolved_settings(config: Any) -> dict[str, Any]:
     }
 
 
+# Rerankers the pipeline skips for a Korean query. Kept here, next to the
+# holdout's language labels, so the check does not ask the pipeline's own rule
+# which searches it was right to skip.
+ENGLISH_ONLY_RERANKERS = frozenset({"Xenova/ms-marco-MiniLM-L-6-v2"})
+
+
 def _check_rerank_coverage(
-    observed: list[tuple[str | None, str | None, bool]], reranker_model: str | None
+    observed: list[tuple[str | None, str | None, bool, bool]],
+    reranker_model: str | None,
+    query_langs: list[str],
 ) -> int:
     """Refuse a track whose searches were not all reranked as requested.
 
-    ``observed`` holds ``(score_scale, reranker_model, cache_hit)`` per
-    search. A rerank timeout or failure falls back to the fused order with
-    only a log warning, and ``rerank_applied`` still reads True, so only
+    ``observed`` holds ``(score_scale, reranker_model, cache_hit,
+    rerank_applied)`` per search and ``query_langs`` the language label of its
+    query. A rerank timeout or failure falls back to the fused order with only
+    a log warning, and ``rerank_applied`` still reads True, so only
     ``score_scale == "rerank"`` with the requested model proves a search was
-    reranked. Without a reranker, no search may report one. Returns the
+    reranked. Without a reranker, no search may report one. With an
+    English-only reranker the Korean searches must have been skipped, which
+    ``rerank_applied`` tells apart from a rerank that failed. Returns the
     number of reranked searches.
     """
-    cached = sum(cache_hit for _, _, cache_hit in observed)
+    cached = sum(row[2] for row in observed)
     if cached:
         raise RuntimeError(f"{cached}/{len(observed)} searches were served from the search cache")
-    reranked = [(scale, model) == ("rerank", reranker_model) for scale, model, _ in observed]
     if reranker_model is None:
         stray = [row for row in observed if row[0] == "rerank" or row[1] is not None]
         if stray:
@@ -239,12 +249,22 @@ def _check_rerank_coverage(
                 f"{stray[:3]}"
             )
         return 0
-    if not all(reranked):
-        missed = [row for row, ok in zip(observed, reranked, strict=True) if not ok]
+    english_only = reranker_model in ENGLISH_ONLY_RERANKERS
+    eligible, skipped = [], []
+    for row, lang in zip(observed, query_langs, strict=True):
+        (skipped if english_only and lang != "en" else eligible).append(row)
+    missed = [row for row in eligible if row[:2] != ("rerank", reranker_model)]
+    if missed:
         raise RuntimeError(
-            f"{len(missed)}/{len(observed)} searches not reranked by {reranker_model}: {missed[:3]}"
+            f"{len(missed)}/{len(eligible)} searches not reranked by {reranker_model}: {missed[:3]}"
         )
-    return len(reranked)
+    attempted = [row for row in skipped if row[3] or row[0] == "rerank" or row[1] is not None]
+    if attempted:
+        raise RuntimeError(
+            f"{len(attempted)}/{len(skipped)} non-English searches were given to "
+            f"{reranker_model}: {attempted[:3]}"
+        )
+    return len(eligible)
 
 
 def _check_leg_errors(observed: list[tuple[str | None, str | None]]) -> None:
@@ -337,7 +357,7 @@ async def _evaluate_track(
 
         rows: list[dict[str, Any]] = []
         latencies: list[float] = []
-        rerank_observed: list[tuple[str | None, str | None, bool]] = []
+        rerank_observed: list[tuple[str | None, str | None, bool, bool]] = []
         legs_observed: list[tuple[str | None, str | None]] = []
         for query in queries:
             qrels = build_qrels(query, all_chunks)
@@ -367,7 +387,12 @@ async def _evaluate_track(
             )
             latencies.append((time.perf_counter() - started) * 1000)
             rerank_observed.append(
-                (search_stats.score_scale, search_stats.reranker_model, search_stats.cache_hit)
+                (
+                    search_stats.score_scale,
+                    search_stats.reranker_model,
+                    search_stats.cache_hit,
+                    search_stats.rerank_applied,
+                )
             )
             legs_observed.append((search_stats.bm25_error, search_stats.dense_error))
             retrieved = [_portable_result_key(result, memory_root) for result in results]
@@ -434,7 +459,9 @@ async def _evaluate_track(
             _check_leg_errors(legs_observed)
         except RuntimeError as exc:
             raise RuntimeError(f"{track}: {exc}") from None
-        searches_reranked = _check_rerank_coverage(rerank_observed, reranker_model)
+        searches_reranked = _check_rerank_coverage(
+            rerank_observed, reranker_model, [query.lang for query in queries]
+        )
 
         aggregate: dict[str, float] = {}
         samples: dict[str, list[float]] = defaultdict(list)

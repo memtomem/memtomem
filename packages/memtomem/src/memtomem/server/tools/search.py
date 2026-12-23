@@ -102,7 +102,8 @@ async def mem_search(
         rerank: ``false`` skips the cross-encoder stage and collapses the pool
             to ``top_k`` — the fast path for latency-bounded callers, so it
             narrows recall as well as changing the score scale. Omitted/``true``
-            follows server config.
+            follows server config; an English-only model skips a query in
+            another script.
         record: ``false`` = background read, for fan-out callers: no
             access-count increments, no query history, caches neither read
             nor filled — so results can differ from a cached answer.

@@ -318,18 +318,36 @@ def test_v2_benchmark_config_runs_the_e5_profile_and_ignores_ambient_env(
 
 def test_v2_benchmark_refuses_searches_not_reranked_as_requested():
     benchmark = _load("benchmark_v2_coverage", "tools/retrieval-eval/benchmark_v2.py")
-    reranked = ("rerank", "jina", False)
-    assert benchmark._check_rerank_coverage([reranked, reranked], "jina") == 2
-    assert benchmark._check_rerank_coverage([("rrf", None, False)], None) == 0
+    check = benchmark._check_rerank_coverage
+    reranked = ("rerank", "jina", False, True)
+    assert check([reranked, reranked], "jina", ["en", "ko"]) == 2
+    assert check([("rrf", None, False, False)], None, ["en"]) == 0
     # A timeout or failure falls back to the fused order.
     with pytest.raises(RuntimeError, match="1/2 searches not reranked by jina"):
-        benchmark._check_rerank_coverage([reranked, ("rrf", None, False)], "jina")
+        check([reranked, ("rrf", None, False, True)], "jina", ["en", "ko"])
     with pytest.raises(RuntimeError, match="not reranked by jina"):
-        benchmark._check_rerank_coverage([("rerank", "other", False)], "jina")
+        check([("rerank", "other", False, True)], "jina", ["en"])
     with pytest.raises(RuntimeError, match="search cache"):
-        benchmark._check_rerank_coverage([("rerank", "jina", True)], "jina")
+        check([("rerank", "jina", True, True)], "jina", ["en"])
     with pytest.raises(RuntimeError, match="reranked without a reranker"):
-        benchmark._check_rerank_coverage([("rerank", "jina", False)], None)
+        check([("rerank", "jina", False, True)], None, ["en"])
+
+
+def test_v2_benchmark_expects_an_english_reranker_to_skip_korean_only():
+    benchmark = _load("benchmark_v2_language", "tools/retrieval-eval/benchmark_v2.py")
+    check = benchmark._check_rerank_coverage
+    (model,) = benchmark.ENGLISH_ONLY_RERANKERS
+    reranked, skipped = ("rerank", model, False, True), ("rrf", None, False, False)
+    assert check([reranked, skipped], model, ["en", "ko"]) == 1
+    assert check([skipped, skipped], model, ["ko", "ko"]) == 0
+    # A rule that skips English queries too must not pass as a skip.
+    with pytest.raises(RuntimeError, match="1/1 searches not reranked"):
+        check([skipped, skipped], model, ["en", "ko"])
+    with pytest.raises(RuntimeError, match="non-English searches were given to"):
+        check([reranked, reranked], model, ["en", "ko"])
+    # Reached the reranker and failed: the scale alone reads like a skip.
+    with pytest.raises(RuntimeError, match="non-English searches were given to"):
+        check([reranked, ("rrf", None, False, True)], model, ["en", "ko"])
 
 
 def test_model_comparison_e5_profiles_match_the_korean_preset_and_carry_licenses():
@@ -567,6 +585,7 @@ class _FakeSearchStats:
     ):
         self.score_scale = score_scale
         self.reranker_model = reranker_model
+        self.rerank_applied = reranker_model is not None
         self.cache_hit = False
         self.bm25_error = bm25_error
         self.dense_error = dense_error

@@ -1070,7 +1070,19 @@ def _step_reranker(state: dict) -> None:
     state["rerank_enabled"] = True
     state["rerank_model"] = models[choice]
     click.secho(f"  Reranker '{models[choice]}' selected.", fg="green")
-    click.echo(f"  Model downloads on first search ({_fastembed_cache_hint()}).")
+    if choice == 1:
+        # The measured gain needs the larger pool, but writing it here would
+        # overwrite a pool the user chose, or pass a lower ``max_pool``.
+        pool_cmd = _cli_command(state, "config set rerank.min_pool 50")
+        click.echo("  Queries in Korean or another non-Latin script skip this model.")
+        click.echo(
+            "  It reranks 20 candidates by default. With 50 it found more of the evidence in"
+        )
+        click.echo(
+            "  memtomem's English benchmark, and added about 0.5 s per search instead of 0.2 s:"
+        )
+        click.echo(f"    {pool_cmd}   (rerank.max_pool must be at least 50)")
+    click.echo(f"  Model downloads on first use ({_fastembed_cache_hint()}).")
     click.echo()
 
 

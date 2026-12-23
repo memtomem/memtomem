@@ -631,6 +631,33 @@ class TestRerankerStep:
             "license of its own."
         ) in shown
 
+    def test_wizard_english_choice_suggests_the_larger_pool_without_setting_it(self) -> None:
+        """Option [1] says which queries skip the model and how to widen the
+        pool. It records only the model: a pool in state would overwrite one the
+        user chose, or exceed a lower ``max_pool`` on a re-run."""
+        import click
+        from click.testing import CliRunner
+
+        from memtomem.cli.init_cmd import _step_reranker
+
+        state: dict = {}
+
+        @click.command()
+        def harness() -> None:
+            _step_reranker(state)
+
+        result = CliRunner().invoke(harness, input="y\n1\n")
+
+        assert result.exit_code == 0, result.output
+        assert state == {
+            "rerank_enabled": True,
+            "rerank_model": "Xenova/ms-marco-MiniLM-L-6-v2",
+        }
+        shown = " ".join(result.output.split())
+        assert "Queries in Korean or another non-Latin script skip this model." in shown
+        assert "config set rerank.min_pool 50 (rerank.max_pool must be at least 50)" in shown
+        assert "Model downloads on first use" in shown
+
     def test_rerank_disabled_preserves_existing_rerank_fields(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

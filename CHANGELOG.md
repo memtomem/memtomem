@@ -40,6 +40,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Changed
 
+- **An English-only reranker skips queries it cannot read.** With reranking on and an English-only
+  model, including the default `Xenova/ms-marco-MiniLM-L-6-v2`, a query with letters from a
+  non-Latin script now keeps the fused order, as with `rerank=false`. Before, the model reordered
+  those results: on the repository's bilingual benchmark, Korean nDCG@10 was 0.52 without it and
+  0.35 with it. English queries, multilingual models and custom models are reranked as before, and
+  reranking stays off by default. When `rerank=true` has no effect, the search hint now names both
+  possible reasons. The `mm init` reranker step says which queries the English model skips and
+  shows the command for a larger candidate pool.
+
 - **`mm memory doctor` no longer says a file changed on disk when its tags were changed in the
   index (#4343).** Renaming, merging, deleting or replacing tags and auto-tagging write the index and
   leave the file as it was. When that changes which tags a chunk carries, `stale_index` can

@@ -1274,6 +1274,16 @@ If retrieval finds enough matches, the reranker has at least `top_k` candidates 
 
 If reranking fails at runtime, the pipeline logs a warning and returns up to `top_k` results in the original fused order. Configuration errors, such as an unsupported model or missing fastembed installation, are reported directly.
 
+Some rerankers read English only. A query with letters from a non-Latin script, such as Korean, Japanese or Cyrillic, skips them and keeps the fused order, because the model would rank text it cannot read. A single Greek letter in an English query, as in `50 µs`, does not count. The rule looks at the query, not at the notes, and it cannot tell English from another language written in Latin letters. It covers these models:
+
+- `fastembed`: `Xenova/ms-marco-MiniLM-L-6-v2` (the default), `Xenova/ms-marco-MiniLM-L-12-v2`, `jinaai/jina-reranker-v1-tiny-en`, `jinaai/jina-reranker-v1-turbo-en`
+- `local`: `cross-encoder/ms-marco-MiniLM-L-6-v2`, `cross-encoder/ms-marco-MiniLM-L-12-v2`
+- `cohere`: `rerank-english-v3.0`
+
+Every other model reranks all queries. To rerank Korean queries, use a multilingual model.
+
+For English notes, a larger pool can be worth its cost. On 470 LongMemEval_S questions with hybrid search and `top_k=10`, the default model with `min_pool=50` returned all of the evidence for 77% of the questions, against 72% without a reranker. On the machine measured, a pool of 20 added about 0.2 s to a search and a pool of 50 about 0.5 s. Set it with `mm config set rerank.min_pool 50`; `rerank.max_pool` must be at least as large.
+
 Changes to `rerank.enabled`, `rerank.oversample`, `rerank.min_pool`, and `rerank.max_pool` take effect immediately when you use the MCP `mem_config` tool or the Web UI Settings panel in the running process. Turning off `rerank.enabled` affects new searches. Searches already in progress finish with the original reranker.
 
 The `mm config set` command writes only to `config.json`. To change `rerank.provider`, `rerank.model`, or `rerank.api_key`, edit the file directly. Neither `mem_config` nor the Settings panel can change these three fields.
@@ -1282,7 +1292,7 @@ For either kind of file change, `mm web` reads the new settings the next time th
 
 To reduce latency, skip reranking **for a single call**. In MCP, pass `rerank=false` to `mem_search` or `mem_context_compose`. In the CLI, pass `--no-rerank` to `mm search` or `mm pinned compose`.
 
-This limits the candidate pool to `top_k` and skips the cross-encoder. The search typically finishes in well under a second, though results may be less precise. Omitting the parameter or passing `true` uses the server setting. Passing `true` has no effect if the server has disabled reranking.
+This limits the candidate pool to `top_k` and skips the cross-encoder. The search typically finishes in well under a second, though results may be less precise. Omitting the parameter or passing `true` uses the server setting. Passing `true` has no effect if the server has disabled reranking, or if its model reads English only and the query is in another script.
 
 > **Deprecated:** earlier releases exposed `MEMTOMEM_RERANK__TOP_K` / `rerank.top_k` as an absolute candidate-pool size. The field still loads (legacy configs are migrated to `rerank.min_pool` with a `DeprecationWarning`) but is slated for removal in a future release. Use `rerank.oversample` + `rerank.min_pool` + `rerank.max_pool` instead.
 
