@@ -62,6 +62,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **Text from `config.json` is escaped in the loader warnings and in the `mm init` summary (#4357).**
+  A newline or control character in a value reached the terminal as it was, so it could forge an
+  output line or send a terminal control sequence. The warnings about a rejected or unknown
+  setting, and the "Reset to default" and "Preserved from existing config" blocks of `mm init`, now
+  show such characters as escapes, as `mm config show` does. The file is not changed.
+
 - **An embedding reset also refuses when a config file could not be used at all (#4336).** When the
   configuration was loaded with a `config.json` or `config.d` file that is unreadable, is not valid
   JSON or is not a JSON object, or with an `embedding` value that is not an object, the reset on the

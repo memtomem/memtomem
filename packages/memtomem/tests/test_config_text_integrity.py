@@ -218,3 +218,39 @@ def test_fragment_log_virtual_path_on_all_platforms(config_home, monkeypatch, ca
         == f"Config fragment {scrub_text(str(path))} is not a JSON object (ignored)"
     )
     assert record.config_fragment_path == str(path)
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        {"indexing": {"max_chunk_tokens": HOSTILE}},
+        {HOSTILE: {"key": "value"}},
+    ],
+    ids=["rejected-value", "unknown-section"],
+)
+def test_override_log_escapes_text_from_the_file(config_home, caplog, document):
+    path = config_home / "config.json"
+    path.write_text(json.dumps(document))
+    before = path.read_bytes()
+    with caplog.at_level(logging.WARNING, logger="memtomem.config"):
+        cfg_mod.load_config_overrides(Mem2MemConfig(), migrate=False)
+    messages = [r.getMessage() for r in caplog.records if r.name == "memtomem.config"]
+    assert any("FORGED" in message for message in messages)
+    assert all(message.isprintable() for message in messages)
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("fresh", [True, False], ids=["reset-block", "preserved-block"])
+def test_init_blocks_escape_values_from_the_file(config_home, fresh):
+    path = config_home / "config.json"
+    path.write_text(json.dumps({"indexing": {"chunk_input_prefix": HOSTILE}}))
+    args = ["init", "--non-interactive", "--preset", "minimal", "--mcp", "skip"]
+    result = CliRunner().invoke(cli, [*args, "--fresh"] if fresh else args, color=True)
+    assert result.exit_code == 0, repr(result.output)
+    lines = click.unstyle(result.output).splitlines()
+    marker = "[-]" if fresh else "[!]"
+    shown = [line for line in lines if f"{marker} indexing.chunk_input_prefix" in line]
+    assert len(shown) == 1
+    assert ESCAPED in shown[0]
+    assert HOSTILE not in result.output
+    assert not any(line.startswith("FORGED") for line in lines)

@@ -1741,13 +1741,16 @@ def _flatten_init_data_keys(init_data: dict) -> set[str]:
 
 def _fmt_config_value(v: object) -> str:
     """Render a config value for the summary — keep bools lowercase so they
-    match how they appear in config.json."""
+    match how they appear in config.json.
+
+    The text comes from config.json, so a string goes through
+    :func:`scrub_text`; ``json.dumps`` already escapes the other types."""
     if isinstance(v, bool):
         return "true" if v else "false"
     if v is None:
         return "null"
     if isinstance(v, str):
-        return v
+        return scrub_text(v)
     return json.dumps(v, default=str)
 
 
@@ -1873,7 +1876,7 @@ def _emit_reset_block(
     )
     for key, value, default_val in sorted(drops):
         click.secho(
-            f"    [-] {key}: {_fmt_config_value(value)} → "
+            f"    [-] {scrub_text(key)}: {_fmt_config_value(value)} → "
             f"{_fmt_config_value(default_val)} (default)",
             fg="cyan",
         )
@@ -1932,7 +1935,7 @@ def _emit_preserved_block(
     )
     for key, value, default_val in sorted(flagged):
         click.secho(
-            f"    [!] {key} = {_fmt_config_value(value)}   "
+            f"    [!] {scrub_text(key)} = {_fmt_config_value(value)}   "
             f"(built-in default: {_fmt_config_value(default_val)})",
             fg="yellow",
         )
