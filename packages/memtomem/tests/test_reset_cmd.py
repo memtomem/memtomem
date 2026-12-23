@@ -252,7 +252,46 @@ class TestResetUnknownStore:
         result = runner.invoke(cli, ["reset", "--yes"])
 
         assert result.exit_code != 0, result.output
-        assert "a link to a file that is missing" in result.output
+        assert f" {name}: a link to a file that is missing" in result.output
+        assert _count(db_path, "chunks") == before
+
+    @pytest.mark.skipif(
+        os.name == "nt" or getattr(os, "geteuid", lambda: 1)() == 0,
+        reason="needs POSIX permissions that apply to this user",
+    )
+    @pytest.mark.requires_symlinks
+    @pytest.mark.parametrize("layer", ["config.json", "config.d"])
+    def test_a_file_that_may_not_be_read_is_not_a_missing_file(self, home, monkeypatch, layer):
+        """Python 3.14's ``Path.exists()`` and ``is_file()`` answer ``False`` for these."""
+        _patch_liveness(monkeypatch)
+        runner = CliRunner()
+        db_path = _init_and_index(home, runner)
+        before = _count(db_path, "chunks")
+        state = db_path.parent
+        named = json.dumps({"storage": {"sqlite_path": str(home / "other.db")}})
+        if layer == "config.json":
+            closed = home / "closed"
+            closed.mkdir()
+            (closed / "real.json").write_text(named, encoding="utf-8")
+            (state / "config.json").unlink()
+            (state / "config.json").symlink_to(closed / "real.json")
+            mode = 0
+        else:
+            closed = state / "config.d"
+            closed.mkdir()
+            (closed / "10.json").write_text(named, encoding="utf-8")
+            mode = 0o400  # the names can be listed, the files cannot be reached
+        closed.chmod(mode)
+        try:
+            result = runner.invoke(cli, ["reset", "--yes", "--force", "--json"])
+        finally:
+            closed.chmod(0o700)
+
+        assert result.exit_code == 1, result.output
+        answer = json.loads(result.stdout)
+        assert answer["ok"] is False
+        assert "may not be read" in answer["reason"]
+        assert "Path is not accessible" in answer["reason"]
         assert _count(db_path, "chunks") == before
 
     def test_a_path_from_the_environment_is_known(self, home, monkeypatch):

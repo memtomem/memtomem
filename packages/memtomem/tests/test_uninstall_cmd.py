@@ -1715,6 +1715,46 @@ class TestConfigFallback:
         assert f"config unreadable, using defaults: {named}" in result.output
         assert "Removed:" in result.output
 
+    @staticmethod
+    def _two_stores(home) -> tuple[Path, Path]:
+        """A fragment that names a store of its own, next to the default one."""
+        state = home / ".memtomem"
+        (state / "config.d").mkdir(parents=True)
+        custom = home / "custom" / "mine.db"
+        custom.parent.mkdir()
+        custom.write_bytes(b"sqlite-fake")
+        (state / "config.d" / "10.json").write_text(
+            json.dumps({"storage": {"sqlite_path": str(custom)}}), encoding="utf-8"
+        )
+        default = state / "memtomem.db"
+        default.write_bytes(b"sqlite-fake")
+        return custom, default
+
+    def test_does_not_say_defaults_for_a_store_the_config_named(self, home):
+        custom, default = self._two_stores(home)
+        (home / ".memtomem" / "config.json").write_text("{", encoding="utf-8")
+
+        result = CliRunner().invoke(cli, ["uninstall", "-y", "--keep-config"])
+
+        assert result.exit_code == 0, result.output
+        assert "part of the config is unusable: config.json: not valid JSON" in result.output
+        assert "using defaults" not in result.output
+        assert not custom.exists()
+
+    def test_a_failed_look_at_the_config_keeps_the_store_it_named(self, home, monkeypatch):
+        custom, default = self._two_stores(home)
+
+        def _boom(_cfg):
+            raise PermissionError("fake permission denied on config.d")
+
+        monkeypatch.setattr("memtomem.config.unknown_store_reasons", _boom)
+
+        result = CliRunner().invoke(cli, ["uninstall", "-y", "--keep-config"])
+
+        assert result.exit_code == 0, result.output
+        assert "part of the config is unusable: PermissionError" in result.output
+        assert not custom.exists()
+
 
 # -------------------------------------------------------------------- 15
 #

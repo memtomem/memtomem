@@ -424,15 +424,27 @@ async def _run(
         load_config_overrides,
         unknown_store_reasons,
     )
+    from memtomem.errors import ConfigPathAccessError
     from memtomem.storage.sqlite_backend import FILE_URI_STORE_REFUSAL, SqliteBackend
 
     cfg = Mem2MemConfig()
-    load_config_d(cfg)
-    # migrate=False: reset only needs the db path here — the auto-discover
-    # migration would rewrite config.json (and create its lock sidecar) on a
-    # read-only lookup, per feedback_doctor_no_migration_loader. The backend
-    # construction below still applies the same storage config.
-    load_config_overrides(cfg, migrate=False)
+    try:
+        # require_access: a config file that may not be read is not a missing
+        # one, and that is what the plain probes take it for on Python 3.14.
+        load_config_d(cfg, require_access=True)
+        # migrate=False: reset only needs the db path here — the auto-discover
+        # migration would rewrite config.json (and create its lock sidecar) on a
+        # read-only lookup, per feedback_doctor_no_migration_loader. The backend
+        # construction below still applies the same storage config.
+        load_config_overrides(cfg, migrate=False, require_access=True)
+    except ConfigPathAccessError as exc:
+        _refuse(
+            "Reset refused; nothing was deleted. Part of the config may not be read, so the "
+            "database it names is not known.",
+            "Restore access to that path, then retry.",
+            cause=str(exc),
+            as_json=as_json,
+        )
     unknown = unknown_store_reasons(cfg)
     if unknown:
         # ``--yes`` and ``--force`` do not override it: which store to delete

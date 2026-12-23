@@ -2392,13 +2392,14 @@ def unknown_store_reasons(config: object) -> list[str]:
     if env_var_owning("storage", "sqlite_path"):
         return []
     # The loaders take a link whose target is missing for a missing file.
-    fragments = _CONFIG_D_PATH.expanduser()
-    entries = [_override_path(), fragments]
+    fragments = _config_d_path()
+    entries = [("", _override_path()), ("", fragments)]
     if fragments.is_dir():
-        entries += sorted(fragments.glob("*.json"))
+        # The names the fragment loader would read, labelled as its diagnostics are.
+        entries += [("config.d/", p) for p in sorted(fragments.iterdir()) if p.suffix == ".json"]
     broken = [
-        scrub_text(f"{entry.name}: a link to a file that is missing")
-        for entry in entries
+        scrub_text(f"{layer}{entry.name}: a link to a file that is missing")
+        for layer, entry in entries
         if entry.is_symlink() and not entry.exists()
     ]
     return [*_rejected_sections(config, "storage"), *broken]

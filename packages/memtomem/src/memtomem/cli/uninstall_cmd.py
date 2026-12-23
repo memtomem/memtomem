@@ -462,13 +462,17 @@ def _load_config_safely() -> tuple[Path, str | None]:
         # diagnostic surface, per feedback_doctor_no_migration_loader.
         load_config_overrides(cfg, migrate=False)
         configured = cfg.storage.sqlite_path
-        # The loader reports a file it cannot use and goes on without it.
-        unknown = "; ".join(unknown_store_reasons(cfg)) or None
     except Exception as exc:  # broad: uninstall must never abort on config
         default_db = _DEFAULT_STATE_DIR / _DEFAULT_DB_NAME
         if _is_directory_target(default_db):
             raise _StorePathRefused(_DIRECTORY) from exc
         return default_db, f"{type(exc).__name__}: {exc}"
+    try:
+        # The loader reports a file it cannot use and goes on without it.
+        unknown = "; ".join(unknown_store_reasons(cfg)) or None
+    except OSError as exc:
+        # Outside the fallback above: the path that was read stays the one in use.
+        unknown = f"{type(exc).__name__}: {exc}"
     return _configured_db_path(configured), unknown
 
 
