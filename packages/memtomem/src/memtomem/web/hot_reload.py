@@ -160,23 +160,18 @@ def commit_writer_signature(app: FastAPI) -> None:
 def _refresh_load_diagnostics(app: FastAPI) -> None:
     """Re-derive which sections the files on disk currently reject.
 
-    A save can repair the very section a load rejected: the write is
-    delta-only, so a section whose values all match the lower layers is
-    simply dropped from the file. The live config still carries the record
-    from the load that rejected it, and the signature just banked is exactly
-    what stops a reload from replacing it — so without this the warning
-    outlives the file that caused it and keeps telling the user to fix
-    something that is already valid (#2385).
+    The signature just banked stops a reload from replacing the record on the
+    live config, so without this it could outlive a rejection in ``config.d``,
+    or miss a new one. Only a fresh read knows which are current (#2385).
 
-    Re-derived rather than cleared. A rejected section can also *survive* a
-    save: ``save_config_overrides`` merges into the existing file and only
-    owns the ``MUTABLE_FIELDS`` allowlist, and a ``config.d`` fragment is
-    never touched by a save at all. Only a fresh read knows which.
+    A rejected ``config.json`` section, a rejected ``embedding`` section and a
+    file unusable as a whole stay listed until a reload replaces the config.
+    Until then the running process is without their values, whatever this read
+    finds: a save relies on the record to keep the file's section (#4363), and
+    the embedding reset relies on it to refuse (#4325).
 
-    A rejected ``embedding`` section, or a file unusable as a whole, is the
-    exception and stays listed until a reload replaces the config. Its values take effect only then or at a
-    restart, so the running process is still without them whatever this read
-    finds, and the embedding reset relies on the record to refuse (#4325).
+    That includes a section repaired from outside during the save: it stays
+    listed, and unused, until the files change again or the server restarts.
 
     Deliberately not the reload path: nothing here replaces ``app.state
     .config`` or touches the runtime. A failure leaves the previous records
@@ -190,8 +185,11 @@ def _refresh_load_diagnostics(app: FastAPI) -> None:
     try:
         # Tolerant and non-migrating: this is a read for reporting only, and
         # it must not raise on the same file the write just validated, nor
-        # rewrite it.
-        fresh = _build_fresh_config_impl(migrate=False, strict_overrides=False)
+        # rewrite it. Without the final profile check, which would hide the
+        # rejections when the remaining settings do not fit together.
+        fresh = _build_fresh_config_impl(
+            migrate=False, strict_overrides=False, validate_profile=False
+        )
     except Exception:
         logger.debug(
             "Could not re-read %s to refresh config load diagnostics after a write",
@@ -200,14 +198,18 @@ def _refresh_load_diagnostics(app: FastAPI) -> None:
         )
         return
     blocks_reset = (None, "embedding")
-    kept = [entry for entry in diagnostics if entry.section in blocks_reset]
-    # By file, not by equality: the same file can fail in another way now.
-    listed = {entry.path for entry in kept}
-    diagnostics[:] = kept + [
+    kept = [
         entry
-        for entry in fresh.load_diagnostics
-        if entry.section not in blocks_reset or entry.path not in listed
+        for entry in diagnostics
+        if entry.section in blocks_reset or entry.layer == "config.json"
     ]
+
+    # By file, not by equality: the same file can fail in another way now.
+    def _key(entry: Any) -> tuple[str, str | None]:
+        return entry.path, None if entry.section in blocks_reset else entry.section
+
+    listed = {_key(entry) for entry in kept}
+    diagnostics[:] = kept + [entry for entry in fresh.load_diagnostics if _key(entry) not in listed]
 
 
 def initialize_reload_state(app: FastAPI) -> None:

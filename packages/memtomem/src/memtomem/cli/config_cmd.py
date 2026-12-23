@@ -138,6 +138,7 @@ def config_set(key: str, value: str) -> None:
     from memtomem.config import (
         _migrate_auto_discover_once,
         assign_section_fields,
+        rejected_sections,
         save_config_overrides,
         validation_error_message,
     )
@@ -184,12 +185,14 @@ def config_set(key: str, value: str) -> None:
     # Only an accepted proposal may trigger the legacy migration. Apply it to
     # the pre-edit config, preserving the old ordering (including an explicit
     # auto_discover edit), then apply the already-validated requested value.
-    _migrate_auto_discover_once(cfg)
+    # A repair can still be refused below, and then the file must be unchanged.
+    if section_name not in rejected_sections(cfg):
+        _migrate_auto_discover_once(cfg)
     section_obj = getattr(cfg, section_name)
     old_val = assign_section_fields(section_obj, {field_name: coerced})[field_name]
 
     try:
-        receipt = save_config_overrides(cfg)
+        receipt = save_config_overrides(cfg, changed={key}, repair=True)
     except ValueError as e:
         click.echo(click.style(f"{key}: {e}", fg="red"))
         raise SystemExit(1)
@@ -214,6 +217,13 @@ def config_set(key: str, value: str) -> None:
         click.echo(line)
     for line in egress_before.new_egress_lines(_EgressSnapshot.of(fresh)):
         click.echo(click.style(line, fg="yellow"))
+
+    # Even a repeated set can differ from what a running server loaded (#3103).
+    if section_name == "rerank":
+        note = "Running MCP servers keep their current rerank settings until you restart them."
+        if field_name == "enabled" and coerced is False and cfg.rerank.provider == "cohere":
+            note += " They may still send search queries and candidate text to Cohere."
+        click.echo(click.style(note, fg="yellow"))
 
     # Rebuild the FTS index on every ``search.tokenizer`` set — including one
     # that changes nothing, which is what makes re-running the command a

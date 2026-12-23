@@ -2494,36 +2494,54 @@ class IndexEngine:
         if len(stored) > 1 and force:
             return NamespaceDecision(target=ruled, stored=stored, reason="mixed_force_refused")
 
-        undecoded_name = False
         if not stored:
-            # A source the store has never seen, or one whose database is gone:
-            # a day file's name still says which namespace it was written for
-            # (ADR-0043). Above the session binding, so ``mem_index`` in a bound
-            # session rebuilds a tree into the namespaces it was written in;
-            # below stored rows, so a file whose rows were moved keeps the move.
-            from memtomem.memory_scope import day_file_declaration
+            return self._unstored_namespace_decision(file_path, ruled, new_source_namespace)
 
-            declared, shaped = day_file_declaration(file_path)
-            if declared is not None:
-                return NamespaceDecision(
-                    target=self._carve_out(declared), reason="declared_by_name"
-                )
-            undecoded_name = shaped
+        # Several namespaces, no ``force``: only the changed chunks take this.
+        return NamespaceDecision(target=ruled, stored=stored, reason="resolved")
 
-        if not stored and new_source_namespace is not None:
+    def _unstored_namespace_decision(
+        self, file_path: Path, ruled: str | None, new_source_namespace: str | None = None
+    ) -> NamespaceDecision:
+        """:meth:`_namespace_decision` for a source with no stored rows.
+
+        ``ruled`` is the path rules' answer. Synchronous and storage-free, so
+        ``mm memory doctor`` can ask it what a rebuild would decide
+        (:meth:`rebuild_namespace_for`).
+        """
+        # A source the store has never seen, or one whose database is gone:
+        # a day file's name still says which namespace it was written for
+        # (ADR-0043). Above the session binding, so ``mem_index`` in a bound
+        # session rebuilds a tree into the namespaces it was written in;
+        # below stored rows, so a file whose rows were moved keeps the move.
+        from memtomem.memory_scope import day_file_declaration
+
+        declared, shaped = day_file_declaration(file_path)
+        if declared is not None:
+            return NamespaceDecision(target=self._carve_out(declared), reason="declared_by_name")
+
+        if new_source_namespace is not None:
             # The only place a bound namespace applies: a source the store has
             # never seen. Deliberately *below* the preserved and mixed-force
             # branches, so binding can neither move an indexed file nor slip
             # past the refusal a mixed file earns (#2104).
             return NamespaceDecision(
-                target=new_source_namespace,
-                reason="bound_new_source",
-                undecoded_name=undecoded_name,
+                target=new_source_namespace, reason="bound_new_source", undecoded_name=shaped
             )
 
-        return NamespaceDecision(
-            target=ruled, stored=stored, reason="resolved", undecoded_name=undecoded_name
-        )
+        return NamespaceDecision(target=ruled, reason="resolved", undecoded_name=shaped)
+
+    def rebuild_namespace_for(
+        self, file_path: Path, *, resolved_roots: frozenset[Path] | None = None
+    ) -> str:
+        """The namespace ``file_path``'s chunks get from an index pass into an empty database.
+
+        As stored: the untagged carve-out is its stored spelling. No caller
+        namespace and no session binding is assumed. ``file_path`` is the
+        resolved path a pass decides on (:func:`_decision_path`).
+        """
+        ruled, _ = self._resolve_namespace_directed(file_path, None, resolved_roots=resolved_roots)
+        return self._canonical_namespace(self._unstored_namespace_decision(file_path, ruled).target)
 
     def _carve_out(self, namespace: str) -> str | None:
         """``namespace`` as the resolver answers it: ``None`` for the untagged default.
