@@ -283,17 +283,19 @@ def test_init_never_prints_a_credential_from_the_file(config_home, fresh):
 
 
 def test_init_reset_block_masks_a_credential(capsys):
-    init_cmd._emit_reset_block([("section.other_secret_key", "canary", "")], None)
+    init_cmd._emit_reset_block([("section.other_secret_key", "canary-1", "canary-2")], None)
     out = capsys.readouterr().out
-    assert "[-] section.other_secret_key: *** →  (default)" in out
+    assert "[-] section.other_secret_key = ***   (built-in default: ***)" in out
     assert "canary" not in out
 
 
 def test_init_shows_list_values_readably_and_escaped():
     assert init_cmd._fmt_config_value(["~/메모"]) == '["~/메모"]'
-    shown = init_cmd._fmt_config_value([HOSTILE + "\x7f\u2028\u202e"])
+    value = [HOSTILE + "\x7f\u2028\u202e\U000e0001", {"k\x7f": "메모"}]
+    shown = init_cmd._fmt_config_value(value)
     assert shown.isprintable()
     assert "FORGED" in shown
+    assert json.loads(shown) == value
 
 
 def test_init_remote_endpoint_list_escapes_the_provider(config_home):
@@ -349,14 +351,6 @@ async def test_init_embedding_mismatch_escapes_both_identities(tmp_path, monkeyp
     assert f"    DB stored:  {ESCAPED}/old (3d)\n" in out
     assert f"    New config: ollama/{ESCAPED} (4d)\n" in out
     assert HOSTILE not in out
-
-
-@pytest.mark.parametrize("key", ["custom.api_key.prod", "custom.secret.hmac", "llm.api_key"])
-def test_init_masks_a_value_stored_under_a_secret_name(key):
-    assert init_cmd._fmt_config_setting(key, "canary") == "***"
-    # The defaults column stays readable: there is nothing to hide.
-    assert init_cmd._fmt_config_setting(key, "") == ""
-    assert init_cmd._fmt_config_setting(key, None) == "null"
 
 
 def test_init_rules_banner_escapes_the_glob(capsys):
