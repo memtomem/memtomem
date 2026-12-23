@@ -283,7 +283,8 @@ def _rebuild_fts(
         retry_cmd = retry_command or f"mm config set search.tokenizer {requested}"
         click.echo(
             click.style(
-                f"error: search.tokenizer was saved, but the FTS index rebuild failed: {e}",
+                f"error: search.tokenizer was saved, but the FTS index rebuild failed: "
+                f"{scrub_text(str(e))}",
                 fg="red",
             )
         )

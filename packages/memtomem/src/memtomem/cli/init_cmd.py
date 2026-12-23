@@ -1027,7 +1027,7 @@ def _fastembed_cache_hint() -> str:
     for env in ("MEMTOMEM_FASTEMBED_CACHE", "FASTEMBED_CACHE_PATH"):
         raw = os.environ.get(env)
         if raw:
-            return f"{raw}, from ${env}"
+            return f"{scrub_text(raw)}, from ${env}"
     return "~/.memtomem/cache/fastembed/ by default, override with $MEMTOMEM_FASTEMBED_CACHE"
 
 
@@ -1114,7 +1114,9 @@ def _step_memory_dir(state: dict) -> None:
             fg="red",
         )
     if not memory_path.exists():
-        create = nav_confirm(f"  '{memory_dir}' doesn't exist. Create it?", default=True)
+        create = nav_confirm(
+            f"  '{scrub_text(memory_dir)}' doesn't exist. Create it?", default=True
+        )
         if create:
             # Created by ``_apply_deferred_wizard_writes`` once the config is
             # saved, so a quit at a later step leaves nothing behind (#4023).
@@ -1322,16 +1324,21 @@ def _emit_rules_banner(
         click.echo()
         return
     for _, rule in replaced:
-        line = f"    ↻ {rule['path_glob']:<40} (replaced legacy '{rule['namespace']}' rule)"
+        line = (
+            f"    ↻ {scrub_text(rule['path_glob']):<40} "
+            f"(replaced legacy '{scrub_text(rule['namespace'])}' rule)"
+        )
         click.secho(line, fg="cyan")
     for _, rule in proposed:
-        line = f"    + {rule['path_glob']:<40} → {rule['namespace']}"
+        line = f"    + {scrub_text(rule['path_glob']):<40} → {rule['namespace']}"
         click.secho(line, fg="green")
     for _, rule in skipped:
-        line = f"    ⏭ {rule['path_glob']:<40} (existing rule kept)"
+        line = f"    ⏭ {scrub_text(rule['path_glob']):<40} (existing rule kept)"
         click.secho(line, fg="yellow")
     for _, rule in shadowed:
-        line = f"    ⚠ {rule['path_glob']:<40} (shadowed by an existing rule — not added)"
+        line = (
+            f"    ⚠ {scrub_text(rule['path_glob']):<40} (shadowed by an existing rule — not added)"
+        )
         click.secho(line, fg="yellow")
     click.echo()
 
@@ -1485,7 +1492,7 @@ def _step_namespace(state: dict) -> None:
         except ValueError as exc:
             # The same check ``mm config set`` applies (#2946); ask again
             # rather than write a default the indexer would skip.
-            click.echo(click.style(f"  {exc}", fg="red"))
+            click.echo(click.style(f"  {scrub_text(str(exc))}", fg="red"))
             continue
         break
     state["default_ns"] = value
@@ -1579,7 +1586,7 @@ def _apply_settings_hooks(state: dict) -> None:
     except PrivacyScanError as exc:
         # A pre-existing canonical with a secret in it: Gate A refused the
         # fan-out before writing anything (#3343). Report it and go on.
-        click.secho(f"  {exc.message}", fg="red")
+        click.secho(f"  {scrub_text(exc.message)}", fg="red")
         click.echo()
         return
     except OSError as exc:
@@ -1762,7 +1769,9 @@ def _fmt_config_value(v: object) -> str:
 def _fmt_config_setting(key: str, v: object) -> str:
     """:func:`_fmt_config_value` for the flat *key*, with a credential masked
     as ``mm config show`` masks it."""
-    if is_secret_key(key.rsplit(".", 1)[-1]) and v not in (None, ""):
+    # Any part, not only the last: the flat key of a dict stored under a secret
+    # name ends with that dict's own key.
+    if any(is_secret_key(part) for part in key.split(".")) and v not in (None, ""):
         return MASK
     return _fmt_config_value(mask_secrets(v))
 
@@ -1904,7 +1913,7 @@ def _emit_reset_block(
         )
     if backup_path is not None:
         click.echo()
-        click.echo(f"  Backup saved to: {backup_path}")
+        click.echo(f"  Backup saved to: {scrub_text(str(backup_path))}")
     click.echo()
     click.secho(
         "  [!] If the web UI is running, restart it to pick up the new config.",
@@ -1993,8 +2002,8 @@ def _maybe_offer_embedding_reset(state: dict, *, interactive: bool) -> None:
     except Exception as exc:
         state["_active_db_status"] = _ActiveDbStatus("unverified", db_path, None)
         click.secho(
-            f"  Warning: could not check DB embedding state ({exc.__class__.__name__}: {exc}). "
-            f"Run 'mm embedding-reset --mode status' to verify manually.",
+            f"  Warning: could not check DB embedding state ({exc.__class__.__name__}: "
+            f"{scrub_text(str(exc))}). Run 'mm embedding-reset --mode status' to verify manually.",
             fg="yellow",
         )
 
@@ -2213,6 +2222,25 @@ def _active_db_status(checked_db: Path) -> _ActiveDbStatus:
     if active_db is not None:
         return _ActiveDbStatus("changed", checked_db, active_db)
     return _ActiveDbStatus("unverified", checked_db, None)
+
+
+#: A path a shell reads as one word without quotes. ``cmd.exe`` does not take
+#: the single quotes :func:`_hint_quote` adds, so an ordinary Windows path is
+#: left without them.
+_PLAIN_SHELL_PATH = re.compile(r"[\w:./~+@=,\\-]+" if os.name == "nt" else r"[\w:./~+@=,-]+")
+
+
+def _index_path_arg(path: Path | str) -> str:
+    """*path* as the argument of an ``mm index`` command to copy.
+
+    Quoted only when needed. ``~`` does not expand inside quotes, so a quoted
+    path is written out in full.
+    """
+    text = str(path)
+    if _PLAIN_SHELL_PATH.fullmatch(text) and not text.startswith("-"):
+        return text
+    quoted = _hint_quote(Path(text).expanduser())
+    return f"-- {quoted}" if text.startswith("-") else quoted
 
 
 def _shown_db_path(path: Path) -> str:
@@ -3195,7 +3223,11 @@ def _seed_with_progress(paths: list[Path]) -> bool:
     if not paths:
         return False
 
-    resume_hint = f"mm index {paths[0]}" if len(paths) == 1 else "mm web  (Sources → Reindex All)"
+    resume_hint = (
+        f"mm index {_index_path_arg(paths[0])}"
+        if len(paths) == 1
+        else "mm web  (Sources → Reindex All)"
+    )
 
     try:
         agg = asyncio.run(
@@ -3219,11 +3251,11 @@ def _seed_with_progress(paths: list[Path]) -> bool:
         # a bare resume command reads as "this file is bad"; a transient store
         # outage during first-run setup is worth naming as retryable, since
         # re-running the seed is exactly the right move.
-        click.secho(f"  Skipped initial seed (retryable): {e}", fg="yellow")
+        click.secho(f"  Skipped initial seed (retryable): {scrub_text(str(e))}", fg="yellow")
         click.echo(f"  Resume with {resume_hint} once the chunk store is reachable.")
         return False
     except Exception as e:
-        click.secho(f"  Skipped initial seed: {e}", fg="yellow")
+        click.secho(f"  Skipped initial seed: {scrub_text(str(e))}", fg="yellow")
         click.echo(f"  Run manually later:   {resume_hint}")
         return False
 
@@ -3239,7 +3271,7 @@ def _seed_with_progress(paths: list[Path]) -> bool:
     # (or, fully blocked, behind the wrong "upsert errors" diagnosis below).
     if len(paths) == 1:
         bypass_hint = (
-            f"re-run `mm index --force-unsafe {paths[0]}` after setup to "
+            f"re-run `mm index --force-unsafe {_index_path_arg(paths[0])}` after setup to "
             "index the non-project_shared files anyway (audit-logged)."
         )
     else:
@@ -3360,7 +3392,9 @@ def _maybe_seed_initial_index(paths: list[Path], state: dict) -> bool:
     # elsewhere.
     if is_small:
         if len(existing) == 1:
-            prompt = f"  Index the {file_count} existing file(s) in {existing[0]} now?"
+            prompt = (
+                f"  Index the {file_count} existing file(s) in {scrub_text(str(existing[0]))} now?"
+            )
         else:
             prompt = (
                 f"  Index the {file_count} existing file(s) across {len(existing)} memory dirs now?"
@@ -3369,7 +3403,7 @@ def _maybe_seed_initial_index(paths: list[Path], state: dict) -> bool:
         size_str = _format_size(total_bytes)
         if len(existing) == 1:
             click.secho(
-                f"  Found {file_count} file(s) ({size_str}) in {existing[0]}.",
+                f"  Found {file_count} file(s) ({size_str}) in {scrub_text(str(existing[0]))}.",
                 fg="cyan",
             )
         else:
@@ -3700,6 +3734,7 @@ def _emit_remote_inference_summary(config_path: Path, *, to_stderr: bool) -> Non
     """
     from memtomem.config import _override_path
     from memtomem.config_signature import build_fresh_config
+    from memtomem.errors import ConfigError
     from memtomem.inference_endpoints import NOT_COVERED, remote_endpoints
 
     try:
@@ -3715,6 +3750,10 @@ def _emit_remote_inference_summary(config_path: Path, *, to_stderr: bool) -> Non
             err=to_stderr,
         )
         return
+    except ConfigError as exc:
+        # The loader refuses this config, so the run ends here. The message
+        # names the file, whose name is text from outside.
+        raise click.ClickException(scrub_text(str(exc))) from exc
     endpoints = remote_endpoints(cfg.embedding, cfg.llm, cfg.rerank)
     if not endpoints:
         return
@@ -4000,7 +4039,7 @@ def _write_config_and_summary(
                     except OSError as backup_exc:
                         click.secho(
                             f"  Warning: {config_path.name} unreadable and backup failed "
-                            f"({backup_exc}); proceeding with empty base.",
+                            f"({scrub_text(str(backup_exc))}); proceeding with empty base.",
                             fg="yellow",
                         )
             # Snapshot for the preserved-values summary below — must happen BEFORE
@@ -4085,7 +4124,8 @@ def _write_config_and_summary(
                         # backup target (disk full / permission) and retry.
                         click.secho(
                             f"  Error: --fresh requires a successful backup but "
-                            f"copy to {fresh_backup_path} failed ({exc}). "
+                            f"copy to {scrub_text(str(fresh_backup_path))} failed "
+                            f"({scrub_text(str(exc))}). "
                             "Aborting to avoid data loss.",
                             fg="red",
                         )
@@ -4177,7 +4217,7 @@ def _write_config_and_summary(
             fg="red",
         )
         raise SystemExit(1) from None
-    click.echo(f"  Config: {config_path}")
+    click.echo(f"  Config: {scrub_text(str(config_path))}")
     # Only once the config is saved, and before anything below can end the run (#4023).
     _apply_deferred_wizard_writes(state)
     # Reconcile indexes before MCP registration or summary hooks can raise:
@@ -4268,7 +4308,7 @@ def _write_config_and_summary(
     elif mcp_choice == 4:
         kimi_path = _write_kimi_mcp_json(server_cmd, server_args, mcp_env)
         wrote_registration = True
-        click.echo(f"  Kimi Code MCP config: wrote {kimi_path}")
+        click.echo(f"  Kimi Code MCP config: wrote {scrub_text(str(kimi_path))}")
 
     # Summary
     click.echo()
@@ -4281,7 +4321,7 @@ def _write_config_and_summary(
     if state.get("rerank_enabled"):
         click.echo(f"  Reranker:   fastembed/{state['rerank_model']}")
     active_status: _ActiveDbStatus | None = state.get("_active_db_status")
-    storage_line = f"  Storage:    {state['db_path']}"
+    storage_line = f"  Storage:    {scrub_text(str(state['db_path']))}"
     if active_status is not None:
         if active_status.status == "changed" and active_status.active_db is not None:
             storage_line += (
@@ -4290,12 +4330,12 @@ def _write_config_and_summary(
         elif active_status.status == "unverified":
             storage_line += " (saved; active database could not be verified)"
     click.echo(storage_line)
-    click.echo(f"  Memory:     {state['memory_dir']}")
+    click.echo(f"  Memory:     {scrub_text(str(state['memory_dir']))}")
     provider_dirs = state.get("provider_dirs", []) or []
     if provider_dirs:
         click.echo(f"  Providers:  {len(provider_dirs)} folder(s) added")
     ns_label = "auto" if state["enable_auto_ns"] else "manual"
-    click.echo(f"  Namespace:  {ns_label} (default: {state['default_ns']})")
+    click.echo(f"  Namespace:  {ns_label} (default: {scrub_text(str(state['default_ns']))})")
     click.echo(f"  Search:     top_k={state['top_k']}, tokenizer={state['tokenizer']}")
     click.echo(f"  Decay:      {'on' if state['decay_enabled'] else 'off'}")
     # Install-line label is derived from the profile so the uvx case is
@@ -4314,7 +4354,7 @@ def _write_config_and_summary(
         install_label = "PyPI"
     click.echo(f"  Install:    {install_label}")
     click.echo()
-    click.echo(f"  Config:     {config_path}")
+    click.echo(f"  Config:     {scrub_text(str(config_path))}")
     click.echo()
     click.secho("  All settings are stored in ~/.memtomem/config.json.", dim=True)
     if wrote_registration:
@@ -4495,7 +4535,7 @@ def _write_config_and_summary(
         click.echo(f"    3. {run_prefix}mm web  (browse & manage your memories)")
     elif seeded:
         click.echo(
-            f"    1. {run_prefix}mm index {state['memory_dir']}"
+            f"    1. {run_prefix}mm index {_index_path_arg(state['memory_dir'])}"
             "  (already seeded — re-run only if you add files)"
         )
         click.echo(f"    2. {run_prefix}mm search 'your first query'")
@@ -4508,7 +4548,7 @@ def _write_config_and_summary(
         )
         click.echo(f"    2. {run_prefix}mm search 'your first query'")
     else:
-        click.echo(f"    1. {run_prefix}mm index {state['memory_dir']}")
+        click.echo(f"    1. {run_prefix}mm index {_index_path_arg(state['memory_dir'])}")
         click.echo(f"    2. {run_prefix}mm search 'your first query'")
         click.echo(f"    3. {run_prefix}mm web  (browse & manage your memories)")
     if profile.mm_binary_origin == "uvx":
@@ -4549,6 +4589,7 @@ def _merge_mcp_server_entry(mcp_path: Path, server_entry: dict) -> None:
     # through to the real file instead. Error messages keep the user-facing
     # ``mcp_path`` spelling.
     target = mcp_path.resolve()
+    shown_path = scrub_text(str(mcp_path))
 
     existing: dict = {}
     mode = 0o644
@@ -4557,12 +4598,12 @@ def _merge_mcp_server_entry(mcp_path: Path, server_entry: dict) -> None:
             existing = json.loads(target.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
             raise click.ClickException(
-                f"existing {mcp_path} is not valid JSON: {exc} — "
+                f"existing {shown_path} is not valid JSON: {scrub_text(str(exc))} — "
                 "fix or remove it and re-run mm init"
             ) from exc
         if not isinstance(existing, dict):
             raise click.ClickException(
-                f"existing {mcp_path} is not a JSON object "
+                f"existing {shown_path} is not a JSON object "
                 f"(got {type(existing).__name__}) — fix or remove it and re-run mm init"
             )
         # ``os.replace`` swaps the inode, so carry the current permissions
@@ -4574,7 +4615,7 @@ def _merge_mcp_server_entry(mcp_path: Path, server_entry: dict) -> None:
     servers = existing.setdefault("mcpServers", {})
     if not isinstance(servers, dict):
         raise click.ClickException(
-            f'"mcpServers" in {mcp_path} is not a JSON object '
+            f'"mcpServers" in {shown_path} is not a JSON object '
             f"(got {type(servers).__name__}) — fix or remove it and re-run mm init"
         )
     servers["memtomem"] = server_entry

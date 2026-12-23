@@ -193,6 +193,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   keeps the other credentials and endpoints. If the output of an earlier `mm init` run was saved
   or shared, for example in a CI log, replace the keys it shows.
 
+- **The rest of `mm init` shows paths, rule globs, stored model names and errors with escapes
+  (#4390).** A line break or control character in one of them could still forge an output line or
+  send a terminal control sequence. The `mm index <path>` commands it suggests quote a path that
+  needs it. A configuration the loader refuses after the save ends `mm init` with a plain error
+  instead of a traceback. The blocked-file, exemption and error lists of `mm index` and the
+  warning about a different stored embedding model escape their text as well. A value stored in a
+  group under a secret name, such as `custom.api_key.prod`, is now shown as `***`.
+
 ### Security
 
 - Recorded one OSV exception, until 2027-01-20, for pillow 13.0.0

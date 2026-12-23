@@ -3970,8 +3970,9 @@ class TestProjectInstallE2E:
     ) -> None:
         """A config the loader refuses, whatever it raises, leaves the extras check on
         the wizard's selections, and the run still fails at the remote-endpoint check
-        after it, as before: the loader's own refusal (``ConfigError``) and an error
-        that is not one of the loader's own (``RecursionError``). Both come from the
+        after it, as before: the loader's own refusal (``ConfigError``, reported as a
+        ``ClickException``) and an error that is not one of the loader's own
+        (``RecursionError``). Both come from the
         loader stub: a refusal already in the file stops the run before it writes
         (#4328), and how deep a JSON nesting must
         be to raise it depends on the interpreter, measured as 100 000 levels on
@@ -3983,15 +3984,16 @@ class TestProjectInstallE2E:
         from memtomem.errors import ConfigError
 
         set_home(monkeypatch, tmp_path)
-        expected: type[Exception] = ConfigError if refusal == "config-error" else RecursionError
+        raised: type[Exception] = ConfigError if refusal == "config-error" else RecursionError
+        expected = click.ClickException if refusal == "config-error" else RecursionError
 
         def refused(**_: object) -> None:
-            raise expected("refused by the loader")
+            raise raised("refused by the loader")
 
         monkeypatch.setattr(config_signature, "build_fresh_config", refused)
         state = self._present_env_state(tmp_path, monkeypatch, "tool", have_web=False)
 
-        with pytest.raises(expected):
+        with pytest.raises(expected, match="refused by the loader"):
             init_cmd._write_config_and_summary(state, tmp_path)
 
         lines = unstyle(capsys.readouterr().out).splitlines()
