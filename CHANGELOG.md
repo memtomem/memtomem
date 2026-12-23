@@ -40,6 +40,18 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Changed
 
+- **`mm memory doctor` no longer says a file changed on disk when its tags were changed in the
+  index (#4343).** Renaming, merging, deleting or replacing tags and auto-tagging write the index and
+  leave the file as it was. When that changes which tags a chunk carries, `stale_index` can
+  list the file because those tags differ from the file's. The summary now reads "differ
+  from their stored chunks" and gives a file edit and an index-side tag change as examples,
+  and `stale_index` and `stale_index_blocked` both add that a re-index that succeeds can
+  replace tags changed only in the index with the file's tags.
+  Check names, severities, the `--json` shape and exit codes are unchanged. The guides say the
+  same where they describe a rebuild, `mm tags` and `mem_auto_tag`: such a file is read again
+  by the next ordinary index pass over it, so those tags can go back to the file's without a
+  rebuild.
+
 - **`mm collection --help` ends with examples, and `mm collection search --help` describes
   `QUERY` (#4267).** The group help closes with a note that each collection is connected once
   before it is searched, and five commands to copy: `mm collection list`,
