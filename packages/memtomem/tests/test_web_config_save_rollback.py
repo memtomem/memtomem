@@ -44,7 +44,7 @@ async def test_failed_save_preserves_runtime_and_shared_sections(
     app.state.file_watcher = watcher
     app.state.search_pipeline.invalidate_cache.reset_mock()
 
-    def fail_save(_config):
+    def fail_save(_config, **_kwargs):
         # Change disk AFTER the route's reload/gate, exercising a real race
         # rather than bypassing the pre-save safety check.
         if invalid_disk:
@@ -120,7 +120,7 @@ async def test_failed_multi_section_patch_discards_reranker_without_fanout(
     publish_batch = MagicMock()
     monkeypatch.setattr("memtomem.web.routes.system.publish_onnx_batch_size", publish_batch)
 
-    def fail_save(_config):
+    def fail_save(_config, **_kwargs):
         path.write_text("{invalid json", encoding="utf-8")
         raise failure("injected save failure")
 
@@ -182,7 +182,7 @@ async def test_failed_patch_snapshot_is_taken_after_external_reload(home, app, c
     _write_config(home, {"search": {"default_top_k": 11}})
     signatures = []
 
-    def fail_save(_config):
+    def fail_save(_config, **_kwargs):
         signatures.append(app.state.config_signature)
         raise TimeoutError("locked")
 
@@ -209,7 +209,7 @@ async def test_failed_patch_does_not_replace_a_newer_runtime(home, app, client, 
     monkeypatch.setattr("memtomem.web.routes.system.create_reranker", lambda _: None)
     monkeypatch.setattr("memtomem.web.routes.system._validate_reranker_ready", concurrent_reload)
 
-    def fail_save(_config):
+    def fail_save(_config, **_kwargs):
         raise TimeoutError("locked")
 
     monkeypatch.setattr("memtomem.web.routes.system.save_config_overrides", fail_save)

@@ -1560,7 +1560,7 @@ async def mem_config(
             receipt = None
             if persist:
                 try:
-                    receipt = _save_or_restore(app.config, snapshot)
+                    receipt = _save_or_restore(app.config, snapshot, key)
                 except _PersistRefused as refused:
                     return str(refused)
 
@@ -1656,7 +1656,9 @@ class _PersistRefused(Exception):
     """A ``persist=True`` save failed in a way the caller reports, not raises."""
 
 
-def _save_or_restore(config: Mem2MemConfig, snapshot: _ConfigSectionSnapshot | None) -> SaveReceipt:
+def _save_or_restore(
+    config: Mem2MemConfig, snapshot: _ConfigSectionSnapshot | None, key: str
+) -> SaveReceipt:
     """Save the runtime config, restoring *snapshot* if the save fails.
 
     Writes only the sections MCP may change (:func:`mcp_saved_fields`), so the
@@ -1668,7 +1670,7 @@ def _save_or_restore(config: Mem2MemConfig, snapshot: _ConfigSectionSnapshot | N
     from memtomem.config import UnusableConfigFileError, save_config_overrides
 
     try:
-        return save_config_overrides(config, mcp_saved_fields())
+        return save_config_overrides(config, mcp_saved_fields(), changed={key})
     except Exception as e:
         if snapshot is not None:
             snapshot.restore()
@@ -1738,7 +1740,7 @@ async def _set_rerank_enabled(app: AppContext, value: str, persist: bool) -> str
             receipt = None
             if persist:
                 try:
-                    receipt = _save_or_restore(app.config, snapshot)
+                    receipt = _save_or_restore(app.config, snapshot, key)
                 except _PersistRefused as refused:
                     return str(refused)
             result += _persistence_suffix(key, receipt)
