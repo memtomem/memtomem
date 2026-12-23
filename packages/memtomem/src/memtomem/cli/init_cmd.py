@@ -1787,8 +1787,13 @@ _FRESH_PRESERVE_KEYS: frozenset[str] = frozenset(
         "webhook.proxy",
         # Egress policy (wizard doesn't ask; resetting it silences a local receiver)
         "webhook.allow_private_hosts",
+        # Write-protection & masking boundaries (resetting silently opens protected paths)
+        "indexing.read_only_memory_dirs",
+        "indexing.index_masking_manifest_path",
         # User-curated lists / rules (wizard doesn't ask)
         "indexing.exclude_patterns",
+        "indexing.project_memory_dirs",
+        "indexing.retain_missing_dirs",
         "indexing.supported_extensions",
         "namespace.rules",
         "search.system_namespace_prefixes",
@@ -2465,6 +2470,36 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
     # before the rebuild (#4117).
     checked_db = Path(state["db_path"])
     config_before = _config_file_bytes(_override_path)
+    if config_before is None or config_before is _UNREADABLE:
+        # config.json vanished or became unreadable right after init saved it
+        # (#4315). The tolerant load would answer with the default database, so
+        # decide here that nothing below acts on it or names it.
+        state.pop("_active_db_tokenizer", None)
+        state["_active_db_status"] = _ActiveDbStatus("unverified", checked_db, None)
+        # As typed when it is no file (``:memory:``) or cannot be expanded.
+        exists, shown_saved = False, scrub_text(state["db_path"])
+        try:
+            saved_db = checked_db.expanduser()
+            if not is_non_file_target(saved_db):
+                shown_saved = _shown_db_path(saved_db)
+                exists = saved_db.exists()
+        except (OSError, RuntimeError, ValueError):
+            saved_db = checked_db
+        click.secho(
+            "  config.json is missing or unreadable after init saved it, so the active "
+            "database was not checked. Restore it first, with storage.sqlite_path set to "
+            f"{shown_saved}.",
+            fg="yellow",
+        )
+        if exists and before != (str(saved_db), state["tokenizer"]):
+            click.secho(
+                "  The keyword (FTS) index was not rebuilt. Keyword search may miss notes "
+                "until it is.",
+                fg="yellow",
+            )
+            _echo_rebuild_after_check(state)
+        return
+
     try:
         # Raises RuntimeError for a ``~user`` that does not exist.
         checked_db = checked_db.expanduser()
@@ -2940,7 +2975,7 @@ def _extra_install_hint(extras: list[str], state: dict | None = None) -> str:
       caller is not sent into the wizard. When ``korean`` is missing, the
       active database already exists under a non-``unicode61`` tokenizer, and
       the config.json snapshots before and after the optional reset check match
-      and neither is ``_UNREADABLE`` (the reconcile pass sets
+      and neither is ``None`` or ``_UNREADABLE`` (the reconcile pass sets
       ``state["_active_db_tokenizer"]`` only then), the hint returns ``uvx --python 3.12 --from "memtomem[all]" memtomem config
       set search.tokenizer <tokenizer>`` instead (``config set`` rebuilds on
       every run even when the saved value is unchanged, and ``[all]`` brings
@@ -3844,8 +3879,7 @@ def _refuse_init_candidate(config_path: Path, existing: dict, exc: Exception) ->
 
     All of them, not a computed culprit: which ones to drop is the user's
     choice, and a value can be wrong only together with another layer's.
-    ``--fresh`` is not suggested: it also drops settings outside this list,
-    ``indexing.read_only_memory_dirs`` among them.
+    ``--fresh`` is not suggested: it also drops settings outside this list.
     """
     lines = [
         f"The new configuration cannot be used, so {config_path} was not changed: "
@@ -4959,7 +4993,8 @@ def _model_dimension(provider: str | None, model: str, fallback: int) -> int:
     help=(
         "Reset wizard-untouched canonical settings to their built-in defaults. "
         "Preserves user-added custom keys, credentials (api_key/secret), "
-        "endpoints (base_url/url), and user-curated lists (exclude_patterns, "
+        "endpoints (base_url/url), protection settings (read_only_memory_dirs, "
+        "index_masking_manifest_path), and user-curated lists (exclude_patterns, "
         "namespace.rules, etc). Backs up the previous config.json to "
         "config.json.bak-<ts> only if at least one key is dropped. For "
         "fine-grained control, edit ~/.memtomem/config.json directly or use "

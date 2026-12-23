@@ -62,11 +62,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
-- **Text from `config.json` is escaped in the loader warnings and in the `mm init` summary (#4357).**
-  A newline or control character in a value reached the terminal as it was, so it could forge an
-  output line or send a terminal control sequence. The warnings about a rejected or unknown
-  setting, and the "Reset to default" and "Preserved from existing config" blocks of `mm init`, now
-  show such characters as escapes, as `mm config show` does. The file is not changed.
+- **Saving a setting no longer overwrites a broken `config.json` (#4339).** `mm config set`, the MCP
+  `mem_config` tool and the Web UI replaced a file that was unreadable or not valid JSON with only the
+  changed settings, dropped a section whose value was not an object, and failed with a traceback
+  when the file was not an object. They now refuse, leave the file as it is and name the reason;
+  the Web UI answers 409. The one-time `auto_discover` migration, which runs at startup and in
+  commands such as `mm status`, leaves such a file alone too and tries again at the next start. A
+  server that started while the file was broken also refuses to save until it has loaded the
+  repaired file, because it would write its fallback values over it.
 
 - **`mm init` no longer saves a configuration the server cannot use when the embedding model
   changes (#4328).** Settings that only fit the previous model, such as an int8 `onnx_variant` or
@@ -176,6 +179,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   be the project root itself, compared as the same directory rather than by spelling, and
   otherwise refuses before registering. A linked worktree, whose `.git` is a file, still
   registers.
+
+- **Text from `config.json` is escaped in the loader warnings and in the `mm init` summary (#4357).**
+  A newline or control character in a value reached the terminal as it was, so it could forge an
+  output line or send a terminal control sequence. The warnings about a rejected or unknown
+  setting, and the "Reset to default" and "Preserved from existing config" blocks of `mm init`, now
+  show such characters as escapes, as `mm config show` does. The file is not changed.
 
 ### Security
 
