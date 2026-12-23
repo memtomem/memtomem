@@ -224,8 +224,9 @@ async def test_requested_rerank_that_did_not_apply_yields_a_hint():
     _, _, hints = await _run(pipeline, rerank=True)
 
     assert hints == [
-        "rerank=true requested but server reranking is disabled "
-        "(rerank.enabled=false); results are un-reranked."
+        "rerank=true requested but these results are un-reranked: server "
+        "reranking is disabled (rerank.enabled=false), or its model reads "
+        "English only and the query is in another script."
     ]
 
 
@@ -336,8 +337,9 @@ async def test_both_hints_are_emitted_rerank_first():
     _, _, hints = await _run(pipeline, rerank=True, namespace=None, current_namespace=None)
 
     assert hints == [
-        "rerank=true requested but server reranking is disabled "
-        "(rerank.enabled=false); results are un-reranked.",
+        "rerank=true requested but these results are un-reranked: server "
+        "reranking is disabled (rerank.enabled=false), or its model reads "
+        "English only and the query is in another script.",
         "2 result(s) hidden in system namespaces: 2 in archive:* "
         '(pass namespace="archive:*" to include them).',
     ]

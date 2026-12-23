@@ -110,6 +110,7 @@ from memtomem.search.deadline import check as check_deadline
 from memtomem.search.fusion import reciprocal_rank_fusion
 from memtomem.search.visibility import chunk_valid_at, neighbor_visible
 from memtomem.search.reranker.base import close_reranker_safely
+from memtomem.search.reranker.language import reranker_reads_query
 from memtomem.storage.base import ContextWindowRows, SearchMetadataFilter, parse_tag_filter
 from memtomem.storage.sqlite_helpers import (
     WINERROR_CANT_RESOLVE_FILENAME,
@@ -1748,7 +1749,8 @@ class SearchPipeline:
         # ``rerank`` (#1766): None = follow server config; False = skip the
         # Stage 3b cross-encoder and collapse the candidate pool to top_k
         # (per-call fast path for latency-bounded callers); True = follow
-        # config — it cannot force-enable when no reranker is wired.
+        # config — it cannot force-enable when no reranker is wired, nor for
+        # a query the configured model cannot read (``reranker/language.py``).
         # #750: tag/source-only branch — no keyword to rank by, so the
         # filter takes over as the primary selector. We enumerate via
         # ``recall_chunks`` and skip BM25/dense/expansion/rescue/rerank
@@ -1841,7 +1843,15 @@ class SearchPipeline:
             self._lease_reranker() as (reranker, rerank_cfg),
             bound_to_current_task(deadline),
         ):
-            apply_rerank = reranker is not None and rerank_cfg is not None and rerank is not False
+            # An English-only model is not given a query in another script: the
+            # call then runs exactly as with ``rerank=False``. Decided on the
+            # caller's text, before query expansion adds stored tags to it.
+            apply_rerank = (
+                reranker is not None
+                and rerank_cfg is not None
+                and rerank is not False
+                and reranker_reads_query(rerank_cfg, query)
+            )
             check_deadline(deadline, "start")
 
             # Check TTL cache for identical queries
