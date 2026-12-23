@@ -97,6 +97,11 @@ The rest of what the database recorded is in no file, and a rebuild starts it ov
   `shared:old` again.
 - **Tag changes made after writing.** Auto-tagging and renaming, merging, deleting or replacing
   tags change the database only, so a rebuild returns each chunk to the tags its file holds.
+  It does not take a rebuild: the change also ends the file's "unchanged, skip it" shortcut, so
+  the next ordinary index pass over that file (`mm index`, for example) reads it again and
+  can replace tags changed only in the index with the file's tags. Until then
+  `mm memory doctor` can list the file under `stale_index`, or under `stale_index_blocked`
+  when the redaction guard refuses the file.
 - **Creation time, for text without a `> created:` line of its own.** A hand-written section
   and an entry whose header a full-replacement edit removed are dated by the re-index.
 - **Working state:** access and usage counts, importance scores, links made with `mem_link`,

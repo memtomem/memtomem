@@ -24,6 +24,7 @@ from memtomem.config import (
     coerce_and_validate,
     memory_dir_kind,
     persistence_suffix,
+    UnusableConfigFileError,
     save_config_overrides,
     saved_embedding_identity,
 )
@@ -173,6 +174,22 @@ def _check_reload_block(request: Request) -> None:
         detail=f"Config file invalid on disk: {err.message}. "
         "Fix it (or run `mm init --fresh`) before saving from the UI.",
     )
+
+
+def _record_save_failure(request: Request, hr: Any, exc: Exception) -> None:
+    """Record the disk state after a failed save, unless the save judged it.
+
+    :class:`UnusableConfigFileError` already names the problem and every save
+    checks the file again, so a stored reload error would add nothing but the
+    full path in the next refusal.
+    """
+    if not isinstance(exc, UnusableConfigFileError):
+        hr.record_save_failure(request.app)
+
+
+def _raise_if_unusable(exc: Exception) -> None:
+    if isinstance(exc, UnusableConfigFileError):
+        raise HTTPException(409, detail=f"{exc}.") from exc
 
 
 def _require_localhost(request: Request) -> None:
@@ -783,10 +800,11 @@ async def _apply_patch_attempt(
         except Exception as e:
             if snapshot is not None:
                 snapshot.restore()
-            hr.record_save_failure(request.app)
+            _record_save_failure(request, hr, e)
             # Discard the validated-but-uninstalled reranker.
             if pending_reranker is not None:
                 await hr._close_reranker_safely(pending_reranker)
+            _raise_if_unusable(e)
             if isinstance(e, TimeoutError):
                 raise HTTPException(
                     503,
@@ -928,7 +946,8 @@ async def save_config(
                 except Exception as e:
                     # Saving does not mutate config. Preserve any preceding
                     # runtime-only edits instead of replacing them from disk.
-                    hr.record_save_failure(request.app)
+                    _record_save_failure(request, hr, e)
+                    _raise_if_unusable(e)
                     if isinstance(e, ValueError):
                         raise HTTPException(400, detail=str(e))
                     raise
@@ -1049,7 +1068,8 @@ async def add_memory_dir(
                         save_fn(config)
                     except Exception as e:
                         snapshot.restore()
-                        hr.record_save_failure(request.app)
+                        _record_save_failure(request, hr, e)
+                        _raise_if_unusable(e)
                         if isinstance(e, TimeoutError):
                             raise HTTPException(
                                 503, "memory-dirs/add timed out — another update may be in progress"
@@ -1276,7 +1296,8 @@ async def remove_memory_dir(
                     save_fn(config)
                 except Exception as e:
                     snapshot.restore()
-                    hr.record_save_failure(request.app)
+                    _record_save_failure(request, hr, e)
+                    _raise_if_unusable(e)
                     if isinstance(e, TimeoutError):
                         raise HTTPException(
                             503, "memory-dirs/remove timed out — another update may be in progress"

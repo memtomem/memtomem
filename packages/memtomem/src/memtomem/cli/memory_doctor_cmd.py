@@ -24,12 +24,12 @@ Checks (per configured ``memory_dir``):
 
 * **db_coverage** — files on disk the engine would index but that have zero
   chunks in the DB ("indexed N/M"). The headline signal.
-* **stale_index** — indexed files whose content on disk has moved past their
-  chunks, so ``mem_search`` answers with the older text and nothing says so
-  (#2078). The verdict is the indexer's own: the file is re-chunked through
-  ``IndexEngine.chunk_content`` and diffed by content hash, so a ``touch`` or
-  an identical re-save is not drift, and a real edit is drift no matter what
-  the timestamps say. Deliberately *not* mtime-vs-``updated_at``: that
+* **stale_index** — indexed files whose chunks, as the file gives them now,
+  differ from the stored ones, so ``mem_search`` may answer from older text
+  or retrieval metadata and nothing says so (#2078). The file is re-chunked
+  through ``IndexEngine.chunk_content`` and diffed by content hash with the
+  indexer's differ, so a ``touch`` or an identical re-save is not drift, and
+  a real edit is drift no matter what the timestamps say. Deliberately *not* mtime-vs-``updated_at``: that
   comparison is wrong in both directions, since chunk ``updated_at`` advances
   on metadata-only writes (a tag rename) yet stays put through a no-op
   re-index.
@@ -39,14 +39,24 @@ Checks (per configured ``memory_dir``):
   retrieval depends on it (context-window expansion orders a source's chunks
   by ``start_line``, so stale ranges return the wrong neighbours). Reordering
   two sections is the pure case — same bytes, same hashes, different answer.
-  The check asks what a plain re-index would write, so it sees exactly what the
-  indexer's own diff sees — which is why every gap found so far was closed in
-  the differ rather than here: collapsing two byte-identical chunks into one now
+  The check hands the stored rows to the indexer's differ (``compute_diff``),
+  which is why every gap found so far was closed in the differ rather than
+  here: collapsing two byte-identical chunks into one now
   deletes the orphan rows (#2123), and the columns a search reads that a chunk's
   text cannot speak for — a section's ``> tags: [...]`` blockquote (#2124) and
   the file-level frontmatter validity window (#2140) — are now metadata-only
   updates the diff reports. Anything the differ still cannot see, this report
-  cannot see either.
+  cannot see either. It is not the indexer's whole comparison: the rows read
+  here carry no ``retrieval_context``, which the indexer also compares.
+
+  The stored side can be the one that moved. Tags changed in the index
+  (``mm tags``, auto-tagging, the Web UI) leave the file as it was. While a
+  chunk's stored tags are then a different set from the file's, the diff
+  reads that as drift and the file is reported here or, if the guard refuses
+  it, under ``stale_index_blocked``; a change that was since undone is not
+  drift. The check does not tell which side moved, so the ``stale_index``
+  summary gives a file edit and an index-side tag change as examples, and
+  both staleness summaries carry ``_REINDEX_TAG_NOTE``.
 * **stale_index_blocked** — the same drift on a file the redaction guard
   would refuse. Split out because ``mm index`` *skips* such a file rather than
   failing it (the case #2076 measured), so "run `mm index`" would be advice
@@ -175,6 +185,16 @@ _COLOR: dict[Severity, str | None] = {"error": "red", "warn": "yellow", "info": 
 
 # Max sample items echoed per finding in human output (JSON carries all).
 _SAMPLE_LIMIT = 8
+
+# Carried by the two staleness summaries, whose remedies end in a re-index of a
+# file that already has rows. The indexer reads the file, so tags that exist
+# only in the ``tags`` column go back to the file's. "Can", not "will": not
+# every change in the index leaves tags the differ reads as different from the
+# file's.
+_REINDEX_TAG_NOTE = (
+    "a re-index that succeeds can replace tags changed only in the index "
+    "(by `mm tags`, auto-tagging or the Web UI) with the file's tags"
+)
 
 
 # ── Pure: index-file parsing ────────────────────────────────────────
@@ -1593,10 +1613,10 @@ def _analyze_dir(
         db_covered=len(disk_norm.keys() & db_norm.keys()),
     )
 
-    # 1. stale_index / stale_index_blocked — indexed, but the file on disk
-    # moved on. The verdict is the indexer's own: re-chunk each covered file
-    # and diff by content hash, reporting exactly the files `mm index` would
-    # rewrite. A timestamp comparison was the obvious cheaper design and is
+    # 1. stale_index / stale_index_blocked — indexed, but the stored chunks are
+    # not what the file gives now: re-chunk each covered file with the engine's
+    # chunker and diff the result against the stored rows. A timestamp
+    # comparison was the obvious cheaper design and is
     # wrong in both directions — chunk ``updated_at`` advances on metadata
     # writes (a tag rename) and *doesn't* advance on a no-op re-index, so it
     # would both hide real drift and flag `touch`ed files forever. Re-chunking
@@ -1667,9 +1687,10 @@ def _analyze_dir(
                 check="stale_index",
                 severity="warn",
                 summary=(
-                    f"{len(stale_ok)} indexed file(s) changed on disk since their chunks "
-                    "were written — `mem_search` answers from the older content or "
-                    "retrieval metadata (run `mm index <file>`)"
+                    f"{len(stale_ok)} indexed file(s) differ from their stored chunks — for "
+                    "example the file was edited, or its chunks' tags were changed in the "
+                    "index — so `mem_search` may answer from older content or retrieval "
+                    f"metadata (run `mm index <file>`; {_REINDEX_TAG_NOTE})"
                 ),
                 items=stale_ok,
             )
@@ -1692,11 +1713,11 @@ def _analyze_dir(
                 check="stale_index_blocked",
                 severity="warn",
                 summary=(
-                    f"{len(stale_blocked)} changed file(s) match a redaction pattern — "
-                    "`mm index` skips them, so their chunks stay stale (remove the "
-                    "matched text, or re-index with `mm index --force-unsafe <file>`"
+                    f"{len(stale_blocked)} file(s) that differ from their stored chunks match "
+                    "a redaction pattern — `mm index` skips them, so their chunks stay stale "
+                    "(remove the matched text, or re-index with `mm index --force-unsafe <file>`"
                     f"{declaration_hint}; both bypasses are audit-logged and refused "
-                    "for project_shared files)"
+                    f"for project_shared files; {_REINDEX_TAG_NOTE})"
                 ),
                 items=stale_blocked,
             )
