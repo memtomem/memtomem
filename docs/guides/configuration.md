@@ -323,8 +323,11 @@ the next load. For a wholesale reset of wizard-untouched keys, prefer
 `mm init --fresh` resets every wizard-untouched canonical key whose
 value differs from the built-in default, then proceeds with the
 normal wizard. Credentials (`api_key`, `secret`), endpoints
-(`base_url`, `webhook.url`), and user-curated lists
-(`indexing.exclude_patterns`, `namespace.rules`, etc.) are preserved
+(`base_url`, `webhook.url`), protection settings
+(`indexing.read_only_memory_dirs`, `indexing.index_masking_manifest_path`),
+and user-curated lists
+(`indexing.exclude_patterns`, `indexing.project_memory_dirs`,
+`indexing.retain_missing_dirs`, `namespace.rules`, etc.) are preserved
 unconditionally; user-added keys outside the canonical
 `Mem2MemConfig` shape are also preserved. A timestamped backup
 (`config.json.bak-<unix-ts>`) is written before any drop so the

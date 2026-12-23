@@ -5107,8 +5107,13 @@ class TestFreshFlag:
             ("webhook.proxy", "http://proxy.example.com:3128"),
             # Egress policy
             ("webhook.allow_private_hosts", True),
+            # Write-protection & masking boundaries
+            ("indexing.read_only_memory_dirs", ["~/vault"]),
+            ("indexing.index_masking_manifest_path", "~/masking-manifest.json"),
             # User-curated lists / rules
             ("indexing.exclude_patterns", ["*.tmp", "node_modules/"]),
+            ("indexing.project_memory_dirs", ["~/work/repo/.memtomem/memories"]),
+            ("indexing.retain_missing_dirs", ["~/.claude/plans"]),
             ("indexing.supported_extensions", [".rst", ".org"]),
             (
                 "namespace.rules",
@@ -5431,6 +5436,109 @@ class TestFreshFlag:
             if p.name.startswith(".config.") and p.name.endswith(".tmp")
         ]
         assert not orphans, f"orphan tmp file(s) after failed atomic write: {orphans}"
+
+    def test_fresh_keeps_read_only_protection_and_refuses_overlapping_dir(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Regression for #4355: ``--fresh`` must preserve
+        ``indexing.read_only_memory_dirs`` so a protected directory cannot be
+        selected as the writable ``memory_dir``."""
+        from click.testing import CliRunner
+
+        from memtomem.cli.init_cmd import init
+
+        set_home(monkeypatch, tmp_path)
+        config_dir = tmp_path / ".memtomem"
+        config_dir.mkdir()
+        config_path = config_dir / "config.json"
+        ro_dir = tmp_path / "m"
+        prior = {
+            # Dropped by --fresh, so a run that got past the check would back up.
+            "mmr": {"enabled": True},
+            "indexing": {
+                "memory_dirs": [str(tmp_path / "old")],
+                "read_only_memory_dirs": [str(ro_dir)],
+            },
+        }
+        config_path.write_text(json.dumps(prior), encoding="utf-8")
+
+        result = CliRunner().invoke(
+            init,
+            [
+                "--non-interactive",
+                "--fresh",
+                "--provider",
+                "none",
+                "--memory-dir",
+                str(ro_dir),
+                "--mcp",
+                "skip",
+            ],
+        )
+        assert result.exit_code == 1, result.output
+        assert "read_only_memory_dirs entry" in result.output
+        assert json.loads(config_path.read_text(encoding="utf-8")) == prior
+        assert list(config_dir.glob("config.json.bak-*")) == []
+        assert not ro_dir.exists()
+
+    def test_fresh_preserves_protection_keys_while_dropping_tuning(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """``--fresh`` drops unrelated tuning keys while keeping
+        write-protection and directory boundary keys intact."""
+        from click.testing import CliRunner
+
+        from memtomem.cli.init_cmd import init
+
+        set_home(monkeypatch, tmp_path)
+        config_dir = tmp_path / ".memtomem"
+        config_dir.mkdir()
+        config_path = config_dir / "config.json"
+        ro_dir = tmp_path / "vault"
+        proj_dir = tmp_path / "proj" / ".memtomem" / "memories"
+        retain_dir = tmp_path / "plans"
+        manifest = tmp_path / "masking.json"
+        config_path.write_text(
+            json.dumps(
+                {
+                    "mmr": {"enabled": True},
+                    "indexing": {
+                        "memory_dirs": [str(tmp_path / "old")],
+                        "read_only_memory_dirs": [str(ro_dir)],
+                        "project_memory_dirs": [str(proj_dir)],
+                        "retain_missing_dirs": [str(retain_dir)],
+                        "index_masking_manifest_path": str(manifest),
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        result = CliRunner().invoke(
+            init,
+            [
+                "--non-interactive",
+                "--fresh",
+                "--provider",
+                "none",
+                "--memory-dir",
+                str(tmp_path / "mem"),
+                "--mcp",
+                "skip",
+            ],
+        )
+        assert result.exit_code == 0, result.output
+
+        data = json.loads(config_path.read_text(encoding="utf-8"))
+        assert "mmr" not in data
+        assert data["indexing"]["read_only_memory_dirs"] == [str(ro_dir)]
+        assert data["indexing"]["project_memory_dirs"] == ["~/proj/.memtomem/memories"]
+        assert data["indexing"]["retain_missing_dirs"] == [str(retain_dir)]
+        assert data["indexing"]["index_masking_manifest_path"] == str(manifest)
 
 
 class TestMcpPasteHints:
@@ -14273,7 +14381,7 @@ class TestRetainedModelSettingsValidation:
     def test_protection_refusal_does_not_offer_fresh(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """--fresh would drop the protection, not the model setting listed beside it."""
+        """--fresh keeps the protection, so it would be refused the same way."""
         protected = str(tmp_path / "home" / "memories")
         prior = {
             "embedding": {"threads": 2},

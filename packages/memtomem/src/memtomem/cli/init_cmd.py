@@ -1784,8 +1784,13 @@ _FRESH_PRESERVE_KEYS: frozenset[str] = frozenset(
         "webhook.proxy",
         # Egress policy (wizard doesn't ask; resetting it silences a local receiver)
         "webhook.allow_private_hosts",
+        # Write-protection & masking boundaries (resetting silently opens protected paths)
+        "indexing.read_only_memory_dirs",
+        "indexing.index_masking_manifest_path",
         # User-curated lists / rules (wizard doesn't ask)
         "indexing.exclude_patterns",
+        "indexing.project_memory_dirs",
+        "indexing.retain_missing_dirs",
         "indexing.supported_extensions",
         "namespace.rules",
         "search.system_namespace_prefixes",
@@ -3871,8 +3876,7 @@ def _refuse_init_candidate(config_path: Path, existing: dict, exc: Exception) ->
 
     All of them, not a computed culprit: which ones to drop is the user's
     choice, and a value can be wrong only together with another layer's.
-    ``--fresh`` is not suggested: it also drops settings outside this list,
-    ``indexing.read_only_memory_dirs`` among them.
+    ``--fresh`` is not suggested: it also drops settings outside this list.
     """
     lines = [
         f"The new configuration cannot be used, so {config_path} was not changed: "
@@ -4986,7 +4990,8 @@ def _model_dimension(provider: str | None, model: str, fallback: int) -> int:
     help=(
         "Reset wizard-untouched canonical settings to their built-in defaults. "
         "Preserves user-added custom keys, credentials (api_key/secret), "
-        "endpoints (base_url/url), and user-curated lists (exclude_patterns, "
+        "endpoints (base_url/url), protection settings (read_only_memory_dirs, "
+        "index_masking_manifest_path), and user-curated lists (exclude_patterns, "
         "namespace.rules, etc). Backs up the previous config.json to "
         "config.json.bak-<ts> only if at least one key is dropped. For "
         "fine-grained control, edit ~/.memtomem/config.json directly or use "
