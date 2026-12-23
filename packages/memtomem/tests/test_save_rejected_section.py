@@ -316,8 +316,9 @@ def test_a_rejected_fragment_does_not_stop_the_migration(home: Path, path: Path)
 
     build_fresh_config(strict_overrides=False)
 
+    # The saved entry is written back as the platform spells it.
     assert _disk(path)["indexing"] == {
-        "memory_dirs": ["~/.memtomem/memories", "~/.codex/memories"],
+        "memory_dirs": [str(Path("~/.memtomem/memories")), "~/.codex/memories"],
         "auto_discover": False,
     }
 
