@@ -199,7 +199,8 @@ only the delta. Three kinds of silent leftovers this prevents:
   the source of truth and take effect on the next load.
 
 On-disk leftovers from older versions are cleaned up automatically on
-the next save, provided the stale value now matches the comparand.
+the next save, provided the stale value now matches the comparand. A section
+that [failed validation](#a-section-that-failed-validation) is left alone.
 
 Two consequences are visible from `mm config set`, which reports them
 rather than leaving you to discover the divergence later (issue #2108):
@@ -263,6 +264,29 @@ save until it has loaded it again. The Web UI does that by itself after an edit,
 change of permissions alone; restart `mm web` then. A missing file and an unknown top-level key do
 not refuse.
 
+#### A section that failed validation
+
+A section can be an object and still be ignored, because its values do not fit together, such as
+`indexing.min_chunk_tokens` above `max_chunk_tokens`. Saving a setting in another section works, and
+leaves the ignored section exactly as it is in the file. The same goes for the `auto_discover`
+migration when the section is `indexing`.
+
+Repair the section in an editor or with `mm config set`, which changes only the field you name and
+keeps the rest. It exits 1 and leaves the file as it is when the section would still be invalid. If
+two fields are wrong, correct them in an editor, or remove one first with `mm config unset`.
+
+The Web UI and the MCP `mem_config` tool do not save a change to an ignored section: they run on
+other values for it. The Web UI answers HTTP 409, also when you remove a memory directory or add a
+new one while `indexing` is ignored; `mem_config` rolls the runtime value back. After the repair, the Web UI
+loads the file by itself, but only when no section of `config.json` fails validation any more. Until
+then it answers every save with 409, as after
+[any other edit](#external-edits-while-the-web-ui-is-running). Restart `mm web` when it reports that
+the new settings need a restart, such as another chunk budget, or when it still shows the section as
+ignored: an edit made during a save is not noticed. Restart a running MCP server in any case.
+
+While `embedding` is ignored, a save writes only the `indexing` fields you change, because the
+`indexing` defaults depend on the embedding model.
+
 ### Moving `config.json` between machines
 
 Path-typed fields (`storage.sqlite_path`, `session_trace.jsonl_path`,
@@ -296,7 +320,9 @@ mm init --fresh
 > serialization landed (≤ 0.1.36) carry absolute paths. Loading them
 > on the same machine still works. The next save through any writer
 > (`mm config set`, the Web UI, `mm init`) rewrites home-rooted paths
-> into `~/...` form automatically.
+> into `~/...` form automatically. A setting saved with `mm config set`, the
+> Web UI or `mem_config` leaves the paths in a section that
+> [failed validation](#a-section-that-failed-validation) as they are.
 
 > **Syncing memories across personal devices?** See
 > [Multi-device sync](multi-device-sync.md) for the recommended

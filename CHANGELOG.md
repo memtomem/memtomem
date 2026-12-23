@@ -92,6 +92,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   server that started while the file was broken also refuses to save until it has loaded the
   repaired file, because it would write its fallback values over it.
 
+- **Saving a setting no longer removes a `config.json` section that failed validation (#4363).** Such
+  a section is ignored when the file is loaded. The next save of any setting then removed its values
+  from the file, and the `auto_discover` migration, which `mm status` can run too, replaced its
+  `memory_dirs`. Saves and the migration now leave the section as it is. `mm config set` can still
+  repair it, keeps the section's other values, and exits 1 when the section would stay invalid.
+  **Changed:** the Web UI (HTTP 409) and the MCP `mem_config` tool no longer save a change to such a
+  section; repair it with `mm config set` or in an editor. While `embedding` is ignored, a save also
+  no longer drops an `indexing` value that equals a default.
+
 - **`mm init` no longer saves a configuration the server cannot use when the embedding model
   changes (#4328).** Settings that only fit the previous model, such as an int8 `onnx_variant` or
   an E5 chunk budget, stayed in `config.json`: init reported success, and the server then ignored
