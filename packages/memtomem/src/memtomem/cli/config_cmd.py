@@ -215,6 +215,13 @@ def config_set(key: str, value: str) -> None:
     for line in egress_before.new_egress_lines(_EgressSnapshot.of(fresh)):
         click.echo(click.style(line, fg="yellow"))
 
+    # Even a repeated set can differ from what a running server loaded (#3103).
+    if section_name == "rerank":
+        note = "Running MCP servers keep their current rerank settings until you restart them."
+        if field_name == "enabled" and coerced is False and cfg.rerank.provider == "cohere":
+            note += " They may still send search queries and candidate text to Cohere."
+        click.echo(click.style(note, fg="yellow"))
+
     # Rebuild the FTS index on every ``search.tokenizer`` set — including one
     # that changes nothing, which is what makes re-running the command a
     # working retry after a failed rebuild (see ``_rebuild_fts``).

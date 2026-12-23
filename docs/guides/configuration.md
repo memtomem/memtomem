@@ -337,16 +337,15 @@ the next load. For a wholesale reset of wizard-untouched keys, prefer
 
 ### Resetting wizard-untouched leftovers (`--fresh`)
 
-`mm init --fresh` resets every wizard-untouched canonical key whose
-value differs from the built-in default, then proceeds with the
-normal wizard. Credentials (`api_key`, `secret`), endpoints
-(`base_url`, `webhook.url`), protection settings
+`mm init --fresh` removes from `config.json` every wizard-untouched
+canonical key whose value differs from the built-in default, before
+it saves the wizard's choices. It does not remove credentials
+(`api_key`, `secret`, the Langfuse keys), endpoints (`base_url`,
+`webhook.url`, `session_trace.langfuse_host`), protection settings
 (`indexing.read_only_memory_dirs`, `indexing.index_masking_manifest_path`),
-and user-curated lists
-(`indexing.exclude_patterns`, `indexing.project_memory_dirs`,
-`indexing.retain_missing_dirs`, `namespace.rules`, etc.) are preserved
-unconditionally; user-added keys outside the canonical
-`Mem2MemConfig` shape are also preserved. A timestamped backup
+several user-curated lists (`indexing.exclude_patterns`, `indexing.project_memory_dirs`,
+`indexing.retain_missing_dirs`, `namespace.rules`, etc.), or user-added
+keys outside the canonical `Mem2MemConfig` shape. A timestamped backup
 (`config.json.bak-<unix-ts>`) is written before any drop so the
 previous state is recoverable.
 
@@ -1274,15 +1273,25 @@ If retrieval finds enough matches, the reranker has at least `top_k` candidates 
 
 If reranking fails at runtime, the pipeline logs a warning and returns up to `top_k` results in the original fused order. Configuration errors, such as an unsupported model or missing fastembed installation, are reported directly.
 
+Some rerankers read English only. A query with letters from a non-Latin script, such as Korean, Japanese or Cyrillic, skips them and keeps the fused order, because the model would rank text it cannot read. A single Greek letter in an English query, as in `50 µs`, does not count, but two in a row, as in `ΔΣ modulator`, do. The rule looks at the query, not at the notes, and it cannot tell English from another language written in Latin letters. It covers these models:
+
+- `fastembed`: `Xenova/ms-marco-MiniLM-L-6-v2` (the default), `Xenova/ms-marco-MiniLM-L-12-v2`, `jinaai/jina-reranker-v1-tiny-en`, `jinaai/jina-reranker-v1-turbo-en`
+- `local`: `cross-encoder/ms-marco-MiniLM-L-6-v2`, `cross-encoder/ms-marco-MiniLM-L-12-v2`
+- `cohere`: `rerank-english-v3.0`
+
+Every other model reranks all queries. To rerank Korean queries, use a multilingual model.
+
+For English notes, a larger pool can be worth its cost. On 470 LongMemEval_S questions with hybrid search and `top_k=10`, the default model with `min_pool=50` returned all of the evidence for 77% of the questions, against 72% without a reranker. On the machine measured, a pool of 20 added about 0.2 s to a search and a pool of 50 about 0.5 s. Set it with `mm config set rerank.min_pool 50`; `rerank.max_pool` must be at least as large.
+
 Changes to `rerank.enabled`, `rerank.oversample`, `rerank.min_pool`, and `rerank.max_pool` take effect immediately when you use the MCP `mem_config` tool or the Web UI Settings panel in the running process. Turning off `rerank.enabled` affects new searches. Searches already in progress finish with the original reranker.
 
 The `mm config set` command writes only to `config.json`. To change `rerank.provider`, `rerank.model`, or `rerank.api_key`, edit the file directly. Neither `mem_config` nor the Settings panel can change these three fields.
 
-For either kind of file change, `mm web` reads the new settings the next time the Settings panel loads or saves the configuration. Restart a running MCP server to apply the changes there.
+For either kind of file change, `mm web` reads the new settings the next time the Settings panel loads or saves the configuration. Restart each running MCP server to apply the changes there. For example, after `mm config set rerank.enabled false`, a server using Cohere can still send search queries and candidate text to Cohere until you restart it.
 
 To reduce latency, skip reranking **for a single call**. In MCP, pass `rerank=false` to `mem_search` or `mem_context_compose`. In the CLI, pass `--no-rerank` to `mm search` or `mm pinned compose`.
 
-This limits the candidate pool to `top_k` and skips the cross-encoder. The search typically finishes in well under a second, though results may be less precise. Omitting the parameter or passing `true` uses the server setting. Passing `true` has no effect if the server has disabled reranking.
+This limits the candidate pool to `top_k` and skips the cross-encoder. The search typically finishes in well under a second, though results may be less precise. Omitting the parameter or passing `true` uses the server setting. Passing `true` has no effect if the server has disabled reranking, or if its model reads English only and the query is in another script.
 
 > **Deprecated:** earlier releases exposed `MEMTOMEM_RERANK__TOP_K` / `rerank.top_k` as an absolute candidate-pool size. The field still loads (legacy configs are migrated to `rerank.min_pool` with a `DeprecationWarning`) but is slated for removal in a future release. Use `rerank.oversample` + `rerank.min_pool` + `rerank.max_pool` instead.
 
@@ -1292,7 +1301,7 @@ This limits the candidate pool to `top_k` and skips the cross-encoder. The searc
 - **`cohere`**: Cohere Rerank API (`rerank-english-v3.0`, `rerank-multilingual-v3.0`). Requires `MEMTOMEM_RERANK__API_KEY`.
 - **`local`**: sentence-transformers `CrossEncoder` (e.g. `cross-encoder/ms-marco-MiniLM-L-6-v2`). Requires `sentence-transformers` to be installed separately — the `fastembed` provider is usually preferable.
 
-> **Multilingual content:** the default `Xenova/ms-marco-MiniLM-L-6-v2` is English-only. For Korean, Chinese, Japanese, or other non-English content set `MEMTOMEM_RERANK__MODEL=onnx-community/gte-multilingual-reranker-base` — the English default noticeably degrades non-English reranking quality. This is the model the `mm init` wizard's multilingual option writes.
+> **Multilingual content:** the default `Xenova/ms-marco-MiniLM-L-6-v2` is English-only, so queries in a non-Latin script are not reranked with it. To rerank Korean, Chinese, Japanese, or other non-English queries, set `MEMTOMEM_RERANK__MODEL=onnx-community/gte-multilingual-reranker-base`. This is the model the `mm init` wizard's multilingual option writes.
 
 The GTE reranker loads `onnx/model_int8.onnx` from revision `ee64367e35a2db0da46bb6497e13a18f8bd585cb`. It first checks the FastEmbed cache and verifies the graph, tokenizer and configuration files against their SHA-256 digests. A complete copy works without a Hub connection, even if it was copied without the Hub's file listing. If runtime files are missing, the loader downloads the pinned revision unless `HF_HUB_OFFLINE=1` is set. If the snapshot cannot be loaded or a checksum fails, search logs the failure and returns the original fused ranking.
 

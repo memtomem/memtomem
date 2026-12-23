@@ -39,6 +39,7 @@ from memtomem._claude_plugin_contract import LAUNCH_ENV
 from memtomem._runtime_paths import _hint_quote, scrub_text
 from memtomem.cli.init_presets import PRESETS, _VALID_PRESETS, get_preset
 from memtomem.config import EmbeddingConfig, validate_default_namespace_write
+from memtomem.secret_masking import MASK, is_secret_key, mask_secrets
 from memtomem.cli.wizard import (
     StepRetry,
     WizardCancel,
@@ -1070,7 +1071,20 @@ def _step_reranker(state: dict) -> None:
     state["rerank_enabled"] = True
     state["rerank_model"] = models[choice]
     click.secho(f"  Reranker '{models[choice]}' selected.", fg="green")
-    click.echo(f"  Model downloads on first search ({_fastembed_cache_hint()}).")
+    if choice == 1:
+        # The measured gain needs the larger pool, but writing it here would
+        # overwrite a pool the user chose, or pass a lower ``max_pool``.
+        pool_cmd = _cli_command(state, "config set rerank.min_pool 50")
+        click.echo("  Queries in Korean or another non-Latin script skip this model.")
+        click.echo(
+            "  It reranks 20 candidates by default. With 50 it found more of the evidence in"
+        )
+        click.echo(
+            "  memtomem's English benchmark, and added about 0.5 s per search instead of 0.2 s:"
+        )
+        click.echo(f"    {pool_cmd}")
+        click.echo("  rerank.max_pool must be at least 50 for that.")
+    click.echo(f"  Model downloads on first use ({_fastembed_cache_hint()}).")
     click.echo()
 
 
@@ -1745,14 +1759,30 @@ def _flatten_init_data_keys(init_data: dict) -> set[str]:
 
 def _fmt_config_value(v: object) -> str:
     """Render a config value for the summary — keep bools lowercase so they
-    match how they appear in config.json."""
+    match how they appear in config.json.
+
+    The text comes from config.json, so unprintable characters are escaped: in
+    a string by :func:`scrub_text`, in a list or dict as JSON escapes.
+    ``ensure_ascii=False`` keeps other scripts readable."""
     if isinstance(v, bool):
         return "true" if v else "false"
     if v is None:
         return "null"
     if isinstance(v, str):
-        return v
-    return json.dumps(v, default=str)
+        return scrub_text(v)
+    text = json.dumps(v, ensure_ascii=False, default=str)
+    return "".join(ch if ch.isprintable() else json.dumps(ch)[1:-1] for ch in text)
+
+
+def _fmt_config_setting(key: str, v: object) -> str:
+    """:func:`_fmt_config_value` for the flat *key*, with a credential masked
+    as ``mm config show`` masks it.
+
+    Every segment of *key* counts, because flattening leaves a value nested
+    under a secret key with an ordinary last segment."""
+    if any(is_secret_key(part) for part in key.split(".")) and v not in (None, ""):
+        return MASK
+    return _fmt_config_value(mask_secrets(v))
 
 
 # Canonical config keys that hold credentials, endpoints, or user-curated
@@ -1777,11 +1807,15 @@ _FRESH_PRESERVE_KEYS: frozenset[str] = frozenset(
         "rerank.api_key",
         "llm.api_key",
         "webhook.secret",
+        "session_trace.langfuse_public_key",
+        "session_trace.langfuse_secret_key",
         # Endpoints
         "embedding.base_url",
         "llm.base_url",
         "webhook.url",
         "webhook.proxy",
+        # Without its host, Langfuse sends to its cloud default.
+        "session_trace.langfuse_host",
         # Egress policy (wizard doesn't ask; resetting it silences a local receiver)
         "webhook.allow_private_hosts",
         # Write-protection & masking boundaries (resetting silently opens protected paths)
@@ -1804,7 +1838,7 @@ def _compute_fresh_drops(
     wizard_touched: set[str],
 ) -> list[tuple[str, object, object]]:
     """Return ``[(flat_key, current_value, default_value), ...]`` for the
-    keys ``--fresh`` will reset to the built-in default.
+    keys ``--fresh`` will remove from ``config.json``.
 
     A key is a drop candidate iff ALL hold:
       - present in ``Mem2MemConfig.without_environment().model_dump()``
@@ -1862,8 +1896,10 @@ def _emit_reset_block(
     drops: list[tuple[str, object, object]],
     backup_path: Path | None,
 ) -> None:
-    """Print the ``--fresh`` outcome — which keys were reset to default,
-    where the backup lives, and the web-UI restart caveat.
+    """Print the ``--fresh`` outcome — which keys were removed from
+    ``config.json``, where the backup lives, and the web-UI restart caveat.
+
+    The built-in default is shown for reference, not as the new value.
 
     With zero drops we still print one informational line so the user knows
     why ``--fresh`` produced no visible change."""
@@ -1877,13 +1913,13 @@ def _emit_reset_block(
 
     click.echo()
     click.secho(
-        "  Reset to default (--fresh dropped wizard-untouched leftovers):",
+        "  Removed from config.json (--fresh dropped wizard-untouched leftovers):",
         fg="cyan",
     )
     for key, value, default_val in sorted(drops):
         click.secho(
-            f"    [-] {key}: {_fmt_config_value(value)} → "
-            f"{_fmt_config_value(default_val)} (default)",
+            f"    [-] {scrub_text(key)} = {_fmt_config_setting(key, value)}   "
+            f"(built-in default: {_fmt_config_setting(key, default_val)})",
             fg="cyan",
         )
     if backup_path is not None:
@@ -1895,7 +1931,7 @@ def _emit_reset_block(
         fg="yellow",
     )
     click.secho(
-        "      Otherwise a web save may restore the reset values.",
+        "      Otherwise a web save may restore the removed values.",
         fg="yellow",
     )
 
@@ -1941,14 +1977,13 @@ def _emit_preserved_block(
     )
     for key, value, default_val in sorted(flagged):
         click.secho(
-            f"    [!] {key} = {_fmt_config_value(value)}   "
-            f"(built-in default: {_fmt_config_value(default_val)})",
+            f"    [!] {scrub_text(key)} = {_fmt_config_setting(key, value)}   "
+            f"(built-in default: {_fmt_config_setting(key, default_val)})",
             fg="yellow",
         )
     click.echo()
     click.echo("  If any of these are unexpected, edit ~/.memtomem/config.json")
-    click.echo('  and remove the flagged keys (e.g. delete the "mmr" section')
-    click.echo("  to restore mmr.enabled=false).")
+    click.echo("  and remove the flagged keys.")
 
 
 def _maybe_offer_embedding_reset(state: dict, *, interactive: bool) -> None:
@@ -2124,9 +2159,11 @@ def _warn_embedding_reset_skipped(state: dict, target: _EmbeddingResetTarget) ->
         fg="yellow",
         bold=True,
     )
-    click.echo(f"    Wizard saved: {state['provider']}/{state['model']} ({state['dimension']}d)")
+    # The detail quotes the config files and the environment.
+    saved = f"{state['provider']}/{state['model']} ({state['dimension']}d)"
+    click.echo(f"    Wizard saved: {scrub_text(saved)}")
     click.echo(f"    Why:          {target.reason}")
-    click.echo(f"    Detail:       {target.detail}")
+    click.echo(f"    Detail:       {scrub_text(str(target.detail))}")
     click.echo()
     click.echo(
         "  Fix the embedding section in ~/.memtomem/config.json (or the overriding "
@@ -2334,20 +2371,20 @@ async def _check_embedding_mismatch(state: dict, *, interactive: bool) -> None:
             return
 
         shown_stored = mismatch["stored"] if mismatch else stored
+        # Both identities are text from outside: the store's rows and the config.
+        stored_label = (
+            f"{shown_stored['provider']}/{shown_stored['model']} ({shown_stored['dimension']}d)"
+        )
+        new_label = scrub_text(f"{embedding.provider}/{embedding.model} ({embedding.dimension}d)")
         click.echo()
         click.secho("  Existing DB detected — embedding mismatch:", fg="yellow", bold=True)
-        click.echo(
-            f"    DB stored:  {shown_stored['provider']}/{shown_stored['model']} "
-            f"({shown_stored['dimension']}d)"
-        )
-        click.echo(
-            f"    New config: {embedding.provider}/{embedding.model} ({embedding.dimension}d)"
-        )
+        click.echo(f"    DB stored:  {scrub_text(stored_label)}")
+        click.echo(f"    New config: {new_label}")
         if policy_mismatch:
             # The identity lines can be identical here, so name what differs:
             # same model, different vector space (a cap or profile change).
             click.echo(
-                f"    DB policy:  {stored_policy} "
+                f"    DB policy:  {scrub_text(str(stored_policy))} "
                 f"(max_sequence_tokens={stored['max_sequence_tokens']})"
             )
             click.echo(
@@ -2395,7 +2432,7 @@ async def _check_embedding_mismatch(state: dict, *, interactive: bool) -> None:
             _echo_reset_followup(
                 state,
                 checked_db=checked_db,
-                reset_summary=f"{embedding.provider}/{embedding.model} ({embedding.dimension}d)",
+                reset_summary=new_label,
             )
         else:
             _echo_reset_followup(
@@ -2579,8 +2616,8 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
         # this skip just protected. Have the user check the file first.
         click.secho(
             f"  Before rebuilding, run '{show}' and check that storage.sqlite_path "
-            f"still names {db_path}. If config.json was deleted or damaged meanwhile, "
-            "restore it first: the rebuild acts on whichever database it names.",
+            f"still names {_shown_db_path(db_path)}. If config.json was deleted or damaged "
+            "meanwhile, restore it first: the rebuild acts on whichever database it names.",
             fg="yellow",
         )
         click.secho(
@@ -3692,7 +3729,7 @@ def _emit_remote_inference_summary(config_path: Path, *, to_stderr: bool) -> Non
         )
     except (OSError, ValueError) as exc:
         click.secho(
-            f"  Could not check for remote inference endpoints: {exc}",
+            f"  Could not check for remote inference endpoints: {scrub_text(str(exc))}",
             fg="yellow",
             err=to_stderr,
         )
@@ -3709,7 +3746,8 @@ def _emit_remote_inference_summary(config_path: Path, *, to_stderr: bool) -> Non
     )
     for ep in endpoints:
         click.echo(
-            f"    - {ep.component} ({ep.provider}) -> {ep.host}: sends {ep.sends}",
+            f"    - {ep.component} ({scrub_text(ep.provider)}) -> {scrub_text(ep.host)}: "
+            f"sends {ep.sends}",
             err=to_stderr,
         )
     click.secho(f"  {NOT_COVERED}", dim=True, err=to_stderr)
@@ -4066,11 +4104,10 @@ def _write_config_and_summary(
 
     When ``fresh=True``, drop wizard-untouched canonical settings whose
     value differs from the built-in default before merging the wizard's
-    choices. Credentials, endpoints, and user-curated lists in
-    :data:`_FRESH_PRESERVE_KEYS` are preserved unconditionally; user-added
-    custom keys outside the canonical ``Mem2MemConfig`` shape are also
-    preserved. A timestamped backup is written first iff at least one key
-    is going to be dropped — otherwise the run is a no-op on disk."""
+    choices. The keys in :data:`_FRESH_PRESERVE_KEYS` and user-added custom
+    keys outside the canonical ``Mem2MemConfig`` shape are not dropped. The
+    ``--fresh`` backup is written first iff at least one key is going to be
+    dropped; an unreadable file is backed up separately."""
     # Also covers direct callers and interactive choices before config writes.
     _preflight_mcp_choice(state["mcp_choice"])
     _validate_env_config()
@@ -5132,10 +5169,11 @@ def _model_dimension(provider: str | None, model: str, fallback: int) -> int:
     is_flag=True,
     default=False,
     help=(
-        "Reset wizard-untouched canonical settings to their built-in defaults. "
-        "Preserves user-added custom keys, credentials (api_key/secret), "
-        "endpoints (base_url/url), protection settings (read_only_memory_dirs, "
-        "index_masking_manifest_path), and user-curated lists (exclude_patterns, "
+        "Remove from config.json the wizard-untouched canonical settings that "
+        "differ from the built-in defaults. "
+        "Does not remove user-added custom keys, credentials (api_key/secret, Langfuse "
+        "keys), endpoints (base_url/url/host), protection settings (read_only_memory_dirs, "
+        "index_masking_manifest_path), and several user-curated lists (exclude_patterns, "
         "namespace.rules, etc). Backs up the previous config.json to "
         "config.json.bak-<ts> only if at least one key is dropped. For "
         "fine-grained control, edit ~/.memtomem/config.json directly or use "

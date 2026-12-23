@@ -186,7 +186,8 @@ async def mem_context_compose(
         rerank: Per-call rerank control for the retrieval leg. ``false`` = skip
             the cross-encoder rerank stage — the fast path for latency-bounded
             callers. Omitted/``true`` = follow server config (``rerank.enabled``);
-            ``true`` cannot enable reranking when the server has it disabled.
+            ``true`` cannot enable reranking when the server has it disabled, or
+            when its model reads English only and the query is in another script.
 
     The bundle names the retrieval leg's score scale at the top level
     (``score_scale``: ``rrf``/``bm25``/``dense``/``none``/``rerank``, plus

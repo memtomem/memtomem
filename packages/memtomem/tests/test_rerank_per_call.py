@@ -83,7 +83,8 @@ class TestMemSearchRerankParam:
                 query="hello", rerank=True, output_format="structured", ctx=SimpleNamespace()
             )
 
-        assert "rerank=true requested but server reranking is disabled" in text
+        assert "rerank=true requested but these results are un-reranked" in text
+        assert "rerank.enabled=false" in text and "reads English only" in text
         hints = json.loads(structured)["hints"]
         assert any("rerank=true requested" in h for h in hints)
 
