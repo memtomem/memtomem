@@ -232,9 +232,20 @@ class SearchOpsMixin:
         metadata_filter: SearchMetadataFilter | None = None,
         source_filter: str | None = None,
         *,
+        probe_namespace: bool = False,
         deadline: float | None = None,
     ) -> list[SearchResult]:
-        """``deadline`` bounds only the wait for a read connection (``_lease_read_db``)."""
+        """``deadline`` bounds only the wait for a read connection (``_lease_read_db``).
+
+        ``probe_namespace`` first asks whether the namespace *namespace_filter*
+        names holds any row this caller can see, and returns ``[]`` without
+        matching when it holds none. FTS5 finds every match in the store before
+        the namespace predicate applies, so a long query does most of
+        that work even when the namespace is empty (#3331). It is for lookups the
+        caller did not ask for: a skipped query is not parsed either, so one
+        FTS5 would reject returns ``[]`` instead of raising. A row committed
+        after the probe is seen by the next call.
+        """
         async with self._lease_read_db(deadline=deadline) as db:
             ns_clause = ""
             ns_params: list = []
@@ -252,6 +263,11 @@ class SearchOpsMixin:
                 scope_filter, project_context_root, column_alias="c."
             )
             scope_clause = f"AND ({scope_frag})"
+            probe_frag = ""
+            probe_params: list = []
+            if probe_namespace and namespace_filter is not None:
+                if namespace_filter.namespaces or namespace_filter.pattern:
+                    probe_frag, probe_params = namespace_sql(namespace_filter, column_alias="n.")
             tie_break = scope_sort_priority_case("c.")
             metadata_frag, metadata_params = _sb._metadata_filter_sql(
                 metadata_filter, column_alias="c."
@@ -325,6 +341,16 @@ class SearchOpsMixin:
             )
 
             def _query(conn: sqlite3.Connection) -> list:
+                if probe_frag:
+                    # CROSS JOIN keeps the namespace test in the outer loop. As
+                    # one table SQLite chose the scope index and read nearly
+                    # every row: 40 ms instead of 4 on a 48k-chunk store.
+                    probe_sql = f"""SELECT 1
+                           FROM chunks n CROSS JOIN chunks c ON c.rowid = n.rowid
+                           WHERE {probe_frag} {scope_clause} {_VISIBLE_SOURCE_C}
+                           LIMIT 1"""
+                    if conn.execute(probe_sql, probe_params + scope_params).fetchone() is None:
+                        return []
                 # ADR-0011 §6 + PR-D review #2: filter must run *inside* the
                 # FTS candidate selection, not after a post-LIMIT join. With
                 # the previous shape (``LIMIT k`` on chunks_fts MATCH, then

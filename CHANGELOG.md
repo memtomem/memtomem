@@ -46,6 +46,21 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Changed
 
+- **An English-only reranker skips queries it cannot read.** With reranking on and an English-only
+  model, including the default `Xenova/ms-marco-MiniLM-L-6-v2`, a query with letters from a
+  non-Latin script now keeps the fused order, as with `rerank=false`. Before, the model reordered
+  those results: on the repository's bilingual benchmark, Korean nDCG@10 was 0.52 without it and
+  0.35 with it. Queries in Latin letters, multilingual models and custom models are reranked as
+  before, and reranking stays off by default. When `rerank=true` has no effect, the search hint now
+  names both possible reasons. The `mm init` reranker step says which queries the English model
+  skips and shows the command for a larger candidate pool.
+
+- **Searches are faster on a store with no session summary (part of #3331).** A search that names no
+  namespace also looks for matching session summaries. That lookup matched the query against the
+  whole store even when there was no summary to find; it now checks for one first. The
+  results and their order stay the same. A query the keyword index cannot parse no longer counts as
+  a failed summary lookup on such a store.
+
 - **`mm memory doctor` no longer says a file changed on disk when its tags were changed in the
   index (#4343).** Renaming, merging, deleting or replacing tags and auto-tagging write the index and
   leave the file as it was. When that changes which tags a chunk carries, `stale_index` can
@@ -194,6 +209,23 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   be the project root itself, compared as the same directory rather than by spelling, and
   otherwise refuses before registering. A linked worktree, whose `.git` is a file, still
   registers.
+
+- **Text from `config.json` is escaped in the loader warnings and in the `mm init` summary (#4357).**
+  A newline or control character in a value reached the terminal as it was, so it could forge an
+  output line or send a terminal control sequence. The warnings about a rejected or unknown
+  setting, and the removed-settings, preserved-settings, embedding-reset and remote-endpoint
+  notices of `mm init`, now show such characters as escapes, as `mm config show` does. The saved
+  values are not changed.
+- **`mm init` no longer prints API keys and other secrets from an existing `config.json` (#4368).**
+  The "Preserved from existing config" list showed values such as `llm.api_key` and
+  `webhook.secret` in plain text; it now shows them as `***`. `--fresh` removed the Langfuse keys
+  and host and printed the secret key; it now keeps them, as it keeps the other credentials and
+  endpoints. If the output of an earlier `mm init` run was saved or shared, for example in a CI
+  log, replace the keys it shows.
+- **The `mm init --fresh` summary says what it removed from `config.json` (#4372).**
+  It called the built-in default the new value of a removed setting, but `config.d`, an environment
+  variable or the embedding profile can supply another one. The summary also masks a value nested
+  under a secret key.
 
 ### Security
 
