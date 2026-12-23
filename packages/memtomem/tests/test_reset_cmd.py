@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import json
 import multiprocessing as mp
 import os
@@ -355,17 +356,26 @@ class TestResetUnknownStore:
 
     @pytest.mark.requires_symlinks
     def test_a_link_that_cannot_be_checked_is_not_a_missing_file(self, home, monkeypatch):
-        """Python 3.14's ``exists()`` says ``False`` for any error; the name here is too long."""
+        """Python 3.14's ``exists()`` says ``False`` for any error, an I/O error here.
+
+        The error is injected: no link target makes every platform fail with something
+        other than absence. ``lstat`` stays real, so the entry is still seen as a link.
+        """
         _patch_liveness(monkeypatch)
         runner = CliRunner()
         db_path = _init_and_index(home, runner)
         before = _count(db_path, "chunks")
         config_path = db_path.parent / "config.json"
         config_path.unlink()
-        config_path.symlink_to(home / ("x" * 300))
-        with pytest.raises(OSError) as too_long:
-            os.stat(config_path)
-        assert not isinstance(too_long.value, (FileNotFoundError, PermissionError))
+        config_path.symlink_to(home / "unmounted")
+        real_stat = os.stat
+
+        def _io_error(path, *args, follow_symlinks=True, **kwargs):
+            if follow_symlinks and path in (config_path, str(config_path)):
+                raise OSError(errno.EIO, os.strerror(errno.EIO), str(path))
+            return real_stat(path, *args, follow_symlinks=follow_symlinks, **kwargs)
+
+        monkeypatch.setattr(os, "stat", _io_error)
         _probe_like(monkeypatch, "say-no")
 
         result = runner.invoke(cli, ["reset", "--yes", "--force", "--json"])
