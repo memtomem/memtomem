@@ -407,8 +407,9 @@ async def run_search(
     # this call is in flight.
     if rerank is True and not stats.rerank_applied:
         hints.append(
-            "rerank=true requested but server reranking is disabled "
-            "(rerank.enabled=false); results are un-reranked."
+            "rerank=true requested but these results are un-reranked: server "
+            "reranking is disabled (rerank.enabled=false), or its model reads "
+            "English only and the query is in another script."
         )
     # Degradation before discovery: a caller whose semantic leg silently
     # dropped out needs that before a note about rows they could reach.

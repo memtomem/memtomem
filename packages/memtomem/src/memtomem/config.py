@@ -898,8 +898,9 @@ class RerankConfig(ConfigModel):
     Default is a lightweight English fastembed cross-encoder (~80 MB ONNX,
     local, no external service). For Korean/Chinese/Japanese/other
     non-English content set
-    ``model="onnx-community/gte-multilingual-reranker-base"`` (341 MB) — the
-    English default noticeably degrades non-English reranking quality.
+    ``model="onnx-community/gte-multilingual-reranker-base"`` (341 MB). The
+    English default is skipped for a query with letters from a non-Latin
+    script, which keeps its fused order (``search/reranker/language.py``).
 
     Provider-specific model IDs:
 
@@ -2941,8 +2942,15 @@ def _apply_override_snapshot(
     from memtomem.errors import ConfigError
 
     _log = logging.getLogger(__name__)
-    _warn = _log.warning if report else _ignore_config_message
     _debug = _log.debug if report else _ignore_config_message
+
+    def _warn(msg: str, *args: object) -> None:
+        if report:
+            # Keys, values and validator messages come from the file, so the
+            # record is display text. Format first so %r keeps its existing
+            # representation semantics, as the config.d loader does.
+            _log.warning("%s", scrub_text(msg % args))
+
     path = snapshot.path
     if not snapshot.exists:
         return False

@@ -32,6 +32,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Added
 
+- **`mm memory doctor` reports what a rebuild from the files would not restore (#4343).**
+  `rebuild_namespace` lists the files stored in a namespace that `mm index` into an empty database
+  would not give them, with both names. `db_only_state` counts working state that is in no file:
+  access and use counts, importance scores, cross-reference edges, policy summaries, sessions,
+  schedules and memory policies. Both are informational and do not change the exit code.
+
 - **`embeddinggemma-2` can be selected as a local ONNX embedding model.** It is multilingual,
   Apache-2.0 licensed and a ~1.1 GB download, about half of `bge-m3`; it uses about 2 GB of
   memory while loaded. Choose it in `mm init` or set `embedding.model=embeddinggemma-2`
@@ -39,6 +45,21 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   reset, which deletes its vectors, and then force re-indexed.
 
 ### Changed
+
+- **An English-only reranker skips queries it cannot read.** With reranking on and an English-only
+  model, including the default `Xenova/ms-marco-MiniLM-L-6-v2`, a query with letters from a
+  non-Latin script now keeps the fused order, as with `rerank=false`. Before, the model reordered
+  those results: on the repository's bilingual benchmark, Korean nDCG@10 was 0.52 without it and
+  0.35 with it. Queries in Latin letters, multilingual models and custom models are reranked as
+  before, and reranking stays off by default. When `rerank=true` has no effect, the search hint now
+  names both possible reasons. The `mm init` reranker step says which queries the English model
+  skips and shows the command for a larger candidate pool.
+
+- **Searches are faster on a store with no session summary (part of #3331).** A search that names no
+  namespace also looks for matching session summaries. That lookup matched the query against the
+  whole store even when there was no summary to find; it now checks for one first. The
+  results and their order stay the same. A query the keyword index cannot parse no longer counts as
+  a failed summary lookup on such a store.
 
 - **`mm memory doctor` no longer says a file changed on disk when its tags were changed in the
   index (#4343).** Renaming, merging, deleting or replacing tags and auto-tagging write the index and
@@ -91,6 +112,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   still ends a `--non-interactive` run before the save. The check does not run when an
   environment variable sets the provider, model or dimension, and it does not open a relative
   tokenizer or artifact path, or any tokenizer file when `tokenizers` is not installed.
+
+- **`mm memory doctor` no longer writes text the redaction guard refuses to the debug log.** For a
+  file with a key spelled with escapes (`api\u005fkey`) in malformed YAML, the parser error in the
+  DEBUG log quoted the line. The doctor now silences that log with the same scan the guard uses.
+
+- **`mm memory doctor` no longer stops when a registered project directory is a symlink loop.** It
+  exited with an error as soon as an indexed file lay in a `.memtomem/memories` directory. It now
+  skips the staleness and namespace checks for that file and finishes the report. A file whose chunks are deleted
+  while the report runs is now counted under `db_coverage` and not also under `cold_candidate`.
 
 - **An embedding reset also refuses when a config file could not be used at all (#4336).** When the
   configuration was loaded with a `config.json` or `config.d` file that is unreadable, is not valid
@@ -188,6 +218,23 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   be the project root itself, compared as the same directory rather than by spelling, and
   otherwise refuses before registering. A linked worktree, whose `.git` is a file, still
   registers.
+
+- **Text from `config.json` is escaped in the loader warnings and in the `mm init` summary (#4357).**
+  A newline or control character in a value reached the terminal as it was, so it could forge an
+  output line or send a terminal control sequence. The warnings about a rejected or unknown
+  setting, and the removed-settings, preserved-settings, embedding-reset and remote-endpoint
+  notices of `mm init`, now show such characters as escapes, as `mm config show` does. The saved
+  values are not changed.
+- **`mm init` no longer prints API keys and other secrets from an existing `config.json` (#4368).**
+  The "Preserved from existing config" list showed values such as `llm.api_key` and
+  `webhook.secret` in plain text; it now shows them as `***`. `--fresh` removed the Langfuse keys
+  and host and printed the secret key; it now keeps them, as it keeps the other credentials and
+  endpoints. If the output of an earlier `mm init` run was saved or shared, for example in a CI
+  log, replace the keys it shows.
+- **The `mm init --fresh` summary says what it removed from `config.json` (#4372).**
+  It called the built-in default the new value of a removed setting, but `config.d`, an environment
+  variable or the embedding profile can supply another one. The summary also masks a value nested
+  under a secret key.
 
 ### Security
 
