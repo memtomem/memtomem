@@ -3974,10 +3974,12 @@ def _write_config_and_summary(
     preserved.
 
     The file is backed up first whenever something in it is about to be lost:
-    it cannot be used, a section init writes is not an object, or ``--fresh``
-    drops at least one key. When that copy fails nothing is created or
-    replaced. Without such a loss there is no backup, and the config is
-    written all the same."""
+    it cannot be used, a section init writes is not an object,
+    ``namespace.rules`` that provider rules are added to is not a list of
+    objects, or ``--fresh`` drops at least one key. When that copy fails,
+    ``config.json`` stays as it is and the memory directory is not created.
+    Without such a loss there is no backup, and the config is written all
+    the same."""
     # Also covers direct callers and interactive choices before config writes.
     _preflight_mcp_choice(state["mcp_choice"])
     if base_dir is None:
