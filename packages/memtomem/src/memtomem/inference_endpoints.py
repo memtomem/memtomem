@@ -225,6 +225,14 @@ def _host_of(url: str) -> tuple[str, str | None]:
     return (f"{shown}:{port}" if port else shown), hostname
 
 
+def origin_of(url: str) -> str:
+    """``scheme://host[:port]`` of *url*: the part that cannot hold a credential."""
+    import httpx
+
+    shown, _hostname = _host_of(url)
+    return f"{httpx.URL(url).scheme}://{shown}" if shown else "an unreadable URL"
+
+
 def is_loopback_host(hostname: str) -> bool:
     """True only for literal loopback names and addresses; no DNS lookup."""
     name = hostname.lower().rstrip(".")

@@ -40,6 +40,7 @@ class CohereReranker:
     async def rerank(
         self, query: str, results: list[SearchResult], top_k: int
     ) -> list[SearchResult]:
+        from memtomem._http_urls import check_headers
         from memtomem.models import SearchResult as SR
 
         if not results:
@@ -57,10 +58,12 @@ class CohereReranker:
                     "documents": documents,
                     "top_n": min(top_k, len(documents)),
                 },
-                headers={
-                    "Authorization": f"Bearer {self._config.api_key}",
-                    "Content-Type": "application/json",
-                },
+                headers=check_headers(
+                    {
+                        "Authorization": f"Bearer {self._config.api_key}",
+                        "Content-Type": "application/json",
+                    }
+                ),
             )
             resp.raise_for_status()
             data = resp.json()

@@ -8,6 +8,7 @@ from typing import Sequence
 
 import httpx
 
+from memtomem._http_urls import open_client, raise_for_status
 from memtomem.config import EmbeddingConfig
 from memtomem.embedding.retry import RateLimitError, parse_retry_after, with_retry
 from memtomem.errors import EmbeddingError, RetryableEmbeddingError
@@ -48,7 +49,7 @@ class OpenAIEmbedder:
             headers: dict[str, str] = {}
             if self._config.api_key:
                 headers["Authorization"] = f"Bearer {self._config.api_key}"
-            self._client = httpx.AsyncClient(
+            self._client = open_client(
                 base_url=base,
                 params=params,
                 headers=headers,
@@ -79,7 +80,7 @@ class OpenAIEmbedder:
                     else f"OpenAI returned transient HTTP {resp.status_code}"
                 ),
             )
-        resp.raise_for_status()
+        raise_for_status(resp)
         data = resp.json()["data"]
         data.sort(key=lambda x: x["index"])
         if len(data) != len(batch):
