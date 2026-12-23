@@ -3846,8 +3846,7 @@ def _refuse_init_candidate(config_path: Path, existing: dict, exc: Exception) ->
 
     All of them, not a computed culprit: which ones to drop is the user's
     choice, and a value can be wrong only together with another layer's.
-    ``--fresh`` is not suggested: it also drops settings outside this list,
-    ``indexing.read_only_memory_dirs`` among them.
+    ``--fresh`` is not suggested: it also drops settings outside this list.
     """
     lines = [
         f"The new configuration cannot be used, so {config_path} was not changed: "

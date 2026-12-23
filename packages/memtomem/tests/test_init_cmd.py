@@ -5448,24 +5448,19 @@ class TestFreshFlag:
         from click.testing import CliRunner
 
         from memtomem.cli.init_cmd import init
-        from memtomem.errors import ConfigError
 
         set_home(monkeypatch, tmp_path)
         config_dir = tmp_path / ".memtomem"
         config_dir.mkdir()
         config_path = config_dir / "config.json"
         ro_dir = tmp_path / "m"
-        config_path.write_text(
-            json.dumps(
-                {
-                    "indexing": {
-                        "memory_dirs": [str(tmp_path / "old")],
-                        "read_only_memory_dirs": [str(ro_dir)],
-                    }
-                }
-            ),
-            encoding="utf-8",
-        )
+        prior = {
+            "indexing": {
+                "memory_dirs": [str(tmp_path / "old")],
+                "read_only_memory_dirs": [str(ro_dir)],
+            }
+        }
+        config_path.write_text(json.dumps(prior), encoding="utf-8")
 
         result = CliRunner().invoke(
             init,
@@ -5480,12 +5475,10 @@ class TestFreshFlag:
                 "skip",
             ],
         )
-        assert result.exit_code != 0
-        assert isinstance(result.exception, ConfigError)
-
-        data = json.loads(config_path.read_text(encoding="utf-8"))
-        assert "read_only_memory_dirs" in data["indexing"]
-        assert "read_only_memory_dirs" not in result.output
+        assert result.exit_code == 1, result.output
+        assert "read_only_memory_dirs entry" in result.output
+        assert json.loads(config_path.read_text(encoding="utf-8")) == prior
+        assert list(config_dir.glob("config.json.bak-*")) == []
 
     def test_fresh_preserves_protection_keys_while_dropping_tuning(
         self,
@@ -14385,7 +14378,7 @@ class TestRetainedModelSettingsValidation:
     def test_protection_refusal_does_not_offer_fresh(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """--fresh would drop the protection, not the model setting listed beside it."""
+        """--fresh keeps the protection, so it would be refused the same way."""
         protected = str(tmp_path / "home" / "memories")
         prior = {
             "embedding": {"threads": 2},
