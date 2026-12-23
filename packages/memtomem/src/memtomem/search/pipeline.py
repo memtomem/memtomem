@@ -1219,6 +1219,9 @@ class SearchPipeline:
                 query,
                 top_k=cfg.expansion_lookup_top_k,
                 namespace_filter=archive_filter,
+                # A store may hold no summary at all, and the caller did not
+                # ask for this lookup.
+                probe_namespace=True,
                 scope_filter=scope_filter,
                 project_context_root=project_context_root,
             )
