@@ -898,8 +898,9 @@ class RerankConfig(ConfigModel):
     Default is a lightweight English fastembed cross-encoder (~80 MB ONNX,
     local, no external service). For Korean/Chinese/Japanese/other
     non-English content set
-    ``model="onnx-community/gte-multilingual-reranker-base"`` (341 MB) — the
-    English default noticeably degrades non-English reranking quality.
+    ``model="onnx-community/gte-multilingual-reranker-base"`` (341 MB). The
+    English default is skipped for a query with letters from a non-Latin
+    script, which keeps its fused order (``search/reranker/language.py``).
 
     Provider-specific model IDs:
 
@@ -2340,24 +2341,29 @@ class ConfigLoadDiagnostic:
         }
 
 
-def rejected_embedding_sections(config: object) -> list[str]:
-    """One line per file whose embedding settings could not be used.
+def _rejected_sections(config: object, section: str) -> list[str]:
+    """One line per file whose *section* settings could not be used.
 
-    ``[embedding] in <file>: <reason>`` for a rejected section, and
+    ``[section] in <file>: <reason>`` for a rejected section, and
     ``<file>: <reason>`` for a file that was unusable as a whole: it may have
-    held embedding settings, and nothing here can tell (#4336).
+    held settings for *section*, and nothing here can tell (#4336).
 
     The file is named without its directory, because the Web UI must not
     show one; the loader's own warning and ``mm config show`` print the full path.
     """
     lines = []
     for entry in getattr(config, "load_diagnostics", ()):
-        if entry.section in (None, "embedding"):
+        if entry.section in (None, section):
             name = Path(entry.path).name
             label = f"config.d/{name}" if entry.layer == "config.d" else name
-            prefix = "" if entry.section is None else "[embedding] in "
+            prefix = "" if entry.section is None else f"[{section}] in "
             lines.append(scrub_text(f"{prefix}{label}: {entry.error}"))
     return lines
+
+
+def rejected_embedding_sections(config: object) -> list[str]:
+    """One line per file whose embedding settings could not be used."""
+    return _rejected_sections(config, "embedding")
 
 
 def incomplete_embedding_identity_reason(config: object) -> str | None:
@@ -2374,6 +2380,66 @@ def incomplete_embedding_identity_reason(config: object) -> str | None:
     if not (provider or "").strip():
         return "Missing embedding.provider."
     return scrub_text(f"Missing embedding.model for provider {provider!r}.")
+
+
+def _unseen_entry_reason(entry: Path) -> str | None:
+    """Why the loaders saw no file at *entry* although something is there.
+
+    They take a link whose target is missing for a missing file, and on Python
+    3.14 a file they may not reach, or that an I/O error hides, as well.
+    ``lstat`` answers the same on every version. Only real absence gives no
+    reason.
+    """
+    try:
+        # A Windows junction is a directory to ``lstat``, and redirects like a link.
+        if not (stat.S_ISLNK(os.lstat(entry).st_mode) or entry.is_junction()):
+            return None
+        return None if stat_if_present(entry) is not None else "a link to a file that is missing"
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except PermissionError:
+        return "may not be read"
+    except OSError as exc:
+        return f"could not be checked: {exc.strerror or type(exc).__name__}"
+
+
+def dropped_store_variable(config: object) -> str | None:
+    """The variable said to own ``storage.sqlite_path`` that did not set it, or ``None``.
+
+    ``MEMTOMEM_STORAGE=null`` makes the settings drop
+    ``MEMTOMEM_STORAGE__SQLITE_PATH``: the default path is in effect, and the
+    loaders still leave the path to the variable. Ask before a file layer is
+    applied: a section the loaders rebuild no longer shows which of its values
+    the environment set.
+    """
+    owner = env_var_owning("storage", "sqlite_path")
+    storage = getattr(config, "storage", None)
+    if owner and storage is not None and "sqlite_path" not in storage.model_fields_set:
+        return owner
+    return None
+
+
+def unknown_store_reasons(config: object) -> list[str]:
+    """Why ``storage.sqlite_path`` may not be the path the user configured.
+
+    One entry for each config file, or ``storage`` section in one, that could not
+    be used. The value in effect then comes from what was left, often the default
+    path, so a command that deletes a store must not take it for the user's. Empty
+    when an environment variable sets the path, since that one wins over the files.
+    """
+    if env_var_owning("storage", "sqlite_path"):
+        return []
+    fragments = _config_d_path()
+    entries = [("", _override_path()), ("", fragments)]
+    if fragments.is_dir():
+        # The names the fragment loader would read, labelled as its diagnostics are.
+        entries += [("config.d/", p) for p in sorted(fragments.iterdir()) if p.suffix == ".json"]
+    unseen = [
+        scrub_text(f"{layer}{entry.name}: {reason}")
+        for layer, entry in entries
+        if (reason := _unseen_entry_reason(entry)) is not None
+    ]
+    return [*_rejected_sections(config, "storage"), *unseen]
 
 
 def embedding_reset_refusal(config: object, *, after_fix: str) -> str | None:
@@ -2555,7 +2621,7 @@ def _read_config_for_save(path: Path, config: object) -> dict[str, Any]:
     Also refuses when *config* was loaded while the file was in that state.
     The file can be usable by now, and saving would replace its values with
     the ones *config* fell back to. A section that failed validation is not
-    that state: a save may repair it (#2385).
+    that state: the save keeps it as it is (#4363).
 
     The message names no directory, because the Web UI shows it.
     """
@@ -2941,8 +3007,15 @@ def _apply_override_snapshot(
     from memtomem.errors import ConfigError
 
     _log = logging.getLogger(__name__)
-    _warn = _log.warning if report else _ignore_config_message
     _debug = _log.debug if report else _ignore_config_message
+
+    def _warn(msg: str, *args: object) -> None:
+        if report:
+            # Keys, values and validator messages come from the file, so the
+            # record is display text. Format first so %r keeps its existing
+            # representation semantics, as the config.d loader does.
+            _log.warning("%s", scrub_text(msg % args))
+
     path = snapshot.path
     if not snapshot.exists:
         return False
@@ -3970,6 +4043,10 @@ def _migrate_auto_discover_once(config: Mem2MemConfig) -> None:
     """
     if not config.indexing.auto_discover:
         return  # already migrated, or explicitly opted out
+    if "indexing" in rejected_sections(config):
+        # The flag and the list are what was left without the rejected section,
+        # so migrating would write them over the user's own (#4363).
+        return
 
     config_path = _override_path()
     if not config_path.exists():
@@ -4298,9 +4375,42 @@ def saved_embedding_identity(*, quiet: bool = True) -> EmbeddingConfig:
     ).embedding
 
 
+def rejected_sections(*configs: object) -> dict[str, str]:
+    """``{section: reason}`` for config.json sections that failed validation.
+
+    A section that is not an object is not listed: a save refuses the whole
+    file for it.
+    """
+    return {
+        entry.section: entry.error
+        for config in configs
+        for entry in getattr(config, "load_diagnostics", ())
+        if entry.layer == "config.json"
+        and entry.section is not None
+        and entry.error != _NOT_AN_OBJECT
+    }
+
+
+def rejected_section_error(
+    section_name: str, problem: str = "failed validation"
+) -> UnusableConfigFileError:
+    """The refusal to save an edit of a section whose file values are not in use.
+
+    The default gives no validation reason: a reason can hold a path, and the
+    Web UI shows this text.
+    """
+    return UnusableConfigFileError(
+        f"{_override_path().name} was left unchanged because its [{section_name}] section "
+        f"{problem}. Fix that section in the file or with `mm config set`"
+    )
+
+
 def save_config_overrides(
     config: Mem2MemConfig,
     mutable_fields: dict[str, set[str]] | None = None,
+    *,
+    changed: Iterable[str] | None = None,
+    repair: bool = False,
 ) -> "SaveReceipt":
     """Persist user-set overrides to ~/.memtomem/config.json.
 
@@ -4324,6 +4434,18 @@ def save_config_overrides(
     :class:`UnusableConfigFileError` and writes nothing when the existing file
     cannot be merged into (#4339).
 
+    A section that failed validation is kept as the file has it, because
+    *config* holds fallback values for it (#4363). *changed* names the
+    ``section.field`` values the caller edited; a value equal to the default
+    does not show otherwise that it was set. An edit in such a section raises,
+    unless *repair* is true and the file's section is valid with the edit
+    applied. Only a caller that exits after the save may pass *repair*: the
+    section's other values are not in *config*, so a later save from the same
+    process could write the fallback values over them.
+
+    While ``embedding`` is rejected, ``indexing`` is treated alike, except that
+    an edit of it needs no *repair*.
+
     The saved identity and comparison baseline share file snapshots captured
     under the write lock. This serializes them with cooperating config.json
     writers; config.d and manual edits that bypass the lock are not an atomic
@@ -4341,8 +4463,11 @@ def save_config_overrides(
         raise ValueError(validation_error_message(e))
 
     base_fields: dict[str, set[str]] = mutable_fields or MUTABLE_FIELDS
+    import json
+
     from memtomem.config_signature import _build_config, rebase_embedding
     from memtomem.embedding.profiles import fill_e5_defaults
+    from memtomem.errors import ConfigError
 
     path = _override_path()
 
@@ -4360,13 +4485,19 @@ def save_config_overrides(
         # against a model the file no longer selects (#2437). Reuse fragments
         # as well so the two builds cannot observe different lower layers.
         fragments = tuple(_read_config_fragments(_config_d_path()))
-        identity = _build_config(
+        saved = _build_config(
             migrate=False,
             quiet=True,
             validate_profile=False,
             _override_snapshot=_ConfigFileSnapshot(path, data=existing),
             _fragment_snapshots=fragments,
-        ).embedding
+        )
+        identity = saved.embedding
+        # The file can have changed since *config* was loaded, in either
+        # direction. Both ways *config* lacks the section's values.
+        rejected = rejected_sections(config, saved)
+        requested = None if changed is None else set(changed)
+        merged_sections: set[str] = set()
         comparand = _build_config(
             include_overrides=False,
             quiet=True,
@@ -4395,6 +4526,30 @@ def save_config_overrides(
 
             section_data: dict[str, object] = existing.get(section_name, {})
 
+            # Generated indexing defaults follow the embedding profile. While
+            # that is not in use they cannot show that a value is redundant.
+            if section_name in rejected or (section_name == "indexing" and "embedding" in rejected):
+                # Without *changed*, an edit shows only as a difference: from the
+                # fallback, or for a valid section from what the file gives.
+                unedited = (
+                    comp_section if section_name in rejected else getattr(saved, section_name)
+                )
+                edited = {
+                    key
+                    for key in keys
+                    if (
+                        getattr(live_section, key, None) != getattr(unedited, key, None)
+                        if requested is None
+                        else f"{section_name}.{key}" in requested
+                    )
+                }
+                if not edited:
+                    continue
+                if section_name in rejected and (not repair or requested is None):
+                    raise rejected_section_error(section_name)
+                keys = edited
+                merged_sections.add(section_name)
+
             for key in keys:
                 live_val = getattr(live_section, key, None)
                 comp_val = getattr(comp_section, key, None)
@@ -4408,7 +4563,37 @@ def save_config_overrides(
             else:
                 existing.pop(section_name, None)
 
-        _relativize_config_paths_in_place(existing)
+        # A kept section stays as the user wrote it, path spelling included.
+        _relativize_config_paths_in_place(
+            {name: value for name, value in existing.items() if name not in rejected}
+        )
+
+        # The edit was valid beside the live values; the file's can conflict with it.
+        # Checked as the JSON a load will read.
+        for section_name in merged_sections:
+            invalid: str | None
+            try:
+                merged = _build_config(
+                    migrate=False,
+                    quiet=True,
+                    validate_profile=section_name in {"embedding", "indexing"},
+                    _override_snapshot=_ConfigFileSnapshot(
+                        path, data=json.loads(json.dumps(existing, default=_json_default))
+                    ),
+                    _fragment_snapshots=fragments,
+                )
+            except ValidationError as exc:
+                invalid = validation_error_message(exc)
+            except (ConfigError, ValueError) as exc:
+                invalid = str(exc)
+            else:
+                invalid = rejected_sections(merged).get(section_name)
+            if invalid is not None:
+                raise rejected_section_error(
+                    section_name,
+                    "is not valid with this change" + (f": {invalid}" if repair else ""),
+                )
+
         _atomic_write_json(path, existing)
         return SaveReceipt(before=before, after=copy.deepcopy(existing))
 

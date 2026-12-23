@@ -4428,8 +4428,8 @@ function showDetail(r) {
   qs('d-lines').textContent = `lines ${r.chunk.start_line}–${r.chunk.end_line}`;
   qs('d-editor').value = r.chunk.content;
   hide(qs('detail-msg'));
-  hide(qs('similar-panel'));
-  hide(qs('source-chunks-panel'));
+  _clearDetailLists();
+  qs('d-similar-btn').disabled = false;
   hide(qs('history-panel'));
 
   renderTagChips(r.chunk.tags || []);
@@ -4476,6 +4476,7 @@ function _forgetSavedChunk(chunkId) {
 }
 
 function clearDetail() {
+  _clearDetailLists();
   hide(qs('detail-view'));
   show(qs('detail-empty'));
   _setI18nLabel(
@@ -7456,7 +7457,6 @@ async function browseSource(path, limit = 100, enterMobileDetail = false) {
           try {
             const resp = await _deleteChunkWithSharedConfirm(c.id);
             if (resp === null) return;
-            _invalidateSourceChunks(path);
             card.remove();
             // The card can take the last open editor with it.
             _flushBrowserRefresh();
@@ -7470,9 +7470,8 @@ async function browseSource(path, limit = 100, enterMobileDetail = false) {
             renderResults(STATE.lastResults, undefined, { keepDetail: true });
             if (STATE.selectedChunkId && String(STATE.selectedChunkId) === String(c.id)) {
               clearDetail();
-            } else if (STATE.selectedChunkId && qs('d-file')?.textContent === path) {
-              _updateSourceNav();
             }
+            _refreshSourceNavAfterWrite(path);
             _markDataStale();
             loadStats();
           } catch (err) {
@@ -9276,11 +9275,28 @@ qs('autotag-apply-btn')?.addEventListener('click', () => {
 // Find Similar
 // ---------------------------------------------------------------------------
 
+// Both lists hold clickable snapshots. A response belongs only to the
+// request that opened its list, even if the same detail is reopened (#3079).
+let _similarSeq = 0;
+let _sourceListSeq = 0;
+
+function _clearDetailLists({ includeSource = true } = {}) {
+  _similarSeq++;
+  hide(qs('similar-panel'));
+  qs('similar-list').replaceChildren();
+  if (includeSource) {
+    _sourceListSeq++;
+    hide(qs('source-chunks-panel'));
+    qs('source-chunks-list').replaceChildren();
+  }
+}
+
 qs('d-similar-btn').addEventListener('click', findSimilar);
 qs('similar-close-btn').addEventListener('click', () => hide(qs('similar-panel')));
 
 async function findSimilar() {
-  if (!STATE.selectedChunkId) return;
+  if (!STATE.selectedChunkId || qs('d-similar-btn').disabled) return;
+  const seq = ++_similarSeq;
   const panel = qs('similar-panel');
   const list  = qs('similar-list');
   show(panel);
@@ -9294,6 +9310,7 @@ async function findSimilar() {
     const nsFilter = qs('ns-filter')?.value;
     if (nsFilter) params.set('namespace_exact', nsFilter);
     const data = await api('GET', `/api/chunks/${STATE.selectedChunkId}/similar?${params}`);
+    if (seq !== _similarSeq || panel.hidden) return;
     if (!data.results.length) {
       list.innerHTML = '<div class="empty-state" style="height:60px"><p>No similar chunks found</p></div>';
       return;
@@ -9317,6 +9334,7 @@ async function findSimilar() {
       list.appendChild(card);
     });
   } catch (err) {
+    if (seq !== _similarSeq || panel.hidden) return;
     list.innerHTML = `<div class="empty-state" style="height:60px"><p>Error: ${escapeHtml(err.message)}</p></div>`;
   }
 }
@@ -10708,6 +10726,7 @@ qs('d-editor').addEventListener('input', _updateWordCount);
 // ---------------------------------------------------------------------------
 
 // Cache of all chunks for the current source file (for full navigation)
+const SOURCE_NAV_LIMIT = 500;
 let _sourceChunksCache = { file: null, chunks: [] };
 const _sourceCacheGen = new Map();
 let _sourceNavSeq = 0;
@@ -10722,9 +10741,11 @@ function _invalidateSourceChunks(sourceFile) {
 function _refreshSourceNavAfterWrite(...sourceFiles) {
   const affected = new Set(sourceFiles.filter(Boolean));
   for (const file of affected) _invalidateSourceChunks(file);
-  // A save can re-index a file other than the one shown before the write.
-  // Keep the current selection and draft, and refresh only its position.
-  if (STATE.selectedChunkId && affected.has(qs('d-file')?.textContent)) _updateSourceNav();
+  // Similar can include neighbours from any file. The source list and
+  // the selected id can go stale only when their own file was re-indexed.
+  const includeSource = affected.has(qs('d-file')?.textContent);
+  _clearDetailLists({ includeSource });
+  if (STATE.selectedChunkId && includeSource) _updateSourceNav({ afterWrite: true });
 }
 
 async function _loadSourceChunks(sourceFile) {
@@ -10733,7 +10754,7 @@ async function _loadSourceChunks(sourceFile) {
   }
   const gen = _sourceCacheGen.get(sourceFile) || 0;
   try {
-    const data = await api('GET', `/api/chunks?source=${encodeURIComponent(sourceFile)}&limit=500`);
+    const data = await api('GET', `/api/chunks?source=${encodeURIComponent(sourceFile)}&limit=${SOURCE_NAV_LIMIT}`);
     const chunks = data.chunks || [];
     if ((_sourceCacheGen.get(sourceFile) || 0) !== gen) return [];
     _sourceChunksCache = { file: sourceFile, chunks };
@@ -10747,7 +10768,7 @@ function _getSourceIdx(chunks) {
   return chunks.findIndex(c => String(c.id) === String(STATE.selectedChunkId));
 }
 
-async function _updateSourceNav() {
+async function _updateSourceNav({ afterWrite = false } = {}) {
   const prevBtn = qs('d-prev-btn');
   const nextBtn = qs('d-next-btn');
   const posEl   = qs('d-source-pos');
@@ -10758,6 +10779,9 @@ async function _updateSourceNav() {
   if (!sf || !chunkId) {
     prevBtn.disabled = true; nextBtn.disabled = true; posEl.textContent = ''; return;
   }
+  // A surviving draft can still be keyed by a retired id. Wait for the
+  // post-write listing to confirm the id before allowing Find Similar.
+  if (afterWrite) qs('d-similar-btn').disabled = true;
   const chunks = await _loadSourceChunks(sf);
   // Superseded by a newer nav update, file switch, or detail change/close.
   if (seq !== _sourceNavSeq || qs('d-file')?.textContent !== sf || STATE.selectedChunkId !== chunkId) return;
@@ -10765,6 +10789,18 @@ async function _updateSourceNav() {
   prevBtn.disabled = idx <= 0;
   nextBtn.disabled = idx < 0 || idx >= chunks.length - 1;
   posEl.textContent = idx >= 0 ? `${idx + 1}/${chunks.length}` : '';
+  if (!afterWrite) return;
+  if (idx < 0) {
+    // A full page can omit a live id. Check that one id before enabling it.
+    if (chunks.length < SOURCE_NAV_LIMIT) return;
+    try {
+      await api('GET', `/api/chunks/${encodeURIComponent(chunkId)}`);
+    } catch {
+      return;
+    }
+    if (seq !== _sourceNavSeq || STATE.selectedChunkId !== chunkId) return;
+  }
+  qs('d-similar-btn').disabled = false;
 }
 
 qs('d-prev-btn').addEventListener('click', async () => {
@@ -10976,6 +11012,7 @@ qs('d-source-btn').addEventListener('click', async () => {
   const sourceFile = qs('d-file').textContent;
   if (!sourceFile) return;
 
+  const seq = ++_sourceListSeq;
   const list = qs('source-chunks-list');
   panelLoading(list);
   // Hide related panel to avoid stacking
@@ -10985,6 +11022,7 @@ qs('d-source-btn').addEventListener('click', async () => {
 
   try {
     const data = await api('GET', `/api/chunks?source=${encodeURIComponent(sourceFile)}&limit=100`);
+    if (seq !== _sourceListSeq || panel.hidden) return;
     const chunks = data.chunks || [];
     if (!chunks.length) {
       list.innerHTML = `<div class="empty-state" style="height:40px"><span data-i18n="chunks.none_found">${escapeHtml(t('chunks.none_found'))}</span></div>`;
@@ -11006,6 +11044,7 @@ qs('d-source-btn').addEventListener('click', async () => {
       });
     });
   } catch (err) {
+    if (seq !== _sourceListSeq || panel.hidden) return;
     list.innerHTML = `<div class="status-msg err">${escapeHtml(err.message)}</div>`;
   }
 });
