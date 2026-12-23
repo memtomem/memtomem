@@ -280,7 +280,9 @@ other values for it. The Web UI answers HTTP 409, also when you add or remove a 
 while `indexing` is ignored; `mem_config` rolls the runtime value back. After the repair, the Web UI
 loads the file by itself, but only when no section of `config.json` fails validation any more. Until
 then it answers every save with 409, as after
-[any other edit](#external-edits-while-the-web-ui-is-running). Restart a running MCP server.
+[any other edit](#external-edits-while-the-web-ui-is-running). Restart `mm web` when it reports that
+the new settings need a restart, such as another chunk budget, or when it still shows the section as
+ignored: an edit made during a save is not noticed. Restart a running MCP server in any case.
 
 While `embedding` is ignored, a save writes only the `indexing` fields you change, because the
 `indexing` defaults depend on the embedding model.

@@ -490,10 +490,10 @@ class TestResetRefusesARejectedEmbeddingSection:
                 return config_module._ConfigFileSnapshot(path, error=PermissionError(13, "denied"))
             return real_read(path, **kwargs)
 
-        def _refresh_denied(application: Any) -> bool:
+        def _refresh_denied(application: Any) -> None:
             with monkeypatch.context() as inner:
                 inner.setattr(config_module, "_read_config_file", _denied)
-                return real_refresh(application)
+                real_refresh(application)
 
         with monkeypatch.context() as patched:
             patched.setattr(_hot_reload, "_refresh_load_diagnostics", _refresh_denied)

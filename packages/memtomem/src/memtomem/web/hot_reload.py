@@ -43,7 +43,6 @@ from typing import TYPE_CHECKING, Any
 
 from memtomem.config import (
     _override_path,
-    rejected_sections,
 )
 from memtomem.config_signature import (
     Signature as _Signature,
@@ -152,16 +151,13 @@ def commit_writer_signature(app: FastAPI) -> None:
     just wrote.
 
     Banking that signature is also what makes the load diagnostics on the
-    live config go stale, so they are re-derived here in the same step. When
-    that finds that the file has to be loaded, the signature banked matches no
-    disk state instead. It still replaces the last one, so a reload that was
-    already running is discarded.
+    live config go stale, so they are re-derived here in the same step.
     """
-    signature = current_signature()
-    _set_last_signature(app, signature if _refresh_load_diagnostics(app) else ())
+    _set_last_signature(app, current_signature())
+    _refresh_load_diagnostics(app)
 
 
-def _refresh_load_diagnostics(app: FastAPI) -> bool:
+def _refresh_load_diagnostics(app: FastAPI) -> None:
     """Re-derive which sections the files on disk currently reject.
 
     The signature just banked stops a reload from replacing the record on the
@@ -174,9 +170,8 @@ def _refresh_load_diagnostics(app: FastAPI) -> bool:
     finds: a save relies on the record to keep the file's section (#4363), and
     the embedding reset relies on it to refuse (#4325).
 
-    Returns whether the running config is current. It is not when a
-    ``config.json`` section was repaired from outside during the save, or may
-    have been because the re-read failed: the next request then has to load it.
+    That includes a section repaired from outside during the save: it stays
+    listed, and unused, until the files change again or the server restarts.
 
     Deliberately not the reload path: nothing here replaces ``app.state
     .config`` or touches the runtime. A failure leaves the previous records
@@ -186,7 +181,7 @@ def _refresh_load_diagnostics(app: FastAPI) -> bool:
     config = getattr(app.state, "config", None)
     diagnostics = getattr(config, "_load_diagnostics", None)
     if diagnostics is None:
-        return True
+        return
     try:
         # Tolerant and non-migrating: this is a read for reporting only, and
         # it must not raise on the same file the write just validated, nor
@@ -198,7 +193,7 @@ def _refresh_load_diagnostics(app: FastAPI) -> bool:
             _override_path(),
             exc_info=True,
         )
-        return not rejected_sections(config)
+        return
     blocks_reset = (None, "embedding")
     kept = [
         entry
@@ -212,7 +207,6 @@ def _refresh_load_diagnostics(app: FastAPI) -> bool:
 
     listed = {_key(entry) for entry in kept}
     diagnostics[:] = kept + [entry for entry in fresh.load_diagnostics if _key(entry) not in listed]
-    return rejected_sections(config).keys() <= rejected_sections(fresh).keys()
 
 
 def initialize_reload_state(app: FastAPI) -> None:

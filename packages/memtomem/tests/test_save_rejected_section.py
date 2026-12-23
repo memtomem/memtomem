@@ -6,9 +6,7 @@ for it. Nothing may write those over what the user has in the file.
 
 from __future__ import annotations
 
-import asyncio
 import json
-import threading
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -194,9 +192,10 @@ def test_read_only_roots_in_the_file_refuse_without_a_path(path: Path) -> None:
     before, config = _beside_rejected_embedding(path)
     before["indexing"]["read_only_memory_dirs"] = ["/protected"]
     _write(path, before)
+    config.indexing.max_chunk_tokens = 700
     config.indexing.target_chunk_tokens = 600
 
-    with pytest.raises(UnusableConfigFileError) as caught:
+    with pytest.raises(UnusableConfigFileError, match="is not valid with this change") as caught:
         save_config_overrides(config, changed={"indexing.target_chunk_tokens"})
 
     assert str(path.parent) not in str(caught.value)
@@ -221,6 +220,17 @@ def test_an_indexing_edit_is_checked_against_the_profile_in_use(home: Path, path
         save_config_overrides(config, changed={"indexing.max_chunk_tokens"})
 
     assert _disk(path) == before
+
+
+def test_an_edit_is_checked_in_its_saved_form(path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    """The extensions are a set in memory and a list in the file."""
+    _write(path, {"embedding": E5_REJECTED, "indexing": {"auto_discover": False}})
+
+    result = _set("indexing.supported_extensions", ".abc")
+
+    assert result.exit_code == 0, result.output
+    assert _disk(path)["indexing"]["supported_extensions"] == [".abc"]
+    assert "Invalid config value" not in caplog.text
 
 
 # ── Repair with mm config set ───────────────────────────────────────────────
@@ -435,93 +445,41 @@ async def test_web_refusal_closes_the_unused_reranker(path, app, client, monkeyp
     candidate.close.assert_awaited_once()
 
 
-@pytest.mark.parametrize("when", ["before", "during"])
-async def test_web_loads_a_section_repaired_outside(when, path, app, client, monkeypatch) -> None:
-    """During a save, too: the save keeps the repair but cannot apply it."""
+async def test_web_loads_a_section_repaired_outside(path, app, client) -> None:
     rejected = {"min_pool": 100, "max_pool": 10}
     repaired = {**rejected, "max_pool": 150}
     _write(path, {"rerank": rejected})
     _start_on_disk(app)
-    if when == "before":
-        _write(path, {"rerank": repaired})
-    else:
-
-        def racing(config, **kwargs):
-            _write(path, {"rerank": repaired})
-            return save_config_overrides(config, **kwargs)
-
-        monkeypatch.setattr("memtomem.web.routes.system.save_config_overrides", racing)
+    _write(path, {"rerank": repaired})
 
     assert (await _patch(client, TOP_K)).status_code == 200
-    monkeypatch.setattr("memtomem.web.routes.system.save_config_overrides", save_config_overrides)
 
     assert _disk(path) == {"rerank": repaired, **TOP_K}
     assert await _warned(client) == []
-    assert app.state.config.rerank.min_pool == 100
     assert (await _patch(client, {"rerank": {"max_pool": 160}})).status_code == 200
-    assert _disk(path)["rerank"]["min_pool"] == 100
+    assert _disk(path)["rerank"] == {"min_pool": 100, "max_pool": 160}
 
 
-async def test_web_reports_a_repair_it_cannot_load(path, app, client, monkeypatch) -> None:
-    """The re-read after the save fails: the repaired E5 does not fit ``indexing``."""
-    indexing = {"auto_discover": False, "hard_max_chunk_tokens": 0}
-    _write(path, {"embedding": E5_REJECTED, "indexing": indexing})
+async def test_web_keeps_a_section_repaired_during_a_save(path, app, client, monkeypatch) -> None:
+    """It is not in use until the next load, so later saves must not touch it either."""
+    repaired = {"min_pool": 100, "max_pool": 150}
+    _write(path, {"rerank": {**repaired, "max_pool": 10}})
     _start_on_disk(app)
 
     def racing(config, **kwargs):
-        receipt = save_config_overrides(config, **kwargs)
-        _write(path, {**_disk(path), "embedding": E5})
-        return receipt
+        _write(path, {"rerank": repaired})
+        return save_config_overrides(config, **kwargs)
 
-    monkeypatch.setattr("memtomem.web.routes.system.save_config_overrides", racing)
-    assert (await _patch(client, TOP_K)).status_code == 200
+    with monkeypatch.context() as patched:
+        patched.setattr("memtomem.web.routes.system.save_config_overrides", racing)
+        assert (await _patch(client, TOP_K)).status_code == 200
 
-    data = (await client.get("/api/config")).json()
-    assert "E5 requires exact chunk budgets" in (data["config_reload_error"] or "")
-    assert (await _patch(client, {"mmr": {"enabled": True}})).status_code == 409
+    assert await _warned(client) == ["rerank"]
+    assert (await _patch(client, {"mmr": {"enabled": True}})).status_code == 200
+    assert (await _patch(client, {"rerank": {"max_pool": 160}})).status_code == 409
+    saved = {"rerank": repaired, **TOP_K, "mmr": {"enabled": True}}
+    assert _disk(path) == saved
 
-
-async def test_web_reload_in_flight_does_not_replace_a_later_save(path, app, monkeypatch) -> None:
-    """It read the file before embedding was rejected, so it would drop that record,
-    which the embedding reset needs to refuse (#4325)."""
-    _write(path, {"rerank": RERANK})
-    _start_on_disk(app)
-    running = app.state.config
-    entered, release = threading.Event(), threading.Event()
-
-    def slow_validation(*_args) -> None:
-        entered.set()
-        assert release.wait(30)
-
-    monkeypatch.setattr("memtomem.chunking.bounded.validate_budget_configuration", slow_validation)
-    repaired = {**RERANK, "max_pool": 150}
-    _write(path, {"rerank": repaired})
-    reload = asyncio.create_task(hot_reload.reload_if_stale(app))
-    try:
-        assert await asyncio.to_thread(entered.wait, 30)
-        _write(path, {"rerank": repaired, "embedding": E5_REJECTED})
-        running.search.default_top_k = 7
-        save_config_overrides(running, changed={"search.default_top_k"})
-        hot_reload.commit_writer_signature(app)
-    finally:
-        release.set()
-
-    assert await reload is False
-    assert app.state.config is running
-    assert "embedding" in [entry.section for entry in running.load_diagnostics]
-
-
-async def test_web_save_of_a_valid_config_does_not_reload_after_a_failed_reread(
-    path, app, client, monkeypatch
-) -> None:
-    _write(path, {"mmr": {"enabled": True}})
-    _start_on_disk(app)
-    running = app.state.config
-    reread = MagicMock(side_effect=OSError("injected"))
-    monkeypatch.setattr(hot_reload, "_build_fresh_config_impl", reread)
-
-    assert (await _patch(client, TOP_K)).status_code == 200
-    reread.assert_called_once()
-    await client.get("/api/config")
-
-    assert app.state.config is running
+    _write(path, saved)
+    assert await _warned(client) == []
+    assert app.state.config.rerank.min_pool == 100

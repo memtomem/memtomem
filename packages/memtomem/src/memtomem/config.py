@@ -4390,6 +4390,8 @@ def save_config_overrides(
         raise ValueError(validation_error_message(e))
 
     base_fields: dict[str, set[str]] = mutable_fields or MUTABLE_FIELDS
+    import json
+
     from memtomem.config_signature import _build_config, rebase_embedding
     from memtomem.embedding.profiles import fill_e5_defaults
     from memtomem.errors import ConfigError
@@ -4489,6 +4491,7 @@ def save_config_overrides(
                 existing.pop(section_name, None)
 
         # The edit was valid beside the live values; the file's can conflict with it.
+        # Checked as the JSON a load will read.
         for section_name in merged_sections:
             invalid: str | None
             try:
@@ -4496,7 +4499,9 @@ def save_config_overrides(
                     migrate=False,
                     quiet=True,
                     validate_profile=section_name in {"embedding", "indexing"},
-                    _override_snapshot=_ConfigFileSnapshot(path, data=copy.deepcopy(existing)),
+                    _override_snapshot=_ConfigFileSnapshot(
+                        path, data=json.loads(json.dumps(existing, default=_json_default))
+                    ),
                     _fragment_snapshots=fragments,
                 )
             except ValidationError as exc:
