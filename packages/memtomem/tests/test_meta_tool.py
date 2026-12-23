@@ -546,6 +546,7 @@ class TestActionResolution:
             ("dedup", " Did you mean: dedup_merge, dedup_remove, dedup_scan?"),
             ("watcdog", " Did you mean: watchdog?"),
             ("forget", ""),
+            ("advanced", ""),
         ],
     )
     async def test_unknown_action_says_why(self, given, hint):
