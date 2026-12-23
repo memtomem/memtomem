@@ -4454,11 +4454,16 @@ def save_config_overrides(
             # Generated indexing defaults follow the embedding profile. While
             # that is not in use they cannot show that a value is redundant.
             if section_name in rejected or (section_name == "indexing" and "embedding" in rejected):
+                # Without *changed*, an edit shows only as a difference: from the
+                # fallback, or for a valid section from what the file gives.
+                unedited = (
+                    comp_section if section_name in rejected else getattr(saved, section_name)
+                )
                 edited = {
                     key
                     for key in keys
                     if (
-                        getattr(live_section, key, None) != getattr(comp_section, key, None)
+                        getattr(live_section, key, None) != getattr(unedited, key, None)
                         if requested is None
                         else f"{section_name}.{key}" in requested
                     )
@@ -4490,7 +4495,7 @@ def save_config_overrides(
                 merged = _build_config(
                     migrate=False,
                     quiet=True,
-                    validate_profile=section_name in {"embedding", "indexing"} & rejected.keys(),
+                    validate_profile=section_name in {"embedding", "indexing"},
                     _override_snapshot=_ConfigFileSnapshot(path, data=copy.deepcopy(existing)),
                     _fragment_snapshots=fragments,
                 )

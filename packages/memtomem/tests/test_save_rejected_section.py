@@ -6,7 +6,9 @@ for it. Nothing may write those over what the user has in the file.
 
 from __future__ import annotations
 
+import asyncio
 import json
+import threading
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -201,6 +203,26 @@ def test_read_only_roots_in_the_file_refuse_without_a_path(path: Path) -> None:
     assert _disk(path) == before
 
 
+def test_an_indexing_edit_is_checked_against_the_profile_in_use(home: Path, path: Path) -> None:
+    """E5 comes from config.d, so 384 is the default and the edit removes the value.
+
+    What is left, a target of 400, fits the generic maximum but not E5's.
+    """
+    _write_fragment(home, "10.json", {"embedding": E5})
+    indexing = {"auto_discover": False, "max_chunk_tokens": 512, "target_chunk_tokens": 400}
+    before = {"embedding": {"dimension": 1024}, "indexing": indexing}
+    _write(path, before)
+    config = _load()
+    assert [entry.section for entry in config.load_diagnostics] == ["embedding"]
+    config.indexing.target_chunk_tokens = 320
+    config.indexing.max_chunk_tokens = 384
+
+    with pytest.raises(UnusableConfigFileError, match="is not valid with this change"):
+        save_config_overrides(config, changed={"indexing.max_chunk_tokens"})
+
+    assert _disk(path) == before
+
+
 # ── Repair with mm config set ───────────────────────────────────────────────
 
 
@@ -312,6 +334,21 @@ async def test_mcp_refuses_the_edit_and_keeps_the_section(loaded, path, monkeypa
     assert _disk(path) == {"indexing": INDEXING, **TOP_K}
 
 
+@pytest.mark.parametrize("fixed", [{"max_chunk_tokens": 1024}, {"min_chunk_tokens": 64}])
+async def test_mcp_keeps_a_section_repaired_between_two_saves(fixed, path, monkeypatch) -> None:
+    _write(path, {"indexing": INDEXING})
+    install_app(monkeypatch, _load())
+    first = await status_config.mem_config("search.default_top_k", "7", persist=True)
+    assert "(persisted to config.json)" in first
+    repaired = {**INDEXING, "target_chunk_tokens": 100, **fixed}
+    _write(path, {**_disk(path), "indexing": repaired})
+
+    second = await status_config.mem_config("mmr.enabled", "true", persist=True)
+
+    assert "(persisted to config.json)" in second
+    assert _disk(path) == {"indexing": repaired, **TOP_K, "mmr": {"enabled": True}}
+
+
 # ── Web ─────────────────────────────────────────────────────────────────────
 
 
@@ -340,20 +377,49 @@ async def test_web_saves_the_rest_and_refuses_the_section(home, path, app, clien
     assert _disk(path) == {**before, **TOP_K}
 
     runtime = app.state.config.model_dump()
-    for response in (
-        await _patch(client, {"indexing": {"max_chunk_tokens": 512}}),
-        await _patch(client, {"search": {"default_top_k": 9}, "rerank": {"max_pool": 200}}),
-        await client.post(
-            "/api/memory-dirs/add", json={"path": str(home / "new"), "auto_index": False}
-        ),
-        await client.post("/api/memory-dirs/remove", json={"path": "/vault"}),
+    config_url, dirs_url = "/api/config?persist=true", "/api/memory-dirs"
+    for method, url, body in (
+        ("PATCH", config_url, {"indexing": {"max_chunk_tokens": 512}}),
+        ("PATCH", config_url, {"search": {"default_top_k": 9}, "rerank": {"max_pool": 200}}),
+        ("POST", f"{dirs_url}/add", {"path": str(home / "new"), "auto_index": False}),
+        ("POST", f"{dirs_url}/remove", {"path": "/vault"}),
     ):
+        response = await client.request(method, url, json=body)
         assert response.status_code == 409, response.text
         assert "section failed validation. Fix" in response.json()["detail"]
         assert str(home) not in response.json()["detail"]
         assert app.state.config.model_dump() == runtime
-    assert _disk(path) == {**before, **TOP_K}
+        assert _disk(path) == {**before, **TOP_K}
     assert await _warned(client) == ["indexing", "rerank"]
+
+
+async def test_web_adds_a_listed_directory_while_indexing_is_rejected(path, app, client) -> None:
+    """Nothing is saved for it, so there is nothing to refuse."""
+    _write(path, {"indexing": INDEXING})
+    _start_on_disk(app)
+    listed = str(app.state.config.indexing.memory_dirs[0])
+
+    response = await client.post("/api/memory-dirs/add", json={"path": listed, "auto_index": False})
+
+    assert response.status_code == 200, response.text
+    assert _disk(path) == {"indexing": INDEXING}
+
+
+async def test_web_save_writes_an_indexing_reset_beside_rejected_embedding(
+    path, app, client
+) -> None:
+    """This endpoint names no fields; the file, not the default, shows the edit."""
+    _write(
+        path,
+        {"embedding": E5_REJECTED, "indexing": {"auto_discover": False, "max_chunk_tokens": 700}},
+    )
+    _start_on_disk(app)
+    body = {"indexing": {"max_chunk_tokens": 512}}
+    assert (await client.patch("/api/config", json=body)).status_code == 200
+
+    assert (await client.post("/api/config/save")).status_code == 200
+
+    assert _disk(path) == {"embedding": E5_REJECTED, "indexing": {"auto_discover": False}}
 
 
 async def test_web_refusal_closes_the_unused_reranker(path, app, client, monkeypatch) -> None:
@@ -394,3 +460,68 @@ async def test_web_loads_a_section_repaired_outside(when, path, app, client, mon
     assert app.state.config.rerank.min_pool == 100
     assert (await _patch(client, {"rerank": {"max_pool": 160}})).status_code == 200
     assert _disk(path)["rerank"]["min_pool"] == 100
+
+
+async def test_web_reports_a_repair_it_cannot_load(path, app, client, monkeypatch) -> None:
+    """The re-read after the save fails: the repaired E5 does not fit ``indexing``."""
+    indexing = {"auto_discover": False, "hard_max_chunk_tokens": 0}
+    _write(path, {"embedding": E5_REJECTED, "indexing": indexing})
+    _start_on_disk(app)
+
+    def racing(config, **kwargs):
+        receipt = save_config_overrides(config, **kwargs)
+        _write(path, {**_disk(path), "embedding": E5})
+        return receipt
+
+    monkeypatch.setattr("memtomem.web.routes.system.save_config_overrides", racing)
+    assert (await _patch(client, TOP_K)).status_code == 200
+
+    data = (await client.get("/api/config")).json()
+    assert "E5 requires exact chunk budgets" in (data["config_reload_error"] or "")
+    assert (await _patch(client, {"mmr": {"enabled": True}})).status_code == 409
+
+
+async def test_web_reload_in_flight_does_not_replace_a_later_save(path, app, monkeypatch) -> None:
+    """It read the file before embedding was rejected, so it would drop that record,
+    which the embedding reset needs to refuse (#4325)."""
+    _write(path, {"rerank": RERANK})
+    _start_on_disk(app)
+    running = app.state.config
+    entered, release = threading.Event(), threading.Event()
+
+    def slow_validation(*_args) -> None:
+        entered.set()
+        assert release.wait(30)
+
+    monkeypatch.setattr("memtomem.chunking.bounded.validate_budget_configuration", slow_validation)
+    repaired = {**RERANK, "max_pool": 150}
+    _write(path, {"rerank": repaired})
+    reload = asyncio.create_task(hot_reload.reload_if_stale(app))
+    try:
+        assert await asyncio.to_thread(entered.wait, 30)
+        _write(path, {"rerank": repaired, "embedding": E5_REJECTED})
+        running.search.default_top_k = 7
+        save_config_overrides(running, changed={"search.default_top_k"})
+        hot_reload.commit_writer_signature(app)
+    finally:
+        release.set()
+
+    assert await reload is False
+    assert app.state.config is running
+    assert "embedding" in [entry.section for entry in running.load_diagnostics]
+
+
+async def test_web_save_of_a_valid_config_does_not_reload_after_a_failed_reread(
+    path, app, client, monkeypatch
+) -> None:
+    _write(path, {"mmr": {"enabled": True}})
+    _start_on_disk(app)
+    running = app.state.config
+    reread = MagicMock(side_effect=OSError("injected"))
+    monkeypatch.setattr(hot_reload, "_build_fresh_config_impl", reread)
+
+    assert (await _patch(client, TOP_K)).status_code == 200
+    reread.assert_called_once()
+    await client.get("/api/config")
+
+    assert app.state.config is running

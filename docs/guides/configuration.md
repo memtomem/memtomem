@@ -278,7 +278,9 @@ two fields are wrong, correct them in an editor, or remove one first with `mm co
 The Web UI and the MCP `mem_config` tool do not save a change to an ignored section: they run on
 other values for it. The Web UI answers HTTP 409, also when you add or remove a memory directory
 while `indexing` is ignored; `mem_config` rolls the runtime value back. After the repair, the Web UI
-loads the section by itself. Restart a running MCP server.
+loads the file by itself, but only when no section of `config.json` fails validation any more. Until
+then it answers every save with 409, as after
+[any other edit](#external-edits-while-the-web-ui-is-running). Restart a running MCP server.
 
 While `embedding` is ignored, a save writes only the `indexing` fields you change, because the
 `indexing` defaults depend on the embedding model.
@@ -316,7 +318,9 @@ mm init --fresh
 > serialization landed (≤ 0.1.36) carry absolute paths. Loading them
 > on the same machine still works. The next save through any writer
 > (`mm config set`, the Web UI, `mm init`) rewrites home-rooted paths
-> into `~/...` form automatically.
+> into `~/...` form automatically. A setting saved with `mm config set`, the
+> Web UI or `mem_config` leaves the paths in a section that
+> [failed validation](#a-section-that-failed-validation) as they are.
 
 > **Syncing memories across personal devices?** See
 > [Multi-device sync](multi-device-sync.md) for the recommended

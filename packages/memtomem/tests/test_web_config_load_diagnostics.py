@@ -490,10 +490,10 @@ class TestResetRefusesARejectedEmbeddingSection:
                 return config_module._ConfigFileSnapshot(path, error=PermissionError(13, "denied"))
             return real_read(path, **kwargs)
 
-        def _refresh_denied(application: Any) -> None:
+        def _refresh_denied(application: Any) -> bool:
             with monkeypatch.context() as inner:
                 inner.setattr(config_module, "_read_config_file", _denied)
-                real_refresh(application)
+                return real_refresh(application)
 
         with monkeypatch.context() as patched:
             patched.setattr(_hot_reload, "_refresh_load_diagnostics", _refresh_denied)
@@ -505,6 +505,8 @@ class TestResetRefusesARejectedEmbeddingSection:
         saved = json.loads((home / ".memtomem" / "config.json").read_text(encoding="utf-8"))
         assert saved["search"]["default_top_k"] == 7
         assert denied
+        # Otherwise the read below reloads, and the entry is a new one.
+        assert app.state.config_signature == _hot_reload.current_signature()
 
         (warning,) = (await client.get("/api/config")).json()["config_load_warnings"]
         assert warning["section"] == "embedding"
