@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
 
 from .helpers import set_home
 from .test_init_cmd import _make_init_state
+
+posix_not_root = pytest.mark.skipif(
+    os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    reason="needs POSIX permission bits that the current user is bound by",
+)
 
 _UNUSABLE_CONFIGS = {
     "invalid-json": b'{"embedding": ',
@@ -99,6 +105,55 @@ class TestUnusableConfig:
         assert [b.read_bytes() for b in self._backups(config_path)] == [content]
         saved = json.loads(config_path.read_text(encoding="utf-8"))["namespace"]["rules"]
         assert saved == ([rules[1], added] if isinstance(rules, list) else [added])
+
+    def test_rules_are_left_alone_when_none_are_added(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from memtomem.cli.init_cmd import _write_config_and_summary
+
+        content = b'{"namespace": {"rules": [5]}}'
+        config_path = self._config(tmp_path, monkeypatch, content)
+        _write_config_and_summary(_make_init_state(tmp_path), tmp_path)
+
+        assert self._backups(config_path) == []
+        assert json.loads(config_path.read_text(encoding="utf-8"))["namespace"]["rules"] == [5]
+
+    @posix_not_root
+    @pytest.mark.requires_symlinks
+    @pytest.mark.parametrize("fresh", [False, True])
+    def test_a_file_that_may_not_be_read_is_not_a_missing_one(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        fresh: bool,
+    ) -> None:
+        """A link into a closed directory: Python 3.14's ``Path.exists()`` says ``False``."""
+        from memtomem.cli.init_cmd import _write_config_and_summary
+
+        set_home(monkeypatch, tmp_path)
+        closed = tmp_path / "closed"
+        closed.mkdir()
+        (closed / "real.json").write_text('{"mmr": {"enabled": true}}', encoding="utf-8")
+        config_path = tmp_path / ".memtomem" / "config.json"
+        config_path.parent.mkdir()
+        config_path.symlink_to(closed / "real.json")
+        state = _make_init_state(tmp_path)
+        state["_scripted_memory_dir"] = str(tmp_path / "notes")
+        # The 3.14 answer on every version, so the test does not depend on it.
+        monkeypatch.setattr(Path, "exists", lambda self, **_: os.path.exists(self))
+        closed.chmod(0)
+        try:
+            with pytest.raises(SystemExit) as stopped:
+                _write_config_and_summary(state, tmp_path, fresh=fresh)
+        finally:
+            closed.chmod(0o700)
+
+        assert stopped.value.code == 1
+        assert "Aborting to avoid data loss" in capsys.readouterr().out
+        assert config_path.is_symlink()
+        assert self._backups(config_path) == []
+        assert not (tmp_path / "notes").exists()
 
     def test_a_section_init_does_not_write_is_left_alone(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

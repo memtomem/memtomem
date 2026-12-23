@@ -3921,7 +3921,9 @@ def _read_init_base(config_path: Path) -> tuple[dict, str | None]:
     from memtomem.config import _ConfigFileSnapshot, _read_config_file
 
     try:
-        snapshot = _read_config_file(config_path, optional=True)
+        # A file that may not be read is not a missing one: it has to be backed
+        # up like any other, and Path.exists() answers False for it on 3.14.
+        snapshot = _read_config_file(config_path, optional=True, require_access=True)
     except (OSError, UnicodeDecodeError) as exc:
         # The shared reader lets a decoding error escape, and other commands
         # stop on it. Init replaces the file, so it recovers instead (#4364).
@@ -3969,8 +3971,13 @@ def _write_config_and_summary(
     choices. Credentials, endpoints, and user-curated lists in
     :data:`_FRESH_PRESERVE_KEYS` are preserved unconditionally; user-added
     custom keys outside the canonical ``Mem2MemConfig`` shape are also
-    preserved. A timestamped backup is written first iff at least one key
-    is going to be dropped — otherwise the run is a no-op on disk."""
+    preserved.
+
+    The file is backed up first whenever something in it is about to be lost:
+    it cannot be used, a section init writes is not an object, or ``--fresh``
+    drops at least one key. When that copy fails nothing is created or
+    replaced. Without such a loss there is no backup, and the config is
+    written all the same."""
     # Also covers direct callers and interactive choices before config writes.
     _preflight_mcp_choice(state["mcp_choice"])
     if base_dir is None:
