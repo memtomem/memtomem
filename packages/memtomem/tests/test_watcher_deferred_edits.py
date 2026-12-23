@@ -17,6 +17,7 @@ import asyncio
 import errno
 import logging
 import sys
+import unicodedata
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -29,7 +30,7 @@ from memtomem.indexing import engine as engine_module
 from memtomem.indexing import watcher as watcher_module
 from memtomem.indexing.engine import SourceRelinkedError
 from memtomem.indexing.watcher import FileWatcher
-from memtomem.models import IndexingStats
+from memtomem.storage import sqlite_helpers
 
 _WAIT_S = 5.0
 
@@ -108,6 +109,27 @@ async def _restarted_index_has(comp, path: Path, marker: str) -> bool:
     await watcher.start()
     try:
         return await _indexed(comp, path, marker)
+    finally:
+        await watcher.stop()
+
+
+async def _restarted_index_settles(comp, path: Path, marker: str) -> bool:
+    """Like :func:`_restarted_index_has`, and wait for the deferred rows to go.
+
+    The flush deletes a row after the index is committed. ``stop`` in between
+    keeps the row on purpose, so the rows are read while the watcher runs.
+    """
+    watcher = _watcher(comp)
+    await watcher.start()
+    try:
+        if not await _indexed(comp, path, marker):
+            return False
+        deadline = asyncio.get_running_loop().time() + _WAIT_S
+        while await _rows(comp):
+            if asyncio.get_running_loop().time() >= deadline:
+                return False
+            await asyncio.sleep(0.02)
+        return True
     finally:
         await watcher.stop()
 
@@ -868,3 +890,107 @@ async def test_a_name_sqlite_cannot_store_does_not_block_the_others(stack):
     assert await comp.storage.get_deferred_reindexes() == [(note, token)]
     await comp.storage.clear_deferred_reindexes([(undecodable, token), (note, token)])
     assert await comp.storage.get_deferred_reindexes() == []
+
+
+async def test_replay_screens_uppercased_and_unicode_forms_without_stat(
+    stack, tmp_path, monkeypatch
+):
+    """Offline candidate matching admits ``ı``/``I`` and NFC/NFD without touching disk (#4312)."""
+    comp, _ = stack
+    base = tmp_path.resolve()
+    nfd_root = base / unicodedata.normalize("NFD", "café")
+    upper_root = base / "I"
+    md_root = base / "root.md"
+    nfd_root.mkdir()
+    upper_root.mkdir()
+    md_root.mkdir()
+    comp.config.indexing.memory_dirs = [nfd_root, upper_root, md_root]
+
+    nfc_hit = base / unicodedata.normalize("NFC", "café") / "note.md"
+    upper_hit = base / "ı" / "note.md"
+    sibling = base / "I-other" / "note.md"
+    exact_root_md = md_root
+    token = await comp.storage.defer_reindexes([nfc_hit, upper_hit, sibling, exact_root_md])
+
+    watcher = _watcher(comp)
+    watcher._watch_root_ids = watcher_module._watch_root_identities(watcher._configured_roots())
+    roots = watcher._present_root_prefixes()
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("the replay looked at the filesystem")
+
+    with monkeypatch.context() as blocked:
+        blocked.setattr(sqlite_helpers, "FOLDS_UNICODE_FORMS", False)
+        for name in ("stat", "lstat", "readlink"):
+            blocked.setattr(watcher_module.os, name, refuse)
+        blocked.setattr(watcher_module, "is_under_any_root", refuse)
+        await watcher._replay_deferred_edits(roots)
+
+    queued: list[Path] = []
+    while not watcher._queue.empty():
+        queued.append(watcher._queue.get_nowait())
+    assert len(queued) == 2
+    assert {str(p) for p in queued} == {str(nfc_hit), str(upper_hit)}
+    assert {str(k): v for k, v in watcher._deferred_tokens.items()} == {
+        str(nfc_hit): token,
+        str(upper_hit): token,
+    }
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="creating a symlink needs a privilege there")
+async def test_restart_replays_uppercased_root_spelling(stack, tmp_path):
+    """A component pair related only by ``_uppercased`` (``I`` vs ``ı``) replays (#4312)."""
+    comp, _ = stack
+    base = tmp_path.resolve()
+    root = base / "I"
+    alias = base / "ı"
+    root.mkdir()
+    alias.symlink_to(root, target_is_directory=True)
+    comp.config.indexing.memory_dirs = [root]
+
+    real_note = root / "note.md"
+    real_note.write_text("# Note\n\nupper-marker body\n", encoding="utf-8")
+    deferred_path = alias / "note.md"
+    token = await comp.storage.defer_reindexes([deferred_path])
+
+    probe = _watcher(comp)
+    probe._watch_root_ids = watcher_module._watch_root_identities(probe._configured_roots())
+    await probe._replay_deferred_edits(probe._present_root_prefixes())
+    assert {str(k): v for k, v in probe._deferred_tokens.items()} == {str(deferred_path): token}
+    assert str(probe._queue.get_nowait()) == str(deferred_path)
+    assert probe._queue.empty()
+
+    assert await _restarted_index_settles(comp, real_note, "upper-marker")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="creating a symlink needs a privilege there")
+async def test_restart_replays_unicode_form_difference_when_folding_is_off(
+    stack, tmp_path, monkeypatch
+):
+    """NFC vs NFD replays even when ``FOLDS_UNICODE_FORMS`` is False (#4312)."""
+    monkeypatch.setattr(sqlite_helpers, "FOLDS_UNICODE_FORMS", False)
+    comp, _ = stack
+    base = tmp_path.resolve()
+    nfd = unicodedata.normalize("NFD", "café")
+    nfc = unicodedata.normalize("NFC", "café")
+    root = base / nfd
+    alias = base / nfc
+    root.mkdir()
+    if not alias.exists():
+        alias.symlink_to(root, target_is_directory=True)
+    comp.config.indexing.memory_dirs = [root]
+
+    note_on_disk = root / "note.md"
+    note_on_disk.write_text("# Note\n\nunicode-marker body\n", encoding="utf-8")
+    deferred_path = alias / "note.md"
+    token = await comp.storage.defer_reindexes([deferred_path])
+
+    probe = _watcher(comp)
+    probe._watch_root_ids = watcher_module._watch_root_identities(probe._configured_roots())
+    await probe._replay_deferred_edits(probe._present_root_prefixes())
+    assert {str(k): v for k, v in probe._deferred_tokens.items()} == {str(deferred_path): token}
+    assert str(probe._queue.get_nowait()) == str(deferred_path)
+    assert probe._queue.empty()
+
+    expected_source = Path(sqlite_helpers.norm_path(deferred_path))
+    assert await _restarted_index_settles(comp, expected_source, "unicode-marker")

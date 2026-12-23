@@ -40,6 +40,18 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Changed
 
+- **`mm memory doctor` no longer says a file changed on disk when its tags were changed in the
+  index (#4343).** Renaming, merging, deleting or replacing tags and auto-tagging write the index and
+  leave the file as it was. When that changes which tags a chunk carries, `stale_index` can
+  list the file because those tags differ from the file's. The summary now reads "differ
+  from their stored chunks" and gives a file edit and an index-side tag change as examples,
+  and `stale_index` and `stale_index_blocked` both add that a re-index that succeeds can
+  replace tags changed only in the index with the file's tags.
+  Check names, severities, the `--json` shape and exit codes are unchanged. The guides say the
+  same where they describe a rebuild, `mm tags` and `mem_auto_tag`: such a file is read again
+  by the next ordinary index pass over it, so those tags can go back to the file's without a
+  rebuild.
+
 - **`mm collection --help` ends with examples, and `mm collection search --help` describes
   `QUERY` (#4267).** The group help closes with a note that each collection is connected once
   before it is searched, and five commands to copy: `mm collection list`,
@@ -49,6 +61,39 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   "Search one collection for QUERY and show links to the original results."
 
 ### Fixed
+
+- **Saving a setting no longer overwrites a broken `config.json` (#4339).** `mm config set`, the MCP
+  `mem_config` tool and the Web UI replaced a file that was unreadable or not valid JSON with only the
+  changed settings, dropped a section whose value was not an object, and failed with a traceback
+  when the file was not an object. They now refuse, leave the file as it is and name the reason;
+  the Web UI answers 409. The one-time `auto_discover` migration, which runs at startup and in
+  commands such as `mm status`, leaves such a file alone too and tries again at the next start. A
+  server that started while the file was broken also refuses to save until it has loaded the
+  repaired file, because it would write its fallback values over it.
+
+- **`mm init` no longer saves a configuration the server cannot use when the embedding model
+  changes (#4328).** Settings that only fit the previous model, such as an int8 `onnx_variant` or
+  an E5 chunk budget, stayed in `config.json`: init reported success, and the server then ignored
+  the `embedding` section or refused to start. Init now checks the result, with environment
+  variables and `config.d` applied as the server applies them, before it writes the file, creates
+  the memory directory or offers an embedding reset. If the server could not use it, init exits 1,
+  leaves `config.json` unchanged and lists the settings that depend on the model, including those
+  set by an environment variable or a `config.d` file. A `--memory-dir` that cannot be created
+  still ends a `--non-interactive` run before the save. The check does not run when an
+  environment variable sets the provider, model or dimension, and it does not open a relative
+  tokenizer or artifact path, or any tokenizer file when `tokenizers` is not installed.
+
+- **An embedding reset also refuses when a config file could not be used at all (#4336).** When the
+  configuration was loaded with a `config.json` or `config.d` file that is unreadable, is not valid
+  JSON or is not a JSON object, or with an `embedding` value that is not an object, the reset on the
+  CLI, over MCP and in the Web UI applied the settings left without it and deleted every vector. It
+  now refuses, deletes nothing, and names the file and the reason. A broken `config.d` file refuses
+  even if it was not about embeddings; fix or remove it. A missing `config.json` still resets, and a
+  server still running on a valid configuration it loaded before the file broke applies that one.
+  `mm config show`, `mem_status` and the Web UI banner report an unusable file and an `embedding`
+  value that is not an object. A file that is unusable as a whole has the new `mem_status` kind
+  `config_file_unusable`, and `section` is `null` for it in `config_load_warnings` of
+  `GET /api/config`; an `embedding` value that is not an object is reported as a rejected section.
 
 - **The Web UI's embedding reset no longer records a model the server is not using (#4326).**
   When `mm web` reloads embedding settings edited in `config.json`, it keeps the embedder it
@@ -154,8 +199,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   re-indexed through it; standalone servers took 17 ms either way. Those are 36 searches at the
   start of a three-minute re-index, not across it. The measurement used the
   `multilingual-e5-small` embedder, no reranker and a synthetic MCP client;
-  `tools/shared-daemon-memory/` holds the script and its results. ADR-0045 keeps behaviour
-  inside a real client session as not measured, and `--shared` stays opt-in.
+  `tools/shared-daemon-memory/` holds the script and its results. The guide also reports one
+  run with two real Claude Code sessions: 1.34 GiB shared against 2.50 GiB standalone, a
+  median search of 0.42 s across a whole re-index against 18 ms, and a manual `/mcp`
+  reconnect in each interactive session after the daemon is stopped. `--shared` stays opt-in.
 
 ## [0.8.0] — 2026-12-19
 

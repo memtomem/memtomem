@@ -33,7 +33,8 @@ from memtomem.config import Mem2MemConfig
 from memtomem.server.component_factory import close_components, create_components
 from memtomem.server.context import AppContext
 from memtomem.server.tools.memory_crud import _mem_add_core
-from memtomem.server.tools.status_config import mem_embedding_reset, mem_stats
+from memtomem.server.helpers import _check_embedding_mismatch, _dim_mismatch_hint
+from memtomem.server.tools.status_config import mem_embedding_reset, mem_stats, mem_status
 
 
 class _FakeEmbedder:
@@ -2354,6 +2355,7 @@ async def rejected_embedding_app(request, tmp_path, monkeypatch):
 
     ``request.param`` says whether the store holds E5 vectors (a mismatch with
     the ``none`` provider left in effect) or was never stamped (no mismatch).
+    A ``(file name, text)`` pair instead writes that file, over a stamped store.
     """
     import json
     import os
@@ -2370,6 +2372,9 @@ async def rejected_embedding_app(request, tmp_path, monkeypatch):
     root.mkdir()
     db_path = root / "memtomem.db"
     e5 = {"provider": "onnx", "model": "intfloat/multilingual-e5-small"}
+    name, text = "config.json", json.dumps({"embedding": {**e5, "dimension": 1024}})
+    if isinstance(request.param, tuple):
+        name, text = request.param
     if request.param:
         seed = SqliteBackend(
             StorageConfig(sqlite_path=db_path),
@@ -2380,16 +2385,15 @@ async def rejected_embedding_app(request, tmp_path, monkeypatch):
         await seed.initialize()
         await seed.upsert_chunks([make_chunk("kept vector", embedding=[0.1] * 384)])
         await seed.close()
-    (root / "config.json").write_text(
-        json.dumps({"embedding": {**e5, "dimension": 1024}}), encoding="utf-8"
-    )
+    (root / name).parent.mkdir(exist_ok=True)
+    (root / name).write_text(text, encoding="utf-8")
 
     comp = await create_components()
     try:
         # What makes the reset dangerous: the section is gone, not applied.
-        assert [d.section for d in comp.config.load_diagnostics] == ["embedding"]
+        assert [d.section for d in comp.config.load_diagnostics] in (["embedding"], [None])
         assert comp.config.embedding.provider == "none"
-        assert (comp.storage.embedding_mismatch is not None) is request.param
+        assert (comp.storage.embedding_mismatch is not None) is bool(request.param)
         yield _make_app(comp)
     finally:
         await close_components(comp)
@@ -2426,3 +2430,104 @@ async def test_reset_status_reports_a_rejected_section_and_offers_no_reset(rejec
     assert "apply_current" not in out
     assert "in sync" not in out
     assert ('"revert_to_stored"' in out) is mismatch
+
+
+@pytest.mark.parametrize(
+    "rejected_embedding_app",
+    [
+        (name, text)
+        for name in ("config.json", "config.d/10-bad.json")
+        for text in ('{"embedding": {},}', "[]", '{"embedding": "onnx"}')
+    ],
+    indirect=True,
+    ids=[f"{layer}-{shape}" for layer in ("json", "d") for shape in ("syntax", "root", "section")],
+)
+async def test_an_unusable_config_file_refuses_and_is_named(rejected_embedding_app, request):
+    """#4336: the loader now records these files, so the same guard sees them."""
+    app = rejected_embedding_app
+    name = request.node.callspec.params["rejected_embedding_app"][0]
+    before = await app.storage.read_embedding_stamp_fresh()
+    assert before["vectors"] == 1
+
+    out = await mem_embedding_reset(mode="apply_current", ctx=_StubCtx(app))  # type: ignore[arg-type]
+
+    assert out.startswith("Error: ")
+    assert f"{name}: not " in out
+    assert await app.storage.read_embedding_stamp_fresh() == before
+
+    status = await mem_embedding_reset(mode="status", ctx=_StubCtx(app))  # type: ignore[arg-type]
+    assert f"{name}: not " in status
+    assert "apply_current" not in status
+
+
+# ── #4335: an incomplete configured identity is not a reset target ──────────
+
+
+@pytest.mark.parametrize("provider", ["openai", "ollama"], ids=["other-provider", "same-provider"])
+async def test_mem_embedding_reset_refuses_real_provider_without_model(
+    tmp_path, monkeypatch, provider: str
+) -> None:
+    """MCP ``mem_embedding_reset(mode="apply_current")`` refuses and preserves
+    stored vectors and identity when a real provider has no model name (#4335)."""
+    import json
+    import os
+
+    from memtomem.config import StorageConfig
+    from memtomem.storage.sqlite_backend import SqliteBackend
+
+    from .helpers import make_chunk, set_home
+
+    for name in [k for k in os.environ if k.startswith("MEMTOMEM_")]:
+        monkeypatch.delenv(name, raising=False)
+    set_home(monkeypatch, tmp_path)
+    root = tmp_path / ".memtomem"
+    root.mkdir()
+    db_path = root / "memtomem.db"
+
+    seed = SqliteBackend(
+        StorageConfig(sqlite_path=db_path),
+        dimension=8,
+        embedding_provider="ollama",
+        embedding_model="model-a",
+        embedding_policy_fingerprint="ollama:v1",
+    )
+    await seed.initialize()
+    await seed.upsert_chunks([make_chunk("kept vector", embedding=[0.1] * 8)])
+    await seed.close()
+
+    (root / "config.json").write_text(
+        json.dumps({"embedding": {"provider": provider, "model": "", "dimension": 8}}),
+        encoding="utf-8",
+    )
+
+    comp = await create_components()
+    try:
+        app = _make_app(comp)
+        ctx = _StubCtx(app)
+        before = await app.storage.read_embedding_stamp_fresh()
+        assert before["vectors"] == 1
+
+        out = await mem_embedding_reset(mode="apply_current", ctx=ctx)  # type: ignore[arg-type]
+
+        assert out.startswith("Error: ")
+        assert "embedding.model" in out
+        assert provider in out
+        assert "no vectors were deleted" in out
+        assert "restart the MCP server" in out
+        assert await app.storage.read_embedding_stamp_fresh() == before
+
+        status_out = await mem_embedding_reset(mode="status", ctx=ctx)  # type: ignore[arg-type]
+        assert "Configured embedding identity is incomplete!" in status_out
+        assert "embedding.model" in status_out
+        assert "apply_current" not in status_out
+        assert "in sync" not in status_out
+
+        # The degraded-mode hints must not recommend the reset refused above.
+        stats, report = await mem_stats(ctx=ctx), await mem_status(ctx=ctx)  # type: ignore[arg-type]
+        blocked, hint = _check_embedding_mismatch(app), _dim_mismatch_hint(app)
+        for text in (stats, report, blocked, hint):
+            assert text is not None
+            assert "set embedding.model in your configuration" in text
+            assert "apply_current" not in text and "apply-current" not in text
+    finally:
+        await close_components(comp)

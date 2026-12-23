@@ -166,6 +166,14 @@ The Web UI server re-reads `config.json` and `config.d/*.json` on every
   report the rejected section and its reason; `mem_status` lists it as a
   `config_section_rejected` warning. An out-of-range value or an unknown
   field is still skipped quietly in the Web UI and in those other loads.
+- Those other loads also ignore a file they cannot use at all: unreadable, not valid JSON
+  (an empty file and a UTF-8 byte order mark count), or not a JSON object. They name the file and
+  the reason; `mem_status` lists it as a `config_file_unusable` warning. `mm status` stops before it
+  reads `config.d` when there is no `config.json`, so use `mm config show` there. A section whose value is
+  not an object, such as `"embedding": "onnx"`, is ignored and reported as a rejected section. The
+  Web UI re-read ignores such a section in `config.json` too and, when the re-read otherwise
+  succeeds, lists it in `config_load_warnings`. It does not succeed when the settings left without
+  the section need a restart, for example a different chunk budget; the running config then stays.
 
 Change detection is a cheap `os.stat` on `config.json` plus every
 fragment in `config.d/`, so GET latency is effectively unchanged. No
@@ -237,6 +245,23 @@ A web PATCH is validated as a whole rather than key by key, because the
 Settings card sends every field you edited in one request: lowering
 `indexing.max_chunk_tokens` and `target_chunk_tokens` together is
 accepted even though either one alone would break the invariant.
+
+### Saving over a broken file
+
+A save merges into the existing `config.json`, so it refuses when it cannot keep what the file
+holds, and leaves the file as it is:
+
+- the file cannot be read or is not valid JSON;
+- its top level is not an object;
+- the value of a known section is not an object, such as `"embedding": "onnx"` or `"search": null`.
+
+`mm config set` exits 1, the MCP `mem_config` tool rolls the runtime value back, and the Web UI
+answers HTTP 409. Each names the reason. Fix the file, or move it away to continue without it, on
+the defaults, environment variables and `config.d`. Then restart a running MCP server: it keeps the
+configuration it loaded. A server that loaded its configuration while the file was broken refuses to
+save until it has loaded it again. The Web UI does that by itself after an edit, but not after a
+change of permissions alone; restart `mm web` then. A missing file and an unknown top-level key do
+not refuse.
 
 ### Moving `config.json` between machines
 
@@ -315,12 +340,22 @@ the next load. For a wholesale reset of wizard-untouched keys, prefer
 `mm init --fresh` resets every wizard-untouched canonical key whose
 value differs from the built-in default, then proceeds with the
 normal wizard. Credentials (`api_key`, `secret`), endpoints
-(`base_url`, `webhook.url`), and user-curated lists
-(`indexing.exclude_patterns`, `namespace.rules`, etc.) are preserved
+(`base_url`, `webhook.url`), protection settings
+(`indexing.read_only_memory_dirs`, `indexing.index_masking_manifest_path`),
+and user-curated lists
+(`indexing.exclude_patterns`, `indexing.project_memory_dirs`,
+`indexing.retain_missing_dirs`, `namespace.rules`, etc.) are preserved
 unconditionally; user-added keys outside the canonical
 `Mem2MemConfig` shape are also preserved. A timestamped backup
 (`config.json.bak-<unix-ts>`) is written before any drop so the
 previous state is recoverable.
+
+Changing the embedding model can leave settings that only fit the previous
+one, such as `embedding.onnx_variant` or `indexing.hard_max_chunk_tokens`.
+If the server could not use the result, `mm init` lists the settings that
+depend on the model and exits 1 with `config.json` unchanged. Correct or
+remove the ones that do not fit, where they are set. This check does not run
+when an environment variable sets the embedding provider, model or dimension.
 
 If the web UI is running, restart it after `--fresh` so its
 in-memory cache doesn't re-pin the dropped values on the next save.
@@ -419,12 +454,17 @@ tool surface advertises the fix via a `fix` hint, and `mem_status` reports the
 mismatch under `warnings[]` (see below). Pre-fingerprint ONNX databases are
 treated as using the native model limit (`max_sequence_tokens=0`).
 
-If a file's `embedding` section was rejected (`mm config show` warns about it), fix that file
-first. The reset below refuses and deletes nothing when the configuration it would apply was
-loaded without that section, on the CLI (with `--yes` too), over MCP and in the Web UI, because
+If a config file, or its `embedding` section, could not be used (`mm config show` warns about it),
+fix that file first. The reset below refuses and deletes nothing when the configuration it would
+apply was loaded without it, on the CLI (with `--yes` too), over MCP and in the Web UI, because
 those settings may not be the ones you wrote. A server still running on a valid configuration it
 loaded before the file broke applies that one. Restart the MCP server and `mm web` after fixing
-the file. `mm embedding-reset --mode status` keeps working and names the file and the reason.
+the file. A file in `config.d` that cannot be used refuses even if it was not about embeddings,
+because its content is unknown; fix or remove it. A missing `config.json` does not refuse.
+`mm embedding-reset --mode status` keeps working and names the file and the reason.
+
+Saving a setting refuses too while `config.json` cannot be used, or while one of its sections is not
+an object, and leaves the file as it is. See [Saving over a broken file](#saving-over-a-broken-file).
 
 To resolve it, pick **one** of:
 
@@ -1179,6 +1219,8 @@ The corresponding compatibility environment variable is
   False and persists both changes atomically.
 - The migration prints a single INFO log line. Subsequent startups see
   `auto_discover: false` and do nothing.
+- If `config.json` cannot be used (see [Saving over a broken file](#saving-over-a-broken-file)), the
+  file is left as it is, a warning is logged, and the next startup tries again.
 - Brand-new installs (no `config.json` yet) skip migration entirely —
   the wizard is the only path that adds provider dirs.
 

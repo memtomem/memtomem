@@ -21,6 +21,7 @@ this issue.
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import os
 import shutil
@@ -151,6 +152,14 @@ _GIT_REPOSITORY_VARIABLES = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_
 _GIT_CHECK_TIMEOUT_S = 20
 
 
+def _unset_git_variables_note(*, plural: bool = False) -> str:
+    named = [name for name in _GIT_REPOSITORY_VARIABLES if name in os.environ]
+    if not named:
+        return ""
+    pronoun = "them" if plural else "it"
+    return f" Run {pronoun} with {', '.join(named)} unset: the check above was made without them."
+
+
 def _tier_not_ignored_message(root: Path, tier: str) -> str:
     message = (
         f"Git does not report {tier}/ under {root} as ignored, which the project_local tier "
@@ -163,12 +172,17 @@ def _tier_not_ignored_message(root: Path, tier: str) -> str:
         f"{root}, `git check-ignore -v -n -- {tier}` names the matching rule if there is one, "
         f"and `git ls-files -- {tier}` lists tracked files."
     )
-    named = [name for name in _GIT_REPOSITORY_VARIABLES if name in os.environ]
-    if named:
-        message += (
-            f" Run them with {', '.join(named)} unset: the check above was made without them."
-        )
-    return message
+    return message + _unset_git_variables_note(plural=True)
+
+
+def _tier_tracked_alias_message(root: Path, tier: str, tier_parent: str) -> str:
+    message = (
+        f"Git already tracks files under another spelling of {tier}/. "
+        "Aborting before registration. This run did not change the registration. "
+        f"From {root}, review `git --icase-pathspecs ls-files -- {tier_parent}` "
+        "and stop tracking any local notes before retrying."
+    )
+    return message + _unset_git_variables_note()
 
 
 def _git_unanswered_message(tier: str, cause: str) -> str:
@@ -176,6 +190,104 @@ def _git_unanswered_message(tier: str, cause: str) -> str:
         f"could not ask Git whether {tier}/ is ignored ({cause}). Aborting before registration "
         "because Git's answer could not be obtained; this run did not change the registration."
     )
+
+
+_WIN_RESERVED_CHARS = frozenset(
+    {chr(i) for i in range(32)} | {'"', "*", ":", "<", ">", "?", "|", "/", "\\"}
+)
+_WIN_RESERVED_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
+    | {f"COM{c}" for c in "123456789\xb9\xb2\xb3"}
+    | {f"LPT{c}" for c in "123456789\xb9\xb2\xb3"}
+)
+
+# The longest name NTFS, APFS and HFS+ hold, in UTF-16 units; Linux limits are
+# lower. Measured on the name, because ENAMETOOLONG can also mean that the whole
+# path is too long, which says nothing about the name.
+_MAX_COMPONENT_UTF16_UNITS = 255
+_ERROR_INVALID_NAME = 123
+
+
+def _is_windows_reserved_filename(component: str) -> bool:
+    """True when *component* is a Windows reserved device name, stream syntax, or invalid chars.
+
+    A trailing dot or space is not a reason: Win32 strips them, so such a name can
+    open the tier itself and has to be compared.
+    """
+    if _WIN_RESERVED_CHARS.intersection(component):
+        return True
+    return component.partition(".")[0].rstrip(" ").upper() in _WIN_RESERVED_NAMES
+
+
+def _is_single_native_filename(component: str) -> bool:
+    """Is *component* a single relative filename on the current platform?
+
+    An index written on POSIX can hold literal backslashes (such as ``\\\\server\\share``),
+    drive-prefixed names, Windows reserved device names (``NUL``, ``CON.txt``, ``COM1``), or
+    NTFS stream syntax (``file:stream``). Reject anything that is not one plain relative
+    component before touching the filesystem.
+    """
+    if not component or component in (".", "..") or "\0" in component:
+        return False
+    if os.sep in component or (os.altsep is not None and os.altsep in component):
+        return False
+    # Win32 strips trailing dots and spaces, so they do not count as length.
+    name = component.rstrip(". ") if os.name == "nt" else component
+    if len(name.encode("utf-16-le", "surrogatepass")) // 2 > _MAX_COMPONENT_UTF16_UNITS:
+        return False
+    if os.name == "nt" and _is_windows_reserved_filename(component):
+        return False
+    candidate = Path(component)
+    return not candidate.drive and not candidate.anchor and candidate.parts == (component,)
+
+
+def _lstat_if_representable(path: Path) -> os.stat_result | None:
+    """Return ``path.lstat()``, or ``None`` when the name is absent or invalid here.
+
+    Only errors about the name itself count. Any other error leaves the
+    comparison open, so it propagates and init refuses: the entry could still be
+    the tier.
+    """
+    try:
+        return path.lstat()
+    except (FileNotFoundError, UnicodeEncodeError):
+        return None
+    except OSError as exc:
+        if exc.errno == errno.EILSEQ or getattr(exc, "winerror", None) == _ERROR_INVALID_NAME:
+            return None
+        raise
+
+
+def _indexed_tier_alias(root: Path, tier: str, listing: bytes) -> bool:
+    """Does a tracked path use another spelling of the same tier directory?"""
+    parts = tier.split("/")
+    seen: set[tuple[bytes, ...]] = set()
+    for entry in listing.split(b"\0"):
+        # Compare the tier prefix only. The note may be nested or gone from disk.
+        fields = entry.split(b"/", len(parts))
+        spelling = tuple(fields[:-1])
+        if len(spelling) != len(parts) or spelling in seen:
+            continue
+        seen.add(spelling)
+        decoded = tuple(os.fsdecode(raw) for raw in spelling)
+        if not all(_is_single_native_filename(component) for component in decoded):
+            continue
+        # Check each component without following links. A distinct directory
+        # replaced by a symlink is a different index entry, even if it now
+        # points to the tier. Git does not traverse that link when staging.
+        parent = root
+        for name, component in zip(parts, decoded, strict=True):
+            directory = parent / name
+            expected = directory.lstat()
+            actual = _lstat_if_representable(parent / component)
+            if actual is None or not stat.S_ISDIR(actual.st_mode):
+                break
+            if not os.path.samestat(expected, actual):
+                break
+            parent = directory
+        else:
+            return True
+    return False
 
 
 def _git_failure(result: subprocess.CompletedProcess[bytes]) -> str:
@@ -200,11 +312,16 @@ def _require_local_tier_ignored(root: Path) -> None:
     ``core.worktree`` can also point elsewhere. Only accept an "ignored" answer if Git's
     working tree is the project root itself (#3889).
 
+    On a case-insensitive filesystem Git can still track a note under another
+    spelling of the ignored tier. Check the index before registering (#3888).
+
     The caller's ``GIT_DIR``, ``GIT_WORK_TREE``, ``GIT_COMMON_DIR`` and ``GIT_INDEX_FILE``
     are dropped; its other Git configuration, including settings injected through
     ``GIT_CONFIG_COUNT``, is Git's view of the repository and stays.
     """
-    tier = project_tier_dir("project_local", root).relative_to(root).as_posix()
+    tier_dir = project_tier_dir("project_local", root)
+    tier = tier_dir.relative_to(root).as_posix()
+    tier_parent = tier_dir.parent.relative_to(root).as_posix()
     git = shutil.which("git")
     if git is None:
         raise click.ClickException(_git_unanswered_message(tier, "git was not found on PATH"))
@@ -214,31 +331,31 @@ def _require_local_tier_ignored(root: Path) -> None:
         # The root goes to ``git -C``, not to ``cwd=``: ``which`` may return a relative path
         # (a relative ``PATH`` entry), which only names the file it found from the current
         # directory. With ``cwd=root`` it would name a file under the project instead.
-        return subprocess.run(  # nosec B603
-            [git, "-C", str(root), *args],
-            env=env,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=_GIT_CHECK_TIMEOUT_S,
-            check=False,
-        )
+        try:
+            return subprocess.run(  # nosec B603
+                [git, "-C", str(root), *args],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=_GIT_CHECK_TIMEOUT_S,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise click.ClickException(
+                _git_unanswered_message(tier, f"no answer within {_GIT_CHECK_TIMEOUT_S} s")
+            ) from exc
+        except OSError as exc:
+            raise click.ClickException(
+                _git_unanswered_message(tier, f"{type(exc).__name__}: {exc}")
+            ) from exc
 
-    try:
-        result = run_git("check-ignore", "--quiet", "--", tier)
-        if result.returncode == 1:
-            raise click.ClickException(_tier_not_ignored_message(root, tier))
-        if result.returncode != 0:
-            raise click.ClickException(_git_unanswered_message(tier, _git_failure(result)))
+    result = run_git("check-ignore", "--quiet", "--", tier)
+    if result.returncode == 1:
+        raise click.ClickException(_tier_not_ignored_message(root, tier))
+    if result.returncode != 0:
+        raise click.ClickException(_git_unanswered_message(tier, _git_failure(result)))
 
-        result = run_git("rev-parse", "--show-toplevel")
-    except subprocess.TimeoutExpired as exc:
-        raise click.ClickException(
-            _git_unanswered_message(tier, f"no answer within {_GIT_CHECK_TIMEOUT_S} s")
-        ) from exc
-    except OSError as exc:
-        raise click.ClickException(
-            _git_unanswered_message(tier, f"{type(exc).__name__}: {exc}")
-        ) from exc
+    result = run_git("rev-parse", "--show-toplevel")
     if result.returncode != 0:
         raise click.ClickException(_git_unanswered_message(tier, _git_failure(result)))
 
@@ -258,6 +375,23 @@ def _require_local_tier_ignored(root: Path) -> None:
             "Check the project's .git and core.worktree settings. Aborting before registration. "
             "This run did not change the registration."
         )
+
+    # List tracked files under ``.memtomem`` rather than ``.memtomem/memories.local``:
+    # Git's ``--icase-pathspecs`` folds ASCII case only, so it misses Unicode aliases of
+    # ``memories.local`` such as ``memorieſ.local`` (U+017F) on APFS. No letter of
+    # ``.memtomem`` has a non-ASCII case alias, so ASCII folding covers the parent while
+    # ``_indexed_tier_alias`` decides by filesystem identity.
+    result = run_git("--icase-pathspecs", "ls-files", "-z", "--", tier_parent)
+    if result.returncode != 0:
+        raise click.ClickException(_git_unanswered_message(tier, _git_failure(result)))
+    try:
+        tracked = _indexed_tier_alias(root, tier, result.stdout)
+    except (OSError, ValueError) as exc:
+        raise click.ClickException(
+            _git_unanswered_message(tier, f"could not compare indexed directories: {exc}")
+        ) from exc
+    if tracked:
+        raise click.ClickException(_tier_tracked_alias_message(root, tier, tier_parent))
 
 
 @dataclass
@@ -430,7 +564,8 @@ def _run_init_dry_run(scope: TargetScope, *, needs_confirmation: bool, as_json: 
     default=False,
     help=(
         "Report the project root, tier, configuration and .gitignore state and "
-        "write nothing. Exits 0 when a report is printed, a refusal included."
+        "write nothing. Runs neither Git check. Exits 0 when a report is printed, "
+        "a refusal included."
     ),
 )
 @click.option(
@@ -461,16 +596,24 @@ def init_cmd(scope: str, confirm_project_shared: bool, dry_run: bool, as_json: b
     directory is ignored, and a run where it is not aborts before
     registration too, whatever the ``.gitignore`` says (a marker comment
     without its patterns, a ``!`` rule, a file of the tier already tracked).
-    Git's working tree must also be the project root itself.
-    Deliberately CLI-only: exposing registration over MCP
-    would let the same principal the gate blocks self-authorize (#1700).
+    Git's working tree must also be the project root itself, and the Git
+    index is checked for tracked files under another spelling of the tier
+    directory that aliases it on the filesystem (such as a different case on
+    a case-insensitive filesystem); a match aborts even when
+    ``git check-ignore`` reports the tier as ignored. The index check
+    inspects entries under ``.memtomem`` without following links, so it does
+    not cover Windows 8.3 short names (such as ``MEMTOM~1``) or NTFS
+    junctions pointing to the tier. Deliberately CLI-only:
+    exposing registration over MCP would let the same principal the gate
+    blocks self-authorize (#1700).
 
     ``--dry-run`` reports the current state and writes nothing. A later run
     checks everything again; one that reaches registration takes the config
     lock, so it creates ``~/.memtomem/.config.json.lock`` when absent, even
     when the report says ready. The ``.gitignore`` line says whether the marker text is in the
-    file, not whether Git ignores the tier, and the dry run does not ask Git: it can report
-    ready for a project where a run refuses for that reason.
+    file, not whether Git ignores the tier, and the dry run runs neither Git check (neither
+    ``git check-ignore`` nor the index filesystem-alias check): it can report ready for a
+    project where a run refuses for either reason.
     """
     if as_json and not dry_run:
         raise click.UsageError("--json requires --dry-run.")

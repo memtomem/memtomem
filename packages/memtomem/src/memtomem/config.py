@@ -1449,7 +1449,7 @@ class Mem2MemConfig(BaseSettings):
 
     @property
     def load_diagnostics(self) -> tuple[ConfigLoadDiagnostic, ...]:
-        """Sections rejected while loading this config, in load order."""
+        """Sections and files that could not be used while loading, in load order."""
         return tuple(self._load_diagnostics)
 
     @model_validator(mode="after")
@@ -2289,7 +2289,7 @@ def validation_error_message(exc: ValidationError) -> str:
 
 @dataclass(frozen=True)
 class ConfigLoadDiagnostic:
-    """One config section a loader read, rejected, and therefore ignored.
+    """One config section, or one whole file, a loader could not use and ignored.
 
     Both loaders treat a section as a transaction: if the assembled section
     fails its cross-field validation, nothing from *that file* is kept for it
@@ -2303,9 +2303,12 @@ class ConfigLoadDiagnostic:
     still supply a valid section. So the wording is "that file's values for
     the section were ignored", never "the section is running on defaults".
     Read the config itself for what is in effect.
+
+    ``section`` is ``None`` when the whole file was unusable: unreadable, not
+    valid JSON, or not a JSON object. Which sections it set is then unknown.
     """
 
-    section: str
+    section: str | None
     path: str
     error: str
     layer: Literal["config.json", "config.d"]
@@ -2317,6 +2320,13 @@ class ConfigLoadDiagnostic:
         as the embedding ``provider/model (Nd)`` block, so a nested payload
         would render as a ``KeyError``-shaped surprise there.
         """
+        if self.section is None:
+            return {
+                "kind": "config_file_unusable",
+                "path": self.path,
+                "error": self.error,
+                "fix": f"fix or remove {self.path}: {self.error} (the whole file is ignored)",
+            }
         return {
             "kind": "config_section_rejected",
             "section": self.section,
@@ -2330,43 +2340,76 @@ class ConfigLoadDiagnostic:
 
 
 def rejected_embedding_sections(config: object) -> list[str]:
-    """One ``[embedding] in <file>: <reason>`` per rejected embedding section.
+    """One line per file whose embedding settings could not be used.
+
+    ``[embedding] in <file>: <reason>`` for a rejected section, and
+    ``<file>: <reason>`` for a file that was unusable as a whole: it may have
+    held embedding settings, and nothing here can tell (#4336).
 
     The file is named without its directory, because the Web UI must not
     show one; the loader's own warning and ``mm config show`` print the full path.
     """
     lines = []
     for entry in getattr(config, "load_diagnostics", ()):
-        if entry.section == "embedding":
+        if entry.section in (None, "embedding"):
             name = Path(entry.path).name
             label = f"config.d/{name}" if entry.layer == "config.d" else name
-            lines.append(scrub_text(f"[embedding] in {label}: {entry.error}"))
+            prefix = "" if entry.section is None else "[embedding] in "
+            lines.append(scrub_text(f"{prefix}{label}: {entry.error}"))
     return lines
+
+
+def incomplete_embedding_identity_reason(config: object) -> str | None:
+    """Return why *config*'s embedding identity is incomplete, or ``None``."""
+    embedding = getattr(config, "embedding", None)
+    if embedding is None:
+        return None
+    from memtomem.embedding.identity import embedding_identity_complete
+
+    provider = getattr(embedding, "provider", None)
+    model = getattr(embedding, "model", None)
+    if embedding_identity_complete(provider, model):
+        return None
+    if not (provider or "").strip():
+        return "Missing embedding.provider."
+    return scrub_text(f"Missing embedding.model for provider {provider!r}.")
 
 
 def embedding_reset_refusal(config: object, *, after_fix: str) -> str | None:
     """Why an embedding reset to *config* must not run, or ``None`` when it may.
 
     A reset deletes every vector and records the config's embedding identity.
-    When a file's embedding section was rejected, that identity is whatever was
-    left without it (often provider ``none``), not what the user wrote (#4325).
-    Any rejected layer refuses, even when a later one supplied a valid section:
+    When a file or its embedding section could not be used, that identity is
+    whatever was left without it (often provider ``none``), not what the user
+    wrote (#4325, #4336). A missing file is not a failure and does not refuse.
+    Any such layer refuses, even when a later one supplied a valid section:
     there is nothing here to compare the effective values with.
+
+    An incomplete effective identity (for example ``openai`` or ``ollama``
+    with an empty ``embedding.model``) is also refused before any vectors are
+    deleted or metadata is overwritten (#4335).
     """
     rejected = rejected_embedding_sections(config)
-    if not rejected:
-        return None
-    return (
-        "Embedding reset refused; no vectors were deleted. A config section was rejected, "
-        f"so the embedding settings in effect may not be yours: {'; '.join(rejected)}. "
-        f"Fix it, then {after_fix}."
-    )
+    if rejected:
+        return (
+            "Embedding reset refused; no vectors were deleted. Part of the config could not be "
+            f"used, so the embedding settings in effect may not be yours: {'; '.join(rejected)}. "
+            f"Fix each file named here, then {after_fix}."
+        )
+    incomplete = incomplete_embedding_identity_reason(config)
+    if incomplete is not None:
+        return (
+            f"Embedding reset refused; no vectors were deleted. {incomplete} "
+            "Set it first. If that restores the stored settings, restart any running server and "
+            f"do not reset. Otherwise {after_fix}."
+        )
+    return None
 
 
 def _record_load_diagnostic(
     config: object,
     *,
-    section: str,
+    section: str | None,
     path: object,
     error: str,
     layer: Literal["config.json", "config.d"],
@@ -2432,6 +2475,9 @@ def section_invariant_error(section_obj: object, touched: Iterable[str]) -> str 
     return None
 
 
+_NOT_AN_OBJECT = "not a JSON object"
+
+
 @dataclass(frozen=True)
 class _ConfigFileSnapshot:
     """One read shared by profile resolution and the real load, scoped to a build.
@@ -2444,6 +2490,20 @@ class _ConfigFileSnapshot:
     data: Any = None
     error: OSError | ValueError | None = None
     exists: bool = True
+
+    def unusable_reason(self) -> str | None:
+        """Why no section can be read from this file, or ``None`` when one can.
+
+        Names no path: an ``OSError``'s own text carries the full one, and the
+        Web UI must not show a directory.
+        """
+        if isinstance(self.error, OSError):
+            return f"could not be read: {self.error.strerror or type(self.error).__name__}"
+        if self.error is not None:
+            return f"not valid JSON: {self.error}"
+        if not isinstance(self.data, dict):
+            return _NOT_AN_OBJECT
+        return None
 
     def require_access(self) -> None:
         if isinstance(self.error, PermissionError):
@@ -2478,6 +2538,53 @@ def _read_config_file(
         return _ConfigFileSnapshot(path, data=json.loads(path.read_text(encoding="utf-8")))
     except (OSError, json.JSONDecodeError) as exc:
         return _ConfigFileSnapshot(path, error=exc)
+
+
+class UnusableConfigFileError(ValueError):
+    """config.json exists but a save cannot keep what it holds (#4339)."""
+
+
+def _read_config_for_save(path: Path, config: object) -> dict[str, Any]:
+    """config.json as the base for saving *config*; ``{}`` when it is missing.
+
+    Refuses a file whose content the write would lose: one that cannot be read
+    as a JSON object, or that holds a known section which is not an object.
+    An unknown top-level key is kept as it is, so it does not refuse.
+
+    Also refuses when *config* was loaded while the file was in that state.
+    The file can be usable by now, and saving would replace its values with
+    the ones *config* fell back to. A section that failed validation is not
+    that state: a save may repair it (#2385).
+
+    The message names no directory, because the Web UI shows it.
+    """
+    try:
+        snapshot = _read_config_file(path, optional=True, require_access=True)
+    except (OSError, UnicodeDecodeError) as exc:
+        snapshot = _ConfigFileSnapshot(path, error=exc)
+    reason = snapshot.unusable_reason() if snapshot.exists else None
+    if reason is None and snapshot.exists:
+        broken = [
+            f"[{name}]"
+            for name, value in snapshot.data.items()
+            if name in Mem2MemConfig.model_fields and not isinstance(value, dict)
+        ]
+        if broken:
+            reason = f"{', '.join(broken)} {_NOT_AN_OBJECT}"
+    if reason is not None:
+        raise UnusableConfigFileError(
+            f"{path.name} was left unchanged because it cannot be used: {reason}. "
+            "Fix the file or move it away first"
+        )
+    if any(
+        entry.layer == "config.json" and (entry.section is None or entry.error == _NOT_AN_OBJECT)
+        for entry in getattr(config, "load_diagnostics", ())
+    ):
+        raise UnusableConfigFileError(
+            f"{path.name} was left unchanged because the settings in use were loaded while it "
+            "could not be used. Run the command again, or restart the server"
+        )
+    return snapshot.data if snapshot.exists else {}
 
 
 def _read_config_fragments(
@@ -2838,6 +2945,11 @@ def _apply_override_snapshot(
     path = snapshot.path
     if not snapshot.exists:
         return False
+    unusable = snapshot.unusable_reason()
+    if unusable is not None and report:
+        _record_load_diagnostic(
+            config, section=None, path=path, error=unusable, layer="config.json"
+        )
     if snapshot.error is not None:
         _warn("Failed to read config overrides from %s: %s", path, snapshot.error)
         return False
@@ -2857,6 +2969,18 @@ def _apply_override_snapshot(
         if section_obj is None or not isinstance(updates, dict):
             if section_obj is None and isinstance(updates, dict):
                 _warn("Unknown config section '%s' in %s (ignored)", section_name, path)
+            elif section_obj is not None:
+                if report:
+                    _record_load_diagnostic(
+                        config,
+                        section=section_name,
+                        path=path,
+                        error=_NOT_AN_OBJECT,
+                        layer="config.json",
+                    )
+                _warn(
+                    "Config section '%s' in %s is not a JSON object (ignored)", section_name, path
+                )
             continue
         # Snapshot the pre-override section so a cross-field validation
         # failure below can roll the whole section back to its known-good
@@ -3154,6 +3278,12 @@ def _apply_config_fragments(
         if require_access:
             snapshot.require_access()
         path = snapshot.path
+        # Before ``_warn``, which raises in strict mode.
+        unusable = snapshot.unusable_reason()
+        if unusable is not None and report:
+            _record_load_diagnostic(
+                config, section=None, path=path, error=unusable, layer="config.d"
+            )
         if snapshot.error is not None:
             _warn("Failed to read config fragment %s: %s", path, snapshot.error, fragment_path=path)
             continue
@@ -3176,6 +3306,14 @@ def _apply_config_fragments(
                         fragment_path=path,
                     )
                 elif section_obj is not None:
+                    if report:
+                        _record_load_diagnostic(
+                            config,
+                            section=section_name,
+                            path=path,
+                            error=_NOT_AN_OBJECT,
+                            layer="config.d",
+                        )
                     _warn(
                         "Config section '%s' in %s is not a JSON object (ignored)",
                         section_name,
@@ -3849,7 +3987,8 @@ def _migrate_auto_discover_once(config: Mem2MemConfig) -> None:
     # the REPLACE-on-set semantics of the config.json layer would drop the
     # factory default on the next load, and users would lose
     # ``~/.memtomem/memories`` silently.
-    _persist_auto_discover_migration(config_path, list(config.indexing.memory_dirs))
+    if not _persist_auto_discover_migration(config_path, config):
+        return
 
     import logging
 
@@ -3861,15 +4000,17 @@ def _migrate_auto_discover_once(config: Mem2MemConfig) -> None:
     )
 
 
-def _persist_auto_discover_migration(config_path: Path, full_memory_dirs: list[Path]) -> None:
+def _persist_auto_discover_migration(config_path: Path, config: Mem2MemConfig) -> bool:
     """Write the migration result to ``config.json`` atomically.
+
+    Returns whether it was written. A file that cannot be used, a held lock or
+    a failed write is logged and left for the next load to retry.
 
     Persists the *complete* post-migration ``memory_dirs`` list (factory
     default included) and sets ``indexing.auto_discover`` to False so the
     one-shot migration becomes idempotent. Read-merge-write so non-migrated
     sections survive untouched.
     """
-    import json as _json
     import logging
 
     _log = logging.getLogger(__name__)
@@ -3879,27 +4020,14 @@ def _persist_auto_discover_migration(config_path: Path, full_memory_dirs: list[P
     # a 30s stall on every ``mm`` command when another writer holds the lock.
     try:
         with _config_write_lock(config_path, timeout=_MIGRATION_LOCK_BUDGET_S):
-            existing: dict = {}
-            if config_path.exists():
-                try:
-                    existing = _json.loads(config_path.read_text(encoding="utf-8"))
-                except (OSError, _json.JSONDecodeError) as exc:
-                    _log.warning(
-                        "Cannot read %s during auto_discover migration (%s); skipping persist",
-                        config_path,
-                        exc,
-                    )
-                    return
+            try:
+                existing = _read_config_for_save(config_path, config)
+            except UnusableConfigFileError as exc:
+                _log.warning("Skipped saving the auto_discover migration: %s", exc)
+                return False
 
-            if not isinstance(existing, dict):
-                return
-
-            indexing = existing.get("indexing")
-            if not isinstance(indexing, dict):
-                indexing = {}
-                existing["indexing"] = indexing
-
-            indexing["memory_dirs"] = [str(d) for d in full_memory_dirs]
+            indexing = existing.setdefault("indexing", {})
+            indexing["memory_dirs"] = [str(d) for d in config.indexing.memory_dirs]
             indexing["auto_discover"] = False
 
             _relativize_config_paths_in_place(existing)
@@ -3909,12 +4037,15 @@ def _persist_auto_discover_migration(config_path: Path, full_memory_dirs: list[P
                 _log.warning(
                     "Failed to persist auto_discover migration to %s: %s", config_path, exc
                 )
+                return False
     except TimeoutError:
         _log.warning(
             "auto_discover migration could not lock %s (another writer holds it); "
             "skipping this run, will retry next config load",
             config_path,
         )
+        return False
+    return True
 
 
 # Fields that ``save_config_overrides`` persists but ``MUTABLE_FIELDS`` does
@@ -4188,7 +4319,9 @@ def save_config_overrides(
       the fragment stays the source of truth).
 
     Uses **read-merge-write** so non-mutable keys (init-only settings like
-    ``embedding.provider``, ``storage.sqlite_path``) carry across saves.
+    ``embedding.provider``, ``storage.sqlite_path``) carry across saves. Raises
+    :class:`UnusableConfigFileError` and writes nothing when the existing file
+    cannot be merged into (#4339).
 
     The saved identity and comparison baseline share file snapshots captured
     under the write lock. This serializes them with cooperating config.json
@@ -4206,10 +4339,6 @@ def save_config_overrides(
     except ValidationError as e:
         raise ValueError(validation_error_message(e))
 
-    import json as _json
-    import logging
-
-    _log = logging.getLogger(__name__)
     base_fields: dict[str, set[str]] = mutable_fields or MUTABLE_FIELDS
     from memtomem.config_signature import _build_config, rebase_embedding
     from memtomem.embedding.profiles import fill_e5_defaults
@@ -4222,13 +4351,7 @@ def save_config_overrides(
     # already run under an in-process asyncio lock and wrap this in their own
     # timeout; the file lock's TimeoutError surfaces there as a 503.
     with _config_write_lock(path):
-        existing: dict = {}
-        if path.exists():
-            try:
-                existing = _json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, _json.JSONDecodeError) as exc:
-                _log.warning("Cannot read existing config at %s: %s — overwriting", path, exc)
-
+        existing = _read_config_for_save(path, config)
         before = copy.deepcopy(existing)
 
         # Resolve both comparison inputs from this locked file generation.
@@ -4270,8 +4393,6 @@ def save_config_overrides(
             )
 
             section_data: dict[str, object] = existing.get(section_name, {})
-            if not isinstance(section_data, dict):
-                section_data = {}
 
             for key in keys:
                 live_val = getattr(live_section, key, None)

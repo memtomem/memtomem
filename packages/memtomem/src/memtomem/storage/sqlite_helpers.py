@@ -309,7 +309,30 @@ def twin_candidates(key: str, stored: Iterable[str]) -> list[str]:
     )
 
 
-def _source_identity(key: str | Path) -> tuple[int, int] | None:
+def is_root_candidate(target: str | Path, root: str | Path) -> bool:
+    """Whether *target* may lie under *root* by textual component comparison (#4312).
+
+    A string comparison only, no filesystem access: compares each component up
+    to *root*'s depth using :func:`_caseless` and :func:`_uppercased`. Callers
+    such as deferred-edit replay use this to admit candidate rows without
+    stat'ing detached mounts, leaving real identity verification to the
+    subsequent index pass.
+    """
+    root_parts = Path(root).parts
+    target_parts = Path(target).parts
+    if not root_parts or len(target_parts) <= len(root_parts):
+        return False
+    for left, right in zip(root_parts, target_parts):
+        if (
+            left != right
+            and _caseless(left) != _caseless(right)
+            and _uppercased(left) != _uppercased(right)
+        ):
+            return False
+    return True
+
+
+def _source_identity(key: str) -> tuple[int, int] | None:
     """``(st_dev, st_ino)`` of the entry at ``key``, not following a leaf symlink.
 
     ``None`` when there is no entry, or the filesystem reports no inode
