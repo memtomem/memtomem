@@ -329,6 +329,8 @@ def artifact_manifest(directory: str, model: str, variant: str) -> dict[str, obj
     """Validate a locally exported artifact before trusting its identity."""
     root = Path(directory).expanduser().resolve()
     data = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("ONNX artifact manifest must be a JSON object")
     if data.get("model") != model or data.get("variant") != variant:
         raise ValueError("ONNX artifact model/variant does not match configuration")
     if data.get("schema") != 1 or data.get("precision") != "int8":
