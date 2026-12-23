@@ -1302,7 +1302,7 @@ This limits the candidate pool to `top_k` and skips the cross-encoder. The searc
 - **`cohere`**: Cohere Rerank API (`rerank-english-v3.0`, `rerank-multilingual-v3.0`). Requires `MEMTOMEM_RERANK__API_KEY`.
 - **`local`**: sentence-transformers `CrossEncoder` (e.g. `cross-encoder/ms-marco-MiniLM-L-6-v2`). Requires `sentence-transformers` to be installed separately — the `fastembed` provider is usually preferable.
 
-> **Multilingual content:** the default `Xenova/ms-marco-MiniLM-L-6-v2` is English-only. For Korean, Chinese, Japanese, or other non-English content set `MEMTOMEM_RERANK__MODEL=onnx-community/gte-multilingual-reranker-base` — the English default noticeably degrades non-English reranking quality. This is the model the `mm init` wizard's multilingual option writes.
+> **Multilingual content:** the default `Xenova/ms-marco-MiniLM-L-6-v2` is English-only, so queries in a non-Latin script are not reranked with it. To rerank Korean, Chinese, Japanese, or other non-English queries, set `MEMTOMEM_RERANK__MODEL=onnx-community/gte-multilingual-reranker-base`. This is the model the `mm init` wizard's multilingual option writes.
 
 The GTE reranker loads `onnx/model_int8.onnx` from revision `ee64367e35a2db0da46bb6497e13a18f8bd585cb`. It first checks the FastEmbed cache and verifies the graph, tokenizer and configuration files against their SHA-256 digests. A complete copy works without a Hub connection, even if it was copied without the Hub's file listing. If runtime files are missing, the loader downloads the pinned revision unless `HF_HUB_OFFLINE=1` is set. If the snapshot cannot be loaded or a checksum fails, search logs the failure and returns the original fused ranking.
 

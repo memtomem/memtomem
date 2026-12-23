@@ -188,7 +188,7 @@ The agent plugins start memtomem without the Korean tokenizer. If you choose
 [Korean keyword search with agent plugins](korean-keyword-search.md) first.
 
 No preset turns on a reranker: when one is on, a cross-encoder rescores the
-candidates of each search that is not served from the result cache, which adds
+candidates of a search that is not served from the result cache, which adds
 noticeable time to it. The default model reads English only, so queries in Korean
 or another non-Latin script skip it. To add one later, run
 `mm config set rerank.enabled true`, or choose a model in the **Advanced**

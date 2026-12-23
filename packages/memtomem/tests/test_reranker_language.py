@@ -49,6 +49,8 @@ def test_english_model_does_not_read_other_scripts(query):
         "Python λ function",
         "latency 50 µs",
         "ＡＰＩ timeout",
+        "donʼt retry",
+        "Hawaiʻi backup",
         "404 -> 502?",
         "ship it 🚀",
         "2026-12-23",
@@ -139,10 +141,13 @@ async def test_skipped_query_is_the_same_search_as_rerank_false(comp):
     fake = _RecordingReranker()
     await comp.search_pipeline.swap_reranker(fake, _config())
 
-    fused, _ = await _search(comp, "백업 정책", rerank=False, record=False)
+    fused, off = await _search(comp, "백업 정책", rerank=False, record=False)
     ids, stats = await _search(comp, "백업 정책", rerank=True, record=False)
     assert fake.queries == []
     assert ids == fused
+    # The pool is not widened either: six notes match, three are asked for.
+    assert stats.fused_total == off.fused_total == 3
+    assert stats.score_scale == off.score_scale
     assert (stats.rerank_applied, stats.reranker_model) == (False, None)
 
     fused, _ = await _search(comp, "backup policy", rerank=False, record=False)
@@ -183,13 +188,30 @@ async def test_tags_added_by_expansion_do_not_decide(comp, monkeypatch):
     assert stats.rerank_applied is True
 
 
-async def test_hint_explains_a_skip_on_a_miss_and_on_a_cache_hit(comp):
-    from memtomem.services.search_service import run_search
+async def test_hint_explains_a_skip_on_a_miss_and_on_a_cache_hit(comp, monkeypatch):
+    from memtomem.server.tools import search as tool
 
+    app = SimpleNamespace(
+        search_pipeline=comp.search_pipeline,
+        config=comp.config,
+        current_namespace=None,
+        project_root=None,
+        webhook_manager=None,
+    )
+    monkeypatch.setattr(tool, "_get_app_initialized", AsyncMock(return_value=app))
+    monkeypatch.setattr(tool, "_announce_dim_mismatch_once", AsyncMock(return_value=None))
     await comp.search_pipeline.swap_reranker(_RecordingReranker(), _config())
-    for cache_hit in (False, True):
-        _, stats, hints = await run_search(
-            comp.search_pipeline, query="백업 정책", top_k=3, rerank=True, origin="test"
+
+    async def ask(output_format):
+        return await tool.mem_search(
+            query="백업 정책",
+            top_k=3,
+            rerank=True,
+            output_format=output_format,
+            ctx=SimpleNamespace(),
         )
-        assert stats.cache_hit is cache_hit
-        assert len([h for h in hints if "reads English only" in h]) == 1, json.dumps(hints)
+
+    for _ in range(2):  # a miss, then a cache hit
+        assert "reads English only" in await ask("compact")
+        hints = json.loads(await ask("structured"))["hints"]
+        assert len([h for h in hints if "reads English only" in h]) == 1

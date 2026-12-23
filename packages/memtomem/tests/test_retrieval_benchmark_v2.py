@@ -92,7 +92,7 @@ def test_v2_run_spreads_and_directional_quality_bounds():
             },
             "zero_hit_count": 2,
             "latency_ms": {"p50": 3.0, "p95": 4.0},
-            "reranker": {"model": "m", "searches": 60, "searches_reranked": 60},
+            "reranker": {"model": "m", "searches": 120, "searches_reranked": 60},
         },
         {
             "aggregate": {
@@ -101,11 +101,11 @@ def test_v2_run_spreads_and_directional_quality_bounds():
             },
             "zero_hit_count": 1,
             "latency_ms": {"p50": 2.0, "p95": 3.0},
-            "reranker": {"model": "m", "searches": 60, "searches_reranked": 60},
+            "reranker": {"model": "m", "searches": 120, "searches_reranked": 60},
         },
     ]
     combined = benchmark._combine_track_runs(reports)
-    assert combined["reranker"] == {"model": "m", "searches": 120, "searches_reranked": 120}
+    assert combined["reranker"] == {"model": "m", "searches": 240, "searches_reranked": 120}
     assert combined["latency_runs_ms"] == [
         {"p50": 3.0, "p95": 4.0},
         {"p50": 2.0, "p95": 3.0},
@@ -331,12 +331,26 @@ def test_v2_benchmark_refuses_searches_not_reranked_as_requested():
         check([("rerank", "jina", True, True)], "jina", ["en"])
     with pytest.raises(RuntimeError, match="reranked without a reranker"):
         check([("rerank", "jina", False, True)], None, ["en"])
+    # Attempted without being asked for, then failed.
+    with pytest.raises(RuntimeError, match="reranked without a reranker"):
+        check([("rrf", None, False, True)], None, ["en"])
+    with pytest.raises(RuntimeError, match="not reranked by jina"):
+        check([("rerank", "jina", False, False)], "jina", ["en"])
 
 
-def test_v2_benchmark_expects_an_english_reranker_to_skip_korean_only():
+@pytest.mark.parametrize(
+    "model",
+    [
+        "Xenova/ms-marco-MiniLM-L-6-v2",
+        "xenova/ms-marco-minilm-l-6-v2",
+        "Xenova/ms-marco-MiniLM-L-12-v2",
+        "jinaai/jina-reranker-v1-tiny-en",
+        "jinaai/jina-reranker-v1-turbo-en",
+    ],
+)
+def test_v2_benchmark_expects_an_english_reranker_to_skip_korean_only(model):
     benchmark = _load("benchmark_v2_language", "tools/retrieval-eval/benchmark_v2.py")
     check = benchmark._check_rerank_coverage
-    (model,) = benchmark.ENGLISH_ONLY_RERANKERS
     reranked, skipped = ("rerank", model, False, True), ("rrf", None, False, False)
     assert check([reranked, skipped], model, ["en", "ko"]) == 1
     assert check([skipped, skipped], model, ["ko", "ko"]) == 0

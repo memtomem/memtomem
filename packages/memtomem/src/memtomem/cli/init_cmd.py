@@ -1081,7 +1081,8 @@ def _step_reranker(state: dict) -> None:
         click.echo(
             "  memtomem's English benchmark, and added about 0.5 s per search instead of 0.2 s:"
         )
-        click.echo(f"    {pool_cmd}   (rerank.max_pool must be at least 50)")
+        click.echo(f"    {pool_cmd}")
+        click.echo("  rerank.max_pool must be at least 50 for that.")
     click.echo(f"  Model downloads on first use ({_fastembed_cache_hint()}).")
     click.echo()
 

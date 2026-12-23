@@ -40,13 +40,14 @@ def _has_foreign_text(text: str) -> bool:
 
     A lone Greek letter is notation in an English query (``λ``, ``50 µs``), so
     Greek counts from two letters in a row. Any other script counts at once: one
-    Hangul or Han character can be a word.
+    Hangul or Han character can be a word. Modifier letters belong to no script;
+    the apostrophe of ``donʼt`` can be one.
     """
     greek_run = 0
     for char in unicodedata.normalize("NFKC", text):
         script = unicodedata.name(char, "").partition(" ")[0] if char.isalpha() else ""
         greek_run = greek_run + 1 if script == "GREEK" else 0
-        if greek_run >= 2 or script not in ("", "LATIN", "GREEK"):
+        if greek_run >= 2 or script not in ("", "LATIN", "GREEK", "MODIFIER"):
             return True
     return False
 

@@ -215,10 +215,18 @@ def _resolved_settings(config: Any) -> dict[str, Any]:
     }
 
 
-# Rerankers the pipeline skips for a Korean query. Kept here, next to the
-# holdout's language labels, so the check does not ask the pipeline's own rule
-# which searches it was right to skip.
-ENGLISH_ONLY_RERANKERS = frozenset({"Xenova/ms-marco-MiniLM-L-6-v2"})
+# fastembed rerankers the pipeline skips for a Korean query, in lower case
+# because fastembed ignores the case of an id. Kept here, next to the holdout's
+# language labels, so the check does not ask the pipeline's own rule which
+# searches it was right to skip.
+ENGLISH_ONLY_RERANKERS = frozenset(
+    {
+        "xenova/ms-marco-minilm-l-6-v2",
+        "xenova/ms-marco-minilm-l-12-v2",
+        "jinaai/jina-reranker-v1-tiny-en",
+        "jinaai/jina-reranker-v1-turbo-en",
+    }
+)
 
 
 def _check_rerank_coverage(
@@ -242,18 +250,18 @@ def _check_rerank_coverage(
     if cached:
         raise RuntimeError(f"{cached}/{len(observed)} searches were served from the search cache")
     if reranker_model is None:
-        stray = [row for row in observed if row[0] == "rerank" or row[1] is not None]
+        stray = [row for row in observed if row[3] or row[0] == "rerank" or row[1] is not None]
         if stray:
             raise RuntimeError(
                 f"{len(stray)}/{len(observed)} searches were reranked without a reranker: "
                 f"{stray[:3]}"
             )
         return 0
-    english_only = reranker_model in ENGLISH_ONLY_RERANKERS
+    english_only = reranker_model.lower() in ENGLISH_ONLY_RERANKERS
     eligible, skipped = [], []
     for row, lang in zip(observed, query_langs, strict=True):
         (skipped if english_only and lang != "en" else eligible).append(row)
-    missed = [row for row in eligible if row[:2] != ("rerank", reranker_model)]
+    missed = [row for row in eligible if row[:2] != ("rerank", reranker_model) or not row[3]]
     if missed:
         raise RuntimeError(
             f"{len(missed)}/{len(eligible)} searches not reranked by {reranker_model}: {missed[:3]}"

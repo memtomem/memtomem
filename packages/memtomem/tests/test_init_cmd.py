@@ -655,7 +655,11 @@ class TestRerankerStep:
         }
         shown = " ".join(result.output.split())
         assert "Queries in Korean or another non-Latin script skip this model." in shown
-        assert "config set rerank.min_pool 50 (rerank.max_pool must be at least 50)" in shown
+        # On a line of its own, so the line can be pasted into a shell.
+        assert any(
+            line.endswith("config set rerank.min_pool 50") for line in result.output.splitlines()
+        )
+        assert "rerank.max_pool must be at least 50" in shown
         assert "Model downloads on first use" in shown
 
     def test_rerank_disabled_preserves_existing_rerank_fields(
