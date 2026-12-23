@@ -276,8 +276,8 @@ keeps the rest. It exits 1 and leaves the file as it is when the section would s
 two fields are wrong, correct them in an editor, or remove one first with `mm config unset`.
 
 The Web UI and the MCP `mem_config` tool do not save a change to an ignored section: they run on
-other values for it. The Web UI answers HTTP 409, also when you add or remove a memory directory
-while `indexing` is ignored; `mem_config` rolls the runtime value back. After the repair, the Web UI
+other values for it. The Web UI answers HTTP 409, also when you remove a memory directory or add a
+new one while `indexing` is ignored; `mem_config` rolls the runtime value back. After the repair, the Web UI
 loads the file by itself, but only when no section of `config.json` fails validation any more. Until
 then it answers every save with 409, as after
 [any other edit](#external-edits-while-the-web-ui-is-running). Restart `mm web` when it reports that

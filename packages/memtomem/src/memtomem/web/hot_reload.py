@@ -185,8 +185,11 @@ def _refresh_load_diagnostics(app: FastAPI) -> None:
     try:
         # Tolerant and non-migrating: this is a read for reporting only, and
         # it must not raise on the same file the write just validated, nor
-        # rewrite it.
-        fresh = _build_fresh_config_impl(migrate=False, strict_overrides=False)
+        # rewrite it. Without the final profile check, which would hide the
+        # rejections when the remaining settings do not fit together.
+        fresh = _build_fresh_config_impl(
+            migrate=False, strict_overrides=False, validate_profile=False
+        )
     except Exception:
         logger.debug(
             "Could not re-read %s to refresh config load diagnostics after a write",

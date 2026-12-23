@@ -4490,6 +4490,11 @@ def save_config_overrides(
             else:
                 existing.pop(section_name, None)
 
+        # A kept section stays as the user wrote it, path spelling included.
+        _relativize_config_paths_in_place(
+            {name: value for name, value in existing.items() if name not in rejected}
+        )
+
         # The edit was valid beside the live values; the file's can conflict with it.
         # Checked as the JSON a load will read.
         for section_name in merged_sections:
@@ -4516,10 +4521,6 @@ def save_config_overrides(
                     "is not valid with this change" + (f": {invalid}" if repair else ""),
                 )
 
-        # A kept section stays as the user wrote it, path spelling included.
-        _relativize_config_paths_in_place(
-            {name: value for name, value in existing.items() if name not in rejected}
-        )
         _atomic_write_json(path, existing)
         return SaveReceipt(before=before, after=copy.deepcopy(existing))
 

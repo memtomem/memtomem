@@ -14,7 +14,11 @@ import pytest
 from click.testing import CliRunner
 
 from memtomem.cli import cli
-from memtomem.config import UnusableConfigFileError, save_config_overrides
+from memtomem.config import (
+    UnusableConfigFileError,
+    embedding_reset_refusal,
+    save_config_overrides,
+)
 from memtomem.config_signature import build_fresh_config
 from memtomem.server.tools import status_config
 from memtomem.web import hot_reload
@@ -483,3 +487,48 @@ async def test_web_keeps_a_section_repaired_during_a_save(path, app, client, mon
     _write(path, saved)
     assert await _warned(client) == []
     assert app.state.config.rerank.min_pool == 100
+
+
+@pytest.mark.parametrize(
+    ("before", "broken"),
+    [
+        (
+            {"indexing": {"auto_discover": False}},
+            {
+                "embedding": {"dimension": 1024},
+                "indexing": {"auto_discover": False, "target_chunk_tokens": 400},
+            },
+        ),
+        (
+            {
+                "embedding": {"provider": "onnx", "model": "bge-m3", "dimension": 1024},
+                "indexing": {"auto_discover": False, "hard_max_chunk_tokens": 0},
+            },
+            {
+                "embedding": E5_REJECTED,
+                "indexing": {"auto_discover": False, "hard_max_chunk_tokens": 0},
+            },
+        ),
+    ],
+    ids=["e5-in-use", "other-model-in-use"],
+)
+async def test_web_records_an_embedding_broken_during_a_save(
+    before, broken, home, path, app, client, monkeypatch
+) -> None:
+    """``indexing`` does not fit the E5 profile from config.d that is left, which must
+    not hide the rejection: the embedding reset needs the record to refuse (#4325)."""
+    _write_fragment(home, "10.json", {"embedding": E5})
+    _write(path, before)
+    _start_on_disk(app)
+    assert embedding_reset_refusal(app.state.config, after_fix="retry") is None
+
+    def racing(config, **kwargs):
+        _write(path, broken)
+        return save_config_overrides(config, **kwargs)
+
+    monkeypatch.setattr("memtomem.web.routes.system.save_config_overrides", racing)
+    assert (await _patch(client, TOP_K)).status_code == 200
+
+    assert _disk(path) == {**broken, **TOP_K}
+    refusal = embedding_reset_refusal(app.state.config, after_fix="retry")
+    assert refusal is not None and "[embedding] in config.json" in refusal
