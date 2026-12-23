@@ -9,6 +9,7 @@ made, so no reader has to clean the text afterwards.
 
 from __future__ import annotations
 
+import http
 import logging
 from typing import TYPE_CHECKING, Any
 
@@ -18,6 +19,18 @@ if TYPE_CHECKING:
     import httpx
 
 
+def _phrase(status_code: int) -> str:
+    """The standard phrase for *status_code*.
+
+    Not the one in the response: a server words its own, and may repeat the path
+    it was asked for.
+    """
+    try:
+        return http.HTTPStatus(status_code).phrase
+    except ValueError:
+        return ""
+
+
 def raise_for_status(response: httpx.Response) -> None:
     """``response.raise_for_status()``, with an error that names only the origin."""
     import httpx
@@ -25,9 +38,10 @@ def raise_for_status(response: httpx.Response) -> None:
     try:
         response.raise_for_status()
     except httpx.HTTPStatusError as exc:
+        status = exc.response.status_code
+        shown = f"HTTP {status} {_phrase(status)}".rstrip()
         raise httpx.HTTPStatusError(
-            f"HTTP {exc.response.status_code} {exc.response.reason_phrase} "
-            f"from {origin_of(str(exc.request.url))}",
+            f"{shown} from {origin_of(str(exc.request.url))}",
             request=exc.request,
             response=exc.response,
         ) from None
@@ -62,14 +76,21 @@ def open_client(**options: Any) -> httpx.AsyncClient:
 
 
 class _OriginOnly(logging.Filter):
-    """Replaces the URL in httpx's request line with its origin."""
+    """Replaces the URL in httpx's request line with its origin.
+
+    And the server's phrase for the status code, which ends that line, with the
+    standard one.
+    """
 
     def filter(self, record: logging.LogRecord) -> bool:
         if isinstance(record.args, tuple):
-            record.args = tuple(
+            args = tuple(
                 origin_of(str(arg)) if type(arg).__module__.startswith("httpx") else arg
                 for arg in record.args
             )
+            if len(args) >= 2 and isinstance(args[-2], int) and isinstance(args[-1], str):
+                args = (*args[:-1], _phrase(args[-2]))
+            record.args = args
         return True
 
 

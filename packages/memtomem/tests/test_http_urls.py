@@ -99,6 +99,29 @@ async def test_a_failing_provider_is_named_by_its_origin(
         assert request_log() and all(ORIGIN in line for line in request_log())
 
 
+@pytest.mark.parametrize("name", list(PROVIDERS))
+async def test_a_reason_the_server_worded_is_not_repeated(
+    monkeypatch: pytest.MonkeyPatch, request_log, caplog, name: str
+) -> None:
+    """A server may put the path it was asked for into its reason phrase."""
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        reason = f"Bad path {request.url.path}".encode()
+        assert b"pathmark" in reason
+        return httpx.Response(400, extensions={"reason_phrase": reason})
+
+    _answer_with(monkeypatch, answer)
+    provider = PROVIDERS[name]()
+    with pytest.raises(Exception) as failed:
+        await _ask(provider)
+    await provider.close()
+
+    formatted = "".join(traceback.format_exception(failed.value))
+    assert not shown(formatted + caplog.text), formatted + caplog.text
+    assert f"HTTP 400 Bad Request from {ORIGIN}" in str(failed.value)
+    assert set(request_log()) == {f'HTTP Request: POST {ORIGIN} "HTTP/1.1 400 Bad Request"'}
+
+
 def _answer_with(monkeypatch: pytest.MonkeyPatch, answer) -> None:
     real = httpx.AsyncClient
 
