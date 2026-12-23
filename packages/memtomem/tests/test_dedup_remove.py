@@ -8,6 +8,7 @@ every fixture indexes with a plain ``index_file`` call.
 
 from __future__ import annotations
 
+import asyncio
 import os
 from pathlib import Path
 from uuid import uuid4
@@ -251,20 +252,101 @@ async def test_ids(pair):
     assert await _remove(comp, removed.id, missing) == f"Error: chunk {missing} not found."
 
 
-async def test_a_keeper_changed_after_the_check_is_not_seen(pair, monkeypatch):
-    """The stated limit: the kept file is not locked, so a change after the check lands."""
+@pytest.mark.parametrize(
+    "change", ["file", "reindexed", "rows", "held", "missing", "replaced", "hardlink", "receipt"]
+)
+async def test_a_keeper_changed_after_the_check_rolls_back_the_removal(pair, monkeypatch, change):
+    """Even a new, valid receipt must not approve a different keeper (#3425)."""
+    from memtomem.indexing.source_receipt import receipt_as_stored
+
     comp, removed_file, kept_file, removed, kept = pair
+    db = comp.storage._get_db()
+    original = removed_file.read_bytes()
+    receipt = receipt_as_stored(db, str(removed.metadata.source_file))
     check = dedup_decay._check_pair
 
-    async def check_then_edit(*args):
-        refusal = await check(*args)
-        kept_file.write_text(_note("Router-Y"), encoding="utf-8")
-        return refusal
+    async def check_then_change(*args):
+        checked = await check(*args)
+        if change == "rows":
+            db.execute("UPDATE chunks SET tags=? WHERE id=?", ('["changed"]', str(kept.id)))
+            db.commit()
+        elif change == "hardlink":
+            try:
+                os.link(kept_file, kept_file.with_suffix(".link"))
+            except OSError as exc:
+                pytest.skip(f"no hard links here: {exc}")
+        elif change == "receipt":
+            db.execute(
+                "DELETE FROM source_index_receipts WHERE source_file=?",
+                (str(kept.metadata.source_file),),
+            )
+            db.commit()
+        elif change == "held":
+            assert await comp.storage.hold_source(kept_file, "test")
+        elif change == "missing":
+            kept_file.unlink()
+        elif change == "replaced":
+            kept_file.rename(kept_file.with_suffix(".old"))
+            kept_file.write_bytes(original)
+        else:
+            kept_file.write_text(_note("Router-Y"), encoding="utf-8")
+            if change == "reindexed":
+                await _index(comp, kept_file)
+                assert await comp.storage.get_chunk(kept.id) is not None
+        return checked
 
-    monkeypatch.setattr(dedup_decay, "_check_pair", check_then_edit)
+    monkeypatch.setattr(dedup_decay, "_check_pair", check_then_change)
 
-    assert (await _remove(comp, removed.id, kept.id)).startswith("Memory deleted from")
-    assert "Router-Y" in kept_file.read_text(encoding="utf-8")
+    result = await _remove(comp, removed.id, kept.id)
+
+    assert "rolled back" in result and "kept member" in result, result
+    assert removed_file.read_bytes() == original
+    assert receipt is not None
+    assert await comp.storage.get_chunk(removed.id) is not None
+    assert receipt_as_stored(db, str(removed.metadata.source_file)) == receipt
+    if change in ("file", "reindexed"):
+        assert "Router-Y" in kept_file.read_text(encoding="utf-8")
+    elif change == "rows":
+        assert (await comp.storage.get_chunk(kept.id)).metadata.tags == ("changed",)
+    elif change == "missing":
+        assert not kept_file.exists()
+
+
+@pytest.mark.parametrize("failure", ["busy", "cancelled", "replacement"])
+async def test_recheck_failure_after_the_write(pair, monkeypatch, failure):
+    """A retry is safe only if the restore found the file it rewrote."""
+    from memtomem.errors import TransactionOwnedError
+
+    comp, removed_file, kept_file, removed, kept = pair
+    before = _snapshot(comp, removed_file, kept_file)
+    transaction = comp.storage.transaction
+    interrupted = False
+
+    def interrupt_recheck(*args, **kwargs):
+        nonlocal interrupted
+        if not interrupted and BODY not in removed_file.read_text(encoding="utf-8"):
+            interrupted = True
+            if failure == "cancelled":
+                raise asyncio.CancelledError("during recheck")
+            if failure == "replacement":
+                removed_file.rename(removed_file.with_suffix(".old"))
+                removed_file.write_text("Replacement", encoding="utf-8")
+            raise TransactionOwnedError("busy")
+        return transaction(*args, **kwargs)
+
+    monkeypatch.setattr(comp.storage, "transaction", interrupt_recheck)
+    if failure == "cancelled":
+        with pytest.raises(asyncio.CancelledError, match="during recheck"):
+            await _remove(comp, removed.id, kept.id)
+    else:
+        result = await _remove(comp, removed.id, kept.id)
+        if failure == "replacement":
+            assert result.startswith("Error: delete failed") and "was replaced" in result
+            assert removed_file.read_text(encoding="utf-8") == "Replacement"
+            return
+        assert result.startswith("Error (retryable): ") and "kept member" in result, result
+    assert interrupted
+    assert _snapshot(comp, removed_file, kept_file) == before
 
 
 async def test_a_kept_key_that_became_a_symlink_is_refused(pair, tmp_path):
@@ -544,7 +626,7 @@ async def test_the_files_are_read_inside_the_writer_transaction(pair, monkeypatc
     monkeypatch.setattr(dedup_decay, "_read_members", recording)
 
     assert (await _remove(comp, removed.id, kept.id)).startswith("Memory deleted from")
-    assert owners and owners[0] is not None
+    assert len(owners) == 2 and all(owner is not None for owner in owners)
 
 
 def test_case_variants_are_one_file_only_when_the_filesystem_says_so(tmp_path):

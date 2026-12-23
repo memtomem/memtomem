@@ -692,8 +692,8 @@ _TRANSACTION_SITES = {
     "indexing/watcher.py": [True, True],
     "search/decay.py": [True],
     "search/dedup.py": [True],
-    # mem_dedup_remove's read of holds, receipts and rows on the writer (#3419).
-    "server/tools/dedup_decay.py": [True],
+    # mem_dedup_remove checks the pair and rechecks the keeper (#3419, #3425).
+    "server/tools/dedup_decay.py": [True, True],
     "server/tools/hermes_mirror.py": [True, True],
     # Each imported file's tag merge after its index pass (#3186).
     "server/tools/importers.py": [True],

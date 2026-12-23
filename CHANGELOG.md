@@ -62,6 +62,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **`mem_dedup_remove` rechecks the kept member after removing the duplicate lines (#3425).**
+  A change to the kept file or its index rows between the two checks now triggers rollback,
+  even if an indexing pass already certified the new content.
+
 - **Saving a setting no longer overwrites a broken `config.json` (#4339).** `mm config set`, the MCP
   `mem_config` tool and the Web UI replaced a file that was unreadable or not valid JSON with only the
   changed settings, dropped a section whose value was not an object, and failed with a traceback
