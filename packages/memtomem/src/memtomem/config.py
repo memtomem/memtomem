@@ -2389,7 +2389,14 @@ def unknown_store_reasons(config: object) -> list[str]:
     path, so a command that deletes a store must not take it for the user's. Empty
     when an environment variable sets the path, since that one wins over the files.
     """
-    if env_var_owning("storage", "sqlite_path"):
+    owner = env_var_owning("storage", "sqlite_path")
+    if owner:
+        # The loaders leave the path to the variable, so it has to be where the
+        # path came from. ``MEMTOMEM_STORAGE=null`` makes the settings drop
+        # ``MEMTOMEM_STORAGE__SQLITE_PATH``, and the default path is in effect.
+        storage = getattr(config, "storage", None)
+        if storage is not None and "sqlite_path" not in storage.model_fields_set:
+            return [f"{owner} is set, but the path in effect does not come from it"]
         return []
     # The loaders take a link whose target is missing for a missing file.
     fragments = _config_d_path()

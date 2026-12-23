@@ -308,17 +308,60 @@ class TestResetUnknownStore:
         assert result.exit_code == 0, result.output
         assert _count(db_path, "chunks") == 0
 
+    def test_the_refusal_escapes_the_path_it_names(self, home, monkeypatch):
+        from memtomem.errors import ConfigPathAccessError
+
+        _patch_liveness(monkeypatch)
+        runner = CliRunner()
+        db_path = _init_and_index(home, runner)
+        before = _count(db_path, "chunks")
+
+        def _denied(_cfg, **_kwargs):
+            raise ConfigPathAccessError("Path is not accessible: /x/\x1b[2Jconfig.d")
+
+        monkeypatch.setattr("memtomem.config.load_config_d", _denied)
+
+        result = runner.invoke(cli, ["reset", "--yes", "--json"])
+
+        assert result.exit_code == 1, result.output
+        reason = json.loads(result.stdout)["reason"]
+        assert "\x1b" not in reason
+        assert "/x/\\x1b[2Jconfig.d" in reason
+        assert _count(db_path, "chunks") == before
+
+    def test_a_variable_the_settings_dropped_does_not_name_the_store(self, home, monkeypatch):
+        """``MEMTOMEM_STORAGE=null`` leaves the default path in effect."""
+        import shutil
+
+        _patch_liveness(monkeypatch)
+        runner = CliRunner()
+        default = _init_and_index(home, runner)
+        before = _count(default, "chunks")
+        other = home / "other.db"
+        shutil.copy(default, other)
+        monkeypatch.setenv("MEMTOMEM_STORAGE", "null")
+        monkeypatch.setenv("MEMTOMEM_STORAGE__SQLITE_PATH", str(other))
+
+        result = runner.invoke(cli, ["reset", "--yes", "--force", "--json"])
+
+        assert result.exit_code == 1, result.output
+        reason = json.loads(result.stdout)["reason"]
+        assert "MEMTOMEM_STORAGE__SQLITE_PATH is set, but the path in effect" in reason
+        assert _count(default, "chunks") == before
+        assert _count(other, "chunks") == before
+
+    _DENIED = pytest.mark.skipif(
+        os.name == "nt" or getattr(os, "geteuid", lambda: 1)() == 0,
+        reason="needs POSIX permissions that apply to this user",
+    )
+
     @pytest.mark.parametrize(
         "unusable",
         [
             "invalid",
-            pytest.param(
-                "unreadable",
-                marks=pytest.mark.skipif(
-                    os.name == "nt" or getattr(os, "geteuid", lambda: 1)() == 0,
-                    reason="needs POSIX permissions that apply to this user",
-                ),
-            ),
+            "names-another",
+            pytest.param("unreadable", marks=_DENIED),
+            pytest.param("unreadable-fragment", marks=_DENIED),
         ],
     )
     def test_a_path_from_the_environment_is_known(self, home, monkeypatch, unusable):
@@ -333,16 +376,26 @@ class TestResetUnknownStore:
         shutil.copy(default, other)
         assert _count(other, "chunks") == before >= 1
         config_path = default.parent / "config.json"
+        fragment = default.parent / "config.d" / "10.json"
         if unusable == "invalid":
             config_path.write_text("{", encoding="utf-8")
-        else:
+        elif unusable == "names-another":
+            named = {"storage": {"sqlite_path": str(home / "third.db")}}
+            config_path.write_text(json.dumps(named), encoding="utf-8")
+        elif unusable == "unreadable":
             config_path.chmod(0)
+        else:
+            fragment.parent.mkdir()
+            fragment.write_text("{}", encoding="utf-8")
+            fragment.chmod(0)
         monkeypatch.setenv("MEMTOMEM_STORAGE__SQLITE_PATH", str(other))
 
         try:
             result = runner.invoke(cli, ["reset", "--yes"])
         finally:
             config_path.chmod(0o600)
+            if fragment.exists():
+                fragment.chmod(0o600)
 
         assert result.exit_code == 0, result.output
         assert _count(other, "chunks") == 0

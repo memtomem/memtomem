@@ -456,7 +456,7 @@ async def _run(
         _refuse(
             "Reset refused; nothing was deleted. Part of the config could not be used, so the "
             f"database it names is not known: {'; '.join(unknown)}.",
-            "Fix each file named here, then retry.",
+            "Fix what is named here, then retry.",
             as_json=as_json,
         )
     db_path = Path(cfg.storage.sqlite_path).expanduser()
