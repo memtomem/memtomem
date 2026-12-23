@@ -4,7 +4,7 @@
 
 [Official website](https://memtomem.com/ltm/) · [한국어](https://memtomem.com/ko/ltm/) · [Try a handoff](https://memtomem.com/ltm/#handoff) · [Documentation](https://memtomem.com/ltm/overview/) · [Python SDK docs](https://memtomem.com/developers/memtomem/)
 
-> memtomem saves project notes and decisions as local Markdown files. Your coding agent can find them in a new session using keyword search or, with embeddings enabled, a combination of keyword and semantic search. memtomem is hook-free by default. You and your agent choose what to save.
+> Stop in one coding agent and pick the work up in another. memtomem saves what was done, what was decided, and what comes next as Markdown files on your machine. The next agent checks that record against your live Git repository before it continues.
 
 [![PyPI](https://img.shields.io/pypi/v/memtomem)](https://pypi.org/project/memtomem/)
 [![Downloads](https://img.shields.io/pypi/dm/memtomem)](https://pypi.org/project/memtomem/)
@@ -13,6 +13,14 @@
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
 [![Status: beta](https://img.shields.io/badge/status-beta-orange)](#stability)
 [![memtomem/memtomem MCP server](https://glama.ai/mcp/servers/memtomem/memtomem/badges/score.svg)](https://glama.ai/mcp/servers/memtomem/memtomem)
+
+<p align="center">
+  <img src="docs/assets/handoff-demo.gif" width="720" alt="Claude Code caps a retry function at three tries and defers jitter, then runs /memtomem:handoff save. Codex CLI resumes the handoff, compares it with Git, reruns the five tests, and asks whether to commit.">
+</p>
+
+<p align="center"><sub>Real output from <code>claude -p</code> and <code>codex exec</code>. Timing edited.</sub></p>
+
+memtomem is hook-free by default. You and your agent choose what to save, and you can find it later with keyword search or, with embeddings enabled, a combination of keyword and semantic search.
 
 **[Try the Web UI in your browser](https://memtomem.github.io/memtomem/)** with sample notes. You don’t need to install anything. What you type stays in your browser.
 

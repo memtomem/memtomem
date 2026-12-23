@@ -1040,7 +1040,9 @@ async def test_a_missing_source_under_a_retain_dir_is_archived_not_stale(doctor_
         await backend.close()
 
     (report,) = [
-        r for r in _gather_reports(config=config, inspect_dirs=[mem_dir]) if r.path != "(unowned)"
+        r
+        for r in _gather_reports(config=config, inspect_dirs=[mem_dir])
+        if not r.path.startswith("(")
     ]
     by = _findings_by_check(report)
     ghost = [norm_path(mem_dir / "ghost.md")]
@@ -1080,7 +1082,9 @@ async def test_an_unreadable_source_under_a_retain_dir_stays_stale(doctor_env, m
     )
 
     (report,) = [
-        r for r in _gather_reports(config=config, inspect_dirs=[mem_dir]) if r.path != "(unowned)"
+        r
+        for r in _gather_reports(config=config, inspect_dirs=[mem_dir])
+        if not r.path.startswith("(")
     ]
     by = _findings_by_check(report)
     assert "archived_source" not in by
@@ -1107,7 +1111,9 @@ async def test_a_source_that_is_a_symlink_loop_is_reported_stale(doctor_env):
         pytest.skip(f"symlinks unavailable: {exc}")
 
     (report,) = [
-        r for r in _gather_reports(config=config, inspect_dirs=[mem_dir]) if r.path != "(unowned)"
+        r
+        for r in _gather_reports(config=config, inspect_dirs=[mem_dir])
+        if not r.path.startswith("(")
     ]
     by = _findings_by_check(report)
     assert "archived_source" not in by
@@ -1129,7 +1135,7 @@ async def test_present_but_held_source_is_reported(doctor_env):
         await backend.close()
 
     reports = _gather_reports(config=config, inspect_dirs=[mem_dir])
-    report = next(r for r in reports if r.path != "(unowned)")
+    report = next(r for r in reports if not r.path.startswith("("))
     held = _findings_by_check(report)["held_source"]
     assert held.severity == "warn"
     assert held.items == [norm_path(source)]
@@ -1156,7 +1162,7 @@ async def test_virtual_policy_summary_is_not_a_stale_disk_source(doctor_env):
         await backend.close()
 
     reports = _gather_reports(config=config, inspect_dirs=[mem_dir])
-    report = next(r for r in reports if r.path != "(unowned)")
+    report = next(r for r in reports if not r.path.startswith("("))
     stale = _findings_by_check(report).get("stale_source")
     assert stale is None or str(virtual) not in stale.items
 
@@ -1191,7 +1197,7 @@ async def test_analysis_detects_all_drift_classes(doctor_env):
         await backend.close()
 
     reports = _gather_reports(config=config, inspect_dirs=[mem_dir])
-    dir_reports = [r for r in reports if r.path != "(unowned)"]
+    dir_reports = [r for r in reports if not r.path.startswith("(")]
     assert len(dir_reports) == 1
     report = dir_reports[0]
 
@@ -1277,7 +1283,7 @@ async def test_multi_entry_index_reports_accurately(tmp_path, monkeypatch):
         await backend.close()
 
     reports = _gather_reports(config=config, inspect_dirs=[mem_dir])
-    by = _findings_by_check([r for r in reports if r.path != "(unowned)"][0])
+    by = _findings_by_check([r for r in reports if not r.path.startswith("(")][0])
 
     # Defect 1: every listed file is seen as listed — no false orphans. Before
     # the fix, second.md and nested.md (position ≥2) and prose.md (prose-prefixed
@@ -1330,7 +1336,7 @@ async def test_paren_filename_resolves_instead_of_being_flagged(tmp_path, monkey
         await backend.close()
 
     reports = _gather_reports(config=config, inspect_dirs=[mem_dir])
-    report = [r for r in reports if r.path != "(unowned)"][0]
+    report = [r for r in reports if not r.path.startswith("(")][0]
 
     # Resolved, listed, indexed — a clean line in every respect.
     assert report.findings == []
@@ -1358,7 +1364,7 @@ async def test_dead_link_is_reported_beside_an_unreadable_one(tmp_path, monkeypa
     config.indexing.memory_dirs = [mem_dir]
 
     reports = _gather_reports(config=config, inspect_dirs=[mem_dir])
-    by = _findings_by_check([r for r in reports if r.path != "(unowned)"][0])
+    by = _findings_by_check([r for r in reports if not r.path.startswith("(")][0])
 
     assert by["broken_link"].severity == "error"
     assert by["broken_link"].items == ["L1 [missing_target] gone.md"]
@@ -1392,7 +1398,7 @@ async def test_contested_label_is_warn_not_broken_nor_dangling(tmp_path, monkeyp
     config.indexing.memory_dirs = [mem_dir]
 
     reports = _gather_reports(config=config, inspect_dirs=[mem_dir])
-    by = _findings_by_check([r for r in reports if r.path != "(unowned)"][0])
+    by = _findings_by_check([r for r in reports if not r.path.startswith("(")][0])
 
     assert by["broken_link"].items == ["L1 [missing_target] gone.md"]
     assert by["ambiguous_index_line"].severity == "warn"
@@ -1430,7 +1436,7 @@ def test_dangling_wikilink_is_info_never_error(tmp_path, monkeypatch):
     config.indexing.memory_dirs = [mem_dir]
 
     reports = _gather_reports(config=config, inspect_dirs=[mem_dir])
-    report = [r for r in reports if r.path != "(unowned)"][0]
+    report = [r for r in reports if not r.path.startswith("(")][0]
     by = _findings_by_check(report)
 
     dangling = by["dangling_wikilink"]
@@ -1480,7 +1486,9 @@ def test_wikilink_resolution_edges(tmp_path, monkeypatch):
     config.indexing.memory_dirs = [mem_dir]
 
     report = [
-        r for r in _gather_reports(config=config, inspect_dirs=[mem_dir]) if r.path != "(unowned)"
+        r
+        for r in _gather_reports(config=config, inspect_dirs=[mem_dir])
+        if not r.path.startswith("(")
     ][0]
     by = _findings_by_check(report)
 
@@ -1517,7 +1525,7 @@ async def test_unread_pointer_is_reported_beside_a_good_link(tmp_path, monkeypat
     config.indexing.memory_dirs = [mem_dir]
 
     reports = _gather_reports(config=config, inspect_dirs=[mem_dir])
-    by = _findings_by_check([r for r in reports if r.path != "(unowned)"][0])
+    by = _findings_by_check([r for r in reports if not r.path.startswith("(")][0])
 
     assert by["ambiguous_index_line"].severity == "warn"
     assert "[B](b.md" in by["ambiguous_index_line"].items[0]
@@ -1547,7 +1555,7 @@ async def test_unresolvable_target_feeds_neither_conclusion(tmp_path, monkeypatc
     config.indexing.memory_dirs = [mem_dir]
 
     reports = _gather_reports(config=config, inspect_dirs=[mem_dir])
-    report = [r for r in reports if r.path != "(unowned)"][0]
+    report = [r for r in reports if not r.path.startswith("(")][0]
     by = _findings_by_check(report)
 
     assert by["ambiguous_index_line"].severity == "warn"
@@ -1588,7 +1596,7 @@ async def test_clean_dir_has_no_findings(tmp_path, monkeypatch):
         await backend.close()
 
     reports = _gather_reports(config=config, inspect_dirs=[mem_dir])
-    dir_reports = [r for r in reports if r.path != "(unowned)"]
+    dir_reports = [r for r in reports if not r.path.startswith("(")]
     assert len(dir_reports) == 1
     assert dir_reports[0].findings == []
 

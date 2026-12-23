@@ -521,6 +521,27 @@ async def test_empty_partial_stamp_is_not_adopted(tmp_path, provider, model):
     assert "chunks_vec" not in _tables(db_path)
 
 
+@pytest.mark.parametrize("model", ["", " "])
+async def test_incomplete_configured_embedding_is_not_adopted(tmp_path, model):
+    db_path = tmp_path / "m.db"
+    await _stamp_dim0(db_path)
+    with sqlite3.connect(db_path) as db:
+        db.execute(
+            "INSERT INTO _memtomem_meta VALUES (?, ?)",
+            ("embedding_model", "model-a"),
+        )
+
+    before = _meta(db_path)
+    cfg = _config(db_path, dimension=8, model=model)
+    cfg.embedding.provider = "openai"
+    storage = create_storage(cfg)
+    with pytest.raises(EmbeddingDimensionMismatchError):
+        await storage.initialize()
+
+    assert _meta(db_path) == before
+    assert "chunks_vec" not in _tables(db_path)
+
+
 async def test_empty_store_without_identity_rows_still_adopts(tmp_path):
     db_path = tmp_path / "m.db"
     await _stamp_dim0(db_path)

@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, cast
 from uuid import UUID
 
-from memtomem.errors import RetryableError, StorageError
+from memtomem.errors import IndexingError, RetryableError, StorageError
 from memtomem.indexing.engine import StoredSourceRead, read_stored_source
 from memtomem.models import ORIGIN_CONSOLIDATION_POLICY
 from memtomem.search.dedup import DIFFERING_FIELDS, differing_fields, parse_scan_cursor
@@ -29,8 +29,9 @@ from memtomem.storage.sqlite_backend import SqliteBackend
 from memtomem.storage.sqlite_errors import is_writer_busy
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 
+    from memtomem.indexing.engine import IndexEngine
     from memtomem.models import Chunk, ChunkTopology
     from memtomem.search.dedup import DedupCandidate, DedupCoverage
 
@@ -439,14 +440,14 @@ _WRITER_BUSY = "the store's writer is busy; no lines were removed. Retry."
 
 
 @asynccontextmanager
-async def _busy_is_retryable() -> AsyncIterator[None]:
+async def _busy_is_retryable(message: str = _WRITER_BUSY) -> AsyncIterator[None]:
     """A busy writer refuses retryably, worded for this tool rather than ``mem_delete``."""
     try:
         yield
     except StorageError as exc:
         if not is_writer_busy(exc):
             raise
-        raise RetryableError(_WRITER_BUSY) from exc
+        raise RetryableError(message) from exc
 
 
 def _refusal(role: str, key: str, problem: str, remedy: str) -> str:
@@ -482,14 +483,93 @@ def _read_members(keys: list[tuple[str, str]]) -> list[StoredSourceRead] | str:
     return reads
 
 
-async def _check_pair(app: AppContext, keep_uuid: UUID, keep_id: str, removed: Chunk) -> str | None:
-    """Refuse unless both members' files and rows still match their index receipts.
+def _raw_frontmatter(text: str) -> str:
+    from memtomem.chunking.markdown import leading_frontmatter
 
-    Runs under the removed file's locks (``_delete_chunk``'s precheck). The kept
-    file is read, not locked: a change to it after this check is not seen. The
-    files, holds, receipts and rows are all read inside one writer transaction,
-    so no commit lands between them and the check describes one moment. The
-    file reads run in a thread, as other awaits inside a transaction do.
+    # The chunker resolves wikilinks, including aliases in frontmatter. Take
+    # only the line count from it, so the original targets still participate.
+    span = leading_frontmatter(text)
+    return "".join(text.splitlines(keepends=True)[: len(span.splitlines())]) if span else ""
+
+
+def _same_survivor(before: Chunk, after: Chunk, removed: Chunk) -> bool:
+    """Compare the stored row with a fresh chunk, allowing only the line shift.
+
+    Namespace and project placement are assigned after chunking. File context
+    includes the outline itself and isn't stored on the row.
+    """
+    a, b, cut = before.metadata, after.metadata, removed.metadata
+    shift = cut.end_line - cut.start_line + 1 if a.start_line > cut.end_line else 0
+    return (
+        a.start_line - shift == b.start_line
+        and a.end_line - shift == b.end_line
+        and a.source_span_hash == b.source_span_hash
+        and before.content == after.content
+        and a.heading_hierarchy == b.heading_hierarchy
+        and a.retrieval_context == b.retrieval_context
+        and a.chunk_type == b.chunk_type
+        and a.language == b.language
+        and a.overlap_before == b.overlap_before
+        and a.overlap_after == b.overlap_after
+        and a.tags == b.tags
+        and a.valid_from_unix == b.valid_from_unix
+        and a.valid_to_unix == b.valid_to_unix
+        and a.source_read_only == b.source_read_only
+    )
+
+
+def _removal_problem(
+    engine: IndexEngine, removed: Chunk, kept: Chunk, text: str, keeper_text: str, rows: list[Chunk]
+) -> str | None:
+    """Check the receipt snapshots without opening either file again (#3424)."""
+    from memtomem.chunking.markdown import MARKDOWN_EXTENSIONS
+    from memtomem.tools.memory_writer import without_lines
+
+    a, b = removed.metadata, kept.metadata
+    if not any(
+        row.id == removed.id and row.metadata == a and row.content == removed.content
+        for row in rows
+    ):
+        return "the removed member changed during the check"
+    if any(m.source_file.suffix.lower() not in MARKDOWN_EXTENSIONS for m in (a, b)):
+        return "both members must be Markdown"
+    if removed.content != kept.content:
+        return "the members have different content"
+    differences = differing_fields(a, b)
+    if differences:
+        return "the members differ in " + ", ".join(differences)
+    if a.retrieval_context != b.retrieval_context:
+        return "the members have different retrieval context"
+    if not a.source_span_hash or a.source_span_hash != b.source_span_hash:
+        return "the original source lines cannot be matched"
+    frontmatter = _raw_frontmatter(text)
+    if frontmatter != _raw_frontmatter(keeper_text):
+        return "the files have different frontmatter"
+    # Reference definitions can supply targets outside their chunk. The
+    # chunker leaves uses like [route] unchanged even if their target vanishes.
+    if "]:" in text or "]:" in keeper_text:
+        return "a file may contain a Markdown reference definition"
+
+    preview = without_lines(text.splitlines(), a.start_line, a.end_line, text.endswith("\n"))
+    if preview.strip() and _raw_frontmatter(preview) != frontmatter:
+        return "removal would change the file's frontmatter"
+    after = engine.chunk_content(a.source_file, preview)
+    before = [row for row in rows if row.id != removed.id]
+    if len(before) != len(after) or any(
+        not _same_survivor(old, new, removed) for old, new in zip(before, after, strict=True)
+    ):
+        return "removal would change another chunk in the file"
+    return None
+
+
+async def _check_pair(
+    app: AppContext, keep_uuid: UUID, keep_id: str, removed: Chunk
+) -> str | Callable[[], Awaitable[None]]:
+    """Return a refusal or the check to run after removing the lines (#3425).
+
+    Both checks run under the removed file's locks. Each reads files, holds,
+    receipts and rows in one writer transaction. The keeper has no file lock,
+    and a DB-only writer would not take one anyway.
     """
     from memtomem.indexing.source_receipt import receipt_as_stored, state_as_stored
     from memtomem.storage.base import WRITER_WAIT_S
@@ -501,10 +581,8 @@ async def _check_pair(app: AppContext, keep_uuid: UUID, keep_id: str, removed: C
         return f"Error: chunk {keep_id} not found."
     if await asyncio.to_thread(_one_file, removed, keeper):
         return _same_file_refusal(removed, keeper)
-    keys = [
-        ("removed", str(removed.metadata.source_file)),
-        ("kept", str(keeper.metadata.source_file)),
-    ]
+    kept_key = str(keeper.metadata.source_file)
+    keys = [("removed", str(removed.metadata.source_file)), ("kept", kept_key)]
     indexing = app.config.indexing
     # Under either setting an index pass records no receipt, so reindexing
     # cannot clear any refusal that compares against one.
@@ -520,7 +598,7 @@ async def _check_pair(app: AppContext, keep_uuid: UUID, keep_id: str, removed: C
         current = await app.storage.get_chunk(keep_uuid, exclude_withheld=True, read_writer=True)
         if current is None or not in_boundary(current, boundary):
             return f"Error: chunk {keep_id} not found."
-        if str(current.metadata.source_file) != keys[1][1]:
+        if str(current.metadata.source_file) != kept_key:
             raise RetryableError(
                 "the kept member moved while it was checked; no lines were removed. Retry."
             )
@@ -554,7 +632,50 @@ async def _check_pair(app: AppContext, keep_uuid: UUID, keep_id: str, removed: C
                 return _refusal(
                     role, key, "has stored rows that differ from its last index", receipt_remedy
                 )
-    return None
+            if role == "kept":
+                kept_read, kept_receipt, kept_rows = read, receipt, rows
+        original = await storage.list_chunks_by_source(
+            removed.metadata.source_file, limit=None, as_stored=True
+        )
+    # Chunk the snapshot off the event loop, outside the writer transaction.
+    problem = await asyncio.to_thread(
+        _removal_problem,
+        app.index_engine,
+        removed,
+        current,
+        reads[0]["text"],
+        reads[1]["text"],
+        original,
+    )
+    if problem:
+        return (
+            f"Error: mem_dedup_remove refused: {problem}; no lines were removed. "
+            "Review both files and edit the source manually if needed."
+        )
+
+    async def recheck() -> None:
+        # A plain index pass can certify a different file under the same key
+        # and chunk ID. Compare against what we approved, not just what is
+        # certified now. Never follow a moved keeper to a new key.
+        busy = "the store's writer is busy during the kept member recheck."
+        async with _busy_is_retryable(busy), storage.transaction(wait=WRITER_WAIT_S):
+            db = storage._get_db()
+            current = await storage.get_chunk(keep_uuid, exclude_withheld=True, read_writer=True)
+            if (
+                current is None
+                or not in_boundary(current, boundary)
+                or str(current.metadata.source_file) != kept_key
+                or await storage.is_source_held(Path(kept_key))
+                or await asyncio.to_thread(_read_members, [("kept", kept_key)]) != [kept_read]
+                or receipt_as_stored(db, kept_key) != kept_receipt
+                or state_as_stored(db, kept_key, dimension) != kept_rows
+            ):
+                raise IndexingError(
+                    "the kept member changed or could not be verified during removal. "
+                    "Check both files and run mem_dedup_scan again."
+                )
+
+    return recheck
 
 
 def _one_file(a: Chunk, b: Chunk) -> bool:
@@ -597,8 +718,13 @@ async def mem_dedup_remove(
     last indexed, the two are in different files, and neither file has another
     hard-linked name, and both files have an index receipt marked by the version
     that wrote it. A member whose file is missing is refused.
-    It does not judge whether the two say the same thing: read both first. A change
-    to the kept file after the check is not seen.
+    Both must be Markdown with matching content, source lines, headings, tags,
+    validity, namespace, scope, project root, retrieval context and frontmatter.
+    Refuses if either file contains ]: (a possible reference definition) or if
+    a preview changes another chunk. Read both files first: these checks cannot
+    prove equivalent meaning. The kept member is checked again just after the
+    write, and a failed recheck triggers rollback. The kept file is unlocked and
+    can change after the recheck.
 
     Args:
         remove_id: UUID of the chunk whose lines are removed
@@ -629,7 +755,7 @@ async def mem_dedup_remove(
     ):
         return _same_file_refusal(removed, keeper)
 
-    async def precheck(chunk: Chunk) -> str | None:
+    async def precheck(chunk: Chunk) -> str | Callable[[], Awaitable[None]]:
         return await _check_pair(app, keep_uuid, keep_id, chunk)
 
     return await _delete_chunk(
