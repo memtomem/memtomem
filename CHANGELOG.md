@@ -180,6 +180,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   otherwise refuses before registering. A linked worktree, whose `.git` is a file, still
   registers.
 
+- **Text from `config.json` is escaped in the loader warnings and in the `mm init` summary (#4357).**
+  A newline or control character in a value reached the terminal as it was, so it could forge an
+  output line or send a terminal control sequence. The warnings about a rejected or unknown
+  setting, and the reset, preserved-settings, embedding-reset and remote-endpoint notices of
+  `mm init`, now show such characters as escapes, as `mm config show` does. The file is not changed.
+
+- **`mm init` no longer prints API keys and other secrets from an existing `config.json` (#4368).**
+  The "Preserved from existing config" list showed values such as `llm.api_key` and
+  `webhook.secret` in plain text, and `--fresh` showed `session_trace.langfuse_secret_key` while
+  dropping it. They are now shown as `***`. `--fresh` also keeps the Langfuse keys and host, as it
+  keeps the other credentials and endpoints. If the output of an earlier `mm init` run was saved
+  or shared, for example in a CI log, replace the keys it shows.
+
 ### Security
 
 - Recorded one OSV exception, until 2027-01-20, for pillow 13.0.0

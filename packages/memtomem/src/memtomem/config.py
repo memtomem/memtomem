@@ -2941,8 +2941,15 @@ def _apply_override_snapshot(
     from memtomem.errors import ConfigError
 
     _log = logging.getLogger(__name__)
-    _warn = _log.warning if report else _ignore_config_message
     _debug = _log.debug if report else _ignore_config_message
+
+    def _warn(msg: str, *args: object) -> None:
+        if report:
+            # Keys, values and validator messages come from the file, so the
+            # record is display text. Format first so %r keeps its existing
+            # representation semantics, as the config.d loader does.
+            _log.warning("%s", scrub_text(msg % args))
+
     path = snapshot.path
     if not snapshot.exists:
         return False
