@@ -1714,6 +1714,30 @@ class TestConfigFallback:
         assert result.exit_code == 0, result.output
         assert f"config unreadable, using defaults: {named}" in result.output
         assert "Removed:" in result.output
+        assert not (state / "memtomem.db").exists()
+
+    @pytest.mark.skipif(
+        os.name == "nt" or getattr(os, "geteuid", lambda: 1)() == 0,
+        reason="needs POSIX permissions that apply to this user",
+    )
+    def test_says_so_for_a_fragment_it_may_not_reach(self, home, monkeypatch):
+        """Python 3.14's probes answer ``False`` there, so the loader passes it by."""
+        custom, default = self._two_stores(home)
+        closed = home / ".memtomem" / "config.d"
+        # The 3.14 answers on every version, so the test does not depend on it.
+        monkeypatch.setattr(Path, "is_file", lambda self, **_: os.path.isfile(self))
+        monkeypatch.setattr(Path, "is_symlink", lambda self: os.path.islink(self))
+        monkeypatch.setattr(Path, "exists", lambda self, **_: os.path.exists(self))
+        closed.chmod(0o400)  # the names can be listed, the files cannot be reached
+        try:
+            result = CliRunner().invoke(cli, ["uninstall", "-y", "--keep-config"])
+        finally:
+            closed.chmod(0o700)
+
+        assert result.exit_code == 0, result.output
+        assert "using defaults: config.d/10.json: may not be read" in result.output
+        assert not default.exists()
+        assert custom.read_bytes() == b"sqlite-fake"
 
     @staticmethod
     def _two_stores(home) -> tuple[Path, Path]:

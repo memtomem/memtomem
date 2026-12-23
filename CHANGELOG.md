@@ -66,8 +66,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   read (#4389).** With a `config.json` or `config.d` file that was not valid JSON, or whose `storage`
   section was rejected, or that was a link to a missing file, the reset fell back to `~/.memtomem/memtomem.db`, deleted what it held and
   reported success. It now refuses and names the file; `--yes` and `--force` do not override that.
-  A path set in `MEMTOMEM_STORAGE__SQLITE_PATH` is not affected. `mm uninstall` still falls back to
-  the default path, so that it works with a broken config, but it now says so in these cases too.
+  A config file it may not read refuses the same way, where the reset ended in a traceback or, on
+  Python 3.14, went on to the default store. When `MEMTOMEM_STORAGE__SQLITE_PATH` sets the path the
+  files do not decide it, and the reset runs; it refuses if that variable is set but the path in
+  effect is not its value, as with `MEMTOMEM_STORAGE=null`. `mm uninstall` still works with a
+  broken config: it uses the path the usable part names, or else the default one, and now prints a
+  warning in these cases.
 - **Saving a setting no longer overwrites a broken `config.json` (#4339).** `mm config set`, the MCP
   `mem_config` tool and the Web UI replaced a file that was unreadable or not valid JSON with only the
   changed settings, dropped a section whose value was not an object, and failed with a traceback

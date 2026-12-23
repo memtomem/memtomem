@@ -417,6 +417,7 @@ def _backup_db(db_path: Path) -> Path:
 async def _run(
     yes: bool, *, backup: bool = False, force: bool = False, as_json: bool = False
 ) -> None:
+    from memtomem._file_access import inaccessible_path_message
     from memtomem._runtime_paths import scrub_text
     from memtomem._store_identity import is_file_uri_target
     from memtomem.config import (
@@ -426,27 +427,37 @@ async def _run(
         load_config_overrides,
         unknown_store_reasons,
     )
-    from memtomem.errors import ConfigPathAccessError
     from memtomem.storage.sqlite_backend import FILE_URI_STORE_REFUSAL, SqliteBackend
 
     cfg = Mem2MemConfig()
-    # A config file that may not be read is not a missing one, and that is what
-    # the plain probes take it for on Python 3.14. When the environment names
-    # the store the files do not decide it, so they are read as before.
-    by_file = env_var_owning("storage", "sqlite_path") is None
+    owner = env_var_owning("storage", "sqlite_path")
+    # The loaders leave the path to that variable, so it has to be where the
+    # path came from: ``MEMTOMEM_STORAGE=null`` makes the settings drop
+    # ``MEMTOMEM_STORAGE__SQLITE_PATH``, and the default path is in effect.
+    # Read before the files are applied: a section they rebuild no longer
+    # shows which of its values the environment set.
+    if owner is not None and "sqlite_path" not in cfg.storage.model_fields_set:
+        _refuse(
+            f"Reset refused; nothing was deleted. {owner} is set, but the database path in "
+            "effect does not come from it, so the database to reset is not known.",
+            "Check that variable and MEMTOMEM_STORAGE, then retry.",
+            as_json=as_json,
+        )
     try:
-        load_config_d(cfg, require_access=by_file)
+        load_config_d(cfg)
         # migrate=False: reset only needs the db path here — the auto-discover
         # migration would rewrite config.json (and create its lock sidecar) on a
         # read-only lookup, per feedback_doctor_no_migration_loader. The backend
         # construction below still applies the same storage config.
-        load_config_overrides(cfg, migrate=False, require_access=by_file)
-    except ConfigPathAccessError as exc:
+        load_config_overrides(cfg, migrate=False)
+    except PermissionError as exc:
+        # A probe or a directory listing that was denied. Up to Python 3.13 the
+        # probes raise; from 3.14 they answer "not there", and the entry is
+        # found by ``unknown_store_reasons`` below.
         _refuse(
-            "Reset refused; nothing was deleted. Part of the config may not be read, so the "
-            "database it names is not known.",
+            "Reset refused; nothing was deleted. Part of the config may not be read.",
             "Restore access to that path, then retry.",
-            cause=scrub_text(str(exc)),
+            cause=scrub_text(inaccessible_path_message(exc.filename)),
             as_json=as_json,
         )
     unknown = unknown_store_reasons(cfg)
@@ -456,7 +467,7 @@ async def _run(
         _refuse(
             "Reset refused; nothing was deleted. Part of the config could not be used, so the "
             f"database it names is not known: {'; '.join(unknown)}.",
-            "Fix what is named here, then retry.",
+            "Fix each file named here, then retry.",
             as_json=as_json,
         )
     db_path = Path(cfg.storage.sqlite_path).expanduser()

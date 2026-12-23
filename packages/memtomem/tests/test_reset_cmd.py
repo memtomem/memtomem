@@ -127,6 +127,32 @@ def _init_and_index(home: Path, runner: CliRunner) -> Path:
     return home / ".memtomem" / "memtomem.db"
 
 
+def _probe_like(monkeypatch, answer: str) -> None:
+    """Make ``Path`` probes treat a denied path as one Python line does.
+
+    ``raise`` is the answer up to 3.13, ``say-no`` the one from 3.14, so a test
+    can cover both whichever version runs it.
+    """
+    import stat
+
+    if answer == "say-no":
+        monkeypatch.setattr(Path, "is_file", lambda self, **_: os.path.isfile(self))
+        monkeypatch.setattr(Path, "is_symlink", lambda self: os.path.islink(self))
+        monkeypatch.setattr(Path, "exists", lambda self, **_: os.path.exists(self))
+        return
+
+    def mode_of(path: Path) -> int | None:
+        try:
+            return os.stat(path).st_mode
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+
+    monkeypatch.setattr(Path, "exists", lambda self, **_: mode_of(self) is not None)
+    monkeypatch.setattr(
+        Path, "is_file", lambda self, **_: (m := mode_of(self)) is not None and stat.S_ISREG(m)
+    )
+
+
 def _count(db_path: Path, table: str) -> int:
     conn = sqlite3.connect(db_path)
     try:
@@ -260,9 +286,12 @@ class TestResetUnknownStore:
         reason="needs POSIX permissions that apply to this user",
     )
     @pytest.mark.requires_symlinks
+    @pytest.mark.parametrize("probes", ["raise", "say-no"])
     @pytest.mark.parametrize("layer", ["config.json", "config.d"])
-    def test_a_file_that_may_not_be_read_is_not_a_missing_file(self, home, monkeypatch, layer):
-        """Python 3.14's ``Path.exists()`` and ``is_file()`` answer ``False`` for these."""
+    def test_a_file_that_may_not_be_read_is_not_a_missing_file(
+        self, home, monkeypatch, layer, probes
+    ):
+        """Up to Python 3.13 the probes raise for these; from 3.14 they answer ``False``."""
         _patch_liveness(monkeypatch)
         runner = CliRunner()
         db_path = _init_and_index(home, runner)
@@ -281,6 +310,7 @@ class TestResetUnknownStore:
             closed.mkdir()
             (closed / "10.json").write_text(named, encoding="utf-8")
             mode = 0o400  # the names can be listed, the files cannot be reached
+        _probe_like(monkeypatch, probes)
         closed.chmod(mode)
         try:
             result = runner.invoke(cli, ["reset", "--yes", "--force", "--json"])
@@ -291,7 +321,6 @@ class TestResetUnknownStore:
         answer = json.loads(result.stdout)
         assert answer["ok"] is False
         assert "may not be read" in answer["reason"]
-        assert "Path is not accessible" in answer["reason"]
         assert _count(db_path, "chunks") == before
 
     @pytest.mark.requires_symlinks
@@ -309,15 +338,13 @@ class TestResetUnknownStore:
         assert _count(db_path, "chunks") == 0
 
     def test_the_refusal_escapes_the_path_it_names(self, home, monkeypatch):
-        from memtomem.errors import ConfigPathAccessError
-
         _patch_liveness(monkeypatch)
         runner = CliRunner()
         db_path = _init_and_index(home, runner)
         before = _count(db_path, "chunks")
 
         def _denied(_cfg, **_kwargs):
-            raise ConfigPathAccessError("Path is not accessible: /x/\x1b[2Jconfig.d")
+            raise PermissionError(13, "Permission denied", "/x/\x1b[2Jconfig.d")
 
         monkeypatch.setattr("memtomem.config.load_config_d", _denied)
 
@@ -346,7 +373,61 @@ class TestResetUnknownStore:
 
         assert result.exit_code == 1, result.output
         reason = json.loads(result.stdout)["reason"]
-        assert "MEMTOMEM_STORAGE__SQLITE_PATH is set, but the path in effect" in reason
+        assert "MEMTOMEM_STORAGE__SQLITE_PATH is set, but the database path in effect" in reason
+        assert _count(default, "chunks") == before
+        assert _count(other, "chunks") == before
+
+    @pytest.mark.parametrize("layer", ["config.json", "config.d"])
+    def test_a_variable_that_names_the_default_store_names_it(self, home, monkeypatch, layer):
+        """A file that sets another storage key rebuilds the section; the path is still the variable's."""
+        _patch_liveness(monkeypatch)
+        runner = CliRunner()
+        default = _init_and_index(home, runner)
+        assert _count(default, "chunks") >= 1
+        state = default.parent
+        if layer == "config.json":
+            config = json.loads((state / "config.json").read_text(encoding="utf-8"))
+            config.setdefault("storage", {})["backend"] = "sqlite"
+            (state / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        else:
+            (state / "config.d").mkdir()
+            (state / "config.d" / "10.json").write_text(
+                '{"storage": {"collection_name": "memories2"}}', encoding="utf-8"
+            )
+        monkeypatch.setenv("MEMTOMEM_STORAGE__SQLITE_PATH", "~/.memtomem/memtomem.db")
+
+        result = runner.invoke(cli, ["reset", "--yes"])
+
+        assert result.exit_code == 0, result.output
+        assert _count(default, "chunks") == 0
+
+    @pytest.mark.skipif(
+        os.name == "nt" or getattr(os, "geteuid", lambda: 1)() == 0,
+        reason="needs POSIX permissions that apply to this user",
+    )
+    def test_a_config_d_that_may_not_be_listed_refuses_in_words(self, home, monkeypatch):
+        """With the store named by the environment: the rest of the config is not known."""
+        import shutil
+
+        _patch_liveness(monkeypatch)
+        runner = CliRunner()
+        default = _init_and_index(home, runner)
+        before = _count(default, "chunks")
+        other = home / "other.db"
+        shutil.copy(default, other)
+        closed = default.parent / "config.d"
+        closed.mkdir()
+        monkeypatch.setenv("MEMTOMEM_STORAGE__SQLITE_PATH", str(other))
+        closed.chmod(0)
+        try:
+            result = runner.invoke(cli, ["reset", "--yes", "--json"])
+        finally:
+            closed.chmod(0o700)
+
+        assert result.exit_code == 1, result.output
+        reason = json.loads(result.stdout)["reason"]
+        assert "Part of the config may not be read." in reason
+        assert "Path is not accessible" in reason
         assert _count(default, "chunks") == before
         assert _count(other, "chunks") == before
 

@@ -2381,6 +2381,23 @@ def incomplete_embedding_identity_reason(config: object) -> str | None:
     return scrub_text(f"Missing embedding.model for provider {provider!r}.")
 
 
+def _unseen_entry_reason(entry: Path) -> str | None:
+    """Why the loaders saw no file at *entry* although something is there.
+
+    They take a link whose target is missing for a missing file, and on Python
+    3.14 a file they may not reach as well. ``lstat`` answers the same on
+    every version.
+    """
+    try:
+        if not stat.S_ISLNK(os.lstat(entry).st_mode):
+            return None
+        return None if stat_if_present(entry) is not None else "a link to a file that is missing"
+    except PermissionError:
+        return "may not be read"
+    except OSError:
+        return None
+
+
 def unknown_store_reasons(config: object) -> list[str]:
     """Why ``storage.sqlite_path`` may not be the path the user configured.
 
@@ -2389,27 +2406,19 @@ def unknown_store_reasons(config: object) -> list[str]:
     path, so a command that deletes a store must not take it for the user's. Empty
     when an environment variable sets the path, since that one wins over the files.
     """
-    owner = env_var_owning("storage", "sqlite_path")
-    if owner:
-        # The loaders leave the path to the variable, so it has to be where the
-        # path came from. ``MEMTOMEM_STORAGE=null`` makes the settings drop
-        # ``MEMTOMEM_STORAGE__SQLITE_PATH``, and the default path is in effect.
-        storage = getattr(config, "storage", None)
-        if storage is not None and "sqlite_path" not in storage.model_fields_set:
-            return [f"{owner} is set, but the path in effect does not come from it"]
+    if env_var_owning("storage", "sqlite_path"):
         return []
-    # The loaders take a link whose target is missing for a missing file.
     fragments = _config_d_path()
     entries = [("", _override_path()), ("", fragments)]
     if fragments.is_dir():
         # The names the fragment loader would read, labelled as its diagnostics are.
         entries += [("config.d/", p) for p in sorted(fragments.iterdir()) if p.suffix == ".json"]
-    broken = [
-        scrub_text(f"{layer}{entry.name}: a link to a file that is missing")
+    unseen = [
+        scrub_text(f"{layer}{entry.name}: {reason}")
         for layer, entry in entries
-        if entry.is_symlink() and not entry.exists()
+        if (reason := _unseen_entry_reason(entry)) is not None
     ]
-    return [*_rejected_sections(config, "storage"), *broken]
+    return [*_rejected_sections(config, "storage"), *unseen]
 
 
 def embedding_reset_refusal(config: object, *, after_fix: str) -> str | None:
