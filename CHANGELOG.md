@@ -62,6 +62,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **`mm init` recovers from a `config.json` it cannot use (#4364).** A file that is not UTF-8, or
+  whose top level is not an object, ended the wizard in a traceback. It is now treated like invalid
+  JSON: the file is backed up, the reason is shown, and the settings start from empty. A section
+  that init writes and that is not an object, such as `"embedding": 5`, was replaced without a
+  backup or ended in a traceback; it now gets one, as do `namespace.rules` that are not a list of
+  objects when provider rules are added to them. When the backup cannot be made, init stops and
+  leaves `config.json` as it is, for invalid JSON too, where it used to go on and replace the file.
 - **Saving a setting no longer overwrites a broken `config.json` (#4339).** `mm config set`, the MCP
   `mem_config` tool and the Web UI replaced a file that was unreadable or not valid JSON with only the
   changed settings, dropped a section whose value was not an object, and failed with a traceback
