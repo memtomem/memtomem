@@ -48,10 +48,25 @@ model.
    | `tools` | The tool mode and the extra tool names, from the environment the process was started with (before `.env`) |
    | `home` | `HOME`, which locates `config.json` |
    | `store` | The resolved store path |
-   | `install` | `sys.prefix`, the directory the package was loaded from, and its version |
+   | `install` | For an index install: the version, a digest of the package's `RECORD` rows, the base interpreter's path, the machine, and a digest of the names of all installed distributions. Otherwise: `sys.prefix`, the directory the package was loaded from, and its version |
 
-   Environment values travel only as digests; the other fields go to the daemon as they
-   are, over the socket of point 12. The reason shown for a session that did not join
+   Until #4393 `install` always compared the paths. uvx builds an environment at a new
+   path whenever any dependency resolves to another version, which happened on 34 of 42
+   consecutive days when `memtomem[onnx]` 0.8.0 was resolved for each, so a running
+   daemon soon turned every new session away. An install is compared by its contents only
+   when its metadata confirms it: one `memtomem` distribution, which is the one loaded, no
+   `direct_url.json`, a hash for every recorded file, and no `PYTHONPATH`. Any doubt
+   compares the paths, which can only turn a session away. The names of all distributions
+   are compared rather than a list of the ones that matter, because an optional package
+   memtomem does not declare (`sentence-transformers`) changes what the daemon can do.
+
+   Dependency versions are not compared, since the daemon serves every request with its
+   own. The bridge sends a digest of them beside the fields, and `mem_status` tells a
+   session whose digest differs from the daemon's. The cost is that a dependency fix
+   reaches joined sessions only after the daemon restarts.
+
+   Environment values, the recorded files and the distributions travel only as digests;
+   the other fields go to the daemon as they are, over the socket of point 12. The reason shown for a session that did not join
    names the fields that differ and, for `env`, the variables, never a value.
 4. **The name asserts the rest.** Proxy and TLS variables, `FASTEMBED_CACHE_PATH` and the
    Hugging Face variables are not compared. Giving two sessions one name says they want

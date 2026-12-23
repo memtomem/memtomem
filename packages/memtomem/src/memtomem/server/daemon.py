@@ -37,6 +37,7 @@ import itertools
 import json
 import logging
 import os
+import re
 import socket
 import struct
 import sys
@@ -144,6 +145,8 @@ class PreambleError(ValueError):
 class Preamble:
     cwd: Path
     fields: dict[str, Any]
+    # The client's :func:`memtomem._admission.dependency_digest`, if it sent one.
+    dependencies: str | None = None
 
 
 def parse_preamble(line: bytes) -> Preamble:
@@ -175,8 +178,12 @@ def parse_preamble(line: bytes) -> Preamble:
     fields = payload.get("admission")
     if (reason := malformed(fields)) is not None:
         raise PreambleError(reason)
+    # Advisory, so anything but a digest counts as not sent.
+    digest = payload.get("dependencies")
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        digest = None
     # ``malformed`` answers ``None`` for a dict only.
-    return Preamble(resolved, cast("dict[str, Any]", fields))
+    return Preamble(resolved, cast("dict[str, Any]", fields), digest)
 
 
 def _request_id(message: Any) -> object | None:
@@ -209,6 +216,9 @@ class _Connection:
     # error of the call that ended the daemon included, still reaches its client.
     pending: dict[object, int] = field(default_factory=dict)
     quiet: Any = None  # anyio.Event, set while ``pending`` is empty
+    # Whether the client's installed dependency versions are known to differ
+    # from this process's.
+    dependencies_differ: bool = False
 
 
 @dataclass(eq=False)
@@ -237,6 +247,8 @@ class Daemon:
     # This process's admission fields (:func:`memtomem._admission.local_fields`),
     # computed once at start; a joining bridge's must equal them.
     admission: dict[str, Any] = field(default_factory=dict)
+    # This process's :func:`memtomem._admission.dependency_digest`.
+    dependencies: str | None = None
     barrier: Any = None
     state: State = "starting"
     terminal_reason: str | None = None
@@ -415,7 +427,15 @@ class Daemon:
             if verdict != "accepted":
                 await stream.send(self._reply(verdict))
                 return
-            conn = _Connection(next(self._ids), stream, quiet=anyio.Event())
+            conn = _Connection(
+                next(self._ids),
+                stream,
+                quiet=anyio.Event(),
+                dependencies_differ=(
+                    None not in (self.dependencies, preamble.dependencies)
+                    and self.dependencies != preamble.dependencies
+                ),
+            )
             conn.quiet.set()
             self._connections[conn.id] = conn
             # Admitted only while ``accepting``, which holds only while the
@@ -464,7 +484,10 @@ class Daemon:
         from mcp.shared.message import SessionMessage
 
         from memtomem.server import mcp as server
-        from memtomem.server.lifespan import connection_client_cwd
+        from memtomem.server.lifespan import (
+            connection_client_cwd,
+            connection_dependencies_differ,
+        )
 
         read_w, read_s = create_context_streams[SessionMessage | Exception](0)
         write_s, write_r = create_context_streams[SessionMessage](0)
@@ -521,6 +544,7 @@ class Daemon:
         # ``Server.run`` enters the lifespan in this task, which is how the
         # connection's working directory reaches its context.
         token = connection_client_cwd.set(cwd)
+        differ_token = connection_dependencies_differ.set(conn.dependencies_differ)
         try:
             async with anyio.create_task_group() as tg:
                 tg.start_soon(reader)
@@ -528,6 +552,7 @@ class Daemon:
                 await low.run(read_s, write_s, low.create_initialization_options())
                 tg.cancel_scope.cancel()
         finally:
+            connection_dependencies_differ.reset(differ_token)
             connection_client_cwd.reset(token)
 
     async def _accept_loop(self, listener: Any, answering: Any) -> None:
@@ -824,7 +849,7 @@ def main(argv: list[str] | None = None) -> int:
     from memtomem._instance_registry import acquire_server_lifecycle_barrier
     from memtomem._runtime_paths import ensure_runtime_dir, server_pid_path
     import memtomem.server as server_package
-    from memtomem._admission import local_fields
+    from memtomem._admission import dependency_digest, local_fields
     from memtomem.config import refuse_relative_config_paths
     from memtomem.server import (
         _claim_store_pid_file,
@@ -865,6 +890,7 @@ def main(argv: list[str] | None = None) -> int:
         runtime_dir=runtime,
         sigterm_targets=targets,
         admission=admission,
+        dependencies=dependency_digest(),
         barrier=barrier,
     )
     if args.log_to_runtime:

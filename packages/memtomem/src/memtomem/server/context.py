@@ -183,6 +183,9 @@ class AppContext:
     # process working directory is the client's. Per connection, so
     # ``from_runtime_owner`` does not copy it.
     client_cwd: Path | None = field(default=None, init=False)
+    # Whether this connection's client has other dependency versions installed
+    # than the shared daemon serving it. Per connection, like ``client_cwd``.
+    dependencies_differ: bool = field(default=False, init=False)
     # Set only on a shared daemon's owner (``memtomem.server.daemon``). The store
     # the daemon resolved at start, which first initialization must still select
     # after rebuilding its config; and the daemon's notification for a failure

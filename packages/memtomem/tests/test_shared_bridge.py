@@ -50,6 +50,9 @@ def _fields(**overrides: object) -> dict:
         (_fields(home="/home/v"), ["home"]),
         (_fields(install=["/venv", "/other/memtomem", "1.0"]), ["install"]),
         (_fields(install=["/venv", "/venv/lib/memtomem", "1.1"]), ["install"]),
+        # The untagged list of 0.8.0 and earlier, against either form.
+        (_fields(install=["path", "/venv", "/venv/lib/memtomem", "1.0"]), ["install"]),
+        (_fields(install=["index", "1.0", "r", "/python", "arm64", "n"]), ["install"]),
         (_fields(store="/s/other.db"), ["store"]),
         (_fields(env=[["MEMTOMEM_A", "h9"], ["LANGFUSE_HOST", "h2"]]), ["env (MEMTOMEM_A)"]),
         (_fields(env=[["MEMTOMEM_A", "h1"]]), ["env (LANGFUSE_HOST)"]),
@@ -381,10 +384,11 @@ def test_retry_keeps_trying_until_the_deadline_without_spawning_under_a_held_loc
     responder = _Responder(fake_runtime / "daemon-t.sock", {"v": 2, "state": "retry"})
     try:
         with pytest.raises(bridge._Fallback, match="did not accept within 0.5 s"):
-            bridge._join("t", {})
+            bridge._join("t", {}, "a" * 64)
     finally:
         responder.close()
     assert len(responder.lines) > 1
+    assert {line["dependencies"] for line in responder.lines} == {"a" * 64}
 
 
 @posix_only
@@ -1042,6 +1046,36 @@ def test_a_session_that_differs_runs_standalone_and_says_why(benv: DaemonEnv) ->
     client = benv.connect().initialize()
     assert "t (pid %d, 1 connection(s))" % daemon_pid in client.tool("mem_status")
     assert daemon.poll() is None
+
+
+def _with_package(env_: DaemonEnv, version: str) -> str:
+    """The suite's ``PYTHONPATH`` plus a directory with one more distribution."""
+    site = env_.root / f"extra-{version}"
+    info = site / f"zz_demo-{version}.dist-info"
+    info.mkdir(parents=True)
+    (info / "METADATA").write_text(f"Name: zz-demo\nVersion: {version}\n", encoding="utf-8")
+    return os.pathsep.join([env_.env()["PYTHONPATH"], str(site)])
+
+
+@posix_only
+def test_only_the_session_with_other_dependency_versions_is_told(benv: DaemonEnv) -> None:
+    """Two real bridges on one daemon: both join, and one has another version installed."""
+    same = _with_package(benv, "1.0")
+    first = _bridge(benv, PYTHONPATH=same).initialize()
+    assert first.shared_line().startswith("t (pid ")
+    other = _bridge(benv, PYTHONPATH=_with_package(benv, "2.0")).initialize()
+    third = _bridge(benv, PYTHONPATH=same).initialize()
+
+    def status(bridge: Bridge) -> str:
+        reply = bridge.request("tools/call", {"name": "mem_status", "arguments": {}})
+        return reply["result"]["content"][0]["text"]
+
+    notice = "dependency versions differ from this session's install"
+    told = status(other)
+    assert ", 3 connection(s))" in told
+    assert notice in told and "`mm daemon stop t`" in told
+    assert notice not in status(first)
+    assert notice not in status(third)
 
 
 @posix_only

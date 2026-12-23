@@ -1280,6 +1280,43 @@ def test_mem_status_inside_a_daemon_names_it(denv: DaemonEnv) -> None:
     assert f"Shared daemon:   t (pid {proc.pid}, 1 connection(s))" in text
 
 
+@pytest.mark.parametrize(
+    "value, kept",
+    [
+        ("a" * 64, True),
+        ("A" * 64, False),
+        ("a" * 63, False),
+        ("a" * 64 + "\n", False),
+        (["a" * 64], False),
+        (None, False),
+    ],
+)
+def test_a_dependency_digest_of_another_shape_counts_as_not_sent(
+    tmp_path: Path, value: object, kept: bool
+) -> None:
+    import memtomem._admission as admission
+    import memtomem.server.daemon as daemon_mod
+
+    line = json.dumps(
+        {
+            "v": daemon_mod.PROTOCOL_VERSION,
+            "cwd": str(tmp_path),
+            "admission": dict.fromkeys(admission.FIELDS, ""),
+            "dependencies": value,
+        }
+    ).encode()
+
+    assert daemon_mod.parse_preamble(line).dependencies == (value if kept else None)
+
+
+def test_a_client_that_sends_no_dependency_digest_is_told_nothing(denv: DaemonEnv) -> None:
+    denv.start("t")
+    text = denv.connect().initialize().tool("mem_status")
+
+    assert "Shared daemon:" in text
+    assert "dependency versions differ" not in text
+
+
 def test_the_summary_is_published_only_while_the_daemon_serves(tmp_path: Path) -> None:
     import memtomem.server.daemon as daemon_mod
     from memtomem.server.context import shared_daemon_summary

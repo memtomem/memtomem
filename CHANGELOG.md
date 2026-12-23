@@ -83,6 +83,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **A dependency release no longer keeps new uvx sessions out of a running shared daemon (#4393).**
+  uvx builds an environment at a new path when any dependency resolves to another version, and
+  `--shared` compared that path, so new sessions ran standalone until the daemon was restarted. Two
+  installs from a package index now match when the memtomem version and files, the Python
+  installation, the CPU architecture and the names of the installed packages are equal. Editable
+  and local installs, and any with `PYTHONPATH` set, are still compared by path. A joined session
+  uses the daemon's dependency versions, and `mem_status` says so when its own differ; a
+  dependency fix reaches it after `mm daemon stop NAME`. A daemon from an earlier release is not
+  joined, as with every upgrade.
+
 - **Logs and errors name a provider or webhook by its host, not by its whole URL.** With INFO
   logging on, each answered request wrote the full configured URL to the log of `mm` and of the
   servers, and a failed embedding put it into the output of `mm index` and the reply of

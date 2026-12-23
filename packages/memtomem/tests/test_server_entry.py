@@ -121,6 +121,34 @@ def test_the_bridge_before_and_around_connecting_does_not_import_the_server(
     assert result["heavy"] == []
 
 
+def test_an_index_install_and_its_digests_do_not_import_the_server(tmp_path: Path) -> None:
+    """The suite runs from a checkout, so the index form is built here."""
+    site = tmp_path / "site"
+    info = site / "memtomem-1.0.dist-info"
+    info.mkdir(parents=True)
+    (site / "memtomem").mkdir()
+    (info / "METADATA").write_text("Name: memtomem\nVersion: 1.0\n", encoding="utf-8")
+    (info / "RECORD").write_text("memtomem/__init__.py,sha256=a,1\n", encoding="utf-8")
+    result = _run(
+        f"""
+        import importlib.metadata, os
+        from pathlib import Path
+        from memtomem import _admission
+
+        os.environ.pop("PYTHONPATH", None)
+        site = Path({str(site)!r})
+        found = importlib.metadata.distributions(path=[str(site)])
+        field = _admission.index_install(
+            _admission.take_inventory(found), package_dir=site / "memtomem", version="1.0"
+        )
+        assert field is not None and field[0] == "index"
+        assert _admission.dependency_digest() is not None
+        """,
+        tmp_path,
+    )
+    assert result["heavy"] == []
+
+
 def test_loading_a_dotenv_does_not_import_the_server(tmp_path: Path) -> None:
     """The enabled path, parsing included, against a scratch ``.env`` only."""
     dotenv_file = tmp_path / "scratch.env"

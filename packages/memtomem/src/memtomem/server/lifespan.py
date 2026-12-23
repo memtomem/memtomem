@@ -57,6 +57,12 @@ connection_client_cwd: contextvars.ContextVar[Path | None] = contextvars.Context
     "memtomem_connection_client_cwd", default=None
 )
 
+# Whether that client's installed dependency versions differ from the daemon's.
+# Set and read in the same places.
+connection_dependencies_differ: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "memtomem_connection_dependencies_differ", default=False
+)
+
 
 def _runtime_state(server: object) -> _ServerRuntimeState:
     key = id(server)
@@ -277,6 +283,7 @@ async def app_lifespan(_server: MCPServer[AppContext]) -> AsyncIterator[AppConte
     client_cwd = connection_client_cwd.get()
     if client_cwd is not None:
         ctx.client_cwd = client_cwd
+    ctx.dependencies_differ = connection_dependencies_differ.get()
 
     try:
         yield ctx
