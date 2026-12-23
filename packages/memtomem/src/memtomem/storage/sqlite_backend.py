@@ -1595,6 +1595,8 @@ class SqliteBackend(
         assert self._meta is not None
         if self._dimension <= 0 or (self._embedding_provider or "").lower() in ("", "none"):
             return False
+        if not embedding_identity_complete(self._embedding_provider, self._embedding_model):
+            return False
         self._require_transaction_idle("adopt_unpopulated_embedding_stamp")
         task = self._current_task()
         if task is None:
