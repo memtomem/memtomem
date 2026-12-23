@@ -183,6 +183,8 @@ async def test_a_rename_in_the_database_is_reported_and_undoing_it_is_not(store,
 
     await comp.storage.rename_namespace("shared:team", "shared:new")
     assert _moves(comp, root) == {note: "shared:new -> shared:team"}
+    (finding,) = [f for f in _report(comp, root).findings if f.check == "rebuild_namespace"]
+    assert "could not be compared" not in finding.summary
     # Nothing on disk moved, so staleness has nothing to say.
     assert _dir_findings(comp, root, "stale_index") == []
 
@@ -413,7 +415,9 @@ async def test_rows_under_an_older_path_spelling_are_not_taken_for_deleted(store
     _sql(comp, "UPDATE chunks SET source_file = ?", str(tmp_path / "alias" / "n.md"))
     report = _report(comp, root)
     assert report.db_covered == 1
-    assert [f.check for f in report.findings] == ["cold_candidate"]
+    assert [f.check for f in report.findings] == ["rebuild_namespace", "cold_candidate"]
+    assert report.findings[0].items == []
+    assert report.findings[0].summary.endswith("; 1 indexed file(s) could not be compared")
 
 
 async def test_a_failed_namespace_read_is_not_taken_for_deleted_rows(store, tmp_path, monkeypatch):
@@ -424,11 +428,13 @@ async def test_a_failed_namespace_read_is_not_taken_for_deleted_rows(store, tmp_
     await comp.index_engine.index_path(root, namespace="held")
     monkeypatch.setattr(mod, "_read_dir_namespaces", lambda *_a: None)
     report = _report(comp, root)
-    assert [f.check for f in report.findings] == ["cold_candidate"]
+    assert [f.check for f in report.findings] == ["rebuild_namespace", "cold_candidate"]
+    assert report.findings[0].items == []
+    assert report.findings[0].summary.endswith("; 1 indexed file(s) could not be compared")
     assert report.db_covered == 1
 
 
-@pytest.mark.parametrize("found_by", ["loop", "last read"])
+@pytest.mark.parametrize("found_by", ["loop", "last read", "loop, last read fails"])
 async def test_a_drifted_file_either_read_finds_emptied_is_only_uncovered(
     store, tmp_path, monkeypatch, found_by
 ):
@@ -439,9 +445,11 @@ async def test_a_drifted_file_either_read_finds_emptied_is_only_uncovered(
     comp = await store("live", [root])
     await comp.index_engine.index_path(root, namespace="held")
     note.write_text(_BODY + "\nEdited since.\n", encoding="utf-8")
-    if found_by == "loop":  # and the rows are back by the last read
+    if found_by != "last read":  # the rows are back by the last read, or it fails
         monkeypatch.setattr(mod, "_read_source_state", lambda *_a: {})
-    else:
+    if found_by == "loop, last read fails":
+        monkeypatch.setattr(mod, "_read_dir_namespaces", lambda *_a: None)
+    elif found_by == "last read":
         real = mod._read_dir_namespaces
 
         def deleted_first(*args):

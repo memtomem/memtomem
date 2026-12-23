@@ -1793,6 +1793,7 @@ def _analyze_dir(
     # every chunk mid-report.
     emptied: set[str] = set()
     moved: list[str] = []
+    not_compared = 0
     if covered:
         db_path = Path(config.storage.sqlite_path)
         states = _read_chunk_states(db_path, dir_key) or {}
@@ -1844,6 +1845,7 @@ def _analyze_dir(
         for candidate_path, key in covered:
             # Rows under an older spelling of the key are not in that read.
             if namespaces is None or str(db_norm[key][0]) != key:
+                not_compared += key not in emptied
                 continue
             stored = namespaces.get(key)
             if not stored or key in emptied:
@@ -1900,7 +1902,9 @@ def _analyze_dir(
             )
         )
 
-    if moved:
+    if moved or not_compared:
+        # Said even when nothing moved: silence would read as "all compared".
+        gap = f"; {not_compared} indexed file(s) could not be compared" if not_compared else ""
         report.findings.append(
             Finding(
                 check="rebuild_namespace",
@@ -1908,7 +1912,7 @@ def _analyze_dir(
                 summary=(
                     f"{len(moved)} file(s) hold a namespace a rebuild would not give "
                     "them — `mm index <dir>` into an empty database, with the current "
-                    "configuration, takes it from the file's name or the path rules"
+                    f"configuration, takes it from the file's name or the path rules{gap}"
                 ),
                 items=moved,
             )
