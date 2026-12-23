@@ -18,8 +18,18 @@ from types import SimpleNamespace
 
 import pytest
 
-from memtomem.config import EmbeddingConfig, StorageConfig, embedding_policy_fingerprint
-from memtomem.embedding.identity import canonical_embedding_model, same_embedding_model
+from memtomem.config import (
+    EmbeddingConfig,
+    StorageConfig,
+    embedding_policy_fingerprint,
+    embedding_reset_refusal,
+)
+from memtomem.embedding.identity import (
+    canonical_embedding_model,
+    embedding_identity_label,
+    require_complete_embedding_identity,
+    same_embedding_model,
+)
 from memtomem.server.helpers import _check_embedding_mismatch
 from memtomem.storage.sqlite_backend import SqliteBackend
 
@@ -234,3 +244,49 @@ def test_canonical_embedding_model_is_onnx_only() -> None:
     assert canonical_embedding_model("ollama", E5_ODD) == E5_ODD
     assert canonical_embedding_model("ollama", E5_SHORT) == E5_SHORT
     assert canonical_embedding_model("onnx", None) == ""
+
+
+def test_model_mismatch_for_stamp_flags_real_provider_with_empty_model() -> None:
+    from memtomem.embedding.identity import (
+        embedding_identity_complete,
+        model_mismatch_for_stamp,
+    )
+
+    assert not embedding_identity_complete("openai", "")
+    assert not embedding_identity_complete("openai", "   ")
+    assert embedding_identity_complete("none", "")
+
+    # Same real provider with empty configured model is a mismatch, not in sync (#4335).
+    assert model_mismatch_for_stamp("openai", "model-a", "openai", "") == (
+        "openai",
+        "model-a",
+        "openai",
+        "",
+    )
+    assert model_mismatch_for_stamp("ollama", "model-a", "openai", "") == (
+        "ollama",
+        "model-a",
+        "openai",
+        "",
+    )
+    # ``none`` retains leftover model names and empty caller pairs skip comparison.
+    assert model_mismatch_for_stamp("none", "model-a", "none", "") is None
+    assert model_mismatch_for_stamp("openai", "model-a", "", "") is None
+
+
+def test_whitespace_only_identity_fields_are_named_as_unknown() -> None:
+    with pytest.raises(ValueError, match="settings: provider, model is unknown"):
+        require_complete_embedding_identity(" ", "  ")
+    with pytest.raises(ValueError, match="settings: model is unknown"):
+        require_complete_embedding_identity("openai", " ")
+    assert embedding_identity_label(" ", " ") == "unknown/unknown"
+    assert embedding_identity_label("openai", " ") == "openai/unknown"
+    assert embedding_identity_label("none", "") == "none/"
+
+
+@pytest.mark.parametrize("provider", ["", "  "])
+def test_reset_refusal_names_a_missing_provider(provider: str) -> None:
+    config = SimpleNamespace(embedding=SimpleNamespace(provider=provider, model="m"))
+    refusal = embedding_reset_refusal(config, after_fix="retry")
+    assert refusal is not None
+    assert "Missing embedding.provider." in refusal
