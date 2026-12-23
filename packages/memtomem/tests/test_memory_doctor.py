@@ -41,6 +41,7 @@ from click.testing import CliRunner
 
 from memtomem.cli import cli
 from memtomem.cli.memory_doctor_cmd import (
+    _REINDEX_TAG_NOTE,
     _apply_fix,
     _gather_reports,
     _missing_target_entries,
@@ -1841,6 +1842,21 @@ class TestStaleIndex:
         assert "run `mm index <file>`" in finding.summary
         assert "stale_index_blocked" not in by
 
+    def test_summary_names_no_single_cause_and_says_what_a_reindex_does_to_tags(self, stale_env):
+        """The check cannot tell which side moved, and the command it names reads the file."""
+        config, mem_dir, note, _reindex = stale_env
+        with note.open("a", encoding="utf-8") as fh:
+            fh.write("\nappended later zqx2\n")
+
+        summary = _stale_findings(config, mem_dir)["stale_index"].summary
+        assert summary == (
+            "1 indexed file(s) differ from their stored chunks — for example the file was "
+            "edited, or its chunks' tags were changed in the index — so `mem_search` may "
+            "answer from older content or retrieval metadata (run `mm index <file>`; "
+            "a re-index that succeeds can replace tags changed only in the index "
+            "(by `mm tags`, auto-tagging or the Web UI) with the file's tags)"
+        )
+
     def test_reindexing_clears_the_finding(self, stale_env):
         config, mem_dir, note, reindex = stale_env
         with note.open("a", encoding="utf-8") as fh:
@@ -2310,6 +2326,17 @@ class TestStaleIndexBlocked:
         # but the audited bypass is (and is refused for project_shared).
         assert "--force-unsafe" in blocked.summary
         assert "project_shared" in blocked.summary
+        # The whole sentence: it names no cause, and each way out ends in a
+        # re-index that reads the file, tags included.
+        assert blocked.summary == (
+            "1 file(s) that differ from their stored chunks match a redaction pattern — "
+            "`mm index` skips them, so their chunks stay stale (remove the matched text, or "
+            "re-index with `mm index --force-unsafe <file>`, or, for a Markdown note that "
+            "documents the patterns, declare `redaction: documents-patterns` in its "
+            "frontmatter; both bypasses are audit-logged and refused for project_shared "
+            "files; a re-index that succeeds can replace tags changed only in the index "
+            "(by `mm tags`, auto-tagging or the Web UI) with the file's tags)"
+        )
 
     def test_matched_text_never_reaches_the_report(self, stale_env):
         """#2076's discipline: counts, never the matched bytes."""
@@ -3499,6 +3526,61 @@ class TestDocsParity:
         / "reference"
         / "organization-maintenance.md"
     )
+
+    def test_what_a_reindex_does_to_index_tags_is_said_where_a_reindex_is_named(self):
+        """One phrase, on every surface that sends a reader to a re-index or to a tag edit.
+
+        The behaviour it describes is pinned in ``test_index_only_tag_edits.py``.
+        """
+        assert _REINDEX_TAG_NOTE == (
+            "a re-index that succeeds can replace tags changed only in the index "
+            "(by `mm tags`, auto-tagging or the Web UI) with the file's tags"
+        )
+        claim = "can replace tags changed only in the index with the file's tags"
+        ref = self._REF_DOC.read_text(encoding="utf-8")
+        for check in ("stale_index", "stale_index_blocked"):
+            row = next(line for line in ref.splitlines() if line.startswith(f"| `{check}` |"))
+            assert f"A re-index that succeeds {claim}. |" in row, check
+        auto_tagging = ref.split("### Auto-tagging", 1)[1].split("\n### ", 1)[0]
+        assert f"the next index pass over it {claim}" in auto_tagging
+        guides = self._REF_DOC.parents[1]
+        rebuild = (guides / "reference.md").read_text(encoding="utf-8")
+        tag_changes = " ".join(
+            next(
+                block
+                for block in rebuild.split("\n- **")
+                if block.startswith("Tag changes made after writing.")
+            ).split()
+        )
+        assert (
+            "the next ordinary index pass over that file (`mm index`, for example) reads it "
+            f"again and {claim}."
+        ) in tag_changes
+        # The doctor's part: which check lists the file, and the change it does not list.
+        assert (
+            "Until then `mm memory doctor` can list the file under `stale_index`, or under "
+            "`stale_index_blocked` when the redaction guard refuses the file."
+        ) in tag_changes
+        # No order exception: what happens to a reordered list depends on which side
+        # moved and on the pass (`--force` and a rebuild write the file's order).
+        assert "tag order" not in tag_changes
+        tags_cli = (guides / "reference" / "data-config-cli.md").read_text(encoding="utf-8")
+        tags_section = tags_cli.split("# Tags — bulk tag maintenance", 1)[1].split("\n\n", 1)[0]
+        assert f"the next index pass over a file {claim}" in tags_section
+
+    def test_stale_index_row_says_when_an_index_tag_change_is_not_listed(self):
+        """A refused file is the other check's; the row states no order exception."""
+        ref = self._REF_DOC.read_text(encoding="utf-8")
+        row = next(line for line in ref.splitlines() if line.startswith("| `stale_index` |"))
+        assert "the file can be listed here although it is as it was" in row
+        assert "A file the redaction guard refuses goes to `stale_index_blocked`." in row
+        # Reordering a frontmatter tag list in the file changes a content hash and is listed.
+        assert "tag order" not in row
+
+    def test_stale_index_row_does_not_claim_the_indexer_s_comparison(self):
+        """The doctor's diff reads five stored fields and the indexer's six."""
+        ref = self._REF_DOC.read_text(encoding="utf-8")
+        assert "The checker and indexer use the same comparison" not in ref
 
     def test_reference_documents_fix(self):
         # reference/organization-maintenance.md §5 carries the --fix surface

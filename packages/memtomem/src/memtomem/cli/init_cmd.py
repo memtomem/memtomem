@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import importlib.metadata
+import importlib.util
 import json
 import os
 import re
@@ -16,9 +17,12 @@ import tomllib
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal, NoReturn
 
 import click
+
+if TYPE_CHECKING:
+    from memtomem.config import Mem2MemConfig
 
 from memtomem.cli._index_progress import (
     _collect_seed_scale as _collect_seed_scale,
@@ -1780,8 +1784,13 @@ _FRESH_PRESERVE_KEYS: frozenset[str] = frozenset(
         "webhook.proxy",
         # Egress policy (wizard doesn't ask; resetting it silences a local receiver)
         "webhook.allow_private_hosts",
+        # Write-protection & masking boundaries (resetting silently opens protected paths)
+        "indexing.read_only_memory_dirs",
+        "indexing.index_masking_manifest_path",
         # User-curated lists / rules (wizard doesn't ask)
         "indexing.exclude_patterns",
+        "indexing.project_memory_dirs",
+        "indexing.retain_missing_dirs",
         "indexing.supported_extensions",
         "namespace.rules",
         "search.system_namespace_prefixes",
@@ -1966,6 +1975,7 @@ def _maybe_offer_embedding_reset(state: dict, *, interactive: bool) -> None:
     try:
         asyncio.run(_check_embedding_mismatch(state, interactive=interactive))
     except Exception as exc:
+        state["_active_db_status"] = _ActiveDbStatus("unverified", db_path, None)
         click.secho(
             f"  Warning: could not check DB embedding state ({exc.__class__.__name__}: {exc}). "
             f"Run 'mm embedding-reset --mode status' to verify manually.",
@@ -2041,6 +2051,32 @@ def _embedding_reset_target(state: dict) -> _EmbeddingResetTarget:
             ),
             detail=f"{saved_rejected.path} ({saved_rejected.layer}): {saved_rejected.error}",
         )
+    rejected_indexing = next(
+        (
+            entry
+            for entry in cfg.load_diagnostics
+            if entry.section == "indexing" and entry.layer == "config.json"
+        ),
+        None,
+    )
+    if rejected_indexing is not None:
+        return _EmbeddingResetTarget(
+            reason=(
+                "the saved configuration rejects its own indexing section, so the "
+                "chunk budget for this database is invalid."
+            ),
+            detail=f"{rejected_indexing.path} ({rejected_indexing.layer}): {rejected_indexing.error}",
+        )
+    try:
+        _validate_runtime_embedding_and_budget(cfg)
+    except (ConfigError, OSError, RuntimeError, ValueError) as exc:
+        return _EmbeddingResetTarget(
+            reason=(
+                "the effective configuration has an incompatible chunk budget or ONNX "
+                "artifact, so this database cannot be reset safely."
+            ),
+            detail=f"{type(exc).__name__}: {exc}",
+        )
     if not embedding_identity_complete(effective.provider, effective.model):
         if rejected:
             entry = rejected[0]
@@ -2099,6 +2135,15 @@ def _warn_embedding_reset_skipped(state: dict, target: _EmbeddingResetTarget) ->
     click.echo("  then run 'mm embedding-reset --mode status'.")
 
 
+@dataclass(frozen=True)
+class _ActiveDbStatus:
+    """Whether the active database still matches the store ``mm init`` checked."""
+
+    status: Literal["checked", "changed", "unverified"]
+    checked_db: Path
+    active_db: Path | None = None
+
+
 def _recheck_active_db(checked_db: Path) -> tuple[bool, Path | None]:
     """Read the active database path again after a reset prompt.
 
@@ -2107,10 +2152,10 @@ def _recheck_active_db(checked_db: Path) -> tuple[bool, Path | None]:
     path checked is the one the file named, not whatever a second, tolerant
     read of it fell back to. ``active_db`` is ``None`` when it cannot be
     verified: config.json absent or unreadable, not a JSON object, a
-    ``storage`` value that is not an object, a ``storage`` section the loader
-    rejected in config.json or a ``config.d`` fragment (it then falls back to
-    another path), a target that is not a file path, or a path that cannot be
-    expanded.
+    ``storage`` value that is not an object, a ``storage`` section or whole
+    file (section ``None``) the loader rejected in config.json or a
+    ``config.d`` fragment (it then falls back to another path), a target that
+    is not a file path, or a path that cannot be expanded.
     """
     from memtomem._store_identity import is_non_file_target
     from memtomem.config import _ConfigFileSnapshot, _override_path
@@ -2135,9 +2180,21 @@ def _recheck_active_db(checked_db: Path) -> tuple[bool, Path | None]:
         active_db = cfg.storage.sqlite_path.expanduser()
     except (ConfigError, OSError, RuntimeError, ValueError):
         return False, None
-    if any(d.section == "storage" for d in cfg.load_diagnostics) or is_non_file_target(active_db):
+    if any(d.section in (None, "storage") for d in cfg.load_diagnostics) or is_non_file_target(
+        active_db
+    ):
         return False, None
     return str(active_db.absolute()) == str(checked_db.absolute()), active_db
+
+
+def _active_db_status(checked_db: Path) -> _ActiveDbStatus:
+    """Classify the current active database relative to *checked_db*."""
+    matches_active, active_db = _recheck_active_db(checked_db)
+    if matches_active:
+        return _ActiveDbStatus("checked", checked_db, active_db)
+    if active_db is not None:
+        return _ActiveDbStatus("changed", checked_db, active_db)
+    return _ActiveDbStatus("unverified", checked_db, None)
 
 
 def _shown_db_path(path: Path) -> str:
@@ -2145,20 +2202,21 @@ def _shown_db_path(path: Path) -> str:
     return scrub_text(str(path.absolute()))
 
 
-def _echo_reset_followup(
+def _emit_reset_followup_advice(
     state: dict,
     *,
-    checked_db: Path,
+    result: _ActiveDbStatus,
     reset_summary: str | None,
 ) -> None:
-    """Print post-prompt reset or skip advice bound to the verified active store."""
-    matches_active, active_db = _recheck_active_db(checked_db)
+    """Print post-prompt reset or skip advice for *result*."""
+    checked_db = result.checked_db
+    active_db = result.active_db
     # Absolute, so the advice names one file whichever directory it is read
     # from (a relative storage.sqlite_path resolves against each command's own
     # working directory), and scrubbed, since config.json supplies the text.
     shown_checked = _shown_db_path(checked_db)
     shown_active = _shown_db_path(active_db) if active_db is not None else None
-    if matches_active:
+    if result.status == "checked":
         if reset_summary is not None:
             force_cmd = _cli_command(state, "index --force <path>")
             plain_cmd = _cli_command(state, "index")
@@ -2219,6 +2277,19 @@ def _echo_reset_followup(
         f"Run '{status_cmd}' after checking your configuration.",
         fg="yellow",
     )
+
+
+def _echo_reset_followup(
+    state: dict,
+    *,
+    checked_db: Path,
+    reset_summary: str | None,
+) -> _ActiveDbStatus:
+    """Verify the active database once after a prompt, record it, and print advice."""
+    result = _active_db_status(checked_db)
+    state["_active_db_status"] = result
+    _emit_reset_followup_advice(state, result=result, reset_summary=reset_summary)
+    return result
 
 
 async def _check_embedding_mismatch(state: dict, *, interactive: bool) -> None:
@@ -2364,8 +2435,27 @@ def _config_file_bytes(path_of: Callable[[], Path]) -> bytes | object | None:
         return _UNREADABLE
 
 
+def _echo_rebuild_after_check(state: dict) -> None:
+    """Name the command that rebuilds a skipped keyword index, after the checks.
+
+    Running init again does not: once the tokenizer is saved, it sees no change.
+    ``config show`` comes first because the status command opens the database,
+    and creates it if it is missing.
+    """
+    show = _cli_command(state, "config show")
+    status_cmd = _cli_command(state, "embedding-reset --mode status")
+    retry = _cli_command(state, f"config set search.tokenizer {state['tokenizer']}")
+    click.secho(
+        f"  Run '{show}' first. When storage.sqlite_path names the intended database, run "
+        f"'{status_cmd}'. If that reports no mismatch, run '{retry}' to rebuild its keyword "
+        "index.",
+        fg="yellow",
+    )
+
+
 def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
     """Reconcile vectors first, then rebuild the keyword index search will read."""
+    from memtomem._store_identity import is_non_file_target
     from memtomem.cli.config_cmd import _fresh_effective_config, _rebuild_fts
     from memtomem.config import _override_path
     from memtomem.errors import ConfigError, EmbeddingDimensionMismatchError
@@ -2375,13 +2465,47 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
     # web UI) may save config.json meanwhile and rebuild the index itself, so
     # the file's bytes are captured before the snapshot is taken and compared
     # before the rebuild (#4117).
+    checked_db = Path(state["db_path"])
     config_before = _config_file_bytes(_override_path)
+    if config_before is None or config_before is _UNREADABLE:
+        # config.json vanished or became unreadable right after init saved it
+        # (#4315). The tolerant load would answer with the default database, so
+        # decide here that nothing below acts on it or names it.
+        state.pop("_active_db_tokenizer", None)
+        state["_active_db_status"] = _ActiveDbStatus("unverified", checked_db, None)
+        # As typed when it is no file (``:memory:``) or cannot be expanded.
+        exists, shown_saved = False, scrub_text(state["db_path"])
+        try:
+            saved_db = checked_db.expanduser()
+            if not is_non_file_target(saved_db):
+                shown_saved = _shown_db_path(saved_db)
+                exists = saved_db.exists()
+        except (OSError, RuntimeError, ValueError):
+            saved_db = checked_db
+        click.secho(
+            "  config.json is missing or unreadable after init saved it, so the active "
+            "database was not checked. Restore it first, with storage.sqlite_path set to "
+            f"{shown_saved}.",
+            fg="yellow",
+        )
+        if exists and before != (str(saved_db), state["tokenizer"]):
+            click.secho(
+                "  The keyword (FTS) index was not rebuilt. Keyword search may miss notes "
+                "until it is.",
+                fg="yellow",
+            )
+            _echo_rebuild_after_check(state)
+        return
+
     try:
+        # Raises RuntimeError for a ``~user`` that does not exist.
+        checked_db = checked_db.expanduser()
         cfg = _fresh_effective_config()
         db_path = cfg.storage.sqlite_path.expanduser()
         exists = db_path.exists()
     except (ConfigError, OSError, RuntimeError, ValueError) as exc:
         state.pop("_active_db_tokenizer", None)
+        state["_active_db_status"] = _ActiveDbStatus("unverified", checked_db, None)
         click.secho(
             f"  Could not verify the saved index settings ({type(exc).__name__}). "
             "Check the configuration before rebuilding the keyword index.",
@@ -2389,11 +2513,28 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
         )
         return
 
+    if any(d.section in (None, "storage") for d in cfg.load_diagnostics) or is_non_file_target(
+        db_path
+    ):
+        state.pop("_active_db_tokenizer", None)
+        state["_active_db_status"] = _ActiveDbStatus("unverified", checked_db, None)
+        click.secho(
+            "  Could not verify the active database from the current configuration. "
+            "Fix the configuration before rebuilding the keyword index.",
+            fg="yellow",
+        )
+        if before != (str(checked_db), state["tokenizer"]):
+            _echo_rebuild_after_check(state)
+        return
+
     # An environment override can select a different store. Never offer to
     # reset one database and print recovery commands that would reset another.
-    if str(db_path) == str(Path(state["db_path"]).expanduser()):
+    checked_wizard_db = str(db_path.absolute()) == str(checked_db.absolute())
+    if checked_wizard_db:
+        state["_active_db_status"] = _ActiveDbStatus("checked", checked_db, db_path)
         _maybe_offer_embedding_reset(state, interactive=not state["non_interactive"])
     else:
+        state["_active_db_status"] = _ActiveDbStatus("changed", checked_db, db_path)
         status_cmd = _cli_command(state, "embedding-reset --mode status")
         click.secho(
             "  The active database differs from the saved path. Skipping the wizard's "
@@ -2401,6 +2542,7 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
             fg="yellow",
         )
 
+    active_status: _ActiveDbStatus = state["_active_db_status"]
     effective = cfg.search.tokenizer
     if not exists:
         state.pop("_active_db_tokenizer", None)
@@ -2408,7 +2550,13 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
 
     config_after = _config_file_bytes(_override_path)
     config_changed = _UNREADABLE in (config_before, config_after) or config_after != config_before
-    if config_changed:
+    # Also catch config.d edits/breakage or reset-check failures while waiting:
+    # config_changed only inspects config.json, so an unusable or redirected
+    # config.d fragment leaves config_changed False even though cfg is stale.
+    active_db_lost = active_status.status == "unverified" or (
+        checked_wizard_db and active_status.status != "checked"
+    )
+    if config_changed or active_db_lost:
         # Another process changed or broke config.json while init waited, so do
         # not emit a ``config set search.tokenizer`` uvx hint that would
         # overwrite it; fall back to the plain reinstall hint (#4305).
@@ -2440,6 +2588,24 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
             f"or the same command with the tokenizer '{show}' reports to keep that one.",
             fg="yellow",
         )
+        return
+
+    if active_db_lost:
+        if active_status.status == "changed" and active_status.active_db is not None:
+            shown_active = _shown_db_path(active_status.active_db)
+            click.secho(
+                f"  The active database changed to {shown_active} while waiting, so the "
+                "keyword (FTS) index was not rebuilt. Keyword search may miss notes until it is.",
+                fg="yellow",
+            )
+        else:
+            click.secho(
+                "  The active database could not be verified from the current configuration, so "
+                "the keyword (FTS) index was not rebuilt. Keyword search may miss notes until it "
+                "is. Fix the configuration first.",
+                fg="yellow",
+            )
+        _echo_rebuild_after_check(state)
         return
 
     if before is None:
@@ -2806,7 +2972,7 @@ def _extra_install_hint(extras: list[str], state: dict | None = None) -> str:
       caller is not sent into the wizard. When ``korean`` is missing, the
       active database already exists under a non-``unicode61`` tokenizer, and
       the config.json snapshots before and after the optional reset check match
-      and neither is ``_UNREADABLE`` (the reconcile pass sets
+      and neither is ``None`` or ``_UNREADABLE`` (the reconcile pass sets
       ``state["_active_db_tokenizer"]`` only then), the hint returns ``uvx --python 3.12 --from "memtomem[all]" memtomem config
       set search.tokenizer <tokenizer>`` instead (``config set`` rebuilds on
       every run even when the saved value is unchanged, and ``[all]`` brings
@@ -3549,6 +3715,203 @@ def _emit_remote_inference_summary(config_path: Path, *, to_stderr: bool) -> Non
     click.secho(f"  {NOT_COVERED}", dim=True, err=to_stderr)
 
 
+def _validate_runtime_embedding_and_budget(cfg: Mem2MemConfig) -> None:
+    """Check what startup checks beyond the loader, without network access.
+
+    :func:`~memtomem.chunking.bounded.validate_budget_configuration` resolves
+    the pinned E5 tokenizer id by downloading it, so that id is not opened here.
+    Without ``tokenizers`` a local tokenizer file is not opened either: init may
+    run before the environment that serves it is synced. A relative path is
+    not judged: it resolves against the server's working directory, not init's.
+    """
+    from memtomem.embedding.aliases import resolve_embedder_id
+    from memtomem.embedding.profiles import (
+        artifact_manifest,
+        is_tokenizer_identifier,
+        resolve_tokenizer,
+    )
+
+    def absolute(path: str) -> bool:
+        return Path(path).expanduser().is_absolute()
+
+    onnx = cfg.embedding.provider.lower() == "onnx"
+    quantized = onnx and cfg.embedding.onnx_variant != "fp32"
+    if quantized and absolute(cfg.embedding.onnx_artifact_path):
+        artifact_manifest(
+            cfg.embedding.onnx_artifact_path,
+            resolve_embedder_id(cfg.embedding.model),
+            cfg.embedding.onnx_variant,
+        )
+    if not cfg.indexing.hard_max_chunk_tokens:
+        return
+    if onnx and 0 < cfg.embedding.max_sequence_tokens < cfg.indexing.chunk_model_tokens:
+        raise ValueError("chunk_model_tokens exceeds ONNX max_sequence_tokens")
+    tokenizer = cfg.indexing.chunk_tokenizer_path
+    if is_tokenizer_identifier(tokenizer) or not absolute(tokenizer):
+        return
+    if not resolve_tokenizer(tokenizer).is_file():
+        raise ValueError(f"chunk_tokenizer_path does not exist: {tokenizer}")
+    if importlib.util.find_spec("tokenizers") is None:
+        return
+    from memtomem.chunking.bounded import TokenBudget
+
+    try:
+        TokenBudget(cfg.indexing)
+    except Exception as exc:
+        # ``tokenizers`` raises a bare ``Exception`` for a malformed file.
+        raise ValueError(f"chunk_tokenizer_path cannot be loaded: {tokenizer} ({exc})") from exc
+
+
+def _model_coupled_fields() -> dict[str, tuple[str, ...]]:
+    """The settings, by section, whose valid values depend on the embedding model."""
+    from memtomem.embedding.profiles import PROFILE_INDEXING_FIELDS
+
+    return {
+        "embedding": (
+            "onnx_variant",
+            "onnx_artifact_path",
+            "max_sequence_tokens",
+            "threads",
+            "onnx_batch_size",
+        ),
+        # Not a profile field, but valid only with a hard token budget.
+        "indexing": (*PROFILE_INDEXING_FIELDS, "enrich_chunk_context"),
+    }
+
+
+def _validate_init_candidate(config_path: Path, existing: dict, init_data: dict) -> None:
+    """Raise when a server could not use the config this run is about to save.
+
+    *existing* is the config being merged into, without the keys ``--fresh``
+    drops. The result goes through the canonical loader in place of
+    ``config.json``, so environment variables and ``config.d`` count as they do
+    at startup: they can repair a value kept in the file, or break the new
+    model on their own. Only the sections that depend on the model are judged.
+
+    Not judged when an environment variable sets the provider, model or
+    dimension: the server then embeds with something other than what this run
+    chose, and the reset check after the save reports the difference.
+    """
+    from memtomem.config import _ConfigFileSnapshot, env_var_owning
+    from memtomem.config_signature import _build_config
+
+    if any(env_var_owning("embedding", key) for key in ("provider", "model", "dimension")):
+        return
+    sections: dict[str, object] = {}
+    for section in _model_coupled_fields():
+        kept = existing.get(section) if isinstance(existing, dict) else None
+        sections[section] = {**(kept if isinstance(kept, dict) else {}), **init_data[section]}
+    cfg = _build_config(
+        quiet=True,
+        strict_overrides=True,
+        _override_snapshot=_ConfigFileSnapshot(config_path, data=sections),
+    )
+    _validate_runtime_embedding_and_budget(cfg)
+
+
+def _config_error_text(exc: BaseException) -> str:
+    """*exc* on one line, naming the fields a pydantic report rejects.
+
+    The loader's ``ConfigError`` keeps only the messages; "Input should be a
+    valid list" alone does not say which setting to correct.
+    """
+    from pydantic import ValidationError
+
+    from memtomem.config import validation_error_message
+
+    report = exc if isinstance(exc, ValidationError) else exc.__cause__
+    if not isinstance(report, ValidationError):
+        return str(exc)
+    text = validation_error_message(report) if report is exc else str(exc)
+    fields = dict.fromkeys(".".join(map(str, e["loc"])) for e in report.errors() if e["loc"])
+    return f"{text} ({', '.join(fields)})" if fields else text
+
+
+def _kept_model_settings(existing: dict) -> list[tuple[str, object]]:
+    """The model-coupled ``(section.key, value)`` pairs *existing* holds."""
+    return [
+        (f"{section}.{key}", existing[section][key])
+        for section, keys in _model_coupled_fields().items()
+        for key in keys
+        if isinstance(existing.get(section), dict) and key in existing[section]
+    ]
+
+
+def _model_settings_outside_config_json(kept: set[str]) -> list[str]:
+    """Name the model-coupled settings that env vars or ``config.d`` supply.
+
+    Only values in effect: *kept* are the keys ``config.json`` holds, which win
+    over ``config.d``, and there the last file wins.
+    """
+    from memtomem.config import _config_d_path, _read_config_fragments, env_var_owning
+
+    directory = _config_d_path()
+    unreadable = False
+    try:
+        fragments = list(_read_config_fragments(directory))
+    except (OSError, ValueError):
+        # Possibly the failure being reported; it must not replace the report.
+        fragments, unreadable = [], True
+    found: list[str] = []
+    for section, keys in _model_coupled_fields().items():
+        for key in keys:
+            env_var = env_var_owning(section, key)
+            if env_var is not None:
+                found.append(f"{section}.{key} from {env_var}")
+                continue
+            if f"{section}.{key}" in kept:
+                continue
+            for fragment in reversed(fragments):
+                values = fragment.data.get(section) if isinstance(fragment.data, dict) else None
+                if isinstance(values, dict) and key in values:
+                    found.append(f"{section}.{key} from {fragment.path}")
+                    break
+    if unreadable:
+        found.append(f"a file in {directory} that cannot be read")
+    return found
+
+
+def _refuse_init_candidate(config_path: Path, existing: dict, exc: Exception) -> NoReturn:
+    """Stop before the save, listing every setting that depends on the model.
+
+    All of them, not a computed culprit: which ones to drop is the user's
+    choice, and a value can be wrong only together with another layer's.
+    ``--fresh`` is not suggested: it also drops settings outside this list.
+    """
+    lines = [
+        f"The new configuration cannot be used, so {config_path} was not changed: "
+        f"{_config_error_text(exc)}"
+    ]
+    kept = _kept_model_settings(existing)
+    if kept:
+        lines.append("  Kept from the existing config.json, and dependent on the embedding model:")
+        lines.extend(f"    - {name} = {_fmt_config_value(value)}" for name, value in kept)
+        # Not `mm config unset`: it accepts only fields that can change at runtime.
+        lines.append("  Correct or remove the ones that do not fit the new model in that file.")
+    outside = _model_settings_outside_config_json({name for name, _ in kept})
+    if outside:
+        lines.append("  Set outside config.json, so change them there:")
+        lines.extend(f"    - {item}" for item in outside)
+    raise click.ClickException("\n".join(scrub_text(line) for line in lines)) from None
+
+
+def _create_scripted_memory_dir(state: dict) -> None:
+    """Create ``--memory-dir`` for ``--non-interactive`` before the save.
+
+    A path that cannot be created ends the run with nothing saved.
+    """
+    pending = state.get("_scripted_memory_dir")
+    if not pending:
+        return
+    memory_path = Path(pending).expanduser()
+    try:
+        memory_path.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise click.ClickException(
+            f"Could not create '{scrub_text(str(memory_path))}': {scrub_text(str(exc))}"
+        ) from None
+
+
 def _write_config_and_summary(
     state: dict,
     base_dir: Path | None = None,
@@ -3594,6 +3957,7 @@ def _write_config_and_summary(
         _config_write_lock,
         _relativize_config_paths_in_place,
     )
+    from memtomem.errors import ConfigError
 
     # Hold the sidecar lock across the whole read→merge→write below so a
     # concurrent config writer (Web UI PATCH, another `mm` invocation) can't
@@ -3683,6 +4047,15 @@ def _write_config_and_summary(
             fresh_backup_path: Path | None = None
             if fresh:
                 fresh_drops = _compute_fresh_drops(existing, wizard_touched_keys)
+            # Before the backup, the memory directory and the save (#4328).
+            retained = copy.deepcopy(existing)
+            _drop_flat_keys(retained, fresh_drops)
+            try:
+                _validate_init_candidate(config_path, retained, init_data)
+            except (ConfigError, OSError, RuntimeError, ValueError) as exc:
+                _refuse_init_candidate(config_path, retained, exc)
+            _create_scripted_memory_dir(state)
+            if fresh:
                 if fresh_drops and config_path.exists():
                     fresh_backup_path = config_path.with_suffix(f".json.bak-{int(time.time())}")
                     try:
@@ -3888,7 +4261,16 @@ def _write_config_and_summary(
         click.echo(f"  Provider:   {state['provider']}/{state['model']} ({state['dimension']}d)")
     if state.get("rerank_enabled"):
         click.echo(f"  Reranker:   fastembed/{state['rerank_model']}")
-    click.echo(f"  Storage:    {state['db_path']}")
+    active_status: _ActiveDbStatus | None = state.get("_active_db_status")
+    storage_line = f"  Storage:    {state['db_path']}"
+    if active_status is not None:
+        if active_status.status == "changed" and active_status.active_db is not None:
+            storage_line += (
+                f" (saved; active database is {_shown_db_path(active_status.active_db)})"
+            )
+        elif active_status.status == "unverified":
+            storage_line += " (saved; active database could not be verified)"
+    click.echo(storage_line)
     click.echo(f"  Memory:     {state['memory_dir']}")
     provider_dirs = state.get("provider_dirs", []) or []
     if provider_dirs:
@@ -4049,9 +4431,12 @@ def _write_config_and_summary(
             continue
         seen_seed_keys.add(key)
         seed_paths.append(p)
-    seeded = _maybe_seed_initial_index(seed_paths, state)
-    if seeded:
-        _maybe_offer_startup_backfill(state)
+    if active_status is not None and active_status.status != "checked":
+        seeded = False
+    else:
+        seeded = _maybe_seed_initial_index(seed_paths, state)
+        if seeded:
+            _maybe_offer_startup_backfill(state)
 
     click.echo()
     click.secho("  Next steps:", fg="cyan")
@@ -4070,21 +4455,42 @@ def _write_config_and_summary(
     # ("mm web (browse...)") is folded in as a trailing clause to avoid
     # printing the same command on two lines (UX cleanup, 2026-04-29).
     multi_dir_unseeded = (not seeded) and len(seed_paths) > 1
-    if seeded:
+    if active_status is not None and active_status.status != "checked":
+        status_cmd = _cli_command(state, "embedding-reset --mode status")
+        show_cmd = _cli_command(state, "config show")
+        if active_status.status == "changed" and active_status.active_db is not None:
+            shown_active = _shown_db_path(active_status.active_db)
+            shown_checked = _shown_db_path(active_status.checked_db)
+            click.echo(
+                f"    1. {show_cmd}  "
+                f"(active database is {shown_active}, not {shown_checked} — "
+                f"verify it and run '{status_cmd}' before indexing)"
+            )
+        else:
+            click.echo(
+                f"    1. {show_cmd}  "
+                "(active database could not be verified — "
+                f"fix configuration and run '{status_cmd}' before indexing)"
+            )
+        click.echo(f"    2. {run_prefix}mm search 'your first query'")
+        click.echo(f"    3. {run_prefix}mm web  (browse & manage your memories)")
+    elif seeded:
         click.echo(
             f"    1. {run_prefix}mm index {state['memory_dir']}"
             "  (already seeded — re-run only if you add files)"
         )
+        click.echo(f"    2. {run_prefix}mm search 'your first query'")
+        click.echo(f"    3. {run_prefix}mm web  (browse & manage your memories)")
     elif multi_dir_unseeded:
         click.echo(
             f"    1. {run_prefix}mm web  "
             f"(Sources → Reindex All to index {len(seed_paths)} memory_dirs, "
             "then browse & manage your memories)"
         )
+        click.echo(f"    2. {run_prefix}mm search 'your first query'")
     else:
         click.echo(f"    1. {run_prefix}mm index {state['memory_dir']}")
-    click.echo(f"    2. {run_prefix}mm search 'your first query'")
-    if not multi_dir_unseeded:
+        click.echo(f"    2. {run_prefix}mm search 'your first query'")
         click.echo(f"    3. {run_prefix}mm web  (browse & manage your memories)")
     if profile.mm_binary_origin == "uvx":
         # uvx envs are destroyed when the process exits — the next `mm web`
@@ -4584,7 +4990,8 @@ def _model_dimension(provider: str | None, model: str, fallback: int) -> int:
     help=(
         "Reset wizard-untouched canonical settings to their built-in defaults. "
         "Preserves user-added custom keys, credentials (api_key/secret), "
-        "endpoints (base_url/url), and user-curated lists (exclude_patterns, "
+        "endpoints (base_url/url), protection settings (read_only_memory_dirs, "
+        "index_masking_manifest_path), and user-curated lists (exclude_patterns, "
         "namespace.rules, etc). Backs up the previous config.json to "
         "config.json.bak-<ts> only if at least one key is dropped. For "
         "fine-grained control, edit ~/.memtomem/config.json directly or use "
@@ -4833,7 +5240,7 @@ def init(
 
         memory_path = Path(state["memory_dir"]).expanduser()
         if not memory_path.exists():
-            memory_path.mkdir(parents=True, exist_ok=True)
+            state["_scripted_memory_dir"] = state["memory_dir"]
     elif advanced:
         run_steps(advanced_steps, state)
     elif preset:

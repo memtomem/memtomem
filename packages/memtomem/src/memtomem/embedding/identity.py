@@ -50,7 +50,17 @@ def same_embedding_model(
 
 def embedding_identity_complete(provider: str | None, model: str | None) -> bool:
     """A real provider needs a model; ``none`` deliberately needs none."""
-    return bool(provider) and ((provider or "").lower() == "none" or bool(model))
+    has_provider = bool((provider or "").strip())
+    is_none = (provider or "").lower() == "none"
+    has_model = bool((model or "").strip())
+    return has_provider and (is_none or has_model)
+
+
+def missing_identity_setting(provider: str | None, model: str | None) -> str | None:
+    """The config key an incomplete identity lacks, or ``None`` when it is complete."""
+    if embedding_identity_complete(provider, model):
+        return None
+    return "embedding.model" if (provider or "").strip() else "embedding.provider"
 
 
 def model_mismatch_for_stamp(
@@ -63,17 +73,22 @@ def model_mismatch_for_stamp(
 
     Neither row present is unknown (no mismatch). Once either row exists, a
     partial identity is a mismatch even when its recorded half matches config,
-    and a complete pair compares provider verbatim and model via
-    :func:`same_embedding_model` when both configured fields are non-empty.
+    and a configured identity compares provider verbatim and model via
+    :func:`same_embedding_model` whenever both configured fields are non-empty
+    or the configured provider is a real provider missing its model.
     """
     if stored_provider is None and stored_model is None:
         return None
     incomplete = not embedding_identity_complete(stored_provider, stored_model)
     norm_stored_provider = stored_provider or ""
     norm_stored_model = stored_model or ""
+    real_provider = bool(
+        (configured_provider or "").strip()
+        and (configured_provider or "").strip().lower() != "none"
+    )
     if incomplete or (
         configured_provider
-        and configured_model
+        and (configured_model or real_provider)
         and (
             norm_stored_provider != configured_provider
             or not same_embedding_model(
@@ -94,7 +109,9 @@ def require_complete_embedding_identity(provider: str | None, model: str | None)
     """Refuse recovery to an identity whose missing half cannot be inferred."""
     if not embedding_identity_complete(provider, model):
         missing = ", ".join(
-            name for name, value in (("provider", provider), ("model", model)) if not value
+            name
+            for name, value in (("provider", provider), ("model", model))
+            if not (value or "").strip()
         )
         raise ValueError(
             f"Cannot revert to stored embedding settings: {missing} is unknown. "
@@ -107,8 +124,10 @@ def require_complete_embedding_identity(provider: str | None, model: str | None)
 
 def embedding_identity_label(provider: str | None, model: str | None) -> str:
     """Display an unknown field explicitly, preserving ``none``'s empty model."""
-    model_label = model or ("" if (provider or "").lower() == "none" else "unknown")
-    return f"{provider or 'unknown'}/{model_label}"
+    shown_provider = provider if (provider or "").strip() else "unknown"
+    shown_model = model if (model or "").strip() else None
+    model_label = shown_model or ("" if (provider or "").lower() == "none" else "unknown")
+    return f"{shown_provider}/{model_label}"
 
 
 @dataclass(frozen=True)
