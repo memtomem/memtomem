@@ -257,13 +257,23 @@ class TestNotStale:
         assert check(repo, "Z:/nothing/a.py").status == "unverifiable"
 
 
-def test_written_uncommitted_then_committed_then_deleted(repo):
+@pytest.mark.parametrize("written", [day(-5), day(1)])
+def test_file_that_came_and_went_after_the_memory(repo, written):
+    """Before the first commit, or before the file: either way nothing to compare with."""
     repo.write("src/fresh.py", body("fresh"))
     repo.commit(day(2))
     repo.git("rm", "-q", "src/fresh.py")
-    sha = repo.commit(day(3))
-    got = check(repo, "src/fresh.py", day(1))
-    assert (got.status, got.commit) == ("gone", sha)
+    repo.commit(day(3))
+    assert check(repo, "src/fresh.py", written).status == "unverifiable"
+
+
+def test_short_path_that_two_later_files_had(repo):
+    repo.write("p/other.py", body("p"))
+    repo.write("q/other.py", body("q"))
+    repo.commit(day(2))
+    repo.git("rm", "-q", "p/other.py", "q/other.py")
+    repo.commit(day(3))
+    assert check(repo, "`other.py`").status == "unverifiable"
 
 
 def test_project_root_below_the_worktree_top_wins(tmp_path):
@@ -354,13 +364,40 @@ class TestReadsOnlyWhatGitHolds:
         CodeVerifier(repo.root).check([MemoryText(cited, day(1)), MemoryText("none", day(1))])
         assert not ran.exists()
 
-    def test_a_filtered_file_is_not_called_edited(self, filtered):
-        one = check(filtered[0], "src/client.py")
-        assert (one.status, one.detail) == ("ok", "unchanged; the worktree copy was not compared")
+    def test_a_file_git_converts_is_not_compared(self, filtered):
+        assert check(filtered[0], "src/client.py").status == "unverifiable"
 
-    def test_crlf_checkout_is_not_an_edit(self, repo):
+    def test_ident_edited_in_the_worktree(self, repo):
+        repo.write(".gitattributes", "*.py ident\n")
+        repo.commit(day(0.5))
+        assert check(repo, "src/client.py").detail == "unchanged"
+        repo.write("src/client.py", body("edited"))
+        assert check(repo, "src/client.py").status == "unverifiable"
+
+    def test_utf16_file_does_not_lose_its_names(self, repo):
+        repo.write(".gitattributes", "*.ps1 working-tree-encoding=UTF-16LE eol=lf\n")
+        (repo.root / "run.ps1").write_bytes("function Foo {}\n".encode("utf-16-le"))
+        repo.commit(day(0.5))
+        assert check(repo, "`run.ps1::Foo`").status == "unverifiable"
+
+    @pytest.mark.parametrize(
+        ("attributes", "autocrlf", "status"),
+        [
+            ("*.py -text", "true", "changed"),
+            ("*.py text", "false", "ok"),
+            ("*.py eol=crlf", "false", "ok"),
+            ("*.py text=auto", "false", "ok"),
+            ("", "true", "ok"),
+            ("", "input", "ok"),
+            ("", "false", "changed"),
+        ],
+    )
+    def test_crlf_counts_unless_git_converts_it(self, repo, attributes, autocrlf, status):
+        repo.git("config", "core.autocrlf", autocrlf)
+        repo.write(".gitattributes", f"{attributes}\n")
+        repo.commit(day(0.5))
         repo.write("src/old.py", body("old").replace("\n", "\r\n"))
-        assert check(repo, "src/old.py").detail == "unchanged"
+        assert check(repo, "src/old.py").status == status
 
     def test_nothing_cited_reads_nothing(self, repo, monkeypatch):
         calls = []
@@ -419,6 +456,27 @@ class TestNotCheckable:
         repo.write("src/draft.py", "x\n")
         assert check(repo, "src/draft.py").detail == "exists, not tracked by Git"
 
+    def test_tracked_symlink(self, repo, tmp_path):
+        (tmp_path / "secret.py").write_text("x\n")
+        try:
+            (repo.root / "src/link.py").symlink_to(tmp_path / "secret.py")
+        except OSError:
+            pytest.skip("symlinks are not available")
+        assert check(repo, "src/link.py").status == "unverifiable"
+        repo.commit(day(0.5))
+        assert check(repo, "src/link.py").status == "unverifiable"
+
+    @pytest.mark.parametrize("failing_call", ["diff-index", "rev-list"])
+    def test_an_unread_baseline(self, repo, monkeypatch, failing_call):
+        real = CodeVerifier._git
+        # Without the history, the baseline itself comes from ``rev-list``.
+        fails = ("diff-index",) if failing_call == "diff-index" else ("rev-list", "log")
+        monkeypatch.setattr(
+            CodeVerifier, "_git", lambda self, *a: None if a[0] in fails else real(self, *a)
+        )
+        one = check(repo, "src/client.py")
+        assert (one.status, "baseline" in one.detail) == ("unverifiable", True)
+
     @pytest.mark.parametrize("command", ["cat-file", "diff-index"])
     def test_a_failed_git_call_claims_nothing(self, repo, monkeypatch, command):
         repo.write("src/client.py", body("client"))
@@ -438,15 +496,79 @@ class TestNotCheckable:
             assert (one.status, "could not be compared" in one.detail) == ("changed", True)
 
 
-def test_move_is_followed_past_a_later_file_with_the_old_name(repo):
-    repo.git("mv", "src/old.py", "src/new.py")
-    repo.commit(day(2))
-    repo.write("src/old.py", "unrelated\n")
-    repo.commit(day(3))
-    repo.git("rm", "-q", "src/old.py")
-    repo.commit(day(4))
-    one = check(repo, "src/old.py")
-    assert (one.status, one.current_path) == ("moved", "src/new.py")
+class TestReusedNames:
+    """Once a name was used again, what became of the first file is not guessed at."""
+
+    def test_deleted_restored_by_a_revert_then_renamed(self, repo):
+        repo.git("rm", "-q", "src/old.py")
+        repo.commit(day(2))
+        repo.git("revert", "--no-edit", "HEAD", when=day(3))
+        repo.git("mv", "src/old.py", "src/new.py")
+        repo.commit(day(4))
+        assert check(repo, "src/old.py").status == "unverifiable"
+
+    def test_deleted_on_a_side_branch_but_kept_by_the_merge(self, repo):
+        repo.git("checkout", "-q", "-b", "side")
+        repo.git("rm", "-q", "src/old.py")
+        repo.commit(day(2))
+        repo.git("checkout", "-q", "main")
+        repo.write("main.txt", "m\n")
+        repo.commit(day(2))
+        repo.git("merge", "-q", "--no-commit", "--no-ff", "side", when=day(3))
+        repo.git("checkout", "HEAD", "--", "src/old.py")
+        repo.commit(day(3))
+        assert check(repo, "src/old.py").status == "ok"
+        repo.git("mv", "src/old.py", "src/new.py")
+        repo.commit(day(4))
+        assert check(repo, "src/old.py").status == "unverifiable"
+
+    def test_a_later_file_had_the_old_name(self, repo):
+        repo.git("mv", "src/old.py", "src/new.py")
+        repo.commit(day(2))
+        repo.write("src/old.py", "unrelated\n")
+        repo.commit(day(3))
+        repo.git("rm", "-q", "src/old.py")
+        repo.commit(day(4))
+        assert check(repo, "src/old.py").status == "unverifiable"
+
+    @pytest.mark.parametrize("committed", [True, False])
+    def test_a_later_file_has_a_name_from_the_chain(self, repo, committed):
+        repo.git("mv", "src/old.py", "src/mid.py")
+        repo.commit(day(2))
+        repo.git("mv", "src/mid.py", "src/new.py")
+        if committed:
+            repo.commit(day(3))
+        repo.write("src/mid.py", "unrelated\n")
+        if committed:
+            repo.commit(day(4))
+        assert check(repo, "src/old.py").status == "unverifiable"
+
+
+class TestWorktreeEdits:
+    def test_only_an_edit_to_the_cited_lines_counts(self, repo):
+        text = (repo.root / "src/client.py").read_text()
+        repo.write("src/client.py", "new\n" + text.replace("client line 10\n", "edited\n"))
+        assert check(repo, "src/client.py").status == "changed"
+        assert check(repo, "src/client.py:10").status == "changed"
+        got = check(repo, "src/client.py:12-13")
+        assert (got.status, "src/client.py:13-14" in got.detail) == ("ok", True)
+
+    def test_on_top_of_a_committed_edit(self, repo):
+        text = (repo.root / "src/client.py").read_text()
+        repo.write("src/client.py", "one\n" + text)
+        repo.commit(day(2))
+        repo.write("src/client.py", "two\none\n" + text)
+        assert "src/client.py:7" in check(repo, "src/client.py:5").detail
+
+    def test_a_large_edit_is_one_block(self, repo, monkeypatch):
+        monkeypatch.setattr(code_refs, "_MAX_DIFF_LINES", 1)
+        text = (repo.root / "src/client.py").read_text()
+        repo.write("src/client.py", text.replace("line 5\n", "x\n").replace("line 9\n", "x\n"))
+        assert [check(repo, f"src/client.py:{n}").status for n in (4, 7, 10)] == [
+            "ok",
+            "changed",
+            "ok",
+        ]
 
 
 class TestLimits:

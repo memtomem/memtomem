@@ -17,6 +17,7 @@ are ``unverifiable``, never ``gone``.
 
 from __future__ import annotations
 
+import difflib
 import hashlib
 import os
 import re
@@ -53,6 +54,8 @@ _MAX_CALL_SECONDS = 30.0
 _MAX_GIT_OUTPUT_BYTES = 64 * 1024 * 1024
 _MAX_RENAME_HOPS = 10
 _MAX_FILE_BYTES = 8 * 1024 * 1024
+#: Above this many changed lines, lines inside the changed part are not matched up.
+_MAX_DIFF_LINES = 2000
 
 # Variables that point Git at another repository or change how a pathspec is
 # read. The question is about the worktree at ``root``.
@@ -168,6 +171,10 @@ class _LimitReached(GitCheckError):
     """A time or size limit stopped Git. What it would have said is unknown."""
 
 
+class _BaselineUnread(GitCheckError):
+    """Git failed on the baseline commit, so nothing can be compared with it."""
+
+
 @dataclass(frozen=True)
 class CheckedCitation:
     citation: Citation
@@ -205,7 +212,8 @@ class _History:
     """What one walk of the branch says. Children come before their parents."""
 
     commits: list[_Commit] = field(default_factory=list)
-    #: Every commit to delete each path, and the last to touch it.
+    #: Every commit to add and to delete each path, and the last to touch it.
+    additions: dict[str, list[_Commit]] = field(default_factory=dict)
     deletions: dict[str, list[_Commit]] = field(default_factory=dict)
     touched: dict[str, _Commit] = field(default_factory=dict)
     deleted_by_name: dict[str, list[str]] = field(default_factory=dict)
@@ -253,6 +261,16 @@ class _Trace:
     commit: str | None = None
 
 
+@dataclass(frozen=True)
+class _Copy:
+    """The worktree copy of a tracked file, next to what the index holds."""
+
+    #: ``None`` when Git converts the file, so the two cannot be compared here.
+    edited: bool | None
+    #: With line endings as in the index. ``None`` if the file cannot be read.
+    data: bytes | None = None
+
+
 class CodeVerifier:
     """Checks citations against one worktree. Build one per run: it caches Git's answers."""
 
@@ -293,7 +311,7 @@ class CodeVerifier:
         self._later: dict[str, frozenset[str] | None] = {}
         self._renames: dict[str, dict[str, str] | None] = {}
         self._hunks: dict[tuple[str, str], list[tuple[int, int, int]] | None] = {}
-        self._edited: dict[str, bool | None] = {}
+        self._copies: dict[str, _Copy] = {}
 
     # -- running git --
 
@@ -420,32 +438,58 @@ class CodeVerifier:
         except (OSError, RuntimeError, ValueError):
             return None
 
-    def _is_edited(self, path: str) -> bool | None:
-        """Whether the worktree copy differs from the index, ``None`` if that is not known.
+    def _copy(self, path: str) -> _Copy:
+        """Compare the worktree copy of ``path`` with the index.
 
         Hashed here instead of asking Git, which would run the path's filter.
         """
-        if path not in self._edited:
-            self._edited[path] = self._compare_with_index(path)
-        return self._edited[path]
+        if path not in self._copies:
+            self._copies[path] = self._compare_with_index(path)
+        return self._copies[path]
 
-    def _compare_with_index(self, path: str) -> bool | None:
-        oid = self._index.blobs.get(path)
-        if oid is None or path in self._index.links:
-            return None
+    def _compare_with_index(self, path: str) -> _Copy:
+        oid = self._index.blobs[path]
         data = self._read(path)
         if data is None:
-            return None
-        if oid in (_blob_id(data, oid), _blob_id(data.replace(b"\r\n", b"\n"), oid)):
+            return _Copy(None)
+        if _blob_id(data, oid) == oid:
+            return _Copy(False, data)
+        # Reads .gitattributes only.
+        names = ("filter", "ident", "working-tree-encoding", "crlf", "text", "eol")
+        out = self._git("check-attr", "-z", *names, "--", path)
+        values = (out or "").split("\0")[2::3]
+        if len(values) != len(names):
+            return _Copy(None, data)
+        *converters, text, eol = values
+        if any(v not in ("unspecified", "unset") for v in converters):
+            return _Copy(None, data)
+        if self._converts_crlf(text, eol, data):
+            data = data.replace(b"\r\n", b"\n")
+        return _Copy(_blob_id(data, oid) != oid, data)
+
+    def _converts_crlf(self, text: str, eol: str, data: bytes) -> bool:
+        """Whether Git would store CRLF in ``data`` as LF."""
+        if text == "unset":
             return False
-        # Reads .gitattributes only. A converted file never matches its blob.
-        attributes = self._git(
-            "check-attr", "-z", "filter", "ident", "working-tree-encoding", "--", path
+        if text == "set" or (text == "unspecified" and eol in ("lf", "crlf")):
+            return True
+        if text != "auto" and not self._autocrlf:
+            return False
+        # Git guesses here, and leaves what looks binary alone.
+        return b"\0" not in data and b"\r" not in data.replace(b"\r\n", b"")
+
+    @cached_property
+    def _autocrlf(self) -> bool:
+        value = self._git("config", "--get", "core.autocrlf")
+        # A key without a value reads as empty and means true.
+        return value is not None and value.strip().lower() in (
+            "",
+            "true",
+            "input",
+            "yes",
+            "on",
+            "1",
         )
-        values = (attributes or "").split("\0")[2::3]
-        if len(values) != 3 or any(v not in ("unspecified", "unset") for v in values):
-            return None
-        return True
 
     # -- baselines --
 
@@ -464,7 +508,9 @@ class CodeVerifier:
             commit = self._history.newest_until(written)
         else:
             out = self._git("rev-list", "-1", f"--before={int(written.timestamp())}", "HEAD")
-            commit = (out or "").strip() or None
+            if out is None:
+                raise _BaselineUnread("git rev-list failed")
+            commit = out.strip() or None
         return self._load_baseline(commit) if commit else None
 
     def _is_commit(self, sha: str) -> bool:
@@ -473,7 +519,7 @@ class CodeVerifier:
             self._commits[sha] = found is not None
         return self._commits[sha]
 
-    def _load_baseline(self, commit: str) -> _Baseline | None:
+    def _load_baseline(self, commit: str) -> _Baseline:
         if commit not in self._baselines:
             out = self._git(
                 "diff-index",
@@ -493,7 +539,10 @@ class CodeVerifier:
                     kind = {"A": base.added, "D": base.deleted}.get(status, base.modified)
                     kind.add(path)
                 self._baselines[commit] = base
-        return self._baselines[commit]
+        found = self._baselines[commit]
+        if found is None:
+            raise _BaselineUnread("git diff-index failed")
+        return found
 
     # -- resolving a cited path --
 
@@ -575,25 +624,34 @@ class CodeVerifier:
             elif part:
                 path = next(parts, "")
                 history.touched.setdefault(path, commit)
-                if part == "D":
+                if part == "A":
+                    history.additions.setdefault(path, []).append(commit)
+                elif part == "D":
                     history.deletions.setdefault(path, []).append(commit)
         for path in history.deletions:
             history.deleted_by_name.setdefault(_name(path), []).append(path)
         return history
 
-    def _first_deletion(self, path: str, after: str) -> _Commit | None:
-        """The first commit after ``after`` to delete ``path``.
+    def _only_deletion(self, path: str, after: str) -> tuple[bool, _Commit | None]:
+        """Whether the fate of ``path`` after ``after`` is clear, and what deleted it.
 
-        The first, not the last: a later file may have reused the name.
+        It is not clear once the name came back or was deleted twice, by a
+        revert, on another branch or for an unrelated file.
         """
-        deletions = self._history.deletions.get(path) if self._history else None
-        if not deletions:
-            return None
+        if self._history is None:
+            return False, None
+        additions = self._history.additions.get(path, [])
+        deletions = self._history.deletions.get(path, [])
+        if not additions and not deletions:
+            return True, None
         if after not in self._later:
             out = self._git("rev-list", f"{after}..HEAD")
             self._later[after] = None if out is None else frozenset(out.split())
         later = self._later[after]
-        return next((c for c in reversed(deletions) if c.sha in later), None) if later else None
+        if later is None or any(c.sha in later for c in additions):
+            return False, None
+        deleted = [c for c in deletions if c.sha in later]
+        return len(deleted) <= 1, deleted[0] if deleted else None
 
     def _renames_in(self, commit: str) -> dict[str, str] | None:
         if commit not in self._renames:
@@ -615,30 +673,37 @@ class CodeVerifier:
             )
         return self._renames[commit]
 
-    def _trace(self, path: str, deletion: _Commit | None) -> _Trace:
-        """Follow a missing file from the commit that removed it, rename by rename."""
+    def _trace(self, path: str, base: _Baseline) -> _Trace:
+        """Follow a file that was in ``base`` and is missing now, rename by rename.
+
+        Anything ambiguous on the way is unknown rather than guessed at.
+        """
         moves, staged_deletes, _ = self._staged
+        after = base.commit
         last: str | None = None
         for _ in range(_MAX_RENAME_HOPS):
+            clear, deletion = self._only_deletion(path, after)
+            if not clear:
+                return _Trace("unknown")
+            left_index = path in moves or path in staged_deletes
+            if last and deletion is None and self._present(path):
+                # Present, but no longer the file Git knew: the name was used again.
+                return _Trace("unknown") if left_index else _Trace("moved", path, last)
             if deletion is not None:
                 renames = self._renames_in(deletion.sha)
                 if renames is None:
                     return _Trace("unknown")
-                last = deletion.sha
-                new = renames.get(path)
-                if new is None:
-                    return _Trace("gone", path, last)
+                if path not in renames:
+                    return _Trace("gone", path, deletion.sha)
+                path, after, last = renames[path], deletion.sha, deletion.sha
             elif path in moves:
-                last, new = None, moves[path]
+                new = moves[path]
+                return _Trace("moved", new) if self._present(new) else _Trace("unknown")
             elif path in staged_deletes or path in self._index.blobs:
                 return _Trace("gone", path)
             else:
                 # Nothing on the branch says it: removed while resolving a merge.
                 return _Trace("unknown")
-            if self._present(new):
-                return _Trace("moved", new, last)
-            path = new
-            deletion = self._first_deletion(path, last) if last else None
         return _Trace("unknown")
 
     # -- contents --
@@ -667,6 +732,17 @@ class CodeVerifier:
             self._hunks[key] = hunks or None
         return self._hunks[key]
 
+    def _lines_in_worktree(self, path: str, start: int, end: int) -> tuple[int, int] | None:
+        """Where lines of the index's copy are in an edited worktree copy.
+
+        ``None`` if they were edited too. Raises ``ValueError`` if that is not known.
+        """
+        data = self._copy(path).data
+        stored = self._git("cat-file", "blob", self._index.blobs[path])
+        if data is None or stored is None:
+            raise ValueError(path)
+        return _lines_after(start, end, _diff_hunks(os.fsencode(stored), data))
+
     def _last_commit_since(self, base: _Baseline, path: str) -> str | None:
         """The latest commit to touch ``path`` after ``base``, if one is known."""
         last = self._history.touched.get(path) if self._history else None
@@ -694,6 +770,11 @@ class CodeVerifier:
                     checked.append(self._check_one(citation, memory, base))
             except _LimitReached:
                 pass
+            except _BaselineUnread:
+                checked = [
+                    CheckedCitation(c, "unverifiable", "the baseline commit could not be compared")
+                    for c in citations[:budget]
+                ]
             budget -= len(checked)
             if len(checked) < len(citations):
                 self.incomplete = True
@@ -728,12 +809,17 @@ class CodeVerifier:
         place = self._place(path)
         if place == "outside":
             return verdict("unverifiable", "outside this worktree")
+        if path in self._index.links or (self.top / path).is_symlink():
+            return verdict("unverifiable", "a symbolic link", path)
         if place == "missing":
             if path in self._index.skipped:
                 return verdict("unverifiable", "not checked out (sparse checkout)", path)
-            deletion = self._first_deletion(path, base.commit) if base else None
-            return self._traced(citation, self._trace(path, deletion))
+            if base is None or path in base.added:
+                return verdict("unverifiable", _NOT_AT_BASELINE)
+            return self._traced(citation, self._trace(path, base))
         if path not in self._index.blobs:
+            if base is not None and path in base.deleted:
+                return verdict("unverifiable", "exists, no longer tracked by Git", path)
             return verdict("ok", "exists, not tracked by Git", path)
 
         if citation.symbol:
@@ -741,31 +827,67 @@ class CodeVerifier:
             if missing is not None:
                 return missing
 
-        edited = self._is_edited(path)
-        if edited:
-            return verdict("changed", "edited in the worktree (not committed)", path)
-        if base is None:
-            return verdict("ok", "exists; no baseline commit to compare with", path)
-        if path in base.added:
-            return verdict("ok", "exists; added after the baseline", path)
-        note = "" if edited is False else "; the worktree copy was not compared"
-        if path not in base.modified:
-            return verdict("ok", f"unchanged{note}", path)
+        return self._check_contents(citation, path, base)
 
-        what = "edited since"
-        if citation.line is not None:
+    def _check_contents(
+        self, citation: Citation, path: str, base: _Baseline | None
+    ) -> CheckedCitation:
+        """The verdict on a tracked file that is here: edited since the baseline or not."""
+
+        def verdict(status: Status, detail: str, commit: str | None = None) -> CheckedCitation:
+            return CheckedCitation(citation, status, detail, path, commit)
+
+        edited = self._copy(path).edited
+        known = base is not None and path not in base.added
+        committed = base is not None and path in base.modified
+        if not known or citation.line is None:
+            if edited:
+                return verdict("changed", "edited in the worktree (not committed)")
+            if base is not None and committed:
+                return self._edited_since(citation, path, base, "edited since")
+            if edited is None:
+                return verdict("unverifiable", _NOT_COMPARED)
+            if base is None:
+                return verdict("ok", "exists; no baseline commit to compare with")
+            return verdict("ok", "exists; added after the baseline" if not known else "unchanged")
+
+        assert base is not None  # nosec B101
+        start, end = citation.line, citation.end_line or citation.line
+        lines = (start, end)
+        if committed:
             hunks = self._hunks_since(base.commit, path)
             if hunks is None:
                 what = "edited since; the cited lines could not be compared"
-            else:
-                kept = _lines_kept(citation, hunks, path)
-                if kept is not None:
-                    return verdict("ok", f"{kept}{note}", path)
-                what = "the cited lines were edited"
+                return self._edited_since(citation, path, base, what)
+            committed_lines = _lines_after(start, end, hunks)
+            if committed_lines is None:
+                return self._edited_since(citation, path, base, "the cited lines were edited")
+            lines = committed_lines
+        if edited is None:
+            return verdict("unverifiable", _NOT_COMPARED)
+        if edited:
+            try:
+                worktree_lines = self._lines_in_worktree(path, *lines)
+            except ValueError:
+                what = "edited in the worktree (not committed); the lines could not be compared"
+                return verdict("changed", what)
+            if worktree_lines is None:
+                return verdict("changed", "the cited lines were edited in the worktree")
+            lines = worktree_lines
+        if not committed and not edited:
+            return verdict("ok", "unchanged")
+        if lines == (start, end):
+            return verdict("ok", "the file changed, the cited lines did not")
+        at = str(lines[0]) + (f"-{lines[1]}" if end != start else "")
+        return verdict("ok", f"the cited lines are unchanged, now at {path}:{at}")
+
+    def _edited_since(
+        self, citation: Citation, path: str, base: _Baseline, what: str
+    ) -> CheckedCitation:
         commit = self._last_commit_since(base, path)
         if commit is None and path in self._staged[2]:
             what += " (not committed)"
-        return verdict("changed", what, path, commit)
+        return CheckedCitation(citation, "changed", what, path, commit)
 
     def _traced(self, citation: Citation, trace: _Trace) -> CheckedCitation:
         if trace.status == "moved":
@@ -786,11 +908,13 @@ class CodeVerifier:
             return CheckedCitation(citation, "unverifiable", detail, path)
 
         name = re.split(r"::|\.", citation.symbol or "")[-1]
-        data = self._read(path)
-        if data is None:
+        copy = self._copy(path)
+        if copy.data is None or b"\0" in copy.data:
             return unknown("the file cannot be read as text")
-        if _mentions(data, name):
+        if _mentions(copy.data, name):
             return None
+        if copy.edited is None:
+            return unknown(_NOT_COMPARED)
         if base is None or path in base.added:
             return unknown(f"{path} does not mention {name}; no baseline to compare with")
         before = self._git("cat-file", "blob", f"{base.commit}:{path}")
@@ -798,43 +922,43 @@ class CodeVerifier:
             return unknown(f"{path} does not mention {name}; its baseline could not be read")
         if not _mentions(os.fsencode(before), name):
             return unknown(f"{path} never mentioned {name}")
-        commit = None if self._is_edited(path) else self._last_commit_since(base, path)
+        commit = None if copy.edited else self._last_commit_since(base, path)
         return CheckedCitation(
             citation, "symbol_gone", f"{path} no longer mentions {name}", path, commit
         )
 
     def _check_absent(self, citation: Citation, cited: str, memory: MemoryText) -> CheckedCitation:
-        """A path that is neither here now nor at the baseline."""
+        """A path that is neither here now nor at the baseline. Never stale, only explained."""
+
+        def unknown(detail: str, commit: str | None = None) -> CheckedCitation:
+            return CheckedCitation(citation, "unverifiable", detail, None, commit)
+
         history = self._history
         if history is None:
-            return CheckedCitation(citation, "unverifiable", "not here; history was not read")
+            return unknown("not here; history was not read")
         deletions = [
-            (deletion, path)
+            deletion
             for path in history.deleted_by_name.get(_name(cited), ())
             if path == cited or path.endswith(f"/{cited}")
             for deletion in history.deletions[path]
         ]
         if not deletions:
             known = "in the history this shallow clone has" if self.shallow else "in this branch"
-            return CheckedCitation(citation, "unverifiable", f"never {known}")
-        written = _utc(memory.written_at)
-        after = [row for row in deletions if row[0].when > written]
-        if not after:
-            last = max(deletions, key=lambda row: row[0].when)[0]
-            detail = "already gone when the memory was written"
-            return CheckedCitation(citation, "unverifiable", detail, None, last.sha)
-        deletion, path = min(after, key=lambda row: row[0].when)
-        return self._traced(citation, self._trace(path, deletion))
+            return unknown(f"never {known}")
+        last = max(deletions, key=lambda c: c.when)
+        if last.when <= _utc(memory.written_at):
+            return unknown("already gone when the memory was written", last.sha)
+        return unknown(_NOT_AT_BASELINE)
 
 
+_NOT_AT_BASELINE = "not in Git yet when the memory was written, and not here now"
+_NOT_COMPARED = "the worktree copy could not be compared; Git converts it or it cannot be read"
 _DIFF_FLAGS = ("--no-ext-diff", "--no-textconv")
 _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+\d+(?:,(\d+))? @@", re.MULTILINE)
 
 
-def _lines_kept(citation: Citation, hunks: list[tuple[int, int, int]], path: str) -> str | None:
-    """What to say when the cited lines survived the edits, ``None`` when they did not."""
-    start = citation.line or 1
-    end = citation.end_line or start
+def _lines_after(start: int, end: int, hunks: list[tuple[int, int, int]]) -> tuple[int, int] | None:
+    """Where lines ``start`` to ``end`` are after the edits, ``None`` if they were edited."""
     shift = 0
     for old_start, old_count, new_count in hunks:
         if old_count == 0:
@@ -845,10 +969,30 @@ def _lines_kept(citation: Citation, hunks: list[tuple[int, int, int]], path: str
             return None
         if old_start < start:
             shift += new_count - old_count
-    if shift == 0:
-        return "the file changed, the cited lines did not"
-    moved = str(start + shift) + (f"-{end + shift}" if end != start else "")
-    return f"the cited lines are unchanged, now at {path}:{moved}"
+    return start + shift, end + shift
+
+
+def _diff_hunks(before: bytes, after: bytes) -> list[tuple[int, int, int]]:
+    """Hunks as ``git diff -U0`` numbers them. Raises ``ValueError`` for a binary file."""
+    if b"\0" in before or b"\0" in after:
+        raise ValueError("binary")
+    old, new = before.split(b"\n"), after.split(b"\n")
+    head = 0
+    while head < min(len(old), len(new)) and old[head] == new[head]:
+        head += 1
+    tail = 0
+    while tail < min(len(old), len(new)) - head and old[-1 - tail] == new[-1 - tail]:
+        tail += 1
+    old, new = old[head : len(old) - tail], new[head : len(new) - tail]
+    if len(old) + len(new) > _MAX_DIFF_LINES:
+        return [(head + (1 if old else 0), len(old), len(new))]
+    blocks = difflib.SequenceMatcher(None, old, new, autojunk=False).get_opcodes()
+    return [
+        # An insertion is numbered by the line before it.
+        (head + i1 + (1 if i2 > i1 else 0), i2 - i1, j2 - j1)
+        for tag, i1, i2, j1, j2 in blocks
+        if tag != "equal"
+    ]
 
 
 def _fields(out: str) -> list[str]:

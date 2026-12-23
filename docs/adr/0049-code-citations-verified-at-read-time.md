@@ -25,7 +25,7 @@ A path that does not exist now may never have existed here.
 
 `mem_verify_code` (`mem_do(action="verify_code")`) and `mm memory verify` read
 file citations out of memory text and ask Git about them. No model is called.
-Nothing is stored: no table, column, job or status on a chunk. A stored verdict
+No verdict is stored: no table, column, job or status on a chunk. A stored verdict
 would be wrong as soon as the next commit landed.
 
 ### D2 — Every verdict is relative to a baseline
@@ -53,16 +53,17 @@ a definite verdict.
 
 Comparing the two ends misses a file that was renamed and then rewritten. The
 check finds the commit that deleted the path, reads that commit's own rename,
-and repeats for the new name. It starts from the *first* deletion after the
-baseline, because a later file may have reused the name.
+and repeats for the new name. If a name on the way was deleted more than once or
+used again after the baseline, by a revert, on a side branch or for another file,
+the answer is `unverifiable`. Telling those cases apart is not attempted.
 
 ### D4 — The server runs Git, read-only
 
 The MCP server did not run `git` for `mem_update_coverage`, where the caller
 already held the SHAs. Here the answer *is* Git's. The calls are fixed
-subcommands (`cat-file`, `check-attr`, `diff-index --cached`, `diff-tree`, `log`,
-`ls-files`, `rev-list`, `rev-parse`) with optional locks, external diff drivers, textconv, the fsmonitor hook
-and lazy fetches turned off. Memory text reaches Git only as a path after `--`
+subcommands (`cat-file`, `check-attr`, `config --get`, `diff-index --cached`,
+`diff-tree`, `log`, `ls-files`, `rev-list`, `rev-parse`) with optional
+locks, external diff drivers, textconv, the fsmonitor hook and lazy fetches turned off. Memory text reaches Git only as a path after `--`
 or after `<commit>:`, and only once it has matched a file in the worktree or
 its history; a tag reaches it only as 40 hexadecimal digits. The
 worktree is the caller's project root, never a parameter.
@@ -71,13 +72,16 @@ Git is never asked to compare the worktree. `git diff` and `git status` pass a
 modified file through the `filter.<name>.clean` or `process` command that the
 repository's configuration names, so a check that promises to only read would run
 arbitrary programs. Git compares commits with the index; memtomem hashes the
-cited worktree files itself and compares them with the index. A file whose
+cited worktree files itself and compares them with the index, allowing for the
+line endings Git would convert. A file whose worktree copy differs because its
 attributes convert it (`filter`, `ident`, `working-tree-encoding`) cannot be
-compared that way, and the answer says so.
+compared that way and is `unverifiable`.
 
 `mm memory verify` opens the configuration and the store read-only. It does not
 create, migrate or backfill either; a store from an older release is an error
-that says how to upgrade it.
+that says how to upgrade it. SQLite may still leave its `-wal` and `-shm` files
+next to a store in WAL mode. The MCP tool runs in a server that has already
+opened the store as usual, which can create or upgrade it.
 
 ### D5 — The boundary of a search
 
@@ -95,8 +99,9 @@ cited does not read the index or the history.
 
 These are reported as `unverifiable` rather than handled: a file a sparse
 checkout leaves out, a path inside a submodule, a path that reaches outside the
-worktree through a symbolic link, and a file moved or deleted only while
-resolving a merge.
+worktree through a symbolic link, a file that is itself a symbolic link, a file
+moved or deleted only while resolving a merge, and a file that was not in Git yet
+at the baseline and is gone now.
 
 ## Consequences
 
