@@ -294,7 +294,34 @@ class TestResetUnknownStore:
         assert "Path is not accessible" in answer["reason"]
         assert _count(db_path, "chunks") == before
 
-    def test_a_path_from_the_environment_is_known(self, home, monkeypatch):
+    @pytest.mark.requires_symlinks
+    def test_a_name_the_loader_does_not_read_is_not_looked_at(self, home, monkeypatch):
+        """``.json`` has no suffix, so it is no fragment, whatever it links to."""
+        _patch_liveness(monkeypatch)
+        runner = CliRunner()
+        db_path = _init_and_index(home, runner)
+        (db_path.parent / "config.d").mkdir()
+        (db_path.parent / "config.d" / ".json").symlink_to(home / "unmounted")
+
+        result = runner.invoke(cli, ["reset", "--yes"])
+
+        assert result.exit_code == 0, result.output
+        assert _count(db_path, "chunks") == 0
+
+    @pytest.mark.parametrize(
+        "unusable",
+        [
+            "invalid",
+            pytest.param(
+                "unreadable",
+                marks=pytest.mark.skipif(
+                    os.name == "nt" or getattr(os, "geteuid", lambda: 1)() == 0,
+                    reason="needs POSIX permissions that apply to this user",
+                ),
+            ),
+        ],
+    )
+    def test_a_path_from_the_environment_is_known(self, home, monkeypatch, unusable):
         """And it is the one deleted: the default store next to it is kept."""
         import shutil
 
@@ -305,10 +332,17 @@ class TestResetUnknownStore:
         other = home / "other.db"
         shutil.copy(default, other)
         assert _count(other, "chunks") == before >= 1
-        (default.parent / "config.json").write_text("{", encoding="utf-8")
+        config_path = default.parent / "config.json"
+        if unusable == "invalid":
+            config_path.write_text("{", encoding="utf-8")
+        else:
+            config_path.chmod(0)
         monkeypatch.setenv("MEMTOMEM_STORAGE__SQLITE_PATH", str(other))
 
-        result = runner.invoke(cli, ["reset", "--yes"])
+        try:
+            result = runner.invoke(cli, ["reset", "--yes"])
+        finally:
+            config_path.chmod(0o600)
 
         assert result.exit_code == 0, result.output
         assert _count(other, "chunks") == 0

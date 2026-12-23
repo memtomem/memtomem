@@ -417,9 +417,11 @@ def _backup_db(db_path: Path) -> Path:
 async def _run(
     yes: bool, *, backup: bool = False, force: bool = False, as_json: bool = False
 ) -> None:
+    from memtomem._runtime_paths import scrub_text
     from memtomem._store_identity import is_file_uri_target
     from memtomem.config import (
         Mem2MemConfig,
+        env_var_owning,
         load_config_d,
         load_config_overrides,
         unknown_store_reasons,
@@ -428,21 +430,23 @@ async def _run(
     from memtomem.storage.sqlite_backend import FILE_URI_STORE_REFUSAL, SqliteBackend
 
     cfg = Mem2MemConfig()
+    # A config file that may not be read is not a missing one, and that is what
+    # the plain probes take it for on Python 3.14. When the environment names
+    # the store the files do not decide it, so they are read as before.
+    by_file = env_var_owning("storage", "sqlite_path") is None
     try:
-        # require_access: a config file that may not be read is not a missing
-        # one, and that is what the plain probes take it for on Python 3.14.
-        load_config_d(cfg, require_access=True)
+        load_config_d(cfg, require_access=by_file)
         # migrate=False: reset only needs the db path here — the auto-discover
         # migration would rewrite config.json (and create its lock sidecar) on a
         # read-only lookup, per feedback_doctor_no_migration_loader. The backend
         # construction below still applies the same storage config.
-        load_config_overrides(cfg, migrate=False, require_access=True)
+        load_config_overrides(cfg, migrate=False, require_access=by_file)
     except ConfigPathAccessError as exc:
         _refuse(
             "Reset refused; nothing was deleted. Part of the config may not be read, so the "
             "database it names is not known.",
             "Restore access to that path, then retry.",
-            cause=str(exc),
+            cause=scrub_text(str(exc)),
             as_json=as_json,
         )
     unknown = unknown_store_reasons(cfg)

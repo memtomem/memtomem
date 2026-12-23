@@ -1740,6 +1740,7 @@ class TestConfigFallback:
         assert "part of the config is unusable: config.json: not valid JSON" in result.output
         assert "using defaults" not in result.output
         assert not custom.exists()
+        assert default.read_bytes() == b"sqlite-fake"
 
     def test_a_failed_look_at_the_config_keeps_the_store_it_named(self, home, monkeypatch):
         custom, default = self._two_stores(home)
@@ -1754,6 +1755,7 @@ class TestConfigFallback:
         assert result.exit_code == 0, result.output
         assert "part of the config is unusable: PermissionError" in result.output
         assert not custom.exists()
+        assert default.read_bytes() == b"sqlite-fake"
 
 
 # -------------------------------------------------------------------- 15
