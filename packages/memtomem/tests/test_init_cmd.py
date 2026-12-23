@@ -5455,10 +5455,12 @@ class TestFreshFlag:
         config_path = config_dir / "config.json"
         ro_dir = tmp_path / "m"
         prior = {
+            # Dropped by --fresh, so a run that got past the check would back up.
+            "mmr": {"enabled": True},
             "indexing": {
                 "memory_dirs": [str(tmp_path / "old")],
                 "read_only_memory_dirs": [str(ro_dir)],
-            }
+            },
         }
         config_path.write_text(json.dumps(prior), encoding="utf-8")
 
@@ -5479,6 +5481,7 @@ class TestFreshFlag:
         assert "read_only_memory_dirs entry" in result.output
         assert json.loads(config_path.read_text(encoding="utf-8")) == prior
         assert list(config_dir.glob("config.json.bak-*")) == []
+        assert not ro_dir.exists()
 
     def test_fresh_preserves_protection_keys_while_dropping_tuning(
         self,
