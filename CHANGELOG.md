@@ -80,6 +80,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   `mm collection search slack "incident review" --json` and `mm collection disconnect slack`.
   The `search` summary named a `NAME` argument the usage line does not show; it now reads
   "Search one collection for QUERY and show links to the original results."
+- **`mem_do` help no longer redirects the `advanced` and `ingest` categories.** 0.7.16 split them
+  up and answered the old names with where each action had moved. Asking for either name now lists
+  the current categories, as for any unknown one. The `ingest` action is unchanged.
 
 ### Fixed
 
