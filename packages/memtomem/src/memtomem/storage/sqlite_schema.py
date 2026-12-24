@@ -8,6 +8,7 @@ import re
 import sqlite3
 from datetime import datetime, timezone
 
+from memtomem._runtime_paths import scrub_text
 from memtomem.embedding.identity import (
     embedding_identity_complete,
     model_mismatch_for_stamp,
@@ -452,10 +453,12 @@ def create_tables(
             "Stored embedding model %s/%s is incomplete or differs from configured %s/%s. "
             "Search quality may be degraded. "
             "Run 'mm embedding-reset' (CLI) or mem_embedding_reset (MCP) to resolve.",
-            model_mismatch[0] or "unknown",
-            model_mismatch[1] or ("" if model_mismatch[0].lower() == "none" else "unknown"),
-            embedding_provider,
-            embedding_model,
+            scrub_text(model_mismatch[0] or "unknown"),
+            scrub_text(
+                model_mismatch[1] or ("" if model_mismatch[0].lower() == "none" else "unknown")
+            ),
+            scrub_text(embedding_provider),
+            scrub_text(embedding_model),
         )
     elif stored_provider is None and stored_model is None:
         # Neither row exists: retain new/legacy DB initialization.
