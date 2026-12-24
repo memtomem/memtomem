@@ -293,6 +293,15 @@ def dense_degraded_hint(mismatch: dict[str, Any] | None) -> str:
             f": DB stored {_embedding_side(mismatch.get('stored'))}, "
             f"config uses {_embedding_side(mismatch.get('configured'))}"
         )
+        if mismatch.get("changed_while_open"):
+            # Not the reset options: this process still holds the old model, so
+            # applying it from here would delete the new model's vectors (#4439).
+            return (
+                f"dense retrieval did not contribute to this query — another process "
+                f"changed the store's embedding settings while this one was running"
+                f"{detail}. Fix: check that the configuration names the stored model, "
+                f"then restart this process."
+            )
     return (
         f"dense retrieval did not contribute to this query — the stored embeddings "
         f"do not match the configured embedding policy{detail}. Fix: run "

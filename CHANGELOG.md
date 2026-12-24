@@ -325,6 +325,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   instead of a traceback. The blocked-file, exemption and error lists of `mm index` and the
   warning about a different stored embedding model escape their text as well.
 
+- **A search no longer compares a query with another model's vectors (#4439).** When another
+  process reset the store to a new embedding model of the same dimension, a server, `mm web` or
+  other process still running on the old model kept ranking the new vectors against its old
+  queries, without a warning. Search now checks the store's recorded model after each such lookup.
+  On a difference it returns keyword results only and says to restart the process. It does not
+  suggest `mm embedding-reset` there, which would delete the new vectors. `GET /api/search`
+  reports the state as `retrieval_stats.dense_suppressed_mismatch`, and
+  `GET /api/chunks/{id}/similar` answers 409 when it would have to embed the chunk.
+
 ### Security
 
 - Recorded one OSV exception, until 2027-01-20, for pillow 13.0.0

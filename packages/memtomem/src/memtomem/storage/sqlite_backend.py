@@ -24,7 +24,11 @@ from uuid import UUID
 import sqlite_vec
 
 from memtomem._store_identity import is_file_uri_target
-from memtomem.embedding.identity import embedding_identity_complete, model_mismatch_for_stamp
+from memtomem.embedding.identity import (
+    EmbeddingIdentity,
+    embedding_identity_complete,
+    model_mismatch_for_stamp,
+)
 from memtomem.config import StorageConfig
 from memtomem.errors import (
     ConfigError,
@@ -32,6 +36,7 @@ from memtomem.errors import (
     EmbeddingPolicyChangedError,
     SchemaDowngradeError,
     SearchDeadlineExceeded,
+    StaleQueryEmbeddingError,
     StorageError,
     StorageStartupError,
     TransactionOwnedError,
@@ -298,6 +303,19 @@ def _rebuild_fts_retrieval(content: str, hierarchy_json: str) -> str:
         except (ValueError, TypeError):
             pass
     return content
+
+
+def _policies_differ(stored: str | None, configured: str) -> TypeGuard[str]:
+    """Whether two policy fingerprints conflict; a missing side is unknown, not a conflict."""
+    return bool(configured and stored is not None and stored != configured)
+
+
+def _stamp_int(rows: Mapping[str, str], key: str) -> int | None:
+    """An integer stamp row, or None when it is absent or malformed."""
+    try:
+        return int(rows[key])
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 class SqliteBackend(
@@ -597,11 +615,7 @@ class SqliteBackend(
         an empty configured fingerprint or an absent stored row is not a
         mismatch, and neither is a ``max_sequence_tokens``-only difference.
         """
-        return bool(
-            self._embedding_policy_fingerprint
-            and stored_policy is not None
-            and stored_policy != self._embedding_policy_fingerprint
-        )
+        return _policies_differ(stored_policy, self._embedding_policy_fingerprint)
 
     def _set_policy_mismatch(self, stored_policy: str, stored_max: int | None) -> None:
         self._policy_mismatch = (
@@ -618,6 +632,98 @@ class SqliteBackend(
         "embedding_policy_fingerprint",
         "embedding_max_sequence_tokens",
     )
+
+    def _read_stamp_rows(self, db: sqlite3.Connection) -> dict[str, str]:
+        """The embedding stamp as *db* sees it now; absent rows are absent keys."""
+        return dict(
+            db.execute(
+                "SELECT key, value FROM _memtomem_meta WHERE key IN (?,?,?,?,?)",
+                self._STAMP_KEYS,
+            ).fetchall()
+        )
+
+    def _stale_probe_error(
+        self, db: sqlite3.Connection, probe: EmbeddingIdentity
+    ) -> StaleQueryEmbeddingError | None:
+        """The refusal for a query made under *probe*, or None when the stamp fits it.
+
+        Uses the write fence's predicates. Unlike the fence it records nothing
+        on the backend: a search in flight across this process's own reset or
+        revert would set the flags just after they were cleared, and they would
+        stick. Every search reads the stamp again instead.
+        """
+        rows = self._read_stamp_rows(db)
+        stored_dim = _stamp_int(rows, "embedding_dimension")
+        stored_policy = rows.get("embedding_policy_fingerprint")
+        dim_differs = stored_dim is not None and stored_dim != probe.dimension
+        model_differs = (
+            model_mismatch_for_stamp(
+                rows.get("embedding_provider"),
+                rows.get("embedding_model"),
+                probe.provider,
+                probe.model,
+            )
+            is not None
+        )
+        policy_differs = _policies_differ(stored_policy, probe.policy_fingerprint)
+        if not (dim_differs or model_differs or policy_differs):
+            return None
+        error = StaleQueryEmbeddingError.vetted(
+            "The stored embedding identity or policy differs from the one this query was "
+            "embedded with, so it was not compared with the stored vectors."
+        )
+        error.mismatch = {
+            "dimension_mismatch": dim_differs,
+            "model_mismatch": model_differs,
+            "policy_mismatch": policy_differs,
+            "stored": {
+                "dimension": stored_dim,
+                "provider": rows.get("embedding_provider"),
+                "model": rows.get("embedding_model"),
+                "policy_fingerprint": stored_policy,
+                "max_sequence_tokens": _stamp_int(rows, "embedding_max_sequence_tokens"),
+            },
+            "configured": {
+                "dimension": probe.dimension,
+                "provider": probe.provider,
+                "model": probe.model,
+                "policy_fingerprint": probe.policy_fingerprint,
+            },
+            "changed_while_open": self.embedding_mismatch is None,
+        }
+        return error
+
+    @asynccontextmanager
+    async def _verified_probe(
+        self, db: sqlite3.Connection, probe: EmbeddingIdentity | None
+    ) -> AsyncIterator[None]:
+        """Refuse the enclosed vector read when the store left *probe*'s identity (#4439).
+
+        The stamp is read on *db* after the read, not before it. Another model's
+        vectors exist only once the reset that restamped the store committed, so
+        a read that saw them is followed by one that sees the new stamp; checking
+        first would leave a gap between the check and the read. A read that
+        failed is checked too, because a reset also changes the vector table's
+        width or drops it. An expired deadline and a cancellation pass through.
+        """
+        if probe is None:
+            yield
+            return
+        try:
+            yield
+        except SearchDeadlineExceeded:
+            raise
+        except Exception as exc:
+            try:
+                stale = self._stale_probe_error(db, probe)
+            except sqlite3.Error:
+                stale = None  # the read's own failure is the one to report
+            if stale is not None:
+                raise stale from exc
+            raise
+        stale = self._stale_probe_error(db, probe)
+        if stale is not None:
+            raise stale
 
     def _fence_vector_write(self, db: sqlite3.Connection) -> None:
         """Refuse to write vectors under an embedding stamp that no longer matches (#2620, #3294).
@@ -642,19 +748,10 @@ class SqliteBackend(
         do not reach it. On a mismatch the backend enters the open-time
         degraded mode.
         """
-        rows = dict(
-            db.execute(
-                "SELECT key, value FROM _memtomem_meta WHERE key IN (?,?,?,?,?)",
-                self._STAMP_KEYS,
-            ).fetchall()
-        )
+        rows = self._read_stamp_rows(db)
 
         cfg_dim = self._dim_mismatch[1] if self._dim_mismatch is not None else self._dimension
-        raw_dim = rows.get("embedding_dimension")
-        try:
-            stored_dim = int(raw_dim) if raw_dim is not None else None
-        except (TypeError, ValueError):
-            stored_dim = None
+        stored_dim = _stamp_int(rows, "embedding_dimension")
         dim_mismatch = (
             (stored_dim, cfg_dim) if stored_dim is not None and stored_dim != cfg_dim else None
         )
@@ -670,10 +767,7 @@ class SqliteBackend(
         if self._policy_differs(stored_policy):
             # The stored limit is only reported, never compared. A malformed one
             # must not stop the mismatch from being recorded and raised.
-            try:
-                stored_max = int(rows["embedding_max_sequence_tokens"])
-            except (KeyError, TypeError, ValueError):
-                stored_max = None
+            stored_max = _stamp_int(rows, "embedding_max_sequence_tokens")
             policy_mismatch: tuple[str, str, int | None, int | None] | None = (
                 stored_policy,
                 self._embedding_policy_fingerprint,

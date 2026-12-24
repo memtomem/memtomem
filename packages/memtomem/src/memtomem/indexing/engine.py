@@ -38,6 +38,7 @@ from memtomem.config import (
 )
 from memtomem import privacy
 from memtomem import __version__ as _memtomem_version
+from memtomem.embedding.identity import embedder_identity
 from memtomem.embedding.probe import embed_document_probe
 from memtomem.errors import (
     EmbeddingError,
@@ -2339,6 +2340,7 @@ class IndexEngine:
                 top_k=1,
                 namespace_filter=ns_filter,
                 project_context_root=project_context_root,
+                probe_identity=embedder_identity(self._embedder),
             )
             return bool(results and results[0].score >= threshold)
         except Exception:

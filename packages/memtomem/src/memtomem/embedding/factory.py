@@ -12,7 +12,21 @@ if TYPE_CHECKING:
 
 
 def create_embedder(config: EmbeddingConfig) -> EmbeddingProvider:
-    """Return the embedding provider for the configured provider name."""
+    """Return the configured provider, carrying the identity it embeds under."""
+    from memtomem.embedding.identity import EmbeddingIdentity, bind_embedding_identity
+
+    embedder = _build_embedder(config)
+    try:
+        identity = EmbeddingIdentity.from_config(config)
+    except ValueError:
+        # An unreadable quantized artifact: the storage and the model load each
+        # report it, and this embedder produces no vector to label.
+        return embedder
+    bind_embedding_identity(embedder, identity)
+    return embedder
+
+
+def _build_embedder(config: EmbeddingConfig) -> EmbeddingProvider:
     provider = config.provider.lower()
 
     if provider == "none":

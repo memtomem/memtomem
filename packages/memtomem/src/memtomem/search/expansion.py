@@ -7,6 +7,7 @@ import logging
 import time
 from typing import TYPE_CHECKING, Any, cast
 
+from memtomem.embedding.identity import embedder_identity
 from memtomem.errors import SearchDeadlineExceeded
 
 if TYPE_CHECKING:
@@ -133,6 +134,7 @@ async def expand_query_headings(
             # retrieval starts. Outside exhaustive mode it keeps to its first KNN
             # attempt and appends fewer heading terms when few rows survive.
             escalate=False,
+            probe_identity=embedder_identity(embedder),
             **deadline_kwargs,
         )
     except SearchDeadlineExceeded:

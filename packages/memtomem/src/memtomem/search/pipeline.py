@@ -89,11 +89,13 @@ from memtomem.config import (
     SessionSummaryConfig,
 )
 from memtomem.constants import SearchOrigin, normalize_search_origin
+from memtomem.embedding.identity import embedder_identity
 from memtomem.errors import (
     ExhaustiveDenseSearchLimitError,
     Mem2MemError,
     RetryableError,
     SearchDeadlineExceeded,
+    StaleQueryEmbeddingError,
     TransactionOwnedError,
 )
 from memtomem.generation import ComponentGeneration
@@ -1400,6 +1402,7 @@ class SearchPipeline:
                     project_context_root=project_context_root,
                     source_filter=source_filter,
                     exhaustive=exhaustive,
+                    probe_identity=embedder_identity(self._embedder),
                     **dense_metadata_kwargs,
                     **rescue_deadline,
                 )
@@ -2161,11 +2164,22 @@ class SearchPipeline:
                             project_context_root=project_context_root,
                             source_filter=source_filter,
                             exhaustive=exhaustive,
+                            probe_identity=embedder_identity(self._embedder),
                             **metadata_kwargs,
                             **deadline_kwargs,
                         )
                     except SearchDeadlineExceeded:
                         raise
+                    except StaleQueryEmbeddingError as exc:
+                        # The mismatch above is the one this backend recorded;
+                        # this one was found by the search itself (#4439). From
+                        # here on the query is in the same suppressed state.
+                        logger.warning("Dense search suppressed: %s", exc)
+                        dense_suppressed_mismatch = True
+                        mismatch_detail = exc.mismatch
+                        use_dense = False
+                        any_leg_active = use_bm25
+                        query_embedding = []
                     except Exception as exc:
                         logger.warning("Dense search unavailable: %s", exc)
                         dense_results = []

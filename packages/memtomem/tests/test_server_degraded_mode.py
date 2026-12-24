@@ -1367,6 +1367,43 @@ async def test_revert_refuses_when_another_process_restamped_the_identity(
         await close_components(comp)
 
 
+async def test_a_revert_that_adopts_a_backfilled_policy_can_still_search(
+    tmp_path, monkeypatch, budget_checks
+):
+    """The revert keeps the stored policy as recorded, which the config would
+    spell differently. The new embedder must carry the adopted one, or every
+    search after the revert would be refused as stale (#4439)."""
+    from memtomem.config import embedding_policy_fingerprint
+    from memtomem.embedding.factory import create_embedder
+
+    config = _degraded_config(tmp_path, monkeypatch)
+    stamp = {"provider": "onnx", "model": "all-MiniLM-L6-v2", "dimension": 384}
+    await _seed_store(config, vectors=1, **stamp)
+    _set_meta(config, embedding_policy_fingerprint="none:v1")
+
+    class _Narrow(_FakeEmbedder):
+        dimension = 384
+
+        async def embed_query(self, query: str) -> list[float]:
+            return [1.0] + [0.0] * 383
+
+    monkeypatch.setattr("memtomem.embedding.factory._build_embedder", lambda _config: _Narrow())
+    monkeypatch.setattr("memtomem.runtime.components.create_embedder", create_embedder)
+    comp = await create_components(config)
+    try:
+        app = _make_app(comp)
+        await mem_embedding_reset(mode="revert_to_stored", ctx=_StubCtx(app))  # type: ignore[arg-type]
+        assert app.storage.embedding_mismatch is None
+        assert embedding_policy_fingerprint(app.config.embedding) != "none:v1"
+
+        _, stats = await app.search_pipeline.search("stored", top_k=3)
+
+        assert stats.dense_suppressed_mismatch is False
+        assert stats.dense_candidates == 1
+    finally:
+        await close_components(comp)
+
+
 async def test_revert_refuses_when_the_stamp_moves_before_it_publishes(
     tmp_path, monkeypatch, budget_checks
 ):
