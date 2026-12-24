@@ -856,16 +856,16 @@ mark {
   min-height: 0;
 }
 .sources-header { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); }
-.sources-header h2 { font-size: 0.95rem; font-weight: 600; }
+.sources-header h2 { font-size: var(--text-md); font-weight: 600; }
 .sources-filter-row { display: flex; align-items: center; gap: var(--space-2); }
 .sources-filter-row input { flex: 1; }
 .sources-ns-chip {
   display: inline-flex; align-items: center; gap: 4px;
-  font-size: 0.78rem; padding: 3px 8px; border-radius: 12px; white-space: nowrap;
-  background: rgba(var(--accent-rgb), 0.12); color: var(--accent-text, var(--accent)); border: 1px solid rgba(var(--accent-rgb), 0.25);
+  font-size: var(--text-xs); padding: 2px 8px; border-radius: 999px; white-space: nowrap;
+  background: rgba(var(--accent-rgb), 0.12); color: var(--accent-text, var(--accent));
 }
 .sources-ns-chip-clear {
-  background: none; border: none; color: var(--accent); cursor: pointer; font-size: 0.72rem; padding: 0 2px; line-height: 1;
+  background: none; border: none; color: var(--accent); cursor: pointer; font-size: var(--text-xs); padding: 0 2px; line-height: 1;
 }
 .sources-ns-chip-clear:hover { color: var(--text); }
 /* Shown only while a narrow window swaps the list for the detail pane. */
@@ -879,19 +879,25 @@ mark {
    the vendor group's ``<summary>`` so both levels flip the same way. A
    collapsed group hides every child but its header. */
 .source-group { margin-bottom: 10px; }
+/* The path takes a line of its own and the pills, counts and actions wrap
+   under it. On one line the actions, which keep their width while hidden,
+   squeezed the path down to an ellipsis. */
 .source-group-header {
   display: flex; align-items: center; gap: 6px;
+  flex-wrap: wrap; row-gap: 4px;
+  position: relative;
   padding: 4px 8px; margin-bottom: 3px;
   user-select: none;
 }
 .source-group-toggle {
   display: flex; align-items: center; gap: 6px;
+  flex-wrap: wrap; row-gap: 4px;
   flex: 1 1 auto; min-width: 0;
   padding: 0; margin: 0; border: 0; background: none;
   font: inherit; color: inherit; text-align: left;
   cursor: pointer;
 }
-.source-group-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 3px; }
+.source-group-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: var(--radius-sm); }
 .source-group-toggle::before {
   content: '▸';
   font-size: 0.62rem; color: var(--muted); width: 10px;
@@ -900,25 +906,34 @@ mark {
 }
 .source-group-memory.is-open > .source-group-header .source-group-toggle::before { transform: rotate(90deg); }
 .source-group-memory:not(.is-open) > :not(.source-group-header) { display: none; }
-.source-group-dir { font-family: var(--mono); font-size: 0.7rem; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }
-.source-group-count { font-size: 0.68rem; color: var(--muted); background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 1px 6px; flex-shrink: 0; margin-left: 6px; }
+.source-group-dir { font-family: var(--mono); font-size: var(--text-xs); color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1 1 calc(100% - 24px); min-width: 0; }
+.source-group-count { font-size: var(--text-xs); color: var(--muted); background: var(--fill); border-radius: 999px; padding: 0 6px; flex-shrink: 0; margin-left: 6px; font-variant-numeric: tabular-nums; }
 
-/* Source item — 2-row layout */
+/* Source item: a row in the tree, not a card. Selection is a tint plus a bar
+   on the leading edge, so it does not rest on the tint alone. */
 .source-item {
+  position: relative;
   display: flex; flex-direction: column; gap: 2px;
-  padding: 8px 10px; background: var(--surface);
-  border: 1px solid var(--border); border-radius: var(--radius);
-  margin-bottom: 4px; cursor: pointer; transition: border-color 0.15s;
-  margin-left: 8px; min-height: 44px;
+  min-height: 44px; padding: 8px 10px;
+  margin: 0 0 2px 8px;
+  border-radius: var(--radius-sm); cursor: pointer;
+  transition: background-color var(--motion-fast);
 }
-.source-item:hover { border-color: var(--accent); }
-.source-item.active { border-color: var(--accent); background: rgba(var(--accent-rgb),0.08); }
+.source-item:hover { background: var(--surface-hover); }
+.source-item.active { background: var(--fill); }
+.source-item.active::before {
+  content: ''; position: absolute; left: 0; top: 8px; bottom: 8px; width: 2px;
+  border-radius: 2px; background: var(--accent);
+}
+@media (forced-colors: active) {
+  .source-item.active::before { background: Highlight; forced-color-adjust: none; }
+}
 .source-item-row1 { display: flex; align-items: center; gap: 6px; }
 .source-type-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
-.source-name { font-family: var(--mono); font-size: 0.78rem; font-weight: 600; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }
-.source-ns-badge { font-size: 0.58rem; padding: 0 4px; line-height: 1.4; }
+.source-name { font-family: var(--mono); font-size: var(--text-sm); font-weight: 600; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }
+.source-ns-badge { font-size: var(--text-xs); padding: 0 6px; line-height: 1.4; }
 .source-item-row2 {
-  font-size: 0.68rem; color: var(--muted); font-family: var(--mono);
+  font-size: var(--text-xs); color: var(--muted); font-variant-numeric: tabular-nums;
   padding-left: 14px;
 }
 
@@ -934,7 +949,7 @@ mark {
  * poorly and many sources here are KO/EN mixed). */
 .source-item-summary { padding-left: 14px; margin-top: 2px; }
 .source-item-title {
-  font-size: 0.72rem; color: var(--muted); font-weight: 400;
+  font-size: var(--text-sm); color: var(--muted); font-weight: 400;
   line-height: 1.3;
   display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 1;
   overflow: hidden;
@@ -942,7 +957,7 @@ mark {
 .source-item-excerpt {
   /* No opacity: --muted is already the lowest-contrast text token, and fading
      it dropped the excerpt below 4.5:1 in both themes. */
-  font-size: 0.68rem; color: var(--muted);
+  font-size: var(--text-xs); color: var(--muted);
   line-height: 1.35; margin-top: 1px;
   display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
   overflow: hidden;
@@ -967,18 +982,18 @@ mark {
 .source-language-drift-banner {
   display: flex; align-items: center; gap: 8px;
   padding: 6px 10px; margin: 4px 8px 6px;
-  background: rgba(255, 200, 64, 0.08);
-  border: 1px solid rgba(255, 200, 64, 0.3);
+  background: var(--warning-bg);
+  border: 1px solid rgba(var(--warning-rgb), 0.3);
   border-radius: var(--radius);
-  font-size: 0.74rem; color: var(--text);
+  font-size: var(--text-xs); color: var(--text);
 }
 .source-language-drift-msg { flex: 1; min-width: 0; }
 .source-drift-regen-btn,
 .source-drift-later-btn { flex-shrink: 0; }
 
-/* Chunk count mini bar */
+/* Chunk count mini bar: a neutral meter, so the accent stays for selection. */
 .source-chunk-bar { height: 2px; background: var(--border); border-radius: 1px; margin-top: 4px; overflow: hidden; }
-.source-chunk-bar-fill { height: 100%; background: var(--accent); border-radius: 1px; opacity: 0.5; }
+.source-chunk-bar-fill { height: 100%; background: var(--border-strong); border-radius: 1px; }
 
 /* Source row actions — hidden by default, visible on hover/focus */
 .source-item-actions {
@@ -996,60 +1011,43 @@ mark {
   align-items: center;
   justify-content: center;
   min-height: 22px;
-  background: var(--bg);
-  border: 1px solid var(--border);
-  color: var(--muted);
-  font-size: 0.68rem;
+  background: var(--fill);
+  border: 1px solid transparent;
+  color: var(--text);
+  font-size: var(--text-xs);
   line-height: 1;
-  padding: 3px 7px;
+  padding: 3px 8px;
   cursor: pointer;
   flex-shrink: 0;
-  border-radius: 4px;
+  border-radius: var(--radius-sm);
   white-space: nowrap;
-  transition: color 0.15s, background 0.15s, border-color 0.15s;
 }
-.source-action-btn:hover {
-  color: var(--text);
-  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
-  background: rgba(var(--accent-rgb),0.08);
-}
+.source-action-btn:hover { background: var(--fill-strong); }
 .source-action-btn:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
 }
-.source-del-btn:hover {
-  color: var(--danger);
-  border-color: rgba(224,90,90,0.45);
-  background: rgba(224,90,90,0.1);
-}
+.source-del-btn:hover { color: var(--danger); background: var(--fill-strong); }
 
 /* Sources stats bar */
+/* A caption, not a box: the list below is the content. */
 .sources-stats {
-  font-size: 0.7rem; color: var(--muted); font-family: var(--mono);
-  padding: 6px 10px; background: rgba(var(--accent-rgb),0.05);
-  border: 1px solid var(--border); border-radius: var(--radius);
-  text-align: center; margin-bottom: 8px;
+  font-size: var(--text-xs); color: var(--muted); font-variant-numeric: tabular-nums;
+  padding: 0 2px; margin-bottom: 6px;
 }
 
 /* Sources list cut short by the /api/sources cap (#2566) */
 .sources-partial-note {
-  font-size: 0.7rem; color: var(--muted);
-  padding: 0 10px; margin: -4px 0 8px; text-align: center;
+  font-size: var(--text-xs); color: var(--muted);
+  padding: 0 2px; margin: 0 0 6px;
 }
 .source-filter-partial {
-  font-size: 0.7rem; color: var(--muted); margin: 4px 0 0;
+  font-size: var(--text-xs); color: var(--muted); margin: 4px 0 0;
 }
 
 /* Sources sort row */
-.sources-sort-row { display: flex; gap: var(--space-2); margin-bottom: 6px; }
-.sources-sort-btn {
-  flex: 1; background: none; border: 1px solid transparent;
-  border-radius: var(--radius); padding: 3px 0;
-  font-size: 0.68rem; color: var(--muted); cursor: pointer;
-  transition: color 0.15s, border-color 0.15s, background 0.15s;
-}
-.sources-sort-btn:hover { color: var(--text); }
-.sources-sort-btn.active { color: var(--accent-text, var(--accent)); border-color: var(--accent); background: rgba(var(--accent-rgb),0.08); }
+.sources-sort-row { margin-bottom: 6px; }
+.sources-sort-btn { flex: 1; }
 #sources-list {
   flex: 1 1 auto;
   min-height: 0;
@@ -1064,74 +1062,47 @@ mark {
   background: var(--surface); border: 1px solid var(--border);
   border-radius: var(--radius); padding: 12px 14px; margin-bottom: 8px;
 }
-.chunk-card-meta { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
-.chunk-card-lines { font-size: 0.7rem; color: var(--muted); font-family: var(--mono); }
-.chunk-card-content { font-size: 0.82rem; line-height: 1.6; color: var(--text); white-space: pre-wrap; word-break: break-word; max-height: 120px; overflow: hidden; position: relative; transition: max-height 0.25s ease; padding-bottom: 8px; }
+.chunk-card-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; margin-bottom: 6px; }
+.chunk-card-lines { font-size: var(--text-xs); color: var(--muted); font-family: var(--mono); }
+.chunk-card-content { font-size: var(--text-sm); line-height: 1.6; color: var(--text); white-space: pre-wrap; word-break: break-word; max-height: 120px; overflow: hidden; position: relative; transition: max-height 0.25s ease; padding-bottom: 8px; }
 /* fade: 토글 필요한 카드(collapsible)에만, 펼쳐진 상태 제외 */
 .chunk-card-content::after { display: none; }
 .chunk-card-collapsible .chunk-card-content:not(.expanded)::after { content: ''; display: block; position: absolute; bottom: 0; left: 0; right: 0; height: 28px; background: linear-gradient(transparent, var(--surface)); pointer-events: none; }
 .chunk-card-content.expanded { max-height: none; padding-bottom: 8px; }
 .chunk-card-collapsible { cursor: pointer; }
-.chunk-card-collapsible:hover { background: var(--surface-hover, rgba(255,255,255,0.04)); }
+.chunk-card-collapsible:hover { border-color: var(--border-strong); }
 /* 확장 가능 힌트 바 — 접힌 상태에서만 표시 */
 .chunk-card-collapsible:not(:has(.chunk-card-content.expanded))::after {
   content: '▾ Show more';
   display: block;
   text-align: center;
-  font-size: 0.68rem;
-  color: var(--accent);
+  font-size: var(--text-xs);
+  color: var(--muted);
   padding: 5px 0 1px;
   border-top: 1px solid var(--border);
   margin-top: 4px;
-  opacity: 0.7;
-  transition: opacity 0.15s;
 }
-.chunk-card-collapsible:not(:has(.chunk-card-content.expanded)):hover::after { opacity: 1; }
+.chunk-card-collapsible:not(:has(.chunk-card-content.expanded)):hover::after { color: var(--text); }
 /* 펼친 상태 힌트 */
 .chunk-card-collapsible:has(.chunk-card-content.expanded)::after {
   content: '▴ Collapse';
   display: block;
   text-align: center;
-  font-size: 0.68rem;
+  font-size: var(--text-xs);
   color: var(--muted);
   padding: 5px 0 1px;
   border-top: 1px solid var(--border);
   margin-top: 4px;
-  opacity: 0.5;
-  transition: opacity 0.15s;
 }
-.chunk-card-collapsible:has(.chunk-card-content.expanded):hover::after { opacity: 0.9; }
+.chunk-card-collapsible:has(.chunk-card-content.expanded):hover::after { color: var(--text); }
 
 /* ── Index Tab ── */
-/* The mode toggle (compose / folder / upload) is a segmented control: a track
-   with the selected mode raised on it, distinct from the main tabs. */
+/* The mode toggle (compose / folder / upload) is a segmented control. */
 .index-mode-toggle {
-  display: flex; gap: 4px;
   flex-shrink: 0;
   width: fit-content;
   max-width: calc(100% - 40px);
   margin: var(--space-5) var(--space-5) 0;
-  padding: var(--space-1);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  background: var(--surface-subtle);
-}
-.index-mode-toggle .btn-ghost {
-  background: none;
-  border: 0;
-  border-radius: var(--radius-sm);
-  color: var(--muted);
-  font-size: 0.82rem;
-  min-height: 40px;
-  padding: var(--space-2) var(--space-4);
-  transition: color 0.15s, border-color 0.15s;
-}
-.index-mode-toggle .btn-ghost:hover { color: var(--text); }
-.index-mode-toggle .btn-ghost.btn-active {
-  color: var(--text);
-  border: 0;
-  background: var(--surface-raised);
-  box-shadow: var(--shadow-sm), inset 0 0 0 1px var(--border);
 }
 .index-mode-guide {
   padding: var(--space-2) var(--space-5) 0;
@@ -1187,7 +1158,6 @@ textarea#add-content {
 textarea#add-content:focus { border-color: var(--accent); }
 .compose-content-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 8px; }
 .compose-content-header .field-label { margin: 0; }
-.compose-mode-toggle { display: inline-flex; gap: 4px; }
 .compose-preview { min-height: 150px; padding: 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-subtle); overflow-y: auto; line-height: 1.55; }
 .compose-meta-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 6px; font-size: 0.76rem; color: var(--muted); }
 .compose-shortcut-hint { font-family: var(--mono); font-size: 0.72rem; }
@@ -1285,6 +1255,50 @@ button:disabled { cursor: not-allowed; }
 .status-msg.ok  { background: rgba(var(--success-rgb), 0.12); color: var(--green); border-color: color-mix(in srgb, var(--green) 38%, transparent); }
 .status-msg.err { background: rgba(var(--danger-rgb), 0.12); color: var(--danger); border-color: color-mix(in srgb, var(--danger) 38%, transparent); }
 
+/* ── Segmented control ──
+   One look for every "pick one of a few" row: a track with the selected item
+   raised on it. Seven controls share it and keep their own class names,
+   because scripts toggle those. Selection is a real border, never a shadow,
+   so it stays apart from the focus outline. */
+:is(.sources-sort-row, .view-mode-toggle, .index-mode-toggle, .compose-mode-toggle,
+    .tags-view-toggle, .tags-sort-seg, .tl-view-toggle) {
+  display: flex; gap: 2px; padding: 2px;
+  border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--surface-subtle);
+}
+:is(.sources-sort-row .sources-sort-btn, .view-mode-toggle .view-mode-btn, .index-mode-toggle .btn-ghost,
+    .compose-mode-toggle .btn-ghost, .tags-view-toggle .btn-ghost,
+    .tags-sort-seg .tags-sort-btn, .tl-view-toggle .tl-view-btn) {
+  min-height: 28px; padding: 0 12px;
+  border: 1px solid transparent; border-radius: var(--radius-sm);
+  background: none; color: var(--muted);
+  font-size: var(--text-sm); font-weight: 500; line-height: 1.2; white-space: nowrap;
+  cursor: pointer;
+}
+:is(.sources-sort-row .sources-sort-btn, .view-mode-toggle .view-mode-btn, .index-mode-toggle .btn-ghost,
+    .compose-mode-toggle .btn-ghost, .tags-view-toggle .btn-ghost,
+    .tags-sort-seg .tags-sort-btn, .tl-view-toggle .tl-view-btn):hover { background: none; color: var(--text); }
+:is(.sources-sort-row .sources-sort-btn.active, .view-mode-toggle .view-mode-btn.active, .index-mode-toggle .btn-ghost.btn-active,
+    .compose-mode-toggle .btn-ghost.btn-active, .tags-view-toggle .btn-ghost.btn-active,
+    .tags-sort-seg .tags-sort-btn.btn-active, .tl-view-toggle .tl-view-btn.tl-view-active) {
+  background: var(--surface-raised); border-color: var(--border-strong); color: var(--text);
+}
+/* Inside the track: an outline outside the item would be cut by a track that
+   scrolls sideways. */
+:is(.sources-sort-row .sources-sort-btn, .view-mode-toggle .view-mode-btn, .index-mode-toggle .btn-ghost,
+    .compose-mode-toggle .btn-ghost, .tags-view-toggle .btn-ghost,
+    .tags-sort-seg .tags-sort-btn, .tl-view-toggle .tl-view-btn):focus-visible { outline-offset: -2px; }
+@media (forced-colors: active) {
+  /* Fills and custom border colours are dropped here, so paint the selection
+     in system colours. The border keeps its width: no item moves. */
+  :is(.sources-sort-row .sources-sort-btn.active, .view-mode-toggle .view-mode-btn.active, .index-mode-toggle .btn-ghost.btn-active,
+      .compose-mode-toggle .btn-ghost.btn-active, .tags-view-toggle .btn-ghost.btn-active,
+      .tags-sort-seg .tags-sort-btn.btn-active, .tl-view-toggle .tl-view-btn.tl-view-active) {
+    background: Highlight; border-color: Highlight; color: HighlightText;
+    forced-color-adjust: none;
+  }
+}
+
 /* ── Dedup Tab ── */
 #tab-dedup { overflow: hidden; }
 .dedup-controls {
@@ -1375,11 +1389,10 @@ button:disabled { cursor: not-allowed; }
   font-family: var(--mono);
 }
 #tags-search::placeholder { color: var(--muted); }
-.tags-sort-row {
-  display: flex; gap: 2px; margin-bottom: 10px;
-  padding: 3px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface-subtle);
-}
-.tags-sort-btn { font-size: 0.75rem; padding: 4px 10px; border-radius: var(--radius); }
+/* The sort buttons sit in ``.tags-sort-seg``; the system-tag toggle beside
+   them is a separate switch and stays outside the track. */
+.tags-sort-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); margin-bottom: 10px; }
+.tags-sort-seg { max-width: 100%; overflow-x: auto; }
 .tags-stats {
   display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
   padding: 8px 12px; margin-bottom: 10px;
@@ -1459,11 +1472,7 @@ button:disabled { cursor: not-allowed; }
 /* No brightness filter on hover: lightening the text took light-theme tags
    below 4.5:1. The border change on button.tag-cloud-item marks hover. */
 .tag-cloud-item:hover { transform: scale(1.15) rotate(0deg) !important; }
-.tags-view-toggle {
-  display: flex; gap: 2px; margin-left: auto;
-  padding: 3px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface-subtle);
-}
-.tags-view-toggle button, .tags-sort-row button { min-height: 44px; }
+.tags-view-toggle { margin-left: auto; }
 button.tag-cloud-item {
   background: var(--surface-subtle);
   border: 1px solid var(--border);
@@ -1724,13 +1733,10 @@ button.tag-cloud-item.tag-cloud-item--system { font-family: var(--mono); border-
   display: grid;
   grid-template-columns: 1fr auto auto auto;
   gap: 8px;
-  padding: 10px 18px;
-  background: var(--bg);
-  border-bottom: 1px solid var(--border);
 }
 .memory-dirs-add-input {
   font-family: var(--mono);
-  font-size: 0.82rem;
+  font-size: var(--text-sm);
   padding: 5px 10px;
 }
 
@@ -1751,27 +1757,24 @@ button.tag-cloud-item.tag-cloud-item--system { font-family: var(--mono); border-
 .sources-vendor-tab {
   background: none; border: none; cursor: pointer;
   color: var(--muted);
-  padding: 8px 10px; font-size: 0.82rem;
+  padding: 8px 10px; font-size: var(--text-sm);
   border-bottom: 2px solid transparent;
   transition: color 0.15s, border-color 0.15s;
   display: inline-flex; align-items: center; gap: 6px;
 }
 .sources-vendor-tab:hover { color: var(--text); }
 .sources-vendor-tab.active {
-  color: var(--accent);
+  color: var(--text);
   border-bottom-color: var(--accent);
 }
 .sources-vendor-tab:focus-visible { outline-offset: -2px; }
 .sources-vendor-tab.sources-vendor-tab-empty:not(.active):not(:hover) { color: var(--muted); }
 .sources-vendor-tab-count {
-  font-size: 0.68rem; color: var(--muted); font-family: var(--mono);
-  padding: 1px 6px; border-radius: 10px;
-  background: var(--bg); border: 1px solid var(--border);
+  font-size: var(--text-xs); color: var(--muted); font-variant-numeric: tabular-nums;
+  padding: 0 6px; border-radius: 999px;
+  background: var(--fill);
 }
-.sources-vendor-tab.active .sources-vendor-tab-count {
-  color: var(--accent);
-  border-color: rgba(var(--accent-rgb, 59, 130, 246), 0.35);
-}
+.sources-vendor-tab.active .sources-vendor-tab-count { color: var(--text); }
 .sources-view { display: flex; flex-direction: column; flex: 1; min-height: 0; height: 100%; overflow: hidden; }
 
 /* ── Memory mode source tree ──
@@ -1789,7 +1792,7 @@ button.tag-cloud-item.tag-cloud-item--system { font-family: var(--mono); border-
   display: flex; align-items: center; gap: 8px;
   padding: 5px 4px;
   cursor: pointer; user-select: none; list-style: none;
-  font-size: 0.84rem;
+  font-size: var(--text-sm);
 }
 .source-vendor-summary::-webkit-details-marker { display: none; }
 .source-vendor-summary::before {
@@ -1800,9 +1803,9 @@ button.tag-cloud-item.tag-cloud-item--system { font-family: var(--mono); border-
 .source-vendor-group[open] > .source-vendor-summary::before { transform: rotate(90deg); }
 .source-vendor-label { color: var(--text); font-weight: 500; }
 .source-vendor-count {
-  font-size: 0.7rem; color: var(--muted); font-family: var(--mono);
-  padding: 1px 7px; border-radius: 10px;
-  background: var(--bg); border: 1px solid var(--border);
+  font-size: var(--text-xs); color: var(--muted); font-variant-numeric: tabular-nums;
+  padding: 0 6px; border-radius: 999px;
+  background: var(--fill);
 }
 .source-category-nav {
   position: sticky;
@@ -1811,7 +1814,7 @@ button.tag-cloud-item.tag-cloud-item--system { font-family: var(--mono); border-
   display: flex;
   gap: 4px;
   padding: 6px 0;
-  background: var(--bg);
+  background: var(--surface);
   border-bottom: 1px solid var(--border);
   overflow-x: auto;
   scrollbar-width: thin;
@@ -1829,7 +1832,7 @@ button.tag-cloud-item.tag-cloud-item--system { font-family: var(--mono); border-
   background: var(--surface);
   color: var(--muted);
   cursor: pointer;
-  font-size: 0.74rem;
+  font-size: var(--text-xs);
 }
 .source-category-nav-btn:hover,
 .source-category-nav-btn:focus-visible {
@@ -1837,9 +1840,9 @@ button.tag-cloud-item.tag-cloud-item--system { font-family: var(--mono); border-
   border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
 }
 .source-category-nav-btn.active {
-  color: var(--accent-text, var(--accent));
-  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
-  background: rgba(var(--accent-rgb), 0.1);
+  color: var(--text);
+  border-color: var(--border-strong);
+  background: var(--fill);
 }
 .source-category-nav-label {
   min-width: 0;
@@ -1849,9 +1852,9 @@ button.tag-cloud-item.tag-cloud-item--system { font-family: var(--mono); border-
 }
 .source-category-nav-count {
   flex-shrink: 0;
-  font-size: 0.68rem;
+  font-size: var(--text-xs);
   color: var(--muted);
-  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
 }
 .source-vendor-products { display: flex; flex-direction: column; gap: 4px; }
 .source-vendor-product { padding: 4px 0; }
@@ -1862,8 +1865,8 @@ button.tag-cloud-item.tag-cloud-item--system { font-family: var(--mono); border-
   z-index: 2;
   display: flex; align-items: center; gap: 8px;
   padding: 4px 4px 4px 18px;
-  background: var(--bg);
-  font-size: 0.78rem;
+  background: var(--surface);
+  font-size: var(--text-sm);
 }
 .source-vendor-products-with-nav .source-vendor-product-header { top: 36px; }
 .source-vendor-product-header:focus-visible {
@@ -1879,11 +1882,11 @@ button.tag-cloud-item.tag-cloud-item--system { font-family: var(--mono); border-
 }
 .source-category-more-status {
   color: var(--muted);
-  font-size: 0.72rem;
-  font-family: var(--mono);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
 }
 /* ``button`` lifts this above ``.btn-xs``, which is declared later and sets its own size. */
-button.sources-group-more-btn { width: calc(100% - 16px); margin: 4px 8px 6px; font-size: 0.76rem; justify-content: center; }
+button.sources-group-more-btn { width: calc(100% - 16px); margin: 4px 8px 6px; font-size: var(--text-xs); justify-content: center; }
 .source-dir-tree-node {
   margin-left: calc(var(--tree-depth, 0) * 12px);
 }
@@ -1917,7 +1920,7 @@ button.sources-group-more-btn { width: calc(100% - 16px); margin: 4px 8px 6px; f
   text-overflow: ellipsis;
   white-space: nowrap;
   font-family: var(--mono);
-  font-size: 0.72rem;
+  font-size: var(--text-xs);
 }
 
 /* Memory source-group: same chevron header as General, plus per-dir
@@ -1927,7 +1930,7 @@ button.sources-group-more-btn { width: calc(100% - 16px); margin: 4px 8px 6px; f
 .source-group-memory { margin-left: 12px; }
 .source-vendor-product .source-group-memory { margin-left: 0; }
 .source-group-stats {
-  font-size: 0.68rem; color: var(--muted); font-family: var(--mono);
+  font-size: var(--text-xs); color: var(--muted); font-variant-numeric: tabular-nums;
   margin-left: auto; flex-shrink: 0; white-space: nowrap;
   padding: 0 4px;
 }
@@ -1941,28 +1944,24 @@ button.sources-group-more-btn { width: calc(100% - 16px); margin: 4px 8px 6px; f
    does not list (#2561). Kept out of the header, where the path has no width
    to spare; it wraps rather than truncates. */
 .source-group-held-note {
-  font-size: 0.68rem; color: var(--muted);
+  font-size: var(--text-xs); color: var(--muted);
   padding: 2px 8px 4px 22px;
 }
 /* Default-memory pill: visual cue for the first entry in
    ``memory_dirs`` config (the conventional primary memory dir). */
 .source-group-default-pill {
-  font-size: 0.62rem; font-weight: 600; letter-spacing: 0.04em;
-  text-transform: uppercase;
-  padding: 1px 6px; border-radius: 999px;
-  background: rgba(var(--accent-rgb, 59, 130, 246), 0.12);
-  color: var(--accent, #3b82f6);
-  border: 1px solid rgba(var(--accent-rgb, 59, 130, 246), 0.25);
+  font-size: var(--text-xs); font-weight: 500;
+  padding: 0 6px; border-radius: 999px;
+  background: rgba(var(--accent-rgb), 0.12);
+  color: var(--accent-text, var(--accent));
   margin-left: 4px;
 }
 /* Tier pill for project / read-only roots (#2522) — muted so it reads as
    a property of the root, not an accent like the default pill. */
 .source-group-tier-pill {
-  font-size: 0.62rem; font-weight: 600; letter-spacing: 0.04em;
-  text-transform: uppercase;
-  padding: 1px 6px; border-radius: 999px;
-  color: var(--muted);
-  border: 1px solid var(--border);
+  font-size: var(--text-xs); font-weight: 500;
+  padding: 0 6px; border-radius: 999px;
+  background: var(--fill); color: var(--muted);
   margin-left: 4px;
 }
 /* Discovered sub-section: auto-detected memory dirs we haven't indexed
@@ -1972,13 +1971,13 @@ button.sources-group-more-btn { width: calc(100% - 16px); margin: 4px 8px 6px; f
   margin-top: 6px;
   padding: 4px 6px;
   background: rgba(0, 0, 0, 0.04);
-  border-radius: 4px;
+  border-radius: var(--radius-sm);
   opacity: 0.85;
 }
 .source-vendor-discovered-summary {
   display: flex; align-items: center; gap: 6px;
   cursor: pointer; user-select: none;
-  font-size: 0.74rem; color: var(--muted);
+  font-size: var(--text-xs); color: var(--muted);
   padding: 2px 4px;
 }
 .source-vendor-discovered-label { font-weight: 500; }
@@ -1988,9 +1987,9 @@ button.sources-group-more-btn { width: calc(100% - 16px); margin: 4px 8px 6px; f
 .source-vendor-placeholder {
   display: flex; align-items: center; gap: 8px;
   padding: 8px 12px;
-  font-size: 0.78rem; color: var(--muted);
+  font-size: var(--text-xs); color: var(--muted);
 }
-.source-vendor-add-cta { font-size: 0.7rem; }
+.source-vendor-add-cta { font-size: var(--text-xs); }
 .source-group-missing > .source-group-header .source-group-dir {
   text-decoration: line-through; color: var(--muted);
 }
@@ -2001,7 +2000,16 @@ button.sources-group-more-btn { width: calc(100% - 16px); margin: 4px 8px 6px; f
 }
 .source-group-header:hover .source-group-actions,
 .source-group-header:focus-within .source-group-actions { opacity: 1; }
-.source-group-actions .btn-xs { font-size: 0.7rem; padding: 2px 6px; }
+/* With a pointer the actions float over the end of the path line while they
+   are shown, so they leave no empty line behind while hidden. Touch and
+   narrow windows show them all the time, on a line of their own. */
+@media (hover: hover) and (min-width: 761px) {
+  .source-group-actions {
+    position: absolute; top: 2px; right: 8px;
+    padding-left: 6px; background: var(--surface);
+  }
+}
+.source-group-actions .btn-xs { font-size: var(--text-xs); padding: 2px 6px; }
 .source-group-remove:not(:disabled):hover { color: var(--danger); }
 
 /* Toast action button — paired with ``showToast(..., {action})``.
@@ -2203,17 +2211,7 @@ kbd {
 .timeline-tag { background: var(--bg); border: 1px solid var(--border); border-radius: 10px; padding: 1px 7px; font-size: 0.7rem; color: var(--muted); }
 
 /* Timeline view toggle */
-.tl-view-toggle {
-  display: flex; gap: 2px; padding: 3px; flex-shrink: 0; overflow: hidden;
-  border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface-subtle);
-}
-.tl-view-toggle button { min-height: 44px; }
-.tl-view-btn {
-  padding: 4px 12px; font-size: 0.78rem; background: none; border: none;
-  color: var(--muted); cursor: pointer; transition: background 0.15s, color 0.15s;
-}
-.tl-view-btn:hover { background: var(--bg); color: var(--text); }
-.tl-view-btn.tl-view-active { background: var(--accent-fill, var(--accent)); color: #fff; }
+.tl-view-toggle { flex-shrink: 0; }
 
 /* Timeline file view */
 .timeline-file-item {
@@ -3589,20 +3587,20 @@ body.dev-mode .home-stats-row { grid-template-columns: repeat(6, 1fr); }
 
 /* ── Chunk Card Actions (Sources tab) ── */
 .chunk-card-actions { display: flex; gap: 4px; margin-left: auto; flex-shrink: 0; }
-.chunk-card-actions button { font-size: 0.68rem; padding: 2px 7px; }
+.chunk-card-actions button { font-size: var(--text-xs); padding: 2px 8px; }
 .chunk-card-edit-area { margin-top: 8px; }
-.chunks-refresh-held { margin: 6px 0; font-size: 0.78rem; color: var(--muted); }
+.chunks-refresh-held { margin: 6px 0; font-size: var(--text-xs); color: var(--muted); }
 .chunk-card-edit-area textarea {
-  width: 100%; min-height: 120px; font-family: var(--mono); font-size: 0.82rem;
-  background: var(--bg); color: var(--text); border: 1px solid var(--accent);
-  border-radius: var(--radius); padding: 8px; resize: vertical;
+  width: 100%; min-height: 120px; font-family: var(--mono); font-size: var(--text-sm);
+  background: var(--bg); color: var(--text); border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm); padding: 8px; resize: vertical;
 }
 .chunk-card-edit-actions { display: flex; gap: 6px; margin-top: 6px; }
 
 /* Chunks browser header controls */
 .chunks-browser-header { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; flex-wrap: wrap; }
-.chunks-browser-info { font-size: 0.75rem; color: var(--muted); }
-.chunks-load-all-btn { font-size: 0.72rem; padding: 2px 10px; }
+.chunks-browser-info { font-size: var(--text-xs); color: var(--muted); }
+.chunks-load-all-btn { font-size: var(--text-xs); padding: 2px 10px; }
 
 /* ── Context Window (Search results) ── */
 .context-window-row { display: flex; align-items: center; gap: 8px; padding: 0 20px 0 0; }
@@ -3641,10 +3639,7 @@ body.dev-mode .home-stats-row { grid-template-columns: repeat(6, 1fr); }
 .context-pos { font-size: 0.68rem; color: var(--muted); display: block; margin-bottom: 2px; }
 
 /* Task B: Document View in Sources */
-.view-mode-toggle { display: flex; gap: 2px; background: var(--bg); border-radius: var(--radius); padding: 2px; border: 1px solid var(--border); margin-left: auto; }
-.view-mode-btn { background: none; border: none; color: var(--muted); font-size: 0.72rem; padding: 3px 10px; border-radius: 4px; cursor: pointer; transition: background 0.15s, color 0.15s; }
-.view-mode-btn:hover { color: var(--text); }
-.view-mode-btn.active { background: var(--accent-fill, var(--accent)) !important; color: #fff !important; }
+.view-mode-toggle { margin-left: auto; }
 .document-view { position: relative; }
 .document-copy-btn { position: absolute; top: 8px; right: 8px; z-index: 1; }
 .document-content { max-height: 70vh; overflow-y: auto; padding: 8px; font-size: 0.82rem; line-height: 1.6; background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius); }
@@ -5358,6 +5353,9 @@ button.ctx-runtime-chip--greyed:focus-visible {
   }
   .cmd-trigger-kbd { display: none; }
   .tab-btn { min-width: 44px; min-height: 44px; }
+  :is(.sources-sort-row .sources-sort-btn, .view-mode-toggle .view-mode-btn, .index-mode-toggle .btn-ghost,
+      .compose-mode-toggle .btn-ghost, .tags-view-toggle .btn-ghost,
+      .tags-sort-seg .tags-sort-btn, .tl-view-toggle .tl-view-btn) { min-height: 44px; }
   .search-bar { padding: var(--space-2) var(--space-3); flex-wrap: wrap; }
   .search-bar .search-input-wrap { flex: 1 1 calc(100% - 92px); }
   #search-btn { flex: 0 0 auto; }
@@ -5365,11 +5363,20 @@ button.ctx-runtime-chip--greyed:focus-visible {
   #save-star-btn,
   #group-toggle,
   #view-toggle { order: 4; }
-  .sources-layout .sources-sidebar { width: 100%; flex: 1 1 auto; }
+  /* One pane at a time, so it owns the whole height. The 768px rules above
+     stack both panes and cap the list at 280px; that fits only while both
+     are shown. ``#sources-list`` stays the box that scrolls: the automatic
+     "more" loader listens to it. */
+  #tab-sources.active { overflow: hidden; }
+  .sources-layout { flex: 1; min-height: 0; height: 100%; overflow: hidden; }
+  .sources-layout .sources-sidebar {
+    display: flex; width: 100% !important; flex: 1 1 auto;
+    height: 100%; max-height: none; min-height: 0; border-bottom: 0;
+  }
   .sources-layout .sources-divider { display: none; }
   .sources-layout.mobile-detail .sources-sidebar { display: none; }
   .sources-layout:not(.mobile-detail) .chunks-browser { display: none; }
-  .sources-layout.mobile-detail .chunks-browser { display: block; width: 100%; }
+  .sources-layout.mobile-detail .chunks-browser { display: block; width: 100%; height: 100%; min-height: 0; }
   .sources-mobile-back { display: inline-flex; align-items: center; flex: 0 0 auto; }
   .chunks-browser-header { position: sticky; top: 0; z-index: 5; background: var(--bg); padding-block: var(--space-2); }
   .settings-nav { width: 176px; }
@@ -5416,7 +5423,7 @@ button.ctx-runtime-chip--greyed:focus-visible {
   .feature-page-header { padding: var(--space-4) var(--space-3); }
   .tags-layout { grid-template-columns: 1fr; }
   .tags-header-row, .tags-sort-row { align-items: stretch; flex-wrap: wrap; }
-  .tags-view-toggle button, .tags-sort-row button { flex: 1 1 auto; min-width: 44px; }
+  .tags-view-toggle .btn-ghost, .tags-sort-seg .tags-sort-btn { flex: 1 1 auto; min-width: 44px; }
   .timeline-controls { display: grid; grid-template-columns: 1fr; }
   .timeline-controls > * { width: 100%; }
   .scratch-add-row { display: grid; grid-template-columns: 1fr; }
@@ -5518,9 +5525,6 @@ button.ctx-global-count-btn:focus-visible {
      still took the row's width, squeezing the folder name to an ellipsis.
      Show them and let the row wrap under the name; the stats badge already
      pushes itself and the actions to the right. */
-  .source-group-header { flex-wrap: wrap; row-gap: 4px; }
-  .source-group-toggle { flex-wrap: wrap; row-gap: 4px; }
-  .source-group-dir { flex: 1 1 calc(100% - 24px); }
   .source-group-actions { opacity: 1; margin-left: auto; }
 }
 @media (max-width: 400px) {

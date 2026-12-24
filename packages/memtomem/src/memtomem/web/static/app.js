@@ -7449,7 +7449,7 @@ async function browseSource(path, limit = 100, enterMobileDetail = false) {
             <div class="chunk-card-actions">
               <button class="btn-ghost btn-xs card-copy-btn" title="${escapeAttr(t('chunks.card_copy_title'))}">${escapeHtml(t('chunks.card_copy'))}</button>
               <button class="btn-ghost btn-xs card-edit-btn" title="${escapeAttr(t('chunks.card_edit_title'))}">${escapeHtml(t('chunks.card_edit'))}</button>
-              <button class="btn-danger btn-xs card-delete-btn" title="${escapeAttr(t('chunks.card_delete_title'))}">${escapeHtml(t('chunks.card_delete'))}</button>
+              <button class="btn-ghost btn-danger btn-xs card-delete-btn" title="${escapeAttr(t('chunks.card_delete_title'))}">${escapeHtml(t('chunks.card_delete'))}</button>
             </div>
           </div>
         `;
