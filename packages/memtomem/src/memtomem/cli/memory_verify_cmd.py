@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
-from types import SimpleNamespace
 
 import click
 
@@ -93,11 +92,14 @@ async def _verify(
     from memtomem.cli import _bootstrap
     from memtomem.cli.memory_doctor_cmd import _load_config_read_only
     from memtomem.models import InvalidScopeFilterError, NamespaceFilter, ScopeFilter
-    from memtomem.runtime.project_context import _resolve_project_context_root
+    from memtomem.runtime.project_context import (
+        _reaches_project_tier,
+        _resolve_project_context_from_dirs,
+    )
     from memtomem.services.code_verification import format_report, report_payload, verify_code
     from memtomem.services.search_service import validate_scope_vocabulary
     from memtomem.storage.read_only import open_store_read_only
-    from memtomem.tools.code_refs import GitCheckError
+    from memtomem.tools.code_refs import CodeVerifier, GitCheckError
 
     if not _bootstrap._CONFIG_PATH.exists():
         raise click.ClickException("memtomem is not configured. Run 'mm init' to set up.")
@@ -109,16 +111,35 @@ async def _verify(
 
     # Not ``cli_components``: that may migrate the config and create or upgrade the store.
     config = _load_config_read_only()
+    cwd = Path.cwd()
+    project_dirs = config.indexing.project_memory_dirs
+    try:
+        context = _resolve_project_context_from_dirs(
+            project_dirs, anchor=cwd, scope=effective_scope
+        )
+        if context is None:
+            # A linked worktree lies outside the project it belongs to.
+            main = CodeVerifier(cwd).main_worktree_dir()
+            if main is not None:
+                context = _resolve_project_context_from_dirs(
+                    project_dirs, anchor=main, scope=effective_scope
+                )
+    except GitCheckError as e:
+        raise click.ClickException(f"nothing was checked: {e}") from None
+    if context is None and _reaches_project_tier(effective_scope):
+        # Without a context the filter would admit every project's memories.
+        raise click.ClickException(
+            "this directory is in no registered project, so --scope can only be 'user' here."
+        )
+
     async with open_store_read_only(config.storage) as storage:
         try:
             report = await verify_code(
                 storage,
                 # The worktree the user is in, which in a linked worktree is not
                 # the registered project root.
-                Path.cwd(),
-                project_context_root=_resolve_project_context_root(
-                    SimpleNamespace(config=config), scope=effective_scope
-                ),
+                cwd,
+                project_context_root=context,
                 source_filter=source_filter,
                 tag_filter=tag_filter,
                 namespace_filter=NamespaceFilter.parse(

@@ -191,8 +191,10 @@ class TestVerdicts:
         repo.commit(day(2))
         got = check(repo, "src/client.py", day(3), [f"git-head-{first}"])
         assert got.status == "changed"
-        # A tag naming a commit this clone lacks falls back to the date.
-        assert check(repo, "src/client.py", day(3), ["git-head-" + "a" * 40]).status == "ok"
+        # A tag naming a commit this clone lacks is not replaced by the date.
+        for cited in ("src/client.py", "src/client.py::retry"):
+            one = check(repo, cited, day(3), ["git-head-" + "a" * 40])
+            assert (one.status, "baseline" in one.detail) == ("unverifiable", True)
 
     def test_lines_shifted_but_untouched(self, repo):
         text = (repo.root / "src/client.py").read_text()
@@ -274,6 +276,17 @@ def test_short_path_that_two_later_files_had(repo):
     repo.git("rm", "-q", "p/other.py", "q/other.py")
     repo.commit(day(3))
     assert check(repo, "`other.py`").status == "unverifiable"
+
+
+def test_an_absolute_path_names_one_file(repo):
+    repo.git("rm", "-q", "src/old.py")
+    repo.commit(day(2))
+    top = CodeVerifier(repo.root).top.as_posix()
+    assert check(repo, f"{top}/src/old.py").status == "gone"
+    assert check(repo, f"{top}/old.py").status == "unverifiable"
+    assert check(repo, f"{top}/client.py").status == "unverifiable"
+    (result,) = CodeVerifier(repo.root / "src").check([MemoryText(f"{top}/client.py", day(1))])
+    assert result.status == "unverifiable"
 
 
 def test_project_root_below_the_worktree_top_wins(tmp_path):
@@ -493,7 +506,7 @@ class TestNotCheckable:
             assert check(repo, "src/client.py::retry").status == "unverifiable"
         else:
             one = check(repo, "src/client.py:3")
-            assert (one.status, "could not be compared" in one.detail) == ("changed", True)
+            assert (one.status, "could not be compared" in one.detail) == ("unverifiable", True)
 
 
 class TestReusedNames:
@@ -543,6 +556,40 @@ class TestReusedNames:
             repo.commit(day(4))
         assert check(repo, "src/old.py").status == "unverifiable"
 
+    @pytest.mark.parametrize("one_commit", [True, False])
+    @pytest.mark.parametrize("by_tag", [True, False])
+    def test_another_file_has_the_cited_name_now(self, repo, one_commit, by_tag):
+        tags = [f"git-head-{repo.git('rev-parse', 'HEAD')}"] if by_tag else []
+        repo.git("mv", "src/client.py", "src/new.py")
+        if not one_commit:
+            repo.commit(day(2))
+        repo.write("src/client.py", "unrelated\n")
+        repo.commit(day(3))
+        assert check(repo, "src/client.py::retry", tags=tags).status == "unverifiable"
+        if not one_commit:
+            assert check(repo, "src/client.py", tags=tags).status == "unverifiable"
+
+
+class TestCitedLines:
+    @pytest.mark.parametrize("lines", ["23", "400", "20-23"])
+    def test_lines_the_file_never_had(self, repo, lines):
+        assert check(repo, "src/client.py:22").status == "ok"
+        one = check(repo, f"src/client.py:{lines}")
+        assert (one.status, "22 lines" in one.detail) == ("unverifiable", True)
+
+    def test_lines_a_later_file_does_not_have(self, repo):
+        repo.write("src/fresh.py", body("fresh", 5))
+        repo.commit(day(2))
+        assert check(repo, "src/fresh.py:5").status == "ok"
+        assert check(repo, "src/fresh.py:6").status == "unverifiable"
+
+    def test_edits_at_both_ends_of_a_large_file(self, repo):
+        repo.write("big.py", body("big", 1001))
+        repo.commit(day(0.5))
+        text = body("big", 1001).replace("line 1\n", "x\n").replace("line 1001\n", "x\n")
+        repo.write("big.py", text)
+        assert check(repo, "`big.py:501`").status == "unverifiable"
+
 
 class TestWorktreeEdits:
     def test_only_an_edit_to_the_cited_lines_counts(self, repo):
@@ -566,7 +613,7 @@ class TestWorktreeEdits:
         repo.write("src/client.py", text.replace("line 5\n", "x\n").replace("line 9\n", "x\n"))
         assert [check(repo, f"src/client.py:{n}").status for n in (4, 7, 10)] == [
             "ok",
-            "changed",
+            "unverifiable",
             "ok",
         ]
 
@@ -587,6 +634,23 @@ class TestLimits:
         assert result.status == "unverifiable"
         assert "limit" in result.citations[0].detail
         assert verifier.incomplete
+
+    def test_a_file_over_the_limit_is_not_read(self, repo, monkeypatch):
+        verifier = CodeVerifier(repo.root)
+        assert verifier._read("src/old.py")
+        monkeypatch.setattr(code_refs, "_MAX_FILE_BYTES", 10)
+        assert verifier._read("src/old.py") is None
+
+    @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="no named pipes")
+    def test_a_pipe_does_not_block(self, repo):
+        (repo.root / "src/old.py").unlink()
+        os.mkfifo(repo.root / "src/old.py")
+        assert check(repo, "src/old.py").status == "unverifiable"
+
+    def test_only_one_file_is_kept(self, repo):
+        verifier = CodeVerifier(repo.root)
+        verifier.check([MemoryText("src/client.py src/old.py lib/util.py", day(1))])
+        assert verifier._last_copy[0] == "lib/util.py"
 
     def test_too_much_output(self, repo, monkeypatch):
         verifier = CodeVerifier(repo.root)
@@ -721,3 +785,31 @@ async def test_read_only_store_refuses_writes(configured):
         assert await store.recall_chunks(limit=5, project_context_root=Path.cwd())
         with pytest.raises(sqlite3.OperationalError, match="readonly"):
             store._get_db().execute("DELETE FROM chunks")
+
+
+def test_command_in_a_linked_worktree_reads_its_project(configured, repo, tmp_path, monkeypatch):
+    from memtomem.cli import cli
+
+    linked = tmp_path / "linked"
+    repo.git("worktree", "add", "-q", "--detach", str(linked))
+    monkeypatch.chdir(linked)
+    for scope in ([], ["--scope", "project_shared"]):
+        result = CliRunner().invoke(cli, ["memory", "verify", *scope])
+        assert result.exit_code == 0, result.output
+        assert "now src/parser.py" in result.output
+        assert linked.name in result.output
+
+
+def test_command_outside_every_project(configured, tmp_path, monkeypatch):
+    from memtomem.cli import cli
+
+    other = Repo(tmp_path / "other")
+    other.write("a.py", "x\n")
+    other.commit(day(0))
+    monkeypatch.chdir(other.root)
+    runner = CliRunner()
+    # Not every project's memories against this checkout.
+    refused = runner.invoke(cli, ["memory", "verify", "--scope", "project_shared"])
+    assert refused.exit_code == 1
+    assert "no registered project" in refused.output
+    assert "Checked 0 memories" in runner.invoke(cli, ["memory", "verify"]).output

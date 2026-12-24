@@ -587,7 +587,7 @@ extension are not read.
 | `symbol gone` | The file is there but no longer mentions the name after `::`. |
 | `changed` | The file was edited since the memory was written or, when lines are cited, those lines were. Re-read the memory; it may still be right. |
 | `ok` | Unchanged. If only other lines were edited, the new line numbers are shown. |
-| `not checkable` | Nothing to compare with: the path was never in this branch, was already gone when the memory was written, matches several files, is outside the worktree or inside a submodule, is a symbolic link, is left out by a sparse checkout, is converted by a Git attribute and differs from the committed copy, had its name used again after a rename or deletion, was moved or deleted only while resolving a merge, or the run reached its limit (60 seconds or 1000 citations). |
+| `not checkable` | Nothing to compare with: the path was never in this branch, was already gone when the memory was written, matches several files, is outside the worktree or inside a submodule, is a symbolic link, is left out by a sparse checkout, is converted by a Git attribute and differs from the committed copy, had its name used again after a rename or deletion, did not have the cited lines, was compared with a `git-head-<sha>` commit that is not in the repository, was moved or deleted only while resolving a merge, or the run reached its limit (60 seconds or 1000 citations). |
 
 Only the first three count as stale and set `--exit-code`. The comparison starts
 from the commit in the memory's `git-head-<sha>` tag, which `harvest` writes, or
@@ -601,7 +601,7 @@ never creates or upgrades the store, so one written by an older release has to b
 upgraded first, for example by `mm status`; SQLite may leave `-wal` and `-shm`
 files next to it. The MCP tool runs in the server, which opens the store as
 usual, and checks the registered project root; to check a linked worktree, run the
-command inside it ([ADR-0049](../../adr/0049-code-citations-verified-at-read-time.md)).
+command inside it, where it reads the memories of the main worktree's project ([ADR-0049](../../adr/0049-code-citations-verified-at-read-time.md)).
 
 ### Memory hygiene — `mm memory doctor`
 

@@ -40,8 +40,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   never in the branch, or was already gone when the memory was written, is reported as not
   checkable, not as stale. No model is called, no memory, configuration or repository file is
   changed, and no Git filter or other command configured in the repository is run. The command
-  also never creates or upgrades the store. `--exit-code` exits 1 when a memory is stale. In `core` mode agents reach it as `mem_do(action="verify_code")`; `full` mode
-  now has 97 tools. See
+  also never creates or upgrades the store. `--exit-code` exits 1 when a memory is stale. In
+  `core` mode agents reach it as `mem_do(action="verify_code")`; `full` mode now has 97 tools. See
   [Check cited code](docs/guides/reference/organization-maintenance.md#check-cited-code--mm-memory-verify)
   and [ADR-0049](docs/adr/0049-code-citations-verified-at-read-time.md).
 

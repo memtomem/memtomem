@@ -32,7 +32,8 @@ would be wrong as soon as the next commit landed.
 
 The baseline is the commit the memory was written against: the one its
 `git-head-<sha>` tag names, which `harvest` writes, otherwise the newest commit
-on the branch no later than the memory's creation time. Against it, a citation
+on the branch no later than the memory's creation time. If the tagged commit is
+not in the repository, nothing is compared; the date is not used in its place. Against it, a citation
 is one of:
 
 | Status | Meaning | Stale |
@@ -55,7 +56,8 @@ Comparing the two ends misses a file that was renamed and then rewritten. The
 check finds the commit that deleted the path, reads that commit's own rename,
 and repeats for the new name. If a name on the way was deleted more than once or
 used again after the baseline, by a revert, on a side branch or for another file,
-the answer is `unverifiable`. Telling those cases apart is not attempted.
+the answer is `unverifiable`. Telling those cases apart is not attempted. The same
+holds for a cited path that is still there but may be another file now.
 
 ### D4 — The server runs Git, read-only
 
@@ -87,7 +89,9 @@ opened the store as usual, which can create or upgrade it.
 
 Memories are read through `recall_chunks`, so held sources and other projects'
 notes stay out. Unknown and out-of-boundary chunk ids are reported alike, as a
-count.
+count. `mm memory verify` in a linked worktree uses the project of the main
+worktree. Outside every registered project it reads user memories only and
+refuses a project `--scope`.
 
 ### D6 — Limits are reported
 
@@ -95,7 +99,9 @@ The answer says when older memories were left out, when the clone is shallow,
 when Git could not list the branch's history, and when a limit stopped the run:
 60 seconds for all Git calls, 30 for one, 64 MiB of output from one, and 1000
 citations. What was not reached is `unverifiable`. A run in which nothing is
-cited does not read the index or the history.
+cited does not read the index or the history. Cited lines that the file did not
+have at the baseline, and lines inside an uncommitted edit too large to match up,
+are `unverifiable`.
 
 These are reported as `unverifiable` rather than handled: a file a sparse
 checkout leaves out, a path inside a submodule, a path that reaches outside the
