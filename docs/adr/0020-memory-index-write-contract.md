@@ -302,11 +302,12 @@ contract) are **unchanged**: no flag, no write, no behavior change.
   lost track of one) is applied at the file-read boundary: a file the run never
   opened supports no claim.
 - **Amended 2026-12-24 (#4434).** The report and both `--fix` reads open the
-  index without waiting and read regular files only, up to 256 KiB. Before,
+  index without waiting and accept regular files only, up to 256 KiB. Before,
   the report waited on a named pipe at `MEMORY.md` for as long as it had no
   writer, and `--fix` left such a path out and could claim `clean`. Now `--fix`
   leaves a directory out only when nothing is at the index's path (a dangling
-  link counts as nothing); a pipe, a directory, a symlink loop or a file over
+  link counts as nothing, and so does a directory that is itself a symlink
+  loop); a pipe, a directory, a looping link or a file over
   the limit gets the per-file `error` above. The limit is there for the
   analysis and not for the read: `--fix` compares each dead line with every
   entry. A file within the 200-line and 200-character caps is always under it.

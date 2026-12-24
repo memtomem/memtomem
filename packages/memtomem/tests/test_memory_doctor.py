@@ -5192,6 +5192,11 @@ def _make_too_large(path: Path) -> None:
     path.write_bytes(b"x" * (mod._INDEX_READ_LIMIT_BYTES + 1))
 
 
+def _make_too_large_not_utf8(path: Path) -> None:
+    _make_too_large(path)
+    path.write_bytes(path.read_bytes() + b"\xff")
+
+
 class TestIndexFileRead:
     """The index file is read without waiting and within a limit (#4434)."""
 
@@ -5254,9 +5259,11 @@ class TestIndexFileRead:
         _make_directory(index)
         _, payload = self._run()
 
-        # Windows refuses the open itself, with its own message.
-        finding = self._index_findings(payload, index)["index_missing"]
-        assert finding["summary"].startswith("could not read MEMORY.md: ")
+        summary = self._index_findings(payload, index)["index_missing"]["summary"]
+        if sys.platform == "win32":  # the open itself is refused, in the system's words
+            assert summary.startswith("could not read MEMORY.md: ")
+        else:
+            assert summary == "could not read MEMORY.md: not a regular file"
 
     @pytest.mark.parametrize("tail", [b"", b"\xff"], ids=["utf8", "not-utf8"])
     def test_an_index_over_the_limit_is_too_large_and_not_checked(self, env, tail):
@@ -5291,6 +5298,8 @@ class TestIndexFileRead:
 
         text = ("\U0001f600" * mod._INDEX_MAX_LINE_CHARS + "\r\n") * mod._INDEX_MAX_LINES
         assert len(text.encode()) <= mod._INDEX_READ_LIMIT_BYTES
+        # The docs name this number.
+        assert mod._INDEX_READ_LIMIT_BYTES == 256 * 1024
 
     # ── the reader ──
 
@@ -5344,6 +5353,7 @@ class TestIndexFileRead:
             pytest.param(_make_directory, "", id="directory"),
             pytest.param(_make_loop, "", marks=pytest.mark.requires_symlinks, id="loop"),
             pytest.param(_make_too_large, "at least", id="too-large"),
+            pytest.param(_make_too_large_not_utf8, "at least", id="too-large-not-utf8"),
         ],
     )
     def test_fix_reports_an_index_it_cannot_read(self, env, breaking, message, apply):
@@ -5404,11 +5414,20 @@ class TestIndexFileRead:
         assert payload["summary"]["errors"] == 0
 
     @needs_fifo
-    def test_a_pipe_under_a_read_only_root_is_refused_unread(self, env):
+    def test_a_pipe_under_a_read_only_root_is_refused_unopened(self, env, monkeypatch):
         config, index, good = env
         _make_pipe(index)
         config.indexing.memory_dirs = [good.parent]
         config.indexing.read_only_memory_dirs = [index.parent]
+        opened: list[Path] = []
+        real_open = os.open
+
+        def recording(target, *args, **kwargs):
+            if not isinstance(target, int):
+                opened.append(Path(os.fsdecode(target)))
+            return real_open(target, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", recording)
         with _release_a_blocked_reader(index) as rescues:
             result, payload = self._run("--fix")
 
@@ -5416,6 +5435,8 @@ class TestIndexFileRead:
         assert result.exit_code == 1
         assert payload["summary"]["read_only_refused"] == 1
         assert payload["summary"]["errors"] == 0
+        assert good.resolve() in opened  # the recorder sees index opens
+        assert index.resolve() not in opened
 
     # ── --fix: the path changes while the run is going ──
 

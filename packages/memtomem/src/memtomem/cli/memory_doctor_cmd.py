@@ -109,7 +109,7 @@ Checks (per configured ``memory_dir``):
   offered to ``--fix``.
 * **budget** — the index file exceeds its UTF-16-unit / line / per-line-char budget
   (the hot cache loaded into the agent's context each session), or is larger than
-  this command reads (``_INDEX_READ_LIMIT_BYTES``), in which case its content was
+  this command accepts (``_INDEX_READ_LIMIT_BYTES``), in which case its content was
   not checked at all.
 * **cold_candidate** — indexed files never accessed since indexing
   (``access_count`` sum 0 and ``last_accessed_at`` NULL). Informational.
@@ -187,7 +187,7 @@ if TYPE_CHECKING:
 _INDEX_MAX_UNITS = 24_400
 _INDEX_MAX_LINES = 200
 _INDEX_MAX_LINE_CHARS = 200
-# The most this command reads of an index file. The time goes into parsing and
+# The largest index file this command accepts. The time goes into parsing and
 # link checks, and ``--fix`` compares every dead line with every entry, so a
 # limit on the read is what bounds them. A file inside the two line caps above
 # is about 160 KB at most (four bytes a character), so it is always read.
@@ -2656,7 +2656,7 @@ def _read_index_text(index_path: Path) -> str:
         raise _IndexUnreadable("not a regular file") from exc
     except _SourceTooLarge as exc:
         raise _IndexTooLarge(
-            f"it holds at least {exc.size:,} bytes, and this command reads at most "
+            f"it holds at least {exc.size:,} bytes, and this command accepts at most "
             f"{_INDEX_READ_LIMIT_BYTES:,}"
         ) from exc
     except (OSError, UnicodeDecodeError) as exc:
@@ -2998,7 +2998,9 @@ def _collect_fixable(
     (there is nothing for a subtractive fix to act on). What is there need not
     be readable: a pipe, a directory or a path whose ``stat`` was refused is
     kept, and the read in :func:`_run_fix` decides, so a file the run could not
-    look at is reported instead of passing for a clean one (#4434).
+    look at is reported instead of passing for a clean one (#4434). A dir that
+    is itself a symlink loop holds no file: it is a dir that does not exist
+    (#2843), and is skipped like one.
 
     A dir under ``indexing.read_only_memory_dirs`` is refused instead, and
     returned rather than dropped: ``--fix`` rewrites the provider's index file
@@ -3009,7 +3011,7 @@ def _collect_fixable(
     silently because the user asked for a repair that will not happen.
     """
     from memtomem.config import categorize_memory_dir, provider_index_file
-    from memtomem.storage.sqlite_helpers import is_under_any_root, resolve_path
+    from memtomem.storage.sqlite_helpers import is_link_loop, is_under_any_root, resolve_path
 
     out: list[tuple[Path, Path, str]] = []
     refused: list[Path] = []
@@ -3024,7 +3026,8 @@ def _collect_fixable(
         except (FileNotFoundError, NotADirectoryError):
             continue  # absent, or a link to nothing
         except OSError:
-            pass
+            if is_link_loop(resolved):
+                continue
         if is_under_any_root(index_path, read_only_roots):
             refused.append(resolved)
             continue
@@ -3095,8 +3098,8 @@ def _run_fix(
                     _AnalysisSnapshot.of(parsed, candidates=candidates, eligible=eligible),
                 )
             except _IndexUnreadable as exc:
-                # The file decoded at T1 but not under the lock — an agent
-                # rewrote it to non-UTF-8 in between. Same accounting as the
+                # The file was read at T1 but not under the lock: it changed
+                # or went away in between. Same accounting as the
                 # T1 read failure: nothing was written (only the fresh read
                 # raises this), so error + removed=[] is the truth.
                 results.append(
