@@ -191,6 +191,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   section; repair it with `mm config set` or in an editor. While `embedding` is ignored, a save also
   no longer drops an `indexing` value that equals a default.
 
+- **Saving a setting no longer removes `config.json` values that an environment variable hides
+  (#4415).** With `MEMTOMEM_INDEXING__MEMORY_DIRS` set, for example, `mm config set` of any other key
+  deleted the saved `memory_dirs`, so the list was gone once the variable was unset. The MCP
+  `mem_config` tool and the Web UI did the same. The saved value now stays unless the save is of
+  that field. A value that an older version copied from a variable also stays while the variable is
+  set; remove it with `mm config unset`.
+
 - **The `auto_discover` migration no longer saves `MEMTOMEM_INDEXING__MEMORY_DIRS` over the
   `memory_dirs` in `config.json` (#4388).** Starting with the variable set replaced the saved
   directories, so they were gone once the variable was unset. The migration now waits for a start

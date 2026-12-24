@@ -4345,7 +4345,9 @@ def build_comparand(
     - ``GET /api/config/defaults`` (Web UI reset-to-default button) returns
       these values so the UI can pre-fill a field with "what applies if this
       override didn't exist." After Save, ``save_config_overrides`` drops
-      the matching entry so env/fragment values continue to flow through.
+      the matching entry so env/fragment values continue to flow through. It
+      keeps the entry of a field the environment sets unless the save names
+      that field.
 
     ``Mem2MemConfig()`` construction reads env automatically via pydantic-
     settings and runs field ``default_factory`` callables, so env + factory
@@ -4422,6 +4424,12 @@ def save_config_overrides(
     (defaults + env + fragments + env-dependent factories). Only fields
     that differ are written; fields that match the comparand are dropped
     from the output (and any matching existing entry is pruned).
+
+    An existing entry for a field the environment sets is pruned only when
+    *changed* names the field (#4415). A load skips such an entry, so *config*
+    matches the comparand whatever the file holds. The kept entry is not
+    checked against the values being saved, and can conflict with them once
+    the variable is unset.
 
     This closes three silent-persistence patterns in one mechanism:
 
@@ -4558,6 +4566,11 @@ def save_config_overrides(
                 live_val = getattr(live_section, key, None)
                 comp_val = getattr(comp_section, key, None)
                 if live_val is None or live_val == comp_val:
+                    # A load skips the file's value for a field the environment
+                    # sets, so this match does not make that value redundant.
+                    named = requested is not None and f"{section_name}.{key}" in requested
+                    if not named and env_var_owning(section_name, key) is not None:
+                        continue
                     section_data.pop(key, None)
                 else:
                     section_data[key] = live_val
