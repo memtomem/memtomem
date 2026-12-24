@@ -32,6 +32,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Added
 
+- **`mm memory doctor` reports chunks that a directory also stores under another source (#4411).**
+  `copied_chunks` gives, for each configured directory, how many of its chunks of 200 or more
+  characters have the same content hash as a chunk under another source file, and how many of
+  them have a copy under each other directory. It makes a copied directory tree visible, such as
+  an older snapshot of host memory folders indexed beside the current ones. Informational: it
+  does not change the exit code, and search is unchanged.
+
 - **`mm memory doctor` reports what a rebuild from the files would not restore (#4343).**
   `rebuild_namespace` lists the files stored in a namespace that `mm index` into an empty database
   would not give them, with both names. `db_only_state` counts working state that is in no file:
@@ -85,6 +92,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   the current categories, as for any unknown one. The `ingest` action is unchanged.
 
 ### Fixed
+
+- **The configuration guide says which paths an exclude pattern is matched against (#4411).** It
+  said only the path relative to the `memory_dirs` root. A pattern is also matched against the
+  file's resolved absolute path, which is what tells apart two roots that hold the same file
+  names; the guide now says so and gives a pattern that excludes some sibling directories and
+  keeps the others.
 
 - **`mm memory doctor` no longer waits on a named pipe or reads past the index size limit
   (#4382).** A memory file replaced by a pipe while the report ran made the report wait for a
