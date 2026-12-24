@@ -330,7 +330,7 @@ class _SourceNotRegular(Exception):
 
 
 class _SourceTooLarge(Exception):
-    """A source holds more than ``_MAX_INDEX_FILE_BYTES``; ``size`` is the bytes seen."""
+    """A source holds more than the read's limit; ``size`` is the bytes seen."""
 
     def __init__(self, size: int) -> None:
         super().__init__(size)
@@ -338,13 +338,16 @@ class _SourceTooLarge(Exception):
 
 
 def _read_regular_descriptor(
-    descriptor: int, *, expected: os.stat_result | None = None
+    descriptor: int, *, expected: os.stat_result | None = None, limit: int | None = None
 ) -> tuple[bytes, os.stat_result]:
     """The content of the regular file behind ``descriptor``, and its ``fstat``.
 
     The size is checked on the descriptor and again on what was read, since the
-    file can grow in between; at most one byte past the limit is read.
+    file can grow in between; at most one byte past the limit is read. ``limit``
+    is in bytes, ``_MAX_INDEX_FILE_BYTES`` when not given.
     """
+    if limit is None:
+        limit = _MAX_INDEX_FILE_BYTES
     info = os.fstat(descriptor)
     if not stat_module.S_ISREG(info.st_mode):
         raise _SourceNotRegular
@@ -352,10 +355,10 @@ def _read_regular_descriptor(
     # pre-exclusion stat before consuming any bytes from this descriptor.
     if expected is not None and not os.path.samestat(expected, info):
         raise SourceRelinkedError("Source changed between stat and open; retry")
-    if info.st_size > _MAX_INDEX_FILE_BYTES:
+    if info.st_size > limit:
         raise _SourceTooLarge(info.st_size)
     chunks: list[bytes] = []
-    remaining = _MAX_INDEX_FILE_BYTES + 1
+    remaining = limit + 1
     while remaining > 0:
         block = os.read(descriptor, min(remaining, 1 << 20))
         if not block:
@@ -363,7 +366,7 @@ def _read_regular_descriptor(
         chunks.append(block)
         remaining -= len(block)
     data = b"".join(chunks)
-    if len(data) > _MAX_INDEX_FILE_BYTES:
+    if len(data) > limit:
         raise _SourceTooLarge(len(data))
     return data, info
 
@@ -373,8 +376,12 @@ def _read_source_bytes(
     *,
     expected: os.stat_result | None = None,
     bound_to: Path | None = None,
+    limit: int | None = None,
 ) -> bytes:
-    """Read the source at ``path`` without waiting on a pipe, no further than the limit.
+    """Read the source at ``path`` without waiting on a pipe, if it holds at most ``limit``.
+
+    ``limit`` is in bytes, ``_MAX_INDEX_FILE_BYTES`` when not given; at most one
+    byte past it is read.
 
     A symlink is followed. With ``expected``, a different file raises
     :class:`SourceRelinkedError` before the read. Raises ``OSError`` where the path does not open or
@@ -392,13 +399,15 @@ def _read_source_bytes(
     if expected is None or expected.st_ino != 0 or bound_to is None:
         descriptor = os.open(path, _SOURCE_READ_FLAGS)
         try:
-            return _read_regular_descriptor(descriptor, expected=expected)[0]
+            return _read_regular_descriptor(descriptor, expected=expected, limit=limit)[0]
         finally:
             os.close(descriptor)
-    return _read_bound_source_bytes(path, expected, bound_to)
+    return _read_bound_source_bytes(path, expected, bound_to, limit=limit)
 
 
-def _read_bound_source_bytes(path: str | Path, expected: os.stat_result, bound_to: Path) -> bytes:
+def _read_bound_source_bytes(
+    path: str | Path, expected: os.stat_result, bound_to: Path, *, limit: int | None = None
+) -> bytes:
     """:func:`_read_source_bytes` for a source with no inode: the open is bound to ``bound_to``.
 
     Whatever else goes wrong with the open or the read is read in the light of
@@ -414,7 +423,7 @@ def _read_bound_source_bytes(path: str | Path, expected: os.stat_result, bound_t
         except SourcePathChangedError as exc:
             raise SourceRelinkedError("Source path changed while it was opened; retry") from exc
         try:
-            return _read_regular_descriptor(descriptor, expected=expected)[0]
+            return _read_regular_descriptor(descriptor, expected=expected, limit=limit)[0]
         finally:
             os.close(descriptor)
     except SourceRelinkedError:

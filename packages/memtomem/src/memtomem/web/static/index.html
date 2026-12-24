@@ -6,13 +6,27 @@
   <title>memtomem</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
   <link rel="apple-touch-icon" href="/favicon.svg" />
-  <link rel="stylesheet" href="/style.css?v=166" />
+  <link rel="stylesheet" href="/style.css?v=171" />
   <link rel="stylesheet" href="/vendor/prism-tomorrow.min.css?v=1" />
 </head>
 <body>
   <a class="skip-link" href="#main" data-i18n="nav.skip_to_main">Skip to main content</a>
-  <header>
+  <div class="app-shell">
+  <header class="app-sidebar">
     <h1>memtomem</h1>
+    <button id="cmd-palette-trigger" class="btn-ghost cmd-trigger-btn" type="button" data-i18n-title="header.cmd_trigger_title" title="Open Command Palette (⌘K)"><svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.8-3.8"/></svg><span class="cmd-trigger-label" data-i18n="header.cmd_trigger">Jump…</span><kbd class="cmd-trigger-kbd">⌘K</kbd></button>
+    <nav class="tab-nav-landmark" data-i18n-aria-label="nav.landmark_aria" aria-label="Main navigation">
+    <div class="tab-nav" role="tablist" aria-orientation="vertical" aria-label="Navigation">
+      <button id="tabbtn-home" class="tab-btn" role="tab" aria-controls="tab-home" aria-selected="false" tabindex="-1" data-ui-tier="prod" data-tab="home" data-i18n="nav.home">Home</button>
+      <button id="tabbtn-search" class="tab-btn active" role="tab" aria-controls="tab-search" aria-selected="true" tabindex="0" data-ui-tier="prod" data-tab="search" data-i18n="nav.search">Search</button>
+      <button id="tabbtn-sources" class="tab-btn" role="tab" aria-controls="tab-sources" aria-selected="false" tabindex="-1" data-ui-tier="prod" data-tab="sources" data-i18n="nav.sources">Sources</button>
+      <button id="tabbtn-context-gateway" class="tab-btn" role="tab" aria-controls="tab-context-gateway" aria-selected="false" tabindex="-1" data-ui-tier="prod" data-tab="context-gateway" data-i18n="nav.context_gateway">Connections</button>
+      <button id="tabbtn-index" class="tab-btn" role="tab" aria-controls="tab-index" aria-selected="false" tabindex="-1" data-ui-tier="prod" data-tab="index" data-i18n="nav.index">Index</button>
+      <button id="tabbtn-tags" class="tab-btn" role="tab" aria-controls="tab-tags" aria-selected="false" tabindex="-1" data-ui-tier="prod" data-ui-adv="advanced" data-tab="tags" data-i18n="nav.tags">Tags</button>
+      <button id="tabbtn-timeline" class="tab-btn" role="tab" aria-controls="tab-timeline" aria-selected="false" tabindex="-1" data-ui-tier="prod" data-ui-adv="advanced" data-tab="timeline" data-i18n="nav.timeline">Timeline</button>
+      <button id="tabbtn-settings" class="tab-btn" role="tab" aria-controls="tab-settings" aria-selected="false" tabindex="-1" data-ui-tier="prod" data-tab="settings" data-i18n="nav.more">Settings</button>
+    </div>
+    </nav>
     <div class="header-info-bar">
       <span class="header-sys-info clickable" id="header-sys-info" role="button" tabindex="0"></span>
       <span class="header-sep" id="header-sep" hidden></span>
@@ -22,7 +36,6 @@
       <span class="help-tip" data-help-i18n="glossary.units" tabindex="0" role="img" aria-label="Sources are the files you add. Each file is split into searchable chunks. Together, they form your memory collection.">i</span>
     </div>
     <div class="header-actions">
-      <button id="cmd-palette-trigger" class="btn-ghost cmd-trigger-btn" type="button" data-i18n-title="header.cmd_trigger_title" title="Open Command Palette (⌘K)"><svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.8-3.8"/></svg><span class="cmd-trigger-label" data-i18n="header.cmd_trigger">Jump…</span><kbd class="cmd-trigger-kbd">⌘K</kbd></button>
       <button id="app-mode-toggle" class="btn-ghost app-mode-toggle" type="button" aria-pressed="false" data-i18n-title="nav.app_mode_tip" data-i18n-aria-label="nav.app_mode_aria" title="Switch Simple / Advanced view" aria-label="Toggle Simple / Advanced view"><span class="app-mode-label" data-i18n="nav.mode_simple">Simple</span></button>
       <button id="settings-btn" class="btn-ghost btn-icon" data-i18n-title="header.settings_title" data-i18n-aria-label="header.settings_title" title="Settings" aria-label="Settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 8.6a3.4 3.4 0 1 0 0 6.8 3.4 3.4 0 0 0 0-6.8Zm8.2 4.8v-2.8l-2.1-.7a7 7 0 0 0-.7-1.6l1-2-2-2-2 1a7 7 0 0 0-1.6-.7L12 1.5H9.2l-.7 2.1a7 7 0 0 0-1.6.7l-2-1-2 2 1 2a7 7 0 0 0-.7 1.6l-2.1.7v2.8l2.1.7a7 7 0 0 0 .7 1.6l-1 2 2 2 2-1a7 7 0 0 0 1.6.7l.7 2.1H12l.7-2.1a7 7 0 0 0 1.6-.7l2 1 2-2-1-2a7 7 0 0 0 .7-1.6l2.2-.7Z"/></svg></button>
       <button id="lang-toggle" class="btn-ghost btn-icon" data-i18n-title="header.lang_toggle_aria" title="Switch language" aria-label="EN, Switch language">EN</button>
@@ -30,6 +43,8 @@
       <button id="help-toggle" class="btn-ghost btn-icon" data-i18n-title="header.help_title" data-i18n-aria-label="header.help_title" title="Toggle help hints (h)" aria-label="Toggle help hints (h)" aria-pressed="true"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.8 9a2.3 2.3 0 1 1 3.7 1.8c-.9.6-1.5 1-1.5 2.2M12 17h.01"/></svg></button>
     </div>
   </header>
+
+  <div class="app-main">
 
   <div id="embedding-mismatch-banner" class="embedding-mismatch-banner" hidden>
     <span class="emb-banner-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><path d="M10.3 3.9 1.8 18.5a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4.5"/><path d="M12 17h.01"/></svg></span>
@@ -50,18 +65,6 @@
     <span id="model-readiness-msg" class="model-readiness-msg" data-i18n="banner.model_loading">Loading model…</span>
   </div>
 
-  <nav class="tab-nav-landmark" data-i18n-aria-label="nav.landmark_aria" aria-label="Main navigation">
-  <div class="tab-nav" role="tablist" aria-label="Navigation">
-    <button id="tabbtn-home" class="tab-btn" role="tab" aria-controls="tab-home" aria-selected="false" tabindex="-1" data-ui-tier="prod" data-tab="home" data-i18n="nav.home">Home</button>
-    <button id="tabbtn-search" class="tab-btn active" role="tab" aria-controls="tab-search" aria-selected="true" tabindex="0" data-ui-tier="prod" data-tab="search" data-i18n="nav.search">Search</button>
-    <button id="tabbtn-sources" class="tab-btn" role="tab" aria-controls="tab-sources" aria-selected="false" tabindex="-1" data-ui-tier="prod" data-tab="sources" data-i18n="nav.sources">Sources</button>
-    <button id="tabbtn-context-gateway" class="tab-btn" role="tab" aria-controls="tab-context-gateway" aria-selected="false" tabindex="-1" data-ui-tier="prod" data-tab="context-gateway" data-i18n="nav.context_gateway">Connections</button>
-    <button id="tabbtn-index" class="tab-btn" role="tab" aria-controls="tab-index" aria-selected="false" tabindex="-1" data-ui-tier="prod" data-tab="index" data-i18n="nav.index">Index</button>
-    <button id="tabbtn-tags" class="tab-btn" role="tab" aria-controls="tab-tags" aria-selected="false" tabindex="-1" data-ui-tier="prod" data-ui-adv="advanced" data-tab="tags" data-i18n="nav.tags">Tags</button>
-    <button id="tabbtn-timeline" class="tab-btn" role="tab" aria-controls="tab-timeline" aria-selected="false" tabindex="-1" data-ui-tier="prod" data-ui-adv="advanced" data-tab="timeline" data-i18n="nav.timeline">Timeline</button>
-    <button id="tabbtn-settings" class="tab-btn" role="tab" aria-controls="tab-settings" aria-selected="false" tabindex="-1" data-ui-tier="prod" data-tab="settings" data-i18n="nav.more">Settings</button>
-  </div>
-  </nav>
 
   <main id="main" tabindex="-1">
   <!-- ===== HOME TAB ===== -->
@@ -120,33 +123,6 @@
         </div>
       </details>
 
-      <!-- Recent Sources -->
-      <div class="home-recent card">
-        <div class="home-section-title" data-i18n="home.section.recent_sources">Recent Sources</div>
-        <div id="home-recent-list" class="home-recent-list">
-          <div class="loading-panel"><div class="spinner-panel"></div></div>
-        </div>
-      </div>
-
-      <!-- Quick Actions + Pinned Chunks -->
-      <div class="home-bottom-row">
-        <div class="home-quick card">
-          <div class="home-section-title" data-i18n="home.section.quick_actions">Quick Actions</div>
-          <div class="home-quick-actions">
-            <button id="home-search-btn" class="btn-ghost" data-i18n="home.action.search" data-i18n-title="home.action.search_title" title="Open the Search tab">Open Search</button>
-            <button id="home-index-btn" class="btn-ghost" data-i18n="home.action.index" data-i18n-title="home.action.index_title" title="Open the Index tab">Open Index</button>
-            <button id="home-reindex-btn" class="btn-ghost" data-i18n="home.action.reindex" data-i18n-title="home.action.reindex_title" title="Open Index and enable Force re-index. Indexing does not start until you run it.">Prepare Full Re-index</button>
-            <button id="home-export-btn" class="btn-ghost" data-ui-adv="advanced" data-i18n="home.action.export" data-i18n-title="home.action.export_title" title="Open Settings to the Export / Import section">Open Export</button>
-            <button id="home-dedup-btn" class="btn-ghost" data-ui-adv="advanced" data-i18n="home.action.dedup" data-i18n-title="home.action.dedup_title" title="Open Settings to the Deduplicate section. The scan does not start automatically.">Open Dedup Scan</button>
-            <button id="home-tags-btn" class="btn-ghost" data-ui-adv="advanced" data-i18n="home.action.tags" data-i18n-title="home.action.tags_title" title="Open the Tags tab">Open Tags</button>
-          </div>
-        </div>
-        <div class="home-pinned card">
-          <div class="home-section-title" data-i18n="home.section.pinned_chunks">Pinned Chunks</div>
-          <div id="home-pinned-list" class="home-pinned-list"></div>
-        </div>
-      </div>
-
       <!-- Stats Cards -->
       <div class="home-stats-row">
         <div class="stat-card card">
@@ -172,6 +148,33 @@
         <div class="stat-card card" data-ui-tier="dev" hidden>
           <div class="stat-value" id="home-scratch">—</div>
           <div class="stat-label" data-i18n="home.stat.working_memory">Working Memory</div>
+        </div>
+      </div>
+
+      <!-- Recent Sources -->
+      <div class="home-recent card">
+        <div class="home-section-title" data-i18n="home.section.recent_sources">Recent Sources</div>
+        <div id="home-recent-list" class="home-recent-list">
+          <div class="loading-panel"><div class="spinner-panel"></div></div>
+        </div>
+      </div>
+
+      <!-- Quick Actions + Pinned Chunks -->
+      <div class="home-bottom-row">
+        <div class="home-quick card">
+          <div class="home-section-title" data-i18n="home.section.quick_actions">Quick Actions</div>
+          <div class="home-quick-actions">
+            <button id="home-search-btn" class="btn-ghost" data-i18n="home.action.search" data-i18n-title="home.action.search_title" title="Open the Search tab">Open Search</button>
+            <button id="home-index-btn" class="btn-ghost" data-i18n="home.action.index" data-i18n-title="home.action.index_title" title="Open the Index tab">Open Index</button>
+            <button id="home-reindex-btn" class="btn-ghost" data-i18n="home.action.reindex" data-i18n-title="home.action.reindex_title" title="Open Index and enable Force re-index. Indexing does not start until you run it.">Prepare Full Re-index</button>
+            <button id="home-export-btn" class="btn-ghost" data-ui-adv="advanced" data-i18n="home.action.export" data-i18n-title="home.action.export_title" title="Open Settings to the Export / Import section">Open Export</button>
+            <button id="home-dedup-btn" class="btn-ghost" data-ui-adv="advanced" data-i18n="home.action.dedup" data-i18n-title="home.action.dedup_title" title="Open Settings to the Deduplicate section. The scan does not start automatically.">Open Dedup Scan</button>
+            <button id="home-tags-btn" class="btn-ghost" data-ui-adv="advanced" data-i18n="home.action.tags" data-i18n-title="home.action.tags_title" title="Open the Tags tab">Open Tags</button>
+          </div>
+        </div>
+        <div class="home-pinned card">
+          <div class="home-section-title" data-i18n="home.section.pinned_chunks">Pinned Chunks</div>
+          <div id="home-pinned-list" class="home-pinned-list"></div>
         </div>
       </div>
 
@@ -1608,6 +1611,8 @@
     <div id="tl-msg" class="status-msg" hidden></div>
   </div>
   </main>
+  </div>
+  </div>
 
 
   <!-- Expand Modal (I2) -->
@@ -1997,7 +2002,7 @@
   <script src="/vendor/prism-yaml.min.js?v=1"></script>
   <script src="/i18n.js?v=8"></script>
   <script src="/icons.js?v=1"></script>
-  <script src="/app.js?v=258"></script>
+  <script src="/app.js?v=261"></script>
   <script src="/chunk-progress.js?v=1"></script>
   <script src="/settings-config.js?v=41"></script>
   <script src="/sources-memory-dirs.js?v=25"></script>

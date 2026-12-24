@@ -1913,7 +1913,7 @@
   "settings.config.badge_restart": "Restart Required",
   "settings.config.badge_live": "Live Update",
   "settings.config.env_vars_title": "Environment Variables",
-  "settings.config.reload_invalid": "Config file invalid on disk: {error} — fix it (or run `mm init --fresh`) before saving from the UI.",
+  "settings.config.reload_invalid": "Config file invalid on disk: {error} — fix the file or its permissions (or run `mm init --fresh` if the file can be read) before saving from the UI.",
   "settings.config.reload_external": "Config file changed externally — reloaded from disk.",
   "settings.config.load_file_unusable": "The config file {path} could not be used: {error}. The whole file is ignored until it is fixed.",
   "settings.config.load_rejected": "The {section} section in {path} was rejected: {error}. That file's values for the section are ignored until it validates.",

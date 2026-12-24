@@ -58,8 +58,9 @@ Checks (per configured ``memory_dir``):
   summary gives a file edit and an index-side tag change as examples, and
   both staleness summaries carry ``_REINDEX_TAG_NOTE``.
 * **stale_index_blocked** — the same drift on a file the redaction guard
-  would refuse. Split out because ``mm index`` *skips* such a file rather than
-  failing it (the case #2076 measured), so "run `mm index`" would be advice
+  would refuse. Split out because ``mm index`` *skips* such a file (the case
+  #2076 measured): it lists the file as blocked, indexes the rest and exits 1,
+  so the chunks stay as they were and "run `mm index`" would be advice
   that cannot work; the remediation names the audited bypass
   (``--force-unsafe``, itself hard-refused for ``project_shared``) alongside
   removing the matched text, and — when at least one listed file is Markdown —
@@ -67,8 +68,8 @@ Checks (per configured ``memory_dir``):
   (#2076). Matching a pattern is no longer the same as being refused: a file
   whose declaration the guard honours re-indexes normally and is reported as
   ordinary ``stale_index`` instead, which is why the routing asks
-  ``IndexEngine.preview_redaction_decision`` rather than scanning here. Hit
-  counts only; matched bytes are never shown.
+  ``IndexEngine.preview_redaction_decision`` rather than scanning here. The
+  report counts and lists the affected files; matched bytes are never shown.
 * **rebuild_namespace** — indexed files whose stored namespace is not the one an
   index pass into an empty database would give them (a namespace moved in the
   database, or named by the caller). The engine answers that
@@ -108,9 +109,16 @@ Checks (per configured ``memory_dir``):
   reported for a human instead of being link-checked, counted as listed, or
   offered to ``--fix``.
 * **budget** — the index file exceeds its UTF-16-unit / line / per-line-char budget
-  (the hot cache loaded into the agent's context each session).
+  (the hot cache loaded into the agent's context each session), or is larger than
+  this command accepts (``_INDEX_READ_LIMIT_BYTES``), in which case its content was
+  not checked at all.
 * **cold_candidate** — indexed files never accessed since indexing
   (``access_count`` sum 0 and ``last_accessed_at`` NULL). Informational.
+* **copied_chunks** — chunks of this dir whose content hash is also stored
+  under another source file, with the dirs that hold the other copies. Counted
+  over chunks of 200 or more characters under visible sources, policy summaries
+  left out. Present only when its one read succeeded: a store the statement
+  cannot run on gets no finding, which is not a count of zero. Informational.
 * **frontmatter_invalid** — Markdown files whose leading frontmatter block is not
   valid YAML, or whose root is not a mapping (#2719). memtomem reads frontmatter
   line by line, so unquoted prose that breaks the YAML still indexes, while a
@@ -150,7 +158,7 @@ import json
 import re
 import sqlite3
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -180,6 +188,11 @@ if TYPE_CHECKING:
 _INDEX_MAX_UNITS = 24_400
 _INDEX_MAX_LINES = 200
 _INDEX_MAX_LINE_CHARS = 200
+# The largest index file this command accepts. The time goes into parsing and
+# link checks, and ``--fix`` compares every dead line with every entry, so a
+# limit on the read is what bounds them. A file inside the two line caps above
+# is about 160 KB at most (four bytes a character), so it is always read.
+_INDEX_READ_LIMIT_BYTES = 256 * 1024
 
 Severity = Literal["error", "warn", "info"]
 
@@ -1228,24 +1241,29 @@ def _read_chunk_states(
 
 
 def _read_indexable_content(path: Path) -> str | None:
-    """Read ``path`` the way ``IndexEngine._index_file`` reads it, or ``None``.
+    """The text of ``path`` under the indexer's read limits, or ``None``.
 
-    Mirrors the indexer's guards (size ceiling, UTF-8 with a replace fallback,
-    null-byte binary sniff) so a file the indexer would decline is one the
-    doctor declines too — reporting a file as stale that ``mm index`` would
-    never rewrite is a remediation that cannot work.
+    The same reader as ``IndexEngine._index_file``: regular files only, opened
+    without waiting on a pipe, no more than one byte past the size limit read,
+    and the same decoding. A file the indexer would decline for its type, size
+    or null bytes is one the doctor declines too: reporting a file as stale
+    that ``mm index`` would never rewrite is a remediation that cannot work.
+
+    Opened by path, with no earlier ``stat`` to compare: a link that moves to
+    another regular file before the open is read as that file.
     """
-    from memtomem.indexing.engine import _MAX_INDEX_FILE_BYTES
+    from memtomem.indexing.engine import (
+        _read_source_bytes,
+        _SourceNotRegular,
+        _SourceTooLarge,
+    )
+    from memtomem.indexing.redaction_exemption import indexer_text
 
     try:
-        if path.stat().st_size > _MAX_INDEX_FILE_BYTES:
-            return None
-        try:
-            content = path.read_text(encoding="utf-8")
-        except UnicodeDecodeError:
-            content = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
+        data = _read_source_bytes(path)
+    except (OSError, _SourceNotRegular, _SourceTooLarge):
         return None
+    content = indexer_text(data, errors="replace")
     if "\x00" in content[:8192]:
         return None
     return content
@@ -1561,6 +1579,121 @@ def _read_db_only_state(db_path: Path) -> tuple[list[tuple[str, int, str]], list
     return counts, unread
 
 
+# ── copied_chunks: is this dir's text also stored under another source? ──
+
+# Shorter identical text is not the same fact: a bare code-fence line is
+# shared by unrelated files (ADR-0041's measurement). The ADR fixes no value;
+# 200 is this check's.
+_COPY_MIN_CHARS = 200
+
+
+@dataclass
+class _CopiedChunks:
+    """One owning dir's rows, counted in chunks and not in hashes."""
+
+    eligible: int = 0
+    copies: int = 0
+    # Rows with a different source holding their hash, per partner: another
+    # owner's key, this owner's own key (another file here), or ``None`` (a
+    # source under no configured dir). A row counts once per partner however
+    # many sources there hold it, and can count under several partners.
+    partners: Counter[str | None] = field(default_factory=Counter)
+
+
+def _read_copy_groups(db_path: Path) -> list[tuple[str, str, int]] | None:
+    """``(content_hash, source_file, rows)`` for each hash under each visible source.
+
+    One statement on one connection, so the holds and the chunks are one
+    snapshot. ``None`` when the DB cannot be opened or the statement cannot
+    run (a store without the hold tables): the caller then reports nothing,
+    which is a different answer from an empty list.
+    """
+    from memtomem.storage.sqlite_visibility import VISIBLE_SOURCE_C
+
+    conn = _open_readonly_db(db_path)
+    if conn is None:
+        return None
+    try:
+        # SQLite's ``length`` stops at the first NUL, which a chunk may contain.
+        conn.create_function("char_count", 1, len)
+        rows = conn.execute(
+            "SELECT c.content_hash, c.source_file, COUNT(*) FROM chunks c"
+            " WHERE char_count(c.content) >= ? AND (c.origin IS NULL OR c.origin <> ?)"
+            " AND " + VISIBLE_SOURCE_C + " GROUP BY c.content_hash, c.source_file",  # nosec B608
+            (_COPY_MIN_CHARS, ORIGIN_CONSOLIDATION_POLICY),
+        ).fetchall()
+    except sqlite3.DatabaseError:
+        return None
+    finally:
+        conn.close()
+    return [(str(row[0]), str(row[1]), int(row[2])) for row in rows]
+
+
+def _copied_chunks_by_owner(
+    groups: Sequence[tuple[str, str, int]],
+    owner_of: Callable[[str], str | None],
+    wanted: Collection[str] | None = None,
+) -> dict[str, _CopiedChunks]:
+    """Count each owning dir's rows that another source also holds.
+
+    A source is one stored ``source_file`` string, compared as stored, and
+    ``groups`` holds each (hash, source) once. ``owner_of`` gives the key of
+    the dir that owns a source, or ``None``. ``wanted`` limits which owners
+    get a result; their partners are still looked for among all of them.
+    """
+    # Per hash and owner: how many sources hold it, and how many rows. The
+    # second pass goes owner by owner, so a hash that thousands of files share
+    # costs its number of owners squared and not its number of files.
+    sources: dict[str, Counter[str | None]] = {}
+    weights: dict[str, Counter[str | None]] = {}
+    for content_hash, source, rows in groups:
+        owner = owner_of(source)
+        sources.setdefault(content_hash, Counter())[owner] += 1
+        weights.setdefault(content_hash, Counter())[owner] += rows
+    by_owner: dict[str, _CopiedChunks] = {}
+    for content_hash, holders in sources.items():
+        copied = holders.total() > 1
+        for owner, rows in weights[content_hash].items():
+            if owner is None or (wanted is not None and owner not in wanted):
+                continue
+            entry = by_owner.setdefault(owner, _CopiedChunks())
+            entry.eligible += rows
+            if not copied:
+                continue
+            entry.copies += rows
+            for partner, held in holders.items():
+                # An owner is its own partner only through a second source.
+                if partner != owner or held > 1:
+                    entry.partners[partner] += rows
+    return by_owner
+
+
+def _copied_chunks_finding(
+    copied: _CopiedChunks, dir_key: str, labels: dict[str, str]
+) -> Finding | None:
+    if not copied.copies:
+        return None
+    items: list[tuple[int, str]] = []
+    for partner, rows in copied.partners.items():
+        if partner is None:
+            where = "under no configured directory"
+        elif partner == dir_key:
+            where = "in another file of this directory"
+        else:
+            where = f"under {labels.get(partner, partner)}"
+        items.append((rows, f"{rows} also {where}"))
+    items.sort(key=lambda item: (-item[0], item[1]))
+    return Finding(
+        check="copied_chunks",
+        severity="info",
+        summary=(
+            f"{copied.copies} of {copied.eligible} chunk(s) of {_COPY_MIN_CHARS}+ characters "
+            "have the same content hash as a chunk stored under another source file"
+        ),
+        items=[text for _, text in items],
+    )
+
+
 # ── Frontmatter: can a YAML reader read it? ─────────────────────────
 
 # The line that ends a block: three hyphens followed by a space, a tab or the end
@@ -1720,6 +1853,8 @@ def _analyze_dir(
     db_rows: list[tuple[Path, int, str | None, int, float, float]],
     memory_dirs: list[Path],
     held_sources: set[str] | None = None,
+    copied: _CopiedChunks | None = None,
+    copy_labels: dict[str, str] | None = None,
 ) -> DirReport:
     """Run every check for one configured ``memory_dir``. Pure given inputs.
 
@@ -2054,6 +2189,12 @@ def _analyze_dir(
             )
         )
 
+    # copied_chunks — rows of this dir that another source also holds.
+    if copied is not None:
+        copy_finding = _copied_chunks_finding(copied, dir_key, copy_labels or {})
+        if copy_finding is not None:
+            report.findings.append(copy_finding)
+
     _check_frontmatter(report, resolved_dir, list(markdown_norm.values()))
 
     # 5/6/7. Index-file checks (only for providers with a TOC convention).
@@ -2081,10 +2222,10 @@ def _analyze_index_file(
     the TOC file."""
     index_path = root / index_file_name
     try:
-        # Bytes, not ``read_text``: the budget must see the file the way Claude Code
-        # does, with CRLF intact. ``text`` below is the universal-newline view every
-        # other check has always used.
-        raw = index_path.read_bytes().decode("utf-8")
+        # The budget must see the file the way Claude Code does, with CRLF
+        # intact. ``text`` below is the universal-newline view every other check
+        # has always used.
+        raw = _read_index_text(index_path)
         text = raw.replace("\r\n", "\n").replace("\r", "\n")
     except FileNotFoundError:
         report.findings.append(
@@ -2095,16 +2236,26 @@ def _analyze_index_file(
             )
         )
         return
-    except (OSError, UnicodeDecodeError) as exc:
-        # UnicodeDecodeError is a ValueError, not an OSError — without this arm
-        # an undecodable index takes the whole command down (#1769). Bare
-        # ValueError stays uncaught: parse bugs must not masquerade as an
-        # unreadable file.
+    except _IndexTooLarge as exc:
+        # Says only what was seen: the size. The budget's own units were not
+        # measured, and no other index-file check ran.
+        report.findings.append(
+            Finding(
+                check="budget",
+                severity="warn",
+                summary=(
+                    f"{index_file_name} is too large to check: {exc} — its links, wikilinks, "
+                    "unlisted files and line budget were not checked"
+                ),
+            )
+        )
+        return
+    except _IndexUnreadable as exc:
         report.findings.append(
             Finding(
                 check="index_missing",
                 severity="warn",
-                summary=f"could not read {index_file_name}: {_read_error_message(exc)}",
+                summary=f"could not read {index_file_name}: {exc}",
             )
         )
         return
@@ -2270,7 +2421,7 @@ def _gather_reports(
     from collections import defaultdict
 
     from memtomem.indexing.engine import resolve_owning_memory_dir
-    from memtomem.storage.sqlite_helpers import norm_path
+    from memtomem.storage.sqlite_helpers import norm_dir_prefix, norm_path, resolve_path
 
     raw_signals = _read_source_signals(Path(config.storage.sqlite_path))
     db_unreadable = raw_signals is None
@@ -2292,6 +2443,34 @@ def _gather_reports(
 
     engine = _build_discovery_engine(config)
 
+    # The partners of a dir are anywhere in the store, so this is read once and
+    # owners come from every configured root, whatever PATH narrowed the report
+    # to. Not read when the signals were not (``db_unavailable`` is the answer
+    # then) or when no dir is inspected.
+    copied: dict[str, _CopiedChunks] = {}
+    copy_labels: dict[str, str] = {}
+    copy_groups = None
+    if inspect_dirs and not db_unreadable:
+        copy_groups = _read_copy_groups(Path(config.storage.sqlite_path))
+    if copy_groups:
+        root_prefixes = [norm_dir_prefix(root) for root in memory_dirs]
+        owners: dict[str, str | None] = {}
+
+        def owner_of(source: str) -> str | None:
+            if source not in owners:
+                owning = resolve_owning_memory_dir(source, memory_dirs, root_prefixes=root_prefixes)
+                owners[source] = None if owning is None else norm_path(owning)
+            return owners[source]
+
+        inspected = {norm_path(d.expanduser()) for d in inspect_dirs}
+        copied = _copied_chunks_by_owner(copy_groups, owner_of, inspected)
+        partner_keys = {key for entry in copied.values() for key in entry.partners}
+        copy_labels = {
+            key: str(resolve_path(root.expanduser()))
+            for root in memory_dirs
+            if (key := norm_path(root.expanduser())) in partner_keys
+        }
+
     reports: list[DirReport] = []
     for d in inspect_dirs:
         key = norm_path(d.expanduser())
@@ -2303,6 +2482,8 @@ def _gather_reports(
                 db_rows=by_dir.get(key, []),
                 memory_dirs=memory_dirs,
                 held_sources=held_sources,
+                copied=copied.get(key),
+                copy_labels=copy_labels,
             )
         )
 
@@ -2439,15 +2620,52 @@ def _emit_json(reports: list[DirReport]) -> None:
 
 
 class _IndexUnreadable(Exception):
-    """The locked fresh read inside :func:`_apply_fix` could not decode the index.
+    """An index file could not be read; the message says why and is never empty.
 
-    Raised so ``_run_fix`` can report the file as a per-file error instead of
-    letting the traceback corrupt the ``--json`` payload. Deliberately narrow:
-    only the read raises this — lock, ``stat`` and write failures keep
-    propagating, so an exception after the atomic replace can never be
-    misreported as ``removed=[]`` (ADR-0020 §5, every removed line is
+    The report turns it into a finding and ``--fix`` into a per-file error,
+    instead of letting the traceback corrupt the ``--json`` payload.
+    Deliberately narrow: only the read raises this — lock, ``stat`` and write
+    failures keep propagating, so an exception after the atomic replace can
+    never be misreported as ``removed=[]`` (ADR-0020 §5, every removed line is
     auditable).
     """
+
+
+class _IndexTooLarge(_IndexUnreadable):
+    """An index file holds more than ``_INDEX_READ_LIMIT_BYTES``."""
+
+
+def _read_index_text(index_path: Path) -> str:
+    """The index file's text, verbatim: CRLF is kept, which the budget and the splice need.
+
+    Regular files only, opened without waiting on a pipe, and no more than one
+    byte past ``_INDEX_READ_LIMIT_BYTES`` read (#4434). A missing file raises
+    ``FileNotFoundError``, which the report words differently from the rest;
+    every other failure is an :class:`_IndexUnreadable`.
+    """
+    from memtomem.indexing.engine import (
+        _read_source_bytes,
+        _SourceNotRegular,
+        _SourceTooLarge,
+    )
+
+    try:
+        return _read_source_bytes(index_path, limit=_INDEX_READ_LIMIT_BYTES).decode("utf-8")
+    except FileNotFoundError:
+        raise
+    except _SourceNotRegular as exc:
+        raise _IndexUnreadable("not a regular file") from exc
+    except _SourceTooLarge as exc:
+        raise _IndexTooLarge(
+            f"it holds at least {exc.size:,} bytes, and this command accepts at most "
+            f"{_INDEX_READ_LIMIT_BYTES:,}"
+        ) from exc
+    except (OSError, UnicodeDecodeError) as exc:
+        # UnicodeDecodeError is a ValueError, not an OSError — without it an
+        # undecodable index takes the whole command down (#1769). Bare
+        # ValueError stays uncaught: other bugs must not masquerade as an
+        # unreadable file.
+        raise _IndexUnreadable(_read_error_message(exc)) from exc
 
 
 @dataclass
@@ -2659,8 +2877,8 @@ def _apply_fix(
     residual sub-``os.replace`` race remains and is accepted as bounded — see
     the ADR.
 
-    1. **Fresh, newline-preserving re-read** (``read_bytes().decode`` — NOT
-       ``read_text``, which would normalize CRLF→LF before the splice could
+    1. **Fresh, newline-preserving re-read** (:func:`_read_index_text` — NOT
+       ``Path.read_text``, which would normalize CRLF→LF before the splice could
        preserve it).
     2. **Re-validate** each candidate against the fresh content + current disk,
        on two axes.
@@ -2714,10 +2932,10 @@ def _apply_fix(
 
     removed: list[tuple[int, str]] = []
     with writable_memory_file_lock(index_path):
-        # §5.1 — fresh, newline-preserving read (NOT read_text()).
+        # §5.1 — fresh, newline-preserving read.
         try:
-            fresh_text = index_path.read_bytes().decode("utf-8")
-        except (OSError, UnicodeDecodeError) as exc:
+            fresh_text = _read_index_text(index_path)
+        except FileNotFoundError as exc:
             # Only the read is wrapped: nothing has been written yet, so the
             # caller can report error + removed=[] without hiding a write.
             # Failures past this point (stat, atomic replace, lock teardown)
@@ -2776,9 +2994,16 @@ def _collect_fixable(
 ) -> tuple[list[tuple[Path, Path, str]], list[Path]]:
     """Split inspected dirs into fixable ``(dir, index_path, name)`` and refused.
 
-    Only providers with a TOC convention (``provider_index_file``) and an index
-    file actually on disk are fixable; everything else is skipped silently
-    (there is nothing for a subtractive fix to act on).
+    Only providers with a TOC convention (``provider_index_file``) and something
+    at the index file's path are fixable; everything else is skipped silently
+    (there is nothing for a subtractive fix to act on). What is there need not
+    be readable: a pipe, a directory or a path whose ``stat`` was refused is
+    kept, and the read in :func:`_run_fix` decides, so a file the run could not
+    look at is reported instead of passing for a clean one (#4434). A dir that
+    is itself a symlink loop holds no file: it is a dir that does not exist
+    (#2843), and is skipped like one. That is asked of the path as configured,
+    before it is resolved: a non-strict resolution can cancel the looping part
+    against a later ``..`` and name another dir, whose index is not ours to edit.
 
     A dir under ``indexing.read_only_memory_dirs`` is refused instead, and
     returned rather than dropped: ``--fix`` rewrites the provider's index file
@@ -2789,18 +3014,24 @@ def _collect_fixable(
     silently because the user asked for a repair that will not happen.
     """
     from memtomem.config import categorize_memory_dir, provider_index_file
-    from memtomem.storage.sqlite_helpers import is_under_any_root, resolve_path
+    from memtomem.storage.sqlite_helpers import is_link_loop, is_under_any_root, resolve_path
 
     out: list[tuple[Path, Path, str]] = []
     refused: list[Path] = []
     for d in inspect_dirs:
+        if is_link_loop(d.expanduser()):
+            continue
         resolved = resolve_path(d.expanduser())
         index_file_name = provider_index_file(categorize_memory_dir(d))
         if not index_file_name:
             continue
         index_path = resolved / index_file_name
-        if not index_path.is_file():
-            continue
+        try:
+            index_path.stat()
+        except (FileNotFoundError, NotADirectoryError):
+            continue  # absent, or a link to nothing
+        except OSError:
+            pass
         if is_under_any_root(index_path, read_only_roots):
             refused.append(resolved)
             continue
@@ -2834,8 +3065,8 @@ def _run_fix(
         try:
             # T1 (analysis snapshot). Terminator-stripped ``raw`` is CRLF-agnostic,
             # so this read need not be newline-preserving — only the apply splice is.
-            text = index_path.read_bytes().decode("utf-8")
-        except (OSError, UnicodeDecodeError) as exc:
+            text = _read_index_text(index_path)
+        except (FileNotFoundError, _IndexUnreadable) as exc:
             # An unread index supports no claim — dropping it here made the run
             # report "clean" about a file it never opened (#1769). Report it as
             # a per-file error instead; the other dirs still get their report.
@@ -2871,8 +3102,8 @@ def _run_fix(
                     _AnalysisSnapshot.of(parsed, candidates=candidates, eligible=eligible),
                 )
             except _IndexUnreadable as exc:
-                # The file decoded at T1 but not under the lock — an agent
-                # rewrote it to non-UTF-8 in between. Same accounting as the
+                # The file was read at T1 but not under the lock: it changed
+                # or went away in between. Same accounting as the
                 # T1 read failure: nothing was written (only the fresh read
                 # raises this), so error + removed=[] is the truth.
                 results.append(

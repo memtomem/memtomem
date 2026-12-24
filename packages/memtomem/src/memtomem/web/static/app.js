@@ -2393,10 +2393,12 @@ function activateTab(tabName, opts = {}) {
   if (['search', 'timeline'].includes(tabName) && typeof loadNamespaceDropdowns === 'function') loadNamespaceDropdowns();
 }
 
-function _centerActiveMainTab(btn) {
+function _centerActiveMainTab(btn, instant = false) {
   if (!btn || typeof btn.scrollIntoView !== 'function') return;
+  // An explicit ``behavior`` wins over the reduced-motion CSS, so ask here.
+  const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
   requestAnimationFrame(() => {
-    btn.scrollIntoView({ block: 'nearest', inline: 'center', behavior: 'smooth' });
+    btn.scrollIntoView({ block: 'nearest', inline: 'center', behavior: instant || reduced ? 'auto' : 'smooth' });
   });
 }
 
@@ -2604,7 +2606,8 @@ document.querySelectorAll('.tab-btn').forEach(btn => {
 
 // ── ARIA tabs keyboard navigation ──
 //
-// ArrowRight/Left cycle through the tablist, Home/End jump to either end.
+// ArrowRight/Left cycle through the tablist, Home/End jump to either end. The
+// main tablist is a vertical sidebar on desktop, where ArrowDown/Up do the same.
 // "Auto-activation" model — focus and activate together — matches the click
 // behavior so a keyboard user toggles the panel just by walking the tab row,
 // without an extra Enter press. The currently focused element is the anchor;
@@ -2618,8 +2621,32 @@ function _arrowNavIndex(length, currentIdx, key) {
   return -1;
 }
 
+// Matches the CSS breakpoint where the sidebar folds into a top bar.
+const _topBarQuery = window.matchMedia?.('(max-width: 900px)');
+function _syncTabOrientation() {
+  const topBar = Boolean(_topBarQuery?.matches);
+  document.querySelector('.tab-nav')
+    ?.setAttribute('aria-orientation', topBar ? 'horizontal' : 'vertical');
+  // The top bar shows the tabs below the utility buttons, the sidebar above
+  // them. Move the node so the Tab key follows what is on screen.
+  const nav = document.querySelector('.app-sidebar > .tab-nav-landmark');
+  const before = topBar ? null : document.querySelector('.app-sidebar > .header-info-bar');
+  if (!nav || nav.nextElementSibling === before) return;
+  const focused = nav.contains(document.activeElement) ? document.activeElement : null;
+  nav.parentElement.insertBefore(nav, before);
+  focused?.focus({ preventScroll: true });
+  // The tab list now scrolls along the other axis, from the start.
+  _centerActiveMainTab(focused || document.querySelector('.tab-btn.active'), true);
+}
+_syncTabOrientation();
+_topBarQuery?.addEventListener?.('change', _syncTabOrientation);
+
 document.querySelector('.tab-nav')?.addEventListener('keydown', (e) => {
-  if (!['ArrowRight', 'ArrowLeft', 'Home', 'End'].includes(e.key)) return;
+  // Up/Down belong to the tablist only while it is vertical; in the top bar
+  // they keep scrolling the page.
+  const vertical = e.currentTarget.getAttribute('aria-orientation') === 'vertical';
+  const key = (vertical && { ArrowDown: 'ArrowRight', ArrowUp: 'ArrowLeft' }[e.key]) || e.key;
+  if (!['ArrowRight', 'ArrowLeft', 'Home', 'End'].includes(key)) return;
   // Walk only the tabs the user actually sees — otherwise ArrowRight/Left could
   // land focus on (and activate) a tab hidden by either axis (dev-only in prod,
   // advanced-only in Simple). Reuse the shared predicate so this never diverges.
@@ -2627,7 +2654,7 @@ document.querySelector('.tab-nav')?.addEventListener('keydown', (e) => {
   const buttons = Array.from(document.querySelectorAll('.tab-nav .tab-btn'))
     .filter(b => visible.has(b.dataset.tab));
   const currentIdx = buttons.indexOf(document.activeElement);
-  const nextIdx = _arrowNavIndex(buttons.length, currentIdx === -1 ? 0 : currentIdx, e.key);
+  const nextIdx = _arrowNavIndex(buttons.length, currentIdx === -1 ? 0 : currentIdx, key);
   if (nextIdx < 0) return;
   e.preventDefault();
   const next = buttons[nextIdx];
@@ -4900,8 +4927,13 @@ const _RESULTS_WIDTH_LS_KEY = 'memtomem.results_width';
 
   // ``role="separator"`` that takes focus is a slider-like widget: it must
   // report its range and current width to assistive tech.
+  // The limit is 60% of the layout, not of the window: the sidebar takes part
+  // of the window. style.css clamps the rendered width the same way, so a
+  // stored preference is kept as is even when it does not fit right now.
+  const maxWidth = () => Math.max(250, Math.round(layout.clientWidth * 0.6));
   function syncAria(w) {
-    const max = Math.max(250, Math.round(window.innerWidth * 0.6));
+    if (!layout.clientWidth) return;  // hidden tab: nothing to measure yet
+    const max = maxWidth();
     divider.setAttribute('aria-valuemin', '250');
     divider.setAttribute('aria-valuemax', String(max));
     if (Number.isFinite(w) && w > 0) {
@@ -4910,7 +4942,7 @@ const _RESULTS_WIDTH_LS_KEY = 'memtomem.results_width';
   }
 
   function applyWidth(w, persist) {
-    const clamped = Math.round(Math.max(250, Math.min(w, window.innerWidth * 0.6)));
+    const clamped = Math.round(Math.max(250, Math.min(w, maxWidth())));
     lastW = clamped;
     layout.style.setProperty('--results-width', clamped + 'px');
     syncAria(clamped);
@@ -4923,7 +4955,7 @@ const _RESULTS_WIDTH_LS_KEY = 'memtomem.results_width';
     e.preventDefault();
     startX = e.clientX;
     startW = panel.offsetWidth;
-    lastW = startW;
+    lastW = 0;  // a click without a drag must not store the clamped width
     divider.classList.add('dragging');
     document.addEventListener('mousemove', onMove);
     document.addEventListener('mouseup', onUp);
@@ -4943,8 +4975,10 @@ const _RESULTS_WIDTH_LS_KEY = 'memtomem.results_width';
     syncAria(panel.offsetWidth);
   });
   divider.addEventListener('focus', () => syncAria(panel.offsetWidth));
-  window.addEventListener('resize', () => syncAria(panel.offsetWidth));
-  syncAria(panel.offsetWidth);
+  // Fires on window resizes and when the tab goes from hidden to shown.
+  if (typeof ResizeObserver === 'function') {
+    new ResizeObserver(() => syncAria(panel.offsetWidth)).observe(layout);
+  }
 
   function onMove(e) {
     applyWidth(startW + (e.clientX - startX), false);
@@ -4983,13 +5017,14 @@ const _SOURCES_WIDTH_LS_KEY = 'memtomem.sources_width';
     e.preventDefault();
     startX = e.clientX;
     startW = sidebar.offsetWidth;
+    lastW = 0;
     divider.classList.add('dragging');
     document.addEventListener('mousemove', onMove);
     document.addEventListener('mouseup', onUp);
   });
 
   function onMove(e) {
-    const newW = Math.max(200, Math.min(startW + (e.clientX - startX), window.innerWidth * 0.6));
+    const newW = Math.max(200, Math.min(startW + (e.clientX - startX), layout.clientWidth * 0.6));
     layout.style.setProperty('--sources-width', newW + 'px');
     lastW = newW;
   }

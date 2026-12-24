@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import pytest
 
 STATIC = Path(__file__).parents[2] / "src" / "memtomem" / "web" / "static"
 
@@ -53,18 +54,13 @@ def test_refresh_tokens_cover_color_spacing_shape_focus_and_motion() -> None:
         assert token in css
 
 
-def test_refresh_replaces_global_opacity_hover_and_pins_mobile_targets() -> None:
+def test_mobile_targets_are_pinned() -> None:
     css = (STATIC / "style.css").read_text(encoding="utf-8")
 
-    assert "2026 UI refresh foundation" in css
-    refresh = css.split("2026 UI refresh foundation", maxsplit=1)[1]
-    assert "button:hover { opacity: 1; }" in refresh
-    assert "button:active:not(:disabled)" in refresh
-    assert "button:focus-visible" in refresh
-    assert "min-height: 44px" in refresh
-    assert ".tab-btn { min-width: 44px;" in refresh
-    assert 'input:not([type="checkbox"]):not([type="radio"])' in refresh
-    assert "#settings-btn,\n  #help-toggle { display: none; }" not in refresh
+    assert ".tab-btn { min-width: 44px; min-height: 44px; }" in css
+    assert 'input:not([type="checkbox"]):not([type="radio"])' in css
+    # The phone layout keeps every utility control except help below 340px.
+    assert "#settings-btn,\n  #help-toggle { display: none; }" not in css
 
 
 def test_header_utility_icons_are_dependency_free_inline_svg() -> None:
@@ -88,18 +84,6 @@ def test_theme_icon_follows_document_theme_without_duplicate_js_state() -> None:
     assert "data-theme-state" not in html
     assert "data-theme-state" not in js
     assert ':root[data-theme="light"] .theme-icon-moon' in css
-
-
-def test_settings_mobile_navigation_is_horizontal_chip_row() -> None:
-    css = (STATIC / "style.css").read_text(encoding="utf-8")
-    refresh = css.split("2026 UI refresh foundation", maxsplit=1)[1]
-    mobile = refresh.split("@media (max-width: 520px)", maxsplit=1)[1]
-
-    assert ".settings-nav" in mobile
-    assert "flex-direction: row" in mobile
-    assert "overflow-x: auto" in mobile
-    assert "max-height: none !important" in mobile
-    assert ".settings-nav-btn.collapsed-member { display: flex; }" in mobile
 
 
 def test_index_uses_segmented_work_card_and_guarded_risk_disclosure() -> None:
@@ -133,25 +117,60 @@ def _contrast_on_white(hex_color: str) -> float:
     return (1.0 + 0.05) / (lum + 0.05)
 
 
-def test_filled_button_accent_meets_aa_contrast_both_themes() -> None:
-    """``.btn-primary`` uses ``--accent-fill`` for its background so white text
-    clears WCAG AA (>=4.5:1). The lighter ``--accent`` (a text/tint color) is
-    ~3:1 under white — the axe smoke gate caught it on the dark filled buttons.
-    Pin the fill token per theme AND that the filled-control rules consume it,
-    not the raw ``--accent``.
-    """
+def _theme_tokens(css: str) -> dict[str, dict[str, str]]:
+    """Custom properties per theme, with the light block layered on the base."""
+    dark = re.search(r"(?ms)^:root \{(.*?)^\}", css)
+    light = re.search(r"(?ms)^:root\[data-theme=\"light\"\] \{(.*?)^\}", css)
+    assert dark and light, "each theme needs one token block"
+    decl = re.compile(r"(--[\w-]+):\s*([^;]+);")
+    base = dict(decl.findall(dark.group(1)))
+    return {"dark": base, "light": {**base, **dict(decl.findall(light.group(1)))}}
+
+
+def _resolve(tokens: dict[str, str], name: str) -> str:
+    chain = [name]
+    while alias := re.fullmatch(r"var\((--[\w-]+)\)", tokens[chain[-1]]):
+        assert alias.group(1) not in chain, f"alias cycle: {chain}"
+        chain.append(alias.group(1))
+    return tokens[chain[-1]]
+
+
+def test_each_theme_defines_its_tokens_once() -> None:
+    """A second block lower in the file silently wins over the first one."""
     css = (STATIC / "style.css").read_text(encoding="utf-8")
+    assert len(re.findall(r"(?m)^:root \{", css)) == 1
+    assert len(re.findall(r"(?m)^:root\[data-theme=\"light\"\] \{", css)) == 1
 
-    # Dark base :root and the light override both define an accessible fill.
-    # (#3b63e8 dark, #315fd5 light — both >=4.5:1 under white.)
-    assert "--accent-fill: #3b63e8;" in css
-    assert "--accent-fill: var(--accent);" in css  # light: accent is already AA
-    assert _contrast_on_white("#3b63e8") >= 4.5
-    assert _contrast_on_white("#315fd5") >= 4.5
-    # The lighter dark accent is intentionally NOT used as a filled background.
-    assert _contrast_on_white("#7c9cff") < 4.5
 
-    # Filled backgrounds (base + hover) consume the fill, never the raw accent.
+@pytest.mark.parametrize("theme", ["dark", "light"])
+def test_rgb_tokens_match_their_hex_twins(theme: str) -> None:
+    """Tints use the ``-rgb`` twin; editing only one of the pair splits the hue."""
+    tokens = _theme_tokens((STATIC / "style.css").read_text(encoding="utf-8"))[theme]
+    for hex_name, rgb_name in (
+        ("--accent", "--accent-rgb"),
+        ("--danger", "--danger-rgb"),
+        ("--green", "--success-rgb"),
+        ("--yellow", "--warning-rgb"),
+    ):
+        h = _resolve(tokens, hex_name).lstrip("#")
+        rgb = ", ".join(str(int(h[i : i + 2], 16)) for i in (0, 2, 4))
+        assert _resolve(tokens, rgb_name) == rgb, (theme, hex_name)
+
+
+@pytest.mark.parametrize("theme", ["dark", "light"])
+def test_filled_button_accent_meets_aa_contrast(theme: str) -> None:
+    """White text on ``--accent-fill`` clears WCAG AA (>=4.5:1) in each theme."""
+    tokens = _theme_tokens((STATIC / "style.css").read_text(encoding="utf-8"))[theme]
+    assert _contrast_on_white(_resolve(tokens, "--accent-fill")) >= 4.5
+
+
+def test_filled_controls_consume_the_accessible_fill() -> None:
+    """The dark ``--accent`` is a text and tint colour, too light under white,
+    so filled controls (base and hover) must use the fill token instead."""
+    css = (STATIC / "style.css").read_text(encoding="utf-8")
+    dark = _theme_tokens(css)["dark"]
+    assert _contrast_on_white(_resolve(dark, "--accent")) < 4.5
+
     assert ".btn-primary { background: var(--accent-fill, var(--accent));" in css
     assert ".tl-view-btn.tl-view-active { background: var(--accent-fill, var(--accent));" in css
     hover = css.split(".btn-primary:hover {", maxsplit=1)[1].split("}", maxsplit=1)[0]
