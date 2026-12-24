@@ -300,6 +300,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   median search of 0.42 s across a whole re-index against 18 ms, and a manual `/mcp`
   reconnect in each interactive session after the daemon is stopped. `--shared` stays opt-in.
 
+- **The docs and the Codex plugin's suggested prompts call skills by the name Codex loads.**
+  Codex CLI puts the plugin's name in front of the skills it ships, so the handoff skill is
+  `$memtomem:memtomem-handoff`. The documented `$memtomem-handoff` matched nothing, and Codex went
+  on without the skill's instructions. A skill copied to `~/.agents/skills` keeps the short name.
+
 ## [0.8.0] — 2026-12-19
 
 ### Upgrading
