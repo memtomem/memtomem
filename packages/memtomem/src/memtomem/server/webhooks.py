@@ -8,7 +8,6 @@ import hmac
 import ipaddress
 import json
 import logging
-from urllib.parse import urlparse
 from typing import TYPE_CHECKING
 
 from memtomem.egress_policy import blocked_address_reason
@@ -38,26 +37,43 @@ def _validate_webhook_url(url: str, *, enforce_host_policy: bool = True) -> str 
     hostnames and IP literals the egress policy refuses — is the startup
     fast path of the same policy ``EgressBackend`` enforces at connect time;
     ``allow_private_hosts`` turns it off here as there.
+
+    Parsed with httpx, the parser the request and the proxy transport go
+    through. ``urlparse`` is looser: it drops a leading space, and a proxy
+    URL so padded then fails when the client is built, in an error that
+    quotes the URL with its user info.
     """
+    import httpx
+
+    if url != url.strip():
+        # httpx reads a leading space as part of a URL with no scheme or
+        # host, and keeps a trailing one in the path.
+        return "malformed URL: leading or trailing whitespace"
     try:
-        parsed = urlparse(url)
-    except Exception:
-        return "malformed URL"
+        parsed = httpx.URL(url)
+    except httpx.InvalidURL:
+        # A URL that parses once its port is left out failed on its port
+        # alone. Not httpx's own text: it quotes what it rejected, and the
+        # port can sit after ``user:password@``.
+        try:
+            hostname = httpx.URL(url, port=None).raw_host.decode("ascii", errors="replace")
+        except httpx.InvalidURL:
+            return "malformed URL"
+        if not hostname or hostname.startswith("%5B"):
+            return "malformed URL"
+        return f"malformed URL: invalid port for host '{hostname}'"
     if parsed.scheme not in ("http", "https"):
         # Not quoted: ``user:password@host`` parses with the user as its scheme.
         return "unsupported scheme (must be http or https)"
-    hostname = parsed.hostname or ""
+    # The ASCII (punycode) form httpx connects to: ``URL.host`` decodes IDNA
+    # and raises on a malformed label.
+    hostname = parsed.raw_host.decode("ascii", errors="replace")
     host_lower = hostname.lower().rstrip(".")
     if not host_lower:
         return "malformed URL: missing hostname"
-    try:
-        # ``urlparse`` defers the port parse to attribute access, so a URL
-        # like ``http://host:bad`` has a hostname and no usable authority;
-        # httpx raises ``InvalidURL`` on it when the client is built. The
-        # message names the host only: the authority may carry userinfo,
-        # and this string reaches the warning log.
-        parsed.port
-    except ValueError:
+    port = parsed.port
+    if port is not None and not 0 <= port <= 65535:
+        # httpx keeps any integer; the socket cannot take this one.
         return f"malformed URL: invalid port for host '{hostname}'"
     if not enforce_host_policy:
         return None
@@ -112,10 +128,17 @@ class WebhookManager:
 
             from memtomem.server.webhook_egress import build_transport
 
-            self._client = httpx.AsyncClient(
-                transport=build_transport(self._config, resolver=self._resolver),
-                timeout=self._config.timeout_seconds,
-            )
+            try:
+                transport = build_transport(self._config, resolver=self._resolver)
+                self._client = httpx.AsyncClient(
+                    transport=transport, timeout=self._config.timeout_seconds
+                )
+            except Exception as exc:
+                # The text of what httpx refused quotes it, a proxy URL with
+                # its user info, and ``webhook_error_cb`` writes it to the log.
+                raise RuntimeError(
+                    f"the webhook HTTP client could not be built ({type(exc).__name__})"
+                ) from None
         return self._client
 
     async def fire(self, event: str, payload: dict) -> None:

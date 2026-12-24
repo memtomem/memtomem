@@ -30,10 +30,22 @@ from memtomem.server.webhook_egress import (
     build_transport,
     egress_refusal,
 )
-from memtomem.server.webhooks import WebhookManager, _validate_webhook_url
+from memtomem.server.webhooks import (
+    WebhookManager,
+    _validate_proxy_url,
+    _validate_webhook_url,
+)
 
 PUBLIC_A = "93.184.216.34"
 PUBLIC_B = "93.184.216.35"
+
+#: Whitespace and a control character at either end of a URL. httpx refuses
+#: the control characters itself, and keeps a space.
+_PADS = (" ", "\t", "\n", "\x00")
+
+
+def _padded(url: str) -> list[str]:
+    return [pad + url for pad in _PADS] + [url + pad for pad in _PADS]
 
 
 def _answer(*ips: str):
@@ -422,6 +434,33 @@ class TestStartupPolicy:
         assert "port" in caplog.text
         assert "hunter2" not in caplog.text and "operator" not in caplog.text
 
+    @pytest.mark.parametrize("url", _padded("http://operator:hunter2@hooks.example:8080/h"))
+    def test_padded_receiver_url_is_malformed(self, url):
+        err = _validate_webhook_url(url)
+        assert err is not None and "malformed" in err
+        assert "hunter2" not in err and "operator" not in err
+
+    @pytest.mark.parametrize("url", _padded("http://operator:hunter2@proxy.example:8080"))
+    def test_padded_proxy_url_is_malformed(self, url):
+        err = _validate_proxy_url(url)
+        assert err is not None and err.startswith("proxy:") and "malformed" in err
+        assert "hunter2" not in err and "operator" not in err
+
+    @pytest.mark.parametrize(
+        ("url", "proxy"),
+        [
+            ("https://hooks.example/h", p)
+            for p in _padded("http://operator:hunter2@proxy.example:8080")
+        ]
+        + [(u, "") for u in _padded("http://operator:hunter2@hooks.example:8080/h")],
+    )
+    def test_padded_url_disables_webhooks_without_quoting_it(self, url, proxy, caplog):
+        with caplog.at_level(logging.WARNING, logger="memtomem.server.webhooks"):
+            mgr = WebhookManager(WebhookConfig(enabled=True, url=url, proxy=proxy))
+        assert mgr._config.enabled is False
+        assert "malformed" in caplog.text
+        assert "hunter2" not in caplog.text and "operator" not in caplog.text
+
     @pytest.mark.parametrize("url", ["http://10.0.0.1/h", "http://receiver.internal/h"])
     def test_proxy_mode_delegates_the_host_policy_at_startup_too(self, url):
         """With a proxy the proxy connects to the receiver and the address
@@ -532,3 +571,61 @@ class TestManagerDelivery:
         assert received["request_line"] == "POST /hook HTTP/1.1"
         assert json.loads(received["body"]) == {"event": "add", "data": {"file": "/a.md"}}
         assert received["headers"]["x-webhook-signature"].startswith("sha256=")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "proxy",
+        [
+            " http://operator:hunter2@proxy.example:8080",
+            "http://operator:hunter2@proxy.example:8080 ",
+            "\thttp://operator:hunter2@proxy.example:8080",
+            "http://operator:hunter2@proxy.example:8080\n",
+        ],
+    )
+    async def test_a_padded_proxy_never_reaches_the_transport(self, proxy, caplog):
+        """A padded proxy URL used to pass the start-up check and fail when
+        the client was built, and the text of that failure, which reaches the
+        warning log, quoted the proxy URL with its user and password."""
+        caplog.set_level(logging.DEBUG, logger="memtomem.server.webhooks")
+        mgr = WebhookManager(
+            WebhookConfig(enabled=True, url="https://hooks.example/h", proxy=proxy, events=["add"])
+        )
+        try:
+            await mgr.fire("add", {"file": "/a.md"})
+            await _drain(mgr)
+        finally:
+            await mgr.close()
+        assert mgr._config.enabled is False
+        assert mgr._pending_tasks == set()
+        assert mgr._client is None
+        assert "hunter2" not in caplog.text and "operator" not in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_a_client_httpx_refuses_to_build_is_logged_by_its_type(self, monkeypatch, caplog):
+        """Whatever makes httpx refuse the transport: its text quotes what it
+        refused, so the warning says the class of the error and nothing else."""
+
+        def refuse(*_args, **_kwargs):
+            # httpx's wording, and the URL it prints in it.
+            raise ValueError(
+                "Unknown scheme for proxy URL URL('http://operator:hunter2@proxy.example:3128')"
+            )
+
+        monkeypatch.setattr(httpx.AsyncHTTPTransport, "__init__", refuse)
+        caplog.set_level(logging.DEBUG, logger="memtomem.server.webhooks")
+        mgr = WebhookManager(
+            WebhookConfig(
+                enabled=True,
+                url="https://hooks.example/h",
+                proxy="http://operator:hunter2@proxy.example:3128",
+                events=["add"],
+            )
+        )
+        try:
+            await mgr.fire("add", {"file": "/a.md"})
+            await _drain(mgr)
+        finally:
+            await mgr.close()
+        assert mgr._client is None
+        assert "Webhook fire failed" in caplog.text and "ValueError" in caplog.text
+        assert "hunter2" not in caplog.text and "operator" not in caplog.text
