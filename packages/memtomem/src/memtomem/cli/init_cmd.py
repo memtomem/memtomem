@@ -3827,6 +3827,7 @@ def _validate_runtime_embedding_and_budget(cfg: Mem2MemConfig) -> None:
     run before the environment that serves it is synced. A relative path is
     not judged: it resolves against the server's working directory, not init's.
     """
+    from memtomem._file_access import expand_setting_path
     from memtomem.embedding.aliases import resolve_embedder_id
     from memtomem.embedding.profiles import (
         artifact_manifest,
@@ -3834,14 +3835,12 @@ def _validate_runtime_embedding_and_budget(cfg: Mem2MemConfig) -> None:
         resolve_tokenizer,
     )
 
-    def absolute(path: str) -> bool:
-        return Path(path).expanduser().is_absolute()
-
     onnx = cfg.embedding.provider.lower() == "onnx"
     quantized = onnx and cfg.embedding.onnx_variant != "fp32"
-    if quantized and absolute(cfg.embedding.onnx_artifact_path):
+    artifact = cfg.embedding.onnx_artifact_path
+    if quantized and expand_setting_path("embedding.onnx_artifact_path", artifact).is_absolute():
         artifact_manifest(
-            cfg.embedding.onnx_artifact_path,
+            artifact,
             resolve_embedder_id(cfg.embedding.model),
             cfg.embedding.onnx_variant,
         )
@@ -3850,7 +3849,9 @@ def _validate_runtime_embedding_and_budget(cfg: Mem2MemConfig) -> None:
     if onnx and 0 < cfg.embedding.max_sequence_tokens < cfg.indexing.chunk_model_tokens:
         raise ValueError("chunk_model_tokens exceeds ONNX max_sequence_tokens")
     tokenizer = cfg.indexing.chunk_tokenizer_path
-    if is_tokenizer_identifier(tokenizer) or not absolute(tokenizer):
+    if is_tokenizer_identifier(tokenizer):
+        return
+    if not expand_setting_path("indexing.chunk_tokenizer_path", tokenizer).is_absolute():
         return
     if not resolve_tokenizer(tokenizer).is_file():
         raise ValueError(f"chunk_tokenizer_path does not exist: {tokenizer}")

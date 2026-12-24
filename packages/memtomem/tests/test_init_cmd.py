@@ -14666,9 +14666,36 @@ class TestRetainedModelSettingsValidation:
         assert "read_only_memory_dirs: Input should be a valid list" in result.output
         assert json.loads(config_path.read_text(encoding="utf-8")) == prior
 
-    def test_unknown_home_in_a_path_is_refused_without_a_traceback(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize(
+        ("setting", "section"),
+        [
+            (
+                "indexing.chunk_tokenizer_path ~no-such-user/tokenizer.json",
+                {
+                    "hard_max_chunk_tokens": 384,
+                    "chunk_model_tokens": 1024,
+                    "chunk_tokenizer_path": "~no-such-user/tokenizer.json",
+                },
+            ),
+            (
+                "indexing.read_only_memory_dirs entry ~no-such-user/vault",
+                {"read_only_memory_dirs": ["/vault", "~no-such-user/vault"]},
+            ),
+            (
+                "indexing.project_memory_dirs entry ~no-such-user/notes",
+                {
+                    "read_only_memory_dirs": ["/vault"],
+                    "project_memory_dirs": ["~no-such-user/notes"],
+                },
+            ),
+        ],
+        ids=["tokenizer", "read-only", "project"],
+    )
+    def test_unknown_home_in_a_path_is_refused_naming_the_setting(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, setting: str, section: dict
     ) -> None:
+        """The bare "Could not determine home directory." names no setting (#4421)."""
+
         def no_home(self: Path) -> Path:
             if str(self).startswith("~no-such-user"):
                 raise RuntimeError("Could not determine home directory.")
@@ -14676,16 +14703,15 @@ class TestRetainedModelSettingsValidation:
 
         real = Path.expanduser
         monkeypatch.setattr(Path, "expanduser", no_home)
-        budget = {**self._e5_budget(), "chunk_model_tokens": 1024}
-        budget["chunk_tokenizer_path"] = "~no-such-user/tokenizer.json"
-        prior = {"indexing": budget}
+        prior = {"indexing": section}
         home, config_path = self._setup_home(monkeypatch, tmp_path, prior)
 
         result = self._init(monkeypatch, home, "bge-m3")
 
         assert isinstance(result.exception, SystemExit)
         assert result.exit_code == 1
-        assert "Could not determine home directory." in result.output
+        output = result.output.replace("\\", "/")  # a ``Path`` on Windows
+        assert f"{setting}: Could not determine home directory." in output
         assert json.loads(config_path.read_text(encoding="utf-8")) == prior
 
     def test_kept_values_are_printed_escaped(
