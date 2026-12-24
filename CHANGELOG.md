@@ -32,6 +32,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Added
 
+- **`mm memory doctor` reports chunks that a directory also stores under another source (#4411).**
+  `copied_chunks` gives, for each configured directory, how many of its chunks of 200 or more
+  characters have the same content hash as a chunk under another source file, and how many of
+  them have a copy under each other directory. It makes a copied directory tree visible, such as
+  an older snapshot of host memory folders indexed beside the current ones. Informational: it
+  does not change the exit code, and search is unchanged.
+
 - **`mm memory doctor` reports what a rebuild from the files would not restore (#4343).**
   `rebuild_namespace` lists the files stored in a namespace that `mm index` into an empty database
   would not give them, with both names. `db_only_state` counts working state that is in no file:
@@ -90,6 +97,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   #4370).** A running MCP server keeps the `rerank.*` settings it started with. Both commands now
   say so, and when the change turns off reranking with Cohere, they add that those servers may still
   send search queries and candidate text to Cohere.
+
+- **The configuration guide says which paths an exclude pattern is matched against (#4411).** It
+  said only the path relative to the `memory_dirs` root. A pattern is also matched against the
+  file's resolved absolute path, which is what tells apart two roots that hold the same file
+  names; the guide now says so and gives a pattern that excludes some sibling directories and
+  keeps the others.
+
+- **`mm memory doctor` no longer waits on a named pipe or reads past the index size limit
+  (#4382).** A memory file replaced by a pipe while the report ran made the report wait for a
+  writer, and a file that grew after its size was checked was read whole. The report now reads
+  each memory file with the indexer's reader and skips one that is not a regular file or is over
+  the limit, as it already did for a file it could not read. The index file (`MEMORY.md`)
+  is read separately and is not covered.
 
 - **Logs and errors name a provider or webhook by its host, not by its whole URL.** With INFO
   logging on, each answered request wrote the full configured URL to the log of `mm` and of the
@@ -302,6 +322,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   It called the built-in default the new value of a removed setting, but `config.d`, an environment
   variable or the embedding profile can supply another one. The summary also masks a value nested
   under a secret key.
+
+- **The rest of `mm init` shows paths, rule globs, stored model names and errors with escapes
+  (#4390).** A line break or control character in one of them could still forge an output line or
+  send a terminal control sequence. The `mm index <path>` commands it suggests quote a path that
+  needs it. A configuration the loader refuses after the save ends `mm init` with a plain error
+  instead of a traceback. The blocked-file, exemption and error lists of `mm index` and the
+  warning about a different stored embedding model escape their text as well.
 
 ### Security
 
