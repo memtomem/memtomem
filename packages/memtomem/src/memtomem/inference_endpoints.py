@@ -225,6 +225,14 @@ def _host_of(url: str) -> tuple[str, str | None]:
     return (f"{shown}:{port}" if port else shown), hostname
 
 
+def origin_of(url: str) -> str:
+    """``scheme://host[:port]`` of *url*: the part that cannot hold a credential."""
+    import httpx
+
+    shown, _hostname = _host_of(url)
+    return f"{httpx.URL(url).scheme}://{shown}" if shown else "an unreadable URL"
+
+
 def is_loopback_host(hostname: str) -> bool:
     """True only for literal loopback names and addresses; no DNS lookup."""
     name = hostname.lower().rstrip(".")
@@ -317,9 +325,11 @@ _announced_lock = threading.Lock()
 def announce_remote_endpoint(endpoint: InferenceEndpoint) -> None:
     """Warn once per process that *endpoint* sends text off the machine.
 
-    Called by each remote-capable client right before it creates its HTTP
-    client, which happens immediately before its first request. Building a
-    provider and discarding it (a rejected settings change) never gets here.
+    Called by each remote-capable client when it creates its HTTP client,
+    which happens immediately before its first request. The embedding and LLM
+    clients call it once the client exists, since building it refuses a URL
+    that is no http(s) origin. Building a provider and discarding it (a
+    rejected settings change) never gets here.
     Logs go to stderr; MCP stdio uses stdout.
     """
     if not endpoint.remote:
