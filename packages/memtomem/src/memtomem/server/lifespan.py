@@ -162,6 +162,9 @@ async def _release_server_runtime(
 
 
 def _setup_logging() -> None:
+    from memtomem._http_urls import log_request_origins_only
+
+    log_request_origins_only()
     log_format = os.environ.get("MEMTOMEM_LOG_FORMAT", "text")
     log_level = os.environ.get("MEMTOMEM_LOG_LEVEL", "INFO").upper()
 
