@@ -572,6 +572,7 @@ class MarkdownChunker:
                         metadata=ChunkMetadata(
                             source_file=file_path,
                             heading_hierarchy=tuple(hierarchy),
+                            section_start_line=section["start_line"],
                             chunk_type=ChunkType.MARKDOWN_SECTION,
                             start_line=section["start_line"],
                             end_line=section["end_line"],
@@ -596,6 +597,7 @@ class MarkdownChunker:
                             metadata=ChunkMetadata(
                                 source_file=file_path,
                                 heading_hierarchy=tuple(hierarchy),
+                                section_start_line=section["start_line"],
                                 chunk_type=ChunkType.MARKDOWN_SECTION,
                                 start_line=sc["start_line"],
                                 end_line=sc["end_line"],

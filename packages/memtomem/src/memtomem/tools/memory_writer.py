@@ -219,27 +219,11 @@ _REINDEX = _Refusal(
 def _default_heading(now: str) -> str:
     """The auto-heading for an untitled entry — unique per entry.
 
-    Two chunks with the same ``heading_hierarchy`` are mergeable
-    (``indexing.engine._can_merge``), which is what keeps a short entry from
-    being stranded from its own section. Distinct headings are the protection
-    that keeps separate entries separate — the ``## Cache Decision`` vs
-    ``## Database Decision`` case that rule is written against.
-
-    A timestamp alone does not provide it. At second resolution any two
-    untitled entries appended inside the same second shared a heading and were
-    packed into ONE chunk: the earlier entry's text was swallowed and the
-    file's chunk ids were re-minted, so an id already handed to a caller (and
-    any provenance link recorded against it) pointed at nothing. Finer
-    resolution only narrows that window, and does not close it at all for
-    ``mem_batch_add``, which composes up to 500 blocks in a single loop.
-
-    So the heading carries a millisecond stamp for human legibility plus a
-    random suffix for uniqueness. The suffix is the FULL uuid4, not a truncated
-    prefix: a 500-entry batch shares one millisecond stamp, and against 32 bits
-    that is a ~3e-5 chance per batch of two entries colliding — which restores
-    the exact merge and id invalidation this is meant to remove. Only the
-    heading changes; the ``> created:`` line keeps its second resolution, which
-    is what the parsers and the stored metadata read.
+    The timestamp is readable but can repeat within a single batch. Keep
+    the full UUID suffix so untitled entries have distinct headings even
+    for readers without section coordinates. Older indexers could pack
+    two short entries under the same heading and invalidate the first
+    chunk's id. The separate ``> created:`` line retains second resolution.
     """
     return f"## Entry {now} {uuid4().hex}"
 

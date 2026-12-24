@@ -174,7 +174,7 @@ def state_as_stored(db: Any, source_key: str, dimension: int) -> tuple[str, int]
         f"""SELECT c.rowid, c.id, c.content_hash, c.heading_hierarchy,
         c.retrieval_context, c.namespace, c.tags, c.valid_from_unix, c.valid_to_unix,
         c.scope, c.project_root, c.start_line, c.end_line, c.source_read_only,
-        c.source_span_hash, c.redaction_count,
+        c.source_span_hash, c.redaction_count, c.section_start_line,
         (NOT EXISTS (SELECT 1 FROM chunks_fts f WHERE f.rowid=c.rowid){vector_term})
         AS incomplete
         FROM chunks c WHERE c.source_file=? ORDER BY c.id""",  # nosec B608 - see above

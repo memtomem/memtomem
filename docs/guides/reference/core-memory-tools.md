@@ -295,9 +295,18 @@ mem_search(query="deploy pipeline", as_of="2025-Q3")    # historical query
 
 > **Structured result fields**: each result in `output_format="structured"`
 > (from `mem_search` and `mem_recall`) carries where it came from:
-> `source_file`, `heading_hierarchy`, `start_line` and `end_line`. `scope` is
-> added when the chunk is not in the `user` tier, and `valid_from_unix` /
+> `source_file`, `heading_hierarchy`, `section_start_line`, `start_line` and `end_line`.
+> `scope` is added when the chunk is outside the `user` tier, and `valid_from_unix` /
 > `valid_to_unix` when the chunk has that validity bound.
+>
+> For Markdown, `section_start_line` is the one-based heading line (line 1 for
+> a headingless preamble). All pieces of a long section share this coordinate.
+> Editing the body in place keeps it stable. Inserting another heading above
+> moves it, even when both headings have the same text. Use it within one
+> source file and revision only. A `null` or absent value means unknown,
+> including chunks packed from multiple sections and older rows until the
+> next index update. Never group unknowns together. STM receives this field
+> through structured `mem_search` and can ignore it when displaying results.
 
 > **Score scale**: `score` values are only comparable within one scale, and the
 > scale follows server config. Structured output names the base scale in a

@@ -190,6 +190,9 @@ def validate_records(records: list, relations: list, version: str) -> None:
                 type(record[key]) is not int or not 0 <= record[key] <= INT64_MAX
             ):
                 raise invalid(where, key)
+        section = record.get("section_start_line")
+        if section is not None and (type(section) is not int or not 1 <= section <= INT64_MAX):
+            raise invalid(where, "section_start_line")
         # An older structured-file merge stored an unmapped chunk as (0, N).
         # Import clears it on a v1-v3 record; v4 exports never carry it.
         start, end = record.get("start_line", 0), record.get("end_line", 0)

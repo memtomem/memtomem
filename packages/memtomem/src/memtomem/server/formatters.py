@@ -120,6 +120,7 @@ def _source_fields(meta) -> dict:
     out = {
         "source_file": _display_path(meta.source_file),
         "heading_hierarchy": list(meta.heading_hierarchy),
+        "section_start_line": meta.section_start_line,
         "start_line": meta.start_line,
         "end_line": meta.end_line,
     }
