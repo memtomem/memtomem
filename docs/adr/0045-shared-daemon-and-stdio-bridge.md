@@ -57,8 +57,9 @@ model.
    when its metadata confirms it: one `memtomem` distribution, which is the one loaded, no
    `direct_url.json`, a hash for every recorded `memtomem/` file other than bytecode, and
    no `PYTHONPATH`. When any of it is not confirmed the paths are compared, as before
-   #4393. A daemon whose own package is gone from disk admits nobody: `uv cache prune`
-   removes a running daemon's environment, and a later install can equal it. The names of all distributions
+   #4393. A daemon whose own package was removed or replaced on disk admits nobody:
+   `uv cache prune` removes a running daemon's environment, an upgrade in place replaces
+   it, and an install elsewhere can still equal the one it started from. The names of all distributions
    are compared rather than a list of the ones that matter, because an optional package
    memtomem does not declare (`sentence-transformers`) changes what the daemon can do.
 

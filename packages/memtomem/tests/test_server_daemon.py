@@ -17,7 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -1337,10 +1337,20 @@ def test_packages_differ_only_when_both_sides_know_theirs(
     assert daemon._dependencies_differ(theirs) is differ
 
 
-def test_a_daemon_whose_package_was_removed_turns_equal_sessions_away(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def _replaced(package: Path) -> None:
+    """As an installer does: another file under the name, here with equal content."""
+    other = package.with_name("other")
+    other.write_bytes(package.read_bytes())
+    stat = package.stat()
+    os.utime(other, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    other.replace(package)
+
+
+@pytest.mark.parametrize("change", [Path.unlink, _replaced], ids=["removed", "replaced"])
+def test_a_daemon_whose_package_is_not_the_one_it_loaded_turns_equal_sessions_away(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: Callable[[Path], None]
 ) -> None:
-    """``uv cache prune`` under a running daemon: its next first import would fail."""
+    """``uv cache prune``, or an upgrade in place, under a running daemon."""
     import memtomem
     import memtomem.server.daemon as daemon_mod
 
@@ -1358,9 +1368,11 @@ def test_a_daemon_whose_package_was_removed_turns_equal_sessions_away(
     )
     assert daemon._differences({"install": ["index"]}) == []
 
-    package.unlink()
+    change(package)
 
-    assert daemon._differences({"install": ["index"]}) == ["install (the daemon's was removed)"]
+    assert daemon._differences({"install": ["index"]}) == [
+        "install (the daemon's was removed or replaced)"
+    ]
 
 
 def test_a_preamble_key_of_a_later_release_is_ignored(tmp_path: Path) -> None:

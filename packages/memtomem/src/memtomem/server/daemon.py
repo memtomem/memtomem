@@ -221,6 +221,12 @@ class _Connection:
     dependencies_differ: bool = False
 
 
+def _package_at_start() -> tuple[int, ...] | None:
+    from memtomem._admission import package_on_disk
+
+    return package_on_disk()
+
+
 @dataclass(eq=False)
 class Daemon:
     """One named daemon process. Built by :func:`main`; one per process.
@@ -249,6 +255,8 @@ class Daemon:
     admission: dict[str, Any] = field(default_factory=dict)
     # This process's :func:`memtomem._admission.dependency_digest`.
     dependencies: str | None = None
+    # The package file this process was started from (:func:`package_on_disk`).
+    package: tuple[int, ...] | None = field(default_factory=_package_at_start)
     barrier: Any = None
     state: State = "starting"
     terminal_reason: str | None = None
@@ -375,12 +383,12 @@ class Daemon:
         return json.dumps(payload).encode("utf-8") + b"\n"
 
     def _differences(self, theirs: dict[str, Any]) -> list[str]:
-        from memtomem._admission import differences, install_present
+        from memtomem._admission import differences, package_on_disk
 
         # Asked at every connection: the fields were computed at start, and an
-        # index install elsewhere can equal one that has since been removed.
-        if not install_present():
-            return ["install (the daemon's was removed)"]
+        # index install elsewhere can equal one that is no longer here.
+        if self.package is None or package_on_disk() != self.package:
+            return ["install (the daemon's was removed or replaced)"]
         return differences(self.admission, theirs)
 
     def _dependencies_differ(self, theirs: str | None) -> bool:

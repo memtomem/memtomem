@@ -192,15 +192,21 @@ def index_install(
     return ["index", version, record, *interpreter, inventory.names]
 
 
-def install_present() -> bool:
-    """Whether the package this process loaded is still on disk.
+def package_on_disk() -> tuple[int, ...] | None:
+    """Which file the loaded package's ``__init__.py`` is now, or ``None`` if gone.
 
-    ``uv cache prune`` removes the environment of a running daemon, which then
-    fails at its next first import.
+    A daemon compares it with the one it started from. ``uv cache prune`` removes
+    the environment of a running daemon and an upgrade in place replaces it;
+    either way its next first import no longer gets the code it was admitted as.
+    Not the change time: another hard link to the same file changes that.
     """
     import memtomem
 
-    return Path(memtomem.__file__).is_file()
+    try:
+        found = os.stat(memtomem.__file__)
+    except OSError:
+        return None
+    return (found.st_dev, found.st_ino, found.st_size, found.st_mtime_ns)
 
 
 def install_fields() -> list[str]:
