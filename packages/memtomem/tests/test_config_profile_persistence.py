@@ -371,6 +371,14 @@ def test_show_can_inspect_a_profile_that_cannot_run(invalid_profile) -> None:
     assert (path.read_bytes(), path.stat().st_mtime_ns) == before
 
 
+def test_status_refuses_a_profile_that_show_accepts(invalid_profile) -> None:
+    """The model-switch steps in docs/guides/embeddings.md rely on this before the reset."""
+    result = CliRunner().invoke(cli, ["status"])
+    assert result.exit_code == 1, result.output
+    assert "Error: " in result.output
+    assert "Dense vectors" not in result.output
+
+
 def test_set_reports_profile_error_without_a_traceback(invalid_profile) -> None:
     path, _, _ = invalid_profile
     before = (path.read_bytes(), path.stat().st_mtime_ns)

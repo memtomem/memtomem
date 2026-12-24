@@ -255,7 +255,11 @@ To change the embedding model of a store that already holds memories:
 4. **Check `mm config show`** before you delete anything: the new embedding values, and the
    `storage.sqlite_path` and `indexing.memory_dirs` you expect. A relative database path names a
    different file in each working directory: run every command here from the directory your servers
-   start in, or set an absolute path first.
+   start in, or set an absolute path first. Then **run `mm status`**, which also checks that the
+   settings work together; `mm config show` does not. A warning that the stored and configured
+   embeddings differ is expected here. If it stops with an error instead, fix that first: with E5,
+   for example, an `indexing.chunk_model_tokens` above 512 left from the old model lets the reset
+   delete the vectors, and then `mm index` cannot start.
 5. **Reset, then re-embed each path from step 2:**
 
    ```bash
@@ -266,6 +270,12 @@ To change the embedding model of a store that already holds memories:
    By default, `mm embedding-reset` only reports status. A plain `mm index` skips unchanged chunks
    and does not restore their vectors. Pass `--no-recursive` again for a path you indexed that way. If `mm init` has already reset this database, resetting it
    again is harmless until you re-embed.
+
+   `mm index --force` refuses a file whose stored chunks span several namespaces, and names it in
+   an error. Its chunks stay, but without vectors. To give the whole file one namespace, run
+   `mm index --force --namespace <name> <file>`. To keep them apart, move each namespace's text to
+   its own file and index the new files with `--namespace <name>`; then run `mm index` on the
+   original file without `--force`, which drops the moved chunks, and once more with it.
 6. **Check `mm status`**: it shows the new model and no mismatch warning. Unless the provider is
    `none`, the two `Dense vectors` counts should be equal. If they are not, look for a path you did
    not re-embed, a source file that is gone, or an error from `mm index`. The summaries that the
