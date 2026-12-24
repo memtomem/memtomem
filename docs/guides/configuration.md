@@ -655,6 +655,49 @@ SQLite stops reading a `LIKE` pattern at the first NUL character, so memtomem re
 
 If you set `MEMTOMEM_SEARCH__SYSTEM_NAMESPACE_PREFIXES`, memtomem skips the prefix lists in the files. A NUL in the variable makes the load fail. See [External edits while the Web UI is running](#external-edits-while-the-web-ui-is-running) for how each interface reports the rejected section.
 
+### Prefix index of the keyword table
+
+Each plain word of a query is matched as a prefix, so `deploy` also finds `deployment`. A newly
+created store keeps a prefix index for prefixes of one to three characters in its keyword table,
+which makes long queries on a large store faster and returns the same rows and scores. The
+keyword index was about 2.8 times larger with it on a 72,000-chunk store.
+
+A store created earlier keeps the table it has, and searches exactly as before, until its keyword
+index is rebuilt. SQLite cannot add the option to an existing table, so a rebuild creates the
+table again and fills it from the stored chunks. To rebuild:
+
+1. Use a memtomem release that creates the prefix index, and that opens this store: the same
+   config, environment and working directory as the server you normally use, and the `korean`
+   extra if the store uses `kiwipiepy`.
+2. Check status there (`mem_status` or `mm status`). `search.tokenizer` must show the tokenizer
+   you want the index in; the rebuild uses that one. Resolve these warnings first, as
+   [Korean keyword search](korean-keyword-search.md) describes:
+   - `tokenizer_fallback`: the process is set to `kiwipiepy` but tokenizes with `unicode61`, and
+     a rebuild there would write the index with `unicode61`.
+   - `tokenizer_switch_pending`: the server still uses another tokenizer than the one configured,
+     and a rebuild would also make that switch.
+3. Rebuild once, in one of these ways. Setting the tokenizer to the value it already has always
+   rebuilds; give the value step 2 showed.
+
+   | From | `unicode61` | `kiwipiepy` |
+   |------|-------------|-------------|
+   | MCP client | `mem_do(action="config", params={"key": "search.tokenizer", "value": "unicode61"})` | `mem_do(action="config", params={"key": "search.tokenizer", "value": "kiwipiepy"})` |
+   | Shell | `mm config set search.tokenizer unicode61` | `mm config set search.tokenizer kiwipiepy` |
+
+   A running `mm web` also rebuilds on `POST /api/fts-rebuild`, with the tokenizer configured
+   there. It accepts requests from this machine only, and they need the Web UI's CSRF token.
+   Saving an unchanged tokenizer in the Web UI does not rebuild.
+4. Read the reply. It must say `FTS index rebuilt with` the tokenizer you expect, with no
+   fallback warning; the web endpoint returns the same in `tokenizer` and `warning`.
+
+If `MEMTOMEM_SEARCH__TOKENIZER` is set, `mm config set` can change the value saved in
+`config.json`, which takes effect when the variable is removed; check the saved value afterwards.
+
+The rebuild holds the store's write lock while it runs (about 9 seconds for 72,000 chunks with
+`unicode61` and 54 seconds with `kiwipiepy` on one machine); other processes' writes wait for it
+and can fail if it takes longer than their timeout. It also discards FTS5 settings stored in the
+table by hand, such as a custom `rank`.
+
 ## Query Expansion
 
 | Variable | Default | Description |
