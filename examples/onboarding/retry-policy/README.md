@@ -51,8 +51,8 @@ Claude Code:
 Codex:
 
 ```text
-$memtomem-remember 스킬로 가상 실습 결정을 저장해줘: Retry policy: retry at most 5 times with 250 ms backoff and jitter. Reason: avoid a retry storm during staged rollout.
-$memtomem-search 스킬로 "Retry policy"를 찾고 원본 경로를 보여줘.
+$memtomem:memtomem-remember 스킬로 가상 실습 결정을 저장해줘: Retry policy: retry at most 5 times with 250 ms backoff and jitter. Reason: avoid a retry storm during staged rollout.
+$memtomem:memtomem-search 스킬로 "Retry policy"를 찾고 원본 경로를 보여줘.
 ```
 
 다른 MCP 클라이언트에서는 같은 내용으로 `mem_add`를 호출한 뒤 `mem_search`를 직접 요청하세요.

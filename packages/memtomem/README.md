@@ -44,7 +44,7 @@ Run this command at the root of each Git repository where you want to save proje
 mm mem init --scope project_local
 ```
 
-Start a new session from the same Git root. Run `/memtomem:brief` in Claude Code or `$memtomem-brief` in Codex CLI. The [plugin quickstart](https://github.com/memtomem/memtomem/blob/main/docs/guides/plugin-quickstart.md) explains how to check the connection and handle an existing manual registration.
+Start a new session from the same Git root. Run `/memtomem:brief` in Claude Code or `$memtomem:memtomem-brief` in Codex CLI. The [plugin quickstart](https://github.com/memtomem/memtomem/blob/main/docs/guides/plugin-quickstart.md) explains how to check the connection and handle an existing manual registration.
 
 For OpenCode, Kimi Code, Antigravity, and Cursor, see [Coding agents](https://github.com/memtomem/memtomem#coding-agents) on GitHub. For other MCP clients, follow the [Quick Start](https://github.com/memtomem/memtomem#quick-start) or [let your coding agent set it up](https://github.com/memtomem/memtomem#set-it-up-from-your-coding-agent).
 
@@ -53,7 +53,7 @@ For OpenCode, Kimi Code, Antigravity, and Cursor, see [Coding agents](https://gi
 Save a checkpoint before you close a session. You can resume from that checkpoint in the same coding agent or switch to another one.
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/memtomem/memtomem/main/docs/assets/session-loop.svg" width="480" alt="Session 1 in Claude Code runs /memtomem:handoff save, writing one checkpoint record into the project's .memtomem/memories.local Markdown files. Session 2 in Codex CLI runs $memtomem-brief to list handoff IDs and updates, then $memtomem-handoff resume to load the checkpoint. After work and commits, back in Claude Code, /memtomem:harvest writes decisions, fixes, and preferences back into the same files.">
+  <img src="https://raw.githubusercontent.com/memtomem/memtomem/main/docs/assets/session-loop.svg" width="480" alt="Session 1 in Claude Code runs /memtomem:handoff save, writing one checkpoint record into the project's .memtomem/memories.local Markdown files. Session 2 in Codex CLI runs $memtomem:memtomem-brief to list handoff IDs and updates, then $memtomem:memtomem-handoff resume to load the checkpoint. After work and commits, back in Claude Code, /memtomem:harvest writes decisions, fixes, and preferences back into the same files.">
 </p>
 
 The example below shows a handoff from Claude Code to Codex CLI. Your agent’s output may vary.
@@ -64,10 +64,10 @@ The example below shows a handoff from Claude Code to Codex CLI. Your agent’s 
 handoff_id: 3f2a9c1e-7b4d-4e8a-9c2f-1d5e6a7b8c9d · scope: project_local · namespace: shared:retry-policy
 
 # Next session, in Codex CLI
-> $memtomem-brief
+> $memtomem:memtomem-brief
 Recent updates and active handoff IDs
   - 3f2a9c1e-7b4d-4e8a-9c2f-1d5e6a7b8c9d  from claude-code → codex-cli
-> $memtomem-handoff resume 3f2a9c1e-7b4d-4e8a-9c2f-1d5e6a7b8c9d
+> $memtomem:memtomem-handoff resume 3f2a9c1e-7b4d-4e8a-9c2f-1d5e6a7b8c9d
 git_head matches the live HEAD · worktree clean · in sync with `origin` `refs/heads/main`
 
 # After a few commits, back in Claude Code
