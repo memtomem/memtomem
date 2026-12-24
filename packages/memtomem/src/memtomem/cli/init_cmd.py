@@ -3951,7 +3951,7 @@ def _refuse_init_candidate(config_path: Path, existing: dict, exc: Exception) ->
     kept = _kept_model_settings(existing)
     if kept:
         lines.append("  Kept from the existing config.json, and dependent on the embedding model:")
-        lines.extend(f"    - {name} = {_fmt_config_value(value)}" for name, value in kept)
+        lines.extend(f"    - {name} = {_fmt_config_setting(name, value)}" for name, value in kept)
         # Not `mm config unset`: it accepts only fields that can change at runtime.
         lines.append("  Correct or remove the ones that do not fit the new model in that file.")
     outside = _model_settings_outside_config_json({name for name, _ in kept})

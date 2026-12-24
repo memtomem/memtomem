@@ -1518,6 +1518,19 @@ class ExplicitMem2MemConfig(Mem2MemConfig):
 _VALID_EXTENSION_RE = re.compile(r"^\.[a-z0-9_+-]+$")
 
 
+def _validate_supported_extensions(value: object) -> None:
+    """Refuse a value that is no list of strings.
+
+    The field's own validator reads any iterable, so an object such as
+    ``{"md": false}`` would turn on every extension it names.
+    """
+    if not isinstance(value, (list, tuple, set, frozenset)):
+        raise ValueError(f"expected a list of extensions, got {type(value).__name__}")
+    for item in value:
+        if not isinstance(item, str):
+            raise ValueError(f"extension must be a string, got {type(item).__name__}")
+
+
 def _validate_supported_extensions_write(value: object) -> None:
     """Reject empty, malformed, or reserved internal extensions on write surfaces.
 
@@ -1729,6 +1742,7 @@ FIELD_CONSTRAINTS: dict[str, dict] = {
     "indexing.supported_extensions": {
         "type": list,
         "item_type": str,
+        "validator": _validate_supported_extensions,
         "write_validator": _validate_supported_extensions_write,
         # config.json saved this frozenset field as its repr before
         # ``_json_default`` handled sets; only the file loader reads that shape.
@@ -1986,16 +2000,16 @@ def coerce_and_validate(
         and isinstance(coerced, (int, float))
         and coerced < min_val
     ):
-        raise ValueError(f"must be >= {min_val}")
+        raise ValueError(f"must be >= {min_val}, got {coerced}")
     max_val = constraint.get("max")
     if (
         isinstance(max_val, (int, float))
         and isinstance(coerced, (int, float))
         and coerced > max_val
     ):
-        raise ValueError(f"must be <= {max_val}")
+        raise ValueError(f"must be <= {max_val}, got {coerced}")
     if "allowed" in constraint and coerced not in constraint["allowed"]:
-        raise ValueError(f"must be one of {constraint['allowed']}")
+        raise ValueError(f"must be one of {constraint['allowed']}, got {coerced!r}")
 
     validator = constraint.get("validator")
     if callable(validator):

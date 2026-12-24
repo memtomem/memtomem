@@ -125,8 +125,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 - **A warning about a rejected setting no longer shows a credential (#4379).** When a key or URL in
   `config.json`, `config.d` or a `MEMTOMEM_*` variable had the wrong type, or sat inside a rejected
-  list entry, almost every `mm` command printed it, and the server logs held it. The message now
-  names the field and the problem. A rejected number or word is still quoted.
+  list entry, almost every `mm` command printed it, and the server logs held it; the MCP `mem_config`
+  reply repeated a rejected list. The message now names the field and the problem. A rejected number
+  or word is still quoted, and so is a pattern or prefix that its own check refuses.
+- **An object given for `indexing.supported_extensions` in `config.d` is refused (#4379).** With
+  `{"md": false, "py": true}` both extensions were turned on. The setting is now skipped with a
+  warning, and the rest of the section applies.
 - **Saving a setting no longer overwrites a broken `config.json` (#4339).** `mm config set`, the MCP
   `mem_config` tool and the Web UI replaced a file that was unreadable or not valid JSON with only the
   changed settings, dropped a section whose value was not an object, and failed with a traceback

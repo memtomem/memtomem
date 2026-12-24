@@ -21,6 +21,7 @@ import memtomem.config as config_module
 from helpers import set_home
 from memtomem.cli import _bootstrap, cli
 from memtomem.config import Mem2MemConfig, coerce_and_validate, validation_error_message
+from memtomem.server.helpers import _set_config_key
 
 MARK = "credentialmark"
 _RULE = {"path_glob": 5, "namespace": "x", "api_key": MARK}
@@ -114,6 +115,55 @@ def test_a_structure_is_not_turned_into_text(home, caplog, section, name, value)
     config, reported = _load(caplog)
     assert f"{section}.{name}" in reported
     assert MARK not in reported + str(getattr(getattr(config, section), name))
+
+
+@pytest.mark.parametrize(
+    ("value", "problem"),
+    [
+        ({"md": False, "py": True}, "expected a list of extensions, got dict"),
+        ([{"md": False}], "extension must be a string, got dict"),
+    ],
+)
+def test_an_object_for_the_extensions_is_refused_in_a_fragment(
+    home, caplog, value, problem
+) -> None:
+    """The field reads any iterable: an object turned on every extension it names."""
+    _write(home, "config.d", {"indexing": {"supported_extensions": value, "max_chunk_tokens": 777}})
+    config, reported = _load(caplog)
+    assert f"indexing.supported_extensions from {home}" in reported
+    assert problem in reported
+    assert config.indexing.supported_extensions == config_module.DEFAULT_SUPPORTED_EXTENSIONS
+    assert config.indexing.max_chunk_tokens == 777  # the rest of the section applies
+
+
+def test_the_mcp_reply_does_not_repeat_a_rejected_list() -> None:
+    reply = _set_config_key(Mem2MemConfig(), "namespace.rules", json.dumps([_RULE]))
+    assert reply.startswith("Invalid value for 'namespace.rules': item[0]: path_glob: ")
+    assert MARK not in reply
+
+
+def test_init_masks_a_credential_in_a_setting_it_refuses(home) -> None:
+    _write(home, "config.json", {"embedding": {"threads": {"api_key": MARK}}})
+    result = CliRunner().invoke(
+        cli, ["init", "--non-interactive", "--provider", "none", "--mcp", "skip"]
+    )
+    assert result.exit_code == 1, result.output
+    assert "embedding.threads = " in result.output
+    assert MARK not in result.output
+
+
+@pytest.mark.parametrize(
+    ("name", "value", "problem"),
+    [
+        ("default_top_k", -5, "must be >= 1, got -5"),
+        ("tokenizer", "bogus", "got 'bogus'"),
+    ],
+)
+def test_a_number_or_word_out_of_range_is_still_quoted(home, caplog, name, value, problem) -> None:
+    _write(home, "config.json", {"search": {name: value}})
+    _config, reported = _load(caplog)
+    assert f"Invalid config value for search.{name}" in reported
+    assert problem in reported
 
 
 def test_a_rejected_word_is_still_quoted(home, caplog) -> None:
