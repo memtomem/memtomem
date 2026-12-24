@@ -238,13 +238,16 @@ To change the embedding model of a store that already holds memories:
    the old model.
 2. **Note every path you have indexed**, and check that the files are still there. The reset deletes
    all vectors, and step 5 rebuilds them one path at a time. `mm config show` lists
-   `indexing.memory_dirs`, but not necessarily every path you indexed: project memory folders and
+   `indexing.memory_dirs` and `indexing.read_only_memory_dirs`, but not necessarily every path you
+   indexed: project memory folders and
    paths you passed to `mm index` yourself can be missing from it. If you indexed a
    path with `--no-recursive`, note that too: `mm index` reads subdirectories by default.
 3. **Change the provider, model and dimension together** in the `embedding` section of
    `~/.memtomem/config.json`. Environment variables (`MEMTOMEM_EMBEDDING__*`, or
    `MEMTOMEM_EMBEDDING` for the whole section) take precedence over the file, so change them
-   wherever they are set, including your MCP client's configuration. For another provider, follow
+   wherever they are set, including your MCP client's configuration. The MCP server also reads
+   `MEMTOMEM_*` keys from a `.env` file, which `mm config show` does not see (see the
+   [Configuration Reference](configuration.md)). For another provider, follow
    its section on this page too: Ollama and OpenAI both use a configured `base_url`, so one left from
    the old provider stays in use. Do not re-run
    `mm init` for this: applying a preset can put the database path and memory directories back to
@@ -261,7 +264,7 @@ To change the embedding model of a store that already holds memories:
    ```
 
    By default, `mm embedding-reset` only reports status. A plain `mm index` skips unchanged chunks
-   and does not restore their vectors. If `mm init` has already reset this database, resetting it
+   and does not restore their vectors. Pass `--no-recursive` again for a path you indexed that way. If `mm init` has already reset this database, resetting it
    again is harmless until you re-embed.
 6. **Check `mm status`**: it shows the new model and no mismatch warning. Unless the provider is
    `none`, the two `Dense vectors` counts should be equal. If they are not, look for a path you did
