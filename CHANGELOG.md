@@ -141,6 +141,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   section; repair it with `mm config set` or in an editor. While `embedding` is ignored, a save also
   no longer drops an `indexing` value that equals a default.
 
+- **The `auto_discover` migration no longer saves `MEMTOMEM_INDEXING__MEMORY_DIRS` over the
+  `memory_dirs` in `config.json` (#4388).** Starting with the variable set replaced the saved
+  directories, so they were gone once the variable was unset. The migration now waits for a start
+  without the variable. Until then `memory_dirs` is the variable's value alone; the first start used
+  to add the provider directories, such as `~/.codex/memories`, to it. Loading the session-trace
+  settings, as `mm session start` does, no longer runs the migration.
+
 - **`mm init` no longer saves a configuration the server cannot use when the embedding model
   changes (#4328).** Settings that only fit the previous model, such as an int8 `onnx_variant` or
   an E5 chunk budget, stayed in `config.json`: init reported success, and the server then ignored
