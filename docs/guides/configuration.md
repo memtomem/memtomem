@@ -144,7 +144,9 @@ The Web UI server re-reads `config.json` and `config.d/*.json` on every
   tries to reload it, the Web UI keeps the last-known-good in-memory
   config, surfaces a red banner on the Config tab, and refuses to save
   (HTTP 409) until the file is fixed. Run `mm init --fresh` or edit
-  the file by hand to recover.
+  the file by hand to recover. If the file could not be read, restore its
+  permissions; the next config read or save loads it. The banner names the
+  file without its directory, and the server log has the full path.
 - A section that parses but fails its cross-field validation, such as a
   stale `"dimension": 1024` left under an E5 model, is handled per layer when
   the Web UI re-reads:
@@ -181,10 +183,11 @@ filesystem watchdog is involved.
 
 ### Delta-only save semantics
 
-`config.json` stores only values that differ from the merged lower
-layers (defaults + env vars + `config.d/` fragments). When you save
-through any path — `mm config set`, `PATCH /api/config`, the Web UI's
-section "Save" buttons, or `memory-dirs/add|remove` — memtomem
+A save adds to `config.json` only values that differ from the merged lower
+layers (defaults + env vars + `config.d/` fragments), and removes entries that
+match them. It keeps an entry that an environment variable hides, unless you
+save that field. When you save through any path — `mm config set`,
+`PATCH /api/config`, the Web UI's section "Save" buttons, or `memory-dirs/add|remove` — memtomem
 computes the difference against a freshly built comparand and writes
 only the delta. Three kinds of silent leftovers this prevents:
 
@@ -193,14 +196,23 @@ only the delta. Three kinds of silent leftovers this prevents:
   (where it would shadow a `config.d/` fragment that set it True).
 - **Environment leftovers.** Running once with `MEMTOMEM_MMR__ENABLED=true`
   and saving does not bake the env value into `config.json`; the
-  moment the env var is unset, the field reverts correctly.
+  moment the env var is unset, the field reverts correctly. A value that
+  `config.json` already holds for that field stays there when you save
+  another field. Once the variable is unset it applies again, if it is valid
+  with the rest of its section.
+  There is one exception: if you changed that field at runtime without
+  persisting it, saving another field writes the runtime value over the saved
+  one ([#4431](https://github.com/memtomem/memtomem/issues/4431)).
 - **Fragment leftovers.** Saving an unrelated field does not copy
   `config.d/` fragment values into `config.json`. Fragment edits stay
   the source of truth and take effect on the next load.
 
 On-disk leftovers from older versions are cleaned up automatically on
 the next save, provided the stale value now matches the comparand. A section
-that [failed validation](#a-section-that-failed-validation) is left alone.
+that [failed validation](#a-section-that-failed-validation) is left alone. A
+save of another field also leaves the value of a field that an environment
+variable sets: the file's value is not in use, so the save cannot tell whether
+it is stale. Remove it with `mm config unset`.
 
 Two consequences are visible from `mm config set`, which reports them
 rather than leaving you to discover the divergence later (issue #2108):
@@ -230,10 +242,10 @@ the write while holding the lock. This keeps concurrent writes out of the
 comparison. The *effective* value that `mm config set` reports comes from
 a separate read after the lock is released, so it can reflect a later change.
 
-Relatedly, every mutation surface now re-checks the whole section's
-cross-field invariants before writing. A combination the section
-validator rejects (say `indexing.max_chunk_tokens` below
-`min_chunk_tokens`) is refused rather than persisted and then silently
+Relatedly, `mm config set`, `mem_config` and `PATCH /api/config` re-check the
+whole section's cross-field invariants, on the values in effect, before
+writing. A combination the section validator rejects (say
+`indexing.max_chunk_tokens` below `min_chunk_tokens`) is refused rather than persisted and then silently
 dropped by every subsequent load. Each surface reports it in its own
 idiom: `mm config set` exits 1 with `<key> was not saved.`, the MCP
 `mem_config` tool returns `Cannot set '<key>': ...` and neither persists
@@ -241,6 +253,15 @@ nor applies the change, and `PATCH /api/config` lists the section in
 `rejected` with the live config left untouched. The CLI message speaks
 only for the requested value: reading a legacy config on the way in can
 still run the `auto_discover` migration, which writes.
+
+The check does not cover a value in `config.json` that an environment variable
+hides. With `MEMTOMEM_RERANK__MIN_POOL=20` set and `rerank.min_pool` saved as
+`100`, `mm config set rerank.max_pool 50` is accepted. Once the variable is
+unset the two saved values conflict and the section
+[fails validation](#a-section-that-failed-validation). `mm config unset`
+removes a saved value, also when the conflict stops memtomem from loading its
+configuration. If the value that then applies conflicts with the other key too,
+unset both.
 
 A web PATCH is validated as a whole rather than key by key, because the
 Settings card sends every field you edited in one request: lowering
@@ -379,8 +400,16 @@ Changing the embedding model can leave settings that only fit the previous
 one, such as `embedding.onnx_variant` or `indexing.hard_max_chunk_tokens`.
 If the server could not use the result, `mm init` lists the settings that
 depend on the model and exits 1 with `config.json` unchanged. Correct or
-remove the ones that do not fit, where they are set. This check does not run
-when an environment variable sets the embedding provider, model or dimension.
+remove the ones that do not fit, where they are set. When an environment
+variable sets the embedding provider, model or dimension, the embedding settings
+are not checked, but an `indexing` section that the server would ignore is still
+refused.
+
+A memory directory that overlaps an `indexing.read_only_memory_dirs` entry is
+refused in the same way, also when an environment variable currently replaces
+one of the lists. `mm init` can miss an overlap that a variable hides when a
+directory set in `config.d` is part of it, or when it appears only after some of
+several variables are unset.
 
 If the web UI is running, restart it after `--fresh` so its
 in-memory cache doesn't re-pin the dropped values on the next save.
@@ -654,6 +683,51 @@ Chunks in system namespaces (e.g. `archive:*` and the per-agent `agent-runtime:*
 SQLite stops reading a `LIKE` pattern at the first NUL character, so memtomem rejects prefixes that contain one. If `config.json` or a `config.d` fragment supplies such a prefix, a tolerant load ignores that file’s entire `[search]` section and uses the values from lower layers. A strict load fails.
 
 If you set `MEMTOMEM_SEARCH__SYSTEM_NAMESPACE_PREFIXES`, memtomem skips the prefix lists in the files. A NUL in the variable makes the load fail. See [External edits while the Web UI is running](#external-edits-while-the-web-ui-is-running) for how each interface reports the rejected section.
+
+### Prefix index of the keyword table
+
+Each plain word of a query is matched as a prefix, so `deploy` also finds `deployment`. A newly
+created store keeps a prefix index for prefixes of one to three characters in its keyword table,
+which makes long queries on a large store faster and returns the same rows and scores. The
+keyword index was about 2.8 times larger with it on a 72,000-chunk store.
+
+A store created earlier keeps the table it has, and searches exactly as before, until its keyword
+index is rebuilt. SQLite cannot add the option to an existing table, so a rebuild creates the
+table again and fills it from the stored chunks. To rebuild:
+
+1. Use a memtomem release that creates the prefix index, and that opens this store: the same
+   config, environment and working directory as the server you normally use, and the `korean`
+   extra if the store uses `kiwipiepy`.
+2. Check status there (`mem_status` or `mm status`). `search.tokenizer` must show the tokenizer
+   you want the index in; the rebuild uses that one. Resolve these warnings first, as
+   [Korean keyword search](korean-keyword-search.md) describes:
+   - `tokenizer_fallback`: the process is set to `kiwipiepy` but tokenizes with `unicode61`, and
+     a rebuild there would write the index with `unicode61`.
+   - `tokenizer_switch_pending`: the server still uses another tokenizer than the one configured,
+     and a rebuild would also make that switch.
+3. Rebuild once, in one of these ways. Setting the tokenizer to the value it already has always
+   rebuilds; give the value step 2 showed.
+
+   | From | `unicode61` | `kiwipiepy` |
+   |------|-------------|-------------|
+   | MCP client | `mem_do(action="config", params={"key": "search.tokenizer", "value": "unicode61"})` | `mem_do(action="config", params={"key": "search.tokenizer", "value": "kiwipiepy"})` |
+   | Shell | `mm config set search.tokenizer unicode61` | `mm config set search.tokenizer kiwipiepy` |
+
+   A running `mm web` also rebuilds on `POST /api/fts-rebuild`, with the tokenizer configured
+   there. It accepts requests from this machine only, and they need the Web UI's CSRF token.
+   Step 2 does not check the `mm web` process, so for either tokenizer prefer the MCP client or
+   the shell you checked.
+   Saving an unchanged tokenizer in the Web UI does not rebuild.
+4. Read the reply. It must say `FTS index rebuilt with` the tokenizer you expect, with no
+   fallback warning; the web endpoint returns the same in `tokenizer` and `warning`.
+
+If `MEMTOMEM_SEARCH__TOKENIZER` is set, `mm config set` can change the value saved in
+`config.json`, which takes effect when the variable is removed; check the saved value afterwards.
+
+The rebuild holds the store's write lock while it runs (about 9 seconds for 72,000 chunks with
+`unicode61` and 54 seconds with `kiwipiepy` on one machine); other processes' writes wait for it
+and can fail if it takes longer than their timeout. It also discards FTS5 settings stored in the
+table by hand, such as a custom `rank`.
 
 ## Query Expansion
 
@@ -1319,7 +1393,7 @@ Changes to `rerank.enabled`, `rerank.oversample`, `rerank.min_pool`, and `rerank
 
 The `mm config set` command writes only to `config.json`. To change `rerank.provider`, `rerank.model`, or `rerank.api_key`, edit the file directly. Neither `mem_config` nor the Settings panel can change these three fields.
 
-For either kind of file change, `mm web` reads the new settings the next time the Settings panel loads or saves the configuration. Restart each running MCP server to apply the changes there. For example, after `mm config set rerank.enabled false`, a server using Cohere can still send search queries and candidate text to Cohere until you restart it.
+For either kind of file change, `mm web` reads the new settings the next time the Settings panel loads or saves the configuration. Restart each running MCP server to apply the changes there. For example, after `mm config set rerank.enabled false` or `mm config unset rerank.enabled`, a server using Cohere can still send search queries and candidate text to Cohere until you restart it. After the restart, check that `mem_status` on that server shows `Reranker:` as `off`: a `config.d` fragment or a variable in the server's own environment can still turn it on.
 
 To reduce latency, skip reranking **for a single call**. In MCP, pass `rerank=false` to `mem_search` or `mem_context_compose`. In the CLI, pass `--no-rerank` to `mm search` or `mm pinned compose`.
 

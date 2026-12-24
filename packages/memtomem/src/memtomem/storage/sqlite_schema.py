@@ -53,6 +53,23 @@ _TS_REPAIR_BATCH = 1000
 # (``..._v2``) to force a re-run if that function's output changes.
 _FTS_SOURCE_TEXT_KEY = "fts_source_text_v1"
 
+# The keyword index. Every plain query word is a prefix term (``w*``, see
+# ``fts_tokenizer._format_query_token``), and without a prefix index FTS5
+# answers one by merging the doclist of every vocabulary term under it, once
+# per statement. ``prefix='1 2 3'`` stores that merge for prefixes of one to
+# three characters. On a 48,519-chunk store and 14-word queries the empty AND
+# statement went from 113 to 4 ms and the OR statement from 388 to 194 ms, with
+# the same rows and scores; the index grew from 23 to 65 MB. ``'1 2'`` saved
+# less and ``'1 2 3 4'`` cost more space for no further gain (#3331).
+#
+# ``IF NOT EXISTS`` leaves a table created without the option as it is: FTS5
+# options cannot be altered in place, so such a store gets them when
+# ``SqliteBackend.rebuild_fts`` recreates the table with this statement.
+CREATE_CHUNKS_FTS_SQL = (
+    "CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts "
+    "USING fts5(content, source_file, tokenize='unicode61', prefix='1 2 3')"
+)
+
 # One-shot adoption key for consolidation summaries written before
 # ``chunks.origin`` existed (#2161). Bump (``..._v2``) to re-run.
 _ORIGIN_BACKFILL_KEY = "origin_backfill_v1"
@@ -394,10 +411,7 @@ def create_tables(
         if "duplicate column" not in str(e).lower():
             raise
 
-    db.execute("""
-        CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts
-        USING fts5(content, source_file, tokenize='unicode61')
-    """)
+    db.execute(CREATE_CHUNKS_FTS_SQL)
 
     # Determine effective dimension: stored meta > config
     stored_dim = meta.get_stored_dimension()

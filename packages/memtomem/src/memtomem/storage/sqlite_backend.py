@@ -130,7 +130,11 @@ from memtomem.storage.mixins import (
     ShareLinkMixin,
 )
 from memtomem.storage.schema_peers import refuse_migration_under_live_peers
-from memtomem.storage.sqlite_schema import check_schema_downgrade, create_tables
+from memtomem.storage.sqlite_schema import (
+    CREATE_CHUNKS_FTS_SQL,
+    check_schema_downgrade,
+    create_tables,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -3398,8 +3402,15 @@ class SqliteBackend(
         is rejected before dispatch so the worker cannot self-contend or evade
         the backend's task-affine transaction contract.
 
+        Each pass drops ``chunks_fts`` and creates it again with the options a
+        new store gets, then fills it, all in one transaction: a pass that fails
+        or is redone leaves the table it found, options included. A store
+        created before the prefix index gets it this way (#3331). ``chunks_fts``
+        is this schema's name: whatever table holds it is replaced, including
+        one made by hand.
+
         Each pass commits rows in one tokenizer. The worker reads the tokenizer
-        after its ``DELETE`` holds the write lock, so a rebuild that queued
+        after the pass holds the write lock, so a rebuild that queued
         behind a newer one uses the newer value, and reads it again before
         committing: if the backend was switched during the pass, the pass is
         rolled back and redone with the new value. A switch landing between
@@ -3439,7 +3450,22 @@ class SqliteBackend(
                 self._check_schema_current(conn, force=True)
                 conn.execute("PRAGMA journal_mode=WAL")
                 for _attempt in range(_REBUILD_FTS_ATTEMPTS):
-                    conn.execute("DELETE FROM chunks_fts")
+                    if conn.in_transaction:
+                        raise StorageError("rebuild_fts: its connection has a transaction open")
+                    # Explicit, because ``sqlite3`` opens its implicit
+                    # transaction before DML only: a bare DROP would commit on
+                    # its own and a failed pass would leave no index at all.
+                    conn.execute("BEGIN IMMEDIATE")
+                    # Under the write lock, as in ``transaction()``: a newer
+                    # release that migrated while this pass waited must not
+                    # have its table replaced by this one's.
+                    self._check_schema_current(conn, force=True)
+                    # Recreated, not emptied: the table's options cannot be
+                    # altered in place, so this is how a store created before
+                    # the prefix index gets it (#3331). Settings stored in the
+                    # table's own config go with it; nothing here writes any.
+                    conn.execute("DROP TABLE IF EXISTS chunks_fts")
+                    conn.execute(CREATE_CHUNKS_FTS_SQL)
                     tokenizer = self._fts_tokenizer
                     cursor = conn.execute(
                         "SELECT rowid, content, source_file, heading_hierarchy, retrieval_context FROM chunks"
