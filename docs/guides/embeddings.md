@@ -17,7 +17,7 @@ By default, memtomem uses keyword search without an embedding model or server. T
 
 BM25 first looks for chunks that match every term in your query. If it finds any, it excludes partial matches. You might miss an older decision if the newer note uses different wording. Try fewer terms that appear in both notes, or enable embeddings to search by meaning.
 
-Switch any time with `mm init` (interactive) or `mm embedding-reset` (handles the dimension migration safely). Whichever you pick, set the provider, model, and dimension together — choose a row from the table below.
+Choose the model for a new store with `mm init`. To change the model of a store that already holds memories, follow [Switching Models on an Existing Index](#switching-models-on-an-existing-index). Either way, set the provider, model, and dimension together — choose a row from the table below.
 
 ## Supported Models
 
@@ -32,7 +32,7 @@ Switch any time with `mm init` (interactive) or `mm embedding-reset` (handles th
 | `text-embedding-3-small` | OpenAI | 1536 | Cloud-based, no GPU needed |
 | `text-embedding-3-large` | OpenAI | 3072 | Best accuracy |
 
-You can switch models via `mm init` (interactive wizard) or `mm embedding-reset` (handles the dimension migration safely).
+To switch models on a store that already holds memories, see [Switching Models on an Existing Index](#switching-models-on-an-existing-index).
 
 For the ONNX provider, model names are matched without regard to case, and a
 short name and its full id (`bge-m3` and `BAAI/bge-m3`) name one model, so
@@ -144,9 +144,9 @@ export MEMTOMEM_EMBEDDING__DIMENSION=768
   `chunk_model_tokens` of 8192 is refused.
 - The Ollama model of the same name is not the same setup: with Ollama, memtomem sends
   text without these prompts.
-- An existing index keeps its vectors until you reset it. The reset, which `mm init` and
-  `mm embedding-reset` ask you to confirm, deletes them, and a forced re-index then builds
-  new ones.
+- An existing index keeps its vectors until you reset it. The reset deletes them, and a
+  forced re-index then builds new ones: see
+  [Switching Models on an Existing Index](#switching-models-on-an-existing-index).
 
 For models other than `multilingual-e5-small`, local ONNX inference uses these
 memory-safe batching, sequence, and allocator defaults:
@@ -232,7 +232,44 @@ because memtomem drops that one trailing `/v1` before adding its own path.
 
 ## Switching Models on an Existing Index
 
-If you change embedding models after indexing, **stop all running `mm web`, MCP server, and `mm index` processes** before resetting the index. Running `embedding-reset` against a live database can silently mix vectors from different models (issue #707). Once the processes have stopped, run `mm embedding-reset` to detect and resolve dimension mismatches. See [`configuration.md#reset-flow`](configuration.md#reset-flow) for recovery instructions and the `mem_status` warning schema.
+To change the embedding model of a store that already holds memories:
+
+1. **Stop every `mm web`, MCP server and `mm index` process.** One that is already running keeps
+   the old model.
+2. **Note every path you have indexed**, and check that the files are still there. The reset deletes
+   all vectors, and step 5 rebuilds them one path at a time. `mm config show` lists
+   `indexing.memory_dirs`, but not necessarily every path you indexed: project memory folders and
+   paths you passed to `mm index` yourself can be missing from it. If you indexed a
+   path with `--no-recursive`, note that too: `mm index` reads subdirectories by default.
+3. **Change the provider, model and dimension together** in the `embedding` section of
+   `~/.memtomem/config.json`. Environment variables (`MEMTOMEM_EMBEDDING__*`, or
+   `MEMTOMEM_EMBEDDING` for the whole section) take precedence over the file, so change them
+   wherever they are set, including your MCP client's configuration. For another provider, follow
+   its section on this page too: Ollama and OpenAI both use a configured `base_url`, so one left from
+   the old provider stays in use. Do not re-run
+   `mm init` for this: applying a preset can put the database path and memory directories back to
+   the defaults.
+4. **Check `mm config show`** before you delete anything: the new embedding values, and the
+   `storage.sqlite_path` and `indexing.memory_dirs` you expect. A relative database path names a
+   different file in each working directory: run every command here from the directory your servers
+   start in, or set an absolute path first.
+5. **Reset, then re-embed each path from step 2:**
+
+   ```bash
+   mm embedding-reset --mode apply-current   # deletes all vectors
+   mm index --force <path>                   # repeat for each path; not needed for provider `none`
+   ```
+
+   By default, `mm embedding-reset` only reports status. A plain `mm index` skips unchanged chunks
+   and does not restore their vectors. If `mm init` has already reset this database, resetting it
+   again is harmless until you re-embed.
+6. **Check `mm status`**: it shows the new model and no mismatch warning. Unless the provider is
+   `none`, the two `Dense vectors` counts should be equal. If they are not, look for a path you did
+   not re-embed, a source file that is gone, or an error from `mm index`. The summaries that the
+   automatic consolidation policy stores have no file behind them, so indexing a path does not
+   rebuild them, and they can keep the counts apart. Then start the servers again.
+
+See [`configuration.md#reset-flow`](configuration.md#reset-flow) for the other recovery options and the `mem_status` warning schema.
 
 In the CLI, `revert-to-stored` displays stored settings and recovery instructions. It does not fix the mismatch or change a running server. CLI reporting modes leave `config.json` unchanged but still initialize storage and may create or initialize the database.
 
