@@ -331,10 +331,14 @@ def test_top_bar_keeps_its_logo_while_indexing_a_large_store(
             document.getElementById('stat-sources').textContent = '12,345 sources';
             const h1 = document.querySelector('header h1');
             return [h1.scrollWidth <= h1.clientWidth,
-                    document.getElementById('indexing-indicator').checkVisibility()];
+                    document.getElementById('indexing-indicator').checkVisibility(),
+                    document.getElementById('stat-chunks').checkVisibility(),
+                    document.getElementById('stat-sources').checkVisibility()];
         }"""
     )
-    assert logo == [True, True]
+    # Whether the logo is clipped depends on the platform font; that the counts
+    # give up their space does not.
+    assert logo == [True, True, False, False]
 
 
 def test_units_tip_stays_inside_the_sidebar_when_counts_wrap(page, mm_web_url: str) -> None:

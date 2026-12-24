@@ -370,6 +370,8 @@ body.help-hidden #help-toggle { opacity: 0.5; }
   .header-info-bar { grid-area: info; flex-wrap: nowrap; padding: 0; }
   .header-sys-info,
   .app-sidebar .header-info-bar .help-tip { display: none; }
+  /* The indicator and long counts together clip the logo in wider fonts. */
+  #indexing-indicator:not([hidden]) ~ .stat-pill { display: none; }
   .header-actions { grid-area: actions; flex-wrap: nowrap; padding: 10px var(--space-3) 10px 0; border-top: 0; }
   .header-actions .btn-icon { flex: 0 0 auto; width: 36px; height: 36px; }
   .app-mode-toggle { flex: 0 0 auto; }
