@@ -62,7 +62,7 @@ claude mcp add memtomem -s user -e MEMTOMEM_EXTRA_TOOLS=mem_update_coverage -- m
   digit. It belongs to your operating-system user, not to `HOME` or to a project.
 - **The first session starts the daemon** and later sessions join it. The daemon keeps
   running between sessions and exits after 600 seconds with no connection.
-- **Every client that should share must launch the server the same way.** A session
+- **Every client that should share must ask for the same server.** A session
   joins only when it [matches the daemon](#what-has-to-match). Two clients whose
   `MEMTOMEM_*` variables differ once `.env` is applied, or come in a different order, do
   not share.
@@ -81,6 +81,10 @@ A session that asked and did not join shows why, and is served as a standalone s
 ```text
 Shared daemon:   main not joined (daemon main differs from this session: env (MEMTOMEM_SEARCH__DEFAULT_TOP_K))
 ```
+
+When a joined session's installed packages or their versions are known to differ from the
+daemon's, the next line says so. The daemon's are the ones in use; see
+[Upgrade](#upgrade-reset-uninstall) for how to change them.
 
 A session that did not ask has no `Shared daemon` line. Only the session's own
 `mem_status` says whether it joined; the commands below report what is running.
@@ -107,7 +111,7 @@ The reason in `mem_status` names what failed and never a configured value.
 
 | Reason shown | Cause | What to do |
 |---|---|---|
-| `daemon NAME differs from this session: <fields>` | A [compared field](#what-has-to-match) differs from the daemon's | Launch the clients the same way, or use another name. If the daemon is outdated, run `mm daemon stop NAME` |
+| `daemon NAME differs from this session: <fields>` | A [compared field](#what-has-to-match) differs from the daemon's | Launch the clients the same way, or use another name. If the daemon is outdated, or its install was removed or replaced (`uv cache prune` removes the environment of a running uvx daemon), run `mm daemon stop NAME` |
 | `shared daemons are POSIX only` | Windows | Nothing; the session is standalone |
 | `a shared daemon cannot use a relative configured path: <fields>` | A configured path is relative, and a daemon has no working directory of its own | Make the named settings absolute |
 | `the configured store (storage.sqlite_path) cannot be named, so it cannot be shared` | The store is `:memory:` or a `file:` URI | Use a file path to share |
@@ -136,7 +140,20 @@ A session joins when these five fields equal the daemon's.
 | `tools` | The tool mode and the extra tools the process was started with |
 | `home` | `HOME` |
 | `store` | The resolved path of the store |
-| `install` | The Python environment, the location the package was loaded from, and its version |
+| `install` | Which memtomem runs, as described below |
+
+`install` depends on how memtomem was installed:
+
+- **From a package index** (uvx, `uv tool install`, pip): the version, the package's files
+  as the installer recorded them, the Python installation and version, the CPU
+  architecture, and the
+  names of all packages in the environment. The environment's location and the versions of
+  the other packages are not compared, so uvx sessions keep joining after a dependency
+  release. An environment with an extra package, such as `sentence-transformers`, does not
+  match one without it.
+- **Any other way** (an editable install, a local path, a repository), when `PYTHONPATH`
+  is set, or when the installation's records are incomplete: the Python environment, the
+  location the package was loaded from, and the version.
 
 Other inputs are not compared: proxy and TLS variables, `FASTEMBED_CACHE_PATH` and the
 Hugging Face variables. Giving sessions one name asserts that they want the same server.
@@ -209,6 +226,12 @@ A daemon that would start with a relative configured path does not start (exit 2
 
   `--force` does not override the refusal.
 
+A new version of a dependency, a security fix included, does not reach joined sessions
+until the daemon restarts. `mem_status` tells a session when its packages are known to
+differ. Run `mm daemon stop NAME`, or `uvx --from memtomem mm daemon stop NAME` without an
+installed `mm`, to change them: it ends every session sharing the daemon, and the next
+session to start brings up a daemon with that session's packages.
+
 ## After replacing the store file or editing the install
 
 A running daemon keeps the file it opened and the code it loaded. Run
@@ -217,8 +240,10 @@ A running daemon keeps the file it opened and the code it loaded. Run
 - put another file at the store's path, restoring a backup for example, or
 - edit an editable install in place.
 
-A package moved to another version or another location is noticed without that: `install`
-differs, so new sessions do not join the old daemon and say so.
+Another memtomem version is noticed without that: `install` differs, so new sessions do
+not join the old daemon and say so. So is another location, except between two installs
+of one version from a package index, which may share a daemon. Files edited inside such
+an install are not noticed.
 
 ## Limits
 

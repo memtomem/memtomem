@@ -432,17 +432,20 @@ def _tokenizer_fallback_warning(configured: str, storage: SqliteBackend) -> dict
     }
 
 
-def _shared_daemon_runtime() -> dict[str, object]:
+def _shared_daemon_runtime(app: AppContext) -> dict[str, object]:
     """``{"shared_daemon": {...}}`` inside a shared daemon (#3381), else ``{}``.
 
     A standalone server has no daemon, and the key is then absent, not null.
     A standalone server that a ``--shared NAME`` session fell back to carries
-    ``{"shared_fallback": {"name", "reason"}}`` instead.
+    ``{"shared_fallback": {"name", "reason"}}`` instead. ``dependencies_differ``
+    is about the session of *app*, and present only when true.
     """
     from memtomem.server.context import shared_daemon_summary, shared_fallback
 
     summary = shared_daemon_summary()
     if summary is not None:
+        if app.dependencies_differ:
+            summary = {**summary, "dependencies_differ": True}
         return {"shared_daemon": summary}
     fallback = shared_fallback()
     return {"shared_fallback": fallback} if fallback is not None else {}
@@ -787,7 +790,7 @@ async def collect_status_report(app: AppContext) -> dict:
                 if project_context_unavailable
                 else "cwd"
             ),
-            **_shared_daemon_runtime(),
+            **_shared_daemon_runtime(app),
         },
         "index": {
             "total_chunks": stats["total_chunks"],
@@ -1197,6 +1200,19 @@ def iter_status_lines(data: dict) -> list[StatusLine]:
                 ),
             )
         )
+        if shared.get("dependencies_differ"):
+            lines.append(
+                StatusLine(
+                    "kv",
+                    key="".ljust(17),
+                    value=(
+                        "this session's installed packages differ; the daemon's are in use. "
+                        f"`mm daemon stop {shared['name']}` (without mm: `uvx --from memtomem "
+                        f"mm daemon stop {shared['name']}`) ends every session sharing it, "
+                        "and the next session to start brings up a daemon with its own"
+                    ),
+                )
+            )
     elif fallback := runtime.get("shared_fallback"):
         lines.append(
             StatusLine(

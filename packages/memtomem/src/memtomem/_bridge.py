@@ -66,8 +66,10 @@ def run_bridge(name: str) -> str:
     if os.name == "nt":
         return "shared daemons are POSIX only"
     try:
+        from memtomem._admission import dependency_digest
+
         fields = _admission_fields()
-        sock, rest = _join(name, fields)
+        sock, rest = _join(name, fields, dependency_digest())
     except _Fallback as exc:
         return str(exc)
     except Exception as exc:
@@ -157,8 +159,12 @@ def _shareable_store() -> Path:
 # ── connecting ───────────────────────────────────────────────────────────────
 
 
-def _join(name: str, fields: dict[str, Any]) -> tuple[socket.socket, bytes]:
+def _join(
+    name: str, fields: dict[str, Any], dependencies: str | None = None
+) -> tuple[socket.socket, bytes]:
     """The connection a daemon accepted, and the bytes that followed its reply.
+
+    *dependencies* is sent beside the fields and never decides the answer.
 
     Raises :class:`_Fallback` when none accepts before the deadline or one
     answers that the session cannot join.
@@ -172,10 +178,10 @@ def _join(name: str, fields: dict[str, Any]) -> tuple[socket.socket, bytes]:
         raise _Fallback(f"the runtime directory is not usable: {exc}") from exc
     sock_path = socket_path(runtime, name)
     lock_path = lifetime_lock_path(runtime, name)
-    preamble = (
-        json.dumps({"v": PROTOCOL_VERSION, "cwd": os.getcwd(), "admission": fields}).encode()
-        + b"\n"
-    )
+    payload: dict[str, Any] = {"v": PROTOCOL_VERSION, "cwd": os.getcwd(), "admission": fields}
+    if dependencies is not None:
+        payload["dependencies"] = dependencies
+    preamble = json.dumps(payload).encode() + b"\n"
     deadline = time.monotonic() + SPAWN_DEADLINE_S
     spawned = False
     while True:
