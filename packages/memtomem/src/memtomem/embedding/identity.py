@@ -184,6 +184,26 @@ class EmbeddingIdentity:
         return f"{embedding_identity_label(self.provider, self.model)} ({self.dimension}d)"
 
 
+def bind_embedding_identity(embedder: object, identity: EmbeddingIdentity) -> None:
+    """Record on *embedder* the identity its vectors are made under.
+
+    On the embedder rather than read from the storage backend at search time:
+    ``revert_to_stored`` rewrites the backend's fields in place while a search
+    may still await the embedder they used to describe (#4439).
+    """
+    setattr(embedder, "embedding_identity", identity)
+
+
+def embedder_identity(embedder: object) -> EmbeddingIdentity | None:
+    """The identity bound to *embedder*, or None when it carries none.
+
+    An embedder not built by ``create_embedder`` has none, and a ``Mock``
+    fabricates the attribute, so only a real identity counts.
+    """
+    identity = getattr(embedder, "embedding_identity", None)
+    return identity if isinstance(identity, EmbeddingIdentity) else None
+
+
 async def embedding_reset_counts(storage: object) -> tuple[int | None, int | None]:
     """``(chunks, vectors)`` for the reset-cost wording; ``None`` where unreadable.
 

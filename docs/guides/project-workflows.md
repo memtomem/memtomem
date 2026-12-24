@@ -27,7 +27,7 @@ behaviour is the same everywhere and only the invocation differs.
 | Host | handoff | brief | harvest | Shipped |
 |------|---------|-------|---------|---------|
 | Claude Code plugin | `/memtomem:handoff` | `/memtomem:brief` | `/memtomem:harvest` | yes |
-| Codex CLI plugin | `$memtomem-handoff` | `$memtomem-brief` | `$memtomem-harvest` | yes |
+| Codex CLI plugin | `$memtomem:memtomem-handoff` | `$memtomem:memtomem-brief` | `$memtomem:memtomem-harvest` | yes |
 | OpenCode plugin | `/memtomem-handoff` | `/memtomem-brief` | `/memtomem-harvest` | yes (commands, not skills) |
 | Kimi Code skills | `memtomem-handoff` | `memtomem-brief` | `memtomem-harvest` | yes |
 | Antigravity CLI plugin | `memtomem-handoff` | `memtomem-brief` | `memtomem-harvest` | yes (binds the server to the repository first) |

@@ -279,7 +279,9 @@ def _set_config_key(config: Mem2MemConfig, key: str, value: str) -> str:
         try:
             coerced = coerce_and_validate(value, constraint)
         except ValueError as exc:
-            return f"Invalid value '{value}' for '{key}': {exc}"
+            # A list arrives as text and can hold a credential; the message names the item.
+            shown = "" if constraint["type"] is list else f" '{value}'"
+            return f"Invalid value{shown} for '{key}': {exc}"
     else:
         # Fallback for fields without explicit constraints — coerce by current type
         current = getattr(section, field_name)

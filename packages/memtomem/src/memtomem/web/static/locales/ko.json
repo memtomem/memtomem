@@ -1913,7 +1913,7 @@
   "settings.config.badge_restart": "재시작 필요",
   "settings.config.badge_live": "즉시 적용",
   "settings.config.env_vars_title": "환경 변수",
-  "settings.config.reload_invalid": "디스크의 설정 파일이 올바르지 않습니다: {error} — UI에서 저장하기 전에 파일을 고치거나 `mm init --fresh`를 실행하세요.",
+  "settings.config.reload_invalid": "디스크의 설정 파일이 올바르지 않습니다: {error} — UI에서 저장하기 전에 파일이나 파일 권한을 고치세요. 읽을 수 있는 파일이면 `mm init --fresh`를 실행해도 됩니다.",
   "settings.config.reload_external": "설정 파일이 외부에서 변경되어 디스크에서 다시 불러왔습니다.",
   "settings.config.load_file_unusable": "{path} 설정 파일을 사용할 수 없습니다. 고칠 때까지 파일 전체를 무시합니다. ({error})",
   "settings.config.load_rejected": "{path} 파일의 {section} 설정을 적용하지 못했습니다. 검증을 통과할 때까지 이 파일의 해당 섹션을 무시합니다. ({error})",

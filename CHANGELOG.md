@@ -66,6 +66,23 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Changed
 
+- **Keyword search on a large store is faster for long queries (#3331).** The keyword index of a
+  new store now has a prefix index for prefixes of one to three characters. Every plain query
+  word is matched as a prefix, and without that index SQLite merged the entries of all words
+  under each prefix on every statement. On a 48,519-chunk store with 14-word queries, the median
+  search went from 604 to 307 ms; on a copy of a 72,493-chunk store with its recorded queries,
+  keyword matching went from 94 to 84 ms at the median and from 424 to 282 ms at the 90th
+  percentile. Rows and scores were identical in every comparison. The keyword index grows about
+  2.8 times (27 to 76 MB on the second store).
+
+  An existing store keeps its index as it is until the index is rebuilt, and searches as before
+  until then. A rebuild now creates the table again instead of emptying it, in the same time as
+  before (9 s for the 72,493 chunks with `unicode61`, 54 s with `kiwipiepy`), and it resets FTS5
+  settings stored in the table by hand. Before rebuilding, check that the process doing it opens
+  this store and shows neither `tokenizer_fallback` nor `tokenizer_switch_pending`. The ways to
+  rebuild, `POST /api/fts-rebuild` on `mm web` included, are in
+  [Prefix index of the keyword table](docs/guides/configuration.md#prefix-index-of-the-keyword-table).
+
 - **An English-only reranker skips queries it cannot read.** With reranking on and an English-only
   model, including the default `Xenova/ms-marco-MiniLM-L-6-v2`, a query with letters from a
   non-Latin script now keeps the fused order, as with `rerank=false`. Before, the model reordered
@@ -106,11 +123,28 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **`mm config set` and `mm config unset` say when a rerank change needs a server restart (#3103,
+  #4370).** A running MCP server keeps the `rerank.*` settings it started with. Both commands now
+  say so, and when the change turns off reranking with Cohere, they add that those servers may still
+  send search queries and candidate text to Cohere.
+
 - **The configuration guide says which paths an exclude pattern is matched against (#4411).** It
   said only the path relative to the `memory_dirs` root. A pattern is also matched against the
   file's resolved absolute path, which is what tells apart two roots that hold the same file
   names; the guide now says so and gives a pattern that excludes some sibling directories and
   keeps the others.
+
+- **`mm memory doctor` no longer waits on a named pipe at `MEMORY.md` (#4434).** The report waited
+  until something wrote to the pipe. It now says the index file is not a regular file and goes on.
+  An index file over 256 KiB is reported as too large to check instead of being read whole.
+  `mm memory doctor --fix` reports either one, or a directory at that path, as an error with exit
+  code 1; it used to leave a pipe or a directory out and could print
+  `No missing_target links to remove.`
+
+- **`mm memory doctor --fix` no longer edits another directory's `MEMORY.md` through a looping link
+  (#4434).** A configured memory directory such as `memory -> memory/../other` cannot be opened, but
+  its path resolves to `other`, and `--fix --apply` removed lines from the index there. It now skips
+  a configured directory that is a symlink loop.
 
 - **`mm memory doctor` no longer waits on a named pipe or reads past the index size limit
   (#4382).** A memory file replaced by a pipe while the report ran made the report wait for a
@@ -118,6 +152,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   each memory file with the indexer's reader and skips one that is not a regular file or is over
   the limit, as it already did for a file it could not read. The index file (`MEMORY.md`)
   is read separately and is not covered.
+
+- **New versions of dependencies no longer keep new uvx sessions out of a running shared daemon
+  (#4393).**
+  uvx builds an environment at a new path when any dependency resolves to another version, and
+  `--shared` compared that path, so new sessions ran standalone until the daemon was restarted. Two
+  installs from a package index now match when the memtomem version and files, the Python
+  installation and version, the CPU architecture and the names of the installed packages are
+  equal; a release that adds or drops a package still separates them. Editable and local
+  installs, and any with `PYTHONPATH` set, are still compared by path. A joined session uses the
+  daemon's packages, and `mem_status` says so when its own are known to differ. To take a
+  dependency fix, run `mm daemon stop NAME`, which ends the sessions sharing it, and start them
+  again. A daemon from an earlier release is not
+  joined, as with every upgrade.
 
 - **Logs and errors name a provider or webhook by its host, not by its whole URL.** With INFO
   logging on, each answered request wrote the full configured URL to the log of `mm` and of the
@@ -147,6 +194,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   where that run was refused, or after a reset that left chunks to re-embed, where it wrote no
   vectors for them.
 
+- **`mm init` refuses an unusable `indexing` section when environment variables are set too
+  (#4371).** With `MEMTOMEM_EMBEDDING__PROVIDER`, `__MODEL` or `__DIMENSION` set, init skipped its
+  check and could save an `indexing` section the server then refused or ignored, such as a memory
+  directory inside an `indexing.read_only_memory_dirs` entry. With a variable such as
+  `MEMTOMEM_INDEXING__MEMORY_DIRS`, it saved the same overlap without a message, and the config
+  failed to load once the variable was unset. Both are now refused with `config.json` unchanged and
+  the memory directory not created, and so is a memory directory inside a read-only root in effect
+  from a variable or `config.d`. The embedding settings are still not checked when a variable
+  chooses the model.
+
 - **`mm init` recovers from a `config.json` it cannot use (#4364).** A file that is not UTF-8, or
   whose top level is not an object, ended the wizard in a traceback. It is now treated like invalid
   JSON: the file is backed up, the reason is shown, and the settings start from empty. A section
@@ -171,6 +228,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   A change to the kept file or its index rows between the two checks now triggers rollback,
   even if an indexing pass already certified the new content.
 
+- **A warning about a rejected setting no longer shows a credential (#4379).** When a key or URL in
+  `config.json`, `config.d` or a `MEMTOMEM_*` variable had the wrong type, or sat inside a rejected
+  list entry, almost every `mm` command printed it, and the server logs held it; the MCP `mem_config`
+  reply repeated a rejected list. The message now names the field and the problem. A rejected number
+  or word in `config.json` is still quoted, and so is a pattern or prefix that its own check refuses.
+- **An object given for `indexing.supported_extensions` in `config.d` is refused (#4379).** With
+  `{"md": false, "py": true}` both extensions were turned on. As with any other wrong value, that
+  file's `[indexing]` section is now ignored with a warning, or, when it also sets
+  `read_only_memory_dirs`, the config does not load, so that the protection is not lost unnoticed.
 - **Saving a setting no longer overwrites a broken `config.json` (#4339).** `mm config set`, the MCP
   `mem_config` tool and the Web UI replaced a file that was unreadable or not valid JSON with only the
   changed settings, dropped a section whose value was not an object, and failed with a traceback
@@ -188,6 +254,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   **Changed:** the Web UI (HTTP 409) and the MCP `mem_config` tool no longer save a change to such a
   section; repair it with `mm config set` or in an editor. While `embedding` is ignored, a save also
   no longer drops an `indexing` value that equals a default.
+
+- **Saving a setting no longer removes `config.json` values that an environment variable hides
+  (#4415).** With `MEMTOMEM_INDEXING__MEMORY_DIRS` set, for example, `mm config set` of any other key
+  deleted the saved `memory_dirs`, so the list was gone once the variable was unset. The MCP
+  `mem_config` tool and the Web UI did the same. The saved value now stays unless the save is of
+  that field. A value that an older version copied from a variable also stays while the variable is
+  set; remove it with `mm config unset`.
 
 - **The `auto_discover` migration no longer saves `MEMTOMEM_INDEXING__MEMORY_DIRS` over the
   `memory_dirs` in `config.json` (#4388).** Starting with the variable set replaced the saved
@@ -337,6 +410,22 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   needs it. A configuration the loader refuses after the save ends `mm init` with a plain error
   instead of a traceback. The blocked-file, exemption and error lists of `mm index` and the
   warning about a different stored embedding model escape their text as well.
+- **The Web UI no longer shows the full path of a config file it cannot reload (#4365).**
+  `config_reload_error` in `GET /api/config` and the refusal of a save contained the directory of
+  `config.json`, and so the account name. They now name the file and the reason. For a file that
+  may not be read, the refusal says to restore access instead of suggesting `mm init --fresh`,
+  which cannot back such a file up. Restoring the permissions also takes effect without another
+  edit; before, saves stayed refused because the file's modification time had not changed.
+
+- **A search no longer compares a query with another model's vectors (#4439).** When another
+  process reset the store to a new embedding model of the same dimension, a server, `mm web` or
+  other process still running on the old model kept ranking the new vectors against its old
+  queries, without a warning. Search now checks the store's recorded model after each such lookup.
+  On a difference it leaves those vectors out, so only keyword results remain if keyword search is
+  on. The search notice of the CLI and MCP says to restart the process. It does not point at
+  `mm embedding-reset`, which would delete the new vectors. The web page shows no notice yet:
+  `GET /api/search` reports the state as `retrieval_stats.dense_suppressed_mismatch`, and
+  `GET /api/chunks/{id}/similar` answers 409 when it would have to embed the chunk.
 
 ### Security
 
@@ -361,6 +450,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   run with two real Claude Code sessions: 1.34 GiB shared against 2.50 GiB standalone, a
   median search of 0.42 s across a whole re-index against 18 ms, and a manual `/mcp`
   reconnect in each interactive session after the daemon is stopped. `--shared` stays opt-in.
+
+- **The docs and the Codex plugin's suggested prompts call skills by the name Codex loads.**
+  Codex CLI puts the plugin's name in front of the skills it ships, so the handoff skill is
+  `$memtomem:memtomem-handoff`. The documented `$memtomem-handoff` matched nothing, and Codex went
+  on without the skill's instructions. A skill copied to `~/.agents/skills` keeps the short name.
 
 ## [0.8.0] — 2026-12-19
 

@@ -902,6 +902,84 @@ async def test_non_json_structural_error_also_surfaces(home: Path, app, client: 
     assert data["mmr"]["enabled"] is False
 
 
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ('{"search":', "config.json is not valid JSON"),
+        ("[]", "config.json must be a JSON object"),
+        (
+            json.dumps(
+                {
+                    "embedding": {
+                        "provider": "onnx",
+                        "model": "intfloat/multilingual-e5-small",
+                        "dimension": 1024,
+                    }
+                }
+            ),
+            "[embedding] in config.json",
+        ),
+    ],
+    ids=["truncated", "not-an-object", "rejected-section"],
+)
+async def test_reload_error_names_the_file_without_its_directory(
+    home: Path, app, client: AsyncClient, text: str, expected: str
+):
+    """#4365: the banner and the 409 must not show where config.json is."""
+    _write_config(home, {"mmr": {"enabled": False}})
+    app.state.config = _hot_reload._build_fresh_config()
+    app.state.config_signature = _hot_reload.current_signature()
+    write_new_revision(home / ".memtomem" / "config.json", text)
+
+    error = (await client.get("/api/config")).json()["config_reload_error"]
+    resp = await client.patch("/api/config", json={"search": {"default_top_k": 5}})
+
+    assert resp.status_code == 409, resp.text
+    for shown in (error, resp.json()["detail"]):
+        assert expected in shown
+        assert str(home) not in shown
+        assert ".memtomem" not in shown
+    assert "mm init --fresh" in resp.json()["detail"]
+
+
+def test_reload_error_message_names_a_fragment_without_its_directory(home: Path):
+    fragment = home / ".memtomem" / "config.d" / "10-local.json"
+
+    message = _hot_reload._reload_error_message(ValueError(f"Invalid section in {fragment}: bad"))
+
+    assert message == "ValueError: Invalid section in config.d/10-local.json: bad"
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or getattr(os, "geteuid", lambda: 0)() == 0,
+    reason="mode 000 must refuse a read",
+)
+async def test_restored_permissions_release_the_refusal(home: Path, app, client: AsyncClient):
+    """chmod moves no mtime, so the file has to be tried again (#4365)."""
+    cfg_path = _write_config(home, {"mmr": {"enabled": False}})
+    app.state.config = _hot_reload._build_fresh_config()
+    app.state.config_signature = _hot_reload.current_signature()
+    _write_config(home, {"mmr": {"enabled": True}})
+    cfg_path.chmod(0)
+    try:
+        error = (await client.get("/api/config")).json()["config_reload_error"]
+        refused = await client.patch("/api/config", json={"search": {"default_top_k": 5}})
+    finally:
+        cfg_path.chmod(0o600)
+
+    assert "config.json could not be read" in error
+    assert str(home) not in error
+    assert refused.status_code == 409, refused.text
+    assert "Restore read access" in refused.json()["detail"]
+    assert "mm init" not in refused.json()["detail"]
+
+    # What the file holds is loaded, not only the refusal lifted: a save from
+    # the config that never saw it would write over it.
+    data = (await client.get("/api/config")).json()
+    assert data["config_reload_error"] is None
+    assert data["mmr"]["enabled"] is True
+
+
 async def test_patch_refused_while_disk_is_broken(home: Path, app, client: AsyncClient):
     _write_config(home, {"mmr": {"enabled": False}})
     app.state.config = _hot_reload._build_fresh_config()

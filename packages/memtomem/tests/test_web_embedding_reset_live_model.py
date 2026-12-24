@@ -357,6 +357,27 @@ async def test_a_provider_adopted_from_the_store_is_not_the_embedders(site, monk
         assert _stamp(server) == ("ollama", "model-b", DIM, "ollama:v1")
 
 
+async def test_a_reset_that_respells_the_provider_leaves_search_working(site, monkeypatch) -> None:
+    """The reset accepts another case of the provider's name; so must the searches after it."""
+    from memtomem.embedding import factory
+
+    monkeypatch.setattr(factory, "_build_embedder", _FakeEmbedder)
+    monkeypatch.setattr("memtomem.runtime.components.create_embedder", factory.create_embedder)
+    site.configure(OLLAMA_A)
+    async with site.serve() as server:
+        await _index(server, site)
+        site.configure({**OLLAMA_A, "provider": "Ollama"})
+        await _reload(server)
+        resp = await server.client.post("/api/embedding-reset")
+        assert resp.status_code == 200, resp.text
+        assert _stamp(server)[0] == "Ollama"
+        await _index(server, site)
+
+        stats = (await server.client.get("/api/search?q=falcon")).json()["retrieval_stats"]
+        assert stats["dense_suppressed_mismatch"] is False
+        assert stats["dense_candidates"] == 1
+
+
 async def test_a_bm25_only_server_is_not_refused_over_a_leftover_model_name(site) -> None:
     """Resetting to ``none`` keeps the old model row, and startup copies it.
 

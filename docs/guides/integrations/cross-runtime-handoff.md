@@ -66,13 +66,17 @@ In Claude Code:
 In Codex CLI:
 
 ```text
-Use $memtomem-handoff to resume the newest handoff for codex-cli.
+Use $memtomem:memtomem-handoff to resume the newest handoff for codex-cli.
 ```
+
+`memtomem:` is the plugin's name, which Codex CLI puts in front of every skill a
+plugin ships. If you copied the skill to `~/.agents/skills` instead, call it
+without that prefix: `$memtomem-handoff`.
 
 After the intended Codex work, save for Kimi:
 
 ```text
-Use $memtomem-handoff to save this work for kimi-code.
+Use $memtomem:memtomem-handoff to save this work for kimi-code.
 ```
 
 In Kimi Code:
