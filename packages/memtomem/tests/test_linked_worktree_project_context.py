@@ -5,9 +5,12 @@ looked up in the worktree lists of the registered main checkouts, so a worktree
 beside its main checkout shares the main checkout's project memory. The fixtures
 run real ``git``: the rule reads what git writes.
 
-Tests under "The new answer" and "The trust boundary" fail on the revision before
-the change. Tests under "Answers that do not change" pass on both, and pin what
-the lookup must not grant.
+Tests under "The new answer" and "The trust boundary" need the lookup. Tests
+under "Answers that do not change" pin what it must not grant: with the lookup
+switched off (the fallback in ``_resolve_project_context_from_dirs`` removed)
+the first two groups fail and this one still passes. The module itself cannot
+be collected on the revision before the change, which has neither the lookup
+nor ``link_worktrees``.
 """
 
 from __future__ import annotations
@@ -615,6 +618,200 @@ async def test_the_refusal_reaches_a_tool_as_its_own_message(sibling_app, main: 
     assert not unscoped.startswith("Error"), unscoped
 
 
+@pytest.mark.asyncio
+async def test_status_in_the_main_checkout_names_no_worktree(
+    bm25_only_components, main: Path, tier: Path, sibling: Path, monkeypatch
+) -> None:
+    comp, _mem_dir = bm25_only_components
+    comp.config.indexing.project_memory_dirs = [tier]
+    monkeypatch.chdir(main)
+    app = AppContext.from_components(comp)
+
+    data = await collect_status_report(app)
+    text = await mem_status(ctx=StubCtx(app))
+
+    assert data["runtime"]["project_context_source"] == "cwd"
+    assert "Linked worktree:" not in text
+
+
+@pytest.fixture
+def overlapping(base: Path, main: Path, tier: Path, sibling: Path):
+    """``inner``, a worktree of another registered repository, inside ``sibling``."""
+    other = make_repo(base, "other")
+    other_tier = register(other)
+    inner = add_worktree(other, sibling / "vendor" / "other", "inner")
+    return other, other_tier, inner
+
+
+def _unreadable_marker_of(top: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make ``top/.git`` answer "cannot tell", on any platform."""
+    real = dir_stats._worktree_names_admin
+
+    def fake(candidate: Path, admin: Path) -> bool | None:
+        return None if candidate == top else real(candidate, admin)
+
+    monkeypatch.setattr(dir_stats, "_worktree_names_admin", fake)
+
+
+def test_an_unreadable_worktree_above_a_confirmed_one_changes_nothing(
+    main: Path, tier: Path, sibling: Path, overlapping, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The deepest confirmed worktree is the answer; the order of registration is not."""
+    other, other_tier, inner = overlapping
+    _unreadable_marker_of(sibling, monkeypatch)
+
+    for dirs in ([tier, other_tier], [other_tier, tier]):
+        assert resolve(dirs, inner, scope="project_local") == other
+        assert resolve(dirs, inner) == other
+        # Directly in the unreadable worktree, nothing deeper is confirmed.
+        with pytest.raises(ProjectWorktreesUnreadable):
+            resolve(dirs, sibling / "src", scope="project_local")
+        assert resolve(dirs, sibling / "src") is None
+
+
+def test_an_unreadable_worktree_below_a_confirmed_one_refuses(
+    main: Path, tier: Path, sibling: Path, overlapping, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It may be the deeper answer, so the shallower one is not given under a project tier."""
+    _other, other_tier, inner = overlapping
+    _unreadable_marker_of(inner, monkeypatch)
+
+    for dirs in ([tier, other_tier], [other_tier, tier]):
+        with pytest.raises(ProjectWorktreesUnreadable):
+            resolve(dirs, inner, scope="project_local")
+        assert resolve(dirs, inner) == main
+        assert resolve(dirs, sibling / "src", scope="project_local") == main
+
+
+@UNREADABLE
+def test_the_same_with_a_marker_this_user_cannot_read(
+    main: Path, tier: Path, sibling: Path, overlapping
+) -> None:
+    other, other_tier, inner = overlapping
+    marker = sibling / ".git"
+    marker.chmod(0)
+    try:
+        for dirs in ([tier, other_tier], [other_tier, tier]):
+            assert resolve(dirs, inner, scope="project_local") == other
+    finally:
+        marker.chmod(0o644)
+
+
+def test_a_list_that_cannot_be_listed_refuses_on_any_platform(
+    base: Path, main: Path, tier: Path, sibling: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_scandir = os.scandir
+
+    def denied(path):
+        if Path(path) == main / ".git" / "worktrees":
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_scandir(path)
+
+    monkeypatch.setattr(dir_stats.os, "scandir", denied)
+
+    assert resolve([tier], sibling) is None
+    with pytest.raises(ProjectWorktreesUnreadable):
+        resolve([tier], sibling, scope="project_local")
+    assert resolve([tier], main, scope="project_local") == main
+
+
+def test_a_record_that_cannot_be_read_refuses_on_any_platform(
+    main: Path, tier: Path, sibling: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    record = main / ".git" / "worktrees" / "topic" / "gitdir"
+    real_read = dir_stats._read_git_marker_bytes
+
+    def denied(path: Path) -> bytes | None:
+        return None if path == record else real_read(path)
+
+    monkeypatch.setattr(dir_stats, "_read_git_marker_bytes", denied)
+
+    assert resolve([tier], sibling) is None
+    with pytest.raises(ProjectWorktreesUnreadable):
+        resolve([tier], sibling, scope="project_local")
+
+    # Gone by the second look: absent, which is an answer.
+    record.unlink()
+    assert resolve([tier], sibling, scope="project_local") is None
+
+
+def test_a_comparison_that_fails_is_not_a_mismatch(
+    main: Path, tier: Path, sibling: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    admin = main / ".git" / "worktrees" / "topic"
+    assert dir_stats._worktree_names_admin(sibling, admin) is True
+
+    def denied(_a, _b):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(dir_stats.os.path, "samefile", denied)
+    assert dir_stats._worktree_names_admin(sibling, admin) is None
+    with pytest.raises(ProjectWorktreesUnreadable):
+        resolve([tier], sibling, scope="project_local")
+
+    def missing(_a, _b):
+        raise FileNotFoundError(2, "No such file or directory")
+
+    monkeypatch.setattr(dir_stats.os.path, "samefile", missing)
+    assert dir_stats._worktree_names_admin(sibling, admin) is False
+    assert resolve([tier], sibling, scope="project_local") is None
+
+
+def test_no_marker_is_told_from_one_that_could_not_be_read(tmp_path: Path) -> None:
+    small = tmp_path / "small"
+    small.write_bytes(b"gitdir: /x\n")
+    large = tmp_path / "large"
+    large.write_bytes(b"x" * (dir_stats._GIT_MARKER_LIMIT + 1))
+
+    assert dir_stats._is_no_marker(tmp_path / "absent") is True
+    assert dir_stats._is_no_marker(small / "under-a-file") is True
+    assert dir_stats._is_no_marker(tmp_path) is True
+    assert dir_stats._is_no_marker(large) is True
+    assert dir_stats._is_no_marker(Path("with\0nul")) is True
+    assert dir_stats._is_no_marker(small) is False
+
+
+@UNREADABLE
+def test_a_record_naming_a_directory_that_cannot_be_examined_refuses(
+    base: Path, main: Path, tier: Path
+) -> None:
+    """Resolved loosely, the alias would come back as its spelling and compare as elsewhere."""
+    (base / "real").mkdir()
+    gate = base / "gate"
+    gate.mkdir()
+    (gate / "link").symlink_to(base / "real", target_is_directory=True)
+    top = add_worktree(main, base / "real" / "wt", "aliased")
+    record = main / ".git" / "worktrees" / "wt" / "gitdir"
+    record.write_text(str(gate / "link" / "wt" / ".git") + "\n", encoding="utf-8")
+    assert resolve([tier], top, scope="project_local") == main
+
+    gate.chmod(0)
+    try:
+        assert resolve([tier], top) is None
+        with pytest.raises(ProjectWorktreesUnreadable):
+            resolve([tier], top, scope="project_local")
+    finally:
+        gate.chmod(0o755)
+
+
+def test_a_record_naming_a_directory_that_cannot_be_examined_on_any_platform(
+    main: Path, tier: Path, sibling: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_resolve = Path.resolve
+
+    def guarded(self: Path, strict: bool = False) -> Path:
+        if strict and self == sibling:
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_resolve(self, strict=strict)
+
+    target = sibling
+    monkeypatch.setattr(Path, "resolve", guarded)
+
+    assert _resolve_project_context_from_dirs([tier], anchor=target / "src") is None
+    with pytest.raises(ProjectWorktreesUnreadable):
+        _resolve_project_context_from_dirs([tier], anchor=target / "src", scope="project_local")
+
+
 # ---------------------------------------------------------------------------
 # The metadata reader keeps the path it was given
 # ---------------------------------------------------------------------------
@@ -647,6 +844,24 @@ def test_marker_path_keeps_trailing_spaces_and_undecodable_names(tmp_path: Path)
     if sys.platform != "win32":
         named = _marker_path(b"/x/caf\xe9/.git\n", tmp_path)
         assert named is not None and os.fsencode(named) == b"/x/caf\xe9/.git"
+
+
+def test_bytes_the_platform_cannot_decode_name_nothing(
+    main: Path, tier: Path, sibling: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Windows decodes these files strictly; one bad record must not stop every lookup."""
+
+    def strict_decode(raw: bytes) -> str:
+        return raw.decode("utf-8", "surrogatepass")
+
+    with pytest.raises(UnicodeDecodeError):
+        strict_decode(b"/x/caf\xe9/.git")
+    monkeypatch.setattr(dir_stats.os, "fsdecode", strict_decode)
+    assert _marker_path(b"/x/caf\xe9/.git\n", sibling) is None
+
+    (main / ".git" / "worktrees" / "topic" / "gitdir").write_bytes(b"/x/caf\xe9/.git\n")
+    assert resolve([tier], sibling) is None
+    assert resolve([tier], sibling, scope="project_local") is None
 
 
 def test_lookup_ignores_an_entry_that_does_not_name_a_git_file(main: Path, sibling: Path) -> None:

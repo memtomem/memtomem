@@ -487,17 +487,13 @@ async def collect_status_report(app: AppContext) -> dict:
         project_root = None
         project_context_unavailable = True
     bound_root = getattr(app, "bound_project_root", None)
-    # A root that containment alone does not give was reached through a linked
-    # git worktree of that project's main checkout (#3948).
+    # Containment gives a root the cwd is in. One it is not in was reached
+    # through a linked git worktree of that project's main checkout (#3948).
     through_worktree = (
         project_root is not None
         and bound_root is None
-        and _resolve_project_context_from_dirs(
-            app.config.indexing.project_memory_dirs,
-            anchor=client_cwd_of(app),
-            link_worktrees=False,
-        )
-        is None
+        and cwd is not None
+        and not cwd.is_relative_to(project_root)
     )
 
     stored = getattr(app.storage, "stored_embedding_info", None)

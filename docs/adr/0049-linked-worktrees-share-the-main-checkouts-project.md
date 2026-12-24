@@ -59,9 +59,18 @@ malformed answers "not a worktree". One that is there and cannot be read
 leaves the question open. ADR-0011 §6 lets an explicit project-tier filter
 read every project only when the caller is known to be outside every project,
 so for such a filter the lookup refuses with `ProjectWorktreesUnreadable`, a
-`ProjectContextUnresolved` with its own path-free message. Without a
-project-tier filter the entry is passed over and the read stays in the user
-tier.
+`ProjectContextUnresolved` with its own path-free message, whenever what
+could not be read might change the answer:
+
+- the list, a record, or the directory a record names — the worktree cannot
+  be placed, so it may be the one the caller is in;
+- the `.git` file of a worktree that holds the caller's directory and is
+  deeper than the deepest worktree confirmed.
+
+A confirmed worktree is the answer whatever could not be read above it, so
+the result does not depend on the order the projects are registered in.
+Without a project-tier filter what could not be read is passed over, and the
+read covers the user tier and the project found, if any.
 
 The cost is accepted: while one registered repository's worktree list cannot
 be read, a project-tier read from any directory outside the registered roots

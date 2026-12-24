@@ -1257,9 +1257,12 @@ main checkout's project:
 
 | Where the worktree is | Its project |
 |---|---|
-| inside the main checkout (`<repo>/.claude/worktrees/x`) | the main checkout's, because that directory contains it |
-| anywhere else (`~/trees/x`), main checkout registered with `mm mem init` | the main checkout's |
+| inside a registered project directory, such as its own main checkout (`<repo>/.claude/worktrees/x`) | that directory's, because it contains the worktree; the deepest one when several do |
+| inside no registered project directory (`~/trees/x`), main checkout registered with `mm mem init` | the main checkout's |
 | anywhere, with a tier registered in the worktree itself | its own |
+
+Containment is judged first: the main checkout answers only for a worktree
+that no registered project directory contains.
 
 So run `mm mem init` once, in the main checkout. An agent working in any
 worktree of that repository then reads and writes the same `project_local`

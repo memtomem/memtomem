@@ -234,10 +234,10 @@ def _marker_path(raw: bytes | None, base: Path, *, prefix: bytes = b"") -> Path 
 
     The file is ``prefix``, the path, and a line ending, which is what git
     writes. Anything else is ``None`` instead of a best guess: a second line,
-    an empty path, a NUL. Only the line ending is trimmed, so a name that ends
-    in a space stays that name, and the bytes go through ``os.fsdecode``, so a
-    name that is not UTF-8 stays that name too. A relative path is relative to
-    ``base``.
+    an empty path, a NUL, bytes the platform cannot decode. Only the line ending
+    is trimmed, so a name that ends in a space stays that name, and the bytes go
+    through ``os.fsdecode``, so on POSIX a name that is not UTF-8 stays that
+    name too. A relative path is relative to ``base``.
     """
     if raw is None:
         return None
@@ -248,7 +248,11 @@ def _marker_path(raw: bytes | None, base: Path, *, prefix: bytes = b"") -> Path 
         body = body[len(prefix) :]
     if not body or b"\n" in body or b"\r" in body or b"\0" in body:
         return None
-    named = Path(os.fsdecode(body))
+    try:
+        named = Path(os.fsdecode(body))
+    except UnicodeDecodeError:
+        # Windows decodes strictly: bytes that are no path there name nothing.
+        return None
     return named if named.is_absolute() else base / named
 
 
@@ -334,16 +338,24 @@ def linked_worktree_main_root(
     A list, a record or a worktree's ``.git`` file that is there and cannot be
     read is a different case from one that is absent: ``path`` may or may not
     be a worktree of that project. With ``strict`` that raises
-    :class:`WorktreeListUnreadable`, whatever else was found, because the
-    caller is about to read with a filter for which "no project" means every
-    project. Without it such an entry is passed over.
+    :class:`WorktreeListUnreadable` when it could change the answer, because
+    the caller is about to read with a filter for which "no project" means
+    every project. It could when the worktree it belongs to cannot be placed
+    (the list, a record, or the directory a record names), and when it is the
+    ``.git`` file of a worktree deeper than the deepest one confirmed. A
+    confirmed worktree is the answer whatever could not be read above it, so
+    the order of ``main_roots`` never matters. Without ``strict`` what could
+    not be read is passed over.
 
     ``path`` must already be resolved. The deepest worktree top wins, as the
     deepest registered root does for containment.
     """
     best_root: Path | None = None
     best_depth = -1
-    unreadable = False
+    # Something whose worktree cannot be placed, and the deepest worktree
+    # holding ``path`` whose ``.git`` file could not be read.
+    unplaced = False
+    unreadable_depth = -1
     seen: set[Path] = set()
     for root in main_roots:
         if root in seen:
@@ -358,37 +370,39 @@ def linked_worktree_main_root(
         except (FileNotFoundError, NotADirectoryError):
             continue
         except (OSError, ValueError):
-            unreadable = True
+            unplaced = True
             continue
         for name in names:
             admin = worktrees / name
             backlink = admin / "gitdir"
             raw = _read_git_marker_bytes(backlink)
             if raw is None:
-                unreadable = unreadable or not _is_no_marker(backlink)
+                unplaced = unplaced or not _is_no_marker(backlink)
                 continue
             marker = _marker_path(raw, admin)
             if marker is None or marker.name != ".git":
                 continue
             try:
-                top = marker.parent.resolve()
-            except (OSError, RuntimeError, ValueError):
+                # Strictly: a part of the way that cannot be examined would
+                # otherwise come back as its spelling and compare as "not here".
+                top = marker.parent.resolve(strict=True)
+            except (FileNotFoundError, NotADirectoryError, ValueError):
+                # No such directory, so nothing is in it.
+                continue
+            except (OSError, RuntimeError):
                 # ``RuntimeError``: a symlink loop on the way (3.12).
-                unreadable = True
+                unplaced = True
                 continue
             if not path.is_relative_to(top):
                 continue
             depth = len(top.parts)
-            if depth <= best_depth:
-                continue
             confirmed = _worktree_names_admin(top, admin)
             if confirmed is None:
-                unreadable = True
-            if not confirmed:
-                continue
-            best_root = root
-            best_depth = depth
-    if unreadable and strict:
+                unreadable_depth = max(unreadable_depth, depth)
+            elif confirmed and depth > best_depth:
+                best_root = root
+                best_depth = depth
+    if strict and (unplaced or unreadable_depth > best_depth):
         raise WorktreeListUnreadable
     return best_root
 
