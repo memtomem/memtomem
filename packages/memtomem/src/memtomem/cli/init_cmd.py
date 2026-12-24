@@ -4549,8 +4549,10 @@ def _write_config_and_summary(
     elif switch is not None:
         # The generic step 1 is wrong here: a plain `mm index` exits non-zero
         # while the reset is pending, and writes no vectors for the surviving
-        # chunks after it (#3932). `mm index` takes one path, so several
-        # memory_dirs get the same command once each.
+        # chunks after it (#3932). `mm index` takes one path and re-embeds only
+        # what was indexed from it, so several memory_dirs get the same command
+        # once each, and so does a path indexed from outside them (an earlier
+        # memory dir, say).
         stop_first = "stop mm web, the MCP server and any running mm index first"
         rows: list[str] = []
         if not switch.reset_done:
@@ -4563,7 +4565,7 @@ def _write_config_and_summary(
                 rows.append(f"{apply_cmd}  (finishes the embedding switch; {stop_first})")
         notes: list[str] = []
         if switch.reembed:
-            notes.append("re-embeds what is already indexed")
+            notes.append("re-embeds what was indexed from this directory")
             if switch.reset_done:
                 notes.append("a plain index writes no vectors for it")
         if len(seed_paths) > 1:
@@ -4571,6 +4573,8 @@ def _write_config_and_summary(
             notes.append(
                 f"repeat for each of the {len(seed_paths)} memory_dirs, listed by '{show_cmd}'"
             )
+        if switch.reembed:
+            notes.append("repeat it for any other path you indexed")
         force = "--force " if switch.reembed else ""
         index_row = _cli_command(state, f"index {force}{state['memory_dir']}")
         rows.append(f"{index_row}  ({'; '.join(notes)})" if notes else index_row)

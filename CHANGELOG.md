@@ -80,8 +80,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   reset is pending, and `mm index --force <memory dir>` after an accepted reset that left chunks
   to re-embed. A switch to the Minimal preset keeps the plain `mm index` after the reset. When
   init has already printed the ordered keyword-index recovery (Minimal to Korean-optimized), step
-  1 points at that list. With several memory directories the `mm index` step says to repeat it
-  for each and names `mm config show` as the place that lists them. The wizard no longer offers
+  1 points at that list. The `mm index --force` step says that it re-embeds what was indexed from
+  that directory and is to be repeated for any other indexed path. With several memory
+  directories it also says to repeat it for each and names `mm config show` as the place that
+  lists them. The wizard no longer offers
   to index existing files while the reset is pending, where that run was refused, or after a
   reset that left chunks to re-embed, where it wrote no vectors for them.
 

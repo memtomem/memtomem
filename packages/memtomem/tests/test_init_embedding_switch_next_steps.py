@@ -41,6 +41,9 @@ RESET_ROW = (
 )
 POINTER_ROW = f'Run the two commands listed above under "Run in order"  ({STOP_FIRST})'
 REPEAT = "repeat for each of the 3 memory_dirs, listed by 'mm config show'"
+REEMBEDS = "re-embeds what was indexed from this directory"
+OTHER_PATHS = "repeat it for any other path you indexed"
+PLAIN_WRITES_NOTHING = "a plain index writes no vectors for it"
 DENSE = ("--provider", "onnx", "--model", "bge-m3")
 
 
@@ -158,7 +161,7 @@ class TestResetPending:
         assert result.exit_code == 0, result.output
         assert _next_step_rows(result.output) == [
             RESET_ROW,
-            f"mm index --force {store.memory_dir}  (re-embeds what is already indexed)",
+            f"mm index --force {store.memory_dir}  ({REEMBEDS}; {OTHER_PATHS})",
             SEARCH_ROW,
             WEB_ROW,
         ]
@@ -196,6 +199,27 @@ class TestResetPending:
         assert plain.exit_code == 0, plain.output
         assert _store_state()[1] == {"total": len(NOTES), "with_dense": 0}
 
+    def test_forced_index_covers_one_directory_and_the_note_says_so(
+        self, home: Path, onnx_extra: None, offline_embedder: None
+    ) -> None:
+        """Init re-run with another memory dir: the printed index names the new
+        one, which holds none of the indexed files. The note sends the reader to
+        the other paths, and the same command on the earlier one finishes it."""
+        store = _minimal_store_with_notes(home)
+        earlier = store.memory_dir
+        store.memory_dir = home / "cwd" / "moved"
+        store.memory_dir.mkdir()
+
+        rows = _next_step_rows(store.init(*DENSE).output)
+
+        assert rows[1] == f"mm index --force {store.memory_dir}  ({REEMBEDS}; {OTHER_PATHS})"
+        assert _mm(*_command(rows[0]), "--yes").exit_code == 0
+        assert _mm(*_command(rows[1], store.memory_dir)).exit_code == 0
+        assert _store_state()[1] == {"total": len(NOTES), "with_dense": 0}
+
+        assert _mm("index", "--force", str(earlier)).exit_code == 0
+        assert _store_state()[1] == {"total": len(NOTES), "with_dense": len(NOTES)}
+
     def test_declined_reset_prints_the_same_rows_and_offers_no_seed(
         self,
         home: Path,
@@ -215,7 +239,7 @@ class TestResetPending:
         assert "Skipped" in result.output
         assert _next_step_rows(result.output) == [
             RESET_ROW,
-            f"mm index --force {store.memory_dir}  (re-embeds what is already indexed)",
+            f"mm index --force {store.memory_dir}  ({REEMBEDS}; {OTHER_PATHS})",
             SEARCH_ROW,
             WEB_ROW,
         ]
@@ -258,7 +282,7 @@ class TestResetPending:
         assert "Run in order:" in plain
         assert _next_step_rows(result.output) == [
             POINTER_ROW,
-            f"mm index --force {store.memory_dir}  (re-embeds what is already indexed)",
+            f"mm index --force {store.memory_dir}  ({REEMBEDS}; {OTHER_PATHS})",
             SEARCH_ROW,
             WEB_ROW,
         ]
@@ -291,7 +315,7 @@ class TestResetAccepted:
         assert "Vector index reset" in result.output
         assert _next_step_rows(result.output) == [
             f"mm index --force {store.memory_dir}  "
-            "(re-embeds what is already indexed; a plain index writes no vectors for it)",
+            f"({REEMBEDS}; {PLAIN_WRITES_NOTHING}; {OTHER_PATHS})",
             SEARCH_ROW,
             WEB_ROW,
         ]
@@ -431,14 +455,13 @@ class TestSummaryRows:
             (
                 False,
                 True,
-                f"re-embeds what is already indexed; {REPEAT}",
+                f"{REEMBEDS}; {REPEAT}; {OTHER_PATHS}",
             ),
             (False, False, REPEAT),
             (
                 True,
                 True,
-                "re-embeds what is already indexed; a plain index writes no vectors for it; "
-                + REPEAT,
+                f"{REEMBEDS}; {PLAIN_WRITES_NOTHING}; {REPEAT}; {OTHER_PATHS}",
             ),
         ],
     )
