@@ -32,7 +32,7 @@ OpenCode, Kimi Code, Antigravity, Cursor의 설치 방법은 영어 README의 [C
 플러그인의 세 가지 기능을 사용하면 세션이나 코딩 에이전트를 바꿔도 프로젝트 작업을 이어 갈 수 있습니다.
 
 <p align="center">
-  <img src="docs/assets/session-loop.svg" width="480" alt="Claude Code의 첫 세션이 /memtomem:handoff save로 프로젝트의 .memtomem/memories.local Markdown 파일에 체크포인트 기록 하나를 씁니다. Codex CLI의 두 번째 세션은 $memtomem-brief로 handoff ID와 업데이트를 확인하고 $memtomem-handoff resume으로 체크포인트를 불러옵니다. 작업과 커밋 뒤 Claude Code로 돌아와 /memtomem:harvest가 결정·수정·선호를 같은 파일에 다시 기록합니다.">
+  <img src="docs/assets/session-loop.svg" width="480" alt="Claude Code의 첫 세션이 /memtomem:handoff save로 프로젝트의 .memtomem/memories.local Markdown 파일에 체크포인트 기록 하나를 씁니다. Codex CLI의 두 번째 세션은 $memtomem:memtomem-brief로 handoff ID와 업데이트를 확인하고 $memtomem:memtomem-handoff resume으로 체크포인트를 불러옵니다. 작업과 커밋 뒤 Claude Code로 돌아와 /memtomem:harvest가 결정·수정·선호를 같은 파일에 다시 기록합니다.">
 </p>
 
 - `handoff save`는 프로젝트의 `.memtomem/memories.local`에 Markdown 기록 하나를 씁니다.

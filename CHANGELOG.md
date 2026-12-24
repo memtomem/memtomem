@@ -121,12 +121,37 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   names; the guide now says so and gives a pattern that excludes some sibling directories and
   keeps the others.
 
+- **`mm memory doctor` no longer waits on a named pipe at `MEMORY.md` (#4434).** The report waited
+  until something wrote to the pipe. It now says the index file is not a regular file and goes on.
+  An index file over 256 KiB is reported as too large to check instead of being read whole.
+  `mm memory doctor --fix` reports either one, or a directory at that path, as an error with exit
+  code 1; it used to leave a pipe or a directory out and could print
+  `No missing_target links to remove.`
+
+- **`mm memory doctor --fix` no longer edits another directory's `MEMORY.md` through a looping link
+  (#4434).** A configured memory directory such as `memory -> memory/../other` cannot be opened, but
+  its path resolves to `other`, and `--fix --apply` removed lines from the index there. It now skips
+  a configured directory that is a symlink loop.
+
 - **`mm memory doctor` no longer waits on a named pipe or reads past the index size limit
   (#4382).** A memory file replaced by a pipe while the report ran made the report wait for a
   writer, and a file that grew after its size was checked was read whole. The report now reads
   each memory file with the indexer's reader and skips one that is not a regular file or is over
   the limit, as it already did for a file it could not read. The index file (`MEMORY.md`)
   is read separately and is not covered.
+
+- **New versions of dependencies no longer keep new uvx sessions out of a running shared daemon
+  (#4393).**
+  uvx builds an environment at a new path when any dependency resolves to another version, and
+  `--shared` compared that path, so new sessions ran standalone until the daemon was restarted. Two
+  installs from a package index now match when the memtomem version and files, the Python
+  installation and version, the CPU architecture and the names of the installed packages are
+  equal; a release that adds or drops a package still separates them. Editable and local
+  installs, and any with `PYTHONPATH` set, are still compared by path. A joined session uses the
+  daemon's packages, and `mem_status` says so when its own are known to differ. To take a
+  dependency fix, run `mm daemon stop NAME`, which ends the sessions sharing it, and start them
+  again. A daemon from an earlier release is not
+  joined, as with every upgrade.
 
 - **Logs and errors name a provider or webhook by its host, not by its whole URL.** With INFO
   logging on, each answered request wrote the full configured URL to the log of `mm` and of the
@@ -407,6 +432,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   run with two real Claude Code sessions: 1.34 GiB shared against 2.50 GiB standalone, a
   median search of 0.42 s across a whole re-index against 18 ms, and a manual `/mcp`
   reconnect in each interactive session after the daemon is stopped. `--shared` stays opt-in.
+
+- **The docs and the Codex plugin's suggested prompts call skills by the name Codex loads.**
+  Codex CLI puts the plugin's name in front of the skills it ships, so the handoff skill is
+  `$memtomem:memtomem-handoff`. The documented `$memtomem-handoff` matched nothing, and Codex went
+  on without the skill's instructions. A skill copied to `~/.agents/skills` keeps the short name.
 
 ## [0.8.0] — 2026-12-19
 
