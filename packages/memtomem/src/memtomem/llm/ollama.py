@@ -6,10 +6,11 @@ import logging
 
 import httpx
 
+from memtomem._http_urls import open_client, raise_for_status
 from memtomem.config import LLMConfig
 from memtomem.embedding.retry import with_retry
 from memtomem.errors import LLMError
-from memtomem.inference_endpoints import announce_url, llm_base_url, split_query
+from memtomem.inference_endpoints import announce_url, llm_base_url, origin_of, split_query
 
 logger = logging.getLogger(__name__)
 
@@ -22,13 +23,15 @@ class OllamaLLM:
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None:
             resolved = llm_base_url("ollama", self._config.base_url)
-            announce_url("llm", "ollama", resolved)
             base, params = split_query(resolved)
-            self._client = httpx.AsyncClient(
+            self._client = open_client(
+                configured=self._config.base_url,
                 base_url=base,
                 params=params,
                 timeout=self._config.timeout,
             )
+            # After the client: it refuses a URL that is no http(s) origin, and this names the host.
+            announce_url("llm", "ollama", resolved)
         return self._client
 
     @with_retry(
@@ -52,7 +55,7 @@ class OllamaLLM:
         if system:
             payload["system"] = system
         resp = await client.post("/api/generate", json=payload)
-        resp.raise_for_status()
+        raise_for_status(resp)
         data = resp.json()
         response_text = data.get("response")
         if response_text is None:
@@ -66,8 +69,9 @@ class OllamaLLM:
         try:
             return await self._generate_with_retry(prompt, system=system, max_tokens=max_tokens)
         except httpx.ConnectError as e:
+            dialled = origin_of(llm_base_url("ollama", self._config.base_url))
             raise LLMError(
-                f"Cannot connect to Ollama at {self._config.base_url}. "
+                f"Cannot connect to Ollama at {dialled}. "
                 f"Please verify 'ollama serve' is running. Error: {e}"
             ) from e
         except httpx.TimeoutException as e:
