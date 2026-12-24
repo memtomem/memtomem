@@ -80,7 +80,9 @@ class ConfigModel(BaseModel):
     silently dropped) and defaults run through field validators.
     """
 
-    model_config = ConfigDict(extra="forbid", validate_default=True)
+    # hide_input_in_errors: an error's text goes to logs, tracebacks and replies,
+    # and a rejected value can be a credential or hold one (#4379).
+    model_config = ConfigDict(extra="forbid", validate_default=True, hide_input_in_errors=True)
 
 
 class EmbeddingConfig(ConfigModel):
@@ -1399,6 +1401,7 @@ class SessionTraceConfig(ConfigModel):
 
 class Mem2MemConfig(BaseSettings):
     model_config = SettingsConfigDict(
+        hide_input_in_errors=True,
         env_prefix="MEMTOMEM_",
         env_nested_delimiter="__",
         extra="ignore",
@@ -1884,22 +1887,24 @@ def coerce_and_validate(
         elif isinstance(value, (int, float)):
             coerced = bool(value)
         else:
-            raise ValueError(f"cannot convert to bool: {value}")
+            raise ValueError(f"cannot convert {type(value).__name__} to bool")
     elif expected_type is int:
         if not isinstance(value, (str, int, float)):
-            raise ValueError(f"cannot convert '{value}' to int")
+            raise ValueError(f"cannot convert {type(value).__name__} to int")
         try:
             coerced = int(value)
         except (TypeError, ValueError, OverflowError):
             raise ValueError(f"cannot convert '{value}' to int")
     elif expected_type is float:
         if not isinstance(value, (str, int, float)):
-            raise ValueError(f"cannot convert '{value}' to float")
+            raise ValueError(f"cannot convert {type(value).__name__} to float")
         try:
             coerced = float(value)
         except (TypeError, ValueError, OverflowError):
             raise ValueError(f"cannot convert '{value}' to float")
     elif expected_type is str:
+        if isinstance(value, (dict, list)):
+            raise ValueError(f"cannot convert {type(value).__name__} to str")
         coerced = str(value)
     elif expected_type is list:
         item_type = constraint.get("item_type", float)
@@ -1930,8 +1935,10 @@ def coerce_and_validate(
                 elif isinstance(item, dict):
                     try:
                         coerced_items.append(item_type.model_validate(item))
-                    except Exception as exc:
-                        raise ValueError(f"item[{idx}]: {exc}") from exc
+                    except ValidationError as exc:
+                        raise ValueError(
+                            f"item[{idx}]: {validation_error_message(exc, fields=True)}"
+                        ) from exc
                 else:
                     raise ValueError(
                         f"item[{idx}]: expected dict or {item_type.__name__}, "
@@ -1961,6 +1968,8 @@ def coerce_and_validate(
                 # ``float(True)`` happily yields 1.0, which would let a
                 # boolean ride into numeric list fields ahead of any
                 # validator (#2094 review) — reject it as a type error.
+                raise ValueError(f"cannot convert list items to {item_type.__name__}")
+            if any(isinstance(p, (dict, list)) for p in parts):
                 raise ValueError(f"cannot convert list items to {item_type.__name__}")
             try:
                 coerced = [item_type(p) for p in parts]
@@ -2273,19 +2282,23 @@ def persistence_suffix(key: str, receipt: SaveReceipt | None) -> str:
     return f" (runtime only — not written to config.json: {reason})"
 
 
-def validation_error_message(exc: ValidationError) -> str:
+def validation_error_message(exc: ValidationError, *, fields: bool = False) -> str:
     """Flatten a ``ValidationError`` into one human-readable line.
 
     Pydantic prefixes messages raised from a validator with ``"Value error, "``;
     that prefix is noise in a CLI line, an MCP tool reply, or a ``rejected``
     entry, so it is stripped. Several errors are joined with ``"; "``.
+
+    ``fields`` puts the field's name before each message, for a caller whose own
+    text names only the section or the list entry.
     """
     msgs = []
     for error in exc.errors():
         msg = error.get("msg", "")
         if msg.startswith("Value error, "):
             msg = msg[len("Value error, ") :]
-        msgs.append(msg)
+        where = ".".join(str(part) for part in error.get("loc", ()))
+        msgs.append(f"{where}: {msg}" if fields and where else msg)
     return "; ".join(msgs) if msgs else str(exc)
 
 
@@ -2530,8 +2543,9 @@ def section_invariant_error(section_obj: object, touched: Iterable[str]) -> str 
     """
     import warnings
 
-    dumped = section_obj.model_dump()  # type: ignore[attr-defined]
-    payload = section_obj.model_dump(exclude_defaults=True)  # type: ignore[attr-defined]
+    # warnings=False: see the loaders below.
+    dumped = section_obj.model_dump(warnings=False)  # type: ignore[attr-defined]
+    payload = section_obj.model_dump(exclude_defaults=True, warnings=False)  # type: ignore[attr-defined]
     payload.update({key: dumped[key] for key in touched if key in dumped})
     try:
         with warnings.catch_warnings(record=True):
@@ -3083,9 +3097,8 @@ def _apply_override_snapshot(
                         value = coerce_and_validate(value, constraint, for_write=False)
                     except ValueError as exc:
                         _warn(
-                            "Invalid config value %s=%r in %s: %s (using default)",
+                            "Invalid config value for %s in %s: %s (using default)",
                             full_key,
-                            value,
                             path,
                             exc,
                         )
@@ -3095,10 +3108,9 @@ def _apply_override_snapshot(
                     applied_keys.add(key)
                 except (TypeError, ValueError) as exc:
                     _warn(
-                        "Skipping invalid config override %s.%s=%r: %s",
+                        "Skipping invalid config override %s.%s: %s",
                         section_name,
                         key,
-                        value,
                         exc,
                     )
         # ``ConfigModel`` sub-configs don't set ``validate_assignment=True``, so
@@ -3128,11 +3140,13 @@ def _apply_override_snapshot(
             # forces ``simplefilter("always")`` so an ambient ``-W error`` can't
             # turn this internal pass into a crash; captured deprecations are
             # re-emitted via the logger rather than swallowed.
-            dumped = section_obj.model_dump()
+            # warnings=False: a field of the wrong type is reported by the validation
+            # below. Pydantic's own warning about it here shows the value (#4379).
+            dumped = section_obj.model_dump(warnings=False)
             payload = (
-                section_obj.model_dump(exclude_unset=True)
+                section_obj.model_dump(exclude_unset=True, warnings=False)
                 if section_name in {"embedding", "indexing"}
-                else section_obj.model_dump(exclude_defaults=True)
+                else section_obj.model_dump(exclude_defaults=True, warnings=False)
             )
             payload.update({k: dumped[k] for k in applied_keys if k in dumped})
             try:
@@ -3151,7 +3165,7 @@ def _apply_override_snapshot(
                 # strict error is never left holding the half-mutated
                 # section the ``setattr`` loop above built.
                 setattr(config, section_name, section_before)
-                message = validation_error_message(exc)
+                message = validation_error_message(exc, fields=True)
                 if report:
                     _record_load_diagnostic(
                         config,
@@ -3501,10 +3515,9 @@ def _apply_config_fragments(
                         touched.add(key)
                     except (TypeError, ValueError) as exc:
                         _warn(
-                            "Skipping invalid fragment value %s.%s=%r from %s: %s",
+                            "Skipping invalid fragment value %s.%s from %s: %s",
                             section_name,
                             key,
-                            value,
                             path,
                             exc,
                             fragment_path=path,
@@ -3516,11 +3529,13 @@ def _apply_config_fragments(
             # validators see the assembled result, and only the typed model is
             # committed.  A malformed section therefore cannot partially
             # mutate live startup configuration.
-            dumped = section_obj.model_dump()
+            # warnings=False: a field of the wrong type is reported by the validation
+            # below. Pydantic's own warning about it here shows the value (#4379).
+            dumped = section_obj.model_dump(warnings=False)
             payload = (
-                section_obj.model_dump(exclude_unset=True)
+                section_obj.model_dump(exclude_unset=True, warnings=False)
                 if section_name in {"embedding", "indexing"}
-                else section_obj.model_dump(exclude_defaults=True)
+                else section_obj.model_dump(exclude_defaults=True, warnings=False)
             )
             payload.update({key: dumped[key] for key in touched if key in dumped})
             try:
@@ -3538,7 +3553,9 @@ def _apply_config_fragments(
                 # a pydantic ``ValidationError`` has; the bare TypeError /
                 # ValueError arms reach here too.
                 message = (
-                    validation_error_message(exc) if isinstance(exc, ValidationError) else str(exc)
+                    validation_error_message(exc, fields=True)
+                    if isinstance(exc, ValidationError)
+                    else str(exc)
                 )
                 if report:
                     _record_load_diagnostic(

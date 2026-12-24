@@ -306,8 +306,8 @@ def _resolve_embedding_context(
     the real load, in its usual order.
     """
     projection = seed.model_copy(deep=True)
-    # Invalid raw field types can warn during model_dump, before the section's
-    # validation handler. Only the real load should surface those warnings.
+    # A deprecated field warns when its section is validated. Only the real load
+    # should surface that.
     with warnings.catch_warnings(record=True):
         warnings.simplefilter("always")
         _apply_config_fragments(
