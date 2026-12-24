@@ -1033,8 +1033,9 @@ explains why memtomem has no cleanup command and when it uses a detached lock.
 ### Exclude patterns
 
 `indexing.exclude_patterns` is a `list[str]` of pathspec/gitignore-style
-globs evaluated against each file's path **relative to its `memory_dirs`
-root**. Built-in denylists for credentials and noise (`oauth_creds.json`,
+globs evaluated against each file's **resolved absolute path** and against its
+path **relative to each `memory_dirs` root** that contains it; a match on
+either excludes the file, and matching ignores case. Built-in denylists for credentials and noise (`oauth_creds.json`,
 `*.pem`, `**/.ssh/**`, etc.) are always applied on top — user patterns can
 extend them but cannot override them.
 
@@ -1083,12 +1084,15 @@ such a pattern verbatim, wrap it in a JSON array of its own:
 >   already in the index stay until you remove them with
 >   `mem_do(action="delete", params={"source_file": "<path>"})`. Force re-index
 >   alone (`mem_index force=true`) does not prune.
-> - **Match against root-relative paths.** Patterns are evaluated against
->   `path.relative_to(memory_dir)`, so `**/*.json` works, but a pattern that
->   assumes a specific parent (e.g. `**/.claude/**/*.json`) may miss matches
->   when a Claude Code per-project memory dir is itself the `memory_dir`
->   root. When in doubt, add both root-relative (`oauth_creds.json`) and
->   `**/X` (`**/oauth_creds.json`) forms.
+> - **Two paths are tried.** A pattern is matched against the file's resolved
+>   absolute path and against `path.relative_to(memory_dir)` for each root that
+>   contains the file, so `**/*.json` matches through either. A pattern that
+>   names a directory above the root, such as `**/.claude/**/*.json` when a
+>   Claude Code per-project memory dir is itself the `memory_dir` root, can
+>   only match through the absolute path. That is also how to exclude one
+>   directory among siblings that hold the same file names: name the part of
+>   the absolute path that differs, as in
+>   `**/.claude/projects/-Users-olduser-*/**`.
 
 ### Nested git worktrees
 

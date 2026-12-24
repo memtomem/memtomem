@@ -111,6 +111,11 @@ Checks (per configured ``memory_dir``):
   (the hot cache loaded into the agent's context each session).
 * **cold_candidate** — indexed files never accessed since indexing
   (``access_count`` sum 0 and ``last_accessed_at`` NULL). Informational.
+* **copied_chunks** — chunks of this dir whose content hash is also stored
+  under another source file, with the dirs that hold the other copies. Counted
+  over chunks of 200 or more characters under visible sources, policy summaries
+  left out. Present only when its one read succeeded: a store the statement
+  cannot run on gets no finding, which is not a count of zero. Informational.
 * **frontmatter_invalid** — Markdown files whose leading frontmatter block is not
   valid YAML, or whose root is not a mapping (#2719). memtomem reads frontmatter
   line by line, so unquoted prose that breaks the YAML still indexes, while a
@@ -150,7 +155,7 @@ import json
 import re
 import sqlite3
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -1561,6 +1566,108 @@ def _read_db_only_state(db_path: Path) -> tuple[list[tuple[str, int, str]], list
     return counts, unread
 
 
+# ── copied_chunks: is this dir's text also stored under another source? ──
+
+# Shorter identical text is not the same fact: a bare code-fence line is
+# shared by unrelated files (ADR-0041's measurement). The ADR fixes no value;
+# 200 is this check's.
+_COPY_MIN_CHARS = 200
+
+
+@dataclass
+class _CopiedChunks:
+    """One owning dir's rows, counted in chunks and not in hashes."""
+
+    eligible: int = 0
+    copies: int = 0
+    # Rows with a different source holding their hash, per partner: another
+    # owner's key, this owner's own key (another file here), or ``None`` (a
+    # source under no configured dir). A row counts once per partner however
+    # many sources there hold it, and can count under several partners.
+    partners: Counter[str | None] = field(default_factory=Counter)
+
+
+def _read_copy_groups(db_path: Path) -> list[tuple[str, str, int]] | None:
+    """``(content_hash, source_file, rows)`` for each hash under each visible source.
+
+    One statement on one connection, so the holds and the chunks are one
+    snapshot. ``None`` when the DB cannot be opened or the statement cannot
+    run (a store without the hold tables): the caller then reports nothing,
+    which is a different answer from an empty list.
+    """
+    from memtomem.storage.sqlite_visibility import VISIBLE_SOURCE_C
+
+    conn = _open_readonly_db(db_path)
+    if conn is None:
+        return None
+    try:
+        rows = conn.execute(
+            "SELECT c.content_hash, c.source_file, COUNT(*) FROM chunks c"
+            " WHERE length(c.content) >= ? AND (c.origin IS NULL OR c.origin <> ?)"
+            " AND " + VISIBLE_SOURCE_C + " GROUP BY c.content_hash, c.source_file",  # nosec B608
+            (_COPY_MIN_CHARS, ORIGIN_CONSOLIDATION_POLICY),
+        ).fetchall()
+    except sqlite3.DatabaseError:
+        return None
+    finally:
+        conn.close()
+    return [(str(row[0]), str(row[1]), int(row[2])) for row in rows]
+
+
+def _copied_chunks_by_owner(
+    groups: Sequence[tuple[str, str, int]],
+    owner_of: Callable[[str], str | None],
+) -> dict[str, _CopiedChunks]:
+    """Count each owning dir's rows that another source also holds.
+
+    A source is one stored ``source_file`` string, compared as stored.
+    ``owner_of`` gives the key of the dir that owns one, or ``None``.
+    """
+    sources_by_hash: dict[str, set[str]] = {}
+    for content_hash, source, _ in groups:
+        sources_by_hash.setdefault(content_hash, set()).add(source)
+    by_owner: dict[str, _CopiedChunks] = {}
+    for content_hash, source, rows in groups:
+        owner = owner_of(source)
+        if owner is None:
+            continue
+        entry = by_owner.setdefault(owner, _CopiedChunks())
+        entry.eligible += rows
+        others = sources_by_hash[content_hash] - {source}
+        if not others:
+            continue
+        entry.copies += rows
+        for partner in {owner_of(other) for other in others}:
+            entry.partners[partner] += rows
+    return by_owner
+
+
+def _copied_chunks_finding(
+    copied: _CopiedChunks, dir_key: str, labels: dict[str, str]
+) -> Finding | None:
+    if not copied.copies:
+        return None
+    items: list[tuple[int, str]] = []
+    for partner, rows in copied.partners.items():
+        if partner is None:
+            where = "under no configured directory"
+        elif partner == dir_key:
+            where = "in another file of this directory"
+        else:
+            where = f"under {labels.get(partner, partner)}"
+        items.append((rows, f"{rows} also {where}"))
+    items.sort(key=lambda item: (-item[0], item[1]))
+    return Finding(
+        check="copied_chunks",
+        severity="info",
+        summary=(
+            f"{copied.copies} of {copied.eligible} chunk(s) of {_COPY_MIN_CHARS}+ characters "
+            "have the same content hash as a chunk stored under another source file"
+        ),
+        items=[text for _, text in items],
+    )
+
+
 # ── Frontmatter: can a YAML reader read it? ─────────────────────────
 
 # The line that ends a block: three hyphens followed by a space, a tab or the end
@@ -1720,6 +1827,8 @@ def _analyze_dir(
     db_rows: list[tuple[Path, int, str | None, int, float, float]],
     memory_dirs: list[Path],
     held_sources: set[str] | None = None,
+    copied: _CopiedChunks | None = None,
+    copy_labels: dict[str, str] | None = None,
 ) -> DirReport:
     """Run every check for one configured ``memory_dir``. Pure given inputs.
 
@@ -2054,6 +2163,12 @@ def _analyze_dir(
             )
         )
 
+    # copied_chunks — rows of this dir that another source also holds.
+    if copied is not None:
+        copy_finding = _copied_chunks_finding(copied, dir_key, copy_labels or {})
+        if copy_finding is not None:
+            report.findings.append(copy_finding)
+
     _check_frontmatter(report, resolved_dir, list(markdown_norm.values()))
 
     # 5/6/7. Index-file checks (only for providers with a TOC convention).
@@ -2270,7 +2385,7 @@ def _gather_reports(
     from collections import defaultdict
 
     from memtomem.indexing.engine import resolve_owning_memory_dir
-    from memtomem.storage.sqlite_helpers import norm_path
+    from memtomem.storage.sqlite_helpers import norm_dir_prefix, norm_path, resolve_path
 
     raw_signals = _read_source_signals(Path(config.storage.sqlite_path))
     db_unreadable = raw_signals is None
@@ -2292,6 +2407,33 @@ def _gather_reports(
 
     engine = _build_discovery_engine(config)
 
+    # The partners of a dir are anywhere in the store, so this is read once and
+    # owners come from every configured root, whatever PATH narrowed the report
+    # to. Not read when the signals were not (``db_unavailable`` is the answer
+    # then) or when no dir is inspected.
+    copied: dict[str, _CopiedChunks] = {}
+    copy_labels: dict[str, str] = {}
+    copy_groups = None
+    if inspect_dirs and not db_unreadable:
+        copy_groups = _read_copy_groups(Path(config.storage.sqlite_path))
+    if copy_groups:
+        root_prefixes = [norm_dir_prefix(root) for root in memory_dirs]
+        owners: dict[str, str | None] = {}
+
+        def owner_of(source: str) -> str | None:
+            if source not in owners:
+                owning = resolve_owning_memory_dir(source, memory_dirs, root_prefixes=root_prefixes)
+                owners[source] = None if owning is None else norm_path(owning)
+            return owners[source]
+
+        copied = _copied_chunks_by_owner(copy_groups, owner_of)
+        partner_keys = {key for entry in copied.values() for key in entry.partners}
+        copy_labels = {
+            key: str(resolve_path(root.expanduser()))
+            for root in memory_dirs
+            if (key := norm_path(root.expanduser())) in partner_keys
+        }
+
     reports: list[DirReport] = []
     for d in inspect_dirs:
         key = norm_path(d.expanduser())
@@ -2303,6 +2445,8 @@ def _gather_reports(
                 db_rows=by_dir.get(key, []),
                 memory_dirs=memory_dirs,
                 held_sources=held_sources,
+                copied=copied.get(key),
+                copy_labels=copy_labels,
             )
         )
 

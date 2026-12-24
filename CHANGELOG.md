@@ -32,6 +32,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Added
 
+- **`mm memory doctor` reports chunks that a directory also stores under another source (#4411).**
+  `copied_chunks` gives, for each configured directory, how many of its chunks of 200 or more
+  characters have the same content hash as a chunk under another source file, and how many of
+  them have a copy under each other directory. It makes a copied directory tree visible, such as
+  an older snapshot of host memory folders indexed beside the current ones. Informational: it
+  does not change the exit code, and search is unchanged.
+
 - **`mm memory doctor` reports what a rebuild from the files would not restore (#4343).**
   `rebuild_namespace` lists the files stored in a namespace that `mm index` into an empty database
   would not give them, with both names. `db_only_state` counts working state that is in no file:
@@ -82,6 +89,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   "Search one collection for QUERY and show links to the original results."
 
 ### Fixed
+
+- **The configuration guide says which paths an exclude pattern is matched against (#4411).** It
+  said only the path relative to the `memory_dirs` root. A pattern is also matched against the
+  file's resolved absolute path, which is what tells apart two roots that hold the same file
+  names; the guide now says so and gives a pattern for one directory among siblings.
 
 - **`mm init` recovers from a `config.json` it cannot use (#4364).** A file that is not UTF-8, or
   whose top level is not an object, ended the wizard in a traceback. It is now treated like invalid
