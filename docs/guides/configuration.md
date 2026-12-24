@@ -181,10 +181,11 @@ filesystem watchdog is involved.
 
 ### Delta-only save semantics
 
-`config.json` stores only values that differ from the merged lower
-layers (defaults + env vars + `config.d/` fragments). When you save
-through any path — `mm config set`, `PATCH /api/config`, the Web UI's
-section "Save" buttons, or `memory-dirs/add|remove` — memtomem
+A save adds to `config.json` only values that differ from the merged lower
+layers (defaults + env vars + `config.d/` fragments), and removes entries that
+match them. It keeps an entry that an environment variable hides, unless you
+save that field. When you save through any path — `mm config set`,
+`PATCH /api/config`, the Web UI's section "Save" buttons, or `memory-dirs/add|remove` — memtomem
 computes the difference against a freshly built comparand and writes
 only the delta. Three kinds of silent leftovers this prevents:
 
@@ -193,14 +194,20 @@ only the delta. Three kinds of silent leftovers this prevents:
   (where it would shadow a `config.d/` fragment that set it True).
 - **Environment leftovers.** Running once with `MEMTOMEM_MMR__ENABLED=true`
   and saving does not bake the env value into `config.json`; the
-  moment the env var is unset, the field reverts correctly.
+  moment the env var is unset, the field reverts correctly. A value that
+  `config.json` already holds for that field stays there when you save
+  another field. Once the variable is unset it applies again, if it is valid
+  with the rest of its section.
 - **Fragment leftovers.** Saving an unrelated field does not copy
   `config.d/` fragment values into `config.json`. Fragment edits stay
   the source of truth and take effect on the next load.
 
 On-disk leftovers from older versions are cleaned up automatically on
 the next save, provided the stale value now matches the comparand. A section
-that [failed validation](#a-section-that-failed-validation) is left alone.
+that [failed validation](#a-section-that-failed-validation) is left alone. A
+save of another field also leaves the value of a field that an environment
+variable sets: the file's value is not in use, so the save cannot tell whether
+it is stale. Remove it with `mm config unset`.
 
 Two consequences are visible from `mm config set`, which reports them
 rather than leaving you to discover the divergence later (issue #2108):
@@ -230,10 +237,10 @@ the write while holding the lock. This keeps concurrent writes out of the
 comparison. The *effective* value that `mm config set` reports comes from
 a separate read after the lock is released, so it can reflect a later change.
 
-Relatedly, every mutation surface now re-checks the whole section's
-cross-field invariants before writing. A combination the section
-validator rejects (say `indexing.max_chunk_tokens` below
-`min_chunk_tokens`) is refused rather than persisted and then silently
+Relatedly, `mm config set`, `mem_config` and `PATCH /api/config` re-check the
+whole section's cross-field invariants, on the values in effect, before
+writing. A combination the section validator rejects (say
+`indexing.max_chunk_tokens` below `min_chunk_tokens`) is refused rather than persisted and then silently
 dropped by every subsequent load. Each surface reports it in its own
 idiom: `mm config set` exits 1 with `<key> was not saved.`, the MCP
 `mem_config` tool returns `Cannot set '<key>': ...` and neither persists
@@ -241,6 +248,15 @@ nor applies the change, and `PATCH /api/config` lists the section in
 `rejected` with the live config left untouched. The CLI message speaks
 only for the requested value: reading a legacy config on the way in can
 still run the `auto_discover` migration, which writes.
+
+The check does not cover a value in `config.json` that an environment variable
+hides. With `MEMTOMEM_RERANK__MIN_POOL=20` set and `rerank.min_pool` saved as
+`100`, `mm config set rerank.max_pool 50` is accepted. Once the variable is
+unset the two saved values conflict and the section
+[fails validation](#a-section-that-failed-validation). `mm config unset`
+removes a saved value, also when the conflict stops memtomem from loading its
+configuration. If the value that then applies conflicts with the other key too,
+unset both.
 
 A web PATCH is validated as a whole rather than key by key, because the
 Settings card sends every field you edited in one request: lowering

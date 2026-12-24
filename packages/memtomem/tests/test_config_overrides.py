@@ -1850,7 +1850,7 @@ class TestWholeSectionEnvAndDeltaSave:
 
         cfg = Mem2MemConfig()
         cfg.embedding.onnx_batch_size = 7
-        receipt = save_config_overrides(cfg)
+        receipt = save_config_overrides(cfg, changed={"embedding.onnx_batch_size"})
 
         assert receipt.pruned("embedding", "onnx_batch_size")
         assert "onnx_batch_size" not in json.loads(override_path.read_text()).get("embedding", {})

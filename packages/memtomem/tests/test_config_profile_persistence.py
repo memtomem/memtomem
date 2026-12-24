@@ -119,8 +119,9 @@ def test_editable_embedding_pin_is_not_its_own_baseline(
     assert baseline.embedding.onnx_batch_size == (4 if source == "override" else 12)
     save_config_overrides(cfg)
     assert (cfg.embedding.model_dump(), cfg.embedding.model_fields_set) == context_before
+    # A save that does not name the field leaves a pin the environment hides (#4415).
     assert ("onnx_batch_size" in json.loads(path.read_text())["embedding"]) == (
-        source == "override"
+        source != "fragment"
     )
     assert build_fresh_config(migrate=False).embedding.onnx_batch_size == 12
 

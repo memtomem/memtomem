@@ -369,7 +369,9 @@ async def get_config_defaults() -> ConfigResponse:
     the environment, the comparand reflects ``true``, so ↺ shows what the
     field would revert to if ``~/.memtomem/config.json`` didn't pin it.
     After the user clicks Save, ``save_config_overrides`` drops the entry
-    (now equal to comparand) and env/fragment values continue to flow.
+    (now equal to comparand) and env/fragment values continue to flow. The
+    entry of a field the environment sets goes only if the PATCH submits that
+    field (#4415).
 
     Retain the selected embedding profile, including a model selected in
     config.json, but never copy its editable pins into the reset values.
