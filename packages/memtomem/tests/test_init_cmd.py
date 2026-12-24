@@ -14888,6 +14888,197 @@ class TestRetainedModelSettingsValidation:
         saved = json.loads(config_path.read_text(encoding="utf-8"))
         assert saved["embedding"]["max_sequence_tokens"] == 1024
 
+    # Each hides or bypasses a different part of the check; {other} is a writable
+    # directory away from the protected one.
+    _HIDING_ENV = [
+        ("MEMTOMEM_EMBEDDING__PROVIDER", "none"),
+        ("MEMTOMEM_EMBEDDING__MODEL", "bge-m3"),
+        ("MEMTOMEM_EMBEDDING__DIMENSION", "384"),
+        ("MEMTOMEM_INDEXING__MEMORY_DIRS", '["{other}"]'),
+        ("memtomem_indexing__memory_dirs", '["{other}"]'),
+        ("MEMTOMEM_INDEXING", '{"memory_dirs": ["{other}"]}'),
+        ("MEMTOMEM_INDEXING__READ_ONLY_MEMORY_DIRS", "[]"),
+    ]
+    _HIDING_IDS = [
+        "provider",
+        "model",
+        "dimension",
+        "memory-dirs",
+        "memory-dirs-lowercase",
+        "indexing-json",
+        "read-only-dirs",
+    ]
+
+    @staticmethod
+    def _add_fragments(config_path: Path, *sections: dict) -> None:
+        directory = config_path.parent / "config.d"
+        directory.mkdir()
+        for number, indexing in enumerate(sections):
+            (directory / f"{number}.json").write_text(
+                json.dumps({"indexing": indexing}), encoding="utf-8"
+            )
+
+    @staticmethod
+    def _set_env(monkeypatch: pytest.MonkeyPatch, home: Path, key: str, value: str) -> None:
+        monkeypatch.setenv(key, value.replace("{other}", (home / "other").as_posix()))
+
+    @staticmethod
+    def _assert_refused(result: Result, home: Path, before: bytes, *messages: str) -> None:
+        config_path = home / ".memtomem" / "config.json"
+        assert isinstance(result.exception, SystemExit), repr(result.exception)
+        assert result.exit_code == 1
+        for message in messages:
+            assert message in result.output
+        assert config_path.read_bytes() == before
+        assert list(config_path.parent.glob("config.json.bak-*")) == []
+        assert not (home / "memories").exists()
+
+    @pytest.mark.parametrize("extra", [(), ("--fresh",)], ids=["rerun", "fresh"])
+    @pytest.mark.parametrize(("key", "value"), _HIDING_ENV, ids=_HIDING_IDS)
+    def test_environment_does_not_hide_a_read_only_overlap(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        key: str,
+        value: str,
+        extra: tuple[str, ...],
+    ) -> None:
+        """(#4371) The file would fail to load once the variable is gone, or already does."""
+        prior = {
+            # Dropped by --fresh, so a run that got past the check would back up.
+            "mmr": {"enabled": True},
+            "indexing": {
+                "memory_dirs": [str(tmp_path / "old")],
+                "read_only_memory_dirs": [str(tmp_path / "home" / "memories")],
+            },
+        }
+        home, config_path = self._setup_home(monkeypatch, tmp_path, prior)
+        before = config_path.read_bytes()
+        self._set_env(monkeypatch, home, key, value)
+
+        result = self._init(monkeypatch, home, "multilingual-e5-small", *extra)
+
+        self._assert_refused(result, home, before, "overlaps the writable index root")
+
+    @pytest.mark.parametrize(("key", "value"), _HIDING_ENV, ids=_HIDING_IDS)
+    def test_disjoint_roots_are_saved_whatever_the_environment_sets(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str, value: str
+    ) -> None:
+        protected = [str(tmp_path / "vault")]
+        prior = {"indexing": {"read_only_memory_dirs": protected}}
+        home, config_path = self._setup_home(monkeypatch, tmp_path, prior)
+        self._set_env(monkeypatch, home, key, value)
+
+        result = self._init(monkeypatch, home, "multilingual-e5-small")
+
+        assert result.exit_code == 0, result.output
+        saved = json.loads(config_path.read_text(encoding="utf-8"))
+        assert saved["indexing"]["read_only_memory_dirs"] == protected
+        assert saved["indexing"]["memory_dirs"] == ["~/memories"]
+
+    def test_environment_does_not_hide_a_project_root_overlap(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        shared = [str(tmp_path / "shared")]
+        prior = {"indexing": {"project_memory_dirs": shared, "read_only_memory_dirs": shared}}
+        home, config_path = self._setup_home(monkeypatch, tmp_path, prior)
+        before = config_path.read_bytes()
+        monkeypatch.setenv("MEMTOMEM_INDEXING__PROJECT_MEMORY_DIRS", "[]")
+
+        result = self._init(monkeypatch, home, "multilingual-e5-small")
+
+        self._assert_refused(result, home, before, "overlaps the writable index root")
+
+    @pytest.mark.parametrize("layer", ["config.d", "env"])
+    def test_memory_dir_inside_a_root_protected_elsewhere_is_refused(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, layer: str
+    ) -> None:
+        """The protection is in effect even while a variable replaces ``memory_dirs``."""
+        home, config_path = self._setup_home(monkeypatch, tmp_path, {})
+        before = config_path.read_bytes()
+        # The chosen ``home/memories`` is a strict descendant.
+        protected = {"read_only_memory_dirs": [home.as_posix()]}
+        value: dict = {"memory_dirs": [(tmp_path / "other").as_posix()]}
+        if layer == "config.d":
+            self._add_fragments(config_path, protected)
+        else:
+            value |= protected
+        monkeypatch.setenv("MEMTOMEM_INDEXING", json.dumps(value))
+
+        result = self._init(monkeypatch, home, "multilingual-e5-small")
+
+        self._assert_refused(result, home, before, "overlaps the writable index root")
+
+    @pytest.mark.parametrize(
+        ("provider", "embedding"),
+        [("none", {}), ("onnx", {}), ("onnx", {"max_sequence_tokens": 1024})],
+        ids=["none", "onnx", "onnx-embedding-rejected-too"],
+    )
+    def test_indexing_a_load_would_ignore_is_refused_with_env_identity(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, embedding: dict
+    ) -> None:
+        """(#4371) The server would drop the section, and the chosen directory with it.
+
+        An embedding section that is rejected too is not judged, and does not
+        keep the indexing one from being judged.
+        """
+        prior = {
+            "embedding": {**self._E5, **embedding},
+            "indexing": {"min_chunk_tokens": 256, "max_chunk_tokens": 128},
+        }
+        home, config_path = self._setup_home(monkeypatch, tmp_path, prior)
+        before = config_path.read_bytes()
+        monkeypatch.setenv("MEMTOMEM_EMBEDDING__PROVIDER", provider)
+
+        result = self._init(monkeypatch, home, "multilingual-e5-small")
+
+        self._assert_refused(
+            result, home, before, "min_chunk_tokens (256) must be <= max_chunk_tokens (128)"
+        )
+
+    def test_model_profile_is_not_judged_with_env_identity(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The section loads; only the model the variables choose rejects its value."""
+        prior = {"indexing": {"chunk_input_prefix": "bad"}}
+        home, config_path = self._setup_home(monkeypatch, tmp_path, prior)
+        for key, value in self._E5.items():
+            monkeypatch.setenv(f"MEMTOMEM_EMBEDDING__{key.upper()}", str(value))
+
+        result = self._init(monkeypatch, home, "bge-m3")
+
+        assert result.exit_code == 0, result.output
+        saved = json.loads(config_path.read_text(encoding="utf-8"))
+        assert saved["indexing"]["chunk_input_prefix"] == "bad"
+
+    @pytest.mark.parametrize("dropped_by", ["range", "overlap"])
+    def test_project_root_of_a_rejected_fragment_is_not_counted(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dropped_by: str
+    ) -> None:
+        """The file loads with the variable and without it, so it is saved.
+
+        ``range``: the fragment is ignored either way. ``overlap``: it is ignored
+        without the variable, and allowed while the variable clears the protection.
+        """
+        vault = [str(tmp_path / "vault")]
+        prior = {"indexing": {"read_only_memory_dirs": vault}}
+        home, config_path = self._setup_home(monkeypatch, tmp_path, prior)
+        if dropped_by == "range":
+            bad_range = {"min_chunk_tokens": 256, "max_chunk_tokens": 128}
+            self._add_fragments(config_path, {"project_memory_dirs": vault, **bad_range})
+            self._set_env(monkeypatch, home, "MEMTOMEM_INDEXING__MEMORY_DIRS", '["{other}"]')
+        else:
+            self._add_fragments(
+                config_path, {"read_only_memory_dirs": vault}, {"project_memory_dirs": vault}
+            )
+            monkeypatch.setenv("MEMTOMEM_INDEXING__READ_ONLY_MEMORY_DIRS", "[]")
+
+        result = self._init(monkeypatch, home, "multilingual-e5-small")
+
+        assert result.exit_code == 0, result.output
+        saved = json.loads(config_path.read_text(encoding="utf-8"))
+        assert saved["indexing"]["read_only_memory_dirs"] == vault
+
     @pytest.mark.parametrize("kind", ["tokenizer", "artifact"])
     def test_relative_path_is_left_to_the_server(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str

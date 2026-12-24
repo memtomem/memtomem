@@ -134,6 +134,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   where that run was refused, or after a reset that left chunks to re-embed, where it wrote no
   vectors for them.
 
+- **`mm init` refuses an unusable `indexing` section when environment variables are set too
+  (#4371).** With `MEMTOMEM_EMBEDDING__PROVIDER`, `__MODEL` or `__DIMENSION` set, init skipped its
+  check and could save an `indexing` section the server then refused or ignored, such as a memory
+  directory inside an `indexing.read_only_memory_dirs` entry. With a variable such as
+  `MEMTOMEM_INDEXING__MEMORY_DIRS`, it saved the same overlap without a message, and the config
+  failed to load once the variable was unset. Both are now refused with `config.json` unchanged and
+  the memory directory not created, and so is a memory directory inside a read-only root in effect
+  from a variable or `config.d`. The embedding settings are still not checked when a variable
+  chooses the model.
+
 - **`mm init` recovers from a `config.json` it cannot use (#4364).** A file that is not UTF-8, or
   whose top level is not an object, ended the wizard in a traceback. It is now treated like invalid
   JSON: the file is backed up, the reason is shown, and the settings start from empty. A section

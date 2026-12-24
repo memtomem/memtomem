@@ -379,8 +379,16 @@ Changing the embedding model can leave settings that only fit the previous
 one, such as `embedding.onnx_variant` or `indexing.hard_max_chunk_tokens`.
 If the server could not use the result, `mm init` lists the settings that
 depend on the model and exits 1 with `config.json` unchanged. Correct or
-remove the ones that do not fit, where they are set. This check does not run
-when an environment variable sets the embedding provider, model or dimension.
+remove the ones that do not fit, where they are set. When an environment
+variable sets the embedding provider, model or dimension, the embedding settings
+are not checked, but an `indexing` section that the server would ignore is still
+refused.
+
+A memory directory that overlaps an `indexing.read_only_memory_dirs` entry is
+refused in the same way, also when an environment variable currently replaces
+one of the lists. `mm init` can miss an overlap that a variable hides when a
+directory set in `config.d` is part of it, or when it appears only after some of
+several variables are unset.
 
 If the web UI is running, restart it after `--fresh` so its
 in-memory cache doesn't re-pin the dropped values on the next save.
