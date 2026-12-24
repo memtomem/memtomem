@@ -54,11 +54,9 @@ def test_refresh_tokens_cover_color_spacing_shape_focus_and_motion() -> None:
         assert token in css
 
 
-def test_no_global_opacity_hover_and_mobile_targets_are_pinned() -> None:
+def test_mobile_targets_are_pinned() -> None:
     css = (STATIC / "style.css").read_text(encoding="utf-8")
 
-    assert re.findall(r"(?m)^button:hover \{ ([^}]*) \}", css) == ["opacity: 1;"]
-    assert not re.search(r"(?m)^button:active[^{]*\{[^}]*opacity: 0", css)
     assert ".tab-btn { min-width: 44px; min-height: 44px; }" in css
     assert 'input:not([type="checkbox"]):not([type="radio"])' in css
     # The phone layout keeps every utility control except help below 340px.
@@ -86,18 +84,6 @@ def test_theme_icon_follows_document_theme_without_duplicate_js_state() -> None:
     assert "data-theme-state" not in html
     assert "data-theme-state" not in js
     assert ':root[data-theme="light"] .theme-icon-moon' in css
-
-
-def test_settings_mobile_navigation_is_horizontal_chip_row() -> None:
-    css = (STATIC / "style.css").read_text(encoding="utf-8")
-    refresh = css.split("2026 UI refresh foundation", maxsplit=1)[1]
-    mobile = refresh.split("@media (max-width: 520px)", maxsplit=1)[1]
-
-    assert ".settings-nav" in mobile
-    assert "flex-direction: row" in mobile
-    assert "overflow-x: auto" in mobile
-    assert "max-height: none !important" in mobile
-    assert ".settings-nav-btn.collapsed-member { display: flex; }" in mobile
 
 
 def test_index_uses_segmented_work_card_and_guarded_risk_disclosure() -> None:

@@ -82,8 +82,11 @@ def test_every_tab_scrolls_into_view_when_activated(page, mm_web_url: str, width
         page.evaluate("t => activateTab(t)", tab)
         page.wait_for_function(
             """t => {
-                const r = document.querySelector(`.tab-btn[data-tab="${t}"]`).getBoundingClientRect();
-                return r.left >= -1 && r.right <= innerWidth + 1;
+                const b = document.querySelector(`.tab-btn[data-tab="${t}"]`);
+                const r = b.getBoundingClientRect();
+                const row = document.querySelector('.tab-nav').getBoundingClientRect();
+                return b.getAttribute('aria-selected') === 'true' && r.width > 0
+                  && r.left >= row.left - 1 && r.right <= row.right + 1;
             }""",
             arg=tab,
         )

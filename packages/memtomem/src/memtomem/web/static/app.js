@@ -2624,8 +2624,17 @@ function _arrowNavIndex(length, currentIdx, key) {
 // Matches the CSS breakpoint where the sidebar folds into a top bar.
 const _topBarQuery = window.matchMedia?.('(max-width: 900px)');
 function _syncTabOrientation() {
+  const topBar = Boolean(_topBarQuery?.matches);
   document.querySelector('.tab-nav')
-    ?.setAttribute('aria-orientation', _topBarQuery?.matches ? 'horizontal' : 'vertical');
+    ?.setAttribute('aria-orientation', topBar ? 'horizontal' : 'vertical');
+  // The top bar shows the tabs below the utility buttons, the sidebar above
+  // them. Move the node so the Tab key follows what is on screen.
+  const nav = document.querySelector('.app-sidebar > .tab-nav-landmark');
+  const before = topBar ? null : document.querySelector('.app-sidebar > .header-info-bar');
+  if (!nav || nav.nextElementSibling === before) return;
+  const focused = nav.contains(document.activeElement) ? document.activeElement : null;
+  nav.parentElement.insertBefore(nav, before);
+  focused?.focus({ preventScroll: true });
 }
 _syncTabOrientation();
 _topBarQuery?.addEventListener?.('change', _syncTabOrientation);
