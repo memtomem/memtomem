@@ -1314,7 +1314,37 @@ def test_a_client_that_sends_no_dependency_digest_is_told_nothing(denv: DaemonEn
     text = denv.connect().initialize().tool("mem_status")
 
     assert "Shared daemon:" in text
-    assert "dependency versions differ" not in text
+    assert "installed packages differ" not in text
+
+
+@pytest.mark.parametrize(
+    "ours, theirs, differ",
+    [("a", "b", True), ("a", "a", False), (None, "b", False), ("a", None, False)],
+)
+def test_packages_differ_only_when_both_sides_know_theirs(
+    tmp_path: Path, ours: str | None, theirs: str | None, differ: bool
+) -> None:
+    import memtomem.server.daemon as daemon_mod
+
+    daemon = daemon_mod.Daemon(
+        name="t",
+        idle_timeout_s=0,
+        frozen_store=tmp_path / "store.db",
+        runtime_dir=tmp_path,
+        sigterm_targets=[],
+        dependencies=ours,
+    )
+    assert daemon._dependencies_differ(theirs) is differ
+
+
+def test_a_preamble_key_of_a_later_release_is_ignored(tmp_path: Path) -> None:
+    import memtomem._admission as admission
+    import memtomem.server.daemon as daemon_mod
+
+    fields = dict.fromkeys(admission.FIELDS, "")
+    payload = {"v": 2, "cwd": str(tmp_path), "admission": fields, "later": {"x": 1}}
+
+    assert daemon_mod.parse_preamble(json.dumps(payload).encode()).fields == fields
 
 
 def test_the_summary_is_published_only_while_the_daemon_serves(tmp_path: Path) -> None:
@@ -1341,9 +1371,11 @@ def test_the_summary_is_published_only_while_the_daemon_serves(tmp_path: Path) -
 
 
 def test_mem_status_outside_a_daemon_has_no_shared_daemon_key() -> None:
+    from types import SimpleNamespace
+
     from memtomem.server.tools.status_config import _shared_daemon_runtime
 
-    assert _shared_daemon_runtime() == {}
+    assert _shared_daemon_runtime(SimpleNamespace(dependencies_differ=True)) == {}
 
 
 def test_a_terminal_failure_after_the_idle_exit_was_chosen_fails_the_exit(

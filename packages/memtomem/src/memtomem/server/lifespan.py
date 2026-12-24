@@ -57,7 +57,7 @@ connection_client_cwd: contextvars.ContextVar[Path | None] = contextvars.Context
     "memtomem_connection_client_cwd", default=None
 )
 
-# Whether that client's installed dependency versions differ from the daemon's.
+# Whether that client's installed packages differ from the daemon's.
 # Set and read in the same places.
 connection_dependencies_differ: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "memtomem_connection_dependencies_differ", default=False

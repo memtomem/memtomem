@@ -82,8 +82,8 @@ A session that asked and did not join shows why, and is served as a standalone s
 Shared daemon:   main not joined (daemon main differs from this session: env (MEMTOMEM_SEARCH__DEFAULT_TOP_K))
 ```
 
-A joined session whose installed dependency versions differ from the daemon's is told so
-on the next line. The daemon's versions are the ones in use; see
+When a joined session's installed packages or their versions are known to differ from the
+daemon's, the next line says so. The daemon's are the ones in use; see
 [Upgrade](#upgrade-reset-uninstall) for how to change them.
 
 A session that did not ask has no `Shared daemon` line. Only the session's own
@@ -145,7 +145,8 @@ A session joins when these five fields equal the daemon's.
 `install` depends on how memtomem was installed:
 
 - **From a package index** (uvx, `uv tool install`, pip): the version, the package's files
-  as the installer recorded them, the Python installation, the CPU architecture, and the
+  as the installer recorded them, the Python installation and version, the CPU
+  architecture, and the
   names of all packages in the environment. The environment's location and the versions of
   the other packages are not compared, so uvx sessions keep joining after a dependency
   release. An environment with an extra package, such as `sentence-transformers`, does not
@@ -226,9 +227,10 @@ A daemon that would start with a relative configured path does not start (exit 2
   `--force` does not override the refusal.
 
 A new version of a dependency, a security fix included, does not reach joined sessions
-until the daemon restarts. `mem_status` tells a session whose versions differ. Run
-`mm daemon stop NAME` to change them: it ends every session sharing the daemon, and the
-next session to start brings up a daemon with that session's versions.
+until the daemon restarts. `mem_status` tells a session when its packages are known to
+differ. Run `mm daemon stop NAME`, or `uvx --from memtomem mm daemon stop NAME` without an
+installed `mm`, to change them: it ends every session sharing the daemon, and the next
+session to start brings up a daemon with that session's packages.
 
 ## After replacing the store file or editing the install
 

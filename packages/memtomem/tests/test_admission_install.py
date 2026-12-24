@@ -6,6 +6,7 @@ import importlib.metadata
 import sys
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -146,11 +147,24 @@ def test_another_version_interpreter_or_machine_differs(
         patch.setattr(sys, "base_prefix", str(tmp_path / "another-python"))
         interpreter = _field(site)
     with monkeypatch.context() as patch:
+        # ``/usr`` holds more than one Python.
+        patch.setattr(sys, "implementation", SimpleNamespace(cache_tag="cpython-399"))
+        python = _field(site)
+    with monkeypatch.context() as patch:
         patch.setattr(_admission.platform, "machine", lambda: "another-machine")
         machine = _field(site)
 
-    assert None not in (base, newer, interpreter, machine)
-    assert base not in (newer, interpreter, machine)
+    assert None not in (base, newer, interpreter, python, machine)
+    assert base not in (newer, interpreter, python, machine)
+
+
+def test_an_unknown_machine_is_not_an_index_install(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site, _ = _site(tmp_path / "site")
+    monkeypatch.setattr(_admission.platform, "machine", lambda: "")
+
+    assert _field(site) is None
 
 
 # ── what is not confirmed ────────────────────────────────────────────────────
@@ -171,6 +185,11 @@ def _direct_url_row(site: Path, info: Path) -> None:
 
 def _row_without_a_hash(site: Path, info: Path) -> None:
     (info / "RECORD").write_text(_record({**_ROWS, "memtomem/x.py": ""}), encoding="utf-8")
+
+
+def _an_unterminated_quote(site: Path, info: Path) -> None:
+    text = 'memtomem/__init__.py,sha256=aaa,1\n"bin/mm,sha256=x,1\nmemtomem/server.py,sha256=b,1\n'
+    (info / "RECORD").write_text(text, encoding="utf-8")
 
 
 def _no_initializer_row(site: Path, info: Path) -> None:
@@ -196,6 +215,7 @@ def _unreadable_record(site: Path, info: Path) -> None:
         _direct_url_file,
         _direct_url_row,
         _row_without_a_hash,
+        _an_unterminated_quote,
         _no_initializer_row,
         _two_distributions,
         _a_package_without_a_version,
@@ -231,25 +251,32 @@ def test_code_loaded_from_elsewhere_is_not_the_index_install(tmp_path: Path) -> 
     assert _field(site, package_dir=checkout) is None
 
 
-def test_a_checkout_that_links_the_installed_initializer_is_compared_by_path(
+def test_checkouts_that_link_one_initializer_are_compared_by_their_own_paths(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import memtomem
 
     site, _ = _site(tmp_path / "site")
-    checkout = tmp_path / "checkout" / "memtomem"
-    checkout.mkdir(parents=True)
-    try:
-        (checkout / "__init__.py").symlink_to(site / "memtomem" / "__init__.py")
-    except OSError:
-        pytest.skip("symlinks are not available")
+    checkouts = [tmp_path / name / "memtomem" for name in ("one", "two")]
+    for checkout in checkouts:
+        checkout.mkdir(parents=True)
+        try:
+            (checkout / "__init__.py").symlink_to(site / "memtomem" / "__init__.py")
+        except OSError:
+            pytest.skip("symlinks are not available")
     inventory = _admission.take_inventory(importlib.metadata.distributions(path=[str(site)]))
     monkeypatch.setattr(_admission, "_inventory", lambda: inventory)
 
     monkeypatch.setattr(memtomem, "__file__", str(site / "memtomem" / "__init__.py"))
     assert _admission.install_fields()[0] == "index"
-    monkeypatch.setattr(memtomem, "__file__", str(checkout / "__init__.py"))
-    assert _admission.install_fields()[0] == "path"
+    for checkout in checkouts:
+        monkeypatch.setattr(memtomem, "__file__", str(checkout / "__init__.py"))
+        assert _admission.install_fields() == [
+            "path",
+            sys.prefix,
+            str(checkout.resolve()),
+            memtomem.__version__,
+        ]
 
 
 def test_the_path_form_keeps_the_three_paths_and_version(
@@ -262,7 +289,7 @@ def test_the_path_form_keeps_the_three_paths_and_version(
     assert _admission.install_fields() == [
         "path",
         sys.prefix,
-        str(Path(memtomem.__file__).resolve().parent),
+        str(Path(memtomem.__file__).parent.resolve()),
         memtomem.__version__,
     ]
 
@@ -296,3 +323,25 @@ def test_a_failure_while_listing_is_an_unknown_inventory() -> None:
         raise OSError("unreadable")
 
     assert _admission.take_inventory(broken()) is None
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_the_packages_are_listed_once_and_a_failure_compares_the_paths(
+    monkeypatch: pytest.MonkeyPatch, fails: bool
+) -> None:
+    calls = []
+
+    def distributions():
+        calls.append(1)
+        if fails:
+            raise OSError("unreadable")
+        return iter(())
+
+    _admission._inventory.cache_clear()
+    monkeypatch.setattr(_admission.importlib.metadata, "distributions", distributions)
+    try:
+        assert _admission.install_fields()[0] == "path"
+        assert (_admission.dependency_digest() is None) is fails
+    finally:
+        _admission._inventory.cache_clear()
+    assert calls == [1]

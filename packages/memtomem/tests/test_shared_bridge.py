@@ -16,6 +16,7 @@ import threading
 import time
 from collections.abc import Iterator
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -68,6 +69,7 @@ def test_differences_name_what_differs(theirs: dict, expected: list[str]) -> Non
     from memtomem._admission import differences
 
     assert differences(_fields(), theirs) == expected
+    assert differences(theirs, _fields()) == expected
 
 
 def test_the_fingerprint_carries_names_and_digests_never_values() -> None:
@@ -286,10 +288,11 @@ def test_mem_status_names_a_session_that_did_not_join(monkeypatch: pytest.Monkey
     import memtomem.server.context as server_context
     from memtomem.server.tools.status_config import _shared_daemon_runtime
 
-    assert _shared_daemon_runtime() == {}
+    app = SimpleNamespace(dependencies_differ=False)
+    assert _shared_daemon_runtime(app) == {}
     monkeypatch.setattr(server_context, "_shared_fallback", {"name": "t", "reason": "why"})
 
-    assert _shared_daemon_runtime() == {"shared_fallback": {"name": "t", "reason": "why"}}
+    assert _shared_daemon_runtime(app) == {"shared_fallback": {"name": "t", "reason": "why"}}
 
 
 # ── the protocol, against a stand-in daemon ──────────────────────────────────
@@ -371,6 +374,48 @@ def test_a_daemon_that_does_not_admit_a_compared_session_is_a_fallback(
     (line,) = responder.lines
     assert line["v"] == 2 and line["admission"] == {"env": []}
     assert line["cwd"] == os.getcwd()
+
+
+@posix_only
+def test_an_index_install_joins_with_its_field_and_dependency_digest(
+    fake_runtime: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The uvx launch: the suite itself runs from a checkout, so the install is built here."""
+    import importlib.metadata
+
+    import memtomem
+    import memtomem._admission as admission
+    import memtomem._bridge as bridge
+
+    site = tmp_path / "site"
+    info = site / "memtomem-1.0.dist-info"
+    info.mkdir(parents=True)
+    (site / "memtomem").mkdir()
+    (info / "METADATA").write_text("Name: memtomem\nVersion: 1.0\n", encoding="utf-8")
+    (info / "RECORD").write_text("memtomem/__init__.py,sha256=a,1\n", encoding="utf-8")
+    inventory = admission.take_inventory(importlib.metadata.distributions(path=[str(site)]))
+    assert inventory is not None
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    monkeypatch.setenv("MEMTOMEM_STORAGE__SQLITE_PATH", str(tmp_path / "store.db"))
+    monkeypatch.setattr(admission, "_inventory", lambda: inventory)
+    monkeypatch.setattr(memtomem, "__file__", str(site / "memtomem" / "__init__.py"))
+    monkeypatch.setattr(bridge, "_spawn", _must_not_run)
+    joined = []
+    monkeypatch.setattr(bridge, "_pump", lambda name, sock, rest: joined.append(sock))
+    responder = _Responder(
+        fake_runtime / "daemon-t.sock", {"v": 2, "state": "accepted", "compared": True}
+    )
+    try:
+        bridge.run_bridge("t")
+    finally:
+        responder.close()
+        for sock in joined:
+            sock.close()
+
+    assert len(joined) == 1
+    (line,) = responder.lines
+    assert line["admission"]["install"][0] == "index"
+    assert line["dependencies"] == inventory.versions
 
 
 @posix_only
@@ -848,6 +893,7 @@ class Bridge:
     """A ``memtomem-server --shared`` process speaking newline JSON-RPC on stdio."""
 
     def __init__(self, env_: DaemonEnv, name: str = "t", **env: str) -> None:
+        self.name = name
         self.err = env_.root / f"bridge-{time.monotonic_ns()}.err"
         with self.err.open("w") as err:
             self.proc = subprocess.Popen(
@@ -932,10 +978,11 @@ def benv(request: pytest.FixtureRequest) -> Iterator[DaemonEnv]:
             if b.proc.poll() is None:
                 b.proc.kill()
                 b.proc.wait()
-        pid = _daemon_pid(_denv)
-        if pid is not None and _alive(pid):
-            os.kill(pid, signal.SIGTERM)
-            _wait(lambda: not _alive(pid), timeout=20)
+        for name in {b.name for b in bridges} | {"t"}:
+            pid = _daemon_pid(_denv, name)
+            if pid is not None and _alive(pid):
+                os.kill(pid, signal.SIGTERM)
+                _wait(lambda: not _alive(pid), timeout=20)
 
 
 def _bridge(benv: DaemonEnv, **env: str) -> Bridge:
@@ -1049,7 +1096,11 @@ def test_a_session_that_differs_runs_standalone_and_says_why(benv: DaemonEnv) ->
 
 
 def _with_package(env_: DaemonEnv, version: str) -> str:
-    """The suite's ``PYTHONPATH`` plus a directory with one more distribution."""
+    """The suite's ``PYTHONPATH`` plus a directory with one more distribution.
+
+    With ``PYTHONPATH`` set the installs are compared by path, so the set of
+    packages does not decide whether these sessions join.
+    """
     site = env_.root / f"extra-{version}"
     info = site / f"zz_demo-{version}.dist-info"
     info.mkdir(parents=True)
@@ -1058,22 +1109,23 @@ def _with_package(env_: DaemonEnv, version: str) -> str:
 
 
 @posix_only
-def test_only_the_session_with_other_dependency_versions_is_told(benv: DaemonEnv) -> None:
-    """Two real bridges on one daemon: both join, and one has another version installed."""
+def test_only_a_session_with_other_packages_is_told(benv: DaemonEnv) -> None:
+    """Real bridges on one daemon: another version, a missing package, and the same ones."""
     same = _with_package(benv, "1.0")
-    first = _bridge(benv, PYTHONPATH=same).initialize()
-    assert first.shared_line().startswith("t (pid ")
-    other = _bridge(benv, PYTHONPATH=_with_package(benv, "2.0")).initialize()
-    third = _bridge(benv, PYTHONPATH=same).initialize()
+    first = _bridge(benv, name="pkgs", PYTHONPATH=same).initialize()
+    assert first.shared_line().startswith("pkgs (pid ")
+    other = _bridge(benv, name="pkgs", PYTHONPATH=_with_package(benv, "2.0")).initialize()
+    fewer = _bridge(benv, name="pkgs").initialize()
+    third = _bridge(benv, name="pkgs", PYTHONPATH=same).initialize()
 
     def status(bridge: Bridge) -> str:
         reply = bridge.request("tools/call", {"name": "mem_status", "arguments": {}})
         return reply["result"]["content"][0]["text"]
 
-    notice = "dependency versions differ from this session's install"
-    told = status(other)
-    assert ", 3 connection(s))" in told
-    assert notice in told and "`mm daemon stop t`" in told
+    notice = "this session's installed packages differ"
+    for told in (status(other), status(fewer)):
+        assert ", 4 connection(s))" in told
+        assert notice in told and "`mm daemon stop pkgs`" in told
     assert notice not in status(first)
     assert notice not in status(third)
 

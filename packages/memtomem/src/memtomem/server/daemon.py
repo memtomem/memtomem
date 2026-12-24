@@ -216,8 +216,8 @@ class _Connection:
     # error of the call that ended the daemon included, still reaches its client.
     pending: dict[object, int] = field(default_factory=dict)
     quiet: Any = None  # anyio.Event, set while ``pending`` is empty
-    # Whether the client's installed dependency versions are known to differ
-    # from this process's.
+    # Whether the client's installed packages are known to differ from this
+    # process's.
     dependencies_differ: bool = False
 
 
@@ -379,6 +379,10 @@ class Daemon:
 
         return differences(self.admission, theirs)
 
+    def _dependencies_differ(self, theirs: str | None) -> bool:
+        """Known to differ: a side that could not tell is not a difference."""
+        return None not in (self.dependencies, theirs) and self.dependencies != theirs
+
     # ── connections ──
 
     async def _handle(self, stream: Any) -> None:
@@ -431,10 +435,7 @@ class Daemon:
                 next(self._ids),
                 stream,
                 quiet=anyio.Event(),
-                dependencies_differ=(
-                    None not in (self.dependencies, preamble.dependencies)
-                    and self.dependencies != preamble.dependencies
-                ),
+                dependencies_differ=self._dependencies_differ(preamble.dependencies),
             )
             conn.quiet.set()
             self._connections[conn.id] = conn

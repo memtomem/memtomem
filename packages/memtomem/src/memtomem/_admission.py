@@ -37,8 +37,8 @@ below, so the two answers can only differ where the processes do:
 Every value is a string, ``None`` or a list of them, so the JSON is stable.
 
 Dependency versions are not a field: the daemon serves every request with its
-own, so a session whose versions differ is admitted, and ``mem_status`` tells it
-(:func:`dependency_digest`).
+own packages, so a session whose versions differ is admitted, and ``mem_status``
+tells it (:func:`dependency_digest`).
 Importable without the server.
 """
 
@@ -108,20 +108,24 @@ def take_inventory(found: Iterable[importlib.metadata.Distribution]) -> Inventor
             pairs.append((name, version))
             if name == "memtomem":
                 own.append(dist)
+        pairs.sort()
+        return Inventory(tuple(own), _digest([name for name, _ in pairs]), _digest(pairs))
     except Exception:
         return None
-    pairs.sort()
-    return Inventory(tuple(own), _digest([name for name, _ in pairs]), _digest(pairs))
 
 
 @functools.lru_cache(maxsize=1)
 def _inventory() -> Inventory | None:
     """This process's inventory, read once: listing it opens every ``METADATA``."""
-    return take_inventory(importlib.metadata.distributions())
+    try:
+        found = importlib.metadata.distributions()
+    except Exception:
+        return None
+    return take_inventory(found)
 
 
 def dependency_digest() -> str | None:
-    """A digest of every installed name and version, or ``None`` when unknown."""
+    """A digest of every installed package's name and version, or ``None`` when unknown."""
     inventory = _inventory()
     return inventory.versions if inventory is not None else None
 
@@ -135,7 +139,8 @@ def _record_digest(dist: importlib.metadata.Distribution) -> str | None:
     if dist.read_text("direct_url.json") is not None:
         return None  # installed from a path, a URL or a repository
     rows: list[tuple[str, str]] = []
-    for row in csv.reader((dist.read_text("RECORD") or "").splitlines()):
+    # Strict: an unterminated quote would otherwise swallow the rows after it.
+    for row in csv.reader((dist.read_text("RECORD") or "").splitlines(), strict=True):
         if not row:
             continue
         if row[0].endswith(".dist-info/direct_url.json"):
@@ -170,15 +175,20 @@ def index_install(
         if not recorded.is_dir() or recorded.resolve() != package_dir.resolve():
             return None
         record = _record_digest(dist)
+        # The interpreter by its location: two builds of one Python version can
+        # differ in what they support (SQLite extension loading, for one). By
+        # its version too, since ``/usr`` holds several, and by the machine,
+        # since a universal build runs as either architecture.
+        interpreter = [
+            os.path.realpath(sys.base_prefix),
+            sys.implementation.cache_tag,
+            platform.machine(),
+        ]
     except Exception:
         return None
-    if record is None:
+    if record is None or not all(interpreter):
         return None
-    # The interpreter by its location: two builds of one Python version can
-    # differ in what they support (SQLite extension loading, for one). The
-    # machine as well: a universal build runs as either architecture.
-    interpreter = os.path.realpath(sys.base_prefix)
-    return ["index", version, record, interpreter, platform.machine(), inventory.names]
+    return ["index", version, record, *interpreter, inventory.names]
 
 
 def install_fields() -> list[str]:
@@ -191,12 +201,7 @@ def install_fields() -> list[str]:
     found = index_install(_inventory(), package_dir=package_dir, version=memtomem.__version__)
     if found is not None:
         return found
-    return [
-        "path",
-        sys.prefix,
-        str(Path(memtomem.__file__).resolve().parent),
-        memtomem.__version__,
-    ]
+    return ["path", sys.prefix, str(package_dir.resolve()), memtomem.__version__]
 
 
 def local_fields(*, tools: list[Any], store: Path) -> dict[str, Any]:

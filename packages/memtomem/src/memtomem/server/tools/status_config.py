@@ -432,7 +432,7 @@ def _tokenizer_fallback_warning(configured: str, storage: SqliteBackend) -> dict
     }
 
 
-def _shared_daemon_runtime(app: AppContext | None = None) -> dict[str, object]:
+def _shared_daemon_runtime(app: AppContext) -> dict[str, object]:
     """``{"shared_daemon": {...}}`` inside a shared daemon (#3381), else ``{}``.
 
     A standalone server has no daemon, and the key is then absent, not null.
@@ -444,7 +444,7 @@ def _shared_daemon_runtime(app: AppContext | None = None) -> dict[str, object]:
 
     summary = shared_daemon_summary()
     if summary is not None:
-        if app is not None and app.dependencies_differ:
+        if app.dependencies_differ:
             summary = {**summary, "dependencies_differ": True}
         return {"shared_daemon": summary}
     fallback = shared_fallback()
@@ -1206,9 +1206,9 @@ def iter_status_lines(data: dict) -> list[StatusLine]:
                     "kv",
                     key="".ljust(17),
                     value=(
-                        "dependency versions differ from this session's install; the daemon's "
-                        f"are in use. `mm daemon stop {shared['name']}` ends every session "
-                        "sharing it, and the next session starts a daemon with its own"
+                        "this session's installed packages differ; the daemon's are in use. "
+                        f"`mm daemon stop {shared['name']}` ends every session sharing it, "
+                        "and the next session to start brings up a daemon with its own"
                     ),
                 )
             )
