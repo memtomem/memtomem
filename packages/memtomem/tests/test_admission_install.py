@@ -147,15 +147,18 @@ def test_another_version_interpreter_or_machine_differs(
         patch.setattr(sys, "base_prefix", str(tmp_path / "another-python"))
         interpreter = _field(site)
     with monkeypatch.context() as patch:
-        # ``/usr`` holds more than one Python.
-        patch.setattr(sys, "implementation", SimpleNamespace(cache_tag="cpython-399"))
+        patch.setattr(sys, "implementation", SimpleNamespace(name="another-python"))
+        implementation = _field(site)
+    with monkeypatch.context() as patch:
+        # An in-place upgrade changes the patch version only.
+        patch.setattr(_admission.platform, "python_version", lambda: "3.12.999")
         python = _field(site)
     with monkeypatch.context() as patch:
         patch.setattr(_admission.platform, "machine", lambda: "another-machine")
         machine = _field(site)
 
-    assert None not in (base, newer, interpreter, python, machine)
-    assert base not in (newer, interpreter, python, machine)
+    assert None not in (base, newer, interpreter, implementation, python, machine)
+    assert base not in (newer, interpreter, implementation, python, machine)
 
 
 def test_an_unknown_machine_is_not_an_index_install(

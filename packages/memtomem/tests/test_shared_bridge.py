@@ -377,45 +377,52 @@ def test_a_daemon_that_does_not_admit_a_compared_session_is_a_fallback(
 
 
 @posix_only
-def test_an_index_install_joins_with_its_field_and_dependency_digest(
+def test_index_installs_that_differ_in_versions_send_equal_fields(
     fake_runtime: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The uvx launch: the suite itself runs from a checkout, so the install is built here."""
+    """Two uvx environments through the real bridge: only the dependency digest differs.
+
+    The suite itself runs from a checkout, so the installs are built here.
+    """
     import importlib.metadata
 
     import memtomem
     import memtomem._admission as admission
     import memtomem._bridge as bridge
 
-    site = tmp_path / "site"
-    info = site / "memtomem-1.0.dist-info"
-    info.mkdir(parents=True)
-    (site / "memtomem").mkdir()
-    (info / "METADATA").write_text("Name: memtomem\nVersion: 1.0\n", encoding="utf-8")
-    (info / "RECORD").write_text("memtomem/__init__.py,sha256=a,1\n", encoding="utf-8")
-    inventory = admission.take_inventory(importlib.metadata.distributions(path=[str(site)]))
-    assert inventory is not None
     monkeypatch.delenv("PYTHONPATH", raising=False)
     monkeypatch.setenv("MEMTOMEM_STORAGE__SQLITE_PATH", str(tmp_path / "store.db"))
-    monkeypatch.setattr(admission, "_inventory", lambda: inventory)
-    monkeypatch.setattr(memtomem, "__file__", str(site / "memtomem" / "__init__.py"))
     monkeypatch.setattr(bridge, "_spawn", _must_not_run)
-    joined = []
+    joined: list[socket.socket] = []
     monkeypatch.setattr(bridge, "_pump", lambda name, sock, rest: joined.append(sock))
     responder = _Responder(
         fake_runtime / "daemon-t.sock", {"v": 2, "state": "accepted", "compared": True}
     )
     try:
-        bridge.run_bridge("t")
+        for version in ("2.4.0", "2.4.1"):
+            site = tmp_path / version
+            (site / "memtomem").mkdir(parents=True)
+            for name, v in (("memtomem", "1.0"), ("mcp", version)):
+                info = site / f"{name}-{v}.dist-info"
+                info.mkdir()
+                (info / "METADATA").write_text(f"Name: {name}\nVersion: {v}\n", encoding="utf-8")
+                (info / "RECORD").write_text(f"{name}/__init__.py,sha256=a,1\n", encoding="utf-8")
+            inventory = admission.take_inventory(importlib.metadata.distributions(path=[str(site)]))
+            monkeypatch.setattr(admission, "_inventory", lambda inventory=inventory: inventory)
+            monkeypatch.setattr(memtomem, "__file__", str(site / "memtomem" / "__init__.py"))
+            monkeypatch.setattr(sys, "prefix", str(site))
+            bridge.run_bridge("t")
     finally:
         responder.close()
         for sock in joined:
             sock.close()
 
-    assert len(joined) == 1
-    (line,) = responder.lines
-    assert line["admission"]["install"][0] == "index"
-    assert line["dependencies"] == inventory.versions
+    assert len(joined) == 2
+    old, new = responder.lines
+    assert old["admission"]["install"][0] == "index"
+    assert admission.differences(old["admission"], new["admission"]) == []
+    assert None not in (old["dependencies"], new["dependencies"])
+    assert old["dependencies"] != new["dependencies"]
 
 
 @posix_only
@@ -1126,6 +1133,7 @@ def test_only_a_session_with_other_packages_is_told(benv: DaemonEnv) -> None:
     for told in (status(other), status(fewer)):
         assert ", 4 connection(s))" in told
         assert notice in told and "`mm daemon stop pkgs`" in told
+        assert "`uvx --from memtomem mm daemon stop pkgs`" in told
     assert notice not in status(first)
     assert notice not in status(third)
 

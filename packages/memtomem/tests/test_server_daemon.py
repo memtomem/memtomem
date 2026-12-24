@@ -1337,6 +1337,32 @@ def test_packages_differ_only_when_both_sides_know_theirs(
     assert daemon._dependencies_differ(theirs) is differ
 
 
+def test_a_daemon_whose_package_was_removed_turns_equal_sessions_away(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``uv cache prune`` under a running daemon: its next first import would fail."""
+    import memtomem
+    import memtomem.server.daemon as daemon_mod
+
+    package = tmp_path / "memtomem" / "__init__.py"
+    package.parent.mkdir()
+    package.touch()
+    monkeypatch.setattr(memtomem, "__file__", str(package))
+    daemon = daemon_mod.Daemon(
+        name="t",
+        idle_timeout_s=0,
+        frozen_store=tmp_path / "store.db",
+        runtime_dir=tmp_path,
+        sigterm_targets=[],
+        admission={"install": ["index"]},
+    )
+    assert daemon._differences({"install": ["index"]}) == []
+
+    package.unlink()
+
+    assert daemon._differences({"install": ["index"]}) == ["install (the daemon's was removed)"]
+
+
 def test_a_preamble_key_of_a_later_release_is_ignored(tmp_path: Path) -> None:
     import memtomem._admission as admission
     import memtomem.server.daemon as daemon_mod

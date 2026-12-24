@@ -1207,7 +1207,8 @@ def iter_status_lines(data: dict) -> list[StatusLine]:
                     key="".ljust(17),
                     value=(
                         "this session's installed packages differ; the daemon's are in use. "
-                        f"`mm daemon stop {shared['name']}` ends every session sharing it, "
+                        f"`mm daemon stop {shared['name']}` (without mm: `uvx --from memtomem "
+                        f"mm daemon stop {shared['name']}`) ends every session sharing it, "
                         "and the next session to start brings up a daemon with its own"
                     ),
                 )

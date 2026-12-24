@@ -375,8 +375,12 @@ class Daemon:
         return json.dumps(payload).encode("utf-8") + b"\n"
 
     def _differences(self, theirs: dict[str, Any]) -> list[str]:
-        from memtomem._admission import differences
+        from memtomem._admission import differences, install_present
 
+        # Asked at every connection: the fields were computed at start, and an
+        # index install elsewhere can equal one that has since been removed.
+        if not install_present():
+            return ["install (the daemon's was removed)"]
         return differences(self.admission, theirs)
 
     def _dependencies_differ(self, theirs: str | None) -> bool:

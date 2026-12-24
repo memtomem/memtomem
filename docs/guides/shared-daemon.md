@@ -111,7 +111,7 @@ The reason in `mem_status` names what failed and never a configured value.
 
 | Reason shown | Cause | What to do |
 |---|---|---|
-| `daemon NAME differs from this session: <fields>` | A [compared field](#what-has-to-match) differs from the daemon's | Launch the clients the same way, or use another name. If the daemon is outdated, run `mm daemon stop NAME` |
+| `daemon NAME differs from this session: <fields>` | A [compared field](#what-has-to-match) differs from the daemon's | Launch the clients the same way, or use another name. If the daemon is outdated, or its install was removed (`uv cache prune` removes the environment of a running uvx daemon), run `mm daemon stop NAME` |
 | `shared daemons are POSIX only` | Windows | Nothing; the session is standalone |
 | `a shared daemon cannot use a relative configured path: <fields>` | A configured path is relative, and a daemon has no working directory of its own | Make the named settings absolute |
 | `the configured store (storage.sqlite_path) cannot be named, so it cannot be shared` | The store is `:memory:` or a `file:` URI | Use a file path to share |

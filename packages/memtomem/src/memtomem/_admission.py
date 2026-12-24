@@ -177,11 +177,12 @@ def index_install(
         record = _record_digest(dist)
         # The interpreter by its location: two builds of one Python version can
         # differ in what they support (SQLite extension loading, for one). By
-        # its version too, since ``/usr`` holds several, and by the machine,
-        # since a universal build runs as either architecture.
+        # its version too, since ``/usr`` holds several and is upgraded in
+        # place, and by the machine, since a universal build runs as either
+        # architecture.
         interpreter = [
             os.path.realpath(sys.base_prefix),
-            sys.implementation.cache_tag,
+            f"{sys.implementation.name}-{platform.python_version()}",
             platform.machine(),
         ]
     except Exception:
@@ -189,6 +190,17 @@ def index_install(
     if record is None or not all(interpreter):
         return None
     return ["index", version, record, *interpreter, inventory.names]
+
+
+def install_present() -> bool:
+    """Whether the package this process loaded is still on disk.
+
+    ``uv cache prune`` removes the environment of a running daemon, which then
+    fails at its next first import.
+    """
+    import memtomem
+
+    return Path(memtomem.__file__).is_file()
 
 
 def install_fields() -> list[str]:
